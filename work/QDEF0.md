@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: quota-defaults
 blocked_by: [LLIM1]
-refs: [OD406, OD409, OD247, OD118, OD84, OD191, OD197, OD92, R-SPEC, S4-SPEC, SD-SPEC, SCHED-SMP-SPEC, USER-VIEW-SPEC, T328]
+refs: [OD406, OD409, OD414, OD247, OD118, OD84, OD191, OD197, OD92, R-SPEC, S4-SPEC, SD-SPEC, SCHED-SMP-SPEC, USER-VIEW-SPEC, T328]
 ---
 
 **Purpose.** The owner's limits policy (OD406): limits are memory quotas, not counts, and a job's default is no limit of its own. This
@@ -48,9 +48,9 @@ goes). QDEF2 and QDEF3 need nothing from the kernel. QDEF2 is blocked by QDEF1 o
 
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
-| 1 | QDEF1 | Job limits: the launcher, the session, `apps` from the profile quota, the root services, the spawn chain's depth and live count, `memfsd`'s pool, `/proc/meminfo` from the limit in force (memfs's own limits: IOL7) | 500-700 | default | KLIM9, LLIM1 |
-| 2 | QDEF2 | Accounts: "none of its own" in every field, held bytes for every record a server keeps for a client, fallible admission (`svc::Room`), every service pool, one program account rule from the profile | 700-1000 | **Fable** (own PR) | QDEF1 |
-| 3 | QDEF3 | Tables and shell lines: registry names (255 bytes, charged), `procd`, `/etc/mounts`, `memd` scopes and pagers, the foreground set; `shell-core`'s stages and words, `ish`'s line, `consoled`'s canonical line | 600-800 | default | QDEF2 |
+| 1 | QDEF1 | Job limits: the launcher, the session, `apps` from the profile quota, the root services, the spawn chain's depth and live count, `memfsd`'s pool, `/proc/meminfo` from the limit in force (memfs's own limits: IOL7); the shell's spawn broker on one long-lived port with keyed tables | 800-1000 | default | KLIM9, LLIM1 |
+| 2 | QDEF2 | Accounts: "none of its own" in every field, held bytes for every record a server keeps for a client, fallible admission (`svc::Room`), every service pool, one program account rule from the profile; accounts at most 16 deep (OD414) with a walk of limiting ancestors only, reaping by account | 1000-1300 | **Fable** (own PR) | QDEF1 |
+| 3 | QDEF3 | Tables and shell lines: registry names (255 bytes, charged), `procd`, `/etc/mounts`, `memd` scopes and pagers, the foreground set; `shell-core`'s stages and words, `ish`'s line, `consoled`'s canonical line; every table indexed (registry pages and listeners, `/proc` pages and loadavg, `memd` maps and kept figures) | 900-1100 | default | QDEF2 |
 
 Why the chain is linear:
 - QDEF2 uses `profile::program_account` from QDEF1.
@@ -69,9 +69,9 @@ epic gate.
 
 | Item | Host | Suite or shell test | QEMU only |
 |---|---|---|---|
-| QDEF1 | `profile` (allowance, quota without defaults, `apps_limits`, `program_account`, names), `proto::launch` | `a_launched_program_inherits_its_parents_limits`, `a_launched_program_may_not_make_a_job`, `a_fork_bomb_stops_at_the_allowance` reworked | s4e: an eight-deep spawn chain, `meminfo`/`free` from the limit in force; uv5: `hog`, `bomb`, `ipchog` in `alice`'s quota session |
-| QDEF2 | `svc` accounts (no count, nesting, chain bytes, `Room` against a reference), `shell-core::program_limits` | `memfsd_takes_more_than_200_connections_from_one_client`, `a_server_out_of_memory_refuses_and_lives`, `ctest_hits_edquot_at_its_accounts_file_bytes` | none |
-| QDEF3 | `svc` directory, `mounts`, `proto::console`, `shell-core` parser, `ish` line editor, `console` editor | `procd_lists_more_than_256_programs`, `a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c`, `memd_connection_classes_are_enforced` extended | s4e: a 20-stage pipeline ended by Ctrl-C, a 1000-byte line typed to `cat` |
+| QDEF1 | `profile` (allowance, quota without defaults, `apps_limits`, `program_account`, names), `proto::launch`, `shell-core` chains (step counts) | `a_launched_program_inherits_its_parents_limits`, `a_launched_program_may_not_make_a_job`, `a_fork_bomb_stops_at_the_allowance` reworked | s4e: an eight-deep spawn chain, 100 live descendants do not slow the shell, `meminfo`/`free` from the limit in force; uv5: `hog`, `bomb`, `ipchog` in `alice`'s quota session |
+| QDEF2 | `svc` accounts (no count, nesting, depth 16, chain bytes, limiting-ancestor walk and reap by account in step counts, `Room` against a reference), `shell-core::program_limits` | `memfsd_takes_more_than_200_connections_from_one_client`, `a_server_out_of_memory_refuses_and_lives`, `ctest_hits_edquot_at_its_accounts_file_bytes`, `devd_queues_random_reads_past_the_backend_and_skips_the_gone` | none |
+| QDEF3 | `svc` directory (page and listener step counts), `proto::memd` book, `proto::procfs` pages, `mounts`, `proto::console`, `shell-core` parser, `ish` line editor, `console` editor | `procd_lists_more_than_256_programs`, `a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c`, `memd_connection_classes_are_enforced` extended | s4e: a 20-stage pipeline ended by Ctrl-C, a 1000-byte line typed to `cat` |
 
 New shell steps stay under a few seconds each (the s4e budget, `TESTING.md` "Budgets").
 

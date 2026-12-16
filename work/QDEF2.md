@@ -8,7 +8,7 @@ complexity: H
 change_risk: M
 epic: quota-defaults
 blocked_by: [QDEF1]
-refs: [QDEF0, OD406, OD409, OD84, OD191, OD197, OD186, R-SPEC, S4-SPEC, INVARIANTS-H5, INVARIANTS-J7, T297]
+refs: [QDEF0, OD406, OD409, OD414, OD84, OD191, OD197, OD186, R-SPEC, S4-SPEC, INVARIANTS-H5, INVARIANTS-J7, T297]
 ---
 
 **What.** Service accounts (R-SPEC 3) keep their mechanism but lose their fixed figures:
@@ -109,10 +109,61 @@ infallible allocation. A server whose heap cannot grow aborts: the allocator ret
    - `Accounts::open` first charges `ACCOUNT_BYTES` to the **parent's** chain as held bytes (`charge_held`, all or nothing); `close` credits
      it.
    - A refusal is `Refuse::Quota`, the same wire answer as today's `MAX_ACCOUNTS`.
-   - Delete `MAX_ACCOUNTS` and the count check. Keep `count()` for the tests.
+   - Delete `MAX_ACCOUNTS` and the count check.
+   - **`count()` stops scanning.** Today it filters the whole `Vec` (`accounts.rs:115-117`) and `open` calls it on every open. Add
+     `live: usize` to `Accounts`: `new` sets it to 1 (the root), `open` adds 1, `close` subtracts 1, and `count()` returns it. Nothing in
+     `open` reads it; it stays for the tests and for a server's statistics.
    - A chain of accounts with no connections then costs its root 64 bytes an account, so it is bounded wherever any account above has a
-     held-bytes limit. With none anywhere, the server's memory bounds it (step 3).
-   - The charge walk is O(depth) in a userspace server. That is user work, not KW1's kernel bound, and R-SPEC's amendment states it.
+     held-bytes limit. With none anywhere, the server's memory bounds it (step 3), and the depth bound (step 2a) bounds every walk.
+2a. **Depth and the charge walk** (OD414, owner 2026-12-16: an account chain is at most 16 deep, the root being 1, as jobs are).
+   Today every `charge`/`credit` (`accounts.rs:223-261`), `would_admit_conn` (`:264`), `full_for_conn` (`:280`), `file_room` (`:162`) and
+   `is_within` (`:293`) walks the whole chain to the root, on every request (`charge_inflight`), every held reply and every `add_conn`.
+   Without `MAX_ACCOUNTS` a client could stack NONE accounts over op 8 without end and make every request it sends cost the
+   single-threaded server O(depth). Two fields on `Acct` bound it:
+   - **`depth: u8`.** The root is 1, and a child is its parent's plus one. `pub const MAX_ACCOUNT_DEPTH: u8 = 16`. `open` under a parent of
+     depth 16 is `Refuse::Quota` (`QUOTA` on the wire for op 8), checked before the `ACCOUNT_BYTES` charge and before `room`. Every
+     chain walk is therefore at most 16 steps.
+   - **`up: Option<AccountId>`, the nearest limiting ancestor.** An account is *limiting* when any field of its limits is finite (not
+     NONE); the root counts as limiting always, so every chain ends there. `open` sets `up = Some(parent)` if the parent is limiting,
+     else `parent.up`. Nothing else changes it: limits never change after `open`, and a parent outlives its children.
+   - **The charge walk is self, then `up`, then its `up`, and so on** (the account itself always, then only limiting accounts). `charge`,
+     `credit`, `would_admit_conn`, `full_for_conn` and the per-field `room` (step 1) all use it. `is_within` keeps the `parent` chain
+     (at most 16 steps).
+   - **What usage means changes for a NONE account.** Its counters hold only what was charged to it directly (its own connections,
+     holds, requests and records), not its descendants'; a limiting account's counters still include every account whose walk passes
+     through it, which is all its descendants. `close`'s test (no connections, no children, nothing held) is unchanged and still exact:
+     a descendant with usage implies `children != 0`. `usage()` and `stream_usage()` say so in their docs.
+   - **Normalisation at `open`.** A finite field **equal to** the least limit along the parent's chain (`room(parent, field)`, step 1: the
+     least limit, not limit less usage) is stored as none of its own: the child's usage never exceeds that ancestor's, so it could never
+     bind, and storing it as finite would make the account limiting for nothing. A field above it is `Invalid` (step 1).
+   - **Callers that read room.** `netd.rs:1329-1330` computes an account's stream room as `limits - stream_usage`; it calls the new
+     `stream_left(a)` (the least `limit - usage` along the walk: self, then `up`) instead.
+   - **What the depth means for programs.** In memfsd the shell mints a program's account under its starter's (`sh.rs:1479-1492`,
+     `mint_account`), and the launcher adds one NONE level under each namespace entry (`launcher.rs:51-66`). A program at spawn depth
+     `k` below the shell sits at account depth `k + 2` under the shell's own root, and a volume's at `k + 3` (the registry-forwarded
+     account of `fsd.rs:724-730` is one more level). So spawn chains about 13 deep are served; a deeper start's mint answers `QUOTA`,
+     and the shell reports "quota (memory filesystem: ...)" as for any refused mint. QDEF1's eight-deep chain is well inside it. QDEF1
+     says the same in its step 3.
+   - R-SPEC's amendment (OD414) states the 16 and the walk; this ticket edits no spec.
+2b. **Reaping closed connections walks only the full account's subtree.** Today `rt::service::Core::reap_closed` (`rt/src/service.rs:320-335`)
+   runs whenever an account on the chain is at its connection limit, and walks **every** connection of the server
+   (`conns.keys()` copies all of them) with an `is_within` chain walk on each. Without the 200-connection pools, any client could make
+   every refused open cost O(all connections): mint a 1-connection account with op 8, then keep opening.
+   - **Child links in `Accounts`.** Add `first_child`, `next_sibling` and `prev_sibling: Option<AccountId>` to `Acct` (an intrusive
+     doubly linked list of a parent's children). `open` pushes the new account at the head of its parent's list, and `close` unlinks it
+     in O(1). The `children: u32` count stays (what `close` tests).
+   - **`Accounts::subtree(top) -> Subtree`**: an iterator over `top` and every account below it, depth first, with an explicit stack of
+     at most `MAX_ACCOUNT_DEPTH` entries (a `[Option<AccountId>; 16]`, no allocation).
+   - **Connections by account in `ConnTable`.** Add `by_acct: BTreeSet<(AccountId, u64)>`, kept in step with `map` by `insert` and
+     `remove` (the same rule as `holds`, T192). Its nodes are part of `CONN_BYTES` (step 3), so `room` admits them.
+   - **`ConnTable::keys_within(&Accounts, top) -> Vec<u64>`**: for each account of `subtree(top)`, the keys in
+     `by_acct.range((a, 0)..=(a, u64::MAX))`. `reap_closed(top)` iterates that list instead of `conns.keys()` and drops the
+     `is_within` test.
+   - **What this costs.** `top` is full, so its subtree holds exactly `top`'s connection limit of connections, plus the accounts above
+     them (each living account has a connection or a child below it, or a charge such as a published name that the client paid for).
+     The walk is the full client's own state. When `top` is the root of a server with a finite pool (only `blkd` keeps one, step 4)
+     the walk is every connection, and there are four.
+   - Accounts and `ConnTable` are in `svc`, so both are host-tested (below).
 3. **`Room`: fallible admission.**
    - In `svc`, add `pub trait Room { fn room(&mut self, bytes: usize) -> bool; }`, and an `impl Room for Budget` (a byte budget) for the
      host tests.
@@ -137,9 +188,18 @@ infallible allocation. A server whose heap cannot grow aborts: the allocator ret
    - **`blkd` keeps its pool.** `inflight 1` is the driver's one request at a time, and `conns 4` its attach slots: a driver shape, not a
      client allowance.
    - **`memfsd`'s `file_bytes`** is `u32::MAX` (QDEF1 step 7); memfs's own `max_bytes` is IOL7's.
-   - **`devd`'s random reads.** `RANDOM_DEPTH` (`devd.rs:35`) stops being `POOL.conns`. The queue of pending random reads becomes a
-     `VecDeque` with no cap. Each entry is admitted through `room` and charged to the reader's account as held bytes: 16 bytes, plus the
-     reply when it is held.
+   - **`devd`'s random reads.** `RANDOM_DEPTH` (`devd.rs:35`) stops being `POOL.conns`. The outstanding requests to the random service
+     stay at the backend's fixed depth (`RANDOM_DEPTH = 128`, today's figure, now a constant of its own: what the random service's
+     channel holds); reads beyond it
+     wait in `Devd.waiting: VecDeque<Waiting>` with no cap, where `Waiting { fill: Fill, account: AccountId, bytes: u32 }`.
+     - A read that finds the backend full is admitted through `room`, charged to the reader's account as held bytes
+       (`WAITING_BYTES = 64` plus `len`, the bytes it will collect), and pushed at the back. A refusal answers the read `QUOTA`
+       (`NO_MEMORY` for `room`), as a full account does for a held reply.
+     - When the backend has room (`backend()`, after each reply), the front is popped. **A closed reader is skipped lazily**: if
+       `!core.has_conn(w.fill.key)` the entry's charge is credited to `w.account` and it is dropped. No close walks the queue.
+     - The charge keeps the reader's account alive after its connection closes (`close` refuses while `held != 0`, step 2a) until its
+       entry reaches the front. That delay is bounded by the queue ahead of it, which the random service drains.
+     - A live entry's charge is credited when its read is answered (`answer_read`), whether it went to the backend or failed.
    - **The servers' own sub-accounts** for forwarded opens (read 2026-12-15). These three all become `Limits::NONE`:
 
      | Where | What it is | Its limits today |
@@ -182,9 +242,24 @@ Host, in `svc/tests/program_accounts.rs` (the engineer runs it once, targeted):
 - `stream_bytes_are_a_64_bit_count`: under a root with `stream_bytes = 6 << 30`, `charge_stream` of `5 << 30` succeeds, and another
   `1 << 30` succeeds exactly to the limit; one byte more is `Quota`. `NONE.stream_bytes == u64::MAX`. Today the field is `u32`, so the test
   does not compile.
-- `a_chain_of_accounts_costs_its_root_held_bytes`: under a root with `held_bytes = 8192`, a chain of accounts, each made under the previous
-  one with the previous connection released, is refused at exactly `8192 / ACCOUNT_BYTES` (128 with 64-byte records). Today it goes on to
-  255.
+- `a_chain_of_accounts_costs_its_root_held_bytes`: under a root with `held_bytes = 8192`, accounts opened side by side under the root (no
+  nesting, so the depth bound does not interfere) are refused at exactly `8192 / ACCOUNT_BYTES` (128 with 64-byte records). Today they go
+  on to 255.
+- `accounts_nest_sixteen_deep_and_no_deeper`: a chain under the root reaches depth 16 (15 `open`s), and the 16th `open` is `Quota` and
+  changes nothing (usage, `count()`). Today it goes on to 255.
+- `the_charge_walk_visits_only_limiting_ancestors` (step counter): `Accounts` gains `pub fn steps(&self) -> u64`, a count of accounts
+  visited by every chain or subtree walk, always compiled (one add a visit). A `charge_inflight` on an account at depth 16 whose 14
+  ancestors below the root are all NONE visits 2 accounts; with all 15 finite, 16. Today both visit 16 and, with no depth bound, a
+  10,000-deep chain visits 10,000.
+- `a_none_account_counts_only_its_own_usage`: a NONE child of a 4-connection parent, with a NONE grandchild holding 2 connections: the
+  parent's usage is 2, the child's 0, and `close` of the child is `Invalid` until the grandchild is gone.
+- `count_is_kept_not_counted`: `count()` after 10,000 opens and 5,000 closes is 5,001, with `steps()` unchanged by the calls to
+  `count()`.
+- `reap_walks_only_the_full_accounts_subtree` (`svc/tests/conns.rs`, step counter): a 4-connection account at its limit with 4
+  connections, beside 10 and then 10,000 connections of other accounts: `keys_within(top)` returns its 4 keys, and `steps()` grows by
+  the same amount at both sizes. Today `reap_closed` visits every connection.
+- `child_links_survive_any_close_order`: open 50 children under one parent, close them in a random order (seeded), and after each close
+  `subtree(parent)` yields exactly the living ones; the reference is a plain list.
 
 Host, in `svc/tests/model.rs`:
 - Extend the random walk with a fake `Room` that refuses at random.
@@ -200,13 +275,18 @@ QEMU suite (server behaviour over the real runtime):
   200.
 - **`a_server_out_of_memory_refuses_and_lives`**:
   - Start memfsd in a job whose page limit is its baseline (read after start) plus 128 pages.
-  - Client A, in a NONE account, opens connections and then builds an account chain until a reply is `NO_MEMORY`. Assert `NO_MEMORY`, not
+  - Client A, in a NONE account, opens connections and then accounts side by side (each op 8 on a connection of its root account, so
+    the depth bound of step 2a is never reached) until a reply is `NO_MEMORY`. Assert `NO_MEMORY`, not
     `QUOTA`.
   - Client B then opens and reads `/bin/hello`, which shows memfsd alive.
   - After A closes everything, `job_settled` brings memfsd's job's pages back to the baseline.
   - Today A meets `QUOTA` at 200 connections and 256 accounts.
   - Mutation check by hand: `room` always says yes, so memfsd aborts and the test fails on client B.
 - **`ctest_hits_edquot_at_its_accounts_file_bytes`** (step 6).
+- **`devd_queues_random_reads_past_the_backend_and_skips_the_gone`**: 200 connections to `devd`'s `urandom` each send a 64-byte read
+  before any answer is read, so 72 wait in the queue; 20 of the waiting ones close before their turn. The 180 live reads are all answered
+  with 64 bytes, and once the queue is empty `devd`'s root usage (held bytes) is back to what it was before. Today the 129th connection is
+  `QUOTA` (the 128-connection pool) and reads past the backend's depth are `IO_ERROR`.
 - **`launcher_program_accounts_nest_under_the_account_they_were_made_from`**: its T297 half becomes "a forwarded connection in a
   16-connection account starts the program, and the program's 17th connection is `QUOTA`".
 - **`memfsd_quotas_and_connection_limit`**: its 200-connection half becomes "an explicit 50-connection account binds at 50".
@@ -218,7 +298,8 @@ QEMU suite (server behaviour over the real runtime):
 
   > A server keeps for a client only what it charged to the client's account chain as held bytes (held replies, request-id outcomes,
   > sub-account records, names, views, queued reads), and admits such state only when its heap can grow: otherwise `NO_MEMORY`, never an
-  > abort; an account limit of `u32::MAX` is none of its own and a finite one never exceeds its parent's.
+  > abort; an account limit of `u32::MAX` is none of its own and a finite one never exceeds its parent's; an account chain is at
+  > most 16 deep, the root being 1 (OD414).
 
   Its tests are the host and QEMU ones above.
 - `REQUEST-IDS.md`: unchanged. `MAX_IDS` stays: it is the protocols' window, and its entries are already charged.
@@ -235,5 +316,12 @@ QEMU suite (server behaviour over the real runtime):
 
 ## Review and gates
 
-**Fable**, in its own PR, with fresh context, against R-SPEC 3 and OD409, and against INVARIANTS H5, J7 and SV1. Accounts are the
-confinement of hostile clients. No kernel code, so no lock census. About 700 to 1000 lines.
+**Fable**, in its own PR, with fresh context, against R-SPEC 3, OD409 and OD414, and against INVARIANTS H5, J7 and SV1. Accounts are the
+confinement of hostile clients. No kernel code, so no lock census. About 1000 to 1300 lines (the depth, the limiting-ancestor walk, the
+child links and the connection index add about 300 with their tests).
+
+For the reviewer, one point to check in step 3: `Room`'s probe is `bytes + ADMISSION_SLACK` (about 66 KiB), a medium-class allocation in
+`heapcore`, while `CONN_BYTES` and `ACCOUNT_BYTES` are small-class allocations, so a probe that succeeds does not by itself prove the small
+class can take a new span. The ticket's "the heap keeps one freed run" describes the allocator before `heapcore`. Check that the probe's
+success implies the admitted records' allocation succeeds (for instance because a medium span and a small span come from the same mapped
+chunks), or that the engineer made the probe allocate in the class the records use as well.

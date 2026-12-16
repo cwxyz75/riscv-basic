@@ -121,3 +121,13 @@ Section 3, the paragraph "Proposed wire change". The sentence "Rights are unchan
      otherwise the request is `NO_MEMORY`, and the server never ends because of a client.
    - A charge walks the account's chain of ancestors. That is work in the server, bounded by the held bytes wherever an account above has a
      limit.
+
+## Amendment 2026-12-16: an account chain is at most 16 deep (OD414) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-16: "16 is fine, let's make that call"); an agent may not amend a spec without it.**
+
+1. **Section 4, decision (2), "accounts nest, a child's limits only shrink"**: an account chain is at most 16 accounts deep, the server's root
+   account being level 1, as the job tree is (SCHED-SMP-SPEC 3.11). An `Account` request whose new account would be the 17th level is refused
+   with `QUOTA` and changes nothing. A charge or a check walks only the accounts of the chain that have a limit of their own, so its cost is
+   bounded by the depth, never by the number of accounts.
+

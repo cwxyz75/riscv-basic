@@ -61,16 +61,26 @@ page) are mappings of their own the kernel places, bounded by memory alone; bloc
    `[HEAP_WINDOW_BASE, MAP_ARENA_BASE - RANGE)`; a fixed-address program takes `HEAP_WINDOW_BASE` (it replaces `HEAP_BASE`, which goes).
    `HEAP_LIMIT` goes (no user outside `rt/src/heap.rs`). `heapcore` takes the base from `Env::base` and the length from the constant;
    nothing else in it knows the window.
-3. **Bookkeeping per chunk.** With runs gone the range needs a bit per chunk slot, not per page: `SLOTS = RANGE / CHUNK` = 65,536.
-   `Central` stays a `static` (`.bss`, about 16 KiB, against 4 KiB today):
-   - `reserved: [u64; SLOTS / 64]`: the slot holds a chunk or is being mapped;
-   - `open: [u64; SLOTS / 64]`: a published chunk with at least one free page; cleared by `take_pages` when the chunk's mask reaches 0,
-     set again by `free_pages`;
-   - one summary level each, `[u64; SLOTS / 4096]`: bit `w` set while word `w` is not all ones (`reserved`) or not zero (`open`), so
-     `reserve_chunk` and `take_pages` find a candidate in at most 16 + 64 word reads, not a scan of 1,024 words.
-   `take_pages` keeps its hint and its first fit within a chunk; an open chunk with no run of `n` is skipped, as today. `spare_chunk`
-   stays. Everything is under the existing central lock (`rt::sync::Mutex`, never across a system call); no new lock and no lock-free
-   reader; the summary words are written only under it. The `ThreadCache` path is untouched.
+3. **Bookkeeping per chunk, by longest free run** (scan review 2026-12-16: a chunk that has free pages but no run of `n` must never be
+   visited). With runs gone the range needs bits per chunk slot, not per page: `SLOTS = RANGE / CHUNK` = 65,536. `Central` stays a
+   `static` (`.bss`, about 52 KiB, against 4 KiB today):
+   - `reserved: [u64; SLOTS / 64]` with a summary `[u64; SLOTS / 4096]` (bit `w`: word `w` is not all ones): the slot holds a chunk or is
+     being mapped. `reserve_chunk` finds a free slot in at most 16 + 64 word reads.
+   - `fits: [[u64; SLOTS / 64]; RUN_CLASSES]`, `RUN_CLASSES = 6`, each with its summary `[u64; SLOTS / 4096]` (bit `w`: word `w` is not
+     zero): bit `s` of `fits[b]` is set while published chunk `s` has a free run of at least `2^b` pages (b = 0..5: 1, 2, 4, 8, 16, 32
+     pages; the largest page run asked of a chunk is `MEDIUM_MAX / PAGE` = 32, a span at most 8). `fits[0]` is the old "open".
+   - New `fn longest_run(mask: u64) -> u32` (pure: the length of the longest run of set bits, by `m &= m >> 1` until zero, at most 63
+     steps on one word) and `fn set_fits(&mut self, slot, mask)`: computes `longest_run`, then sets bit `slot` in `fits[b]` for every
+     `2^b <= longest` and clears it in the others, keeping each summary word in step (set when a word becomes non-zero, cleared when it
+     becomes zero). `publish_chunk`, `take_pages` and `free_pages` call it after they write the chunk's mask; a chunk taken out
+     (`free_pages` returning it) clears all six bits.
+   - `take_pages(n)`: `b = ceil_log2(n)`; find the first set bit of `fits[b]` at or after the hint (the summary word from the hint's
+     summary bit on, then wrapping once: at most 16 + 64 word reads), read that chunk's mask once and take the **first fit** of `n` in it
+     (it exists: the chunk's longest run is at least `2^b >= n`). An empty `fits[b]` is `None` at once and `with_room` maps a new chunk;
+     no chunk without a run of `n` is ever read. The hint stays (the slot that served last).
+   `spare_chunk` stays. Everything is under the existing central lock (`rt::sync::Mutex`, never across a system call); no new lock and no
+   lock-free reader; the bitmaps and summaries are written only under it and charged as `.bss` of the program's image. The `ThreadCache`
+   path is untouched.
 4. **A slot someone else holds.** A program may `MAP_FIXED` inside the window. `Env::map` returns the status instead of a bool. In
    `with_room` (`heapcore/src/lib.rs:571-582`) a chunk map refused with INVALID_ARGS (an overlap) marks the slot reserved for good (never
    released) and tries the next slot, once per allocation call; a second refusal in the same call is a null return. QUOTA or NO_MEMORY is
@@ -95,6 +105,12 @@ page) are mappings of their own the kernel places, bounded by memory alone; bloc
    - `a_foreign_mapping_in_the_window_is_stepped_over`: the `Sim` refuses (overlap) the first chunk slot asked for: the allocation
      succeeds at another slot; a second refusal in the same call is a null return.
    - `kind(isize::MAX as usize + 1, 8) == None`, `kind(RANGE + 1, 8) == Some(Large(_))`.
+   - `a_fragmented_heap_reads_one_chunk_per_run` (step count, at two sizes): the `Sim` counts reads of chunk-base words (the masks).
+     Fragment `K` chunks so each keeps only 16-page free runs (allocate 64 KiB blocks, free every other one), then make 1,000
+     allocations of 128 KiB: at most 1 mask read per allocation, for `K` = 200 and for `K` = 2,000 (the counts equal). As first planned
+     (skip an open chunk with no run) it reads about `K` per allocation; today, the same.
+   - `longest_run` against a bit-by-bit reference on 100,000 seeded random masks, and `fits` checked against a recomputation from every
+     chunk's mask after each step of the model's random schedule (a model invariant).
    - The model's invariants (no overlap, alignment, no write into a live block, the lock never held across `map`, `unmap`,
      `map_anywhere`) cover the new paths; `heapcore/tests/schedules.rs` (shuttle) adds the large path's map and unmap windows.
 2. QEMU, suite (`init/src/bin/suite.rs`, the kernel shard, so the 4 GiB boot `make os-ktest-big` runs it too):
@@ -120,4 +136,5 @@ fail.
 
 ## Review and gates
 
-Default review. No lock census (no kernel locking). About 1,000 to 1,400 lines (heapcore ~450, its tests ~350, rt ~150, the rest small).
+Default review. No lock census (no kernel locking). About 1,100 to 1,500 lines (heapcore ~520, its tests ~400, rt ~150, the rest small).
+May share one feature PR with LLIM5 (`mapcore` and libc's `mmap` calls: no files in common with this one).

@@ -94,6 +94,21 @@ nroles (role u32, handle_index u32) pairs
   charged to the program's own job (freed when the shell closes its handle). `limits.h` `ARG_MAX` 2097152, and `sysconf(_SC_ARG_MAX)` (0)
   answers 2,097,152 (Linux answers RLIMIT_STACK / 4; `#define _SC_ARG_MAX 0` is already in `unistd.h:82`); the `args.c` acceptance
   prints `sysconf(_SC_ARG_MAX) >= 2097152` (true on the Linux host too). Until LLIM3 it stays EINVAL.
+- **libc's environment is one growable array edited in place** (scan review 2026-12-16: `setenv`, `putenv` and `unsetenv`,
+  `libc/src/compat.rs:1745-1820`, copy `environ` into a new `Vec` and leak it as a fresh array on **every** call: O(n) time and O(n)
+  bytes leaked per call, unbounded once the environment has no count). New in `compat.rs`: `static ENV: Mutex<EnvArray>`, `struct
+  EnvArray { v: Vec<*mut c_char> }`, always NUL-terminated (`v.last()` is null), owned by libc. `run_main` builds it from the startup's
+  environment and points `environ` at `v.as_ptr()`. Each of `setenv`, `putenv`, `unsetenv` and `clearenv`, under `ENV`:
+  1. **adopt** if the program assigned `environ` itself (`environ != v.as_ptr()`): copy its entries into a fresh `v` once (the program's
+     array is the program's; not freed);
+  2. find the name (linear: below) and **replace in place**, or **insert before the terminator** (`try_reserve(1)` first; refused:
+     ENOMEM and nothing changes; a growth reallocates `v`, the old buffer is freed by `Vec`), or **remove** (`v.remove(i)`, order kept as
+     glibc);
+  3. set `environ = v.as_mut_ptr()`.
+  Strings made by `setenv` stay leaked (a `getenv` result must stay valid: glibc's choice); arrays are never leaked. `getenv` stays a
+  linear walk of `environ` with no lock (POSIX lets a program edit `environ` directly, so no index could be trusted; glibc, musl and the
+  BSDs are linear; the length is bounded by ARG_MAX and lookups are a start-up matter): kept, checked. Memory: `v` on the process's
+  heap, one pointer a variable.
 - **The shell** (`init/src/bin/sh.rs`): reads requests with `MAX_MSG_BYTES` and up to 4 handles; reads the strings VMO (`vmo_read`, at
   most `BLOCK_MAX`) and closes it; `start_with` builds the `Startup` and calls `pack` with the new program's job, forwarding the VMO to
   the launcher with the stdio handles. A command ish starts directly is held to the same ARG_MAX and ARG_STRLEN_MAX and refused with
@@ -123,7 +138,14 @@ queue goes). No kernel change.
 3. QEMU, shell test (`scripts/s4e_shell_test.py`): ish sets 40 environment variables (its `$env` binding, SHELL-SPEC) and runs
    `busybox env | busybox wc -l`: at least 40 (fails today: the startup's 16); and `busybox sh -c` doubles a word to 200,000 bytes and runs
    `/bin/echo "$x" | busybox wc -c`: `200001` (libc, the spawn protocol and the shell with a VMO).
-4. Mutation checks (PR description): leave the strings handle open after reading: the suite's handle count around 100 runs of `hello args`
+4. QEMU, C, `args.c` (the environment does not leak, at two sizes): a mode `env` run in a memory ceiling of 64 MiB (on the OS the suite
+   starts it in a job of its own with page limit 64 MiB, as LLIM1's `hog` case; on the Linux host it sets `RLIMIT_AS` to 64 MiB above
+   its start-up size itself). With `E` = 1,000 and then `E` = 10,000 variables (`setenv` of `V0..VE`): 100,000 `setenv` calls that
+   overwrite `V0` with a 16-byte value, 1,000 that add new names, then `unsetenv` of every name: every call returns 0, `getenv` answers
+   each last value, and the child exits 0: "env 1000 ok", "env 10000 ok". Fails today at both sizes (each call leaks an `8 × E`-byte
+   array: about 800 MB and 8 GB; the child dies when the job refuses). Plus `environ` replaced by the program with its own 3-entry
+   array, then `setenv`: the new value is found and the program's array is unchanged.
+5. Mutation checks (PR description): leave the strings handle open after reading: the suite's handle count around 100 runs of `hello args`
    grows; drop the duplicate-handle check on `strings_handle`: the golden case fails.
 
 ## Tests and docs to update in the same PR
@@ -136,4 +158,4 @@ S4-SPEC 5 and 6 were amended by the planning PR (OD408).
 
 **Fable review** (the startup message is the hand-over of every program's authority: handle validation, the launcher's accounting, HD4's
 debug handle); its own feature PR. No lock census (userland). About 1,600 to 2,000 lines (proto ~500, its tests ~500, rt ~200, launcher,
-sh, suite and libc ~400, the C test and transcript ~300).
+sh, suite and libc ~480, the C test and transcript ~340).

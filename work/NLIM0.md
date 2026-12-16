@@ -41,10 +41,10 @@ from the kernel and may start at once.** NLIM3 and NLIM4 follow NLIM2, in either
 
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
-| 1 | NLIM1 | Window scaling, growable buffers, autotuning decisions, scalable out-of-order ranges (`netwire`, `nettcp`, `netcore`); the smoltcp peer | 900-1300 | **Fable** | none |
-| 2 | NLIM2 | netd's budget from RAM and its job; accounts in bytes; Linux buffer figures and growth grants; orphans and TIME-WAIT from RAM; libc `SO_*BUF` | 1000-1400 | **Fable** | NLIM1, KLIM9, QDEF2 |
-| 3 | NLIM3 | `SOMAXCONN` 4096 with an accept queue in netd; one posted accept per `accept`; `httpd` unbounded and port-driven | 800-1200 | **Fable** | NLIM2 |
-| 4 | NLIM4 | Neighbour table 1024 in maps, frame queues 1000 and a frame budget, `GetArp` 1024, DNS cache 4096 with TTLs | 500-700 | default | NLIM2 |
+| 1 | NLIM1 | Window scaling, growable buffers, autotuning decisions, scalable out-of-order ranges (`netwire`, `nettcp`, `netcore`); the smoltcp peer | 950-1350 | **Fable** | none |
+| 2 | NLIM2 | netd's budget from RAM and its job; accounts in bytes; Linux buffer figures and growth grants; orphans and TIME-WAIT from RAM; libc `SO_*BUF`; held sockets indexed | 1100-1500 | **Fable** | NLIM1, KLIM9, QDEF2 |
+| 3 | NLIM3 | `SOMAXCONN` 4096 with an accept queue in netd; one posted accept per `accept`; `httpd` unbounded and port-driven | 900-1300 | **Fable** | NLIM2 |
+| 4 | NLIM4 | Neighbour table 1024 in maps, frame queues 1000 and a frame budget, `GetArp` 1024, DNS cache 4096 with TTLs; the TCP work loop's room check | 700-900 | default | NLIM2 |
 
 None touches kernel locking: no lock census.
 
@@ -54,7 +54,7 @@ None touches kernel locking: no lock census.
 |---|---|---|---|
 | NLIM1 | `netwire` option tests, `nettcp/tests/wscale.rs` and `autotune.rs`, the range model, `a_big_window_fills_a_long_fat_link`, `netcore/tests/smoltcp_peer.rs` | none (slirp negotiates no scaling: S9-SPEC 3.2) | none |
 | NLIM2 | `proto/tests/net_accounts.rs` history model, `netcore` orphan and TIME-WAIT tests | `net_stream_buffers_grow_and_come_back`, the rewritten quota tests, `ctest sockets` | none |
-| NLIM3 | `netcore` backlog and admission tests | `ctest sockets` backlog, `net_httpd_for_the_host` (32 at once, idle CPU) | none |
+| NLIM3 | `netcore` backlog and admission tests, `http1` deadline index | `ctest sockets` backlog, `net_httpd_for_the_host` (32 at once, idle CPU) | none |
 | NLIM4 | `netcore` scripted and simulation, `proto` `GetArp`, `dns` cache | none | none |
 
 Engineers' CI only builds (OD405): each ticket's acceptance host test is run once by its engineer, targeted; host tests and model

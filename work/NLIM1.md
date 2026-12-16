@@ -56,12 +56,20 @@ refs: [NLIM0, OD411, OD406, OD103, S9-SPEC, T86, Q-SMOLTCP]
    - `Conn::buffer_want() -> Option<(usize, usize)>` reports a want above the current sizes; `Conn::grow(snd, rcv)` applies a grant (and
      resizes); a want that was not granted is reported again only after it rises further. A locked direction never wants.
 8. **Out-of-order ranges.** Ranges become a `BTreeMap<u64, u64>` of absolute stream offsets (bytes since `IRS + 1`, a `u64` the connection
-   keeps), so advancing `RCV.NXT` rewrites nothing and an insert costs `O(log n + ranges merged)`. The bound is derived from the buffer:
+   keeps), so advancing `RCV.NXT` rewrites nothing. **An insert visits only the ranges it touches; today's walk from the first range
+   (`reasm.rs:80-91`) and its clone, sort and merge of the whole list (`:100-112`) are deleted.** For a segment `[s, e)` (absolute):
+   (a) the predecessor `range(..=s).next_back()`, if its end is `>= s`, is the first touched range; (b) then `range(s..=e)` in order, the
+   ranges that start inside or at the end of the segment; nothing else is read. From those alone come the new parts (the gaps between the
+   touched ranges inside `[s, e)`, where the bytes are written: first copy still wins) and the change in range count, `1 - touched` (a
+   segment touching nothing adds one range; touching k merges them into one). That count is checked against the bound **before** any byte is
+   written. The merge removes the touched keys and inserts one `(min start, max end)`. When the merged range starts at `RCV.NXT` it is taken
+   by `pop_first` and joins the ready bytes. So an insert costs `O(log n + touched)`. The bound is derived from the buffer:
    `max_ranges(cap) = max(8, cap / 1024)` (128 KiB: 128; 6 MiB: 6144; bookkeeping under 2% of R: the analogue of Linux charging each
-   out-of-order sk_buff's truesize to `sk_rcvbuf`). When a segment needs a range past the bound, the **farthest** range is dropped if the
-   new segment starts nearer `RCV.NXT` (Linux's `tcp_prune_ofo_queue` prunes from the far end), otherwise the segment is dropped; counted
-   `ooo_pruned` and `ooo_dropped`. First copy still wins. `MAX_RANGES` is deleted; `Reasm::ooo_ranges()` returns a `Vec` of relative pairs
-   for the tests.
+   out-of-order sk_buff's truesize to `sk_rcvbuf`). When a segment needs a range past the bound, the **farthest** range, the map's
+   `last_key_value()` (`O(log n)`, never a search), is dropped if the new segment starts nearer `RCV.NXT` (Linux's `tcp_prune_ofo_queue`
+   prunes from the far end), otherwise the segment is dropped; counted `ooo_pruned` and `ooo_dropped`. `Reasm` counts the ranges each insert
+   reads in `ranges_visited: u64` (a `#[doc(hidden)]` getter, like `tcp_visits`). `MAX_RANGES` is deleted; `Reasm::ooo_ranges()` returns a
+   `Vec` of relative pairs for the tests.
 9. **`netcore`.** `TcpConfig` passes through. `ConnInfo` gains `snd_wscale`, `rcv_wscale`, `snd_buf`, `rcv_buf`. Counters `tcp_wscale_on`
    (connections that negotiated scaling), `tcp_wscale_clamped`, `tcp_ooo_pruned`. A want queue like `work`: `take_tcp_buffer_wants() ->
    Vec<(ConnId, usize, usize)>` (connections whose `buffer_want` rose since the last call, each once) and `tcp_grow(id, snd, rcv)`.
@@ -83,6 +91,10 @@ refs: [NLIM0, OD411, OD406, OD103, S9-SPEC, T86, Q-SMOLTCP]
 - `nettcp/tests/buffers.rs`: the model (`Model::ranges`) uses `max_ranges(cap)` and the far-end pruning; `a_nearer_segment_displaces_the_farthest_range`;
   `ranges_survive_growth` (grow R with ranges present: the byte map is unchanged). `a_ninth_out_of_order_range_is_dropped` becomes
   `a_range_past_the_bound_is_dropped` (the 129th at 128 KiB, farther than all others).
+  `an_insert_reads_only_the_ranges_it_touches` (step count at two sizes): R of 6 MiB with 60 and then 6,000 disjoint ranges; 1,000
+  one-byte segments each into a gap between two ranges, then 1,000 that bridge two neighbours: `ranges_visited` grows by at most 3 per
+  insert at both sizes (the same total at 60 and at 6,000); and a segment past the bound reads the farthest range once. Fails today: no
+  counter, and the walk reads every range.
 - `nettcp/tests/autotune.rs` (new): a reader that drains at once over a 50 ms RTT makes `buffer_want` rise to at least twice the bytes
   delivered per RTT, capped at `rcv_buf_max`; a reader that never reads makes no want; a locked buffer never wants; the send want follows
   `2 * cwnd` while cwnd-limited.
@@ -100,4 +112,4 @@ TEST-TOOLS.md: a row for `netcore/tests/smoltcp_peer.rs` (tier 0, `make test`, t
 struck (its note says so).
 
 **Review and gates.** **Fable** (remote input, NET16/NET17, a new option on the wire); its own feature PR. No kernel locking: no census.
-About 1,100 lines, half of them tests.
+About 1,150 lines, half of them tests.

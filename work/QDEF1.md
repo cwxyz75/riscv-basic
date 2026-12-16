@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: quota-defaults
 blocked_by: [LLIM1]
-refs: [QDEF0, IOL7, OD406, OD409, OD247, OD118, OD213, OD92, S4-SPEC, SCHED-SMP-SPEC, USER-VIEW-SPEC, T328, T136, T131, T15]
+refs: [QDEF0, IOL7, OD406, OD409, OD414, OD247, OD118, OD213, OD92, S4-SPEC, SCHED-SMP-SPEC, USER-VIEW-SPEC, T328, T136, T131, T15]
 ---
 
 **What.** A program's job, the session job, `memfsd`'s job and the root services' job set no limit of their own (OD406, OD409).
@@ -125,8 +125,38 @@ limits (`memfs::Limits`: nodes, bytes, file size, names) and its owner table are
    - The grant is withheld only when the session turned it off or the allowance is `Some(1)` (OD247's "1 keeps a program from starting
      another").
    - Keep `Broker.depth` only if something reads it (`grep -n "\.depth" init/src/bin/sh.rs`); otherwise delete it.
-   - What bounds a chain: every start is a process in `apps`, so the profile quota or the kernel's process backstop bounds it (Linux:
-     `RLIMIT_NPROC`, `pid_max`). The shell's per-descendant record is the shell's own memory.
+   - What bounds a chain: every start is a process in `apps`, so the profile quota or the kernel's process backstop bounds how many
+     (Linux: `RLIMIT_NPROC`, `pid_max`). How deep is bounded by the file servers' account depth (OD414, 16 with the root as 1; QDEF2
+     step 2a): a program's memfs account is minted under its starter's, so a start about 13 deep below the shell is refused `QUOTA` by
+     the mint and reported "quota (memory filesystem: ...)" like any refused mint. The eight-deep check below is well inside it. The
+     shell's per-descendant record is the shell's own memory.
+   - **No walk of every descendant per wakeup.** Today each `serve_wait` (`sh.rs:996-1008`, at most 20 ms apart while a job runs)
+     makes a new port and binds every broker channel, signal channel, descendant and pump to it (`bind_served`, `:975-993`), and `serve`
+     (`:953-969`) then polls every broker twice (`service_signal_notes` `:574`, `service_brokers` `:915-950`), every descendant
+     (`reap_desc` `:893-902`) and, for each process, every descendant again for its root. Brokers are a `Vec` searched by pid
+     (`drop_broker` `:868`, the signal target `:1104-1109`, `sigint_foreground` `:481`, `register_foreground` `:556`, `hangup_foreground`
+     `:543`), and each spawn does `brokers.remove(i)`/`insert(i, ..)` (`:1201`, `:1213`). With 32 live a chain that was small; without
+     the cap it is O(descendants) system calls a wakeup and quadratic for `xargs -P` or `make -j`. Replace it:
+     - **One port for the shell's life** (`Shell.port`, made in `main` beside the other handles). Each object is bound once, when it is
+       made, under a stable key: `KEY_BROKER | pid` for a spawn channel (READABLE, PEER_CLOSED), `KEY_SIG | pid` for a signal channel
+       (READABLE), `KEY_DESC | pid` for a descendant (TERMINATED), `KEY_PUMP | n` for a pump, where the tags are the top bits of the key
+       and `pid`/`n` the low 32. The binds are in `attach_broker`, the `desc` insert (`:1243`) and pump creation; the unbinds in
+       `drop_broker`, `forget_desc` and pump removal. `bind_served` is deleted.
+     - **`serve_wait(h, mask)`** binds `h` under `KEY_WAIT` (one-shot), waits on `Shell.port` with the same 20 ms deadline, unbinds `h`,
+       and hands each returned packet to `dispatch(key, observed)`: a broker key serves that broker (`serve_broker(pid)`, the body of
+       today's loop for one broker, still at most four requests); a signal key reads that broker's notes; a descendant key with
+       TERMINATED runs `forget_desc(pid)`, and, if the pid is a root, `end_chain(pid)`; a pump key services that pump. `serve()` keeps
+       only the work that has no object to wait on (none today; delete it if empty). A packet left over from a closed object (a key no
+       table has) is ignored.
+     - **`brokers: BTreeMap<u32, Broker>`** keyed by pid. `answer_spawn`/`serve_spawn` take the asker's pid, not an index; where the
+       broker must be lent to `start_with` it is `remove`d by key and reinserted by key. `sigint_foreground`, `register_foreground` and
+       `hangup_foreground` iterate `fg_pids` and look each one up (`brokers.get(&pid)`, and for hangup `brokers.get(&root)` too).
+     - **`desc_by_root: BTreeMap<u32, BTreeSet<u32>>`** beside `desc`, kept by the `desc` insert and `forget_desc`. `end_chain(root)`
+       takes `desc_by_root.remove(&root)`; the "dead root" test in `serve` becomes the TERMINATED packet of the root's own process
+       (`KEY_DESC` for a descendant root, and the shell's existing wait for a process the shell started), checked with
+       `desc_by_root.contains_key`.
+     - These tables move into a pure `shell_core::chains::Chains` (brokers keyed by pid with a generic payload, `desc` and
+       `desc_by_root`), so they are host-tested; `sh.rs` keeps the handles and system calls.
 4. **The profile.**
    - Quota and grant fields:
      - `Quota { memory_mib: Option<u64>, processes: Option<u64> }`, with the `Default` impl deleted: a missing key is no limit.
@@ -200,6 +230,13 @@ Host, `profile/tests/profile.rs` (the engineer runs it once, targeted):
   - memory 32 (with or without processes) gives held 4 MiB, file bytes 32 MiB, the rest none.
 - A 40-byte program name is valid, and a 33-byte user name is not. The 251-byte volume name is QDEF3's test.
 
+Host, `shell-core` (`shell-core/tests/chains.rs`; written first, it does not compile today):
+- `chains_find_and_forget_in_constant_steps`: `Chains` gains `pub fn steps(&self) -> u64`, a count of entries visited, always compiled.
+  With 10 and then 5,000 descendants spread over 5 roots, looking up a broker by pid, forgetting one descendant and ending one root's
+  chain of 3 each add the same number of steps at both sizes (the map's own work is not counted; a scan would be).
+- `end_chain_takes_exactly_the_roots_descendants`: against a plain-list reference, random inserts and forgets (seeded), then
+  `end_chain(r)` returns exactly the descendants whose root is `r`, and none remain in `desc_by_root`.
+
 QEMU suite (behaviour that needs the kernel's job). Add `start_launcher_with_jobs_limited(processes, threads, pages)`, a variant of
 `start_launcher_with_jobs` (`suite.rs:27129`) whose `programs` job has those limits. Then:
 - **`a_launched_program_inherits_its_parents_limits`:**
@@ -229,6 +266,12 @@ QEMU shell tests:
   - Delete the `bomb`, `hog` and `ipchog` steps (`:348-391`); they moved.
   - Replace "four deep" (`:829-833`) with `busybox env` eight times then `busybox echo eight`, which prints `eight`. Today it fails at depth
     five with ENOSYS.
+  - **Many descendants do not slow the shell.** Add `ctest spawnmany N SECS` (`libc/tests/c/`, beside the fork bomb): it
+    `posix_spawn`s `N` copies of `busybox sleep SECS`, prints `spawned N`, and waits for them. The step runs `ctest spawnmany 100 30 &`,
+    waits for `spawned 100`, times `busybox true` ten times at the prompt and asserts the slowest is under 1 s, then `kill %1` and asserts
+    that `ps` shows none of the 100 within 3 s (the chain ends with its root). 100 stays under the 256 MiB machine's process backstop.
+    Today the 33rd spawn is `QUOTA` (`SPAWN_LIVE`); without the cap and with today's polling, each of the shell's wakeups binds and polls
+    all 100.
   - The `free` and `meminfo` step (`:915-919`) now asserts that `MemTotal` equals `CommitLimit`, that both are between 131072 and 262144 kB
     on the 256 MiB machine, and that `free`'s first figure equals them. Today they are 196608 kB, the session job's own limit.
 
@@ -247,4 +290,5 @@ QEMU shell tests:
 
 ## Review and gates
 
-Default review. No kernel code, so no lock census. About 500 to 700 lines, half of it tests and the moved shell steps.
+Default review. No kernel code, so no lock census. About 800 to 1000 lines, half of it tests and the moved shell steps (the shell's port,
+its keyed tables and `shell_core::chains` add about 300).
