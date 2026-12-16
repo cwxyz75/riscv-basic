@@ -234,6 +234,99 @@ fn shell_pager_peer(spawn: u64, stdin: u64, stdout: u64) -> i32 {
     0
 }
 
+/// T377 `hello offload <strings|image>`: a request thread (`rt::offload::Task`) that waits for a pager nobody serves is cancelled, and its thread and stack
+/// go. The thread reads a pager's VMO as a server reads a client's strings (`strings`) or spawns from it as the launcher spawns from a client's image
+/// (`image`). It says `ready` once the pager has been asked (the thread is waiting), cancels when a byte comes on its input and says `cancelled`.
+fn offload_cancel(stdin: u64, stdout: u64, image: bool) -> i32 {
+    let pg = rt::sys::pager_create();
+    let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
+    let vmo = rt::sys::pager_create_vmo(pager, 7, 65536, 0).a1 as u64;
+    let task = rt::offload::Task::start(move |tok| {
+        if image {
+            let r = rt::spawn::ImageRef {
+                vmo,
+                offset: 0,
+                len: 65536,
+            };
+            i32::from(r.spawn_exact_cancel(&[], &[], 0, tok).is_ok())
+        } else {
+            let mut b = alloc::vec![0u8; 65536];
+            tok.read_all(vmo, 0, &mut b)
+        }
+    });
+    let Ok(task) = task else {
+        return 70;
+    };
+    let w = rt::sys::object_wait(
+        pch,
+        rt::abi::signals::READABLE,
+        rt::sys::clock_get() + 30_000,
+    );
+    if w.status != 0 {
+        return 71;
+    }
+    let _ = io::write_all(stdout, b"ready\n");
+    let mut c = [0u8; 1];
+    if !matches!(io::read(stdin, &mut c), Ok(1)) {
+        return 72;
+    }
+    task.cancel();
+    let _ = io::write_all(stdout, b"cancelled\n");
+    // (the parent reads the job's thread count now; the end of this input ends the program)
+    let _ = io::read(stdin, &mut c);
+    0
+}
+
+/// `hello shellpager gone`: asks the shell for a program whose strings are in a VMO of this program's own pager, waits until the shell has asked the pager,
+/// and closes the channel (the program leaves its request): the shell cancels the thread that waits and goes on.
+fn shell_pager_gone(spawn: u64, stdout: u64) -> i32 {
+    use rt::abi::rights::Rights;
+    let mut args: Vec<Vec<u8>> = alloc::vec![
+        b"hello".to_vec(),
+        b"args".to_vec(),
+        b"child".to_vec(),
+        b"t".to_vec()
+    ];
+    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
+    let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+    let Ok(proto::spawn::Encoded::Split { .. }) = proto::spawn::encode(2, b"hello", &refs, &[])
+    else {
+        return 83;
+    };
+    let pg = rt::sys::pager_create();
+    let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
+    let pv = rt::sys::pager_create_vmo(pager, 377, 65536, 0).a1 as u64;
+    let sent =
+        rt::sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0).a1
+            as u64;
+    let s = rt::sys::socket_create();
+    let o = rt::sys::socket_create();
+    if !send_spawn(
+        spawn,
+        2,
+        &refs,
+        [s.a1 as u64, o.a2 as u64, o.a2 as u64],
+        Some(sent),
+    ) {
+        return 85;
+    }
+    let w = rt::sys::object_wait(
+        pch,
+        rt::abi::signals::READABLE,
+        rt::sys::clock_get() + 60_000,
+    );
+    if w.status != 0 {
+        return 86;
+    }
+    rt::sys::handle_close(spawn);
+    let _ = io::write_all(
+        stdout,
+        b"left: the request was dropped while the shell waited for the pager\n",
+    );
+    let _ = (pager, pv);
+    0
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -293,13 +386,24 @@ pub fn app_main() -> i32 {
             91
         };
     }
-    // (T377) `hello shellpager [peer]`: see `shell_pager`
+    // (T377) `hello offload <strings|image>`: see `offload_cancel`
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"offload") {
+        return offload_cancel(
+            stdin,
+            stdout,
+            env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"image"),
+        );
+    }
+    // (T377) `hello shellpager [peer|gone]`: see `shell_pager`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"shellpager") {
         let Some(spawn) = env.handle(Role::ServiceSpawn) else {
             return 80;
         };
-        return if env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"peer") {
+        let mode = env.startup.args.get(2).map(|a| a.as_slice());
+        return if mode == Some(b"peer") {
             shell_pager_peer(spawn, stdin, stdout)
+        } else if mode == Some(b"gone") {
+            shell_pager_gone(spawn, stdout)
         } else {
             shell_pager(spawn, stdout)
         };
