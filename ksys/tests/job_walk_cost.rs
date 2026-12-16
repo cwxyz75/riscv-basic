@@ -113,7 +113,7 @@ fn the_job_topic_costs_the_same_over_ten_jobs_and_ten_thousand() {
 
 #[test]
 fn job_set_sched_syncs_the_jobs_below_and_no_others() {
-    // (the sequence of `kernel/src/user/jobcalls.rs::clamp_below`, repeated here: the kernel's own loop is checked by the census boot, not on the host)
+    // (the sequence of `kernel/src/user/jobcalls.rs::clamp_and_cap`, repeated here: the kernel's own loop is checked by the census boot, not on the host)
     let sched = SchedLimits {
         max_prio: 30,
         rt_budget: 1_000_000,
@@ -125,7 +125,7 @@ fn job_set_sched_syncs_the_jobs_below_and_no_others() {
         let leaf = ids[n - 1];
         let (c, _) = cost(&w.jobs, || {
             w.jobs.set_sched_own(leaf, sched).unwrap();
-            // (the kernel's clamp and mirror, `kernel/src/user/jobcalls.rs::clamp_below`: the job's own, then the walk of the jobs below it)
+            // (the kernel's clamp and mirror, `kernel/src/user/jobcalls.rs::clamp_and_cap`: the job's own, then the walk of the jobs below it)
             w.job_sched.sync_budget(&w.jobs, leaf);
             let mut walk = w.jobs.walk(leaf);
             while w
@@ -436,4 +436,153 @@ fn the_clamp_is_sliced_and_ends_as_the_unsliced_one_does() {
         "{lowered} jobs were above the new limit"
     );
     eprintln!("clamp: {steps} steps, worst {worst}");
+}
+
+/// T375: `job_set_sched`'s cap of the threads looks at the threads of the subtree and no other: a job of one process of one thread is lowered while 10 and then 10,000
+/// unrelated threads (of a process of another job) exist, and the count of threads looked at is 1 both times (the shard loop over the thread table looked at them all).
+#[test]
+fn the_cap_of_job_set_sched_looks_at_the_threads_of_the_subtree_only() {
+    let low = SchedLimits {
+        max_prio: 20,
+        rt_budget: 0,
+        cpu_weight: 1,
+    };
+    let mut seen = Vec::new();
+    for others in [FEW as u64, MANY as u64] {
+        let mut pw = common::procs::world(200);
+        let (mine, other) = (
+            pw.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap(),
+            pw.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap(),
+        );
+        for (pid, job, tids) in [(10u64, mine, 1u64), (11, other, others)] {
+            let p = common::procs::blank(&mut pw.mm, &pw.kernel, job);
+            for t in 0..tids {
+                p.lock().live_tids.try_insert(1000 * pid + t).unwrap();
+            }
+            ksys::put_process(&pw.us.shared.procs, pid, p);
+            pw.jobs.reserve_member(job).unwrap();
+            pw.jobs.add_member(job, pid);
+        }
+        pw.jobs.set_sched_own(mine, low).unwrap();
+        let mut looked = Vec::new();
+        ksys::job_cap_threads(
+            &pw.us.shared.procs,
+            &mut pw.jobs,
+            mine,
+            low,
+            JOB_WALK_BUDGET,
+            |t, max| {
+                looked.push((t, max));
+            },
+        );
+        assert_eq!(looked, vec![(10_000, 20)], "{others} unrelated threads");
+        seen.push(looked.len());
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// T375: the walk clamps a job before it gives that job's processes (a process's threads are never held to a figure its job does not have yet), and a process's threads
+/// come 16 at a time: 40 threads read as 16, 16 and 8, none twice, none missed, in a job below the target whose limit was above the new one.
+#[test]
+fn the_cap_clamps_a_job_first_and_reads_threads_in_batches_of_16() {
+    let low = SchedLimits {
+        max_prio: 20,
+        rt_budget: 0,
+        cpu_weight: 1,
+    };
+    let mut pw = common::procs::world(200);
+    let top = pw.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let below = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+    let p = common::procs::blank(&mut pw.mm, &pw.kernel, below);
+    for t in 1..=40 {
+        p.lock().live_tids.try_insert(t).unwrap();
+    }
+    ksys::put_process(&pw.us.shared.procs, 12, p);
+    pw.jobs.reserve_member(below).unwrap();
+    pw.jobs.add_member(below, 12);
+    assert!(pw.jobs.sched(below).unwrap().max_prio > 20);
+    pw.jobs.set_sched_own(top, low).unwrap();
+    let mut got = Vec::new();
+    ksys::job_cap_threads(
+        &pw.us.shared.procs,
+        &mut pw.jobs,
+        top,
+        low,
+        JOB_WALK_BUDGET,
+        |t, max| {
+            got.push((t, max));
+        },
+    );
+    assert_eq!(got, (1..=40).map(|t| (t, 20)).collect::<Vec<_>>());
+    assert_eq!(pw.jobs.sched(below).unwrap().max_prio, 20);
+    let p = pw.us.shared.procs.get(&12).unwrap();
+    let sizes: Vec<usize> = [0u64, 16, 32]
+        .iter()
+        .map(|&after| ksys::live_batch(p, after).1)
+        .collect();
+    assert_eq!(sizes, vec![16, 16, 8]);
+}
+
+/// T375: stepped by one or two jobs at a time (`More` between steps), the walk gives the same threads, each at its own job's maximum, as the walk in one step:
+/// a tree with siblings, jobs with no process, a process above a child job and a thread-less process; each job is clamped before its processes are given.
+#[test]
+fn the_cap_walk_is_the_same_in_steps_of_one_and_two_jobs() {
+    let low = SchedLimits {
+        max_prio: 20,
+        rt_budget: 0,
+        cpu_weight: 1,
+    };
+    let mut results = Vec::new();
+    for budget in [1usize, 2, usize::MAX] {
+        let mut pw = common::procs::world(200);
+        let top = pw.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let a = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+        let empty = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+        let a1 = pw.jobs.create(a, Limits::UNLIMITED).unwrap();
+        let b = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+        // (a lower maximum of its own in `b`: the cap uses each job's own)
+        pw.jobs
+            .set_sched_own(
+                b,
+                SchedLimits {
+                    max_prio: 15,
+                    ..low
+                },
+            )
+            .unwrap();
+        let _ = empty;
+        for (pid, job, tids) in [
+            (20u64, top, 3u64),
+            (21, a, 17),
+            (22, a1, 1),
+            (23, b, 2),
+            (24, b, 0),
+        ] {
+            let p = common::procs::blank(&mut pw.mm, &pw.kernel, job);
+            for t in 0..tids {
+                p.lock().live_tids.try_insert(100 * pid + t).unwrap();
+            }
+            ksys::put_process(&pw.us.shared.procs, pid, p);
+            pw.jobs.reserve_member(job).unwrap();
+            pw.jobs.add_member(job, pid);
+        }
+        pw.jobs.set_sched_own(top, low).unwrap();
+        let mut got = Vec::new();
+        ksys::job_cap_threads(
+            &pw.us.shared.procs,
+            &mut pw.jobs,
+            top,
+            low,
+            budget,
+            |t, m| got.push((t, m)),
+        );
+        got.sort();
+        results.push(got);
+    }
+    assert_eq!(results[0].len(), 3 + 17 + 1 + 2);
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+    assert!(results[0]
+        .iter()
+        .all(|&(t, m)| m == 20 || (t / 100 == 23 && m == 15)));
 }

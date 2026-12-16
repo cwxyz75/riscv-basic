@@ -64,7 +64,7 @@ fn take_start() -> (ksys::ThreadStart, Option<i32>) {
     .expect("a process lives while one of its threads does");
     // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
     thread::set_job(tid, thread::job_sched().tag(job.index()));
-    // A spawner that read the job's maximum before it was lowered, and published the thread after `cap_priorities` walked, has not been clamped:
+    // A spawner that read the job's maximum before it was lowered, and published the thread after `clamp_and_cap` walked, has not been clamped:
     // clamp it now (PR1; review of task 8; P28)
     cap_new_thread(tid, job);
     (ts, killed)

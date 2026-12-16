@@ -57,8 +57,8 @@ pub use walks::{copy_sync_all, MemCtx, VmoWalk, WalkEnd, WithMem};
 pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
-    job_kill_begin, job_kill_next, job_set_sched, job_set_sched_own, kill_target, stop_target,
-    thread_set_sched_target, thread_target, SchedTarget,
+    job_cap_threads, job_kill_begin, job_kill_next, job_set_sched, job_set_sched_own, kill_target,
+    live_batch, stop_target, thread_set_sched_target, thread_target, SchedTarget, CAP_BATCH,
 };
 #[cfg(feature = "host")]
 pub use part::HostParts;
