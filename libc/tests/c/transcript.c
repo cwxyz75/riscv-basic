@@ -791,6 +791,8 @@ int malloc_test(void);
 #define RUN_MALLOC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "malloc") == 0)
 int fdthreads_test(int argc, char **argv);
 #define RUN_FDTHREADS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdthreads") == 0)
+int limits_test(int argc, char **argv);
+#define RUN_LIMITS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "limits") == 0)
 int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
 int files_test(const char *dir);
@@ -834,6 +836,8 @@ static int malloc_test(void) { return 0; }
 static int fdthreads_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_FDTHREADS(argc, argv) 0
 #define RUN_MALLOC(argc, argv) 0
+static int limits_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_LIMITS(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
@@ -911,6 +915,7 @@ int main(int argc, char **argv) {
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
+    if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);

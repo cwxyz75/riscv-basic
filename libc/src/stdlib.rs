@@ -2,7 +2,9 @@
 
 use crate::errno;
 use alloc::alloc::{alloc, dealloc, realloc as rust_realloc, Layout};
+use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
+use rt::sync::Mutex;
 
 /// Every block carries, in the 16 bytes below the pointer handed out, the size asked for and the alignment (16 unless
 /// `posix_memalign` and its kin asked for more), so `free` and `realloc` need nothing else. The block itself is `rt`'s allocator's
@@ -314,32 +316,28 @@ pub extern "C" fn rand() -> c_int {
     }
 }
 
-static mut ATEXIT: [Option<extern "C" fn()>; 32] = [None; 32];
-static mut ATEXIT_N: usize = 0;
+/// The handlers, in registration order. Taken only to push or pop (never across a handler's call), so it is a leaf lock.
+static ATEXIT: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
 
+/// Register `f` to run at exit. No count (OD406): the list grows with memory, and a refusal (-1) is the allocator's.
 #[no_mangle]
 pub extern "C" fn atexit(f: extern "C" fn()) -> c_int {
-    // SAFETY: single-threaded registration table.
-    unsafe {
-        let n = ATEXIT_N;
-        if n >= 32 {
-            return -1;
-        }
-        ATEXIT[n] = Some(f);
-        ATEXIT_N = n + 1;
+    let mut list = ATEXIT.lock();
+    if list.try_reserve(1).is_err() {
+        return -1;
     }
+    list.push(f);
     0
 }
 
-/// Run the registered handlers, last registered first (each at most once).
+/// Run the registered handlers, last registered first (each at most once). One entry is popped under the lock and called
+/// with the lock released, so a handler may register another, which runs next (as glibc's).
 pub fn run_atexit() {
-    // SAFETY: as in `atexit`.
-    unsafe {
-        while ATEXIT_N > 0 {
-            ATEXIT_N -= 1;
-            if let Some(f) = ATEXIT[ATEXIT_N].take() {
-                f();
-            }
+    loop {
+        let f = ATEXIT.lock().pop();
+        match f {
+            Some(f) => f(),
+            None => break,
         }
     }
 }

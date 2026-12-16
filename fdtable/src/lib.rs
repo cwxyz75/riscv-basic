@@ -219,6 +219,125 @@ pub fn claim<S: 'static>(
     None
 }
 
+/// Small integer ids with no count (OD406, OD408): the C library's thread keys. `take` gives the lowest freed id, or the next one
+/// above every id ever given; `give` takes one back. Both are O(log freed): the freed ids are a binary min-heap, and `live` says
+/// which ids are in use (a second `give` of an id is refused). Everything that can fail to allocate is reserved before anything
+/// changes, so `take` refuses with nothing done and `give` cannot fail.
+pub struct Ids {
+    next: u32,
+    /// A binary min-heap of the ids given back.
+    freed: Vec<u32>,
+    live: Vec<bool>,
+    steps: u64,
+}
+
+impl Ids {
+    pub const fn new() -> Ids {
+        Ids {
+            next: 0,
+            freed: Vec::new(),
+            live: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    /// The heap levels visited by all the `take`s and `give`s so far (a step-count test's meter).
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// One past the highest id ever given.
+    pub fn issued(&self) -> u32 {
+        self.next
+    }
+
+    /// Whether `id` is in use.
+    pub fn is_live(&self, id: u32) -> bool {
+        self.live.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// An id: the lowest one given back, else a new one. `None`: memory (nothing changed) or the ids ran out.
+    pub fn take(&mut self) -> Option<u32> {
+        // room for `give` to push every id there will be, so it never fails
+        let total = (self.next as usize).checked_add(1)?;
+        if total > u32::MAX as usize {
+            return None;
+        }
+        if self.freed.capacity() < total
+            && self.freed.try_reserve(total - self.freed.len()).is_err()
+        {
+            return None;
+        }
+        if self.live.len() < total && self.live.try_reserve(total - self.live.len()).is_err() {
+            return None;
+        }
+        let id = if self.freed.is_empty() {
+            let id = self.next;
+            self.next += 1;
+            self.live.push(true);
+            return Some(id);
+        } else {
+            self.pop_min()
+        };
+        self.live[id as usize] = true;
+        Some(id)
+    }
+
+    /// Take `id` back. `false` when it is not in use (nothing changed).
+    pub fn give(&mut self, id: u32) -> bool {
+        match self.live.get_mut(id as usize) {
+            Some(l) if *l => *l = false,
+            _ => return false,
+        }
+        // capacity was reserved by `take`: this does not allocate
+        self.freed.push(id);
+        let mut i = self.freed.len() - 1;
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if self.freed[parent] <= self.freed[i] {
+                break;
+            }
+            self.freed.swap(parent, i);
+            i = parent;
+            self.steps += 1;
+        }
+        true
+    }
+
+    fn pop_min(&mut self) -> u32 {
+        let top = self.freed[0];
+        let last = self.freed.pop().unwrap();
+        let n = self.freed.len();
+        if n > 0 {
+            self.freed[0] = last;
+            let mut i = 0;
+            loop {
+                let (l, r) = (2 * i + 1, 2 * i + 2);
+                let mut m = i;
+                if l < n && self.freed[l] < self.freed[m] {
+                    m = l;
+                }
+                if r < n && self.freed[r] < self.freed[m] {
+                    m = r;
+                }
+                if m == i {
+                    break;
+                }
+                self.freed.swap(i, m);
+                i = m;
+                self.steps += 1;
+            }
+        }
+        top
+    }
+}
+
+impl Default for Ids {
+    fn default() -> Ids {
+        Ids::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Table;
