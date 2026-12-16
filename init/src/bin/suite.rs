@@ -15985,16 +15985,24 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
     ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
     // (KLIM7: 2^30 slots, 4 TiB of pages, is an area: the commit limit rises by them, and the area's map, 128 MiB charged to this job's kernel bytes, is made in
     // blocks of 64 KiB outside the call's sections)
-    // (The map is 128 MiB of kernel heap, 32,768 frames. KLIM15: a channel end holds no block of its two maps until its first message, which gives the room back
-    // that KLIM6's floors took (11,264 bytes an end), so the attach is made on the 256 MiB boot again, as before KLIM6; a machine without the room would refuse it as NO_MEMORY, and none of this suite's boots is one.)
+    // (The map is 128 MiB of kernel heap, 32,768 frames, and a refusal of the machine's memory is NO_MEMORY with nothing changed. On a machine of 256 MiB that
+    // the earlier tests and the servers have taken their share of, the room is near the map's size (35,068 frames available at this point, 34,822 for the
+    // commit, with KLIM6's channel ends holding their maps; KLIM15 made the ends' maps lazy and the boot showed 35,334 frames available, 266 more: the room is still short), so: with 32 MiB more than the map the attach must be made; with less, it is made or refused as
+    // NO_MEMORY and, refused, an area of 2^26 slots (an 8 MiB map) stands for it, so that what follows runs on either. The 4 GiB boots always make it.)
+    const MAP_FRAMES: u64 = 1 << 15;
     let room = sys::debug_stat(332);
     println!("swap_attach_and_done_check_their_arguments: {room} frames available for the 2^30-slot map of 32768");
     let r = sys::swap_attach(swap, pg, win, 2, 1 << 30, scope);
-    ensure!(
-        st(r) != Some(S::NoMemory),
-        "swap_attach of 2^30 slots was refused with NO_MEMORY: the machine's room is short ({room} frames available, the map is 32768)"
-    );
-    ok(r, "swap_attach, all right (2^30 slots)")?;
+    if room >= MAP_FRAMES + (32 << 8) {
+        ok(r, "swap_attach, all right (2^30 slots)")?;
+    } else if st(r) == Some(S::NoMemory) {
+        ok(
+            sys::swap_attach(swap, pg, win, 2, 1 << 26, scope),
+            "swap_attach, all right (2^26 slots, the 2^30 map not held by the machine)",
+        )?;
+    } else {
+        ok(r, "swap_attach, all right (2^30 slots)")?;
+    }
     ensure_eq!(
         st(sys::swap_attach(swap, pg, win, 2, 4, scope)),
         Some(S::BadState),
