@@ -1777,7 +1777,11 @@ impl Jobs {
         self.locked(job, |b| {
             b.pressure_objs
                 .try_insert(obj)
-                .map(|_| ())
+                .map(|_| {
+                    self.0
+                        .heads
+                        .note_listed(job, crate::jobhead::Listed::Pressure)
+                })
                 .map_err(|_| JobError::NoCommit)
         })
         .unwrap_or(Err(JobError::NoSuchJob))
@@ -1785,7 +1789,14 @@ impl Jobs {
 
     /// Unlist pressure object `obj` from `job` (its destruction; a removal never allocates). The job's lock alone.
     pub fn pressure_remove(&self, job: JobId, obj: crate::object::ObjId) {
-        let _ = self.locked(job, |b| b.pressure_objs.remove(&obj));
+        let _ = self.locked(job, |b| {
+            b.pressure_objs.remove(&obj);
+            if b.pressure_objs.is_empty() {
+                self.0
+                    .heads
+                    .note_unlisted(job, crate::jobhead::Listed::Pressure);
+            }
+        });
     }
 
     /// The next of the listed pressure objects after `cursor`, up to `out.len()` of them, copied under one job's lock at a time and **the lock let go
@@ -1797,15 +1808,42 @@ impl Jobs {
         cursor: &mut PressureCursor,
         out: &mut [crate::object::ObjId],
     ) -> usize {
+        self.listed_next(
+            crate::jobhead::Listed::Pressure,
+            |b| &b.pressure_objs,
+            cursor,
+            out,
+        )
+    }
+
+    /// The walk [`Jobs::pressure_next`] and [`Jobs::pager_next`] are (KLIM11): the jobs are found through the head's index of the jobs whose list of `kind` is not
+    /// empty ([`crate::jobhead::JobHeads::seek_listed`]), read with no lock, and each is then locked and its list read under the lock, which is what the
+    /// walk acts on (an index that is stale, a job whose list emptied since, costs one take and copies nothing). **What bounds the work of a call**: the
+    /// budget ([`JOB_WALK_BUDGET`]) counts every look at the index (a word of the summary, a chunk of heads) and every take of a job's lock, and a whole pass
+    /// costs the summary's `published / 4096` words, the chunks that have a listed job, and one take for each job whose list is not empty: it follows the
+    /// jobs that hold entries, not the jobs.
+    fn listed_next(
+        &self,
+        kind: crate::jobhead::Listed,
+        set: impl Fn(&JobBody) -> &crate::fmap::FSet<crate::object::ObjId>,
+        cursor: &mut PressureCursor,
+        out: &mut [crate::object::ObjId],
+    ) -> usize {
         use core::ops::Bound::{Excluded, Unbounded};
         let mut n = 0usize;
-        // (KW1: a step looks at no more than a budget of slots, as it copies no more than `out` holds; the cursor says where the next goes on)
+        // (KW1: a step does no more than a budget of looks and takes, as it copies no more than `out` holds; the cursor says where the next goes on)
         let mut budget = JOB_WALK_BUDGET;
         while n < out.len() && budget > 0 {
-            if cursor.job >= self.0.dir.published() {
-                cursor.ended = true;
+            // (in the middle of a job's list the walk goes on in that job; otherwise the index names the next job)
+            if cursor.after.is_none()
+                && !self.0.heads.seek_listed(kind, &mut cursor.job, &mut budget)
+            {
                 break;
             }
+            if budget == 0 {
+                break;
+            }
+            budget = budget.saturating_sub(1);
             let want = out.len().saturating_sub(n);
             let after = cursor.after;
             let got = self
@@ -1815,7 +1853,7 @@ impl Jobs {
                         None => Unbounded,
                     };
                     let mut c = 0usize;
-                    for &id in b.pressure_objs.range((from, Unbounded)).take(want) {
+                    for &id in set(b).range((from, Unbounded)).take(want) {
                         if let Some(slot) = out.get_mut(n.saturating_add(c)) {
                             *slot = id;
                             c = c.saturating_add(1);
@@ -1830,7 +1868,6 @@ impl Jobs {
                 // (this job has no more: the next slot)
                 cursor.job = cursor.job.saturating_add(1);
                 cursor.after = None;
-                budget = budget.saturating_sub(1);
             }
         }
         if cursor.job >= self.0.dir.published() {
@@ -1849,7 +1886,12 @@ impl Jobs {
     /// List pager object `obj` under `job` (`pager_reserve` made the room: nothing is allocated). The job's lock alone. (The room reserved is one entry,
     /// used by the next insert: a caller that may race another creation in the same job uses [`Jobs::pager_reserve_add`], OMM3.)
     pub fn pager_add(&self, job: JobId, obj: crate::object::ObjId) {
-        let _ = self.locked(job, |b| b.pagers.insert_reserved(obj));
+        let _ = self.locked(job, |b| {
+            b.pagers.insert_reserved(obj);
+            self.0
+                .heads
+                .note_listed(job, crate::jobhead::Listed::Pagers);
+        });
     }
 
     /// List pager object `obj` under `job`, the room made and the entry inserted in **one hold** of the job's lock (OMM3: `pager_create` runs with no `OBJ0`, so
@@ -1859,6 +1901,9 @@ impl Jobs {
         self.locked(job, |b| {
             b.pagers.reserve(1).map_err(|_| JobError::NoCommit)?;
             let _ = b.pagers.insert_reserved(obj);
+            self.0
+                .heads
+                .note_listed(job, crate::jobhead::Listed::Pagers);
             Ok(())
         })
         .unwrap_or(Err(JobError::NoSuchJob))
@@ -1866,7 +1911,14 @@ impl Jobs {
 
     /// Unlist pager object `obj` from `job` (its destruction; a removal never allocates). The job's lock alone.
     pub fn pager_remove(&self, job: JobId, obj: crate::object::ObjId) {
-        let _ = self.locked(job, |b| b.pagers.remove(&obj));
+        let _ = self.locked(job, |b| {
+            b.pagers.remove(&obj);
+            if b.pagers.is_empty() {
+                self.0
+                    .heads
+                    .note_unlisted(job, crate::jobhead::Listed::Pagers);
+            }
+        });
     }
 
     /// The next of the listed pagers after `cursor`, up to `out.len()` of them (with their generations: the caller checks each under its own `OBJ`),
@@ -1877,46 +1929,12 @@ impl Jobs {
         cursor: &mut PressureCursor,
         out: &mut [crate::object::ObjId],
     ) -> usize {
-        use core::ops::Bound::{Excluded, Unbounded};
-        let mut n = 0usize;
-        // (KW1: a step looks at no more than a budget of slots, as it copies no more than `out` holds; the cursor says where the next goes on)
-        let mut budget = JOB_WALK_BUDGET;
-        while n < out.len() && budget > 0 {
-            if cursor.job >= self.0.dir.published() {
-                cursor.ended = true;
-                break;
-            }
-            let want = out.len().saturating_sub(n);
-            let after = cursor.after;
-            let got = self
-                .locked(JobId(cursor.job), |b| {
-                    let from = match after {
-                        Some(a) => Excluded(a),
-                        None => Unbounded,
-                    };
-                    let mut c = 0usize;
-                    for &id in b.pagers.range((from, Unbounded)).take(want) {
-                        if let Some(slot) = out.get_mut(n.saturating_add(c)) {
-                            *slot = id;
-                            c = c.saturating_add(1);
-                            cursor.after = Some(id);
-                        }
-                    }
-                    c
-                })
-                .unwrap_or(0);
-            n = n.saturating_add(got);
-            if got < want {
-                // (this job has no more: the next slot)
-                cursor.job = cursor.job.saturating_add(1);
-                cursor.after = None;
-                budget = budget.saturating_sub(1);
-            }
-        }
-        if cursor.job >= self.0.dir.published() {
-            cursor.ended = true;
-        }
-        n
+        self.listed_next(crate::jobhead::Listed::Pagers, |b| &b.pagers, cursor, out)
+    }
+
+    /// Takes of job `id`'s lock since boot (`debug_stat` 355's count): a test's counter of the visits a walk makes.
+    pub fn lock_takes(&self, id: JobId) -> u64 {
+        self.0.dir.slot(id.index()).map_or(0, JobSlot::takes)
     }
 
     /// The ids of `job`'s own processes, ascending (not those of the jobs below it; a test's and a report's copy, under the job's lock).

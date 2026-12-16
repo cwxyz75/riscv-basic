@@ -115,46 +115,46 @@ fn the_unlink_follows_a_chain_and_keeps_its_budget() {
     assert_eq!(jobs.live(), 1);
 }
 
-/// KW1: a walk over the slots moves its cursor at most 256 slots a step, over 10,000 jobs that list nothing.
+/// A walk over the slots does no more than a budget of looks and takes a step (KW1, KLIM11): over 10,000 jobs that all list a pressure object (and a pager),
+/// a step moves the cursor at most 256 slots, and the pass takes more than 10,001 / 256 steps.
 #[test]
 fn walk_budget() {
     use kcore::job::{PressureCursor, JOB_WALK_BUDGET};
     let jobs = Jobs::new();
     let mut ids = std::vec::Vec::new();
-    for _ in 0..10_000 {
-        ids.push(make(&jobs, JobId::ROOT).unwrap());
+    for i in 0..10_000u64 {
+        let j = make(&jobs, JobId::ROOT).unwrap();
+        jobs.pressure_add(j, kcore::object::ObjId::from_words([i, 0]).unwrap())
+            .unwrap();
+        jobs.pager_reserve_add(j, kcore::object::ObjId::from_words([i, 0]).unwrap())
+            .unwrap();
+        ids.push(j);
     }
-    let mut cursor = PressureCursor::start();
-    let mut out = [kcore::object::ObjId::from_words([0, 0]).unwrap(); 8];
-    let mut steps = 0usize;
-    let mut last = cursor.slot();
-    while !cursor.ended() {
-        assert_eq!(
-            jobs.pressure_next(&mut cursor, &mut out),
-            0,
-            "nothing is listed"
-        );
+    for pagers in [false, true] {
+        let mut cursor = PressureCursor::start();
+        let mut out = [kcore::object::ObjId::from_words([0, 0]).unwrap(); 1000];
+        let (mut steps, mut found) = (0usize, 0usize);
+        let mut last = cursor.slot();
+        while !cursor.ended() {
+            found += if pagers {
+                jobs.pager_next(&mut cursor, &mut out)
+            } else {
+                jobs.pressure_next(&mut cursor, &mut out)
+            };
+            assert!(
+                cursor.slot() - last <= JOB_WALK_BUDGET as u32,
+                "a step moved the cursor {} slots",
+                cursor.slot() - last
+            );
+            last = cursor.slot();
+            steps += 1;
+            assert!(steps < 1_000, "the walk ends");
+        }
+        assert_eq!(found, 10_000);
         assert!(
-            cursor.slot() - last <= JOB_WALK_BUDGET as u32,
-            "a step moved the cursor {} slots",
-            cursor.slot() - last
+            steps >= 10_001 / JOB_WALK_BUDGET,
+            "{steps} steps over 10,001 slots"
         );
-        last = cursor.slot();
-        steps += 1;
-        assert!(steps < 1_000, "the walk ends");
-    }
-    assert!(
-        steps >= 10_001 / JOB_WALK_BUDGET,
-        "{steps} steps over 10,001 slots"
-    );
-    assert!(last as usize >= 10_001);
-    // (the pagers' walk and the live walk have the same bound)
-    let mut cursor = PressureCursor::start();
-    let mut last = 0;
-    while !cursor.ended() {
-        jobs.pager_next(&mut cursor, &mut out);
-        assert!(cursor.slot() - last <= JOB_WALK_BUDGET as u32);
-        last = cursor.slot();
     }
     let mut at = 0u32;
     let mut seen = 0usize;
@@ -164,4 +164,75 @@ fn walk_budget() {
     }
     assert_eq!(seen, 10_001);
     assert!(steps >= 10_001 / JOB_WALK_BUDGET);
+}
+
+/// KLIM11: over 10,000 jobs of which 3 list something, a whole pass of the walk of pressure objects (and of pagers) takes the lock of 3 jobs, and is a few steps; a job
+/// whose last entry went is not taken at all, and the walk finds nothing after the last entry of all went.
+#[test]
+fn a_pass_takes_the_jobs_that_hold_entries_and_no_other() {
+    use kcore::job::PressureCursor;
+    use kcore::object::ObjId;
+    let jobs = Jobs::new();
+    let mut ids = std::vec::Vec::new();
+    for _ in 0..10_000 {
+        ids.push(make(&jobs, JobId::ROOT).unwrap());
+    }
+    let takes = |jobs: &Jobs| -> u64 {
+        (0..jobs.slots() as u32)
+            .map(|i| jobs.lock_takes(JobId::from_index(i)))
+            .sum()
+    };
+    let pass = |jobs: &Jobs, pagers: bool| -> (std::vec::Vec<ObjId>, u64, usize) {
+        let before = takes(jobs);
+        let mut cursor = PressureCursor::start();
+        let (mut all, mut steps) = (std::vec::Vec::new(), 0usize);
+        let mut out = [ObjId::from_words([0, 0]).unwrap(); 4];
+        while !cursor.ended() {
+            let n = if pagers {
+                jobs.pager_next(&mut cursor, &mut out)
+            } else {
+                jobs.pressure_next(&mut cursor, &mut out)
+            };
+            all.extend_from_slice(&out[..n]);
+            steps += 1;
+            assert!(steps < 100, "the pass ends");
+        }
+        (all, takes(jobs) - before, steps)
+    };
+    let holders = [ids[7], ids[4_000], ids[9_999]];
+    let obj = |i: u64| ObjId::from_words([i, 0]).unwrap();
+    for (k, &j) in holders.iter().enumerate() {
+        jobs.pressure_add(j, obj(k as u64)).unwrap();
+        jobs.pager_reserve_add(j, obj(10 + k as u64)).unwrap();
+    }
+    // (a job with two: still one take for the pass, a second for the batch that ends in the middle of its list)
+    jobs.pressure_add(holders[1], obj(50)).unwrap();
+    for pagers in [false, true] {
+        let (all, taken, steps) = pass(&jobs, pagers);
+        assert_eq!(all.len(), if pagers { 3 } else { 4 });
+        assert!(
+            taken <= 4,
+            "a pass over 10,001 jobs took {taken} locks (pagers: {pagers})"
+        );
+        assert!(steps <= 4, "{steps} steps");
+    }
+    // (the last entry of a job goes: the job is not visited again; one with an entry left is)
+    jobs.pressure_remove(holders[0], obj(0));
+    jobs.pressure_remove(holders[1], obj(1));
+    jobs.pager_remove(holders[2], obj(12));
+    let (all, taken, _) = pass(&jobs, false);
+    assert_eq!(all, std::vec![obj(50), obj(2)]);
+    assert_eq!(taken, 2, "two jobs hold a pressure object");
+    let (all, taken, _) = pass(&jobs, true);
+    assert_eq!(all, std::vec![obj(10), obj(11)]);
+    assert_eq!(taken, 2);
+    jobs.pressure_remove(holders[1], obj(50));
+    jobs.pressure_remove(holders[2], obj(2));
+    let (all, taken, _) = pass(&jobs, false);
+    assert!(all.is_empty());
+    assert_eq!(taken, 0, "no job holds one: no lock is taken");
+    // (a job that lists again after its list emptied is found again)
+    jobs.pressure_add(holders[2], obj(60)).unwrap();
+    let (all, taken, _) = pass(&jobs, false);
+    assert_eq!((all, taken), (std::vec![obj(60)], 1));
 }
