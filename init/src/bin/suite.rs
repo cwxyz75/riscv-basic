@@ -14661,9 +14661,13 @@ fn job_set_sched_takes_windows_in_slices() -> Outcome {
     let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "lower the job's maximum");
     at_least_between_slices("job_set_sched", got, THREADS, 16)?;
-    for &t in &ths {
+    for (i, &t) in ths.iter().enumerate() {
         let base = ok(sys::thread_sched(t), "the thread's priority")?.a1 as u8;
-        ensure_eq!(base, 20, "a thread of the job is held to its maximum");
+        ensure_eq!(
+            base,
+            20,
+            "thread {i} of {THREADS} (handle {t}) is held to its job's maximum"
+        );
     }
     end_child_with_threads(p, mine, ths)?;
     sys::handle_close(j);
