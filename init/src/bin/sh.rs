@@ -205,6 +205,14 @@ fn abi_oneshot() -> u64 {
     rt::abi::port_flags::ONESHOT
 }
 
+/// A start refused with `status` while `what` was being done: the status the asking program is answered (`shell_core::refusal_status`) and the words.
+fn refused(what: &str, status: i32) -> HostError {
+    HostError::Refused(
+        shell_core::refusal_status(status),
+        shell_core::refusal_text(what, status),
+    )
+}
+
 /// What the outcomes of one program's recent spawn and signal requests may hold in all (`svc::ids`: sixteen small replies).
 const BROKER_IDS_BYTES: u32 = 2048;
 
@@ -1497,12 +1505,8 @@ impl Os {
                 }
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
-                    // (the launcher refused a program built for another ABI: the requester's `posix_spawn` says ENOEXEC, AC1b)
-                    HostError::Other(ref m) if m.starts_with(ABI_MISMATCH_MSG) => {
-                        proto::file::status::ABI_MISMATCH
-                    }
-                    // (no memory is the requester's ENOMEM, a limit its EAGAIN, as `posix_spawn` says on Linux; anything else is EIO)
-                    HostError::Other(ref m) => shell_core::start_refusal_status(m),
+                    // (no memory is the requester's ENOMEM, a limit its EAGAIN, as `posix_spawn` says on Linux; anything else is EIO: the status is a field)
+                    HostError::Refused(st, _) => st,
                     _ => proto::file::status::UNAVAILABLE,
                 };
                 reply(st, 0, None);
@@ -1835,8 +1839,7 @@ impl Os {
             Some(Ok(a)) => accts.mem = Some(a),
             Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
                 drop_stdio(stdio);
-                let what = shell_core::account_refusal_what(e);
-                return Err(HostError::Other(format!("{what} (memory filesystem: {e})")));
+                return Err(refused("an account on the memory filesystem", e));
             }
             _ => {}
         }
@@ -1970,11 +1973,8 @@ impl Os {
         let path: Vec<u8> = [&b"bin/"[..], name].concat();
         // (a file server with no memory to answer is no memory, not a missing program: ENOMEM and not ENOENT)
         let no_image = |e: i32| {
-            if e == Status::NoMemory.code()
-                || e == Status::Quota.code()
-                || e == proto::file::status::QUOTA
-            {
-                HostError::Other(shell_core::launcher_refusal(e))
+            if shell_core::out_of_room(e) {
+                refused("the program's image", e)
             } else {
                 HostError::NotFound
             }
@@ -2030,6 +2030,15 @@ impl Os {
             None
         };
         let mut forward: Vec<u64> = alloc::vec![stdin, stdout, stderr];
+        // (QDEF1: a connection or a directory the program is owed and the machine had no room to make refuses the start, as no memory or a limit; it is never
+        // started without it. What is refused for another reason, a server that is not there, still leaves the mount out)
+        macro_rules! refuse_room {
+            ($what:expr, $e:expr) => {{
+                sys::handle_close(vmo);
+                close_all(&forward);
+                return Err(refused($what, $e));
+            }};
+        }
         let mut startup = Startup {
             args: if argv.is_empty() {
                 alloc::vec![prog.to_vec()]
@@ -2074,15 +2083,17 @@ impl Os {
                     false,
                 );
             }
-            Err(_) => {
+            Err(e) => {
                 sys::handle_close(vmo);
                 close_all(&forward);
                 if let Some(Ok(r)) = root {
                     r.close();
                 }
-                return Err(HostError::Other(String::from(
-                    "could not open the working directory",
-                )));
+                return Err(if shell_core::out_of_room(e) {
+                    refused("opening the working directory", e)
+                } else {
+                    HostError::Other(String::from("could not open the working directory"))
+                });
             }
         }
         let confined = match parent.as_ref() {
@@ -2109,41 +2120,51 @@ impl Os {
                     false,
                 );
             }
-            Some(Err(_)) => {
+            Some(Err(e)) => {
                 sys::handle_close(vmo);
                 close_all(&forward);
-                return Err(HostError::Other(String::from(
-                    "could not open the root directory",
-                )));
+                return Err(if shell_core::out_of_room(e) {
+                    refused("opening the root directory", e)
+                } else {
+                    HostError::Other(String::from("could not open the root directory"))
+                });
             }
             None => {}
         }
         // `/dev` for everyone, and a private `/tmp` for the length of this run (USER-VIEW-SPEC section 7): a fresh directory
         // only this program holds a connection to, removed when the job ends
         if let Some(d) = self.dev.as_mut() {
-            if let Ok(c) = d.clone_conn(rights::READ | rights::WRITE | rights::ENUMERATE) {
-                ns_push(
-                    &mut startup,
-                    &mut forward,
-                    &mut mounts,
-                    allow.as_deref(),
-                    (b"/dev", b""),
-                    c.ch,
-                    true,
-                );
+            match d.clone_conn(rights::READ | rights::WRITE | rights::ENUMERATE) {
+                Ok(c) => {
+                    ns_push(
+                        &mut startup,
+                        &mut forward,
+                        &mut mounts,
+                        allow.as_deref(),
+                        (b"/dev", b""),
+                        c.ch,
+                        true,
+                    );
+                }
+                Err(e) if shell_core::out_of_room(e) => refuse_room!("a connection to /dev", e),
+                Err(_) => {}
             }
         }
         if let Some(d) = self.proc_root.as_mut() {
-            if let Ok(c) = d.clone_conn(rights::READ | rights::ENUMERATE) {
-                ns_push(
-                    &mut startup,
-                    &mut forward,
-                    &mut mounts,
-                    allow.as_deref(),
-                    (b"/proc", b""),
-                    c.ch,
-                    false,
-                );
+            match d.clone_conn(rights::READ | rights::ENUMERATE) {
+                Ok(c) => {
+                    ns_push(
+                        &mut startup,
+                        &mut forward,
+                        &mut mounts,
+                        allow.as_deref(),
+                        (b"/proc", b""),
+                        c.ch,
+                        false,
+                    );
+                }
+                Err(e) if shell_core::out_of_room(e) => refuse_room!("a connection to /proc", e),
+                Err(_) => {}
             }
         }
         let mut chain_tmp: Option<Vec<u8>> = parent.as_ref().and_then(|p| p.tmp.clone());
@@ -2151,7 +2172,13 @@ impl Os {
         if shared && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
             // a program started by a program shares its chain's directory (the root's)
             let name = chain_tmp.clone().unwrap_or_default();
-            let opened = self.tmp_conn(accts, &name).ok();
+            let opened = match self.tmp_conn(accts, &name) {
+                Ok(c) => Some(c),
+                Err(e) if shell_core::out_of_room(e) => {
+                    refuse_room!("a connection to the chain's /tmp", e)
+                }
+                Err(_) => None,
+            };
             if let Some(c) = opened {
                 ns_push(
                     &mut startup,
@@ -2166,15 +2193,26 @@ impl Os {
         } else if self.tmp.is_some() && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
             self.jobs += 1;
             let name = format!("j{}", self.jobs).into_bytes();
-            let made = self.tmp.as_mut().is_some_and(|t| t.mkdir(&name).is_ok());
+            let made = match self.tmp.as_mut().map(|t| t.mkdir(&name)) {
+                Some(Ok(_)) => true,
+                Some(Err(e)) if shell_core::out_of_room(e) => {
+                    refuse_room!("making the program's /tmp", e)
+                }
+                _ => false,
+            };
             let opened = if made {
-                let c = self.tmp_conn(accts, &name);
-                if c.is_err() {
-                    if let Some(t) = self.tmp.as_mut() {
-                        let _ = t.unlink(&name);
+                match self.tmp_conn(accts, &name) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        if let Some(t) = self.tmp.as_mut() {
+                            let _ = t.unlink(&name);
+                        }
+                        if shell_core::out_of_room(e) {
+                            refuse_room!("a connection to the program's /tmp", e)
+                        }
+                        None
                     }
                 }
-                c.ok()
             } else {
                 None
             };
@@ -2220,10 +2258,11 @@ impl Os {
                     Err(e) => {
                         sys::handle_close(vmo);
                         close_all(&forward);
-                        return Err(HostError::Other(format!(
-                            "confine: {path}: {}",
-                            e.message()
-                        )));
+                        // (a refusal for want of room keeps its status)
+                        return Err(match e {
+                            HostError::Refused(..) => e,
+                            e => HostError::Other(format!("confine: {path}: {}", e.message())),
+                        });
                     }
                 }
             }
@@ -2250,8 +2289,7 @@ impl Os {
                         Err(e) if shell_core::account_refusal_ends_start(e) => {
                             sys::handle_close(vmo);
                             close_all(&forward);
-                            let what = shell_core::account_refusal_what(e);
-                            return Err(HostError::Other(format!("{what} (volume: {e})")));
+                            return Err(refused("an account on a volume", e));
                         }
                         Err(_) => None,
                     };
@@ -2281,7 +2319,11 @@ impl Os {
         );
         if self.spawn_grant && processes != Some(1) {
             let c = sys::channel_create();
-            if c.status == 0 {
+            if c.status != 0 {
+                // (a program that is owed a spawn channel is not started without one)
+                refuse_room!("the program's spawn channel", c.status);
+            }
+            {
                 let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
                 let sg = sys::channel_create();
                 match sg.status {
@@ -2310,7 +2352,10 @@ impl Os {
                             pending: None,
                         });
                     }
-                    _ => close_all(&[mine, theirs]),
+                    _ => {
+                        close_all(&[mine, theirs]);
+                        refuse_room!("the program's signal channel", sg.status);
+                    }
                 }
             }
         }
@@ -2334,9 +2379,13 @@ impl Os {
                 }
                 close_all(&forward);
                 if e == proto::file::status::ABI_MISMATCH {
-                    return Err(HostError::Other(String::from(ABI_MISMATCH_MSG)));
+                    // (the requester's `posix_spawn` says ENOEXEC, AC1b)
+                    return Err(HostError::Refused(
+                        proto::file::status::ABI_MISMATCH,
+                        String::from(ABI_MISMATCH_MSG),
+                    ));
                 }
-                Err(HostError::Other(shell_core::launcher_refusal(e)))
+                Err(refused("the launcher", e))
             }
         }
     }
@@ -2394,9 +2443,7 @@ impl Host for Os {
             if let (Some(n), Some(t)) = (tmp, self.tmp.as_mut()) {
                 remove_tree(t, &n, 0);
             }
-            return Err(HostError::Other(String::from(
-                "quota (no room to watch the program)",
-            )));
+            return Err(refused("watching the program", Status::NoMemory.code()));
         }
         self.procs.insert(id, h);
         self.cmdlines.insert(id, argv.join(" "));
@@ -3106,7 +3153,7 @@ impl Os {
         let map = |e: i32| match e {
             e if e == proto::file::status::NOT_FOUND => HostError::NotFound,
             e if e == Status::AccessDenied.code() => HostError::Denied,
-            e if e == proto::file::status::QUOTA => HostError::Other(String::from("quota")),
+            e if shell_core::out_of_room(e) => refused("a grant", e),
             e => HostError::Other(format!("error {e}")),
         };
         if let Some(rest) = rel.strip_prefix(b"mnt/") {

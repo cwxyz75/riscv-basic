@@ -169,47 +169,38 @@ pub fn may_pass_on(held: Option<&[Held]>, name: &[u8], source: &[u8], writable: 
     }
 }
 
-/// The message for a launcher refusal (`status` is what the launcher answered: a kernel status, or a `file::status`). A start the machine had no
-/// memory for says so, and one that met a limit of a job says `quota`, so that [`start_refusal_status`] can give the program an `ENOMEM` or an `EAGAIN`
-/// and not the `EIO` of an unavailable server (QDEF1).
-pub fn launcher_refusal(status: i32) -> alloc::string::String {
-    use alloc::format;
-    // (a job's page or kernel-bytes limit is the kernel's `Quota` and `ENOMEM` to C, the same as a machine with no memory: OD188. A limit on
-    // processes comes as the file `QUOTA`, which is `EAGAIN`)
+/// Is `status` a refusal for want of room: the machine has no memory, a job is at a memory limit (the kernel's `Quota`, `ENOMEM` to C as for no
+/// memory, OD188), or a file account is at its limit (the file `QUOTA`)? A start that meets one is refused (QDEF1), never run without what it could not be given.
+pub fn out_of_room(status: i32) -> bool {
+    status == abi::status::Status::NoMemory.code()
+        || status == abi::status::Status::Quota.code()
+        || status == proto::file::status::QUOTA
+}
+
+/// The status a program that asked the shell to start a program is answered when the start was refused with `status` (from the launcher, a file
+/// server or the shell's own calls; not a missing program or an ABI mismatch, which have their own). The kernel's `NoMemory` and `Quota` are the
+/// program's `ENOMEM` (libc maps -5), a limit of an account or on processes is `QUOTA` (`EAGAIN`), and the rest (a server that did not answer, a
+/// bad request) `UNAVAILABLE` (`EIO`): the same whoever refused (the launcher's and the shell's own mint of an account agree, QDEF1).
+pub fn refusal_status(status: i32) -> i32 {
     if status == abi::status::Status::NoMemory.code() || status == abi::status::Status::Quota.code()
     {
-        format!("{NO_MEMORY_MSG} ({status})")
-    } else if status == proto::file::status::QUOTA {
-        format!("quota (a limit on the program's processes or its file server account: {status})")
-    } else {
-        format!("could not start ({status})")
-    }
-}
-
-/// The first word of the message for a refused account mint: `bad account limits`, `no memory` (the machine's) or `quota` (a limit's).
-pub fn account_refusal_what(status: i32) -> &'static str {
-    if status == proto::file::status::BAD_REQUEST {
-        "bad account limits"
-    } else if status == abi::status::Status::NoMemory.code() {
-        NO_MEMORY_MSG
-    } else {
-        "quota"
-    }
-}
-
-/// The start of a program failed for want of memory (the machine's, not a limit's): the message's first words.
-pub const NO_MEMORY_MSG: &str = "no memory";
-
-/// What a program that asked the shell to start a program is answered when the start failed with `msg` (not a missing program, not an ABI mismatch:
-/// the caller handles those). The kernel's `NoMemory` is passed on as it is (libc says `ENOMEM`), a limit is `QUOTA` (`EAGAIN`), the rest `UNAVAILABLE`.
-pub fn start_refusal_status(msg: &str) -> i32 {
-    if msg.starts_with(NO_MEMORY_MSG) {
         abi::status::Status::NoMemory.code()
-    } else if msg.starts_with("quota") {
+    } else if status == proto::file::status::QUOTA {
         proto::file::status::QUOTA
     } else {
         proto::file::status::UNAVAILABLE
     }
+}
+
+/// The words a user is told for a start refused with `status` while `what` was being done.
+pub fn refusal_text(what: &str, status: i32) -> alloc::string::String {
+    use alloc::format;
+    let kind = match refusal_status(status) {
+        s if s == abi::status::Status::NoMemory.code() => "no memory",
+        s if s == proto::file::status::QUOTA => "quota",
+        _ => "could not start",
+    };
+    format!("{kind}: {what} ({status})")
 }
 
 /// Does a file server's refusal to make a program's account end the start of the program (T294, OD197)? Yes for want of room (`QUOTA`, no
