@@ -16,14 +16,14 @@ use ksys::{Process, UserState};
 mod common;
 use common::FakeMem;
 
-fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
+fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, handles: usize) -> Process {
     ksys::Process::new(
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
                 1,
                 AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
             )),
-            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, handles))
                 .ok()
                 .expect("a handle table"),
             job,
@@ -52,6 +52,11 @@ struct W {
 }
 
 fn world() -> W {
+    world_with(64)
+}
+
+/// `world`, process 1 (the handler) allowed `handles` handles.
+fn world_with(handles: usize) -> W {
     let mut mm = Mm {
         db: FrameDb::new(3000, 400),
         mem: FakeMem::default(),
@@ -62,8 +67,12 @@ fn world() -> W {
     // (the state's job heads are the ledger's, as the kernel shares them: delivery reads them with no lock, JBO1, JBO2)
     us.job_heads = jobs.heads_shared().clone();
     let child = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
-    ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, child));
+    ksys::put_process(
+        &us.shared.procs,
+        1,
+        process(&mut mm, &kernel, JobId::ROOT, handles),
+    );
+    ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, child, 64));
     for (pid, job) in [(1, JobId::ROOT), (2, child)] {
         jobs.reserve_member(job).unwrap();
         jobs.add_member(job, pid);
@@ -1269,4 +1278,164 @@ fn a_process_install_stores_its_channel_in_its_last_step() {
         }
     }
     exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
+}
+
+/// KLIM10: a reap after one close costs the closes, not the jobs: 10,000 jobs each have an exception channel, the last job's user end closes, and the reap
+/// takes that job's end out and looks at no other job's (a count of the object locks it takes: the old scan took one for every job with a channel).
+#[test]
+fn a_reap_after_one_close_looks_at_one_job_however_many_have_channels() {
+    const N: usize = 10_000;
+    fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
+        Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
+    }
+    let mut w = world_with(3 * N);
+    // (the backstops of a small machine hold 16,384 objects and 2 MiB of queued messages: the job table is bounded by RAM, so the test has the room)
+    w.us.shared.reg.set_caps(8 * N, 1 << 30);
+    let mut made: Vec<(JobId, u64)> = Vec::new();
+    for _ in 0..N {
+        let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        ipc::job_direct_up(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            w.jobs.heads(),
+            JobId::ROOT,
+        )
+        .unwrap();
+        let p1 = w.us.shared.procs.get(&1).unwrap();
+        let h = ipc::job_object_create(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            p1.handles.held_mut(),
+            j,
+            Rights::JOB,
+            &mut q(&mut w.jobs),
+        )
+        .unwrap()
+        .0;
+        let c = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(h)).unwrap();
+        made.push((j, c));
+    }
+    assert_eq!(w.jobs.heads().channel_count(), N);
+    // (nothing died: the reap looks at nothing)
+    let before = kcore::order::slot_takes();
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert_eq!(kcore::order::slot_takes(), before, "no death, no look");
+    let (last, c) = *made.last().unwrap();
+    w.close(c);
+    let before = kcore::order::slot_takes();
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    let takes = kcore::order::slot_takes() - before;
+    assert!(
+        takes < 100,
+        "the reap of one close took {takes} object locks over {N} jobs with channels"
+    );
+    assert!(
+        !w.jobs.heads().has_channel(last),
+        "the closed job's end went"
+    );
+    assert_eq!(w.jobs.heads().channel_count(), N - 1, "and no other");
+    // (the same for a close in the middle, and a second reap finds nothing)
+    let (mid, c) = made[N / 2];
+    w.close(c);
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.heads().has_channel(mid));
+    assert_eq!(w.jobs.heads().channel_count(), N - 2);
+    let before = kcore::order::slot_takes();
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert_eq!(kcore::order::slot_takes(), before);
+}
+
+/// KLIM10: a close whose job goes before the reap loses none and keeps none. The job's user end closes (the job is pushed), the job's object is destroyed and
+/// its record freed, its slot is made another job's, whose channel is open: the reap looks at the stale entry, finds the new job's end open, and leaves it.
+/// (Mutation check: a reap that closes whatever end the entry's slot has takes the new job's channel and this test fails.)
+#[test]
+fn a_close_racing_the_jobs_destruction_loses_none_and_retains_none() {
+    let mut w = world();
+    fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
+        Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
+    }
+    fn make(w: &mut W, j: JobId) -> (u64, u64) {
+        ipc::job_direct_up(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            w.jobs.heads(),
+            JobId::ROOT,
+        )
+        .unwrap();
+        let p1 = w.us.shared.procs.get(&1).unwrap();
+        let h = ipc::job_object_create(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            p1.handles.held_mut(),
+            j,
+            Rights::JOB,
+            &mut q(&mut w.jobs),
+        )
+        .unwrap()
+        .0;
+        let c = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(h)).unwrap();
+        (h, c)
+    }
+    let old = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let (h, c) = make(&mut w, old);
+    w.close(c); // (the close: the job is pushed)
+    assert!(w.jobs.heads().closed_pending());
+    // (the job's last handle goes: its object, and the end it holds, are destroyed; its record is freed and its slot waits for the unlink)
+    w.close(h);
+    w.cleanup();
+    assert!(
+        !w.jobs.heads().has_channel(old),
+        "the job and its channel are gone"
+    );
+    // (the slot goes to a new job: made, with a channel whose user end is open)
+    while w.jobs.unlink_pending(16) > 0 {}
+    let mut spare = Vec::new();
+    let new = loop {
+        let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        if j.index() == old.index() {
+            break j;
+        }
+        spare.push(j);
+        assert!(spare.len() < 8, "the freed slot is reused");
+    };
+    let (_h2, c2) = make(&mut w, new);
+    assert!(w.jobs.heads().has_channel(new));
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(
+        w.jobs.heads().has_channel(new),
+        "the new job's open channel is not taken for the old job's close"
+    );
+    assert_eq!(w.jobs.heads().channel_count(), 1);
+    assert!(!w.jobs.heads().closed_pending(), "the stale entry is spent");
+    // (and its own close is reaped as ever)
+    w.close(c2);
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.heads().has_channel(new));
+    assert_eq!(w.jobs.heads().channel_count(), 0);
+}
+
+/// KLIM10 (the Fable review): the user end closes between an install's begin, which hands it out, and its commit, which stores the kernel end in the job: the
+/// close named the job and a reap spent that entry while the end was not the job's, so the commit looks at the end itself and takes it. Nothing is left that
+/// no later close would name.
+#[test]
+fn a_user_end_closed_during_the_install_is_reaped_by_the_commit() {
+    let mut w = world();
+    let mut install =
+        exception::install_begin(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    while exception::install_step(&mut w.us, &mut w.jobs, &mut install).unwrap() {}
+    w.close(install.handle());
+    // (the close's entry is looked at and spent: the job has no channel yet)
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.heads().has_channel(w.child));
+    exception::install_commit(&mut w.us, &mut w.jobs, &mut install).unwrap();
+    let obj = w.jobs.heads().obj(w.child).unwrap();
+    assert_eq!(
+        ipc::job_exc(&w.us.shared.reg, obj),
+        None,
+        "the dead end is not kept"
+    );
+    assert!(!w.jobs.heads().has_channel(w.child));
+    assert_eq!(w.jobs.heads().channel_count(), 0);
+    // (and the job takes a channel again)
+    let c = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(w.jobs.heads().has_channel(w.child));
+    w.close(c);
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.heads().has_channel(w.child));
 }

@@ -8,6 +8,7 @@
 //! | `parent` | `Jobs::create`, before the record is reachable | with no lock by any holder of a use of the record or of a descendant's |
 //! | `direct` | [`JobHeads::up`] and [`JobHeads::down`] | with no lock |
 //! | `exc_state` (JBO2) | under the job object's `OBJ`, in the take that changes its exception channel end (`ipc::JobObj::exc`), or by the object's destroyer, which owns the dead body | with no lock |
+//! | `closed_link` (KLIM10) | by [`JobHeads::note_closed`] (0 to 1 by a compare-and-swap, then the next job's word, then the stack's head by a compare-and-swap) and by [`JobHeads::next_closed`] (back to 0, after the next job's word was read) | by the same, `Acquire` |
 //! | `np_shown` (LGS3) | under the job object's `OBJ`, in the take that sets the object's NO_PROCESSES to the same value (`ipc::sync_job_signals`), `SeqCst` | with no lock, `SeqCst` |
 //!
 //! A head is reset when its record is freed (`Jobs::release`, by the holder of its last use). **The reader rule:** a lock-free reader of `obj` holds the object
@@ -41,6 +42,10 @@ pub(crate) struct JobHead {
     direct: AtomicU64,
     /// JBO2: bit 0, the job's object holds an exception channel end (`EXC_CHANNEL`); bit 1 and bits 2 to 63, an install under way (OLF4).
     exc_state: AtomicU64,
+    /// KLIM10: this job's place on the stack of jobs whose exception channel's user end closed ([`JobHeads::note_closed`]): 0 not on it (and not in a claimed list
+    /// being walked), 1 on it and last, `n + 2` on it with job slot `n` next. Never reset with the head: a job that goes while queued stays queued for the reap
+    /// to look at (it finds nothing, or what a new job in the slot has).
+    closed_link: AtomicU32,
     /// LGS3: the value of NO_PROCESSES the job's object shows (true at creation: a new job has no process), stored in the take of the object's `OBJ`
     /// that sets the signal, so `ipc::sync_job_signals` skips a level whose flag would not change with no lock at all.
     np_shown: AtomicBool,
@@ -65,6 +70,7 @@ impl JobHead {
             parent: AtomicU32::new(0),
             direct: AtomicU64::new(0),
             exc_state: AtomicU64::new(0),
+            closed_link: AtomicU32::new(0),
             np_shown: AtomicBool::new(true),
             killed_at: AtomicU64::new(0),
             kill_code: AtomicU64::new(0),
@@ -93,6 +99,11 @@ pub struct JobHeads {
     installing: AtomicUsize,
     /// OLF1: how many `job_kill`s there have been.
     kills: AtomicU64,
+    /// KLIM10: the first job on the stack of closed exception channels (its slot plus one; 0: none), linked through `JobHead::closed_link`.
+    closed: AtomicU32,
+    /// (the negative control `fault-closed-clear-late`: the job whose link is cleared at the next take)
+    #[cfg(feature = "fault-closed-clear-late")]
+    late: AtomicU32,
 }
 
 #[cfg(feature = "std-cells")]
@@ -100,17 +111,6 @@ impl Default for JobHeads {
     fn default() -> Self {
         JobHeads::new()
     }
-}
-
-/// What a step of [`JobHeads::next_with_channel`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelStep {
-    /// The first job with a channel at or after the cursor.
-    Found(JobId),
-    /// The budget ran out first: go on from this slot.
-    More(u32),
-    /// No job at or after the cursor has one.
-    End,
 }
 
 impl JobHeads {
@@ -135,6 +135,9 @@ impl JobHeads {
             with_channel: AtomicUsize::new(0),
             installing: AtomicUsize::new(0),
             kills: AtomicU64::new(0),
+            closed: AtomicU32::new(0),
+            #[cfg(feature = "fault-closed-clear-late")]
+            late: AtomicU32::new(0),
         }
     }
 
@@ -398,8 +401,8 @@ impl JobHeads {
 
     /// JBO2: the jobs whose head says they have an exception channel, lowest slot first, read with no lock (a scan's list of candidates: each is
     /// then looked at through its object, under the job's own lock and the object's `OBJ`, one after the other). None at all when no job has one.
-    /// **The whole table in one step** (to the high-water mark): for the audits and the tests; a caller in a call or the fault path uses
-    /// [`JobHeads::next_with_channel`].
+    /// **The whole table in one step** (to the high-water mark): for the audits and the tests, never the reap (KLIM10: the reap takes the jobs
+    /// whose channel closed off [`JobHeads::next_closed`]'s list, so it costs the closes, not the jobs).
     pub fn with_channels(&self) -> impl Iterator<Item = JobId> + '_ {
         let n = if self.any_channel() {
             self.dir.published()
@@ -411,25 +414,100 @@ impl JobHeads {
             .filter(move |&id| self.has_channel(id))
     }
 
-    /// JBO2: the first job at or after slot `from` whose head says it has an exception channel, looking at no more than `budget` slots (KLIM1, KW1; the
-    /// reap's fallback scan, a cursor: each step looks only at the slots after the last, so a whole scan is one pass over the heads). `End` when no job has
-    /// one or none is left; `More(next)` when the budget ran out first.
-    pub fn next_with_channel(&self, from: u32, budget: usize) -> ChannelStep {
-        if !self.any_channel() {
-            return ChannelStep::End;
-        }
-        let end = self.dir.published();
-        let stop = u32::try_from(budget)
-            .map_or(end, |b| from.saturating_add(b))
-            .min(end);
-        match (from..stop)
-            .map(JobId::from_index)
-            .find(|&id| self.has_channel(id))
+    /// KLIM10: the user end of job `id`'s exception channel closed (the registry's watch, `Dying::peer_told`, after the kernel end's word was stored): put the
+    /// job on the stack the reap takes from, unless it is on it already (or in a list a reaper claimed and has not reached: that reaper looks at the job after
+    /// this close, see below). No allocation, no lock, no wait: the node is the job's own head.
+    ///
+    /// **Ordering.** The 0 to 1 step of `closed_link` is an acquire-release compare-and-swap: it takes the head's link from a reaper's release store of 0
+    /// (so the reaper's read of the link's old next word is over before the word is written again). The next word is stored, then the stack's head swung
+    /// to this job by a release compare-and-swap, so a reaper's acquire swap of the head sees the word (and, through the chain of read-modify-writes, the
+    /// words of every job below). **No close is lost:** a push refused because the job is queued is a close the reaper that claims it still sees: that
+    /// reaper stores 0 in the link *before* it looks at the job's channel, and the look takes the end's lock, which the close's take (before this call)
+    /// released: either the look comes after the close (and sees it), or the close's take is after the look's, which is after the 0, and then this
+    /// compare-and-swap, after the close's take, sees the 0 and pushes.
+    /// The look reads the job's object and its end under their locks and not the head's hint bit (a store then a load with nothing to order them). One close the
+    /// entry cannot cover: the user end closed while its install was between the begin and the commit (the end is not the job's yet); the commit looks at the
+    /// end itself after it stores it (`ksys::exception::install_commit`).
+    pub fn note_closed(&self, id: JobId) -> bool {
+        let Some(h) = self.head(id) else { return false };
+        if h.closed_link
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            Some(id) => ChannelStep::Found(id),
-            None if stop >= end => ChannelStep::End,
-            None => ChannelStep::More(stop),
+            return true;
         }
+        let me = id.index().saturating_add(1);
+        let mut top = self.closed.load(Ordering::Relaxed);
+        loop {
+            // (the word is the stack's head plus one past the nil: 1 is the bottom, `n + 2` the job of slot `n` below)
+            h.closed_link
+                .store(top.saturating_add(1), Ordering::Relaxed);
+            let order = if cfg!(feature = "fault-closed-relaxed") {
+                Ordering::Relaxed
+            } else {
+                Ordering::Release
+            };
+            match self
+                .closed
+                .compare_exchange_weak(top, me, order, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => top = now,
+            }
+        }
+    }
+
+    /// KLIM10: are there jobs on the stack of closed channels? One load (the reap's look before it claims).
+    pub fn closed_pending(&self) -> bool {
+        self.closed.load(Ordering::Acquire) != 0
+    }
+
+    /// KLIM10: take every job off the stack of closed channels at once (one swap: the list is the caller's alone, however many reapers there are, and no
+    /// pop can meet a head that was pushed again, so there is no ABA). The cursor [`JobHeads::next_closed`] walks; 0 for an empty stack.
+    pub fn claim_closed(&self) -> u32 {
+        self.closed.swap(0, Ordering::Acquire)
+    }
+
+    /// KLIM10: the next job of a claimed list, the cursor moved on (0 at the end). The job's link is read first and then set to 0, so a close after it
+    /// pushes the job again, and the caller looks at the job's channel **after** this call: a close that was refused while the job was in the list is seen
+    /// by that look (see [`JobHeads::note_closed`]). A job can have gone, and its slot be another's: the caller reads everything it acts on through
+    /// the job's object (a stale entry is a look at nothing).
+    pub fn next_closed(&self, cursor: &mut u32) -> Option<JobId> {
+        #[cfg(feature = "fault-closed-clear-late")]
+        if *cursor == 0 {
+            let before = self.late.swap(0, Ordering::AcqRel);
+            if let Some(p) = before
+                .checked_sub(1)
+                .and_then(|i| self.head(JobId::from_index(i)))
+            {
+                p.closed_link.store(0, Ordering::Release);
+            }
+        }
+        let me = cursor.checked_sub(1)?;
+        let id = JobId::from_index(me);
+        let Some(h) = self.head(id) else {
+            // (a slot that is not made cannot have been pushed: a stale or invented cursor ends the walk)
+            *cursor = 0;
+            return None;
+        };
+        let link = h.closed_link.load(Ordering::Acquire);
+        debug_assert!(link >= 1, "a job in a claimed list has its link set");
+        *cursor = link.saturating_sub(1);
+        #[cfg(not(feature = "fault-closed-clear-late"))]
+        h.closed_link.store(0, Ordering::Release);
+        #[cfg(feature = "fault-closed-clear-late")]
+        {
+            // (the negative control: the link is cleared when the next job is taken, so after the caller's look at this one: a close that is refused
+            // meanwhile is a close nobody looks at)
+            let before = self.late.swap(me.saturating_add(1), Ordering::AcqRel);
+            if let Some(p) = before
+                .checked_sub(1)
+                .and_then(|i| self.head(JobId::from_index(i)))
+            {
+                p.closed_link.store(0, Ordering::Release);
+            }
+        }
+        Some(id)
     }
 
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a
@@ -570,5 +648,69 @@ mod tests {
         heads.end_install(id, 2);
         assert!(!heads.covers(id));
         assert!(!heads.any_cover());
+    }
+
+    /// KLIM10: the stack of closed channels queues a job once, hands every job over once, and queues it again after it was handed over.
+    #[test]
+    fn the_closed_stack_queues_once_and_hands_over_each_job_once() {
+        let heads = JobHeads::with_slots(16);
+        let (a, b, c) = (
+            JobId::from_index(3),
+            JobId::from_index(7),
+            JobId::from_index(1),
+        );
+        assert!(!heads.closed_pending());
+        assert_eq!(heads.claim_closed(), 0, "an empty stack claims nothing");
+        for j in [a, b, a, c, b] {
+            assert!(heads.note_closed(j));
+        }
+        assert!(heads.closed_pending());
+        let mut cursor = heads.claim_closed();
+        assert!(!heads.closed_pending(), "the claim took the whole stack");
+        let mut seen = alloc::vec::Vec::new();
+        while let Some(j) = heads.next_closed(&mut cursor) {
+            if seen.is_empty() {
+                // (a close while the list is walked: the job it names is not in the walk's rest, so it is queued again)
+                assert!(heads.note_closed(j));
+            }
+            seen.push(j.index());
+        }
+        assert_eq!(seen, alloc::vec![1, 7, 3], "last in, first out, each once");
+        assert_eq!(cursor, 0);
+        assert!(
+            heads.closed_pending(),
+            "the job closed during the walk is queued"
+        );
+        let mut cursor = heads.claim_closed();
+        assert_eq!(heads.next_closed(&mut cursor).map(JobId::index), Some(1));
+        assert_eq!(heads.next_closed(&mut cursor), None);
+    }
+
+    /// KLIM10: 10,000 closes are 10,000 hand-overs and no more, whatever the table's size; and the head costs no more than it did (the link fits the
+    /// padding a head had).
+    #[test]
+    fn the_closed_stack_costs_the_closes() {
+        let jobs = crate::job::Jobs::new();
+        let ids: alloc::vec::Vec<JobId> = (0..10_000)
+            .map(|_| {
+                jobs.create(JobId::ROOT, crate::job::Limits::UNLIMITED)
+                    .unwrap()
+            })
+            .collect();
+        let heads = jobs.heads();
+        for &id in &ids {
+            assert!(heads.note_closed(id));
+        }
+        let mut cursor = heads.claim_closed();
+        let mut n = 0;
+        while heads.next_closed(&mut cursor).is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 10_000);
+        assert!(
+            core::mem::size_of::<JobHead>() <= 56,
+            "a head is {} bytes",
+            core::mem::size_of::<JobHead>()
+        );
     }
 }

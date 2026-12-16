@@ -14,7 +14,6 @@ use kcore::ipc::{self, ExcLevel, ExceptionObj, Kobjs, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::job::{JobId, Payer, Resource};
-use kcore::jobhead::ChannelStep;
 use kcore::object::ObjId;
 use kcore::sched::Tid;
 
@@ -1341,6 +1340,13 @@ pub struct Install {
     rounds: FBox<Rounds>,
 }
 
+impl Install {
+    /// The caller's handle value for the channel's user end (already in the caller's table: it may be closed before the commit).
+    pub fn handle(&self) -> u64 {
+        self.handle.0
+    }
+}
+
 /// The part of an [`Install`] that moves between its steps.
 struct Rounds {
     /// The process being covered, a round at a time ([`cover_round`]), and what has been built for its threads.
@@ -1520,6 +1526,12 @@ pub fn install_commit(
                 .shared
                 .ktable
                 .with_table_mut(|t| t.close(&mut us.objs(), old));
+        }
+        // (KLIM10: the user end may have closed between the begin, which handed it out, and the store above: that close named the job, and its entry was
+        // looked at while the end was not the job's yet, so no later close will name it. The end is looked at here, after the store, and taken as the reap
+        // takes it: a close before the store is seen by this look, one after it finds the end stored)
+        if ipc::channel_peer_closed(&us.shared.reg, &us.shared.ktable, install.kernel_end) {
+            take_closed_end(us, jobs, obj, install.kernel_end);
         }
     }
     Ok(install.handle.0)
@@ -1945,9 +1957,9 @@ pub fn is_exception(us: &Shared, obj: ObjId) -> bool {
     ipc::is_kind(&us.reg, obj, abi::info::kind::EXCEPTION)
 }
 
-/// The job exception channels whose kernel end has lost its reader, as the scan finds them: every job with a channel whose user end is gone (KSC4: the
-/// index `reap_closed_job_channels` takes them from replaced this look at every job; it stays as the oracle of the tests, and as the fallback should the log
-/// have lost an entry).
+/// The job exception channels whose kernel end has lost its reader, as the scan finds them: every job with a channel whose user end is gone (KSC4, KLIM10: the
+/// stack `reap_closed_job_channels` takes them from replaced this look at every job; it stays as the oracle of the tests: a look at every job with a channel,
+/// which no call makes).
 pub fn closed_job_channels_scan(us: &Shared, jobs: &mut dyn JobsAt) -> Vec<kcore::job::JobId> {
     let mut v: Vec<kcore::job::JobId> = job_channels(us, jobs)
         .into_iter()
@@ -1978,69 +1990,73 @@ fn job_end(us: &Shared, jobs: &mut dyn JobsAt, j: kcore::job::JobId) -> Option<(
     Some((obj, ipc::job_exc(&us.reg, obj)?))
 }
 
-/// The job's object and its channel's kernel end, if its reader is gone (read through [`job_end`], the channel looked at after).
+/// The job's object and its channel's kernel end, if its reader is gone. **No look at the head's lock-free hint bit first** (KLIM10: the reaper's store of 0 in
+/// the job's link and a hint read are a store then a load with nothing between them to order against a closer's install; the object's `OBJ`, which every
+/// close and install takes, orders them): the object is read from the head under the ledger's lock and the end under the object's `OBJ`, one job a close.
 fn closed_channel_of(
     us: &Shared,
     jobs: &mut dyn JobsAt,
     j: kcore::job::JobId,
 ) -> Option<(ObjId, Handle)> {
-    job_end(us, jobs, j).filter(|(_, h)| ipc::channel_peer_closed(&us.reg, &us.ktable, *h))
+    let obj = jobs.at(|l| l.heads().obj(j))?;
+    let end = ipc::job_exc(&us.reg, obj)?;
+    ipc::channel_peer_closed(&us.reg, &us.ktable, end).then_some((obj, end))
 }
 
-/// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
-/// calls this when objects have been destroyed). A process's own channel goes with the process. What a close leaves owed is paid by the caller's
-/// installed dying list (ORG1, KW1). The registry counts the deaths of watched peers (`Shared::dead_peers_take`): one swap when none died, a look at
-/// every job with a channel when some did.
-pub fn reap_closed_job_channels(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt) {
-    if !reap_job_channels_begin(us) {
-        return;
-    }
-    let mut from = 0u32;
-    while reap_job_channels_step(us, jobs, &mut from) {}
-}
-
-/// The start of a reap (KLIM1, KW1): swaps the count of deaths of watched job channels; false when none died (nothing to look at).
-pub fn reap_job_channels_begin(us: &mut impl AsProcCx) -> bool {
-    us.proc_cx()
-        .objs()
-        .shared()
-        .dead_peers_take(kcore::object::CLOSE_JOB_EXC)
-        != 0
-}
-
-/// One step of a reap: the heads from `from` on, [`kcore::job::JOB_WALK_BUDGET`] of them at most, up to the first job whose channel's user end closed, whose
-/// kernel end is closed (one job at a time, so that no list is made: this runs where nothing may be refused). `from` moves on; false when the walk is done.
-/// The kernel runs each step in a section and a pin of its own and passes a preemption point between two (no lock is held between steps).
-pub fn reap_job_channels_step(
-    us: &mut impl AsProcCx,
-    jobs: &mut dyn JobsAt,
-    from: &mut u32,
-) -> bool {
-    let us = &mut us.proc_cx();
-    let j = match jobs
-        .heads()
-        .next_with_channel(*from, kcore::job::JOB_WALK_BUDGET)
-    {
-        ChannelStep::Found(j) => j,
-        ChannelStep::More(next) => {
-            *from = next;
-            return true;
-        }
-        ChannelStep::End => return false,
-    };
-    *from = j.index().saturating_add(1);
-    let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
-        return true;
-    };
+/// The job object `obj`'s kernel end `h`, whose peer closed, taken out and closed (JBO2: the end taken out of the job's object under its `OBJ` only if it
+/// is still the end whose peer closed (a replaced end is left), the head's bit with it; closed after that lock is let go: the close takes the channel's own and
+/// credits the job; KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list).
+fn take_closed_end(us: &mut ProcCx<'_>, jobs: &mut dyn JobsAt, obj: ObjId, h: Handle) {
     let shared = us.shared;
     let mut ktable_g = shared.ktable.lock();
     let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
-    // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
-    // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)
     if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
-        // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list)
         let _ = ktable.close_bounded(objs, h);
     }
-    true
+}
+
+/// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
+/// calls this when objects have been destroyed). A process's own channel goes with the process. What a close leaves owed is paid by the caller's
+/// installed dying list (ORG1, KW1). **The work is the closes, not the jobs** (KLIM10): the close that told the kernel end its peer is gone pushed the job
+/// on the heads' stack of closed channels (`Dying::peer_told`, `JobHeads::note_closed`), and the reap takes that stack and looks at those jobs and no
+/// other; with no death it is one swap of the registry's count.
+pub fn reap_closed_job_channels(us: &mut impl AsProcCx, jobs: &mut dyn JobsAt) {
+    let mut cursor = reap_job_channels_begin(us, jobs);
+    while reap_job_channels_step(us, jobs, &mut cursor) {}
+}
+
+/// The start of a reap (KLIM1, KW1): swaps the count of deaths of watched job channels and, when some died, takes the stack of the jobs they were pushed
+/// for (one swap, nothing allocated); the cursor of the steps ([`JobHeads::next_closed`]), 0 when none died (nothing to look at).
+pub fn reap_job_channels_begin(us: &mut impl AsProcCx, jobs: &dyn JobsAt) -> u32 {
+    if us
+        .proc_cx()
+        .objs()
+        .shared()
+        .dead_peers_take(kcore::object::CLOSE_JOB_EXC)
+        == 0
+    {
+        return 0;
+    }
+    jobs.heads().claim_closed()
+}
+
+/// One step of a reap: the next job of the claimed list, its channel's kernel end closed if its user end has closed (one job at a time, so that no list is
+/// made: this runs where nothing may be refused). `cursor` moves on; false when the list is done (nothing more to look at). The job is looked at after its link was cleared, so a
+/// close that comes meanwhile pushes it again or is seen by this look (`JobHeads::note_closed`). The kernel runs each step in a section and a pin of its own
+/// and passes a preemption point between two (no lock is held between steps); a step is one job's look, whatever the number of jobs.
+pub fn reap_job_channels_step(
+    us: &mut impl AsProcCx,
+    jobs: &mut dyn JobsAt,
+    cursor: &mut u32,
+) -> bool {
+    let us = &mut us.proc_cx();
+    let Some(j) = jobs.heads().next_closed(cursor) else {
+        return false;
+    };
+    let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
+        return *cursor != 0;
+    };
+    take_closed_end(us, jobs, obj, h);
+    *cursor != 0
 }

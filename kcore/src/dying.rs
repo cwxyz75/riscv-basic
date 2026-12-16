@@ -40,6 +40,9 @@ pub struct DyEnv<'a, T: Object> {
     pub credit: &'a dyn Fn(JobId, usize, u64),
     /// A destroyed object with a `track_key` (a memory-pressure object) leaves the list of the job that pays for it (ORG2, K18: the job tree holds it).
     pub unlist: &'a dyn Fn(JobId, ObjId),
+    /// A survivor watched for its peer's death was told, `(kind, tag)` of its watch (KLIM10): the owner puts what the tag names where its reaper will find it, with
+    /// no allocation and no wait (a job's exception channel: the job is pushed on the heads' stack of closed channels). Called before the kind's count is bumped.
+    pub watch_told: &'a dyn Fn(usize, u64),
 }
 
 impl<T: Object> DyEnv<'_, T> {
@@ -209,7 +212,9 @@ impl Dying {
     /// A survivor watched for its peer's death was told (ORG1, KSC4): counted for its owner's reaper, after the survivor's word was stored (a reaper that
     /// swaps the counter then finds the death in the object), and noted in this list's own mask.
     fn peer_told<T: Object>(&mut self, env: &mut DyEnv<'_, T>, watch: Option<(usize, u64)>) {
-        if let Some((kind, _)) = watch {
+        if let Some((kind, tag)) = watch {
+            // (the entry first, the count after: a reaper that swaps the count finds the entry)
+            (env.watch_told)(kind, tag);
             if env.shared.dead_peer_bump(kind) {
                 self.dead |= 1u8.checked_shl(kind as u32).unwrap_or(0);
             }

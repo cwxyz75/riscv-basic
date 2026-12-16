@@ -19826,6 +19826,65 @@ fn a_job_channel_outlives_the_job_handles() -> Outcome {
     Ok(())
 }
 
+/// KLIM10: closing the user end of the exception channel of the last of many jobs reaps that job's kernel end and no other: the reap finds the job
+/// by the close that named it (the heads' stack of closed channels), not by a look at every job with a channel. The job's kernel bytes, which the channel
+/// (both ends and the queue's room) was charged to, are back at what the job cost without it once the call that closed the end returns (the reap runs at its
+/// tail); every other job still holds its channel's charge, and a second close after the first is reaped as well.
+fn closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end() -> Outcome {
+    const N: usize = 200;
+    let root = root_job()?;
+    let mut jobs: Vec<(u64, u64)> = Vec::new();
+    let mut bare = 0u64;
+    let mut held = 0u64;
+    for i in 0..N {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let before = job_use(j, R::KernelBytes)?.0;
+        let ch = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+        if i == 0 {
+            bare = before;
+            held = job_use(j, R::KernelBytes)?.0;
+            ensure!(
+                held > bare,
+                "a channel is charged to its job ({held} over {bare})"
+            );
+        }
+        jobs.push((j, ch));
+    }
+    let (last, last_ch) = jobs[N - 1];
+    ensure_eq!(
+        job_use(last, R::KernelBytes)?.0,
+        held,
+        "the last job holds its channel's charge"
+    );
+    sys::handle_close(last_ch);
+    job_settled(last, R::KernelBytes, bare)?;
+    for &(j, _) in &jobs[..N - 1] {
+        ensure_eq!(
+            job_use(j, R::KernelBytes)?.0,
+            held,
+            "the other jobs keep their channels"
+        );
+    }
+    // (a job in the middle, and then the first: the same, one close each)
+    for k in [N / 2, 0] {
+        sys::handle_close(jobs[k].1);
+        job_settled(jobs[k].0, R::KernelBytes, bare)?;
+    }
+    ensure_eq!(
+        job_use(jobs[1].0, R::KernelBytes)?.0,
+        held,
+        "a neighbour keeps its channel"
+    );
+    for (k, &(j, ch)) in jobs.iter().enumerate() {
+        if ![0, N / 2, N - 1].contains(&k) {
+            sys::handle_close(ch);
+        }
+        sys::handle_close(j);
+    }
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// A process with a pending exception that is killed leaks nothing (the end-of-suite checks count objects, frames and charges), and a process
 /// whose channel nobody reads any more ends as it always did.
 fn a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped(
@@ -57034,6 +57093,10 @@ pub fn app_main() -> i32 {
         (
             "a_job_channel_outlives_the_job_handles",
             a_job_channel_outlives_the_job_handles,
+        ),
+        (
+            "closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end",
+            closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end,
         ),
         (
             "a_pager_serves_a_vmo_to_a_reader_in_another_process",
