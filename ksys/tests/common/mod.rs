@@ -105,7 +105,7 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
         .map_region(&mut vmos, RO, 1, ro, 0, Perms::R.user())
         .unwrap();
     // (KLIM12: the CPU accounting records are the ledger's slots', as the kernel's are: a charge counts in the jobs above)
-    let job_sched = kcore::jobsched::JobSchedTable::on(jobs.dir().clone());
+    let job_sched = kcore::jobsched::JobSchedTable::over(&jobs);
     World {
         objs: ksys::host_kobjs(),
         handles: HandleTable::new(handles),

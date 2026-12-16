@@ -60,22 +60,22 @@ fn held_to_maximum(t: ksys::SchedTarget) {
 #[inline(never)]
 pub(super) fn job_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;
-    let job = pinned(|| {
+    let (job, limits) = pinned(|| {
         let shared = shared();
-        ksys::job_set_sched(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)
+        ksys::job_set_sched_own(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)
     })
     .map_err(|e: Status| (e, None, None))?;
-    sync_budgets(job);
+    clamp_below(job, limits);
     cap_priorities(job);
     Ok((None, None))
 }
 
-/// The real-time budget of `job` and of every job below it mirrored from its limits (the CPU accounting table's copy), the jobs below found through the child
-/// lists and no more than `kcore::job::JOB_WALK_BUDGET` of them a step, with a preemption point between two steps and each step in a pin of its own (KLIM12,
-/// KW1): the cost follows the subtree whose limits this call just changed, not the number of jobs. The walk holds a use of the job it stands on between steps, so
-/// the jobs it has not reached cannot be freed under it.
+/// The limits of every job below `job` clamped to `limits` (PR1) and their real-time budgets mirrored into the CPU accounting table (the job's own too), the jobs found
+/// through the child lists and no more than `kcore::job::JOB_WALK_BUDGET` of them a step (KLIM12, KW1): a preemption point between steps, each step in a pin of its
+/// own, none inside one. The walk holds a use of the job it stands on between steps, so the jobs it has not reached cannot be freed under it. The cost follows the
+/// subtree whose limits this call changes, never the number of jobs, and no lock is held across a step (the ordering argument is `Jobs::clamp_below_step`'s).
 #[inline(never)]
-fn sync_budgets(job: JobId) {
+fn clamp_below(job: JobId, limits: kcore::job::SchedLimits) {
     let mut walk = pinned(|| {
         let mut guard = kmem::jobs();
         let jobs = guard.jobs();
@@ -84,11 +84,11 @@ fn sync_budgets(job: JobId) {
     });
     loop {
         let more = pinned(|| {
-            thread::job_sched().sync_below_step(
-                kmem::jobs().jobs(),
-                &mut walk,
-                kcore::job::JOB_WALK_BUDGET,
-            )
+            let mut guard = kmem::jobs();
+            let jobs = guard.jobs();
+            jobs.clamp_below_step(&mut walk, limits, kcore::job::JOB_WALK_BUDGET, |j| {
+                thread::job_sched().sync_budget(jobs, j)
+            })
         });
         if !more {
             return;

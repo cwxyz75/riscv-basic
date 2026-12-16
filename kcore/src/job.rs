@@ -638,6 +638,8 @@ struct Tree {
     /// Every job's record: the ledger's counters, the hot words, the heads, the CPU accounting and the per-job locks (KLIM1: one directory of chunks that
     /// never move; the ledger, the heads and the CPU table are views of it).
     dir: alloc::sync::Arc<dyn JobDir>,
+    /// KLIM12: what each hart has run for jobs and not yet added to their records (`jobsched::CpuCells`): a job that ends hands its share up its chain.
+    cpu: alloc::sync::Arc<crate::jobsched::CpuCells>,
     live: AtomicUsize,
     /// What belongs to the machine and not to a job (LGS2, `crate::machine`): the commit and its limit, the frames of kernel memory jobs pay for,
     /// the kernel's own accounts, the stack slots' frames, the heap's account and grant, the swap areas' slot maps and the pressure cell. All
@@ -933,6 +935,7 @@ impl Jobs {
         stocks: alloc::boxed::Box<dyn crate::ledger::Stocks>,
         dir: alloc::sync::Arc<dyn JobDir>,
     ) -> Jobs {
+        let harts = stocks.count();
         // (the ledger takes the root's slot, and the stock cells' encoding must name every slot the directory may ever have)
         let ledger = crate::ledger::Ledger::with_stocks(
             stocks,
@@ -948,9 +951,15 @@ impl Jobs {
         }
         let heads =
             alloc::sync::Arc::new(crate::jobhead::JobHeads::on(alloc::sync::Arc::clone(&dir)));
+        // (KLIM12: the harts' pending CPU time, 64 bytes a hart, boot memory)
+        let cpu = alloc::sync::Arc::new(crate::jobsched::CpuCells::new(
+            alloc::sync::Arc::clone(&dir),
+            harts,
+        ));
         Jobs(alloc::sync::Arc::new(Tree {
             ledger,
             dir,
+            cpu,
             live: AtomicUsize::new(1),
             machine,
             heads,
@@ -966,6 +975,11 @@ impl Jobs {
     /// The most job slots the table will ever have.
     pub fn capacity(&self) -> usize {
         self.0.dir.capacity() as usize
+    }
+
+    /// The harts' pending CPU time (KLIM12): what `jobsched::JobSchedTable::over` shares.
+    pub fn cpu_cells(&self) -> &alloc::sync::Arc<crate::jobsched::CpuCells> {
+        &self.0.cpu
     }
 
     /// The directory of job slots: what the CPU accounting table (`jobsched::JobSchedTable::on`) and the kernel's debug reports share.
@@ -1546,11 +1560,6 @@ impl Jobs {
 
     /// The hot words and the body's limits of a slot that holds no job: as `free_record` and a refused `create` leave them.
     fn reset_words(&self, id: JobId, hot: &Hot) {
-        // (KLIM12: the slot's accounting generation moves before its parent goes, so a charge of the job that ended, which comes late, is dropped at its tag's check and never climbs
-        // the chain of whatever job takes the slot next)
-        if let Some(s) = self.0.dir.slot(id.index()) {
-            s.sched().retire();
-        }
         self.0.heads.set_parent(id, None);
         hot.deny.store(0, Ordering::Release);
         hot.regions.store(UNLIMITED, Ordering::Release);
@@ -1630,6 +1639,9 @@ impl Jobs {
                 .all(|&r| self.0.ledger.io_usage(id, r).unwrap_or(0) == 0),
             "a freed job still has device usage"
         );
+        // (KLIM12: the job's accounting ends here, **before** `Ledger::free` clears its parent: the slot's generation moves on, so a charge of the job that comes late is dropped
+        // at its tag's check, and what the harts hold for the job goes up the chain, which is still whole)
+        self.0.cpu.retire(id.index());
         // (the counters' record, its stock on every hart and its head: `Ledger::free` credits the parent's chain one job)
         self.on_hart(|h| self.0.ledger.free(h, id, Some(&self.0.heads)));
         h.deny.store(0, Ordering::Release);
@@ -2235,11 +2247,18 @@ impl Jobs {
         .ok_or(JobError::NoSuchJob)
     }
 
-    /// Set a job's scheduling limits. Each value may not exceed the parent's (PR2, checked under the job's lock against the parent's word); lowering
-    /// one lowers it in every descendant too (PR1): a walk of the subtree in pre-order, each job under its own lock, the job's own value written
-    /// before its children are read (so a child made meanwhile inherits the new value or is in the list the walk reads). The caller must then clamp
-    /// the base priority of the threads in the subtree (see `is_within`).
+    /// Set a job's scheduling limits **and clamp every descendant in one go**: [`Jobs::set_sched_own`] and then [`Jobs::clamp_below_step`] to the end of the subtree. The host
+    /// tests' form; a call in the kernel takes the steps itself, with a preemption point between them.
     pub fn set_sched(&self, id: JobId, s: SchedLimits) -> Result<(), SchedError> {
+        self.set_sched_own(id, s)?;
+        let mut w = self.walk(id);
+        while self.clamp_below_step(&mut w, s, usize::MAX, |_| {}) {}
+        Ok(())
+    }
+
+    /// Set a job's own scheduling limits (PR2, checked under the job's lock against the parent's word). Lowering one lowers it in every descendant too (PR1), which
+    /// the caller does with [`Jobs::clamp_below_step`] on a [`Jobs::walk`] of the job, and then clamps the base priority of the threads in the subtree (see `is_within`).
+    pub fn set_sched_own(&self, id: JobId, s: SchedLimits) -> Result<(), SchedError> {
         if !self.exists(id) {
             return Err(SchedError::NoSuchJob);
         }
@@ -2254,23 +2273,41 @@ impl Jobs {
         let parent = self.parent(id);
         let hot = self.hot(id).ok_or(SchedError::NoSuchJob)?;
         let parent_hot = parent.and_then(|p| self.hot(p));
-        let set = self
-            .locked(id, |b| {
-                if let Some(p) = parent_hot {
-                    let ps = unpack_sched(p.sched.load(Ordering::Acquire));
-                    if s.max_prio > ps.max_prio || s.rt_budget > ps.rt_budget {
-                        return Err(SchedError::AboveParent);
-                    }
+        self.locked(id, |b| {
+            if let Some(p) = parent_hot {
+                let ps = unpack_sched(p.sched.load(Ordering::Acquire));
+                if s.max_prio > ps.max_prio || s.rt_budget > ps.rt_budget {
+                    return Err(SchedError::AboveParent);
                 }
-                hot.sched.store(pack_sched(s), Ordering::Release);
-                b.sched_gen = b.sched_gen.wrapping_add(1);
-                Ok(())
-            })
-            .unwrap_or(Err(SchedError::NoSuchJob));
-        set?;
-        // (the descendants, one job at a time: a job-level walk of the subtree, which visits each job once)
-        let mut w = self.walk(id);
-        while let Some(j) = self.walk_jobs_next(&mut w) {
+            }
+            hot.sched.store(pack_sched(s), Ordering::Release);
+            b.sched_gen = b.sched_gen.wrapping_add(1);
+            Ok(())
+        })
+        .unwrap_or(Err(SchedError::NoSuchJob))
+    }
+
+    /// One step of the clamp of the jobs below the walk's target (PR1, KLIM12): no more than `budget` jobs of the subtree's pre-order, each under its own lock alone,
+    /// have their `max_prio` and `rt_budget` lowered to `s`'s where they are above it, and `f` is called on each after its lock is let go (the kernel mirrors the
+    /// RT budget there). True while the walk has jobs left; the caller passes its preemption point between steps, holding the walk (a use of the job it stands on).
+    ///
+    /// **Ordering.** The target's own value is stored first ([`Jobs::set_sched_own`]), the descendants after it, top down: a job is clamped only after its parent
+    /// has been, so the limits a reader sees along a chain are always some old values then some new, never a descendant newly clamped under an ancestor that is
+    /// not yet. A job made below the walk meanwhile takes its parent's value in the take that links it (so one made under a clamped parent is clamped, one under a
+    /// job not yet reached is visited by the walk, which reads the child lists live). Between two steps a job not yet reached still has the value it had before the
+    /// call, a value that was legal then; the call is not atomic across jobs, as the unsliced walk, which also took one lock a job, was not; slicing widens the
+    /// window and adds no state. A concurrent charge or priority check reads one job's word, and sees its old or its new value.
+    pub fn clamp_below_step(
+        &self,
+        w: &mut Walk,
+        s: SchedLimits,
+        budget: usize,
+        mut f: impl FnMut(JobId),
+    ) -> bool {
+        for _ in 0..budget {
+            let Some(j) = self.walk_jobs_next(w) else {
+                return false;
+            };
             if let Some(h) = self.hot(j) {
                 let _ = self.locked(j, |b| {
                     let mut cur = unpack_sched(h.sched.load(Ordering::Acquire));
@@ -2280,8 +2317,9 @@ impl Jobs {
                     b.sched_gen = b.sched_gen.wrapping_add(1);
                 });
             }
+            f(j);
         }
-        Ok(())
+        !w.ended()
     }
 
     /// The next job below the walk's target in pre-order (the target itself is not given), with no process visited: the walk's cursor moves from

@@ -75,6 +75,9 @@ fn handle(w: &mut World, id: JobId) -> u64 {
 /// The most a call of the inventory may cost, whatever the count: a few reads of the ledger, a step's worth of looks at most.
 const BOUND: u64 = JOB_WALK_BUDGET as u64;
 
+/// A step of the subtree walks: a budget of jobs, each costing a few lock takes (its own, its parent's to find the next sibling) and slot lookups, whatever the count.
+const STEP_BOUND: u64 = JOB_WALK_BUDGET as u64 * 24;
+
 #[test]
 fn the_job_topic_costs_the_same_over_ten_jobs_and_ten_thousand() {
     let mut costs = Vec::new();
@@ -121,13 +124,15 @@ fn job_set_sched_syncs_the_jobs_below_and_no_others() {
         let (w, ids) = table(n);
         let leaf = ids[n - 1];
         let (c, _) = cost(&w.jobs, || {
-            w.jobs.set_sched(leaf, sched).unwrap();
-            // (the kernel's mirror of the budgets, `kernel/src/user/jobcalls.rs`: the job's own, then the walk of the jobs below it)
+            w.jobs.set_sched_own(leaf, sched).unwrap();
+            // (the kernel's clamp and mirror, `kernel/src/user/jobcalls.rs::clamp_below`: the job's own, then the walk of the jobs below it)
             w.job_sched.sync_budget(&w.jobs, leaf);
             let mut walk = w.jobs.walk(leaf);
             while w
-                .job_sched
-                .sync_below_step(&w.jobs, &mut walk, JOB_WALK_BUDGET)
+                .jobs
+                .clamp_below_step(&mut walk, sched, JOB_WALK_BUDGET, |j| {
+                    w.job_sched.sync_budget(&w.jobs, j)
+                })
             {}
         });
         costs.push((n, c));
@@ -153,12 +158,12 @@ fn the_budget_mirror_reaches_the_subtree() {
         rt_budget: 1_000_000,
         cpu_weight: 5,
     };
-    jobs.set_sched(a, sched).unwrap();
+    jobs.set_sched_own(a, sched).unwrap();
     w.job_sched.sync_budget(jobs, a);
     let mut walk = jobs.walk(a);
     // (one job a step: a step that stops with the walk part-way goes on where it was)
     let mut steps = 0;
-    while w.job_sched.sync_below_step(jobs, &mut walk, 1) {
+    while jobs.clamp_below_step(&mut walk, sched, 1, |j| w.job_sched.sync_budget(jobs, j)) {
         steps += 1;
     }
     assert!(steps >= 3, "{steps} steps for three jobs below");
@@ -283,24 +288,26 @@ fn the_whole_table_forms_say_so_and_cost_the_table() {
     assert!(w.jobs.heads().slot_looks() - before >= MANY as u64);
 }
 
-/// KLIM12: harts charge the jobs of one subtree at once, and the root's total loses none of it (the adds are atomic, no ordering pair is involved).
+/// KLIM12: harts charge at once, each into its own cells, and every nanosecond is in the jobs above when it is read: more jobs than a hart has cells (so cells are
+/// evicted and flushed while the others charge), and the sum of the figures is the total charged. Exact once the charging stops.
 #[test]
-fn concurrent_charges_add_up_in_the_job_above() {
-    let (w, ids) = table(FEW);
+fn concurrent_charges_from_several_harts_sum_to_the_total() {
+    const HARTS: usize = 4;
+    let (w, _) = table(FEW);
     let a = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let kids: Vec<JobId> = (0..4)
+    let kids: Vec<JobId> = (0..20)
         .map(|_| w.jobs.create(a, Limits::UNLIMITED).unwrap())
         .collect();
     let tags: Vec<u64> = kids.iter().map(|k| w.job_sched.tag(k.index())).collect();
     let table = std::sync::Arc::new(w.job_sched);
-    let _ = ids;
-    let hs: Vec<_> = tags
-        .into_iter()
-        .map(|t| {
-            let table = table.clone();
+    let hs: Vec<_> = (0..HARTS)
+        .map(|h| {
+            let (table, tags) = (table.clone(), tags.clone());
             std::thread::spawn(move || {
-                for _ in 0..CHARGES {
-                    table.charge(t, 3, false, 1);
+                for i in 0..CHARGES {
+                    // (a hart runs jobs in turn: 20 jobs over 8 cells, and one of them charged with an amount that fills a cell)
+                    let t = tags[(i as usize * 7 + h) % tags.len()];
+                    table.charge_on(h, t, if i % 1000 == 999 { 1 << 29 } else { 3 }, false, 1);
                 }
             })
         })
@@ -308,6 +315,122 @@ fn concurrent_charges_add_up_in_the_job_above() {
     for h in hs {
         h.join().unwrap();
     }
-    assert_eq!(table.cpu(a.index()), 4 * CHARGES * 3);
-    assert_eq!(table.cpu(JobId::ROOT.index()), 4 * CHARGES * 3);
+    let per_hart = (CHARGES - CHARGES / 1000) * 3 + (CHARGES / 1000) * (1 << 29);
+    let total = HARTS as u64 * per_hart;
+    let sum: u64 = kids.iter().map(|k| table.cpu(k.index())).sum();
+    assert_eq!(sum, total, "the figures of the jobs are the charged total");
+    assert_eq!(table.cpu(a.index()), total);
+    assert_eq!(table.cpu(JobId::ROOT.index()), total);
+}
+
+/// A charge touches the hart's own cells: no lock, and the same few lookups over 10 and over 10,000 jobs (the climb comes with an eviction, a full cell or the job's end).
+#[test]
+fn a_charge_costs_the_same_over_ten_jobs_and_ten_thousand() {
+    let mut costs = Vec::new();
+    for n in [FEW, MANY] {
+        let (w, ids) = table(n);
+        let tag = w.job_sched.tag(ids[n - 1].index());
+        let (c, _) = cost(&w.jobs, || {
+            for _ in 0..100 {
+                w.job_sched.charge_on(1, tag, 5, false, 1);
+            }
+        });
+        assert_eq!(w.job_sched.cpu(ids[n - 1].index()), 500);
+        costs.push((n, c));
+    }
+    assert_eq!(costs[0].1, costs[1].1, "{costs:?}");
+    assert!(
+        costs[1].1 <= 100 * 2,
+        "{costs:?}: two lookups a charge at most"
+    );
+}
+
+/// A job that ended has its share handed up its chain, and its slot, used again, starts from nothing: what the harts held for the old job is not the new one's.
+#[test]
+fn a_slot_used_again_starts_from_nothing_and_the_old_time_stays_above() {
+    let (w, _) = table(FEW);
+    let jobs = &w.jobs;
+    let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let c = jobs.create(a, Limits::UNLIMITED).unwrap();
+    w.job_sched
+        .charge_on(2, w.job_sched.tag(c.index()), 40, false, 1);
+    w.job_sched
+        .charge_on(3, w.job_sched.tag(c.index()), 2, false, 1);
+    let before = w.job_sched.cpu(a.index());
+    assert_eq!(before, 42);
+    jobs.release(c);
+    assert_eq!(jobs.unlink_pending(usize::MAX), 1);
+    assert_eq!(
+        w.job_sched.cpu(a.index()),
+        42,
+        "the share went up when the job ended"
+    );
+    // (the slot comes back for a job somewhere else)
+    let d = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    assert_eq!(d.index(), c.index());
+    w.job_sched.reset(d.index());
+    assert_eq!(w.job_sched.cpu(d.index()), 0);
+    w.job_sched
+        .charge_on(2, w.job_sched.tag(d.index()), 5, false, 1);
+    assert_eq!(
+        (w.job_sched.cpu(d.index()), w.job_sched.cpu(a.index())),
+        (5, 42)
+    );
+}
+
+/// KLIM12: the clamp of a `job_set_sched` goes in steps of 256 jobs and ends where the unsliced one does: 10,000 jobs in three levels with limits of their own, the
+/// same job lowered both ways, every job's limits equal at the end and no step more than the bound.
+#[test]
+fn the_clamp_is_sliced_and_ends_as_the_unsliced_one_does() {
+    let make = || {
+        let (w, ids) = table(MANY);
+        for (i, &j) in ids.iter().enumerate() {
+            let lim = SchedLimits {
+                max_prio: 10 + (i % 50) as u8,
+                rt_budget: 100_000 + (i as u64 % 7) * 10_000,
+                cpu_weight: 1,
+            };
+            // (the limit of a job below one is set only when it is under its parent's, as `job_set_sched` checks: the parents' own are the loosest)
+            let _ = w.jobs.set_sched_own(j, lim);
+        }
+        (w, ids)
+    };
+    let low = SchedLimits {
+        max_prio: 30,
+        rt_budget: 105_000,
+        cpu_weight: 1,
+    };
+    let (a, _) = make();
+    let (b, _) = make();
+    a.jobs.set_sched(JobId::ROOT, low).unwrap();
+    // (the same, in steps)
+    b.jobs.set_sched_own(JobId::ROOT, low).unwrap();
+    let mut walk = b.jobs.walk(JobId::ROOT);
+    let (mut steps, mut worst) = (0, 0u64);
+    loop {
+        let m = mark(&b.jobs);
+        let more = b
+            .jobs
+            .clamp_below_step(&mut walk, low, JOB_WALK_BUDGET, |j| {
+                b.job_sched.sync_budget(&b.jobs, j)
+            });
+        worst = worst.max(since(&b.jobs, &m));
+        steps += 1;
+        if !more {
+            break;
+        }
+    }
+    assert!(steps >= MANY / JOB_WALK_BUDGET, "{steps} steps");
+    assert!(
+        worst <= STEP_BOUND,
+        "a step of {JOB_WALK_BUDGET} jobs cost {worst}, bound {STEP_BOUND}"
+    );
+    let mut lowered = 0;
+    for i in 0..a.jobs.slots() as u32 {
+        let id = JobId::from_index(i);
+        assert_eq!(a.jobs.sched(id), b.jobs.sched(id), "job {i}");
+        lowered += usize::from(b.jobs.sched(id).is_some_and(|s| s.max_prio == 30));
+    }
+    assert!(lowered > 1000, "{lowered} jobs were above the new limit");
+    eprintln!("clamp: {steps} steps, worst {worst}");
 }

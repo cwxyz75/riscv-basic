@@ -950,6 +950,8 @@ pub struct HartRq<N: Class> {
     pub bad_picks: u32,
     /// Where the running thread's job is charged (SCHED-SMP-SPEC 4.10): the table is shared by every hart's queue.
     jobs: Option<alloc::sync::Arc<crate::jobsched::JobSchedTable>>,
+    /// This queue's hart (KLIM12: the cells a charge goes to).
+    hart: usize,
     /// The RT window (`now / RT_WINDOW`) the figures below belong to, and the RT-band time this hart has run in it (NM1's throttle).
     win: u64,
     rt_ran: Time,
@@ -982,6 +984,7 @@ impl<N: Class> HartRq<N> {
             next_tid: 1,
             bad_picks: 0,
             jobs: None,
+            hart: 0,
             win: 0,
             rt_ran: 0,
             demoted: BTreeSet::new(),
@@ -1000,6 +1003,11 @@ impl<N: Class> HartRq<N> {
     /// Charge every thread's CPU time to its job in `table` from now on.
     pub fn set_job_table(&mut self, table: alloc::sync::Arc<crate::jobsched::JobSchedTable>) {
         self.jobs = Some(table);
+    }
+
+    /// This queue is hart `hart`'s: its charges go to that hart's cells of the job table.
+    pub fn set_hart(&mut self, hart: usize) {
+        self.hart = hart;
     }
 
     /// Which job a thread's time is charged to (a kernel thread keeps job 0, the root's).
@@ -1211,7 +1219,8 @@ impl<N: Class> HartRq<N> {
         if let Some(j) = &self.jobs {
             // (real-time time is what a thread of real-time **base** priority runs *in the band*: a demoted thread runs as a normal one, and
             // counting it would keep the figure growing for the rest of the window after the budget is spent)
-            j.charge(
+            j.charge_on(
+                self.hart,
                 t.job(),
                 ran,
                 band(t.base.prio) == Band::Rt && t.demoted_window == 0,
