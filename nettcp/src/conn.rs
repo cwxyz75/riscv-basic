@@ -225,6 +225,8 @@ pub struct Conn {
     rcv_nom: u32,
     /// The shift of the windows we advertise (0 until scaling is negotiated).
     rcv_wscale: u8,
+    /// Both sides offered window scaling.
+    scaling: bool,
     /// The shift we offer in our SYN or SYN-ACK; `None` when we send no window scale option.
     ws_offer: Option<u8>,
     rbuf: Reasm,
@@ -306,6 +308,7 @@ impl Conn {
             rcv_adv: 0,
             rcv_nom: 0,
             rcv_wscale: 0,
+            scaling: false,
             ws_offer,
             rbuf: Reasm::with_slack(cfg.rcv_buf, slack),
             fin_rcvd: false,
@@ -359,11 +362,15 @@ impl Conn {
                 }
                 self.snd_wscale = theirs.min(MAX_WSCALE);
                 self.rcv_wscale = ours;
-                self.notes.wscale_on += 1;
+                self.scaling = true;
             }
             _ => {
                 self.snd_wscale = 0;
                 self.rcv_wscale = 0;
+                if o.window_scale.is_none() {
+                    // a crossing SYN without the option: ours (the SYN-ACK of a simultaneous open) carries none either
+                    self.ws_offer = None;
+                }
             }
         }
     }
@@ -523,6 +530,7 @@ impl Conn {
         };
         self.pending_close = false;
         self.events.push(Event::Connected);
+        self.notes.wscale_on += u64::from(self.scaling);
         self.last_activity = now;
         self.last_send = now;
         self.cwnd = self.initial_window();
@@ -968,7 +976,9 @@ impl Conn {
             self.data_base = self.data_base.wrapping_add(acked_data);
             self.snd_una = s.ack;
             self.dup_acks = 0;
-            self.autotune_snd();
+            if !self.in_recovery {
+                self.autotune_snd();
+            }
             self.sample_rtt(s.ack, now);
             self.rtx_count = 0;
             self.oldest_outstanding_since = now;

@@ -276,7 +276,7 @@ fn a_nearer_segment_displaces_the_farthest_range() {
     assert!(x.dropped_ooo && !x.pruned_ooo);
     // the bytes of a pruned range never come back: fill everything up to 72
     let x = r.insert(0, &[0u8; 72]);
-    assert!(x.advanced < 72 + 2 || x.advanced == 72);
+    assert_eq!(x.advanced, 72);
     let mut out = vec![0u8; 100];
     let n = r.read(&mut out);
     assert!(

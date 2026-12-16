@@ -199,7 +199,7 @@ pub struct Tcp {
     /// The orphans, oldest first.
     orphans: BTreeSet<(Instant, ConnId)>,
     /// Connections whose autotuning want rose since `take_tcp_buffer_wants`, each once.
-    wants: VecDeque<ConnId>,
+    wants: BTreeSet<ConnId>,
     /// The connections a segment has arrived for since `take_tcp_ready`.
     arrived: BTreeSet<ConnId>,
     secret: [u8; 16],
@@ -228,7 +228,7 @@ impl Tcp {
             timers: BTreeSet::new(),
             work: VecDeque::new(),
             orphans: BTreeSet::new(),
-            wants: VecDeque::new(),
+            wants: BTreeSet::new(),
             arrived: BTreeSet::new(),
             secret: [0; 16],
             next_id: 1,
@@ -479,7 +479,7 @@ impl Core {
         if let Some((s, r)) = e.conn.buffer_want() {
             if s > e.want_seen.0 || r > e.want_seen.1 {
                 e.want_queued = true;
-                self.tcp.wants.push_back(id);
+                self.tcp.wants.insert(id);
             }
         }
     }
@@ -769,6 +769,7 @@ impl Core {
                 self.tcp.orphans.remove(&(t, id));
             }
             self.tcp.arrived.remove(&id);
+            self.tcp.wants.remove(&id);
             self.tcp.events.push(TcpEvent::Released { conn: id });
         }
     }
@@ -1000,6 +1001,13 @@ impl Core {
 
     /// Translate what a connection reported into events for the application, and free it if it is over.
     fn tcp_collect(&mut self, id: ConnId, now: Instant) {
+        if let Some(e) = self.tcp.conns.get_mut(&id) {
+            let notes = e.conn.take_notes();
+            self.counters.tcp_wscale_on += notes.wscale_on;
+            self.counters.tcp_wscale_clamped += notes.wscale_clamped;
+            self.counters.tcp_ooo_pruned += notes.ooo_pruned;
+            self.counters.tcp_ooo_dropped += notes.ooo_dropped;
+        }
         if let Some(e) = self.tcp.conns.get(&id) {
             if e.closed_pending && e.conn.readable() == 0 {
                 self.tcp.events.push(TcpEvent::Closed { conn: id });
@@ -1011,11 +1019,6 @@ impl Core {
         let Some(e) = self.tcp.conns.get_mut(&id) else {
             return;
         };
-        let notes = e.conn.take_notes();
-        self.counters.tcp_wscale_on += notes.wscale_on;
-        self.counters.tcp_wscale_clamped += notes.wscale_clamped;
-        self.counters.tcp_ooo_pruned += notes.ooo_pruned;
-        self.counters.tcp_ooo_dropped += notes.ooo_dropped;
         let evs = e.conn.take_events();
         let tuple = e.conn.tuple;
         let mut gone = false;

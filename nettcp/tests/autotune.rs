@@ -234,7 +234,7 @@ fn the_send_want_follows_twice_the_congestion_window_while_cwnd_limited() {
             let lo = (2 * cwnd_before.max(10 * mss)).min(4 << 20);
             let hi = (2 * cwnd_now.max(10 * mss)).min(4 << 20);
             assert!(
-                s >= lo.min(s) && s <= hi,
+                s >= lo && s <= hi,
                 "want {s} outside [{lo}, {hi}] (cwnd {cwnd_before} to {cwnd_now})"
             );
             assert!(s >= last, "a want does not fall");

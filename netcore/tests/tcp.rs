@@ -1206,3 +1206,55 @@ fn the_indices_say_what_the_scans_say_and_the_queue_leaves_nothing_unsent() {
         }
     }
 }
+
+#[test]
+fn buffer_wants_are_reported_once_until_they_rise_and_a_removed_connection_leaves_the_queue() {
+    let mut n = Net::clean();
+    let big = TcpConfig {
+        snd_buf: 16 * 1024,
+        rcv_buf: 16 * 1024,
+        snd_buf_max: 1 << 20,
+        rcv_buf_max: 1 << 20,
+        ..TcpConfig::default()
+    };
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    n.b.core.tcp_post_accept(l, 1, big).unwrap();
+    let a = n.a.core.tcp_connect(IP_B, 80, None, big, n.now).unwrap();
+    n.run_until("established", |n| {
+        has_event(&n.a, |e| matches!(e, TcpEvent::Connected { .. }))
+            && has_event(&n.b, |e| matches!(e, TcpEvent::Accepted { .. }))
+    });
+    assert_eq!(
+        n.a.core.tcp_charged_bytes(a),
+        32 * 1024 + 31,
+        "S + R + the slack of shift 5"
+    );
+    let info = n.a.core.tcp_info(a).unwrap();
+    assert_eq!((info.snd_buf, info.rcv_buf), (16 * 1024, 16 * 1024));
+    // push data until a send want appears; it is not granted
+    let mut first = None;
+    for _ in 0..2000 {
+        n.a.core.tcp_write(a, &[1u8; 8192]);
+        n.advance();
+        if let Some(w) = n.a.core.take_tcp_buffer_wants().first().copied() {
+            first = Some(w);
+            break;
+        }
+    }
+    let (id, s, _) = first.expect("a send want");
+    assert_eq!(id, a);
+    assert!(s > 16 * 1024);
+    // the same want is not reported again until it rises
+    assert!(n.a.core.take_tcp_buffer_wants().is_empty());
+    // a partial grant, then the connection goes: the queue holds nothing of it
+    let part = (s + 16 * 1024) / 2;
+    n.a.core.tcp_grow(a, part, 16 * 1024);
+    assert_eq!(n.a.core.tcp_info(a).unwrap().snd_buf, part);
+    for _ in 0..200 {
+        n.a.core.tcp_write(a, &[1u8; 8192]);
+        n.advance();
+    }
+    n.a.core.tcp_abort(a);
+    n.run_for(2000 * MS);
+    assert!(n.a.core.take_tcp_buffer_wants().iter().all(|w| w.0 != a));
+}

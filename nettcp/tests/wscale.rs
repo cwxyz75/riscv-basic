@@ -276,7 +276,7 @@ fn the_receive_buffer_has_the_slack_and_charges_for_it() {
 }
 
 #[test]
-fn the_advertised_edge_never_moves_left_under_rounding() {
+fn the_edge_r_accepts_never_moves_left_and_holds_everything_advertised_under_rounding() {
     for seed in 1..=300u64 {
         let mut r = Rng::new(seed);
         let cap = (4000 + r.below(60_000)) as usize;
