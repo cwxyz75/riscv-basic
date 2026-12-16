@@ -450,6 +450,10 @@ impl Default for JobBody {
 pub trait JobDir: Send + Sync {
     /// Slot `i`, if its chunk is made.
     fn slot(&self, i: u32) -> Option<&JobSlot>;
+    /// KLIM12: how many slot lookups there have been, where the directory counts them (the host's, for the tests that show what a call touches); 0 elsewhere.
+    fn lookups(&self) -> u64 {
+        0
+    }
     /// A free slot's index, growing the directory by a chunk if none is free; `None` when the directory is full (its capacity, the objects backstop) or no
     /// chunk could be made. The slot is the caller's until `give`.
     fn take(&self) -> Option<u32>;
@@ -1542,6 +1546,11 @@ impl Jobs {
 
     /// The hot words and the body's limits of a slot that holds no job: as `free_record` and a refused `create` leave them.
     fn reset_words(&self, id: JobId, hot: &Hot) {
+        // (KLIM12: the slot's accounting generation moves before its parent goes, so a charge of the job that ended, which comes late, is dropped at its tag's check and never climbs
+        // the chain of whatever job takes the slot next)
+        if let Some(s) = self.0.dir.slot(id.index()) {
+            s.sched().retire();
+        }
         self.0.heads.set_parent(id, None);
         hot.deny.store(0, Ordering::Release);
         hot.regions.store(UNLIMITED, Ordering::Release);

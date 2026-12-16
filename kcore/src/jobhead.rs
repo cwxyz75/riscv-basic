@@ -189,14 +189,19 @@ impl JobHeads {
         }
     }
 
-    /// KLIM12: how many job slots walks have looked at, in all (see `looks`): the whole-table forms add the table, a sliced walk its step, and the index of
-    /// KLIM11 each look at one of its words, counts or chunks. A call that does not walk the table leaves it where it was.
+    /// KLIM12: how many job slots walks have looked at, in all (see `looks`): the whole-table forms add the table, a sliced walk its step, the index of
+    /// KLIM11 each look at one of its words, counts or chunks, and the host's directory every lookup of a slot. A call that does not walk the table leaves it where it was.
     pub fn slot_looks(&self) -> u64 {
-        self.looks.load(Ordering::Relaxed)
+        self.looks
+            .load(Ordering::Relaxed)
+            .saturating_add(self.dir.lookups())
     }
 
+    /// (a host test's diagnostic: the kernel's build does not write it)
     pub(crate) fn note_looks(&self, n: usize) {
-        self.looks.fetch_add(n as u64, Ordering::Relaxed);
+        if cfg!(feature = "std-cells") {
+            self.looks.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 
     fn head(&self, id: JobId) -> Option<&JobHead> {

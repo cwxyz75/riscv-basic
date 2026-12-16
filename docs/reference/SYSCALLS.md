@@ -481,10 +481,10 @@ cost, in slots looked at (`JobHeads::slot_looks`) and job locks taken, to one bo
 | `for_each_live_whole_table`, `live_ids_whole_table`, `with_channels_whole_table`, `held_objects_whole_table`, `job_channels_whole_table`, `roots_whole_table` | the host tests and the audits (`dump_state`, in a debug build) | everything | the table, and their names say so: no call, fault path or worker makes them |
 
 `kcore::jobsched::JobSchedTable::charge`'s climb is the price of the first row: a charge (a switch or a tick, with no lock) does up to 15 more atomic additions on the records of the job's ancestors, which stay in the
-jobs above when the job ends, so `cpu_ns` of a job never decreases, and a job that ended is counted in the jobs above it (a charge that arrives after its job's record was freed may not reach them).
+jobs above when the job ends, so `cpu_ns` of a job never decreases, and a job that ended is counted in the jobs above it (a charge that arrives after its job's record was freed is dropped by its tag's generation; the ancestors' own records have no check of their own, and a chain freed and reused within one climb may gain or lose a few nanoseconds).
 
 **What stays atomic on purpose.** Some walks bounded by a backstop are one section because slicing them would let another thread see a half-made
-state an invariant forbids: `job_set_sched`'s clamp of every thread of the job and below it (PR1: no thread is above its job's maximum at any moment),
+state an invariant forbids: `job_set_sched`'s clamp of the limits of the jobs below it (PR1: one section, a lock take a job; the threads' priorities are then held to the maximum a shard of the thread table at a time, with a preemption point between shards),
 the reachability sweep's start (one section, SW1: the collector's unit) and a teardown's final section (the wakes a section made are taken at its end, C3b).
 
 The kernel does not touch the user's `sp`, `gp` or `tp` (it has its own stack and uses no thread pointer). Handles are full 64-bit registers (a value

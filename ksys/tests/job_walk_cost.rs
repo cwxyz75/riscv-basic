@@ -13,19 +13,38 @@ const CHARGES: u64 = if cfg!(miri) { 200 } else { 10_000 };
 /// (under Miri the table is smaller: the shape, a table of several chunks, is the same)
 const MANY: usize = if cfg!(miri) { 700 } else { 10_000 };
 
-/// Slots looked at and locks taken, in all, so far.
-fn spent(jobs: &Jobs) -> u64 {
-    let takes: u64 = (0..jobs.slots() as u32)
-        .map(|i| jobs.lock_takes(JobId::from_index(i)))
-        .sum();
-    takes + jobs.heads().slot_looks()
+/// A reading of the counters: job locks taken, then slots looked at. (Counting the takes looks at every slot, which the host's directory counts, so a reading
+/// takes the looks right after the takes and `since` takes them before: the readings' own lookups stay outside what is measured.)
+struct Mark {
+    takes: u64,
+    looks: u64,
 }
 
-/// What `f` costs: the slots it looked at and the locks it took.
+fn takes(jobs: &Jobs) -> u64 {
+    (0..jobs.slots() as u32)
+        .map(|i| jobs.lock_takes(JobId::from_index(i)))
+        .sum()
+}
+
+fn mark(jobs: &Jobs) -> Mark {
+    let takes = takes(jobs);
+    Mark {
+        takes,
+        looks: jobs.heads().slot_looks(),
+    }
+}
+
+/// Slots looked at (the walks' counts and every lookup of a slot the host's directory makes) and locks taken since `m`.
+fn since(jobs: &Jobs, m: &Mark) -> u64 {
+    let looks = jobs.heads().slot_looks();
+    (looks - m.looks) + (takes(jobs) - m.takes)
+}
+
+/// What `f` costs.
 fn cost<R>(jobs: &Jobs, f: impl FnOnce() -> R) -> (u64, R) {
-    let before = spent(jobs);
+    let before = mark(jobs);
     let r = f();
-    (spent(jobs) - before, r)
+    (since(jobs, &before), r)
 }
 
 /// A world with `n` jobs below the root (a tenth of them one level down: the tree is not flat), a handle to the root and one to the last.
@@ -66,13 +85,13 @@ fn the_job_topic_costs_the_same_over_ten_jobs_and_ten_thousand() {
         for (j, ns) in [(ids[0], 5_000u64), (ids[n - 1], 7_000)] {
             w.job_sched.charge(w.job_sched.tag(j.index()), ns, false, 1);
         }
-        let before = spent(&w.jobs);
+        let before = mark(&w.jobs);
         let r = w.job_record(root).unwrap();
-        let c_root = spent(&w.jobs) - before;
+        let c_root = since(&w.jobs, &before);
         assert_eq!(r.cpu_ns, 12_000, "the whole table's time, {n} jobs");
-        let before = spent(&w.jobs);
+        let before = mark(&w.jobs);
         let r = w.job_record(leaf).unwrap();
-        let c_leaf = spent(&w.jobs) - before;
+        let c_leaf = since(&w.jobs, &before);
         assert_eq!(r.cpu_ns, 7_000);
         costs.push((n, c_root, c_leaf));
     }
@@ -91,6 +110,7 @@ fn the_job_topic_costs_the_same_over_ten_jobs_and_ten_thousand() {
 
 #[test]
 fn job_set_sched_syncs_the_jobs_below_and_no_others() {
+    // (the sequence of `kernel/src/user/jobcalls.rs::sync_budgets`, repeated here: the kernel's own loop is checked by the census boot, not on the host)
     let sched = SchedLimits {
         max_prio: 30,
         rt_budget: 1_000_000,
@@ -194,17 +214,18 @@ fn the_walks_of_workers_cost_a_step_or_the_jobs_they_find() {
                 .unwrap();
         }
         // (a pass of the pressure walk, as the memory worker makes it)
-        let before = spent(&w.jobs);
         let (mut cursor, mut found) = (PressureCursor::start(), 0);
         let mut out = [ObjId::from_words([0, 0]).unwrap(); 8];
-        let mut worst = 0u64;
+        let (mut worst, mut total) = (0u64, 0u64);
         while !cursor.ended() {
-            let step = spent(&w.jobs);
+            let step = mark(&w.jobs);
             found += w.jobs.pressure_next(&mut cursor, &mut out);
-            worst = worst.max(spent(&w.jobs) - step);
+            let c = since(&w.jobs, &step);
+            worst = worst.max(c);
+            total += c;
         }
         assert_eq!(found, 3);
-        passes.push((n, spent(&w.jobs) - before));
+        passes.push((n, total));
         steps.push((n, worst));
         // (a step of the collector's roots: a budget of heads, as it was)
         let before = w.jobs.heads().slot_looks();
@@ -212,9 +233,12 @@ fn the_walks_of_workers_cost_a_step_or_the_jobs_they_find() {
         w.jobs
             .heads()
             .held_objects_step(&mut at, JOB_WALK_BUDGET, |_| {});
-        assert_eq!(
-            w.jobs.heads().slot_looks() - before,
-            w.jobs.slots().min(JOB_WALK_BUDGET) as u64
+        // (the step's own count of heads, and the lookups of their slots the host's directory counts: a look is two reads of a head)
+        let looked = w.jobs.heads().slot_looks() - before;
+        let heads = w.jobs.slots().min(JOB_WALK_BUDGET) as u64;
+        assert!(
+            (heads..=2 * heads).contains(&looked),
+            "{looked} looks for {heads} heads"
         );
         // (the reap of closed exception channels with no close: the stack is empty, no job is looked at, none locked)
         let (c, _) = cost(&w.jobs, || {

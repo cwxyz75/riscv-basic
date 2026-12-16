@@ -29,6 +29,11 @@ pub(crate) struct JobSched {
 }
 
 impl JobSched {
+    /// The job of the slot ended (its record was freed): charges that carry the old tag are dropped from now on, before the slot's parent is cleared.
+    pub(crate) fn retire(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A fresh record: generation 0, a full window's budget, no time.
     pub(crate) fn new() -> JobSched {
         JobSched {
@@ -118,7 +123,9 @@ impl JobSchedTable {
         }
         r.cpu.fetch_add(ran, Ordering::Relaxed);
         // (KLIM12: and in every job above, the chain of at most `JOB_DEPTH_MAX` levels: a charge costs the depth, a read of any job's subtree one load. The chain is
-        // held up by the thread's own job, which each child's use keeps; a charge that comes after the job's record was freed finds no parent and stops there)
+        // held up by the thread's own job, which each child's use keeps. A charge that comes after the job's record was freed carries the old generation (`retire`, before
+        // the parent is cleared) and is dropped above. The ancestors' records are added to with no generation check of their own: one whose job was freed and its slot used
+        // again during this climb, which needs the whole chain to go within it, gets or loses a few nanoseconds: tolerated, as a diagnostic figure)
         let mut at = self.parent_slot(tag_slot(tag));
         for _ in 1..crate::job::JOB_DEPTH_MAX {
             let Some(up) = at else { break };
