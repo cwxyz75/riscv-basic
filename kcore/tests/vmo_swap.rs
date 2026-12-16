@@ -275,3 +275,25 @@ fn a_shrink_of_a_reserve_vmo_credits_a_page_it_copied_once() {
     exact(&vmos, &jobs, job);
     assert_eq!(before - used(&jobs, job, Resource::Pages), 4);
 }
+
+/// KLIM4: a grow-down stack's batch (`commit_growth`) leaves a page out on swap alone (it is committed and charged), where `vmo_commit` of the same range posts
+/// the need for it (the test above). The two were one function for a while, and `vmo_commit` of a swapped page succeeded: this pins the difference.
+#[test]
+fn a_stack_batch_skips_a_swapped_page_and_vmo_commit_does_not() {
+    let (mut mm, mut vmos, mut jobs) = world();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let id = reserve(&mut mm, &mut vmos, &mut jobs, job, 4, 7);
+    swap_out(&mut mm, &mut vmos, id, 2, 41);
+    let frames = vmos.frames_held();
+    assert_eq!(
+        vmos.commit(&mut mm, &mut jobs, id, 0, 4),
+        Err(VmoError::NeedPager)
+    );
+    assert_eq!(vmos.commit_growth(&mut mm, &mut jobs, id, 0, 4), Ok(()));
+    assert_eq!(
+        vmos.frames_held(),
+        frames,
+        "the swapped page was left alone"
+    );
+    exact(&vmos, &jobs, job);
+}
