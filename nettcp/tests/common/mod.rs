@@ -32,6 +32,8 @@ pub struct S {
     pub win: u16,
     pub data: Vec<u8>,
     pub mss: Option<u16>,
+    /// The window scale option's shift, on a SYN.
+    pub ws: Option<u8>,
 }
 
 pub fn seg(flags: u8, seq: u32, ack: u32, win: u16, data: &[u8]) -> S {
@@ -42,12 +44,19 @@ pub fn seg(flags: u8, seq: u32, ack: u32, win: u16, data: &[u8]) -> S {
         win,
         data: data.to_vec(),
         mss: None,
+        ws: None,
     }
 }
 
 pub fn encode(s: &S, from: [u8; 4], to: [u8; 4], sp: u16, dp: u16) -> Vec<u8> {
     let mut b = vec![0u8; 60 + s.data.len()];
-    let opts = s.mss.map(tcp::mss_option);
+    let mut opts: Vec<u8> = vec![];
+    if let Some(m) = s.mss {
+        opts.extend_from_slice(&tcp::mss_option(m));
+    }
+    if let Some(w) = s.ws {
+        opts.extend_from_slice(&tcp::wscale_option(w));
+    }
     let h = Header {
         src_port: sp,
         dst_port: dp,
@@ -56,15 +65,7 @@ pub fn encode(s: &S, from: [u8; 4], to: [u8; 4], sp: u16, dp: u16) -> Vec<u8> {
         flags: s.flags,
         window: s.win,
     };
-    let n = tcp::write(
-        &mut b,
-        from,
-        to,
-        &h,
-        opts.as_ref().map_or(&[], |o| &o[..]),
-        &s.data,
-    )
-    .unwrap();
+    let n = tcp::write(&mut b, from, to, &h, &opts, &s.data).unwrap();
     b.truncate(n);
     b
 }
@@ -78,6 +79,7 @@ pub fn decode(bytes: &[u8], from: [u8; 4], to: [u8; 4]) -> S {
         win: t.window,
         data: t.payload.to_vec(),
         mss: t.options.mss,
+        ws: t.options.window_scale,
     }
 }
 

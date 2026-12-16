@@ -122,6 +122,10 @@ struct Entry {
     queued: bool,
     /// The orphan has been reset (its life is over, its data will never be read, or there were too many): it is not reset again.
     orphan_reset: bool,
+    /// The buffer sizes last reported by `take_tcp_buffer_wants` (what is wanted again is reported only when it rises).
+    want_seen: (usize, usize),
+    /// It is in `Tcp::wants`.
+    want_queued: bool,
 }
 
 /// The entry of a connection that has just been made.
@@ -137,6 +141,8 @@ fn entry(conn: Conn, from: Option<(ListenerId, u32)>, accept_cfg: Option<TcpConf
         timer: None,
         queued: false,
         orphan_reset: false,
+        want_seen: (0, 0),
+        want_queued: false,
     }
 }
 
@@ -192,6 +198,8 @@ pub struct Tcp {
     work: VecDeque<ConnId>,
     /// The orphans, oldest first.
     orphans: BTreeSet<(Instant, ConnId)>,
+    /// Connections whose autotuning want rose since `take_tcp_buffer_wants`, each once.
+    wants: BTreeSet<ConnId>,
     /// The connections a segment has arrived for since `take_tcp_ready`.
     arrived: BTreeSet<ConnId>,
     secret: [u8; 16],
@@ -220,6 +228,7 @@ impl Tcp {
             timers: BTreeSet::new(),
             work: VecDeque::new(),
             orphans: BTreeSet::new(),
+            wants: BTreeSet::new(),
             arrived: BTreeSet::new(),
             secret: [0; 16],
             next_id: 1,
@@ -253,7 +262,15 @@ pub struct ConnInfo {
     pub ssthresh: u32,
     pub rto_ns: u64,
     pub unacked: usize,
+    /// Bytes sent and not yet acknowledged (`SND.NXT - SND.UNA`).
+    pub in_flight: u32,
     pub readable: usize,
+    /// The window scale shifts in force (0 and 0 unless both sides offered the option).
+    pub snd_wscale: u8,
+    pub rcv_wscale: u8,
+    /// The buffers' current sizes.
+    pub snd_buf: usize,
+    pub rcv_buf: usize,
 }
 
 impl Core {
@@ -407,8 +424,64 @@ impl Core {
             ssthresh: e.conn.ssthresh(),
             rto_ns: e.conn.rto().rto(),
             unacked: e.conn.unacked(),
+            in_flight: nettcp::seq::dist(e.conn.snd_una(), e.conn.snd_nxt()),
             readable: e.conn.readable(),
+            snd_wscale: e.conn.snd_wscale(),
+            rcv_wscale: e.conn.rcv_wscale(),
+            snd_buf: e.conn.snd_buf_size(),
+            rcv_buf: e.conn.rcv_buf_size(),
         })
+    }
+
+    /// What the connection's buffers hold in memory (S, R and R's window-scale slack): what the owner charges for it.
+    pub fn tcp_charged_bytes(&self, id: ConnId) -> usize {
+        self.tcp
+            .conns
+            .get(&id)
+            .map_or(0, |e| e.conn.charged_bytes())
+    }
+
+    /// The connections whose autotuned buffer wants rose since the last call, each once, with the sizes now wanted
+    /// `(connection, send, receive)` (a size is the current one when that direction wants no more). A want that was not granted
+    /// is reported again only after it rises further. The core grants nothing: the owner decides and answers with `tcp_grow`.
+    pub fn take_tcp_buffer_wants(&mut self) -> Vec<(ConnId, usize, usize)> {
+        let ids = core::mem::take(&mut self.tcp.wants);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(e) = self.tcp.conns.get_mut(&id) {
+                e.want_queued = false;
+                if let Some((s, r)) = e.conn.buffer_want() {
+                    e.want_seen = (s, r);
+                    out.push((id, s, r));
+                }
+            }
+        }
+        out
+    }
+
+    /// Apply a grant: the connection's buffers become `snd` and `rcv` bytes (never smaller, never above the connection's own
+    /// maxima). The receive window may open at once.
+    pub fn tcp_grow(&mut self, id: ConnId, snd: usize, rcv: usize) {
+        if let Some(e) = self.tcp.conns.get_mut(&id) {
+            e.conn.grow(snd, rcv);
+            self.tcp_touch(id);
+        }
+    }
+
+    /// File `id` in the want queue if its autotuned want has risen above what was last reported.
+    fn tcp_note_want(&mut self, id: ConnId) {
+        let Some(e) = self.tcp.conns.get_mut(&id) else {
+            return;
+        };
+        if e.want_queued {
+            return;
+        }
+        if let Some((s, r)) = e.conn.buffer_want() {
+            if s > e.want_seen.0 || r > e.want_seen.1 {
+                e.want_queued = true;
+                self.tcp.wants.insert(id);
+            }
+        }
     }
 
     fn tcp_port_in_use(&self, local: Ip, port: u16, remote: Ip, rport: u16) -> bool {
@@ -696,6 +769,7 @@ impl Core {
                 self.tcp.orphans.remove(&(t, id));
             }
             self.tcp.arrived.remove(&id);
+            self.tcp.wants.remove(&id);
             self.tcp.events.push(TcpEvent::Released { conn: id });
         }
     }
@@ -828,20 +902,17 @@ impl Core {
                         let id = self.tcp.next_id;
                         self.tcp.next_id += 1;
                         self.tcp.by_tuple.insert(key, id);
-                        self.tcp.conns.insert(
-                            id,
-                            entry(
-                                Conn::accept(tuple, seg, iss, cfg, now),
-                                Some((lid, cookie)),
-                                Some(cfg),
-                            ),
-                        );
+                        let conn = Conn::accept(tuple, seg, iss, cfg, now);
+                        let bytes = conn.charged_bytes();
+                        self.tcp
+                            .conns
+                            .insert(id, entry(conn, Some((lid, cookie)), Some(cfg)));
                         self.tcp_touch(id);
                         self.tcp.events.push(TcpEvent::AcceptTaken {
                             listener: lid,
                             cookie,
                             conn: id,
-                            bytes: cfg.snd_buf + cfg.rcv_buf,
+                            bytes,
                         });
                     }
                 }
@@ -930,6 +1001,13 @@ impl Core {
 
     /// Translate what a connection reported into events for the application, and free it if it is over.
     fn tcp_collect(&mut self, id: ConnId, now: Instant) {
+        if let Some(e) = self.tcp.conns.get_mut(&id) {
+            let notes = e.conn.take_notes();
+            self.counters.tcp_wscale_on += notes.wscale_on;
+            self.counters.tcp_wscale_clamped += notes.wscale_clamped;
+            self.counters.tcp_ooo_pruned += notes.ooo_pruned;
+            self.counters.tcp_ooo_dropped += notes.ooo_dropped;
+        }
         if let Some(e) = self.tcp.conns.get(&id) {
             if e.closed_pending && e.conn.readable() == 0 {
                 self.tcp.events.push(TcpEvent::Closed { conn: id });
@@ -937,6 +1015,7 @@ impl Core {
                 return;
             }
         }
+        self.tcp_note_want(id);
         let Some(e) = self.tcp.conns.get_mut(&id) else {
             return;
         };

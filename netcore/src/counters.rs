@@ -68,4 +68,9 @@ counters!(
     tcp_orphan_reset,
     tcp_loopback_dropped,
     tcp_tx_no_route,
+    // net-limits 1: window scaling (RFC 7323 section 2) and the out-of-order bound
+    tcp_wscale_on,
+    tcp_wscale_clamped,
+    tcp_ooo_pruned,
+    tcp_ooo_dropped,
 );
