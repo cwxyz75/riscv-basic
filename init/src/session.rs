@@ -80,24 +80,24 @@ pub struct Stack {
     pub term: Option<u64>,
 }
 
-/// What the shell's own account on memfsd may use (OD191): see where it is made. The shell holds a handful of connections and
-/// transiently a few more (the image it reads to start a program, a directory it makes). No file-bytes limit of its own (OD197): its
-/// sibling, the programs' account, is limited to 6 MiB so the shell always has the rest of the pool.
+/// What the shell's own account on memfsd may use (OD191): see where it is made. No count of connections or requests (QDEF2, OD409: the
+/// 40 and 16 it had were counts, and a count is a limit a program of the session meets for no reason), only its held bytes. No file-bytes
+/// limit of its own (OD197): its sibling, the programs' account, is limited to 6 MiB so the shell always has the rest of the pool.
 const SHELL_ACCOUNT: svc::Limits = svc::Limits {
-    conns: 40,
+    conns: u32::MAX,
     held_bytes: 256 * 1024,
-    inflight: 16,
+    inflight: u32::MAX,
     stream_bytes: 0,
     file_bytes: u32::MAX,
 };
 
-/// The account all the programs' accounts are made under: 150 of the server's 200 connections, so that the two accounts together
-/// fit its pool, 16 requests in flight, 1 MiB of held replies (of 2 MiB), and 6 MiB of file bytes (of the server's 8 MiB pool, OD197): all
-/// the programs together can never take the room the shell needs for its own files.
+/// The account all the programs' accounts are made under: no count of connections or requests (QDEF2, OD409: it was 150 connections,
+/// and a program of the session stopped at 146 clones of its working directory), 1 MiB of held replies, and 6 MiB of file bytes (of the
+/// server's 8 MiB pool, OD197): all the programs together can never take the room the shell needs for its own files.
 const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
-    conns: 150,
+    conns: u32::MAX,
     held_bytes: 1024 * 1024,
-    inflight: 16,
+    inflight: u32::MAX,
     stream_bytes: 0,
     file_bytes: 6 * 1024 * 1024,
 };
@@ -399,7 +399,7 @@ pub fn start_stack(
     // (the process holds its job now; ours is not needed)
     sys::handle_close(memfsd_job);
     let memfsd = memfsd?;
-    // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool of 200 connections: one for what the shell holds
+    // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool: one for what the shell holds
     // itself (its root, its working directory, its `/tmp`, a few transient opens), so that nothing a program does can stop the shell
     // from starting the next one; and one the shell mints each program's account from (`Role::FsRoot`), under which all programs
     // together stay. Only the connection used to make them is in the root account, and it is closed here.

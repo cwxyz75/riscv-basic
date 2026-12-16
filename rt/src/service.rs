@@ -449,7 +449,25 @@ impl<C> Core<C> {
     /// Connections that ended since the last call, to release what they held (`Service::closed`).
     /// One at a time and in place, so that the vector keeps the capacity `try_add_conn` reserved: a close allocates nothing, ever.
     pub fn pop_closed(&mut self) -> Option<C> {
-        self.closed.pop()
+        let c = self.closed.pop();
+        if c.is_none() {
+            self.trim_closed();
+        }
+        c
+    }
+
+    /// Nothing outlives the clients (SV1): when the vector of ended states is empty and holds more than twice what the live connections can
+    /// need, it is replaced by one that holds what they need. The new one is asked for first and fallibly (a heap at its edge keeps the
+    /// old); the old one is freed, which allocates nothing, so a close still allocates nothing.
+    fn trim_closed(&mut self) {
+        let need = self.conns.len() + 1;
+        if !self.closed.is_empty() || self.closed.capacity() <= 2 * need + 8 {
+            return;
+        }
+        let mut fresh: Vec<C> = Vec::new();
+        if fresh.try_reserve_exact(need).is_ok() {
+            self.closed = fresh;
+        }
     }
 
     /// Bind a connection for what it is waiting for (see `Watch`). A reply held for room waits on the client's WRITABLE, which means room for a message of
