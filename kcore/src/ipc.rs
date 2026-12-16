@@ -179,11 +179,44 @@ impl Channel {
         Ok(())
     }
 
+    /// Make the floor of an end that has none (KLIM15), at the write of its first message: the floor's bytes are charged to the end's job (`job`, the receiving end's:
+    /// QUOTA, nothing changed) and the maps are made ([`Channel::fit_maps`]: NO_MEMORY, the charge undone and the maps given up whole, which holds nothing, for no message was
+    /// ever queued, held or lent while the floor was none). An end that has the floor only has its room made again. **Allocates**: only on a path that may.
+    fn make_floor(
+        &mut self,
+        lent: usize,
+        (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    ) -> Result<(), Status> {
+        if self.floored {
+            return self.fit_maps(lent).map_err(|_| Status::NoMemory);
+        }
+        if let Some(j) = job {
+            jobs.at(|jl| jl.charge(j, Resource::KernelBytes, CHANNEL_FLOOR_BYTES))
+                .map_err(|e| e.status())?;
+        }
+        if self.fit_maps(lent).is_err() {
+            self.release_floor();
+            if let Some(j) = job {
+                jobs.at(|jl| jl.credit(j, Resource::KernelBytes, CHANNEL_FLOOR_BYTES));
+            }
+            return Err(Status::NoMemory);
+        }
+        self.floored = true;
+        Ok(())
+    }
+
+    /// An end with no floor (and so no message queued, held or lent) gives back whatever a refused `fit_maps` made: its maps are empty again. Frees; allocates nothing.
+    fn release_floor(&mut self) {
+        debug_assert!(!self.floored && self.queue.is_empty() && self.held == 0);
+        *self.queue = FMap::new();
+        *self.by_txid = FMap::new();
+    }
+
     /// Give back the room the maps keep beyond [`Channel::entries_for`] (never allocates): what a queue that shrank held is not kept, so that the maps hold what
     /// the messages are charged for (T254).
     fn lower_maps(&mut self, lent: usize) {
         // (one block more than the entries need, `LOWER_SLACK` entries' worth: a queue that moves across a boundary of `blocks_for` does not free a chunk and make
-        // it again with each message; the block is part of `CHANNEL_RECORD_BYTES`)
+        // it again with each message; the block is part of `CHANNEL_FLOOR_BYTES`)
         let n = self.entries_for(lent).saturating_add(LOWER_SLACK);
         self.queue.lower_for(n);
         self.by_txid.lower_for(n);
@@ -210,6 +243,17 @@ impl Channel {
             .len()
             .saturating_add(self.held)
             .saturating_add(lent);
+        if !self.floored {
+            // (KLIM15: an end with no floor holds no block, so it holds no message, place or lent message either)
+            if n != 0
+                || self.reserved != 0
+                || self.queue.largest_block() != 0
+                || self.by_txid.largest_block() != 0
+            {
+                return Err("a channel's end with no floor holds a message or a block".into());
+            }
+            return Ok(());
+        }
         if !(self.queue.fits(n) && self.by_txid.fits(n)) {
             return Err("a channel's maps are not kept for its messages and places".into());
         }
@@ -248,6 +292,11 @@ pub struct Channel {
     queue: crate::fbox::FBox<FMap<u64, Message>>,
     /// `(transaction id, serial)` of every queued message of at least 4 bytes (its first four bytes, little endian): a read by number is a range lookup, not a scan.
     by_txid: crate::fbox::FBox<FMap<(u32, u64), ()>>,
+    /// Whether the two maps hold their floor of blocks (KLIM15): none is made with the end (an end that never receives a message holds none), the first message
+    /// (or the room kept for the kernel's, `channel_reserve_queue`) makes it, and it is kept until the end is destroyed (not given back at a drain: a channel that
+    /// carries traffic would make and free it with each message). The floor's bytes ([`CHANNEL_FLOOR_BYTES`]) are charged then and credited with the object
+    /// (`Object::record_bytes`). Once set, the maps are kept for what is queued, held and lent, so a message put back after a read never allocates.
+    floored: bool,
     /// The cost of `queue` (`Message::cost`), kept with it (KSC4): added where a message is queued, taken off where one leaves.
     queued_cost: usize,
     /// The handles in the messages of `queue` (those a read has not moved out): `held_count` is this, not a walk of the queue.
@@ -1291,7 +1340,10 @@ impl Object for KObj {
             KObj::Job(j) => job_record_bytes(j.id),
             KObj::Timer(_) => crate::timer::record_bytes(),
             KObj::Port(_) => port_record_bytes(),
-            KObj::Channel(c) => c.reserved.saturating_add(CHANNEL_RECORD_BYTES),
+            KObj::Channel(c) => c
+                .reserved
+                .saturating_add(CHANNEL_RECORD_BYTES)
+                .saturating_add(if c.floored { CHANNEL_FLOOR_BYTES } else { 0 }),
             _ => 0,
         }
     }
@@ -1604,18 +1656,21 @@ pub fn interrupt_owns(reg: &Registry<KObj>, id: ObjId, irq: u32) -> bool {
 pub const OBJECT_BYTES: u64 =
     crate::job::charged_bytes((core::mem::size_of::<KObj>() + crate::object::SLOT_OVERHEAD) as u64);
 
-/// The kernel heap a channel end's two maps hold beside its queued messages (KLIM6, OD407 (6)), charged to the creating job's kernel bytes with the object and credited
-/// with it (`Object::record_bytes`): what `fmap` says every map holds whatever its size is not an entry's, the owner's: the first chunk and the two spare ones of each
-/// of the two maps (`Channel::fit_maps` keeps room for the queued messages and one more, which is [`MSG_OVERHEAD`] each and these blocks beyond them, and
-/// `Channel::lower_maps` leaves one more: four blocks), and each
-/// map's lists of chunks. Held by `kcore/tests/record_bytes.rs` against a counting allocator.
+/// The kernel heap an empty channel end holds beside its body (KLIM6, KLIM15), charged to the creating job's kernel bytes with the object and credited with it
+/// (`Object::record_bytes`): the two boxes its maps are in (the maps themselves hold no block until the end's first message, [`CHANNEL_FLOOR_BYTES`]). Held by
+/// `kcore/tests/record_bytes.rs` against a counting allocator.
 pub const CHANNEL_RECORD_BYTES: u64 =
+    2 * crate::job::charged_bytes(core::mem::size_of::<FMap<u64, ()>>() as u64);
+/// The kernel heap a channel end's two maps hold from its first message on (KLIM6, OD407 (6), KLIM15), charged to the end's job with that message and credited with the
+/// object (`Object::record_bytes`, `Channel::floored`): what `fmap` says every map holds whatever its size is not an entry's, the owner's: the first chunk and the
+/// two spare ones of each of the two maps (`Channel::fit_maps` keeps room for the queued messages and one more, which is [`MSG_OVERHEAD`] each and these blocks beyond
+/// them, and `Channel::lower_maps` leaves one more: four blocks), and each map's lists of chunks. Held by `kcore/tests/record_bytes.rs` against a counting allocator.
+pub const CHANNEL_FLOOR_BYTES: u64 =
     4 * (crate::job::charged_bytes(
         (crate::fmap::CHUNK * core::mem::size_of::<(u64, Message)>()) as u64,
     ) + crate::job::charged_bytes(
         (crate::fmap::CHUNK * core::mem::size_of::<((u32, u64), ())>()) as u64,
-    )) + 2 * FMAP_FIXED_BYTES
-        + 2 * crate::job::charged_bytes(core::mem::size_of::<FMap<u64, ()>>() as u64);
+    )) + 2 * FMAP_FIXED_BYTES;
 /// What an `FMap` holds of the heap in its two lists beyond its chunks, as the allocator charges them (the list of chunks' first block, the box of the spare list and
 /// its first block).
 const FMAP_FIXED_BYTES: u64 = 1024;
@@ -1889,40 +1944,52 @@ pub fn channel_reserve_queue(
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
     let job = reg.job_of(me);
-    if with_channel(reg, me, |c| c.reserved != 0).unwrap_or(true) {
+    // (the end's state at the first look: reserved already, and whether it has its floor)
+    let (done, floored) =
+        with_channel(reg, me, |c| (c.reserved != 0, c.floored)).unwrap_or((true, true));
+    if done {
         return Ok(());
     }
     let bytes = queue_room_bytes(EXC_QUEUE_MSGS);
+    // (and the floor's, if the end has none yet: the room kept makes it, KLIM15; given back below if a write made it meanwhile)
+    let floor = if floored { 0 } else { CHANNEL_FLOOR_BYTES };
+    let charge = bytes.saturating_add(floor);
     if let Some(job) = job {
-        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, bytes))
+        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
             .map_err(|e| e.status())?;
     }
     // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
     // this charge goes back; OSP4 review finding 5)
     let shared = reg.shared();
+    // (what of the charge goes back: `None` for a refusal, which is all of it)
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
-            return Some(false);
+            return Some(charge);
         }
         // (read in the take that uses it: a read that lends a place meanwhile is counted)
         let lent = shared.lent(me) as usize;
         // (the room of the maps is made first, for the kept messages and those the reads in progress have out; `entries_for` counts the room once it is kept)
-        let was = c.reserved;
+        let (was, had_floor) = (c.reserved, c.floored);
         c.reserved = bytes;
         if c.fit_maps(lent).is_err() {
             c.reserved = was;
+            if !had_floor {
+                c.release_floor();
+            }
             return None;
         }
-        Some(true)
+        c.floored = true;
+        Some(if had_floor { floor } else { 0 })
     })
     .flatten();
-    if kept != Some(true) {
-        if let Some(job) = job {
-            jobs.at(|j| j.credit(job, Resource::KernelBytes, bytes));
+    if let Some(job) = job {
+        let back = kept.unwrap_or(charge);
+        if back != 0 {
+            jobs.at(|j| j.credit(job, Resource::KernelBytes, back));
         }
-        if kept.is_none() {
-            return Err(Status::NoMemory);
-        }
+    }
+    if kept.is_none() {
+        return Err(Status::NoMemory);
     }
     Ok(())
 }
@@ -2233,19 +2300,17 @@ fn channel_of(
     resolve(reg, table, h, Some(abi::info::kind::CHANNEL), need).map(|r| r.id)
 }
 
-/// A new end's two maps, made with room for the first message (a hot write never makes room under an end's lock: one that finds none goes to the full path,
-/// which makes it, [`Channel::fit_maps`]). NO_MEMORY changes nothing.
+/// A new end's two maps, empty (a hot write never makes room under an end's lock: the first message finds none and goes to the full path, which makes it,
+/// [`Channel::make_floor`]). NO_MEMORY changes nothing.
 pub struct Inbox {
     queue: crate::fbox::FBox<FMap<u64, Message>>,
     by_txid: crate::fbox::FBox<FMap<(u32, u64), ()>>,
 }
 
-/// A new end's queue and index, with room for one message (NO_MEMORY).
+/// A new end's queue and index: empty maps in their boxes, holding no block (KLIM15: the first message makes the room, `Channel::make_floor`). NO_MEMORY.
 pub fn first_queue() -> Result<Inbox, Status> {
-    let mut queue = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
-    queue.fit_for(1).map_err(|_| Status::NoMemory)?;
-    let mut by_txid = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
-    by_txid.fit_for(1).map_err(|_| Status::NoMemory)?;
+    let queue = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
+    let by_txid = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
     Ok(Inbox { queue, by_txid })
 }
 
@@ -2260,6 +2325,7 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         peer: None,
         queue: inbox.queue,
         by_txid: inbox.by_txid,
+        floored: false,
         queued_cost: 0,
         queued_handles: 0,
         drain_from: 0,
@@ -2283,8 +2349,7 @@ pub fn channel_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
-    // (each end's queue starts with room for `QUEUE_FIRST` messages, so a hot write does not need the full path to grow it until it holds more:
-    // OSP4 part 3, K6. Made first: a refusal changes nothing)
+    // (each end's two maps start empty and hold no block until its first message, KLIM15. Made first: a refusal changes nothing)
     let (qa, qb) = (first_queue()?, first_queue()?);
     create_room(reg, table, 2)?;
     q.objects_with(reg, 2, CHANNEL_RECORD_BYTES, abi::deny::CHANNEL)?;
@@ -2746,9 +2811,16 @@ fn admit_message(
             return Err(quota_or_full(cx, e.status()));
         }
     }
-    if cx.may_grow && p.fit_maps(lent).is_err() {
-        unadmit_message(shared, (job, jobs), cost);
-        return Err(Status::NoMemory.into());
+    if cx.may_grow {
+        // (the first message of an end makes its floor, charged to the end's job: a refusal undoes the message's charge too, KLIM15)
+        if let Err(e) = p.make_floor(lent, (job, &mut *jobs)) {
+            unadmit_message(shared, (job, jobs), cost);
+            return Err(if e == Status::NoMemory {
+                e.into()
+            } else {
+                quota_or_full(cx, e)
+            });
+        }
     }
     Ok(())
 }

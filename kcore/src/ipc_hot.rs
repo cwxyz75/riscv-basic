@@ -30,7 +30,7 @@
 //! [`Closed`] for the caller to apply after every lock (no lock of the ledger, LGS3). A hot charged creation on a registry with no ledger bound answers
 //! `Full(Unbound)`.
 //!
-//! **The full-path cases** ([`Full`]): `NotObserving` (a registration with the registry not observing), `QueueRoom` (a channel end's queue full to its
+//! **The full-path cases** ([`Full`]): `NotObserving` (a registration with the registry not observing), `QueueRoom` (a channel end's first message, which makes the floor of its maps, KLIM15, or its queue full to its
 //! capacity), `CallRoom` (a channel end's call map with no room made for a call's entry), `SocketRoom` (a socket buffer that holds bytes and has no room
 //! for the write's), `PortRoom` (a port's slab full to its capacity), `Prune` (a port with bindings of destroyed objects to prune), `Unbound`,
 //! `Refused` (a creation the table, the job's policy or quota, the registry's capacity or its lists' room refuses: the full path makes the room or
@@ -1982,7 +1982,7 @@ impl<'a> CreateRoom<'a> {
         Self::with_slots(shared, 1, |_| Ok(()))
     }
 
-    /// The room of a channel: two slots and the ends' first queues (room for one message each, `first_queue`).
+    /// The room of a channel: two slots and the ends' empty queues (`first_queue`: no block of the maps until the end's first message, KLIM15).
     pub fn channel(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
         Self::with_slots(shared, 2, Self::fill_queues)
     }
