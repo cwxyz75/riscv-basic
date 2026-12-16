@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: vmo-ids
 blocked_by: [VID3]
-refs: [VID0, VID3, OD416, OD399, T361, KERNEL-V1-SPEC, INVARIANTS, KW1, ASF1, COW1, COW3, SYSCALLS]
+refs: [VID0, VID3, OD418, OD399, T361, KERNEL-V1-SPEC, INVARIANTS, KW1, ASF1, COW1, COW3, SYSCALLS]
 ---
 
 ## Today
@@ -48,7 +48,7 @@ After VID3, the subtree walks no longer use the constant. This ticket removes th
    - **`pager_in_chain` needs no climb at all.** Give `Vmo` a bit, `pager_above` (set when the node or any ancestor has a pager). It
      is computed in O(1) from the parent whenever a link is made or changed: attach, merge relink, snapshot. The query reads the bit.
      Fold it into an existing flag byte if the record's size needs it (KT13, `record_bytes`).
-2. **The family's shape counter** (OD416 (3)).
+2. **The family's shape counter** (OD418 (3)).
    - `Vmos::shape: u64` is bumped by one (a `u64` bumped once a change never reaches its end; `saturating_add` keeps
      clippy's arithmetic rule) on **every change a lookup can see**:
      - an entry of any node's `committed` inserted, removed or changed in kind (`None`, `Frame`, `Hole`, `Swap`; a frame replaced by
@@ -91,7 +91,7 @@ After VID3, the subtree walks no longer use the constant. This ticket removes th
    - Fix the `FAMILY_MAX_VMOS` comment (`:1553`): bounded by the job's quota and the encoding figure, no longer by the depth.
 5. **References in the same PR.**
    - INVARIANTS **COW3**: "no chain is deeper than 64 links" becomes "every chain reaches a root within the family's node count (no
-     cycle); a climb is sliced with the family's shape counter (OD416)". Its test column names the new tests and drops "depth ignoring
+     cycle); a climb is sliced with the family's shape counter (OD418)". Its test column names the new tests and drops "depth ignoring
      descendants".
    - INVARIANTS **KW1** names the climb's budget and the one-hold escape.
    - SYSCALLS `vmo_create_child` (`docs/reference/SYSCALLS.md:910`): delete "No chain of children ... is more than 64 links

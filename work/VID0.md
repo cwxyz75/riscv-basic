@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: vmo-ids
 blocked_by: []
-refs: [OD415, OD416, OD399, T360, T361, T363, KERNEL-V1-SPEC, INVARIANTS, CNT1, F3, COW3, KW1, OD130, OD407, KLIM3, MLK3, FZ1]
+refs: [OD415, OD418, OD399, T360, T361, T363, KERNEL-V1-SPEC, INVARIANTS, CNT1, F3, COW3, KW1, OD130, OD407, KLIM3, MLK3, FZ1]
 ---
 
 **Purpose.** Two limits on VMOs that FZ1 must not freeze in:
@@ -22,8 +22,8 @@ refs: [OD415, OD416, OD399, T360, T361, T363, KERNEL-V1-SPEC, INVARIANTS, CNT1, 
   - every holder holds a `VmoRef { id, uid }`, and every resolution checks the uid. A holder that outlives its VMO finds "gone",
     never another VMO.
 - **T361, the depth of a copy-on-write chain.** `MAX_FAMILY_DEPTH` 64 refuses a parent's 64th or so live `fork` child. It is also
-  the only bound on every walk through a family. OD399 (3) promised to lift it before FZ1. The owner accepted (OD416,
-  KERNEL-V1-SPEC amendment of 2026-12-16 (second)):
+  the only bound on every walk through a family. OD399 (3) promised to lift it before FZ1. The owner accepted (OD418,
+  KERNEL-V1-SPEC amendment of 2026-12-16 (fourth)):
   - walks are bounded per slice instead (a subtree cursor, the copy log by thread, one budgeted climb primitive);
   - a family's **shape counter** makes a resumed climb start again if the family changed. After two restarts the climb finishes in
     one hold;
@@ -32,7 +32,7 @@ refs: [OD415, OD416, OD399, T360, T361, T363, KERNEL-V1-SPEC, INVARIANTS, CNT1, 
 - **T363, the 1 ms cap on timer slack** (VID6): Linux has no cap, and a thread today cannot set its own slack at all. It rides on this
   epic as a small kernel tidy item; it has nothing to do with VMOs.
 
-Read OD415, OD416 and the two amendments first. The design is there; the children say how to build it.
+Read OD415, OD418 and the two amendments first. The design is there; the children say how to build it.
 
 ## The children, in order
 
@@ -60,7 +60,7 @@ boots run at the epic gate.
 - **No retry, no wait.** A ref whose uid does not match answers exactly what an id of a gone VMO answers today. A resumed climb whose
   family changed starts again **inside the kernel**, at most twice, and then finishes in one hold bounded by the family's nodes (KW1's
   backstop clause). No call returns RETRY, and no thread waits for another's walk. The design that deferred merges behind a fence was
-  rejected for this reason (OD416 (4)).
+  rejected for this reason (OD418 (4)).
 - **No scan.** A uid check is O(1). There is no uid-to-VMO index: the id is the index, the uid only confirms. The subtree cursor
   moves by ordered-set searches. The copy log is found by thread. `pager_above` is a bit.
 

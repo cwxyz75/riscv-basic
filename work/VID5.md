@@ -8,7 +8,7 @@ complexity: M
 change_risk: H
 epic: vmo-ids
 blocked_by: [VID4]
-refs: [VID0, VID4, OD416, T361, KERNEL-V1-SPEC, COW1, COW2, COW3, MM8, T335, OD213]
+refs: [VID0, VID4, OD418, T361, KERNEL-V1-SPEC, COW1, COW2, COW3, MM8, T335, OD213]
 ---
 
 ## Today
@@ -71,7 +71,7 @@ refs: [VID0, VID4, OD416, T361, KERNEL-V1-SPEC, COW1, COW2, COW3, MM8, T335, OD2
 6. **References.** INVARIANTS COW3 gains "a SNAPSHOT of a source with at most `SHALLOW_COPY_PAGES` own pages makes no hidden node: the
    child hangs beside the source with copies of those pages". SYSCALLS `process_clone_region` (`:914`): the sentence about live
    SNAPSHOT children adding a hidden node each time says what is true now (no limit; a fork after writing at most 16 pages adds no
-   layer). KERNEL-V1-SPEC 4.3 as amended 2026-12-16 (second) already says this.
+   layer). KERNEL-V1-SPEC 4.3 as amended 2026-12-16 (fourth) already says this.
 
 ## Acceptance check (written first)
 
