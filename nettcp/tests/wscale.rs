@@ -205,6 +205,34 @@ fn syn_windows_are_never_scaled() {
 }
 
 #[test]
+fn a_simultaneous_open_reads_both_syn_windows_unscaled() {
+    let mut lim = limiter();
+    let mut a = Conn::connect(tuple_a(), 100, big(), 0);
+    syn_of(&mut a);
+    // their SYN crosses ours
+    let mut s = seg(SYN, 300, 0, 40000, b"");
+    s.mss = Some(1460);
+    s.ws = Some(4);
+    feed(&mut a, &s, 0, &mut lim);
+    assert_eq!(a.state(), State::SynReceived);
+    assert_eq!((a.snd_wscale(), a.rcv_wscale()), (4, 7));
+    assert_eq!(a.snd_wnd(), 40000);
+    let sa = out_segs(&mut a, 0);
+    assert_eq!(sa[0].flags, SYN | ACK);
+    assert_eq!(sa[0].ws, Some(7));
+    assert_eq!(sa[0].win, 65535, "unscaled");
+    // their SYN-ACK: a window that is not scaled either
+    let mut s = seg(SYN | ACK, 300, 101, 30000, b"");
+    s.mss = Some(1460);
+    s.ws = Some(4);
+    feed(&mut a, &s, 0, &mut lim);
+    assert_eq!(a.state(), State::Established);
+    assert_eq!(a.snd_wnd(), 30000);
+    feed(&mut a, &seg(ACK, 301, 101, 30000, b""), 0, &mut lim);
+    assert_eq!(a.snd_wnd(), 30000 << 4, "an ACK's is");
+}
+
+#[test]
 fn a_window_above_65535_carries_a_whole_buffer_between_two_connections() {
     let (mut a, mut b) = established(big(), 100, 300);
     let mut lim = limiter();
@@ -265,9 +293,20 @@ fn the_advertised_edge_never_moves_left_under_rounding() {
         let mut lim = limiter();
         let mut next_seq = 301u32;
         let mut max_wire_edge = a.rcv_nxt();
+        // what the first segment out says
+        a.write(b"x");
+        for s in out_segs(&mut a, 0) {
+            let edge = s.ack.wrapping_add(u32::from(s.win) << 7);
+            if nettcp::seq::gt(edge, max_wire_edge) {
+                max_wire_edge = edge;
+            }
+        }
         let mut last_edge = a.rcv_edge();
         let mut unread = 0usize;
-        for step in 0..200 {
+        for step in 0..400u64 {
+            // time passes, so the delayed ACK of what arrived goes out: every arrival is acknowledged
+            let now = step * 50 * MS;
+            a.on_timer(now);
             let before_nxt = a.rcv_nxt();
             if r.chance(35) && unread > 0 {
                 let n = (1 + r.below(unread as u64 + 1) as usize).min(unread);
@@ -278,11 +317,16 @@ fn the_advertised_edge_never_moves_left_under_rounding() {
                 // the peer sends as much as the largest edge we ever advertised allows, in an odd-sized piece
                 let room = max_wire_edge.wrapping_sub(a.rcv_nxt()) as usize;
                 if room > 0 {
-                    let len = (1 + r.below(room as u64) as usize).min(1 + r.below(3000) as usize);
+                    // sometimes all of it: the peer uses the window to the last byte
+                    let len = if r.chance(30) {
+                        room
+                    } else {
+                        (1 + r.below(room as u64) as usize).min(1 + r.below(3000) as usize)
+                    };
                     feed(
                         &mut a,
                         &seg(ACK, next_seq, 101, 8000, &vec![9u8; len]),
-                        0,
+                        now,
                         &mut lim,
                     );
                     let took = a.rcv_nxt().wrapping_sub(before_nxt) as usize;
@@ -294,7 +338,7 @@ fn the_advertised_edge_never_moves_left_under_rounding() {
                     unread += len;
                 }
             }
-            for s in out_segs(&mut a, 0) {
+            for s in out_segs(&mut a, now) {
                 let edge = s.ack.wrapping_add(u32::from(s.win) << 7);
                 if nettcp::seq::gt(edge, max_wire_edge) {
                     max_wire_edge = edge;

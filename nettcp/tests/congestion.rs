@@ -100,10 +100,16 @@ fn slow_start_above_a_hundred_segments_is_limited_to_fifty_a_round_trip() {
     // max_ssthresh / 2 segments a round trip, so a large pipe is not overshot by a whole window
     let cfg = Config {
         snd_buf: 4 << 20,
-        rcv_buf: 65535,
+        rcv_buf: 1 << 20,
+        rcv_buf_max: 1 << 20,
         ..Config::default()
     };
     let (mut a, _b) = established(cfg, 100, 300);
+    assert_eq!(
+        a.snd_wscale(),
+        5,
+        "a window of 1 MiB does not hold the sender back"
+    );
     a.write(&vec![1u8; 4 << 20]);
     let mut now = 0;
     let mut last = a.cwnd();
