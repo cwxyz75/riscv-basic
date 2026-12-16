@@ -1016,14 +1016,28 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
 
     /// The job a thread's time is charged to (default 0: the root's, which is where kernel threads stay).
     pub fn set_job(&self, tid: Tid, job: u64) -> Result<(), Error> {
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.lq(home).set_job(tid, job)
+        loop {
+            let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+            let mut q = self.lq(home);
+            if q.record(tid).is_some_and(|r| r.home.get() == home) {
+                return q.set_job(tid, job);
+            }
+            drop(q);
+            self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        }
     }
 
     /// Set a thread's timer slack (SCHED-SMP-SPEC 4.11): nanoseconds, clamped to 1 ms, applied to its next sleep.
     pub fn set_timer_slack(&self, tid: Tid, slack: Time) -> Result<(), Error> {
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.lq(home).set_timer_slack(tid, slack)
+        loop {
+            let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+            let mut q = self.lq(home);
+            if q.record(tid).is_some_and(|r| r.home.get() == home) {
+                return q.set_timer_slack(tid, slack);
+            }
+            drop(q);
+            self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        }
     }
 
     pub fn queued_on(&self, hart: usize) -> usize {
@@ -1858,9 +1872,18 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         if prio == 0 {
             return Err(Error::BadPriority);
         }
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.charge_now(home); // (what the thread ran so far was run at its old priority: the band decides what the job pays)
-        let changed = self.lq(home).set_priority_quiet(tid, prio)?;
+        // (the record is looked for again when it moved between the lookup of its hart and the take of that hart's lock, as `read_record` does: a pull or a migrating
+        // wake changes the home holding both harts' locks, and a change lost to a move would leave a thread above the maximum its job gave it, T375)
+        let (home, changed) = loop {
+            let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+            self.charge_now(home); // (what the thread ran so far was run at its old priority: the band decides what the job pays)
+            let mut q = self.lq(home);
+            if q.record(tid).is_some_and(|r| r.home.get() == home) {
+                break (home, q.set_priority_quiet(tid, prio)?);
+            }
+            drop(q);
+            self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        };
         if !changed {
             return Ok(());
         }
@@ -1876,9 +1899,17 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// Set a thread's *effective* priority (what donation, `kcore::donate`, computes) and leave its base alone (L23): a queued thread moves to where it
     /// now belongs, a running one may be preempted; its hart is marked (or, if it is the caller's, looks at once).
     pub fn set_effective_on(&self, caller: usize, tid: Tid, eff: Prio) -> Result<(), Error> {
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.charge_now(home);
-        let changed = self.lq(home).set_effective_quiet(tid, eff)?;
+        // (looked for again when the record moved meanwhile, as in `set_priority_on`)
+        let (home, changed) = loop {
+            let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+            self.charge_now(home);
+            let mut q = self.lq(home);
+            if q.record(tid).is_some_and(|r| r.home.get() == home) {
+                break (home, q.set_effective_quiet(tid, eff)?);
+            }
+            drop(q);
+            self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        };
         if !changed {
             return Ok(());
         }
