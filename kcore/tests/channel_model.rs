@@ -1,18 +1,17 @@
-//! WRITABLE on a channel (OF3, OD266 D3, KLIM6): an end is WRITABLE exactly while its peer's queue has room, under the queue's capacity, for a message of the
-//! largest size that can ever be queued (65,536 bytes, or the capacity less the per-message overhead when that is smaller), and a write of that size succeeds exactly
-//! then (so the signal and the write agree). A random run of writes, reads and `channel_set_capacity` calls of every size against a model of the peer's queue (the cost
+//! WRITABLE on a channel (OF3, OD266 D3, KLIM6): an end is WRITABLE exactly while its peer's queue has room, under the queue's capacity, for `CHANNEL_CAPACITY_MIN` of
+//! cost (KLIM14: a maximum message, 65,536 bytes and 253 handles, with the overhead; the capacity is never below it), and a write of that size succeeds then (so
+//! the signal and the write agree). A random run of writes, reads and `channel_set_capacity` calls of every size against a model of the peer's queue (the cost
 //! of each message and the capacity); the signal is checked after every step on both ends, and a maximum-size write is attempted whenever WRITABLE is up.
 //! Negative control: `fault-writable-some-room` (the rule before OF3, room for some message) must fail it (`make os-models`).
 //!
-//! The acceptance checks of KLIM6 are here too: a capacity set by the reader bounds the queued cost (not a count), a small capacity still raises WRITABLE, a message
-//! that costs more than the capacity is TOO_BIG, and thousands of small messages queue.
+//! The acceptance checks of KLIM6 are here too: a capacity set by the reader bounds the queued cost (not a count), the minimum capacity still raises WRITABLE (KLIM14), and thousands of small messages queue.
 mod common;
 use abi::signals;
 use abi::status::Status;
 use abi::{limits, Handle};
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, MSG_OVERHEAD};
+use kcore::ipc::{self, CHANNEL_CAPACITY_MIN, HANDLE_COST, MSG_OVERHEAD};
 
 /// What a message of `len` data bytes and no handles costs the queue.
 fn cost(len: usize) -> usize {
@@ -24,9 +23,9 @@ fn room(q: &[usize], capacity: usize, len: usize) -> bool {
     q.iter().map(|&l| cost(l)).sum::<usize>() + cost(len) <= capacity
 }
 
-/// The largest message WRITABLE promises room for.
-fn writable_len(capacity: usize) -> usize {
-    limits::MAX_MSG_BYTES.min(capacity - MSG_OVERHEAD)
+/// The model of WRITABLE (KLIM14): room for `CHANNEL_CAPACITY_MIN` of cost, at every capacity.
+fn writable_room(q: &[usize], capacity: usize) -> bool {
+    q.iter().map(|&l| cost(l)).sum::<usize>() + CHANNEL_CAPACITY_MIN <= capacity
 }
 
 fn run(seed: u64) {
@@ -51,13 +50,7 @@ fn run(seed: u64) {
                     _ => rng.below(limits::MAX_MSG_BYTES as u64 + 1) as usize,
                 };
                 let r = ipc::channel_write(&mut reg, &mut table, x, &buf[..len], &[]);
-                if cost(len) > capacity {
-                    assert_eq!(
-                        r,
-                        Err(Status::TooBig),
-                        "{ctx}: a write of {len} that never fits"
-                    );
-                } else if room(&q, capacity, len) {
+                if room(&q, capacity, len) {
                     assert_eq!(r, Ok(()), "{ctx}: a write of {len} with room");
                     q.push(len);
                 } else {
@@ -78,13 +71,15 @@ fn run(seed: u64) {
                 }
             }
             9 => {
-                // the reader sets its capacity: any figure from the least that holds an empty message to well past the default, lowering it below what is
+                // the reader sets its capacity: any figure from the least (one maximum message with its handles) to well past the default, lowering it below what is
                 // queued included
                 capacity = match rng.below(4) {
-                    0 => MSG_OVERHEAD + 1 + rng.below(512) as usize,
+                    0 => CHANNEL_CAPACITY_MIN + rng.below(512) as usize,
                     1 => limits::CHANNEL_CAPACITY_DEFAULT,
-                    2 => MSG_OVERHEAD + 1 + rng.below(2 * limits::MAX_MSG_BYTES as u64) as usize,
-                    _ => 1 + rng.below(1 << 20) as usize + MSG_OVERHEAD,
+                    2 => {
+                        CHANNEL_CAPACITY_MIN + rng.below(2 * limits::MAX_MSG_BYTES as u64) as usize
+                    }
+                    _ => CHANNEL_CAPACITY_MIN + rng.below(1 << 20) as usize,
                 };
                 ipc::channel_set_capacity(&mut reg, &table, y, capacity as u64)
                     .unwrap_or_else(|e| panic!("{ctx}: set {capacity}: {e:?}"));
@@ -101,7 +96,7 @@ fn run(seed: u64) {
         // x's WRITABLE reflects y's queue; y's reflects x's (empty)
         assert_eq!(
             sig(x) & signals::WRITABLE != 0,
-            room(&q, capacity, writable_len(capacity)),
+            writable_room(&q, capacity),
             "{ctx}: WRITABLE with {} messages queued, {} bytes, capacity {capacity}",
             q.len(),
             q.iter().sum::<usize>()
@@ -212,7 +207,7 @@ fn capacity_bounds_queued_cost() {
         Err(Status::ShouldWait)
     );
     // the capacity lowered below what is queued: writes wait until it drains; the signal is derived in the same take
-    ipc::channel_set_capacity(&mut reg, &table, y, (MSG_OVERHEAD + 1) as u64).unwrap();
+    ipc::channel_set_capacity(&mut reg, &table, y, CHANNEL_CAPACITY_MIN as u64).unwrap();
     assert_eq!(
         ipc::signals_of(&reg, &table, x).unwrap() & signals::WRITABLE,
         0
@@ -220,7 +215,7 @@ fn capacity_bounds_queued_cost() {
     assert_eq!(
         ipc::channel_write(&mut reg, &mut table, x, &[], &[]),
         Err(Status::ShouldWait),
-        "an empty message fits the capacity but not the queue"
+        "the queue holds more than the capacity"
     );
     for _ in 0..fits {
         ipc::channel_read(&mut reg, &mut table, y, limits::MAX_MSG_BYTES, 0).unwrap();
@@ -228,59 +223,111 @@ fn capacity_bounds_queued_cost() {
     assert_ne!(
         ipc::signals_of(&reg, &table, x).unwrap() & signals::WRITABLE,
         0,
-        "drained: WRITABLE at the smallest capacity (room for one byte)"
+        "drained: WRITABLE at the smallest capacity"
     );
     ipc::channel_write(&mut reg, &mut table, x, &[9], &[]).unwrap();
 }
 
-/// KLIM6: at a capacity of 4,096 the end is still WRITABLE while its queue is empty (room for a message of the capacity less the overhead), a write of
-/// that size succeeds exactly then, and once it is queued there is no more room.
+/// A table with `n` events to send, and the handles.
+fn handles(reg: &mut kcore::ipc::Kobjs, table: &mut HandleTable, n: usize) -> Vec<Handle> {
+    (0..n)
+        .map(|_| ipc::event_create(reg, table).unwrap())
+        .collect()
+}
+
+/// KLIM14: the least capacity is one maximum message with 253 handles: `channel_set_capacity` takes it exactly, the end is WRITABLE while the queue is
+/// empty, and that message is accepted; then the queue is full and not WRITABLE until it is read.
 #[test]
-fn small_capacity_still_raises_writable() {
+fn the_minimum_capacity_takes_a_maximum_message_with_253_handles() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    let mut table = HandleTable::new(64);
+    let mut table = HandleTable::new(1024);
     let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
-    ipc::channel_set_capacity(&mut reg, &table, y, 4096).unwrap();
+    ipc::channel_set_capacity(&mut reg, &table, y, CHANNEL_CAPACITY_MIN as u64).unwrap();
     let w = |reg: &kcore::object::Registry<kcore::ipc::KObj>, table: &HandleTable| {
         ipc::signals_of(reg, table, x).unwrap() & signals::WRITABLE != 0
     };
-    assert!(w(&reg, &table), "an empty queue is writable at 4,096");
-    let most = vec![0u8; 4096 - MSG_OVERHEAD];
-    ipc::channel_write(&mut reg, &mut table, x, &most, &[]).unwrap();
+    assert!(w(&reg, &table), "an empty queue is writable at the minimum");
+    let hs = handles(&mut reg, &mut table, limits::MAX_MSG_HANDLES);
+    let big = vec![0u8; limits::MAX_MSG_BYTES];
+    ipc::channel_write(&mut reg, &mut table, x, &big, &hs).unwrap();
     assert!(!w(&reg, &table));
     assert_eq!(
         ipc::channel_write(&mut reg, &mut table, x, &[], &[]),
         Err(Status::ShouldWait)
     );
-    ipc::channel_read(&mut reg, &mut table, y, limits::MAX_MSG_BYTES, 0).unwrap();
+    ipc::channel_read(
+        &mut reg,
+        &mut table,
+        y,
+        limits::MAX_MSG_BYTES,
+        limits::MAX_MSG_HANDLES,
+    )
+    .unwrap();
     assert!(w(&reg, &table), "read: writable again");
 }
 
-/// KLIM6: a message that costs more than the capacity can never be queued, even into an empty queue: TOO_BIG, not SHOULD_WAIT; with the queue in the way
-/// of a message that would fit when it is empty, the answer stays SHOULD_WAIT.
+/// KLIM14: WRITABLE is room for `CHANNEL_CAPACITY_MIN` exactly: with a small message queued the end stops being WRITABLE at the capacity less the minimum, and
+/// whenever it is WRITABLE a maximum message with 253 handles is accepted.
 #[test]
-fn a_message_larger_than_the_capacity_is_too_big() {
+fn writable_is_room_for_the_minimum_and_a_write_after_it_fits() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    let mut table = HandleTable::new(64);
+    let mut table = HandleTable::new(1024);
     let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
-    ipc::channel_set_capacity(&mut reg, &table, y, 4096).unwrap();
-    let big = vec![0u8; 4096 - MSG_OVERHEAD + 1];
+    let spare = 1000;
+    ipc::channel_set_capacity(&mut reg, &table, y, (CHANNEL_CAPACITY_MIN + spare) as u64).unwrap();
+    let w = |reg: &kcore::object::Registry<kcore::ipc::KObj>, table: &HandleTable| {
+        ipc::signals_of(reg, table, x).unwrap() & signals::WRITABLE != 0
+    };
+    // a message of `spare` cost leaves room for the minimum exactly; one byte more does not
+    ipc::channel_write(
+        &mut reg,
+        &mut table,
+        x,
+        &vec![0u8; spare - MSG_OVERHEAD],
+        &[],
+    )
+    .unwrap();
+    assert!(w(&reg, &table), "room for the minimum to the byte");
+    ipc::channel_read(&mut reg, &mut table, y, limits::MAX_MSG_BYTES, 0).unwrap();
+    ipc::channel_write(
+        &mut reg,
+        &mut table,
+        x,
+        &vec![0u8; spare - MSG_OVERHEAD + 1],
+        &[],
+    )
+    .unwrap();
+    assert!(!w(&reg, &table), "one byte short of the minimum");
+    ipc::channel_read(&mut reg, &mut table, y, limits::MAX_MSG_BYTES, 0).unwrap();
+    assert!(w(&reg, &table));
+    let hs = handles(&mut reg, &mut table, limits::MAX_MSG_HANDLES);
+    ipc::channel_write(
+        &mut reg,
+        &mut table,
+        x,
+        &vec![0u8; limits::MAX_MSG_BYTES],
+        &hs,
+    )
+    .unwrap();
+}
+
+/// KLIM14: the minimum is derived: a maximum message's bytes, 253 handles at their cost, and the overhead.
+#[test]
+fn the_minimum_capacity_is_derived() {
     assert_eq!(
-        ipc::channel_write(&mut reg, &mut table, x, &big, &[]),
-        Err(Status::TooBig)
+        CHANNEL_CAPACITY_MIN,
+        limits::MAX_MSG_BYTES + limits::MAX_MSG_HANDLES * HANDLE_COST + MSG_OVERHEAD
     );
-    ipc::channel_write(&mut reg, &mut table, x, &big[..2048], &[]).unwrap();
+    assert_eq!(HANDLE_COST, std::mem::size_of::<kcore::handle::Entry>());
+    assert_eq!(HANDLE_COST, 24);
     assert_eq!(
-        ipc::channel_write(&mut reg, &mut table, x, &big[..2048], &[]),
-        Err(Status::ShouldWait)
+        CHANNEL_CAPACITY_MIN,
+        65_536 + 253 * 24 + MSG_OVERHEAD,
+        "72,256 with a 648-byte overhead"
     );
-    assert_eq!(
-        ipc::channel_write(&mut reg, &mut table, x, &big, &[]),
-        Err(Status::TooBig),
-        "too big whatever the queue holds"
-    );
+    const { assert!(limits::CHANNEL_CAPACITY_DEFAULT > CHANNEL_CAPACITY_MIN) };
 }
 
 /// KLIM6: there is no count of messages: 10,000 messages of 8 bytes queue at a capacity that holds them (their cost is the overhead of their two entries, a
@@ -315,8 +362,8 @@ fn thousands_of_small_messages_queue() {
     assert_eq!(ipc::channel_state(&reg, yo), Some((0, 0, n * cost(8))));
 }
 
-/// KLIM6: the arguments of `channel_set_capacity`, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS below the overhead and a byte
-/// (the least that holds an empty message); no maximum of its own.
+/// KLIM6: the arguments of `channel_set_capacity`, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS below `CHANNEL_CAPACITY_MIN`
+/// (KLIM14: one maximum message with its handles); no maximum of its own.
 #[test]
 fn channel_set_capacity_checks_its_arguments_in_order() {
     let mut own_reg = kcore::ipc::KOwned::new();
@@ -345,9 +392,13 @@ fn channel_set_capacity_checks_its_arguments_in_order() {
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ipc::channel_set_capacity(&mut reg, &table, y, MSG_OVERHEAD as u64),
+        ipc::channel_set_capacity(&mut reg, &table, y, MSG_OVERHEAD as u64 + 1),
         Err(Status::InvalidArgs)
     );
-    ipc::channel_set_capacity(&mut reg, &table, y, MSG_OVERHEAD as u64 + 1).unwrap();
+    assert_eq!(
+        ipc::channel_set_capacity(&mut reg, &table, y, CHANNEL_CAPACITY_MIN as u64 - 1),
+        Err(Status::InvalidArgs)
+    );
+    ipc::channel_set_capacity(&mut reg, &table, y, CHANNEL_CAPACITY_MIN as u64).unwrap();
     ipc::channel_set_capacity(&mut reg, &table, y, u64::MAX).unwrap();
 }
