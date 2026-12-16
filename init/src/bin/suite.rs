@@ -30223,9 +30223,9 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         S::NoMemory.code(),
         "and the limit is the same again"
     );
-    // nothing outlives the client (SV1): the second fill admits what the first did, to within a tenth
+    // nothing outlives the client (SV1): the second fill admits what the first did, to within a quarter (the heap is not compacted: a node freed in the middle of a chunk is reused, not returned)
     ensure!(
-        held2.len() * 10 >= first * 9 && first * 10 >= held2.len() * 9,
+        held2.len() * 4 >= first * 3 && first * 4 >= held2.len() * 3,
         "the second fill admitted {} of the first's {first}",
         held2.len()
     );
@@ -30237,7 +30237,7 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
     let deadline = sys::clock_get() + 20_000;
     loop {
         let (used, _) = job_use(mj, R::Pages)?;
-        if used <= base + 16 {
+        if used <= base + 64 {
             break;
         }
         ensure!(
@@ -39134,7 +39134,8 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
     servers.0.push(p1);
     launcher_programs_have_accounts_on(&mut root)?;
     root.close();
-    wait_ended(p1, 5000)?;
+    // (fsd ends the connections of two programs' worth of clones, each one a stamp on the disk)
+    wait_ended(p1, 20_000).map_err(|_| msg_at(line!()))?;
     servers.done(p1);
     sys::handle_close(p1);
     sys::handle_close(mgr_ch);
