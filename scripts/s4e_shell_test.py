@@ -311,9 +311,8 @@ def main():
                       b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "probe: nothing outside the working directory")
 
-    # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
-    # account of 16 connections, so after cloning one entry until refused the other gets nothing; a program's child is charged to the
-    # program's account, so what it can take is what is left of the parent's
+    # accounts (T293, OD191, QDEF2): each program's connections to the memory filesystem (its working directory and its /tmp) are in one
+    # account that has no count of its own, so both entries get all fifty the probe asks for, and so does the program's child
     def line_with(send, echo, what):
         s.prompt()
         s.p.stdin.write(send)
