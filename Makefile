@@ -430,7 +430,7 @@ os-models-machine:
 	cargo test -p kcore --release --test commit_counter_model --test heapacct_model
 	@scripts/neg_control.sh 'fault-commit-no-sum was not caught by commit_counter_model' cargo test -p kcore --release --features fault-commit-no-sum --test commit_counter_model --target-dir target/neg-ledger
 	@scripts/neg_control.sh 'fault-commit-lower-no-drain was not caught by commit_counter_model' cargo test -p kcore --release --features fault-commit-lower-no-drain --test commit_counter_model --target-dir target/neg-ledger
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test commit_concurrency --test heapacct_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test commit_concurrency --test heapacct_concurrency --test swapmap_loom --target-dir target/loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test commit_concurrency --test swapmap_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-commit-check-then-add was not caught by commit_concurrency (loom)' cargo test -p kcore --release --features fault-commit-check-then-add --test commit_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-commit-take-store was not caught by commit_concurrency (loom)' cargo test -p kcore --release --features fault-commit-take-store --test commit_concurrency --target-dir target/neg-loom
@@ -443,6 +443,7 @@ os-models-machine:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-drain-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-drain-unmarked --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swap-summary-before-leaf was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swap-summary-before-leaf --test swapmap_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-swap-summary-weak-order was not caught by swapmap_loom (loom)' cargo test -p kcore --release --features fault-swap-summary-weak-order --test swapmap_loom --target-dir target/neg-loom
 	# SIO1: `rt::ring`'s doorbells under shuttle (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
 	# the publish; a sleeper that does not look again)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ring_concurrency --target-dir target/shuttle

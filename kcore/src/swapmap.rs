@@ -502,6 +502,16 @@ impl Held {
     }
 }
 
+/// The store-buffering pair of a clear and a free: the clear writes a summary bit and then looks at the word under it; the free writes the leaf bit and then looks
+/// at the summary bit. A `SeqCst` fence between each write and its look makes one of the two see the other (a `SeqCst` access alone does not in the abstract
+/// model, which loom implements: the fence is what the model has). The negative control `fault-swap-summary-weak-order` leaves the fences out: loom must show the
+/// slot lost. On RISC-V it is one `fence rw,rw`, on a clear that fills a word and on a free that cleared a bit.
+#[inline]
+fn pair_fence() {
+    #[cfg(not(feature = "fault-swap-summary-weak-order"))]
+    crate::sync::fence(Ordering::SeqCst);
+}
+
 /// The table (see the module comment).
 pub struct SwapMap {
     places: alloc::boxed::Box<[Place]>,
@@ -807,8 +817,7 @@ impl SwapMap {
         match self.word(i, lay, lvl, idx) {
             None => false,
             Some(w) => {
-                // (SeqCst: the look-back of a clear against a free's look at the bit, a store-buffering pair: one of the two must see the other)
-                let v = w.load(Ordering::SeqCst);
+                let v = w.load(Ordering::Acquire);
                 if lvl == 0 {
                     !v & lay.valid(idx) != 0
                 } else {
@@ -828,12 +837,14 @@ impl SwapMap {
                 return;
             };
             let bit = 1u64 << (idx % 64);
-            let old = word.fetch_and(!bit, Ordering::SeqCst);
+            let old = word.fetch_and(!bit, Ordering::AcqRel);
+            pair_fence();
             if self.has_free(i, lay, lvl - 1, idx) {
                 // (a free reached the child after it was seen full: its path may have been set before our clear; so the bits above are set again as the free
                 // would have, for another claimer may have cleared them on seeing this word empty meanwhile)
-                word.fetch_or(bit, Ordering::SeqCst);
-                self.set_path(i, lay, wi);
+                word.fetch_or(bit, Ordering::AcqRel);
+                pair_fence();
+                self.set_path_from(i, lay, lvl + 1, idx / 64);
                 return;
             }
             if old & !bit != 0 {
@@ -847,14 +858,21 @@ impl SwapMap {
     /// Set the summary bits above leaf word `wi`, which has a free slot: from the leaf up, every level's bit, a `fetch_or` only where it is clear. At most
     /// `levels` looks and as many `fetch_or`s.
     fn set_path(&self, i: usize, lay: &Layout, wi: u64) {
-        let (mut lvl, mut idx) = (1usize, wi);
+        self.set_path_from(i, lay, 1, wi);
+    }
+
+    /// [`set_path`](Self::set_path) from level `lvl`, whose bit for child `idx` is the first: the levels below are the caller's, and a clear that the caller made
+    /// there and did not undo stays (a restore sets the bits above the one it restored, not those under it).
+    fn set_path_from(&self, i: usize, lay: &Layout, mut lvl: usize, mut idx: u64) {
         while lvl < lay.levels {
             let Some(word) = self.word(i, lay, lvl, idx / 64) else {
                 return;
             };
             let bit = 1u64 << (idx % 64);
-            if word.load(Ordering::SeqCst) & bit == 0 {
-                word.fetch_or(bit, Ordering::SeqCst);
+            if word.load(Ordering::Acquire) & bit == 0 {
+                word.fetch_or(bit, Ordering::AcqRel);
+                // (the pair again, one level up: this word's bit is written, then the bit above is looked at, against a clear of that bit and its look at this word)
+                pair_fence();
             }
             idx /= 64;
             lvl += 1;
@@ -953,7 +971,11 @@ impl SwapMap {
         let was = (local < total)
             .then(|| self.word(i, &lay, 0, local / 64))
             .flatten()
-            .map(|word| word.fetch_and(!bit, Ordering::SeqCst) & bit != 0)
+            .map(|word| {
+                let was = word.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+                pair_fence();
+                was
+            })
             .unwrap_or(false);
         if was {
             p.used.fetch_sub(1, Ordering::Relaxed);
@@ -1047,6 +1069,49 @@ impl SwapMap {
             };
             (id_of(w), scope)
         })
+    }
+
+    /// The host tests' set-up of a big area without claiming every slot: area `area` made full but for the slots `free` (local numbers), its counts and summary
+    /// bits made to agree. Only on a quiet area (no other operation runs).
+    #[cfg(feature = "std-cells")]
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a host test's set-up)
+    pub fn preset_all_used_but(&self, area: u64, free: &[u64]) {
+        let Some((i, p, w)) = self.find(area) else {
+            return;
+        };
+        if Self::take_use(p, w, false).is_none() {
+            return;
+        }
+        let total = p.total.load(Ordering::Relaxed);
+        let lay = Layout::new(total);
+        for wi in 0..lay.words[0] {
+            let mut v = lay.valid(wi);
+            for f in free {
+                if f / 64 == wi {
+                    v &= !(1u64 << (f % 64));
+                }
+            }
+            if let Some(x) = self.word(i, &lay, 0, wi) {
+                x.store(v, Ordering::Relaxed);
+            }
+        }
+        for lvl in 1..lay.levels {
+            for c in 0..lay.words[lvl - 1] {
+                if let Some(x) = self.word(i, &lay, lvl, c / 64) {
+                    let bit = 1u64 << (c % 64);
+                    if self.has_free(i, &lay, lvl - 1, c) {
+                        x.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        x.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let used = total - free.len() as u64;
+        p.used.store(used, Ordering::Relaxed);
+        // (the state's use count holds the slots in use)
+        p.state.fetch_add(used, Ordering::AcqRel);
+        self.drop_uses(i, p, 1);
     }
 
     /// The bits of each area's map agree with its count, and each summary bit with the word under it (the audit, at rest). **Not a kernel path**: it reads

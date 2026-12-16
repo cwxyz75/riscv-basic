@@ -921,6 +921,11 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
         }
     }
     crate::census::set_path_off(was);
+    // (KLIM7: the pass's flush may have carried out a swap pager's death, which retires its area's place for the collector's reap when no slot is in use; the idle
+    // loop and the fault path's waits end here, with no call end after them)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
     staged
 }
 

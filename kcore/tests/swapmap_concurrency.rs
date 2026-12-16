@@ -175,10 +175,7 @@ fn a_claim_against_a_free_of_a_words_last_bit() {
 fn two_claims_against_a_free_in_a_three_level_area() {
     let m = Arc::new(SwapMap::new(Box::new(HostStore::default())));
     assert_eq!(m.attach(1, 4097, None), Attached::Ok);
-    for _ in 0..4097 {
-        m.alloc(1).unwrap();
-    }
-    assert!(m.free(slot(0)) && m.free(slot(64)));
+    m.preset_all_used_but(1, &[0, 64]);
     let claims: Vec<_> = (0..2)
         .map(|_| {
             let m = m.clone();
@@ -198,6 +195,7 @@ fn two_claims_against_a_free_in_a_three_level_area() {
         "a slot is free and a claim answers None: a summary bit above was lost"
     );
     assert_eq!(m.alloc(1), None);
+    m.audit().unwrap();
 }
 
 fn slot(local: u64) -> u64 {
