@@ -58671,6 +58671,10 @@ pub fn app_main() -> i32 {
             net_tests::net_stream_quotas_and_bad_handles,
         ),
         (
+            "net_stream_buffers_grow_and_come_back",
+            net_tests::net_stream_buffers_grow_and_come_back,
+        ),
+        (
             "net_tcp_echo_for_the_host",
             net_tests::net_tcp_echo_for_the_host,
         ),

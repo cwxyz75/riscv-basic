@@ -1077,13 +1077,20 @@ mod streams {
 
     #[test]
     fn stream_limits_are_the_documented_ones() {
-        assert_eq!(pn::limits::STREAM_BUF_DEFAULT, 16384);
-        assert_eq!(
-            (pn::limits::STREAM_BUF_MIN, pn::limits::STREAM_BUF_MAX),
-            (4096, 65536)
-        );
-        assert_eq!(pn::limits::STREAM_RCV_BUF_MAX, 65535);
+        // Linux's sysctls (tcp_wmem, tcp_rmem, wmem_max, rmem_max)
+        assert_eq!(pn::limits::SND_BUF_DEFAULT, 16_384);
+        assert_eq!(pn::limits::RCV_BUF_DEFAULT, 131_072);
+        assert_eq!(pn::limits::BUF_MIN, 4096);
+        assert_eq!(pn::limits::BUF_SET_MAX, 212_992);
+        assert_eq!(pn::limits::SND_BUF_AUTO_MAX, 4_194_304);
+        assert_eq!(pn::limits::RCV_BUF_AUTO_MAX, 6_291_456);
         assert_eq!(pn::limits::POSTED_ACCEPTS_MAX, 16);
+        // a memory refusal is its own status (the stack's heap), neither the pool being full nor an account's limit
+        assert_eq!(pn::status::NO_MEMORY, 17);
+        assert_eq!(
+            pn::decode_reply(&pn::encode_reply(9, pn::status::NO_MEMORY, &[])),
+            Some((9, 17, &[][..]))
+        );
     }
 }
 
@@ -1773,6 +1780,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::from_u32(56), Some(Role::ServiceMemd));
     assert_eq!(Role::from_u32(57), Some(Role::MemdControl));
     assert_eq!(Role::from_u32(58), Some(Role::MemdAttach));
+    assert_eq!(Role::from_u32(59), Some(Role::OwnJob));
     assert_eq!(
         Role::from_u32(13),
         None,

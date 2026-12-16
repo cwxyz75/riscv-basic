@@ -761,6 +761,17 @@ impl Conn {
         (ws > s || wr > r).then_some((ws, wr))
     }
 
+    /// What `grow(snd, rcv)` adds to [`Conn::charged_bytes`]: the owner charges it before the grant. The sizes are clamped as `grow` clamps them.
+    pub fn grow_cost(&self, snd: usize, rcv: usize) -> usize {
+        let s = snd
+            .min(self.cfg.snd_max())
+            .saturating_sub(self.sbuf.capacity());
+        let r = rcv
+            .min(self.cfg.rcv_max())
+            .saturating_sub(self.rbuf.capacity());
+        s + r
+    }
+
     /// Apply a grant: the buffers become `snd` and `rcv` bytes, never smaller than they are and never above their maxima.
     pub fn grow(&mut self, snd: usize, rcv: usize) {
         self.sbuf.grow(snd.min(self.cfg.snd_max()));

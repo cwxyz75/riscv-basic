@@ -158,6 +158,13 @@ struct Endpoint {
     privileged: bool,
 }
 
+/// What a UDP or echo endpoint costs the heap: its record, and its row in the port (or identifier) index. The owner adds its own state.
+pub const fn endpoint_record_bytes() -> usize {
+    use core::mem::size_of;
+    tcp::btree_slot_bytes(size_of::<EpId>() + size_of::<Endpoint>())
+        + tcp::btree_slot_bytes(size_of::<u16>() + size_of::<EpId>())
+}
+
 struct ArpEntry {
     ip: Ip,
     mac: Mac,

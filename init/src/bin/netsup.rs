@@ -83,6 +83,9 @@ struct Held {
     devmgr: u64,
     /// The driver's job: devmgr limits it and charges it the domain and the DMA VMOs; the driver runs in it.
     drv_job: u64,
+    /// The stack's job (OD406: no limit of its own; its parent's bound it): the stack runs in it and is given a duplicate with INSPECT only
+    /// (`Role::OwnJob`), from which it reads the room it has and derives its memory budget (KLIM9). 0 with no stack (`stackless`).
+    netd_job: u64,
     /// The claim's layout (the driver's argument; its DMA sizes are the first claim's).
     claim: devmgr::PciClaim,
     dev: RefCell<Device>,
@@ -491,6 +494,25 @@ pub fn app_main() -> i32 {
         return 29;
     }
     let drv_job = drv_job.a1 as u64;
+    let netd_job = if stackless {
+        0
+    } else {
+        // `NETD_PAGES=<n>` in our environment limits netd's job to n pages (the suite's way to give the stack a small memory budget: netd
+        // takes its stream pool from the job's room)
+        let mut limits = sys::NO_LIMITS;
+        if let Some(n) = env
+            .var(b"NETD_PAGES")
+            .and_then(|v| core::str::from_utf8(v).ok())
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            limits[2] = n;
+        }
+        let j = sys::job_create(job, &limits);
+        if j.status != 0 {
+            return 29;
+        }
+        j.a1 as u64
+    };
     let (claim, dev, [q, rx, tx]) = match claim(devmgr_ch, drv_job) {
         Ok(x) => x,
         Err(code) => {
@@ -536,6 +558,7 @@ pub fn app_main() -> i32 {
         blob: blob.a1 as u64,
         devmgr: devmgr_ch,
         drv_job,
+        netd_job,
         claim,
         dev: RefCell::new(dev),
         stats: Cell::new(ReclaimStats::default()),
@@ -932,6 +955,11 @@ fn spawn_netd(
         return Err(25);
     };
     hs.push(blob);
+    // the job it runs in, INSPECT (and TRANSFER, to give it to the child) only: for reading its limits
+    let Some(own_job) = dup(h.netd_job, Rights::INSPECT.union(Rights::TRANSFER)) else {
+        return Err(25);
+    };
+    hs.push(own_job);
     let roles = alloc::vec![
         (Role::NetRing, 0),
         (Role::NetRxPool, 1),
@@ -941,7 +969,8 @@ fn spawn_netd(
         (Role::NetCtl, 5),
         (Role::ServiceRegistry, 6),
         (Role::ServiceInit, 7),
-        (Role::NetConfigBlob, 8)
+        (Role::NetConfigBlob, 8),
+        (Role::OwnJob, 9)
     ];
     let s = Startup {
         args: alloc::vec![b"netd".to_vec()],
@@ -956,7 +985,8 @@ fn spawn_netd(
     let Ok(bytes) = s.encode_inline() else {
         return Err(21);
     };
-    match image.spawn(&bytes, &hs) {
+    // in the stack's own job, so that what it may use is what that job has
+    match image.spawn_in(&bytes, &hs, h.netd_job) {
         Ok(p) => Ok(p),
         Err(e) => {
             rt::println!("##NETSUP cannot start netd: {e:?}");
