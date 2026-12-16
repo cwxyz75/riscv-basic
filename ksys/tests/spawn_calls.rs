@@ -1221,8 +1221,9 @@ fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
     // tables that were built at another place, or at another generation of the space, are not the ones the call needs
     let gen = w.us.shared.procs[&2].aspace.held_ref().prune_gen();
     for pre in [
-        ksys::spawn_pre(plan.start + 4096, gen),
-        ksys::spawn_pre(plan.start, gen.wrapping_add(1)),
+        ksys::spawn_pre(plan.start + 4096, plan.pages, gen),
+        ksys::spawn_pre(plan.start, plan.pages, gen.wrapping_add(1)),
+        ksys::spawn_pre(plan.start, plan.pages - 1, gen),
     ] {
         let r = spawn!(pre);
         assert_eq!(r.err(), Some(Status::Retry), "stale tables: RETRY");
@@ -1238,7 +1239,7 @@ fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
     );
     assert_eq!(w.us.shared.procs[&2].threads_alive(), 0);
     // whole tables at the stack's place: the call builds none (the slices were the caller's)
-    let pre = ksys::spawn_pre(plan.start, gen);
+    let pre = ksys::spawn_pre(plan.start, plan.pages, gen);
     let mut s = spawn!(pre).expect("the stack is mapped");
     w.register(&mut s);
     assert_eq!(s.stack.unwrap().region, plan.start);

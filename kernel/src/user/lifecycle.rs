@@ -820,7 +820,7 @@ fn teardown_credits(process: &Process) {
 /// divided by the step. It runs before the thread leaves its process's set (`leave`): while the thread is counted its process cannot be torn down, so no
 /// step can find the space gone, and a kill meanwhile changes nothing of it (the whole-process exit leaves the stacks to the teardown, which runs after this thread
 /// has left and finds this one already gone from the record). The thread is in the kernel, on its kernel stack, so the stack it stood on in user mode is nobody's; the shootdown
-/// of each step comes before its frames can be reused. The stack goes by its range (T306): a stack its program protected in part (a guard page at its foot,
+/// of each step comes before its frames can be reused. The stack goes by its range, which holds nothing but the stack's own regions while the arena is the kernel's (OD157 (1)) (T306): a stack its program protected in part (a guard page at its foot,
 /// say, which splits the region) is freed whole, not only the region that starts at its base.
 fn free_spawn_stack(pid: u64, tid: Tid) {
     // (the stack stays in the process's record until its last step: a `thread_spawn` that looks for a gap meanwhile still sees its guards, and no stack lands
@@ -855,7 +855,8 @@ fn stack_begin(pid: u64, (start, end): (u64, u64)) {
         let (_, space) = held.parts();
         let mut mem = crate::vmofam::Session::call();
         // (the stack's own range, whole regions: no split and no record to charge; a range that goes wrong is left to the process's teardown)
-        let _ = space.unmap_begin_in(&mut mem, start, end.saturating_sub(start));
+        let r = space.unmap_begin_in(&mut mem, start, end.saturating_sub(start));
+        debug_assert!(r.is_ok(), "a stack's own range is always whole regions");
     });
 }
 

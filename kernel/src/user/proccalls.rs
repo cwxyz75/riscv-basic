@@ -573,7 +573,7 @@ fn spawn_once(
         super::calls::map_undo(cx, plan);
         return Ok(bad(Status::NoMemory));
     };
-    let pre = ksys::spawn_pre(plan.start, plan.gen);
+    let pre = ksys::spawn_pre(plan.start, plan.pages, plan.gen);
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), pre)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
         Err(e) => {

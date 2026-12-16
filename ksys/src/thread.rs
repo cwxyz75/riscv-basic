@@ -390,7 +390,7 @@ fn spawn_stack_or_back<M: PhysMem>(
 > {
     let room = spawn_room_or_undo(us, mem.ledger(), (me, args), made)?;
     let Some(region) = args.place else {
-        return Ok((None, room));
+        return no_stack(us, mem.ledger(), room, pre);
     };
     match spawn_stack(us, spaces, mem, (me, args, pre), region, made, target) {
         Ok(st) => Ok((Some(st), room)),
@@ -399,6 +399,29 @@ fn spawn_stack_or_back<M: PhysMem>(
             Err(e)
         }
     }
+}
+
+/// A call that places no stack (the caller's own): its room, unless tables were built for a stack the record no longer asks for (it was rewritten since the plan:
+/// RETRY, the tables are the caller's to give back). A frame of its own (KT13).
+#[allow(clippy::type_complexity)]
+#[inline(never)]
+fn no_stack(
+    us: &mut ProcCx<'_>,
+    jobs: &mut dyn JobsAt,
+    room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+    pre: u64,
+) -> Result<
+    (
+        Option<crate::SpawnStack>,
+        Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+    ),
+    Status,
+> {
+    if pre != 0 && pre != SPAWN_SLICED {
+        room_back(us, jobs, room);
+        return Err(Status::Retry);
+    }
+    Ok((None, room))
 }
 
 /// `spawn_room` for `thread_spawn`, the object `made` for the thread undone on a refusal. A frame of its own (KT13).
@@ -600,8 +623,10 @@ pub const SPAWN_SLICED: u64 = u64::MAX;
 /// one, so that no place is 0) above the `prune_gen` of the space the tables were last known whole at; 0 means no tables were built before the section.
 /// One word: the call's frames are close to their limit (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a stack lies in the arena (`stack_place`), so the place is below 2^23 pages
-pub fn spawn_pre(start: u64, gen: u32) -> u64 {
-    (((start.wrapping_sub(abi::user::STACK_ARENA_BASE)) / 4096 + 1) << 32) | u64::from(gen)
+pub fn spawn_pre(start: u64, pages: u64, gen: u32) -> u64 {
+    // (the length is folded into the low word by an odd multiplier, so two lengths below 2^32 pages never agree: a record rewritten meanwhile is stale)
+    let fold = (pages as u32).wrapping_mul(0x9e37_79b1);
+    (((start.wrapping_sub(abi::user::STACK_ARENA_BASE)) / 4096 + 1) << 32) | u64::from(gen ^ fold)
 }
 
 /// The plan for building the page tables of a new thread's stack before the call's own sections (KLIM4 follow-up): `Some` when the stack the record asks for
@@ -618,9 +643,32 @@ pub fn thread_spawn_plan<M: PhysMem>(
     (a, rec): (&[u64; 6], &SpawnRecord),
     target: Option<(&Process, &mut ProcInner)>,
 ) -> Option<crate::TablePlan> {
+    plan_checked(us, spaces, mem, (me, creator_prio), (a, rec), target)
+}
+
+/// `thread_spawn_plan` after its arguments. A frame of its own (KT13).
+#[inline(never)]
+fn plan_checked<M: PhysMem>(
+    us: &mut ProcCx<'_>,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    (a, rec): (&[u64; 6], &SpawnRecord),
+    target: Option<(&Process, &mut ProcInner)>,
+) -> Option<crate::TablePlan> {
     let args = spawn_args(us.shared, spaces, mem, (me, creator_prio), (a, rec), target).ok()?;
     // (what `spawn_args` took for the thread goes back: the call that follows takes it again)
     us.release_thread_slot();
+    plan_of(mem, &args)
+}
+
+/// The plan for the checked `args`: none for a job that denies threads (the call refuses it before anything is charged, so no tables are built for it), for a
+/// stack the caller brings or for one of one slice. A frame of its own (KT13).
+#[inline(never)]
+fn plan_of<M: PhysMem>(mem: &mut dyn MemAccess<M>, args: &SpawnArgs) -> Option<crate::TablePlan> {
+    mem.ledger()
+        .at(|j| j.admit(args.tjob, abi::deny::THREAD))
+        .ok()?;
     let start = args.place?;
     let pages = args.stack_len / 4096;
     (pages > crate::TABLE_CHUNK_PAGES).then_some(crate::TablePlan {
@@ -976,7 +1024,7 @@ fn stack_map_made<M: PhysMem>(
     let stale = match pre {
         0 => false,
         SPAWN_SLICED => pages > crate::TABLE_CHUNK_PAGES,
-        _ => pre != spawn_pre(region, space.prune_gen()),
+        _ => pre != spawn_pre(region, pages, space.prune_gen()),
     };
     if stale {
         let _ = f.vmos.release(f.mm, f.jobs, vmo);
