@@ -33,7 +33,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use mounts::{discovery, Decision, Found};
-use proto::bootimg;
 use proto::devmgr;
 use proto::startup::{Role, Startup};
 use rt::abi::signals;
@@ -215,19 +214,11 @@ fn discover(dm: u64, txid: &mut u32, index: u16) -> Discovered {
     }
 }
 
-fn image_file(bi: u64, name: &[u8]) -> Option<Vec<u8>> {
-    let total = sys::vmo_size(bi).a1;
-    let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
-    let entries = bootimg::parse_prefix(&prefix, total).ok()?;
-    let e = entries.iter().find(|e| e.name == name)?;
-    rt::spawn::read_image(bi, u64::from(e.offset), u64::from(e.size))
-}
-
 /// Start the volume server for `v` on block channel `blk`, and publish its names.
 fn start(
     v: &mut Volume,
     blk: u64,
-    image: &[u8],
+    image: rt::spawn::ImageRef,
     reg: &mut rt::fs::Fs,
     clock_view: &mut Option<rt::fs::Fs>,
 ) -> bool {
@@ -292,7 +283,7 @@ fn start(
     let Ok(bytes) = startup.encode() else {
         return false;
     };
-    let Ok(p) = rt::spawn::spawn(image, &bytes, &handles) else {
+    let Ok(p) = image.spawn(&bytes, &handles) else {
         return false;
     };
     v.proc = Some(p);
@@ -368,10 +359,10 @@ pub fn app_main() -> i32 {
     ) else {
         return 3;
     };
-    let Some(fsd_image) = image_file(bi, b"bin/fsd") else {
+    let Some(fsd_image) = rt::spawn::boot_entry(bi, b"bin/fsd") else {
         return 4;
     };
-    let table = match image_file(bi, b"etc/mounts") {
+    let table = match rt::spawn::boot_entry(bi, b"etc/mounts").and_then(|r| r.bytes()) {
         None => Vec::new(),
         Some(t) => match mounts::parse(&t) {
             Ok(t) => t,
@@ -432,7 +423,7 @@ pub fn app_main() -> i32 {
                     proc: None,
                     restarts: 0,
                 };
-                if start(&mut v, ch, &fsd_image, &mut reg, &mut clock_view) {
+                if start(&mut v, ch, fsd_image, &mut reg, &mut clock_view) {
                     say!("volmgr: serving {} as {:?}", v.uuid_hex, v.name);
                     volumes.push(v);
                 }
@@ -481,7 +472,7 @@ pub fn app_main() -> i32 {
             else {
                 continue;
             };
-            if start(v, ch, &fsd_image, &mut reg, &mut clock_view) {
+            if start(v, ch, fsd_image, &mut reg, &mut clock_view) {
                 if let Some(pr) = v.proc {
                     sys::port_bind(port, pr, signals::TERMINATED, i as u64);
                 }

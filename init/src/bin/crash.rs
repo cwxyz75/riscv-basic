@@ -883,6 +883,9 @@ pub fn app_main() -> i32 {
         // IPF1: a server that writes `r` and waits in `channel_reply_wait` until it is killed (the suite's `reply_and_wait_of_a_killed_server_stops_waiting`)
         169 => return reply_and_wait_for_ever(),
         170 => return map_all_and_wait_for_ever(),
+        // KLIM4: the main stack grows down on touch: 1,700 frames of about 4 KiB (7 MiB, the stack is committed 64 pages at the top) each hold a pattern that is
+        // checked on the way back; 0 when every one held, the depth of the first that did not otherwise
+        171 => return stack_depth_check(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -3575,4 +3578,30 @@ fn map_all_and_wait_for_ever() -> i32 {
     loop {
         rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::PEER_CLOSED, u64::MAX);
     }
+}
+
+/// KLIM4: recursion 1,700 frames deep, each with a 4 KiB array of its own depth's pattern, checked after the calls below it returned: the pages the stack grew
+/// into (16 at a time, committed by the fault) hold what was written.
+fn stack_depth_check() -> i32 {
+    #[inline(never)]
+    fn down(depth: usize, max: usize) -> usize {
+        let mut pad = [0u8; 4096];
+        pad.fill(depth as u8 ^ 0x5a);
+        core::hint::black_box(&mut pad);
+        let below = if depth + 1 < max {
+            down(depth + 1, max)
+        } else {
+            0
+        };
+        let ok = pad.iter().all(|&b| b == depth as u8 ^ 0x5a);
+        core::hint::black_box(&pad);
+        if ok && below == 0 {
+            0
+        } else if below != 0 {
+            below
+        } else {
+            depth + 1
+        }
+    }
+    down(0, 1700) as i32
 }

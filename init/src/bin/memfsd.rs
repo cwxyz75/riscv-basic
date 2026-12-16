@@ -1036,7 +1036,7 @@ pub fn app_main() -> i32 {
     // Only the table is needed to build the tree: read a prefix of the image.
     let total = rt::sys::vmo_size(image_vmo).a1;
     let table_len = total.min(128 * 1024);
-    let Some(prefix) = rt::spawn::read_image(image_vmo, 0, table_len as u64) else {
+    let Some(prefix) = rt::spawn::read_bytes(image_vmo, 0, table_len as u64) else {
         return 4;
     };
     let Ok(entries) = proto::bootimg::parse_prefix(&prefix, total) else {

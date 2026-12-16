@@ -51,7 +51,11 @@ fn spawn_prog_env(
     job: u64,
 ) -> Result<u64, Detail> {
     let (off, len) = image_entry(bi, name)?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let s = Startup {
         args: args.iter().map(|a| a.to_vec()).collect(),
         roles,
@@ -59,7 +63,7 @@ fn spawn_prog_env(
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    rt::spawn::spawn_in(&image, &bytes, handles, job).map_err(|e| {
+    image.spawn_in(&bytes, handles, job).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
         d
@@ -631,20 +635,20 @@ fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Det
     sys::channel_read(mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
     // the registry
     let (off, len) = image_entry(bi, b"bin/registryd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (reg_mine, reg_theirs) = channel()?;
     let s = Startup {
         args: vec![b"registryd".to_vec()],
         roles: vec![(Role::ServiceRegistry, 0)],
         ..Startup::default()
     };
-    let reg = rt::spawn::spawn_in(
-        &image,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[reg_theirs],
-        rj,
-    )
-    .map_err(|_| msg_at(line!()))?;
+    let reg = image
+        .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], rj)
+        .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish_conn = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
     // the random service: a second client of the device manager, and a registry connection that can publish `random`
@@ -2724,7 +2728,11 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
     let mut gj_ch = 0;
     let r = (|| -> Outcome {
         let (off, len) = image_entry(bi, b"bin/registryd")?;
-        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
         let (reg_mine, reg_theirs) = channel()?;
         reg_ch = reg_mine;
         let s = Startup {
@@ -2732,13 +2740,9 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
             roles: vec![(Role::ServiceRegistry, 0)],
             ..Startup::default()
         };
-        let reg = rt::spawn::spawn_in(
-            &image,
-            &s.encode().map_err(|_| msg_at(line!()))?,
-            &[reg_theirs],
-            rj,
-        )
-        .map_err(|_| msg_at(line!()))?;
+        let reg = image
+            .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], rj)
+            .map_err(|_| msg_at(line!()))?;
         procs.push(reg);
         let mut root = Fs::new(reg_mine);
         let rng_pub = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
@@ -2920,7 +2924,11 @@ pub fn c_sockets_over_the_stack() -> Outcome {
         let _warm = f.connect(b"net")?;
         let bi = boot_image_vmo()?;
         let (off, len) = image_entry(bi, b"bin/ctest")?;
-        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
         let (out_mine, out_theirs) = socket()?;
         let svc_view = f.view(b"net")?;
         let s = Startup {
@@ -2935,11 +2943,13 @@ pub fn c_sockets_over_the_stack() -> Outcome {
                 .collect(),
         };
         let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let p = rt::spawn::spawn(&image, &bytes, &[out_theirs, svc_view.ch]).map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+        let p = image
+            .spawn(&bytes, &[out_theirs, svc_view.ch])
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+                d
+            })?;
         let mut got = Vec::new();
         let mut buf = [0u8; 2048];
         let limit = sys::clock_get() + 40_000;
@@ -3060,7 +3070,11 @@ fn run_with_svc(
 ) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, name)?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (out_mine, out_theirs) = socket()?;
     let svc_view = f.view(b"net")?;
     let mut handles = vec![out_theirs, svc_view.ch];
@@ -3076,7 +3090,7 @@ fn run_with_svc(
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &handles).map_err(|e| {
+    let p = image.spawn(&bytes, &handles).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
         d

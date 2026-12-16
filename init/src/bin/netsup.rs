@@ -34,7 +34,6 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use netring::{ctl, state};
-use proto::bootimg;
 use proto::devmgr::{self, PciClaim, Status as DStatus};
 use proto::startup::{Role, Startup};
 use rt::abi::rights::{DomainRights, Rights, VmoRights};
@@ -55,12 +54,8 @@ fn dup(h: u64, rights: Rights) -> Option<u64> {
     (r.status == 0).then_some(r.a1 as u64)
 }
 
-fn read_bin(bi: u64, name: &[u8]) -> Option<Vec<u8>> {
-    let total = sys::vmo_size(bi).a1;
-    let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
-    let entries = bootimg::parse_prefix(&prefix, total).ok()?;
-    let e = entries.iter().find(|e| e.name == name)?;
-    rt::spawn::read_image(bi, u64::from(e.offset), u64::from(e.size))
+fn read_bin(bi: u64, name: &[u8]) -> Option<rt::spawn::ImageRef> {
+    rt::spawn::boot_entry(bi, name)
 }
 
 /// The device's handles of the current claim (new at every re-claim): the BAR VMO, the domain's control handle, the interrupts (in
@@ -349,7 +344,7 @@ const DRIVER_ROLES: [Role; 8] = [
 ];
 
 /// Start the driver on a fresh control channel; returns its process handle and the stack's end of the channel.
-fn spawn_driver(h: &Held, image: &[u8]) -> Result<(u64, u64), i32> {
+fn spawn_driver(h: &Held, image: rt::spawn::ImageRef) -> Result<(u64, u64), i32> {
     // a driver after the first gets the function afresh: the dead one's domain goes, and a new one is made (OD166 point 2)
     if !h.dev.borrow().fresh {
         if let Err(code) = reclaim(h) {
@@ -425,7 +420,7 @@ fn spawn_driver(h: &Held, image: &[u8]) -> Result<(u64, u64), i32> {
     }
     // in the driver's job: the device's domain and buffers are charged to it, under the limits the manager set (and, as before, our
     // debug resource goes with it: the driver says on the console that it is up)
-    let r = rt::spawn::spawn_in(image, &bytes, &handles, h.drv_job);
+    let r = image.spawn_in(&bytes, &handles, h.drv_job);
     h.dev.borrow_mut().fresh = false;
     match r {
         Ok(p) => Ok((p, stack_end)),
@@ -568,7 +563,7 @@ pub fn app_main() -> i32 {
         restarts: 0,
         last_exit: 0,
     };
-    let (p, stack_end) = match spawn_driver(&held, &drv_image) {
+    let (p, stack_end) = match spawn_driver(&held, drv_image) {
         Ok(x) => x,
         Err(code) => return code,
     };
@@ -624,7 +619,7 @@ pub fn app_main() -> i32 {
         restarts: 0,
         last_exit: 0,
     };
-    match spawn_netd(&held, &netd_image, stack_end, registry, netd_sup_end) {
+    match spawn_netd(&held, netd_image, stack_end, registry, netd_sup_end) {
         Ok(p) => netd.proc = Some(p),
         Err(code) => return code,
     }
@@ -650,7 +645,7 @@ pub fn app_main() -> i32 {
     bind(netd.proc.unwrap_or(0), &mut netd, 1);
     let dhcp_image = read_bin(bi, b"bin/dhcpc");
     if want_dhcp {
-        if let Some(img) = &dhcp_image {
+        if let Some(img) = dhcp_image {
             match spawn_dhcpc(&held, img, registry) {
                 Ok(p) => {
                     dhcpc.proc = Some(p);
@@ -692,13 +687,7 @@ pub fn app_main() -> i32 {
                 }
                 pending.retain(|&(_, c)| c != 0);
                 match restart_both(
-                    &held,
-                    &drv_image,
-                    &netd_image,
-                    &mut drv,
-                    &mut netd,
-                    registry,
-                    &bind,
+                    &held, drv_image, netd_image, &mut drv, &mut netd, registry, &bind,
                 ) {
                     Some(new_sup) => {
                         sys::handle_close(sup_end);
@@ -711,7 +700,7 @@ pub fn app_main() -> i32 {
                 }
             }
             if c == 2 && !down {
-                if let Some(img) = &dhcp_image {
+                if let Some(img) = dhcp_image {
                     match spawn_dhcpc(&held, img, registry) {
                         Ok(p) => {
                             dhcpc.proc = Some(p);
@@ -722,7 +711,7 @@ pub fn app_main() -> i32 {
                 }
             }
             if c == 0 && !down && netd.proc.is_some() {
-                match spawn_driver(&held, &drv_image) {
+                match spawn_driver(&held, drv_image) {
                     Ok((p, ctl_end)) => {
                         drv.proc = Some(p);
                         bind(p, &mut drv, 0);
@@ -925,7 +914,7 @@ pub fn app_main() -> i32 {
 
 fn spawn_netd(
     h: &Held,
-    image: &[u8],
+    image: rt::spawn::ImageRef,
     ctl_end: u64,
     registry: u64,
     sup_end: u64,
@@ -967,7 +956,7 @@ fn spawn_netd(
     let Ok(bytes) = s.encode() else {
         return Err(21);
     };
-    match rt::spawn::spawn(image, &bytes, &hs) {
+    match image.spawn(&bytes, &hs) {
         Ok(p) => Ok(p),
         Err(e) => {
             rt::println!("##NETSUP cannot start netd: {e:?}");
@@ -1037,7 +1026,7 @@ fn fault_env(h: &Held) -> Vec<Vec<u8>> {
 }
 
 /// Start the DHCP client with a view of `/svc` holding only the two names it needs.
-fn spawn_dhcpc(h: &Held, image: &[u8], registry: u64) -> Result<u64, i32> {
+fn spawn_dhcpc(h: &Held, image: rt::spawn::ImageRef, registry: u64) -> Result<u64, i32> {
     let mut reg = rt::fs::Fs::new(registry);
     let Ok(view) = reg.view(&[b"net-priv", b"net-config"], proto::file::rights::READ) else {
         return Err(25);
@@ -1054,7 +1043,7 @@ fn spawn_dhcpc(h: &Held, image: &[u8], registry: u64) -> Result<u64, i32> {
     let Ok(bytes) = s.encode() else {
         return Err(21);
     };
-    match rt::spawn::spawn(image, &bytes, &[view.ch, blob]) {
+    match image.spawn(&bytes, &[view.ch, blob]) {
         Ok(p) => Ok(p),
         Err(e) => {
             rt::println!("##NETSUP cannot start dhcpc: {e:?}");
@@ -1067,8 +1056,8 @@ fn spawn_dhcpc(h: &Held, image: &[u8], registry: u64) -> Result<u64, i32> {
 /// something could not be started; else our end of the new supervisor channel.
 fn restart_both(
     held: &Held,
-    drv_image: &[u8],
-    netd_image: &[u8],
+    drv_image: rt::spawn::ImageRef,
+    netd_image: rt::spawn::ImageRef,
     drv: &mut Child,
     netd: &mut Child,
     registry: u64,

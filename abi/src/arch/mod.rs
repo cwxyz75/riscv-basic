@@ -20,6 +20,8 @@ pub mod fault {
     pub const ACCESS: u32 = 5;
     /// A pager failure (EX2).
     pub const PAGER: u32 = 6;
+    /// The main stack could not grow (KLIM4): a fault on an uncommitted page of a grow-down mapping, whose commit was refused (QUOTA or NO_MEMORY).
+    pub const STACK_OVERFLOW: u32 = 7;
 
     /// Base of the exit codes of faults: a process ended by a fault of `kind` exits with `EXIT_BASE - kind`.
     pub const EXIT_BASE: i32 = -1000;
@@ -45,7 +47,15 @@ mod tests {
 
     #[test]
     fn exit_codes_round_trip() {
-        for k in [PAGE_FAULT, ILLEGAL, BREAKPOINT, MISALIGNED, ACCESS, PAGER] {
+        for k in [
+            PAGE_FAULT,
+            ILLEGAL,
+            BREAKPOINT,
+            MISALIGNED,
+            ACCESS,
+            PAGER,
+            STACK_OVERFLOW,
+        ] {
             assert_eq!(kind_of_exit(exit_code(k)), Some(k));
         }
         assert_eq!(exit_code(ILLEGAL), -1002);

@@ -144,7 +144,7 @@ fn every_rule_has_a_rejection() {
     b[54] = 32; // phentsize
     expect(b, ElfError::BadProgramHeaders);
     let mut b = ok.clone();
-    b[56] = 17; // 17 program headers
+    b[56..58].copy_from_slice(&1171u16.to_le_bytes()); // 1,171 program headers: 65,576 bytes of table, over Linux's 64 KiB
     expect(b, ElfError::TooManySegments);
     let mut b = ok.clone();
     b[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // phoff overflows
@@ -259,17 +259,16 @@ fn every_rule_has_a_rejection() {
         img(&[load(PF_R | PF_W, 0x1000, 0x1_0000, 0x10, 0x10)], 0x1_0000),
         ElfError::EntryNotExecutable,
     );
-    expect(
-        img(
-            &[
-                load(PF_R | PF_X, 0x1000, 0x1_0000, 0x10, 0x100_0000),
-                load(PF_R, 0x1000, 0x400_0000, 0x10, 0x100_0000),
-                load(PF_R, 0x2000, 0x800_0000, 0x10, 0x3000_0000),
-            ],
-            0x1_0000,
-        ),
-        ElfError::TooBig,
-    );
+    // (KLIM4: no size of its own: 800 MiB of segments is an image the job's quota decides on, not the parser)
+    assert!(parse(&img(
+        &[
+            load(PF_R | PF_X, 0x1000, 0x1_0000, 0x10, 0x100_0000),
+            load(PF_R, 0x1000, 0x400_0000, 0x10, 0x100_0000),
+            load(PF_R, 0x2000, 0x800_0000, 0x10, 0x3000_0000),
+        ],
+        0x1_0000,
+    ))
+    .is_ok());
     // program header kinds
     let with = |kind: u32, flags: u32| {
         let mut b = img(
@@ -373,8 +372,8 @@ fn mutated_images_never_panic_and_accepted_ones_are_safe_to_map() {
 
 #[test]
 fn a_segment_may_not_touch_the_stack_or_its_guard_page() {
-    use abi::user::{STACK_PAGES, STACK_TOP};
-    let stack_lo = STACK_TOP - STACK_PAGES * 4096; // lowest stack page
+    use abi::user::{STACK_RESERVE_PAGES, STACK_TOP};
+    let stack_lo = STACK_TOP - STACK_RESERVE_PAGES * 4096; // lowest stack page
     let guard = stack_lo - 4096;
     let seg = |vaddr: u64, memsz: u64| {
         let mut b = build(
@@ -690,4 +689,96 @@ fn mutated_static_pies_never_panic_and_accepted_ones_are_safe_to_relocate() {
             }
         }
     }
+}
+
+/// KLIM4 (OD407 (4)): Linux's rule for the header table, `e_phnum * e_phentsize` at most 64 KiB: 1,170 headers of 56 bytes, and not the old 16.
+#[test]
+fn a_1170_header_table_parses_and_1171_is_refused() {
+    let table = |n: usize| {
+        // the first is the code, the rest are page-sized segments of nothing, each in a page of its own
+        let mut phs = vec![load(PF_R | PF_X, 0, 0x1_0000, 0, 0x10)];
+        for i in 1..n {
+            phs.push(load(PF_R, 0, 0x1_0000 + 0x1000 * i as u64, 0, 0x10));
+        }
+        build(0x1_0000, &phs, 0)
+    };
+    let img = parse(&table(1170)).unwrap();
+    assert_eq!(img.segments.len(), 1170);
+    assert_eq!(MAX_PHNUM, 1170);
+    assert_eq!(parse(&table(1171)), Err(ElfError::TooManySegments));
+}
+
+/// KLIM4: no sum of `memsz` of its own (it was 64 MiB): a 1 GiB bss is an image like any other, and the quota refuses it at the segment's VMO.
+#[test]
+fn a_1_gib_bss_parses() {
+    let phs = [
+        load(PF_R | PF_X, 0x1000, 0x1_0000, 0x10, 0x10),
+        load(PF_R | PF_W, 0x1000, 0x400_0000, 0, 1 << 30),
+    ];
+    let img = parse(&build(0x1_0000, &phs, 0x2000)).unwrap();
+    assert_eq!(img.segments[1].memsz, 1 << 30);
+}
+
+/// KLIM4: a static-PIE's span is bounded by the arena an ANYWHERE mapping is placed in, not 128 MiB.
+#[test]
+fn a_pie_span_of_1_gib_parses() {
+    let phs = [
+        load(PF_R | PF_X, 0x1000, 0x0, 0x800, 0x800),
+        load(PF_R | PF_W, 0x2000, 0x1000, 0, 1 << 30),
+    ];
+    let mut b = build(0x10, &phs, 0x2200);
+    b[16..18].copy_from_slice(&3u16.to_le_bytes());
+    b.resize(0x2100, 0);
+    let img = parse(&b).unwrap();
+    assert!(img.pie);
+    assert_eq!(img.span, (1u64 << 30) + 0x1000);
+    // the arena's own size is the most, not a byte more
+    let phs = [load(PF_R | PF_X, 0x1000, 0x0, 0x800, MAX_PIE_SPAN)];
+    let mut b = build(0x10, &phs, 0x2200);
+    b[16..18].copy_from_slice(&3u16.to_le_bytes());
+    b.resize(0x2100, 0);
+    assert!(parse(&b).is_ok());
+}
+
+/// The relocations of a static-PIE are kept sorted by offset, and a segment's are found by a search (KLIM4: no pass over every relocation for every segment):
+/// given out of order across the two segments, each lands in its own and in no other.
+#[test]
+fn relocations_are_sorted_and_each_lands_in_its_own_segment() {
+    let relas = [
+        (0x2210u64, 3u64, 0x30u64),
+        (0x100, 3, 0x10),
+        (0x2200, 3, 0x20),
+        (0x108, 3, 0x40),
+    ];
+    let b = pie(&good_dyn_for(relas.len()), &relas);
+    let img = parse(&b).unwrap();
+    let offsets: Vec<u64> = img.relocs.iter().map(|r| r.offset).collect();
+    assert_eq!(offsets, vec![0x100, 0x108, 0x2200, 0x2210]);
+    let base = 0x1000_0000u64;
+    for seg in &img.segments {
+        let mut buf = b[seg.offset as usize..(seg.offset + seg.filesz) as usize].to_vec();
+        img.relocate(seg, &mut buf, base);
+        let word = |off: u64| {
+            u64::from_le_bytes(buf[(off - seg.vaddr) as usize..][..8].try_into().unwrap())
+        };
+        if seg.vaddr == 0 {
+            assert_eq!((word(0x100), word(0x108)), (base + 0x10, base + 0x40));
+            assert!(img.relocs_in(seg));
+        } else {
+            assert_eq!((word(0x2200), word(0x2210)), (base + 0x20, base + 0x30));
+            assert!(img.relocs_in(seg));
+        }
+    }
+    // a PIE with none: nothing to apply
+    let none = parse(&pie(&[(DT_NULL, 0)], &[])).unwrap();
+    assert!(none.segments.iter().all(|s| !none.relocs_in(s)));
+}
+
+fn good_dyn_for(n: usize) -> Vec<(u64, u64)> {
+    vec![
+        (DT_RELA, 0x2100),
+        (DT_RELASZ, 24 * n as u64),
+        (DT_RELAENT, 24),
+        (DT_NULL, 0),
+    ]
 }

@@ -224,7 +224,6 @@ fn a_pt_note_outside_the_file_is_refused() {
         (u64::MAX - 4, 16),
         (body_at(1), u64::MAX),
         (1 << 40, 28),
-        (0, MAX_NOTE_SEGMENT + 1),
     ] {
         let img = image(&[Ph(4, 4, offset, filesz)], &n);
         assert_eq!(
@@ -233,6 +232,27 @@ fn a_pt_note_outside_the_file_is_refused() {
             "offset {offset:#x} size {filesz:#x}"
         );
     }
+}
+
+/// KLIM4: no cap on a `PT_NOTE` segment: the notes are walked in place, one header at a time, and nothing is copied (the old limit was 64 KiB). A segment of 1 MiB:
+/// a note of another owner repeated, then ours, last.
+#[test]
+fn a_large_note_segment_is_read_in_place() {
+    let gnu = raw_note(4, 20, 3, b"GNU\0", &[7u8; 20]);
+    let mut notes = Vec::new();
+    while notes.len() + gnu.len() + NOTE_BYTES <= 1024 * 1024 {
+        notes.extend_from_slice(&gnu);
+    }
+    notes.extend(note(12, 5));
+    assert!(notes.len() > 1000 * 1024, "a segment of about 1 MiB");
+    assert_eq!(abi_note(&with_notes(&notes)), Ok((12, 5)));
+    // a second ABI note at the very end is still a duplicate, and a note that runs past the segment is still malformed
+    let mut twice = notes.clone();
+    twice.extend(note(12, 5));
+    assert_eq!(abi_note(&with_notes(&twice)), Err(NoteError::Duplicate));
+    let mut cut = notes.clone();
+    cut.truncate(cut.len() - 4);
+    assert_eq!(abi_note(&with_notes(&cut)), Err(NoteError::Malformed));
 }
 
 #[test]

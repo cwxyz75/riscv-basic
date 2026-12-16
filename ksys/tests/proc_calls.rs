@@ -3227,6 +3227,40 @@ fn a_mapping_with_no_permissions_has_no_access_until_a_protect_gives_it_some() {
     assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 0);
 }
 
+/// KLIM4 (OD407 (4)): `GROWSDOWN` is for a RESERVE VMO, and never with REPLACE; a mapping that has it grows by the fault (`kcore/tests/growsdown.rs`), and one that
+/// does not (the same VMO mapped without the flag) does not.
+#[test]
+fn growsdown_needs_a_reserve_vmo_and_refuses_replace() {
+    const GROWSDOWN: u64 = abi::map_flags::GROWSDOWN;
+    let (mut w, ph) = world();
+    let plain = w.vmo(4, JobId::ROOT);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, plain, VA, 0, 4 * 4096, R | W | GROWSDOWN]
+        ),
+        Status::InvalidArgs,
+        "an ordinary VMO"
+    );
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        0,
+        "and nothing is left mapped"
+    );
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 3, 1).unwrap();
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, v, VA, 0, 4 * 4096, R | W | GROWSDOWN | REPLACE]
+        ),
+        Status::InvalidArgs,
+        "with REPLACE"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W | GROWSDOWN]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+}
+
 #[test]
 fn replace_swaps_a_range_for_the_new_mapping_and_keeps_the_rest() {
     let (mut w, ph) = world();

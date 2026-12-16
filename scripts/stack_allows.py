@@ -97,7 +97,8 @@ BOOT = {
     ("kcore/src/isa.rs", "extensions_of"),
     ("kcore/src/devwin.rs", "device_windows"),
     ("kcore/src/frame.rs", "with_ranges"),
-    ("kcore/src/elf.rs", "parse"),
+    ("kcore/src/elf.rs", "parse_source"),
+    ("kcore/src/elf.rs", "abi_note_source"),
     ("kcore/src/elf.rs", "check_relocations"),
     # the ABI note (AC1b): read by the loader's `build_and_start` (boot) and by user code's `rt::spawn`, never on a thread's or an interrupt's kernel stack
     ("kcore/src/elf.rs", "phdr_table"),

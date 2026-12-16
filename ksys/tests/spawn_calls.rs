@@ -303,14 +303,33 @@ fn the_error_rows_in_order() {
         ("entry not executable", (0usize, CODE + 0x10_000)),
         ("priority over 63", (5, 64)),
         ("unknown flag", (5, 16u64 << 32)),
-        ("stack too big", (3, sp::MAX_STACK + 1)),
-        ("guard too big", (4, sp::MAX_STACK + 1)),
         ("a stack pointer without CALLER_STACK", (6, 16)),
     ] {
         let mut r = w.plain();
         r[mutate.0] = mutate.1;
         assert_eq!(w.spawn(r), Err(Status::InvalidArgs), "{name}");
     }
+    // KLIM4 (OD407 (4)): a stack has no maximum but the stack arena's size: a length the arena cannot hold is the answer for "no gap", NO_MEMORY, whatever the
+    // lengths (a sum or a rounding of them cannot overflow); 128 MiB is no refusal at all (it is the quota's to refuse, and the host's job has no limit)
+    let arena = abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE;
+    for (name, word, bytes) in [
+        ("a stack of the arena and a page", 3, arena + 1),
+        ("a guard of the arena and a page", 4, arena + 1),
+        ("a stack of u64::MAX", 3, u64::MAX),
+        ("a guard of u64::MAX", 4, u64::MAX),
+        (
+            "a stack of the whole arena (no room for its guards)",
+            3,
+            arena,
+        ),
+    ] {
+        let mut r = w.plain();
+        r[word] = bytes;
+        assert_eq!(w.spawn(r), Err(Status::NoMemory), "{name}");
+    }
+    let mut r = w.plain();
+    r[3] = 128 << 20;
+    assert!(w.spawn(r).is_ok(), "a 128 MiB stack");
     // CALLER_STACK: sp aligned and in range, and no sizes
     let own = u64::from(sp::CALLER_STACK) << 32;
     for (name, sp_v, bytes) in [

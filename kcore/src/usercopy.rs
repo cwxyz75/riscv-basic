@@ -95,6 +95,9 @@ pub fn fault_status(e: &FaultError) -> Status {
         FaultError::NeedPager(_) => Status::Retry,
         // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
         FaultError::Uncommitted => Status::InvalidArgs,
+        // (KLIM4) a grow-down mapping's page could not be committed: the job at its limit, or the machine out of frames (the same statuses as a commit)
+        FaultError::StackQuota => Status::Quota,
+        FaultError::StackNoMemory => Status::NoMemory,
         // (T335 C) a walk over the VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
         // changed, call again
         FaultError::Fenced => Status::Retry,

@@ -513,6 +513,10 @@ pub mod map_flags {
     /// The range may already be mapped (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30): whatever is mapped there is replaced by the new mapping in one
     /// call, all or nothing, as NT's `MEM_REPLACE_PLACEHOLDER`; the C library's `MAP_FIXED` uses it. Not with ANYWHERE.
     pub const REPLACE: u64 = 16;
+    /// A grow-down mapping (KLIM4, OD407 (4)): the VMO must be a RESERVE one (INVALID_ARGS otherwise), and a fault on one of its pages that is not committed
+    /// commits the 16 pages that hold it (`user::STACK_GROW_PAGES`, clipped to the mapping) and charges the VMO's job, as `vmo_commit` does, instead of ending the
+    /// process; a refusal ends it with `arch::fault::STACK_OVERFLOW`. The one kind of touch that charges. Not with REPLACE.
+    pub const GROWSDOWN: u64 = 32;
     /// Reserved (HD5, KERNEL-V1-SPEC 7.5): a shadow-stack mapping. Named so that adding the mechanism changes nothing that exists; refused with
     /// NOT_SUPPORTED.
     pub const SHADOW_STACK: u64 = 1 << 8;
@@ -1567,8 +1571,14 @@ pub mod user {
     pub const TOP: u64 = crate::arch::USER_TOP;
     /// Initial `sp`.
     pub const STACK_TOP: u64 = crate::arch::USER_STACK_TOP;
-    /// Pages of lazily committed stack below `STACK_TOP`.
-    pub const STACK_PAGES: u64 = 64;
+    /// Pages of the main stack's reservation below `STACK_TOP`: 8 MiB, Linux's default `RLIMIT_STACK` (KLIM4, OD407 (4)). The stack is a RESERVE VMO of this size
+    /// mapped with `map_flags::GROWSDOWN`: only the top `STACK_COMMIT_INITIAL` pages are committed (and charged) when the process is made, and a fault on a page
+    /// below them commits the 16 pages around it (and charges the VMO's job) or, when that is refused, ends the process with `arch::fault::STACK_OVERFLOW`.
+    pub const STACK_RESERVE_PAGES: u64 = 2048;
+    /// Pages of the main stack committed when the process is made (256 KiB, the top of the reservation).
+    pub const STACK_COMMIT_INITIAL: u64 = 64;
+    /// Pages a fault on a grow-down mapping commits at once (aligned down to this many pages of the VMO, clipped to the region).
+    pub const STACK_GROW_PAGES: u64 = 16;
     /// Longest `debug_write`.
     pub const MAX_DEBUG_WRITE: usize = 4096;
     /// The stack arena: where `thread_spawn` maps the stacks it provisions and the loader a static-PIE's main stack (32 GiB nothing else is given).
@@ -1577,7 +1587,7 @@ pub mod user {
     /// which grows at fixed addresses and reserves nothing.
     pub const MAP_ARENA_BASE: u64 = 0x9_0000_0000;
     /// The pages an ANYWHERE mapping keeps from the main stack on both sides (T208, OD266 D2; Linux's `stack_guard_gap` is 1 MiB, 256 pages): from the stack
-    /// below `STACK_TOP` (`STACK_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the
+    /// below `STACK_TOP` (`STACK_RESERVE_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the
     /// main stack a started process has wherever its spawner put it (`process_start` notes it). Other mappings may be adjacent.
     pub const ANYWHERE_STACK_GAP_PAGES: u64 = 256;
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
@@ -1591,8 +1601,6 @@ pub mod spawn {
     pub const ARGS_BYTES: usize = 56;
     /// Stack bytes when the record says 0.
     pub const DEFAULT_STACK: u64 = 256 * 1024;
-    /// The most stack bytes one thread may ask for.
-    pub const MAX_STACK: u64 = 64 * 1024 * 1024;
     /// Flag: round robin within the priority level.
     pub const ROUND_ROBIN: u32 = 1;
     /// Flag: no handle is returned (nothing to join).

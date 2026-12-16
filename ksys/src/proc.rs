@@ -2355,7 +2355,7 @@ fn arena_stretches(own: Option<(u64, u64)>) -> [(u64, u64); 3] {
     let hi = abi::user::STACK_ARENA_BASE - GAP;
     let mut zones = [
         (
-            abi::user::STACK_TOP - abi::user::STACK_PAGES * 4096 - GAP,
+            abi::user::STACK_TOP - abi::user::STACK_RESERVE_PAGES * 4096 - GAP,
             abi::user::STACK_TOP + GAP,
         ),
         (hi, hi),
@@ -2393,7 +2393,7 @@ pub fn place_anywhere(
     const BLOCK: u64 = kcore::aspace::BLOCK_BYTES;
     const GAP: u64 = abi::user::ANYWHERE_STACK_GAP_PAGES * 4096;
     // (the stack and its gaps: nothing of ANYWHERE's lands in `[ZONE_LO, ZONE_HI)`, nor within a gap of the arena's top)
-    const ZONE_LO: u64 = abi::user::STACK_TOP - abi::user::STACK_PAGES * 4096 - GAP;
+    const ZONE_LO: u64 = abi::user::STACK_TOP - abi::user::STACK_RESERVE_PAGES * 4096 - GAP;
     const ZONE_HI: u64 = abi::user::STACK_TOP + GAP;
     let hi = abi::user::STACK_ARENA_BASE - GAP;
     // (T318: for a LARGE VMO mapped from page `phase` of it, a place whose page number is congruent to `phase` modulo a block, so that the mapping's whole
@@ -2721,9 +2721,15 @@ fn map_flags(vmos: &Vmos, vid: u64, a: &[u64; 6]) -> Result<(bool, Perms), Statu
     }
     let anywhere = flags & abi::map_flags::ANYWHERE != 0;
     let replace = flags & abi::map_flags::REPLACE != 0;
-    let flags = flags & !(abi::map_flags::ANYWHERE | abi::map_flags::REPLACE);
+    let growsdown = flags & abi::map_flags::GROWSDOWN != 0;
+    let flags =
+        flags & !(abi::map_flags::ANYWHERE | abi::map_flags::REPLACE | abi::map_flags::GROWSDOWN);
     // (REPLACE names the range it replaces: never with ANYWHERE, T306)
     if anywhere && (vaddr != 0 || replace) {
+        return Err(Status::InvalidArgs);
+    }
+    // (KLIM4: a grow-down mapping commits the pages of a RESERVE VMO as faults reach them: no other kind of VMO, and no replacement of a range by one)
+    if growsdown && (replace || !vmos.is_reserve(vid)) {
         return Err(Status::InvalidArgs);
     }
     let probe = if anywhere { abi::user::BASE } else { vaddr };
@@ -2786,12 +2792,32 @@ fn map_commit<M: PhysMem>(
             _ => Status::InvalidArgs,
         });
     }
+    // (KLIM4: marked before the tables and the merge, with the space's lock held: no fault sees the region without it; `map_flags` checked the VMO)
+    if a[5] & abi::map_flags::GROWSDOWN != 0 {
+        map_growsdown(space, mem, (vid, vaddr))?;
+    }
     if !prebuilt {
         map_tables((tjob, &mut *space), mem, (vid, vaddr, offset, length))?;
     }
     // a mapping that touches one of the same VMO with the same permissions becomes part of it (fewer regions)
     space.merge_near_in(mem, vaddr, vaddr + length);
     Ok(())
+}
+
+/// Mark the mapping `map_commit` just made as one that grows down (KLIM4); it was checked to be a RESERVE VMO's, and a refusal takes the mapping away
+/// again. A frame of its own (KT13).
+#[inline(never)]
+fn map_growsdown<M: PhysMem>(
+    space: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    (vid, vaddr): (u64, u64),
+) -> Result<(), Status> {
+    let f = mem.fam(vid);
+    if space.set_growsdown(f.vmos, vaddr) {
+        return Ok(());
+    }
+    let _ = space.unmap_region(f.mm, f.vmos, f.jobs, vaddr);
+    Err(Status::InvalidArgs)
 }
 
 /// The page tables of a mapping `map_commit` just made, charged exactly; a refusal takes the mapping away again. A frame of its own (KT13).

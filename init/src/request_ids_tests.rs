@@ -506,7 +506,11 @@ pub fn request_ids_consoled() -> Outcome {
     use proto::console as pc;
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/consoled")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (_serial_ours, serial_theirs) = socket()?;
     let (_tty_ours, tty_theirs) = socket()?;
     let (ctl, ctl_theirs) = channel()?;
@@ -522,13 +526,13 @@ pub fn request_ids_consoled() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(
-        &image,
-        &bytes,
-        &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
-    )
-    .map(track)
-    .map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(
+            &bytes,
+            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+        )
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
     let r = (|| -> Outcome {
         // SetForeground: the job travels once
         let root = root_job()?;

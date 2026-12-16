@@ -102,7 +102,7 @@ fn pick_base() -> u64 {
     let probe = 0u8;
     let sp = core::ptr::addr_of!(probe) as u64;
     let top = abi::user::STACK_TOP;
-    if sp <= top && sp >= top - (abi::user::STACK_PAGES + 1) * 4096 {
+    if sp <= top && sp >= top - (abi::user::STACK_RESERVE_PAGES + 1) * 4096 {
         return HEAP_BASE;
     }
     let image = core::ptr::addr_of!(HEAP) as u64;
@@ -217,7 +217,9 @@ pub(crate) fn retire_entry_thread() {
     let probe = 0u8;
     let sp = core::ptr::addr_of!(probe) as usize;
     let tp = crate::thread_pointer();
-    if tp > sp && tp - sp < abi::spawn::MAX_STACK as usize {
+    // (KLIM4: a thread has no stack maximum of its own but the arena's, so the block on its stack is within that of the stack pointer)
+    let arena = (abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE) as usize;
+    if tp > sp && tp - sp < arena {
         retire_thread();
     }
 }
