@@ -305,3 +305,45 @@ fn a_prepaid_accept_keeps_the_connections_record_as_the_streams_own() {
     assert_eq!(l.released(&mut a, &mut p, 4), Some(sacc));
     assert_eq!(used(&a), 0);
 }
+
+/// The ROOM flow as far as the host reaches it (netd's `listener_request`, `wake_starved` and `refund`, over the ledger's own pieces): a
+/// pool full of records refuses a post, the listener's key is starved and not told while the pool is full, one record's release makes the
+/// room and tells it exactly once, and the post then succeeds.
+#[test]
+fn a_full_pool_refuses_a_post_and_tells_the_listener_once_when_room_returns() {
+    const CONN: u64 = 300;
+    let (mut a, mut p) = world(3 * CONN);
+    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let mut starved = Starved::new();
+    let mut l = Ledger::new();
+    for c in 0..3u32 {
+        assert!(admit(&mut a, &mut p, acc, CONN, false, true));
+        l.admitted(c, acc, CONN);
+    }
+    // a post: charged a stream's record, refused (NO_BUFFERS), the listener starved
+    let left = |a: &Accounts| a.stream_left(ROOT);
+    assert!(!admit(&mut a, &mut p, acc, CONN, false, true));
+    starved.starve(11);
+    assert!(
+        !starved.ready(left(&a), CONN, false),
+        "nothing is told while the pool is full"
+    );
+    // a connection of that listener is released: the room is back, and the listener is told once
+    l.released(&mut a, &mut p, 1);
+    assert!(starved.ready(left(&a), CONN, false));
+    assert_eq!(starved.take(8), vec![11]);
+    assert!(!starved.ready(left(&a), CONN, false), "told once");
+    // the client posts again and is admitted; a heap refusal of that post (NO_MEMORY) is not told again until something is released
+    assert!(admit(&mut a, &mut p, acc, CONN, false, true));
+    assert!(!admit(&mut a, &mut p, acc, CONN, false, true), "full again");
+    starved.starve(11);
+    assert!(
+        !starved.ready(left(&a), CONN, true),
+        "the heap refused since: not told"
+    );
+    l.released(&mut a, &mut p, 0);
+    assert!(
+        starved.ready(left(&a), CONN, false),
+        "a release cleared the heap's refusal and made room"
+    );
+}

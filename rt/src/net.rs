@@ -646,9 +646,6 @@ impl Net {
     }
 }
 
-/// How long an `accept` that has read a `QUEUED` notice waits for the answer of the accept it posted, however short its own deadline (ms).
-const QUEUED_ANSWER_MS: u64 = 100;
-
 /// A listening endpoint with its posted accepts.
 pub struct Listener {
     ch: u64,
@@ -706,7 +703,6 @@ impl Listener {
     /// Wait for the next connection and post the accept after it (one accept is posted at a time; the stack queues the rest). With no
     /// accept posted (the last one was refused), post one first: a refusal is this call's error, never a hang.
     pub fn accept(&self, deadline: u64) -> Result<Stream, NetError> {
-        let mut deadline = deadline;
         loop {
             {
                 let mut p = self.posted.lock();
@@ -755,13 +751,9 @@ impl Listener {
                         }
                     }
                 }
-                // a connection waits in the stack's queue and the accept this call has posted takes it: the stack answers at once (an
-                // `ACCEPTED`, or a refusal), so a call that was not to wait still waits for that answer, a moment (a connection that went
-                // before its accept leaves no answer, and the call then ends at this)
-                Some(EpEvent::Notice {
-                    code: pn::notice::QUEUED,
-                    ..
-                }) => deadline = deadline.max(sys::clock_get() + QUEUED_ANSWER_MS),
+                // (`QUEUED` and `ROOM` are hints for a client that watches the channel: a call reads past them. Nothing here waits for the answer to
+                // the accept it posted: a call that was not to wait returns what it has, and the answer is an event the next call or the
+                // watcher sees)
                 Some(EpEvent::Notice { .. }) => {}
                 _ => return Err(NetError::Garbled),
             }

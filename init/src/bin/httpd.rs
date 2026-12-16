@@ -361,8 +361,11 @@ impl Server {
     /// `Err(code)`: the stack is gone, or nothing can be accepted and nothing is running to end and make room.
     fn accept_all(&mut self, listener: &Listener, now: u64) -> Result<(), i32> {
         let mut verdict = Verdict::Wait;
+        let mut why = "";
+        let mut status = 0;
         while self.pause.may_accept() {
             if !self.room() {
+                why = "no heap room for one more connection's rows";
                 verdict = self.pause.refused(Refusal::Local, self.conns.len());
                 break;
             }
@@ -398,16 +401,24 @@ impl Server {
                     } else {
                         Refusal::Local
                     };
+                    if who == Refusal::Local {
+                        why = "the stack refused the accept for the account's own limit or a bad request";
+                        status = d;
+                    }
                     verdict = self.pause.refused(who, self.conns.len());
                 }
-                Err(NetError::Sys(_)) => {
+                Err(NetError::Sys(e)) => {
+                    why = "a channel or socket could not be made for the accept (job limit)";
+                    status = e;
                     verdict = self.pause.refused(Refusal::Local, self.conns.len());
                 }
                 Err(_) => break,
             }
         }
         if verdict == Verdict::Fail {
-            // nothing runs that could end and make room, and no notice will come: a refusal now is a failure now
+            // nothing runs that could end and make room, and no notice will come (our handles and heap are given back by nothing but
+            // our own connections ending, and no connection runs): a refusal now is a failure now, and the log says which
+            rt::println!("httpd: refused with no connection running, and nothing can clear it: {why} (status {status})");
             return Err(7);
         }
         // (armed while paused for the stack's refusal too: its notice that memory is back arrives on it; not for our own, which a message

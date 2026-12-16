@@ -633,8 +633,17 @@ static void edge_network(void) {
     CHECK(c1 >= 0 && until(ep, 1, EPOLLIN) && none(ep), "edge: a connection, told once");
     int c2 = tcp_socket_to(&a);
     CHECK(c2 >= 0 && until(ep, 1, EPOLLIN) && none(ep), "edge: another, though the first was not accepted");
-    int s1 = accept(l, NULL, NULL);
-    int s2 = accept(l, NULL, NULL);
+    /* a non-blocking accept does not wait: a connection that waited in the stack's queue is handed to the accept already posted, the stack
+     * answers in a moment, and the listener says so (POLLIN) when it does */
+    int s1 = -1, s2 = -1;
+    for (int i = 0; i < 100 && (s1 < 0 || s2 < 0); i++) {
+        int *s = s1 < 0 ? &s1 : &s2;
+        *s = accept(l, NULL, NULL);
+        if (*s < 0 && errno == EAGAIN) {
+            struct pollfd w = {l, POLLIN, 0};
+            poll(&w, 1, 5000);
+        }
+    }
     CHECK(s1 >= 0 && s2 >= 0 && accept(l, NULL, NULL) < 0 && errno == EAGAIN && none(ep), "edge: both accepted, to EAGAIN");
 
     nonblock(s1);
