@@ -80,7 +80,8 @@ pub use proc::{
     UNMAP_STEP_PTES,
 };
 pub use rounds::{
-    map_rounds, map_section, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps, Stale,
+    map_rounds, map_section, map_section_with, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps,
+    Stale,
 };
 pub use state::{
     hart, host_cells, host_kobjs, AsProcCx, Left, ProcCx, Shared, ThreadStart, Unit, UserState,

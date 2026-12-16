@@ -5933,7 +5933,7 @@ fn a_large_mapping_made_stale_many_times_running_by_frees_inside_is_made_in_the_
         rounds += 1;
         if rounds <= 12 {
             // (another thread frees a table inside the range between two rounds: a different one each time)
-            w.free_table_at(ph, VA + rounds * 600 * 4096);
+            w.free_table_at(ph, VA + ((rounds * 7) % (pages / 512) * 512 + 1) * 4096);
         }
         let check = ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan);
         match check {
@@ -6097,7 +6097,10 @@ fn a_free_of_more_than_a_slice_is_built_again_over_several_steps() {
         [ph, VA + chunk * 4096, chunk * 3 / 2 * 4096, 0, 0, 0],
     );
     let gone = whole - w.procs[&2].aspace.held_ref().table_pages();
-    assert!(gone > 64, "more than a slice of tables went ({gone})");
+    assert!(
+        gone > chunk / 512,
+        "more than a slice of tables went ({gone})"
+    );
     let steps = rebuild_capped(&mut w, &mut plan, 8);
     // (two slices for the record, and the call that finds the plan whole; the record is widened to table boundaries, so it may take a third slice)
     assert!(
@@ -6127,7 +6130,7 @@ fn a_free_that_arrives_while_a_redo_is_under_way_is_answered_too() {
     let began = plan.redo_at;
     assert!(began != 0, "the redo has begun");
     // another table goes, elsewhere in what is built
-    w.free_table_at(ph, VA + 3 * chunk * 4096 + 5 * 512 * 4096);
+    w.free_table_at(ph, VA + (3 * chunk + 5 * 512) % (4 * chunk) * 4096 + 4096);
     rebuild_capped(&mut w, &mut plan, 10);
     assert_eq!(plan.done, plan.pages, "answered, not restarted");
     assert_eq!(
@@ -6211,6 +6214,7 @@ struct HostMap<'a> {
     w: &'a mut W,
     ph: u64,
     a: [u64; 6],
+    pages: u64,
     frees: u64,
     rounds: u64,
     windows: u64,
@@ -6227,8 +6231,10 @@ impl ksys::MapOps<Reply> for HostMap<'_> {
     fn finish(&mut self, plan: &ksys::TablePlan) -> ksys::MapRound<Reply> {
         self.rounds += 1;
         if self.frees > 0 {
-            self.w
-                .free_table_at(self.ph, VA + (self.frees * 600) * 4096);
+            self.w.free_table_at(
+                self.ph,
+                VA + ((self.frees * 7) % (self.pages / 512) * 512 + 1) * 4096,
+            );
             self.frees -= 1;
         }
         ksys::map_section(&mut pctx!(self.w), nr::PROCESS_MAP, &self.a, plan)
@@ -6253,6 +6259,7 @@ fn the_rounds_of_a_large_mapping_have_no_bound_and_end_in_the_mapping() {
         w: &mut w,
         ph,
         a,
+        pages,
         frees: 20,
         rounds: 0,
         windows: 0,
@@ -6271,4 +6278,32 @@ fn the_rounds_of_a_large_mapping_have_no_bound_and_end_in_the_mapping() {
         "twenty stale rounds, one switch point after each"
     );
     assert_eq!(w.held(JobId::ROOT).4, regions + 1, "one region");
+}
+
+/// T372 review: the RETRY recheck of `map_section`. A table freed after the plan was found whole and before the call's own section makes the call refuse with
+/// RETRY (nothing changed), which the section turns into Redo; with the recheck gone the RETRY would reach the caller.
+#[test]
+fn a_free_in_the_gap_after_the_check_is_a_redo_not_a_retry_for_the_caller() {
+    let (mut w, ph) = world_with(4000);
+    let (a, mut plan) = built_plan(&mut w, ph, ksys::TABLE_CHUNK_PAGES * 3);
+    let before = w.held(JobId::ROOT);
+    let r = ksys::map_section_with(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan, |c| {
+        // (a sibling's unmap of a hole: its tables go, with a record in the space's ring)
+        let space = c.spaces.get_mut(2);
+        let (jobs, mm) = c.mem.jobs_mm();
+        let freed = space.release_tables(mm, jobs, JobId::ROOT, VA + 4096, 1);
+        assert!(freed > 0, "a table went");
+        // (the spaces are let go again before the call's own section, as the kernel's are)
+        c.spaces.release();
+    });
+    assert!(
+        matches!(r, ksys::MapRound::Redo),
+        "the section asks for another round"
+    );
+    assert_eq!(w.held(JobId::ROOT).4, before.4, "no region was made");
+    rebuild(&mut w, &mut plan);
+    assert!(matches!(
+        ksys::map_section(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::MapRound::Made(Ok(_))
+    ));
 }

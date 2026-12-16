@@ -118,6 +118,18 @@ pub fn map_section<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     plan: &TablePlan,
 ) -> MapRound<Reply> {
+    map_section_with(c, n, a, plan, |_| {})
+}
+
+/// [`map_section`] with `between` run after the plan was found whole and before the call is made: the gap in which the spaces are let go and a sibling's free
+/// of a table can land (the host test of the recheck; the kernel passes nothing).
+pub fn map_section_with<M: PhysMem, X: Machine, C: AsCall<M, X>>(
+    c: &mut C,
+    n: usize,
+    a: &[u64; 6],
+    plan: &TablePlan,
+    between: impl FnOnce(&mut C),
+) -> MapRound<Reply> {
     let step = |c: &mut dyn FnMut() -> PlanCheck| match c() {
         PlanCheck::Whole => None,
         PlanCheck::Redo => Some(MapRound::Redo),
@@ -126,12 +138,15 @@ pub fn map_section<M: PhysMem, X: Machine>(
     if let Some(r) = step(&mut || crate::tables_current(c, n, a, plan)) {
         return r;
     }
+    between(c);
     let r = crate::proc_call_prebuilt(n, *a, plan.gen, c).unwrap_or(Err((
         Status::BadSyscall,
         None,
         None,
     )));
     if matches!(&r, Err(x) if x.0 == Status::Retry) {
+        // (the call's section holds the spaces still: they are let go before the objects are looked at again, OBJ comes before AS)
+        c.call().end();
         if let Some(again) = step(&mut || crate::tables_current(c, n, a, plan)) {
             return again;
         }

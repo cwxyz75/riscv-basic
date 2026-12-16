@@ -25,13 +25,16 @@ struct Script {
     onces: u32,
     plains: u32,
     undone: u32,
+    once_at: Vec<u64>,
+    undone_at: Vec<u64>,
     windows: u32,
     freshes: usize,
 }
 
 impl SpawnOps<&'static str> for Script {
-    fn once(&mut self, _: &mut TablePlan) -> Result<&'static str, ksys::Stale> {
+    fn once(&mut self, p: &mut TablePlan) -> Result<&'static str, ksys::Stale> {
         self.onces += 1;
+        self.once_at.push(p.start);
         if self.stale_rounds > 0 {
             self.stale_rounds -= 1;
             return Err(ksys::Stale);
@@ -51,8 +54,9 @@ impl SpawnOps<&'static str> for Script {
         self.freshes += 1;
         self.fresh[i].map(|(s, p)| plan(s, p))
     }
-    fn undo(&mut self, _: &mut TablePlan) {
+    fn undo(&mut self, p: &mut TablePlan) {
         self.undone += 1;
+        self.undone_at.push(p.start);
     }
     fn window(&mut self) {
         self.windows += 1;
