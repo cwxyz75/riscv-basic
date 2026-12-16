@@ -1282,12 +1282,17 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
     // range cuts them so that each knows whether it is committed (a piece that is committed is left whole)
     let mut fresh: alloc::vec::Vec<Piece> = alloc::vec::Vec::new();
     if pf != 0 {
-        if !maps.reserve(2) {
+        // (room is made only if an edge cuts an uncommitted piece: a range of committed pieces needs none)
+        let cuts = |maps: &Table, edge: usize| {
+            maps.piece_at(edge)
+                .is_some_and(|p| !p.committed && p.base < edge)
+        };
+        if (cuts(&maps, lo) || cuts(&maps, hi)) && !maps.reserve(2) {
             crate::errno::set(12);
             return -1;
         }
         for edge in [lo, hi] {
-            if maps.piece_at(edge).is_some_and(|p| !p.committed) {
+            if cuts(&maps, edge) {
                 maps.split_at(edge);
             }
         }

@@ -203,6 +203,8 @@ impl<K: Ord + Copy, V: Copy> Tree<K, V> {
             self.nodes[i as usize] = node;
             i
         } else {
+            // (an insert that `reserve` did not make room for would allocate here: the libc paths all reserve first; this checks that the arena
+            // had room left, which a missing reserve usually, but not always, shows)
             debug_assert!(
                 self.nodes.len() < self.nodes.capacity(),
                 "insert past what `reserve` made room for"
@@ -214,6 +216,11 @@ impl<K: Ord + Copy, V: Copy> Tree<K, V> {
 
     /// Put `val` at `key`; the value it replaced, if the key was there. Needs a node of the room `reserve` made (a new key).
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        self.insert_with(key, val, |_, new| new)
+    }
+
+    /// Like [`Tree::insert`], but a key that is there gets `merge(old, val)` (one search either way); the value it replaced is returned.
+    pub fn insert_with(&mut self, key: K, val: V, merge: impl FnOnce(V, V) -> V) -> Option<V> {
         let mut parent = NIL;
         let mut cur = self.root;
         let mut go_left = false;
@@ -222,7 +229,9 @@ impl<K: Ord + Copy, V: Copy> Tree<K, V> {
             let n = &mut self.nodes[cur as usize];
             match key.cmp(&n.key) {
                 core::cmp::Ordering::Equal => {
-                    return Some(core::mem::replace(&mut n.val, val));
+                    let old = n.val;
+                    n.val = merge(old, val);
+                    return Some(old);
                 }
                 core::cmp::Ordering::Less => {
                     parent = cur;

@@ -212,21 +212,15 @@ impl Table {
             if h == 0 {
                 continue;
             }
-            match self.held.find(&h) {
-                Some(i) => {
-                    let c = self.held.val_at_mut(i);
-                    if by > 0 {
-                        *c += by as u32;
-                    } else if *c as i32 + by <= 0 {
-                        self.held.remove_at(i);
-                    } else {
-                        *c = (*c as i32 + by) as u32;
-                    }
+            if by > 0 {
+                self.held.insert_with(h, by as u32, |old, add| old + add);
+            } else if let Some(i) = self.held.find(&h) {
+                let c = *self.held.val_at(i) as i32 + by;
+                if c <= 0 {
+                    self.held.remove_at(i);
+                } else {
+                    *self.held.val_at_mut(i) = c as u32;
                 }
-                None if by > 0 => {
-                    self.held.insert(h, by as u32);
-                }
-                None => {}
             }
         }
     }

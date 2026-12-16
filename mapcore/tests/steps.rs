@@ -225,8 +225,9 @@ fn check(handles: bool) {
     let big = measure(100_000, handles);
     for ((name, s, os), (_, b, ob)) in small.iter().zip(&big) {
         eprintln!("{handles:5} {name:>15}: new {s:7.1} -> {b:7.1}   old {os:9.1} -> {ob:9.1}");
-        // the ticket's bound; a cut and insert of a piece that names a handle also searches and updates the handle tree, three more
-        // searches, so its bound is twice the ticket's
+        // the ticket's bound; a cut and insert of a piece that names a handle also searches the handle tree twice more, beside the
+        // piece tree's four searches (`cut_room`, the cut's, the insert's, the removal), so its bound is twice the ticket's (111 visits at
+        // 100,000 pieces against the ticket's 82)
         let k = if handles && *name == "cut and insert" {
             2.0
         } else {
