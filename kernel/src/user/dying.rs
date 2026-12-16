@@ -98,6 +98,7 @@ fn record() -> Option<&'static kcore::chunkvec::ChunkVec<Slot>> {
 
 /// Note that process `pid`, which holds address-space cell `index`, has reached `stage` (a later stage replaces an earlier one; an earlier one never
 /// replaces a later, so a second kill of a process already in teardown changes nothing).
+#[inline(never)] // (KT13: a frame of its own, not inlined into `teardown`, which is on the deepest chain of the kernel's stacks)
 pub(crate) fn note(index: usize, pid: u64, stage: Stage) {
     let now = crate::thread::ticks();
     let word = (crate::thread::current() << 8) | stage as u64;

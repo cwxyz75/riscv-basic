@@ -27132,6 +27132,11 @@ fn mappings_per_process_are_bounded() -> Outcome {
         Some(S::Ok),
         "room again"
     );
+    // (KLIM3: the process holds some 65,000 regions. The close of its last handle leaves its teardown to the teardown worker, which runs it at the top of the
+    // ordinary priorities on one hart, for a second or more on a slow host: the kernel's helper thread of the next tests (`fetch_the_hello_image`, 500 ms) then
+    // waits behind it, as long as the starvation bound of 500 ms. The teardown is waited for here, so that no test starts under it)
+    ok(sys::process_kill(p, 1), "kill the process")?;
+    wait_ended(p, 60_000)?;
     sys::handle_close(p);
     sys::handle_close(v);
     Ok(())
@@ -47686,8 +47691,9 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     let (v, base) = shared_page()?;
     let t = proc_create()?;
-    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
-        .map_err(|_| detail("map the image into the child"))?;
+    // (KLIM4: the clone comes first. The image of a static-PIE and its 8 MiB stack are placed in the child by the kernel, which under `aslr=off` takes the
+    // first fit, as it did for `base` in this process: an image mapped first could hold the address the region is to have. Mapped after it, the image and the
+    // stack are placed around the region)
     ensure_eq!(
         st(sys::process_clone_region(
             me()?,
@@ -47698,6 +47704,8 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
         Some(S::Ok),
         "clone the shared region"
     );
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the child"))?;
     // the page the child reads the region's address from
     let a = vmo(1)?;
     ok(

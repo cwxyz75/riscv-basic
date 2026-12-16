@@ -85,6 +85,9 @@ fn model() {
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
     let mut wtable = HandleTable::new(16);
     let (wa, _wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    // (KLIM15: the maps of an end hold no block until its first message, which is the full path's; the writer's hot write below goes to `_wb`'s queue, so that end
+    // has had one, an empty message that stays queued)
+    channel_write_from(&mut reg.cx(), &mut wtable, wa, b"", &[], &mut jobs, None).unwrap();
     let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
     let mtable = HandleTable::new(16);
     let shared = reg.shared().clone();

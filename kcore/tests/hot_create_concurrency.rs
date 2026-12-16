@@ -323,10 +323,11 @@ fn close_job_and_make_another(
             }
         }
     }
-    jobs.lock()
-        .unwrap()
-        .create(JobId::ROOT, Limits::UNLIMITED)
-        .unwrap()
+    // (KLIM1: a freed job's slot is used again only after the collector's unlink took it out of its parent's list: the collector's step is made here, as the
+    // kernel's collector makes it after the close's call, so that the job made next can take the old job's slot, the reuse the control needs)
+    let mut j = jobs.lock().unwrap();
+    j.unlink_pending(usize::MAX);
+    j.create(JobId::ROOT, Limits::UNLIMITED).unwrap()
 }
 
 fn payer_model(ordered: bool) {
