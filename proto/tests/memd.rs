@@ -406,3 +406,220 @@ fn a_critical_level_with_nothing_to_end_does_not_wake_the_service_in_a_loop() {
     let w = re.next_wake(late, true).expect("the next trim");
     assert!(w > late, "no deadline in the past: {w}");
 }
+
+// ---- the book (QDEF3): the tables without counts, indexed, with kept figures ----------------------------------------------------------
+
+use std::collections::BTreeMap;
+
+/// A plain-list reference of what `OP_STAT` shows for a scope (and for the machine): every figure summed from the lists.
+#[derive(Default)]
+struct Ref {
+    /// scope id -> (marks koids)
+    scopes: BTreeMap<u32, ()>,
+    marks: Vec<(u64, Option<u32>)>,
+    /// key -> (scope, pages)
+    pagers: Vec<(u64, u32, u64)>,
+}
+
+impl Ref {
+    fn figures(&self, scope: Option<u32>) -> (u64, u64, u64) {
+        let mine = |s: u32| scope.is_none_or(|t| t == s);
+        let cache = self.pagers.iter().filter(|p| mine(p.1)).map(|p| p.2).sum();
+        let pagers = self.pagers.iter().filter(|p| mine(p.1)).count() as u64;
+        let marks = self
+            .marks
+            .iter()
+            .filter(|m| scope.is_none() || m.1 == scope)
+            .count() as u64;
+        (cache, pagers, marks)
+    }
+}
+
+fn got(b: &Book, scope: Option<u32>) -> (u64, u64, u64) {
+    let f = b.figures(scope);
+    (f.cache_pages, f.pagers, f.marks)
+}
+
+#[test]
+fn stat_reads_kept_figures() {
+    // the figures equal a plain sum after a seeded random run of registrations, reports, closes, marks, kills and scope drops
+    for seed in 1..60u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut b = Book::new();
+        let mut rf = Ref::default();
+        let mut next_key = 100u64;
+        let mut next_koid = 1000u64;
+        for step in 0..400 {
+            let ids: Vec<u32> = rf.scopes.keys().copied().collect();
+            match r.below(9) {
+                0 => {
+                    let id = b.open_scope(7, 0);
+                    rf.scopes.insert(id, ());
+                }
+                1 if !ids.is_empty() => {
+                    let s = ids[r.below(ids.len() as u64) as usize];
+                    let koid = next_koid;
+                    next_koid += 1;
+                    assert!(b.add_mark(koid, 9, Some(s)));
+                    rf.marks.push((koid, Some(s)));
+                }
+                2 => {
+                    let koid = next_koid;
+                    next_koid += 1;
+                    assert!(b.add_mark(koid, 9, None));
+                    assert!(!b.add_mark(koid, 9, None), "a job is marked once");
+                    rf.marks.push((koid, None));
+                }
+                3 if !ids.is_empty() => {
+                    let s = ids[r.below(ids.len() as u64) as usize];
+                    let key = next_key;
+                    next_key += 1;
+                    let pages = r.below(1000);
+                    b.pager_set(s, key, None, pages);
+                    rf.pagers.push((key, s, pages));
+                }
+                4 if !rf.pagers.is_empty() => {
+                    // a report: the pages change
+                    let i = r.below(rf.pagers.len() as u64) as usize;
+                    let (key, s, old) = rf.pagers[i];
+                    let pages = r.below(1000);
+                    b.pager_set(s, key, Some(old), pages);
+                    rf.pagers[i].2 = pages;
+                }
+                5 if !rf.pagers.is_empty() => {
+                    let i = r.below(rf.pagers.len() as u64) as usize;
+                    let (key, s, pages) = rf.pagers.remove(i);
+                    b.pager_gone(s, key, pages);
+                }
+                6 if !rf.marks.is_empty() => {
+                    let i = r.below(rf.marks.len() as u64) as usize;
+                    let (koid, _) = rf.marks.remove(i);
+                    assert_eq!(b.take_mark(koid, r.below(2) == 0), Some(9));
+                }
+                7 if !ids.is_empty() => {
+                    // a scope goes once its pagers (clients) are gone: the book drops it and takes its own marks
+                    let s = ids[r.below(ids.len() as u64) as usize];
+                    for (key, _, pages) in rf
+                        .pagers
+                        .iter()
+                        .filter(|p| p.1 == s)
+                        .copied()
+                        .collect::<Vec<_>>()
+                    {
+                        b.pager_gone(s, key, pages);
+                    }
+                    rf.pagers.retain(|p| p.1 != s);
+                    b.listener_closed(s);
+                    let mut closed = Vec::new();
+                    assert_eq!(b.drop_scope_if_done(s, |h| closed.push(h)), Some(7));
+                    let own = rf.marks.iter().filter(|m| m.1 == Some(s)).count();
+                    assert_eq!(closed.len(), own, "exactly the scope's own marks go");
+                    rf.marks.retain(|m| m.1 != Some(s));
+                    rf.scopes.remove(&s);
+                }
+                _ => {}
+            }
+            assert_eq!(
+                got(&b, None),
+                rf.figures(None),
+                "seed {seed} step {step}: machine"
+            );
+            for &s in rf.scopes.keys() {
+                assert_eq!(
+                    got(&b, Some(s)),
+                    rf.figures(Some(s)),
+                    "seed {seed} step {step}: scope {s}"
+                );
+            }
+            assert_eq!(b.marks(), rf.marks.len());
+            assert_eq!(b.pagers(), rf.pagers.len());
+        }
+    }
+}
+
+#[test]
+fn stat_costs_the_same_with_one_and_with_a_thousand_marks_and_pagers() {
+    let mut cost = Vec::new();
+    for n in [1u64, 1000] {
+        let mut b = Book::new();
+        let scopes: Vec<u32> = (0..100).map(|_| b.open_scope(7, 0)).collect();
+        for i in 0..n {
+            let s = scopes[(i % 100) as usize];
+            b.add_mark(1000 + i, 9, Some(s));
+            b.pager_set(s, 10_000 + i, None, 5);
+        }
+        let before = b.steps();
+        for &s in &scopes {
+            let _ = b.figures(Some(s));
+        }
+        let _ = b.figures(None);
+        cost.push(b.steps() - before);
+    }
+    assert_eq!(cost[0], cost[1], "a figure is read, never summed");
+}
+
+#[test]
+fn normal_reads_no_job() {
+    let mut b = Book::new();
+    for level in [Level::Normal, Level::Low, Level::Critical] {
+        assert!(
+            !b.needs_jobs(level),
+            "no marks: nothing to read at {level:?}"
+        );
+    }
+    b.add_mark(5, 9, None);
+    assert!(
+        !b.needs_jobs(Level::Normal),
+        "memd's loop makes no job_usage call at NORMAL"
+    );
+    assert!(!b.needs_jobs(Level::Low), "nor at LOW");
+    assert!(
+        b.needs_jobs(Level::Critical),
+        "at CRITICAL with marks it does"
+    );
+}
+
+#[test]
+fn dropping_a_scope_visits_its_own_marks() {
+    let mut b = Book::new();
+    let big = b.open_scope(7, 0);
+    let small = b.open_scope(8, 0);
+    for i in 0..998 {
+        b.add_mark(i, 9, Some(big));
+    }
+    b.add_mark(5000, 10, Some(small));
+    b.add_mark(5001, 11, Some(small));
+    b.listener_closed(small);
+    let before = b.steps();
+    let mut closed = Vec::new();
+    assert_eq!(b.drop_scope_if_done(small, |h| closed.push(h)), Some(8));
+    assert_eq!(b.steps() - before, 2, "its two marks among a thousand");
+    closed.sort();
+    assert_eq!(closed, [10, 11]);
+    assert_eq!(b.marks(), 998);
+    // a scope with a listener or a client is not dropped
+    assert_eq!(b.drop_scope_if_done(big, |_| {}), None);
+    b.client_added(big);
+    b.listener_closed(big);
+    assert_eq!(b.drop_scope_if_done(big, |_| {}), None);
+    b.client_removed(big);
+    assert_eq!(b.drop_scope_if_done(big, |_| {}), Some(7));
+    assert_eq!(b.marks(), 0);
+}
+
+#[test]
+fn the_pager_walk_is_a_cursor_over_the_set() {
+    let mut b = Book::new();
+    let s = b.open_scope(7, 0);
+    for k in [30u64, 10, 20] {
+        b.pager_set(s, k, None, 1);
+    }
+    let mut seen = Vec::new();
+    let mut at = None;
+    while let Some(k) = b.pager_after(at) {
+        seen.push(k);
+        at = Some(k);
+    }
+    assert_eq!(seen, [10, 20, 30]);
+    assert_eq!(b.steps(), 3);
+}

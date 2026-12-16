@@ -11,4 +11,4 @@
 pub mod ansi;
 mod editor;
 
-pub use editor::{Event, LineEditor, MAX_LEN};
+pub use editor::{Event, LineEditor, LineEditorN, MAX_LEN};

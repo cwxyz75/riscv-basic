@@ -53,8 +53,8 @@ enum Esc {
     Ss3,
 }
 
-pub const MAX_HISTORY: usize = 200;
-pub const MAX_LINE: usize = 4096;
+/// The history's length: bash's `HISTSIZE` default (QDEF3). The line itself has no limit but the shell's memory (bash and readline have none).
+pub const MAX_HISTORY: usize = 500;
 
 pub struct LineEditor {
     prompt: String,
@@ -171,9 +171,6 @@ impl LineEditor {
     }
 
     fn insert(&mut self, out: &mut Vec<u8>, c: char) {
-        if self.buf.len() >= MAX_LINE {
-            return;
-        }
         self.buf.insert(self.cur, c);
         self.cur += 1;
         Self::put(out, &self.buf[self.cur - 1..]);

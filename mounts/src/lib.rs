@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -48,8 +49,12 @@ pub struct ParseError {
     pub kind: ErrorKind,
 }
 
-pub const MAX_NAME: usize = 32;
-pub const MAX_ENTRIES: usize = 64;
+/// The longest local volume name: a registry name's (`names::MAX_NAME`, Linux's 255) less the `vol-` that `volmgr` puts in front of it when it
+/// publishes the volume (`init/src/bin/volmgr.rs`: `vol-<name>`), so that every name this table accepts can be published. The table has no
+/// limit on its entries: it is a file the owner writes, and the file's own size bounds it.
+pub const MAX_NAME: usize = names::MAX_NAME - b"vol-".len();
+// (`volmgr` also publishes `vol-uuid-<32 hex digits>`)
+const _: () = assert!(b"vol-uuid-".len() + 32 <= names::MAX_NAME);
 
 /// Parse a uuid: 32 hex digits, dashes ignored.
 pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
@@ -110,6 +115,8 @@ pub fn parse(text: &[u8]) -> Result<Vec<Entry>, ParseError> {
         kind: ErrorKind::NotText,
     })?;
     let mut out: Vec<Entry> = Vec::new();
+    let mut uuids: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
     for (i, raw) in text.lines().enumerate() {
         let err = |kind| ParseError { line: i + 1, kind };
         let line = raw.split('#').next().unwrap_or("");
@@ -133,7 +140,7 @@ pub fn parse(text: &[u8]) -> Result<Vec<Entry>, ParseError> {
                 return Err(err(ErrorKind::BadOption));
             }
         }
-        if out.iter().any(|e| e.uuid == uuid || e.name == name) || out.len() >= MAX_ENTRIES {
+        if !uuids.insert(uuid) || !seen_names.insert(name) {
             return Err(err(ErrorKind::Duplicate));
         }
         out.push(Entry {
@@ -172,15 +179,15 @@ pub enum Decision {
 
 /// Decide for every found volume, in order. A uuid seen before is refused; names come only from the table.
 pub fn plan(table: &[Entry], found: &[Found]) -> Vec<(Found, Decision)> {
-    let mut seen: Vec<[u8; 16]> = Vec::new();
+    let mut seen: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let by_uuid: BTreeMap<[u8; 16], &Entry> = table.iter().map(|e| (e.uuid, e)).collect();
     let mut out = Vec::new();
     for f in found {
-        if seen.contains(&f.uuid) {
+        if !seen.insert(f.uuid) {
             out.push((f.clone(), Decision::RefuseDuplicate));
             continue;
         }
-        seen.push(f.uuid);
-        let e = table.iter().find(|e| e.uuid == f.uuid);
+        let e = by_uuid.get(&f.uuid).copied();
         out.push((
             f.clone(),
             Decision::Publish {

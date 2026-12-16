@@ -636,7 +636,22 @@ impl Os {
             // (a job runs, and none of it is for the console server to end)
             return self.control(Control::HoldForeground, &[]);
         }
-        self.control(Control::SetForeground, &dups)
+        // The first message of handles a message carries replaces the set and the rest are added to it, so a job of any number of programs
+        // (a pipeline of hundreds of stages) is wholly Ctrl-C's. A chunk that fails closes the duplicates not yet sent.
+        let mut sent = 0;
+        for (i, chunk) in dups.chunks(ctl::MAX_JOBS).enumerate() {
+            let what = if i == 0 {
+                Control::SetForeground
+            } else {
+                Control::AddForeground
+            };
+            sent += chunk.len();
+            if !self.control(what, chunk) {
+                close_all(&dups[sent..]);
+                return false;
+            }
+        }
+        true
     }
 
     /// What a program has said to the shell on its signal channel (never blocks): that it handles SIGINT, or no longer does.
@@ -872,7 +887,7 @@ impl Os {
         let Some(ctl) = self.proc_ctl else {
             return;
         };
-        let Some(dup_h) = dup(h, Rights::INSPECT.0 | Rights::TRANSFER.0) else {
+        let Some(dup_h) = dup(h, Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0) else {
             return;
         };
         let mut msg = alloc::vec![b'A'];

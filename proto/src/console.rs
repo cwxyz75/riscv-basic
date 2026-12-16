@@ -16,6 +16,9 @@ pub const OP_QUERY_SIZE: u16 = 7;
 /// A foreground job runs and none of its programs is on the kill list (they handle Ctrl-C themselves): the server reports the
 /// Ctrl-C as `Event::JobInterrupt`, which it does only while a foreground job is declared (S11).
 pub const OP_HOLD_FOREGROUND: u16 = 8;
+/// The same message as `SetForeground` (1 to `MAX_MSG_HANDLES` job handles), but the handles are **added** to the foreground set: a job of more
+/// handles than one message carries is declared by a `SetForeground` and `AddForeground`s after it (QDEF3).
+pub const OP_ADD_FOREGROUND: u16 = 9;
 /// Every request of the console control protocol and how it is made safe to repeat after a timeout (OD189, OD193).
 pub const REQUESTS: &[(&str, u16, Retry)] = &[
     ("console::OP_SET_FOREGROUND", OP_SET_FOREGROUND, Retry::Id),
@@ -34,6 +37,8 @@ pub const REQUESTS: &[(&str, u16, Retry)] = &[
         OP_HOLD_FOREGROUND,
         Retry::Idempotent,
     ),
+    // (not idempotent: a repeat that did run again would add the handles twice; the handles travel once, so it needs an id)
+    ("console::OP_ADD_FOREGROUND", OP_ADD_FOREGROUND, Retry::Id),
 ];
 
 /// How `op` is made safe to repeat (`None`: not an operation).
@@ -46,8 +51,9 @@ pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
     crate::retry::key_for(msg, retry_class)
 }
 
-/// At most this many job handles in one `SetForeground`.
-pub const MAX_JOBS: usize = 16;
+/// At most this many job handles in one `SetForeground` or `AddForeground`: what one message carries (a wire figure). A foreground set of
+/// more is declared in several messages.
+pub const MAX_JOBS: usize = abi::limits::MAX_MSG_HANDLES;
 
 /// `Mode` flags (the termios essentials): `ICANON` edits and delivers whole lines in the terminal server; `ECHO` echoes
 /// input; `ISIG` turns Ctrl-C into an interrupt event and a kill of the foreground job instead of a byte (in canonical mode
@@ -67,6 +73,8 @@ pub mod mode {
 pub enum Control {
     /// The handles of the message (1..=MAX_JOBS) are the foreground set.
     SetForeground,
+    /// The handles of the message (1..=MAX_JOBS) are added to the foreground set (`BAD_STATE` if there is none).
+    AddForeground,
     ClearForeground,
     HoldForeground,
     /// Set the terminal mode (`mode` flags).
@@ -98,6 +106,7 @@ pub fn encode(txid: u32, c: Control) -> Vec<u8> {
     out.extend_from_slice(&txid.to_le_bytes());
     let (op, arg) = match c {
         Control::SetForeground => (OP_SET_FOREGROUND, 0),
+        Control::AddForeground => (OP_ADD_FOREGROUND, 0),
         Control::ClearForeground => (OP_CLEAR_FOREGROUND, 0),
         Control::HoldForeground => (OP_HOLD_FOREGROUND, 0),
         Control::SetMode(m) => (OP_SET_MODE, u16::from(m)),
@@ -134,19 +143,19 @@ pub fn decode(b: &[u8], nhandles: usize) -> Result<(u32, Control), ControlError>
     let c = match op {
         OP_HOLD_FOREGROUND if nhandles == 0 => Control::HoldForeground,
         OP_HOLD_FOREGROUND => return Err(ControlError::BadHandles),
-        OP_SET_FOREGROUND | OP_CLEAR_FOREGROUND => {
-            let ok = if op == OP_SET_FOREGROUND {
-                (1..=MAX_JOBS).contains(&nhandles)
-            } else {
+        OP_SET_FOREGROUND | OP_ADD_FOREGROUND | OP_CLEAR_FOREGROUND => {
+            let ok = if op == OP_CLEAR_FOREGROUND {
                 nhandles == 0
+            } else {
+                (1..=MAX_JOBS).contains(&nhandles)
             };
             if !ok {
                 return Err(ControlError::BadHandles);
             }
-            if op == OP_SET_FOREGROUND {
-                Control::SetForeground
-            } else {
-                Control::ClearForeground
+            match op {
+                OP_SET_FOREGROUND => Control::SetForeground,
+                OP_ADD_FOREGROUND => Control::AddForeground,
+                _ => Control::ClearForeground,
             }
         }
         OP_SET_MODE | OP_GET_MODE | OP_SET_SIZE | OP_GET_SIZE | OP_QUERY_SIZE if nhandles != 0 => {
@@ -273,6 +282,24 @@ mod tests {
         assert_eq!(decode(&m, MAX_JOBS), Ok((7, Control::SetForeground)));
         assert_eq!(decode(&m, 0), Err(ControlError::BadHandles));
         assert_eq!(decode(&m, MAX_JOBS + 1), Err(ControlError::BadHandles));
+        // a wire figure: what one message carries (it was 16)
+        assert_eq!(MAX_JOBS, abi::limits::MAX_MSG_HANDLES);
+        assert_eq!(
+            decode(&m, abi::limits::MAX_MSG_HANDLES),
+            Ok((7, Control::SetForeground))
+        );
+        assert_eq!(
+            decode(&m, abi::limits::MAX_MSG_HANDLES + 1),
+            Err(ControlError::BadHandles)
+        );
+        // `AddForeground` has the encoding of `SetForeground` and its own operation
+        let add = encode(8, Control::AddForeground);
+        assert_eq!(add[4..6], OP_ADD_FOREGROUND.to_le_bytes());
+        assert_eq!(decode(&add, 1), Ok((8, Control::AddForeground)));
+        assert_eq!(decode(&add, MAX_JOBS), Ok((8, Control::AddForeground)));
+        assert_eq!(decode(&add, 0), Err(ControlError::BadHandles));
+        assert_eq!(decode(&add, MAX_JOBS + 1), Err(ControlError::BadHandles));
+        assert_eq!(retry_class(OP_ADD_FOREGROUND), Some(Retry::Id));
         let hold = encode(11, Control::HoldForeground);
         assert_eq!(decode(&hold, 0), Ok((11, Control::HoldForeground)));
         assert_eq!(decode(&hold, 1), Err(ControlError::BadHandles));

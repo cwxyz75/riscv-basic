@@ -5,3 +5,4 @@ edition = "2021"
 description = "OS track: the pure core of the service runtime (slice R): accounts, the connection table, held replies. no_std, host-tested."
 
 [dependencies]
+names = { path = "../names" }

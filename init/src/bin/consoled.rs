@@ -93,6 +93,8 @@ impl Console {
         for h in self.jobs.drain(..) {
             sys::handle_close(h);
         }
+        // (a set that was large does not keep its room)
+        self.jobs.shrink_to_fit();
     }
 
     fn kill_jobs(&self) {
@@ -339,7 +341,7 @@ impl Console {
     fn on_ctl(&mut self) {
         let Some(ch) = self.ctl_ch else { return };
         let mut bytes = [0u8; 16];
-        let mut handles = [0u64; ctl::MAX_JOBS + 1];
+        let mut handles = [0u64; ctl::MAX_JOBS];
         let r = sys::channel_read(
             ch,
             bytes.as_mut_ptr(),
@@ -390,10 +392,42 @@ impl Console {
             Ok((txid, Control::SetForeground)) => {
                 self.clear_jobs();
                 self.fg_active = true;
-                self.jobs.extend_from_slice(hs);
-                self.reply(ch, txid, 0);
+                // (no room to hold the handles: they are closed and the shell told, and the foreground is declared with nothing to end)
+                let st = if self.jobs.try_reserve(hs.len()).is_ok() {
+                    self.jobs.extend_from_slice(hs);
+                    0
+                } else {
+                    for &h in hs {
+                        sys::handle_close(h);
+                    }
+                    Status::NoMemory.code()
+                };
+                self.reply(ch, txid, st);
                 if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, 0));
+                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, st));
+                }
+            }
+            Ok((txid, Control::AddForeground)) => {
+                // (the set a `SetForeground` began: there is none to add to, or no room to hold the handles: they are closed and the shell told)
+                let refusal = if !self.fg_active {
+                    Some(Status::BadState)
+                } else if self.jobs.try_reserve(hs.len()).is_err() {
+                    Some(Status::NoMemory)
+                } else {
+                    None
+                };
+                match refusal {
+                    None => self.jobs.extend_from_slice(hs),
+                    Some(_) => {
+                        for &h in hs {
+                            sys::handle_close(h);
+                        }
+                    }
+                }
+                let st = refusal.map_or(0, |s| s.code());
+                self.reply(ch, txid, st);
+                if id.is_some() {
+                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, st));
                 }
             }
             Ok((txid, Control::ClearForeground)) => {
