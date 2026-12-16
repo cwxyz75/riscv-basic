@@ -424,7 +424,7 @@ static int disk_test(const char *dir) {
  * that has one. The suite runs it in a job of 256 objects (`a_c_programs_mmap_rounds_leak_no_objects`); the return value says which round failed (0: none). */
 static int leak_test(void) {
     PG = sysconf(_SC_PAGESIZE);
-    const char *path = "/tmp/s11mmap_l";
+    const char *path = "s11mmap_l"; /* relative: the suite gives the program a read-only "/" and a scratch "." */
     if (make_file(path) != 0) return 10;
     int fd = open(path, O_RDWR), ro = open(path, O_RDONLY);
     if (fd < 0 || ro < 0) return 11;
