@@ -11,7 +11,7 @@
 //!
 //! **Paying** ([`Dying::pay`]): take the top slot's references out of its body a few at a time (`Object::take_held`), and for each leave the queues
 //! (`Shared::infl_out`, IF1) and release it, which may push the object it names on this list in turn; a body that holds no more is finished: its slot goes
-//! to the epoch retire and the body is dropped (after the slot's lock), or, for a kind with a cleanup, it moves to the **ready** list. **The cleanup**
+//! to the epoch retire and the body is dropped (after the slot's lock; a channel end's queue of more than `INLINE_DROP_MSGS` messages is freed first, `Object::shed`, up to `BATCH` messages a step under the slot's lock, KLIM6), or, for a kind with a cleanup, it moves to the **ready** list. **The cleanup**
 //! ([`Dying::take_cleanup`]) hands one ready body to the caller, who runs the owner's work with **no lock held**, in its own context (the destroyer's: nothing
 //! runs on an unrelated call's tail). A call returns only with its list empty ([`Dying::is_empty`]).
 //!

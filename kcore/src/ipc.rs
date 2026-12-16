@@ -53,10 +53,11 @@ pub const MSG_OVERHEAD: usize = (crate::fmap::entry_bytes(core::mem::size_of::<(
 /// The exception messages the kernel keeps room for on the user end of an exception channel (T257): a kernel design figure, not a limit on programs. The room
 /// is made once (`channel_reserve_queue`), so a message the kernel writes there never grows the queue.
 pub const EXC_QUEUE_MSGS: usize = 128;
-/// The messages of a destroyed channel end's queue a call of its dying list looks at (`Object::take_held`), and the most a body frees with its drop (`Object::shell_units`).
+/// The messages of a destroyed channel end's queue a call of its dying list looks at (`Object::take_held`).
 const DRAIN_VISIT: usize = 32;
 /// The entries of room a queue keeps beyond what it needs when its maps are lowered: one block of each map (`fmap::blocks_for` steps every `CHUNK / 4`).
 const LOWER_SLACK: usize = crate::fmap::CHUNK / 4;
+/// The most messages a destroyed end's body frees with its drop (`Object::shell_units`): more go to the dying list in slices of `Object::shed`.
 const INLINE_DROP_MSGS: usize = 128;
 /// What one port binding costs.
 const BINDING_COST: usize = 32;
@@ -156,8 +157,15 @@ impl Channel {
     /// before any lock (`channel_create`).
     fn fit_maps(&mut self, lent: usize) -> Result<(), crate::fmap::NoMem> {
         let n = self.entries_for(lent);
-        self.queue.fit_for(n)?;
-        self.by_txid.fit_for(n)?;
+        // (grown only when the maps do not fit, then lowered with the slack: `fit_for` alone would lower to the exact floor and undo `lower_maps`' slack)
+        if !self.queue.fits(n) {
+            self.queue.fit_for(n)?;
+        }
+        if !self.by_txid.fits(n) {
+            self.by_txid.fit_for(n)?;
+        }
+        self.queue.lower_for(n.saturating_add(LOWER_SLACK));
+        self.by_txid.lower_for(n.saturating_add(LOWER_SLACK));
         // (this path may allocate: the room the lists of chunks kept from a longer queue is given back too)
         self.queue.trim();
         self.by_txid.trim();
