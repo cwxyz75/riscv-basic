@@ -534,7 +534,7 @@ fn ready() -> bool {
 
 /// Do dead jobs wait for the unlink (KLIM1), or retired swap places for their reaping (KLIM7)? Two atomic loads: the ledger's unlink stack and the swap map's
 /// count of retired places. (The name is the trigger the calls' ends already look at: a call that freed the last slot of a dead area wakes the thread here.)
-pub(super) fn unlinks_pending() -> bool {
+pub(crate) fn unlinks_pending() -> bool {
     kmem::ledger_if_made()
         .is_some_and(|j| j.unlinks_pending() || j.machine().swap().reaps_pending())
 }

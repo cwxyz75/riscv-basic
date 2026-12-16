@@ -502,6 +502,16 @@ impl Held {
     }
 }
 
+/// The store-buffering pair of a clear and a free: the clear writes a summary bit and then looks at the word under it; the free writes the leaf bit and then looks
+/// at the summary bit. A `SeqCst` fence between each write and its look makes one of the two see the other (a `SeqCst` access alone does not in the abstract
+/// model, which loom implements: the fence is what the model has). The negative control `fault-swap-summary-weak-order` leaves the fences out: loom must show the
+/// slot lost. On RISC-V it is one `fence rw,rw`, on a clear that fills a word and on a free that cleared a bit.
+#[inline]
+fn pair_fence() {
+    #[cfg(not(feature = "fault-swap-summary-weak-order"))]
+    crate::sync::fence(Ordering::SeqCst);
+}
+
 /// The table (see the module comment).
 pub struct SwapMap {
     places: alloc::boxed::Box<[Place]>,
@@ -807,8 +817,7 @@ impl SwapMap {
         match self.word(i, lay, lvl, idx) {
             None => false,
             Some(w) => {
-                // (SeqCst: the look-back of a clear against a free's look at the bit, a store-buffering pair: one of the two must see the other)
-                let v = w.load(Ordering::SeqCst);
+                let v = w.load(Ordering::Acquire);
                 if lvl == 0 {
                     !v & lay.valid(idx) != 0
                 } else {
@@ -828,11 +837,13 @@ impl SwapMap {
                 return;
             };
             let bit = 1u64 << (idx % 64);
-            let old = word.fetch_and(!bit, Ordering::SeqCst);
+            let old = word.fetch_and(!bit, Ordering::AcqRel);
+            pair_fence();
             if self.has_free(i, lay, lvl - 1, idx) {
                 // (a free reached the child after it was seen full: its path may have been set before our clear; so the bits above are set again as the free
                 // would have, for another claimer may have cleared them on seeing this word empty meanwhile)
-                word.fetch_or(bit, Ordering::SeqCst);
+                word.fetch_or(bit, Ordering::AcqRel);
+                pair_fence();
                 self.set_path(i, lay, wi);
                 return;
             }
@@ -853,8 +864,10 @@ impl SwapMap {
                 return;
             };
             let bit = 1u64 << (idx % 64);
-            if word.load(Ordering::SeqCst) & bit == 0 {
-                word.fetch_or(bit, Ordering::SeqCst);
+            if word.load(Ordering::Acquire) & bit == 0 {
+                word.fetch_or(bit, Ordering::AcqRel);
+                // (the pair again, one level up: this word's bit is written, then the bit above is looked at, against a clear of that bit and its look at this word)
+                pair_fence();
             }
             idx /= 64;
             lvl += 1;
@@ -953,7 +966,11 @@ impl SwapMap {
         let was = (local < total)
             .then(|| self.word(i, &lay, 0, local / 64))
             .flatten()
-            .map(|word| word.fetch_and(!bit, Ordering::SeqCst) & bit != 0)
+            .map(|word| {
+                let was = word.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+                pair_fence();
+                was
+            })
             .unwrap_or(false);
         if was {
             p.used.fetch_sub(1, Ordering::Relaxed);
