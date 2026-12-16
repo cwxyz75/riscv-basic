@@ -21,6 +21,8 @@ struct Sim {
     live: std::sync::Mutex<BTreeMap<usize, usize>>,
     /// Where the next `map_anywhere` is placed.
     arena: std::sync::Mutex<usize>,
+    /// The program's own mappings in the range (start, end): a chunk's map that overlaps one is refused with where it ends.
+    foreign: std::sync::Mutex<Vec<(usize, usize)>>,
 }
 
 impl Sim {
@@ -58,6 +60,16 @@ impl Env for Sim {
             "outside the range"
         );
         let mut r = self.regions.lock().unwrap();
+        if let Some(&(_, end)) = self
+            .foreign
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(from, to)| from < addr + len && addr < to)
+            .min()
+        {
+            return Err(MapError::Overlap(end));
+        }
         if let Some((&at, region)) = r.range(..addr + len).next_back() {
             assert!(at + region.0 <= addr, "mapped over a mapping");
         }
@@ -128,7 +140,21 @@ fn reserve_map_publish_and_take_out_unmap_release_under_any_schedule() {
             regions: Default::default(),
             live: Default::default(),
             arena: std::sync::Mutex::new(ARENA),
+            // (a run at the start of the range, and one that arrives while the threads run, over slots a chunk may be mapped at)
+            foreign: std::sync::Mutex::new(vec![(BASE, BASE + 2 * CHUNK)]),
         });
+        let arriving = {
+            let sim = sim.clone();
+            thread::spawn(move || {
+                thread::yield_now();
+                // (a mapping can only arrive where nothing of the heap's is: slots no chunk is in yet)
+                let r = sim.regions.lock().unwrap();
+                let taken = r.keys().filter(|&&at| at < BASE + RANGE).max().copied();
+                let from = taken.map_or(BASE, |at| at + CHUNK) + CHUNK;
+                drop(r);
+                sim.foreign.lock().unwrap().push((from, from + 3 * CHUNK));
+            })
+        };
         let passed: Arc<Mutex<Vec<Block>>> = Arc::new(Mutex::new(Vec::new()));
         let threads: Vec<_> = (0..THREADS)
             .map(|t| {
@@ -155,6 +181,7 @@ fn reserve_map_publish_and_take_out_unmap_release_under_any_schedule() {
         for t in threads {
             t.join().unwrap();
         }
+        arriving.join().unwrap();
         let left = std::mem::take(&mut *passed.lock().unwrap());
         for b in left {
             give(&sim, None, b);

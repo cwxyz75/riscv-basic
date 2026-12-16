@@ -36,8 +36,8 @@ struct Sim {
     /// RESERVE placeholders made by `map_anywhere` for an aligned block, and how many are still there (none outlives its call).
     placeholders: AtomicUsize,
     placeholders_live: AtomicUsize,
-    /// The next this-many chunk maps are refused as overlaps (a program's own mapping in the way), and every chunk address asked for.
-    overlaps: AtomicUsize,
+    /// The program's own mappings in the chunk range (start, end), which a chunk's map overlaps; and every chunk address asked for.
+    foreign: Mutex<Vec<(usize, usize)>>,
     chunk_asks: Mutex<Vec<usize>>,
     /// Reads of the first word of a chunk (its free-page mask).
     mask_reads: AtomicUsize,
@@ -55,7 +55,7 @@ impl Sim {
             arena: Mutex::new(ARENA),
             placeholders: AtomicUsize::new(0),
             placeholders_live: AtomicUsize::new(0),
-            overlaps: AtomicUsize::new(0),
+            foreign: Mutex::new(Vec::new()),
             chunk_asks: Mutex::new(Vec::new()),
             mask_reads: AtomicUsize::new(0),
         }
@@ -140,12 +140,15 @@ impl Env for Sim {
         assert_eq!(len, CHUNK, "only chunks are mapped at an address of ours");
         assert!((addr - BASE).is_multiple_of(CHUNK), "a chunk off its slot");
         self.chunk_asks.lock().unwrap().push(addr);
-        if self
-            .overlaps
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
+        if let Some(&(_, end)) = self
+            .foreign
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(from, to)| from < addr + len && addr < to)
+            .min()
         {
-            return Err(MapError::Overlap);
+            return Err(MapError::Overlap(end));
         }
         let mut r = self.regions.lock().unwrap();
         if let Some((&at, region)) = r.range(..addr + len).next_back() {
@@ -214,11 +217,18 @@ fn check_fits(sim: &Sim) {
     assert!(central.summaries_hold(), "a summary out of step");
     let mut expect = [0usize; RUN_CLASSES];
     for (at, len) in sim.regions() {
-        if !in_window(at) {
+        // (a chunk the machine placed keeps its slot, one of the extra ones, in its second word; a large block never has one there)
+        let slot = if in_window(at) {
+            assert_eq!(len, CHUNK);
+            (at - BASE) / CHUNK
+        } else if len == CHUNK
+            && at % CHUNK == 0
+            && (SLOTS..SLOTS + EXTRA).contains(&sim.peek(at + 8))
+        {
+            sim.peek(at + 8)
+        } else {
             continue;
-        }
-        assert_eq!(len, CHUNK);
-        let slot = (at - BASE) / CHUNK;
+        };
         assert!(central.taken(slot), "a chunk in a slot not taken");
         // (a chunk is published once mapped; one still being mapped has no region yet, so every region here is published but for
         // the instant between a map and its publication, which no single-threaded step sees)
@@ -345,7 +355,7 @@ fn all_returned(sim: &Sim) {
     );
     let chunks: Vec<_> = left
         .iter()
-        .filter(|&&(at, len)| in_window(at) && len == CHUNK && sim.peek(at) == !1)
+        .filter(|&&(at, len)| len == CHUNK && sim.peek(at) == !1)
         .collect();
     assert!(chunks.len() <= 1, "empty chunks kept: {left:x?}");
     let runs = left.len() - chunks.len();
@@ -731,11 +741,16 @@ fn an_aligned_large_block_costs_its_size() {
     all_returned(&sim);
 }
 
+/// The calls of one allocation that touched the machine: chunk maps asked for, and every mapping made.
+fn asks(sim: &Sim) -> usize {
+    sim.chunk_asks.lock().unwrap().len()
+}
+
 #[test]
 fn a_foreign_mapping_in_the_window_is_stepped_over() {
-    // the first slot asked for is a program's own: another is used, and the first is never asked for again
+    // the first slot is a program's own: another is used, and the first is never asked for again
     let sim = Sim::new();
-    sim.overlaps.store(1, Ordering::Relaxed);
+    sim.foreign.lock().unwrap().push((BASE, BASE + CHUNK));
     let a = take(&sim, None, 100, 8, 1).expect("stepped over");
     assert_ne!(
         a.at - (a.at - BASE) % CHUNK,
@@ -747,27 +762,13 @@ fn a_foreign_mapping_in_the_window_is_stepped_over() {
         let b = take(&sim, None, 100 * 1024, 8, 2 + i).expect("more chunks");
         give(&sim, None, b);
     }
-    let asks = sim.chunk_asks.lock().unwrap().clone();
+    let seen = sim.chunk_asks.lock().unwrap().clone();
     assert_eq!(
-        asks.iter().filter(|&&at| at == BASE).count(),
+        seen.iter().filter(|&&at| at == BASE).count(),
         1,
-        "{asks:x?}"
+        "{seen:x?}"
     );
     give(&sim, None, a);
-    all_returned(&sim);
-
-    // a second refusal in the same call is a null return; the next call steps over one more
-    let sim = Sim::new();
-    sim.overlaps.store(2, Ordering::Relaxed);
-    assert!(take(&sim, None, 100, 8, 1).is_none(), "two in one call");
-    assert_eq!(sim.chunk_asks.lock().unwrap().len(), 2);
-    sim.overlaps.store(1, Ordering::Relaxed);
-    let b = take(&sim, None, 100, 8, 2).expect("the next call, one more slot");
-    assert_eq!(
-        sim.chunk_asks.lock().unwrap().as_slice(),
-        [BASE, BASE + CHUNK, BASE + 2 * CHUNK, BASE + 3 * CHUNK]
-    );
-    give(&sim, None, b);
     all_returned(&sim);
 
     // a refusal by the machine is no overlap: the slot is free again and the heap reclaims, as for any shortage
@@ -775,6 +776,169 @@ fn a_foreign_mapping_in_the_window_is_stepped_over() {
     sim.limit.store(0, Ordering::Relaxed);
     assert!(take(&sim, None, 100, 8, 1).is_none());
     assert!(!sim.central.lock().unwrap().taken(0));
+    all_returned(&sim);
+}
+
+#[test]
+fn a_foreign_run_of_any_length_is_one_step_and_no_refusal() {
+    // (T376) a run of k slots at the start of the range: the call that meets it asks for the first slot, learns where the run ends,
+    // gives the whole of it up at once and asks for the slot after it: two asks whatever k is, and the block is served
+    let mut per_call = Vec::new();
+    for k in [1, 2, 3, 1000, 4096, SLOTS - 1] {
+        let sim = Sim::new();
+        sim.foreign.lock().unwrap().push((BASE, BASE + k * CHUNK));
+        let before = asks(&sim);
+        let a = take(&sim, None, 100, 8, 1).expect("memory is free: no refusal");
+        per_call.push(asks(&sim) - before);
+        assert!(in_window(a.at) && (a.at - BASE) / CHUNK == k, "k {k}");
+        for slot in [0, k - 1] {
+            assert!(sim.central.lock().unwrap().taken(slot));
+        }
+        // (and from then on every request is served, with no further ask of the run)
+        let mut held = vec![a];
+        for i in 0..2000 {
+            held.push(take(&sim, None, 100 * 1024, 8, 2 + i).expect("no refusal"));
+        }
+        assert!(
+            sim.chunk_asks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&at| at < BASE + k * CHUNK)
+                .count()
+                == 1
+        );
+        for b in held {
+            give(&sim, None, b);
+        }
+        all_returned(&sim);
+    }
+    assert_eq!(
+        per_call, [2; 6],
+        "the work of the call is the same for every k"
+    );
+}
+
+#[test]
+fn the_whole_range_foreign_is_served_by_chunks_the_machine_places() {
+    // a program that maps the whole range itself: every request is served, from chunks the machine placed (an 8 GiB mapping would
+    // leave half the range; this is the case with none)
+    let sim = Sim::new();
+    sim.foreign.lock().unwrap().push((BASE, BASE + RANGE));
+    let mut cache = ThreadCache::new();
+    let mut held = Vec::new();
+    for i in 0..100_000 {
+        held.push(take(&sim, Some(&mut cache), 16 + i % 64, 8, i + 1).expect("no refusal"));
+    }
+    // (one ask in all: the range is given up at once)
+    assert_eq!(asks(&sim), 1);
+    assert!(held.iter().all(|b| !in_window(b.at)));
+    let mut big = Vec::new();
+    for i in 0..500 {
+        big.push(take(&sim, Some(&mut cache), MEDIUM_MAX, 8, 200_000 + i).expect("no refusal"));
+    }
+    assert!(big.iter().all(|b| !in_window(b.at)));
+    // (a block and the run it is cut from are found again from the address alone: every one is freed and the heap is whole again)
+    for b in held.into_iter().chain(big) {
+        give(&sim, Some(&mut cache), b);
+    }
+    retire(&sim, &mut cache);
+    all_returned(&sim);
+    assert!(sim.mapped_bytes() <= CHUNK + SPARE_MAX_PAGES * PAGE);
+}
+
+#[test]
+fn many_foreign_mappings_cost_a_bounded_step_each_call() {
+    // the first 3,000 slots are 3,000 mappings of the program's own, side by side (the machine names the end of one at a time): a call
+    // skips at most MAX_SKIPS of them and then takes a chunk the machine places, so the work of a call is bounded and none is refused;
+    // the rest are skipped over later
+    let sim = Sim::new();
+    {
+        let mut f = sim.foreign.lock().unwrap();
+        for slot in 0..3000 {
+            f.push((BASE + slot * CHUNK, BASE + (slot + 1) * CHUNK));
+        }
+    }
+    let mut held = Vec::new();
+    let mut worst = 0;
+    for i in 0..4000 {
+        let before = asks(&sim);
+        held.push(take(&sim, None, MEDIUM_MAX, 8, i + 1).expect("no refusal"));
+        worst = worst.max(asks(&sim) - before);
+    }
+    assert!(worst <= 5, "a call asked for {worst} slots");
+    for b in held {
+        give(&sim, None, b);
+    }
+    all_returned(&sim);
+}
+
+#[test]
+fn foreign_mappings_arriving_and_leaving_between_calls() {
+    let sim = Sim::new();
+    let mut cache = ThreadCache::new();
+    let mut held: Vec<Block> = Vec::new();
+    let mut rng = Rng(0x7376);
+    for round in 0..40 {
+        match round % 4 {
+            // a mapping arrives where the next chunks would go (a run of a random length, starting a little beyond the last chunk)
+            0 => {
+                let used = sim
+                    .regions()
+                    .iter()
+                    .filter(|&&(at, _)| in_window(at))
+                    .map(|&(at, _)| (at - BASE) / CHUNK)
+                    .max()
+                    .map_or(0, |m| m + 1);
+                let from = BASE + (used + rng.below(3)) * CHUNK;
+                let len = (1 + rng.below(3000)) * CHUNK;
+                sim.foreign.lock().unwrap().push((from, from + len));
+            }
+            // it leaves again (the slots it covered stay given up: never asked again)
+            2 => {
+                sim.foreign.lock().unwrap().pop();
+            }
+            _ => {}
+        }
+        for i in 0..300 {
+            let (size, align) = rng.request();
+            let b = take(&sim, Some(&mut cache), size, align, round * 1000 + i + 1)
+                .expect("memory is free: no refusal");
+            held.push(b);
+            if rng.below(3) == 0 {
+                let k = rng.below(held.len());
+                let b = held.swap_remove(k);
+                give(&sim, Some(&mut cache), b);
+            }
+        }
+    }
+    for b in held {
+        give(&sim, Some(&mut cache), b);
+    }
+    retire(&sim, &mut cache);
+    all_returned(&sim);
+}
+
+#[test]
+fn extra_chunks_are_all_the_room_the_range_loses() {
+    // with the range gone, small and medium blocks come from EXTRA more chunk slots (a chunk is found again from an address alone, so
+    // each needs a slot of its own); larger blocks are mappings of their own with no such bound. The memory is the cap otherwise.
+    let sim = Sim::new();
+    sim.foreign.lock().unwrap().push((BASE, BASE + RANGE));
+    let mut held = Vec::new();
+    for i in 0..EXTRA {
+        held.push(take(&sim, None, MEDIUM_MAX, 8, i + 1).expect("an extra slot"));
+    }
+    check_fits(&sim);
+    assert!(
+        take(&sim, None, MEDIUM_MAX, 8, 0).is_none(),
+        "the extra slots are all in use"
+    );
+    let big = take(&sim, None, MEDIUM_MAX + 1, 8, 1).expect("a large block needs no slot");
+    give(&sim, None, big);
+    for b in held {
+        give(&sim, None, b);
+    }
     all_returned(&sim);
 }
 

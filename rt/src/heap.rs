@@ -92,6 +92,26 @@ impl Default for UserHeap {
     }
 }
 
+/// Where the run of the program's own mappings that overlaps `addr..addr + len` ends (`process_map_info`: the mapping at or after
+/// `addr`, and while the next one starts where this one ends, that one too, at most 8 in all); the end of the slot if the query finds
+/// none there (it went away meanwhile), so that the caller always steps past at least the slot.
+fn foreign_end(me: u64, addr: usize, len: usize) -> usize {
+    let mut at = addr;
+    let mut end = addr + len;
+    for step in 0..8 {
+        let mut rec = [0u64; 8];
+        // (the layout words only: the cheap form)
+        let r = sys::process_map_info_raw(me, at as u64, rec.as_mut_ptr() as usize, 16);
+        let (base, length) = (rec[0] as usize, rec[1] as usize);
+        if r.status != 0 || length == 0 || base > end || (step > 0 && base != at) {
+            break;
+        }
+        end = end.max(base.saturating_add(length));
+        at = end;
+    }
+    end
+}
+
 /// The start of the chunk range (HD2). A fixed-address program (its stack is the kernel's default one, just below `STACK_TOP`) takes
 /// `HEAP_WINDOW_BASE`. A position-independent one has a stack and an image the kernel placed at random, so the range starts at a
 /// page of the window chosen by a hash of those two addresses: the range is half the window, so it fits wherever the base falls, and
@@ -192,7 +212,9 @@ impl Env for UserHeap {
         match m.status {
             0 => Ok(()),
             // (a mapping of the program's own is in the way: a fixed address it chose in the window)
-            s if s == abi::status::Status::InvalidArgs as i32 => Err(MapError::Overlap),
+            s if s == abi::status::Status::InvalidArgs as i32 => {
+                Err(MapError::Overlap(foreign_end(me, addr, len)))
+            }
             _ => Err(MapError::Refused),
         }
     }
