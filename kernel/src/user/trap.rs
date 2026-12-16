@@ -663,6 +663,11 @@ fn collector_stat_of(reg: &kcore::object::Registry<ipc::KObj>, a: [u64; 6]) -> O
     if a[1] == 327 {
         return Some(reg.set_cap_checked(a[2] as usize) as u64);
     }
+    // (KLIM15) 390 to 392: the channel ends alive, those with their maps' floor, those with room kept for the kernel's messages
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if (390..=392).contains(&a[1]) {
+        return Some(ipc::channel_floor_stat(reg, a[1]));
+    }
     super::collector::stat(reg, a[1])
 }
 

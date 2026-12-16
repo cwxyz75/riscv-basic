@@ -14929,11 +14929,21 @@ fn stack_growth_past_the_quota_ends_the_process() -> Outcome {
     let image = IMAGE.load(Ordering::Relaxed);
     // the idle charge: a child that waits (mode 14) in a job of its own
     let idle_job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    // (KLIM15: what an idle child holds, and the channel ends it adds: the kernel bytes of its job, and `debug_stat` 390 to 392, the ends alive, those whose maps hold
+    // their floor and those with room kept for the kernel's messages, before the child and with it, reported for the record)
+    let ends = || {
+        (
+            sys::debug_stat(390),
+            sys::debug_stat(391),
+            sys::debug_stat(392),
+        )
+    };
+    let (e0, f0, r0) = ends();
     let (idle, _m) = launch_image_in(image, 14, idle_job)?;
     let base = job_use(idle_job, R::Pages)?.0;
-    // (KLIM15: the kernel bytes an idle child holds, its channel ends' maps without a floor until a message, reported for the record)
+    let (e1, f1, r1) = ends();
     println!(
-        "stack_growth_past_the_quota_ends_the_process: an idle child holds {} kernel bytes",
+        "stack_growth_past_the_quota_ends_the_process: an idle child holds {} kernel bytes; channel ends alive {e0} -> {e1}, with a floor {f0} -> {f1}, with room kept {r0} -> {r1}",
         job_use(idle_job, R::KernelBytes)?.0
     );
     let _ = sys::process_kill(idle, 0);
