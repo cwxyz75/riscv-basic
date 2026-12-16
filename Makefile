@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -239,7 +239,7 @@ os-models-futex-requeue:
 # The loom and shuttle model checkers alone. CI runs them as jobs side by side, `models`, `models (loom, waits)` and `models (loom, observers)`
 # (os-models-loom, in three parts) and `models (shuttle, controls)`, `models (host, controls)`, `models (shuttle, runs)` and `models (shuttle, runs, hot)` (os-models-shuttle: the negative
 # controls of the model checkers (the host ones in `os-models-host-controls`) and the shuttle runs), because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
-os-models: os-models-loom os-models-shuttle os-models-objects os-models-ledger os-models-machine os-models-host-controls-rest
+os-models: os-models-loom os-models-shuttle os-models-objects os-models-ledger os-models-machine os-models-jobs-swap os-models-host-controls-rest
 
 # The loom runs, in three CI jobs since the ledger-scale fix (OD343): as one job they ran 6 to 9.5 minutes and met its 10 on the epic's smoke.
 os-models-loom: os-models-loom-core os-models-loom-waits os-models-loom-observers
@@ -394,7 +394,7 @@ os-models-objects-inflight:
 os-models-ledger:
 	@scripts/neg_control.sh 'fault-ledger-no-drain was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-no-drain --test ledger_model --target-dir target/neg-ledger
 	@scripts/neg_control.sh 'fault-ledger-report-no-stock was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-report-no-stock --test ledger_model --target-dir target/neg-ledger
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ledger_concurrency --test no_processes_concurrency --test job_closed_stack --test job_listed_index --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ledger_concurrency --test no_processes_concurrency --target-dir target/loom
 	# (with the debug assertions on, so the kernel's own checks in `kcore::job` run in the models too: T355's was one, and compiled out it was not seen)
 	RUSTFLAGS="--cfg shuttle -C debug-assertions=on" cargo test -p kcore --release --test ledger_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-check-then-add was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-check-then-add --test ledger_concurrency --target-dir target/neg-loom
@@ -405,13 +405,8 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-clear-unversioned was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-clear-unversioned --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-charge-no-remark was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-charge-no-remark --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-np-no-reread was not caught by no_processes_concurrency (loom)' cargo test -p kcore --release --features fault-np-no-reread --test no_processes_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-relaxed was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-relaxed --test job_closed_stack --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-clear-late was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-clear-late --test job_closed_stack --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-stays was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-stays --test job_listed_index --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_walk_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-job-unlink-early was not caught by job_walk_concurrency (shuttle)' cargo test -p kcore --release --features fault-job-unlink-early --test job_walk_concurrency --target-dir target/neg-shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_unlink_consumers --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-unlink-shared-consume was not caught by job_unlink_consumers (shuttle)' cargo test -p kcore --release --features fault-unlink-shared-consume --test job_unlink_consumers --target-dir target/neg-shuttle
 	# (moved from `os-models-loom-core` on 2026-12-12: that job took 584 s on a slow runner; TESTING.md, Budgets)
 	# ODV3: the source's word between two creators and the burial of an older owner, and the DMA backstop's one reservation (sub-second runs; the controls' rebuilds are the time, about 30 s)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test irqown_claim --test dma_budget --target-dir target/loom
@@ -433,8 +428,8 @@ os-models-machine:
 	cargo test -p kcore --release --test commit_counter_model --test heapacct_model
 	@scripts/neg_control.sh 'fault-commit-no-sum was not caught by commit_counter_model' cargo test -p kcore --release --features fault-commit-no-sum --test commit_counter_model --target-dir target/neg-ledger
 	@scripts/neg_control.sh 'fault-commit-lower-no-drain was not caught by commit_counter_model' cargo test -p kcore --release --features fault-commit-lower-no-drain --test commit_counter_model --target-dir target/neg-ledger
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test commit_concurrency --test heapacct_concurrency --test swapmap_loom --target-dir target/loom
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test commit_concurrency --test swapmap_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test commit_concurrency --test heapacct_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test commit_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-commit-check-then-add was not caught by commit_concurrency (loom)' cargo test -p kcore --release --features fault-commit-check-then-add --test commit_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-commit-take-store was not caught by commit_concurrency (loom)' cargo test -p kcore --release --features fault-commit-take-store --test commit_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-no-recheck was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-no-recheck --test commit_concurrency --target-dir target/neg-shuttle
@@ -444,12 +439,22 @@ os-models-machine:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-flush-outside-move was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-flush-outside-move --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-machine-note-gives-up was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-machine-note-gives-up --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-drain-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-drain-unmarked --test commit_concurrency --target-dir target/neg-shuttle
+
+# The kernel-limits epic's model checks and what they displaced (`models (jobs, swap)`, 2026-12-16; TESTING.md, Budgets): `models (machine)` was cancelled at its 10 minutes
+# (run 49796941961) and `models (ledger)` ran 9 m 36 s to 9 m 55 s on all three of the epic's runs, 6 m 49 s to 8 m 19 s on `main`'s. Moved, unchanged and in their order, from
+# `os-models-ledger`: KLIM1's `job_closed_stack` and `job_listed_index` under loom with their three controls, KLIM13's `job_unlink_consumers` under shuttle with its control; from
+# `os-models-machine`: KLIM7's `swapmap_loom` and the shuttle run of `swapmap_concurrency` with their three controls (two are KLIM7's, one is older), and SIO1's shuttle run of
+# `rt::ring` with its two controls. The union of the three targets is what the two jobs ran.
+os-models-jobs-swap:
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_closed_stack --test job_listed_index --test swapmap_loom --target-dir target/loom
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test swapmap_concurrency --test job_unlink_consumers --test ring_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-relaxed was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-relaxed --test job_closed_stack --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-clear-late was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-clear-late --test job_closed_stack --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-stays was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-stays --test job_listed_index --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-swap-summary-weak-order was not caught by swapmap_loom (loom)' cargo test -p kcore --release --features fault-swap-summary-weak-order --test swapmap_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swap-summary-before-leaf was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swap-summary-before-leaf --test swapmap_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-swap-summary-weak-order was not caught by swapmap_loom (loom)' cargo test -p kcore --release --features fault-swap-summary-weak-order --test swapmap_loom --target-dir target/neg-loom
-	# SIO1: `rt::ring`'s doorbells under shuttle (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
-	# the publish; a sleeper that does not look again)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ring_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-unlink-shared-consume was not caught by job_unlink_consumers (shuttle)' cargo test -p kcore --release --features fault-unlink-shared-consume --test job_unlink_consumers --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
 
@@ -1178,7 +1183,7 @@ feature: $(FEATURE_TARGETS)
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and
 # the model checkers, then the boots: the suite on the default machine at four harts, the kernel-only boots, the instruction counts, the home computer's boot,
 # the release smoke.
-SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-ledger os-models-machine os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-shuffle os-count os-release-smoke
+SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-ledger os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-shuffle os-count os-release-smoke
 smoke: $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the

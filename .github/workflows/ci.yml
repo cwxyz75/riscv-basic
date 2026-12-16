@@ -317,6 +317,23 @@ jobs:
       - name: LGS2's machine state, under loom and shuttle, and its negative controls
         run: make os-models-machine
 
+  # The kernel-limits epic's model checks and what they displaced (2026-12-16): KLIM1's closed stack and listed index (loom), KLIM13's unlink consumers (shuttle), KLIM7's
+  # swap-map summary (loom, shuttle) and SIO1's ring (shuttle), with their negative controls, from `models (ledger)` (9 m 36 s to 9 m 55 s on the epic's runs) and
+  # `models (machine)` (cancelled at its 10 minutes). TESTING.md, Budgets.
+  models-jobs-swap:
+    name: models (jobs, swap)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The job table's closed stack, listed index and unlink consumers, the swap maps' summary and the ring, under loom and shuttle, and their negative controls
+        run: make os-models-jobs-swap
+
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them), in two jobs
   # since 2026-12-07 (25 rebuilds in one job met its 10 minutes on a slow runner).
   models-futex-model:
