@@ -5400,7 +5400,8 @@ fn ipc_limited_job(ipc: u64) -> Result<(u64, u64), Detail> {
 /// and a message that then fills the job to exactly L is accepted (never refused early for the stock on other harts), after which one byte more is
 /// refused.
 fn a_refusal_is_exact_with_stock_on_other_harts() -> Outcome {
-    const L: u64 = 16 * 1024;
+    // (KLIM6: a message of 100 bytes costs 748 with its overhead, and the helpers queue 24 of them)
+    const L: u64 = 64 * 1024;
     let (root, j) = ipc_limited_job(L)?;
     let r = with_stock_elsewhere(j, &mut |j, cost| {
         let (c, d) = {
@@ -6292,7 +6293,7 @@ fn reply_and_wait_write_limits() -> Outcome {
     let mut queued = 0;
     while sys::channel_write(server, b"full".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
         queued += 1;
-        ensure!(queued <= 128, "no end to the queue");
+        ensure!(queued <= 1000, "no end to the queue");
     }
     let r = sys::channel_reply_wait(server, b"more", &[], port, &mut packets, 0);
     ensure_eq!((st(r), r.a2), (Some(S::ShouldWait), 0), "a full queue");
@@ -26041,11 +26042,7 @@ fn channel_set_capacity_checks_its_arguments() -> Outcome {
         "kept as given"
     );
     // the topic needs INSPECT and a channel end
-    let no_inspect = ok(
-        sys::handle_duplicate(b, Rights::SAME.0 & !Rights::INSPECT.0),
-        "duplicate",
-    )?
-    .a1 as u64;
+    let no_inspect = ok(sys::handle_duplicate(b, Rights::READ.0), "duplicate")?.a1 as u64;
     ensure_eq!(
         sys::channel_record(no_inspect).err().and_then(st),
         Some(S::AccessDenied),

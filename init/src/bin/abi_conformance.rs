@@ -626,15 +626,15 @@ fn ports(lib: &Lib, r: &mut Report) {
             s.a1 & (1 << 1) != 0
         };
         let mut ok = writable(c.a1);
-        for _ in 0..3 {
+        for _ in 0..2 {
             ok &= lib
                 .call("sys_channel_write", [c.a1, big, 65536, 0, 0, 0])
                 .status
                 == 0;
         }
-        ok &= writable(c.a1); // room for exactly one maximum message
+        ok &= writable(c.a1); // room for one more maximum message (the default capacity holds three and a bit)
         ok &= lib
-            .call("sys_channel_write", [c.a1, big, 1, 0, 0, 0])
+            .call("sys_channel_write", [c.a1, big, 65536, 0, 0, 0])
             .status
             == 0;
         r.expect(
