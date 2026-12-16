@@ -10,7 +10,7 @@ use abi::Handle;
 use kcore::job::JobId;
 
 /// `thread_set_sched(thread, priority, flags)` (P28): the maximum is read with the generation of the job's limits, the priority set, and the
-/// generation read again: a `job_set_sched` that moved it meanwhile may have walked the thread table before the priority was set, so it is capped
+/// generation read again: a `job_set_sched` that moved it meanwhile may have walked its subtree's threads before the priority was set, so it is capped
 /// here.
 #[inline(never)]
 pub(super) fn thread_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
@@ -94,8 +94,8 @@ fn clamp_and_cap(job: JobId, limits: kcore::job::SchedLimits) {
             })
         });
         match step {
-            kcore::job::SchedStep::Process { pid, max_prio } => {
-                cap_process(pid, max_prio);
+            kcore::job::SchedStep::Process { pid, job, .. } => {
+                cap_process(pid, job);
                 irq::window();
             }
             kcore::job::SchedStep::More => irq::window(),
@@ -104,20 +104,31 @@ fn clamp_and_cap(job: JobId, limits: kcore::job::SchedLimits) {
     }
 }
 
-/// The threads of process `pid` held to `max`: its set read 16 at a time after the last tid done (the process's `PROC` alone, let go), then each thread's base priority
-/// looked at and lowered with no lock held, a preemption point between two batches.
+/// The threads of process `pid` held to the maximum of its job `job`: its set read 16 at a time after the last tid done (the process's `PROC` alone, let go),
+/// then each thread's base priority looked at and lowered with no lock held, a preemption point between two batches. The maximum is read with the generation of the
+/// job's limits for each batch and the batch done again if the generation moved while it ran, as `cap_new_thread` does (PR1: a second `job_set_sched` that lowered the
+/// job meanwhile is not undone by this one's older figure, and a `thread_set_sched` that raised a thread after a raise is not lowered by it).
 #[inline(never)]
-fn cap_process(pid: u64, max: u8) {
+fn cap_process(pid: u64, job: JobId) {
     let mut after = 0;
     loop {
         let Some((batch, n)) = with_process(pid, |p| ksys::live_batch(p, after)) else {
             return;
         };
         let Some(got) = batch.get(..n) else { return };
-        for &tid in got {
-            if thread::priority_of(tid).is_some_and(|now| now > max) {
-                thread::set_priority(tid, max);
+        let read = || kmem::jobs().jobs().max_prio_gen(job).unwrap_or((63, 0));
+        let (mut max, mut gen) = read();
+        loop {
+            for &tid in got {
+                if thread::priority_of(tid).is_some_and(|now| now > max) {
+                    thread::set_priority(tid, max);
+                }
             }
+            let (now_max, now_gen) = read();
+            if now_gen == gen {
+                break;
+            }
+            (max, gen) = (now_max, now_gen);
         }
         match got.last() {
             Some(&t) if n == ksys::CAP_BATCH => after = t,

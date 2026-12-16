@@ -213,37 +213,42 @@ pub fn live_batch(p: &crate::Process, after: Tid) -> ([Tid; CAP_BATCH], usize) {
 }
 
 /// The whole of `job_set_sched`'s thread cap in one go (the host tests' form; the kernel's loop has a preemption point between steps and between batches): the clamp of the
-/// jobs below `job` and, for every process the same walk gives, `cap(tid, max_prio)` on each of its live threads, with `max_prio` the maximum of the process's job.
+/// jobs below `job` and, for every process the same walk gives, `cap(tid, max_prio)` on each (`budget` jobs a step: the tests run it small) of its live threads, with `max_prio` the maximum of the process's job.
 pub fn job_cap_threads(
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     job: JobId,
     limits: SchedLimits,
+    budget: usize,
     mut cap: impl FnMut(Tid, u8),
 ) {
     jobs.at(|jl| {
         let mut w = jl.walk(job);
-        while let kcore::job::SchedStep::Process { pid, max_prio } =
-            jl.sched_walk_step(&mut w, limits, usize::MAX, |_| {})
-        {
-            let mut after = 0;
-            while let Some(p) = procs.get(&pid) {
-                let (batch, n) = live_batch(p, after);
-                let Some(got) = batch.get(..n) else { break };
-                for &t in got {
-                    cap(t, max_prio);
+        loop {
+            match jl.sched_walk_step(&mut w, limits, budget, |_| {}) {
+                kcore::job::SchedStep::Process { pid, max_prio, .. } => {
+                    let mut after = 0;
+                    while let Some(p) = procs.get(&pid) {
+                        let (batch, n) = live_batch(p, after);
+                        let Some(got) = batch.get(..n) else { break };
+                        for &t in got {
+                            cap(t, max_prio);
+                        }
+                        match got.last() {
+                            Some(&t) if n == CAP_BATCH => after = t,
+                            _ => break,
+                        }
+                    }
                 }
-                match got.last() {
-                    Some(&t) if n == CAP_BATCH => after = t,
-                    _ => break,
-                }
+                kcore::job::SchedStep::More => {}
+                kcore::job::SchedStep::End => break,
             }
         }
     });
 }
 
 /// The first half of `job_set_sched` (KLIM12): the arguments and the handle checked, the job's own limits set. Returns the job and the limits, which the caller
-/// clamps the jobs below to ([`kcore::job::Jobs::clamp_below_step`]), in steps with a preemption point between them.
+/// clamps the jobs below to and caps the threads of ([`kcore::job::Jobs::sched_walk_step`]), in steps with a preemption point between them.
 pub fn job_set_sched_own(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,

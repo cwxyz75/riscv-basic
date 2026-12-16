@@ -884,7 +884,7 @@ pub struct Walk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedStep {
     /// The next process of the subtree, with the `max_prio` its job now has (read once for the process: its threads are held to it).
-    Process { pid: u64, max_prio: u8 },
+    Process { pid: u64, job: JobId, max_prio: u8 },
     /// The step's budget of jobs is used: a preemption point, then step again.
     More,
     /// The walk has ended (its use given back).
@@ -2282,7 +2282,7 @@ impl Jobs {
     }
 
     /// Set a job's own scheduling limits (PR2, checked under the job's lock against the parent's word). Lowering one lowers it in every descendant too (PR1), which
-    /// the caller does with [`Jobs::clamp_below_step`] on a [`Jobs::walk`] of the job, and then clamps the base priority of the threads in the subtree (see `is_within`).
+    /// the caller does with [`Jobs::sched_walk_step`] on a [`Jobs::walk`] of the job (the kernel), which also gives the processes whose threads are then held to the maximum (T375).
     pub fn set_sched_own(&self, id: JobId, s: SchedLimits) -> Result<(), SchedError> {
         if !self.exists(id) {
             return Err(SchedError::NoSuchJob);
@@ -2386,7 +2386,11 @@ impl Jobs {
                 Some(Ok(pid)) => {
                     w.after = pid;
                     let max_prio = self.sched(w.job).map_or(s.max_prio, |l| l.max_prio);
-                    return SchedStep::Process { pid, max_prio };
+                    return SchedStep::Process {
+                        pid,
+                        job: w.job,
+                        max_prio,
+                    };
                 }
                 Some(Err(Some(child))) => {
                     let old = core::mem::replace(&mut w.job, child);

@@ -465,9 +465,16 @@ fn the_cap_of_job_set_sched_looks_at_the_threads_of_the_subtree_only() {
         }
         pw.jobs.set_sched_own(mine, low).unwrap();
         let mut looked = Vec::new();
-        ksys::job_cap_threads(&pw.us.shared.procs, &mut pw.jobs, mine, low, |t, max| {
-            looked.push((t, max));
-        });
+        ksys::job_cap_threads(
+            &pw.us.shared.procs,
+            &mut pw.jobs,
+            mine,
+            low,
+            JOB_WALK_BUDGET,
+            |t, max| {
+                looked.push((t, max));
+            },
+        );
         assert_eq!(looked, vec![(10_000, 20)], "{others} unrelated threads");
         seen.push(looked.len());
     }
@@ -496,9 +503,16 @@ fn the_cap_clamps_a_job_first_and_reads_threads_in_batches_of_16() {
     assert!(pw.jobs.sched(below).unwrap().max_prio > 20);
     pw.jobs.set_sched_own(top, low).unwrap();
     let mut got = Vec::new();
-    ksys::job_cap_threads(&pw.us.shared.procs, &mut pw.jobs, top, low, |t, max| {
-        got.push((t, max));
-    });
+    ksys::job_cap_threads(
+        &pw.us.shared.procs,
+        &mut pw.jobs,
+        top,
+        low,
+        JOB_WALK_BUDGET,
+        |t, max| {
+            got.push((t, max));
+        },
+    );
     assert_eq!(got, (1..=40).map(|t| (t, 20)).collect::<Vec<_>>());
     assert_eq!(pw.jobs.sched(below).unwrap().max_prio, 20);
     let p = pw.us.shared.procs.get(&12).unwrap();
@@ -507,4 +521,68 @@ fn the_cap_clamps_a_job_first_and_reads_threads_in_batches_of_16() {
         .map(|&after| ksys::live_batch(p, after).1)
         .collect();
     assert_eq!(sizes, vec![16, 16, 8]);
+}
+
+/// T375: stepped by one or two jobs at a time (`More` between steps), the walk gives the same threads, each at its own job's maximum, as the walk in one step:
+/// a tree with siblings, jobs with no process, a process above a child job and a thread-less process; each job is clamped before its processes are given.
+#[test]
+fn the_cap_walk_is_the_same_in_steps_of_one_and_two_jobs() {
+    let low = SchedLimits {
+        max_prio: 20,
+        rt_budget: 0,
+        cpu_weight: 1,
+    };
+    let mut results = Vec::new();
+    for budget in [1usize, 2, usize::MAX] {
+        let mut pw = common::procs::world(200);
+        let top = pw.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let a = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+        let empty = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+        let a1 = pw.jobs.create(a, Limits::UNLIMITED).unwrap();
+        let b = pw.jobs.create(top, Limits::UNLIMITED).unwrap();
+        // (a lower maximum of its own in `b`: the cap uses each job's own)
+        pw.jobs
+            .set_sched_own(
+                b,
+                SchedLimits {
+                    max_prio: 15,
+                    ..low
+                },
+            )
+            .unwrap();
+        let _ = empty;
+        for (pid, job, tids) in [
+            (20u64, top, 3u64),
+            (21, a, 17),
+            (22, a1, 1),
+            (23, b, 2),
+            (24, b, 0),
+        ] {
+            let p = common::procs::blank(&mut pw.mm, &pw.kernel, job);
+            for t in 0..tids {
+                p.lock().live_tids.try_insert(100 * pid + t).unwrap();
+            }
+            ksys::put_process(&pw.us.shared.procs, pid, p);
+            pw.jobs.reserve_member(job).unwrap();
+            pw.jobs.add_member(job, pid);
+        }
+        pw.jobs.set_sched_own(top, low).unwrap();
+        let mut got = Vec::new();
+        ksys::job_cap_threads(
+            &pw.us.shared.procs,
+            &mut pw.jobs,
+            top,
+            low,
+            budget,
+            |t, m| got.push((t, m)),
+        );
+        got.sort();
+        results.push(got);
+    }
+    assert_eq!(results[0].len(), 3 + 17 + 1 + 2);
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+    assert!(results[0]
+        .iter()
+        .all(|&(t, m)| m == 20 || (t / 100 == 23 && m == 15)));
 }
