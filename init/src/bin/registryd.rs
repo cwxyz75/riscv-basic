@@ -21,13 +21,7 @@ use svc::{Directory, Lookup, View};
 
 /// The registry's total pool (OD84): connections (clients, views, and the published listeners' own slots are
 /// not connections) and held bytes.
-const POOL: svc::Limits = svc::Limits {
-    conns: 256,
-    held_bytes: 256 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: svc::Limits = svc::Limits::NONE;
 const HOLD_TIMEOUT: u64 = 30_000;
 /// Port keys with this bit set are listeners the registry watches (the runtime's connection keys count up
 /// from 1 and never reach it).

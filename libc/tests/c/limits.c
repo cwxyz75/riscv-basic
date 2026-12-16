@@ -33,11 +33,9 @@ static int failures;
     } while (0)
 
 #define STREAMS 2000
-/* (each `fopen` is a connection to the file server, and the account of a program started from the shell refused the 16th at once: that is the account's limit, not the C library's) */
-#define FILES 10
+#define FILES 100
 #define HANDLERS 1000
-/* (each is a child process of the shell session: 200 at once were refused by a limit of the session's job or account that this item does not own) */
-#define POPENS 15
+#define POPENS 200
 #ifdef STANDALONE
 #define KEYS 1000
 #else

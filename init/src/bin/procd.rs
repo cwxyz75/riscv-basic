@@ -37,13 +37,7 @@ use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits;
 
-const POOL: Limits = Limits {
-    conns: 128,
-    held_bytes: 256 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: Limits = Limits::NONE;
 const CTL_KEY: u64 = 1 << 63;
 /// The port key of the channel to `memd` (a back end of the loop).
 const MEMD_KEY: u64 = 1 << 63 | 1;

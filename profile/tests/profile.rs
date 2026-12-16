@@ -355,16 +355,16 @@ fn apps_limits_follow_the_quota() {
 /// What each program may make a file server hold, from the quota (QDEF2 reads it).
 #[test]
 fn program_account_follows_the_memory_quota() {
-    const N: u32 = u32::MAX;
-    let none = svc::Limits {
-        conns: N,
-        held_bytes: N,
-        inflight: N,
-        stream_bytes: N,
-        file_bytes: N,
-    };
+    let none = svc::Limits::NONE;
     assert_eq!(program_account(None), none);
     assert_eq!(program_account(Some(&quota(None, Some(8)))), none);
+    // the shell's rule gives a program exactly this (shell-core: one rule for every program), and a starter's account only lowers it
+    assert_eq!(
+        shell_core::program_limits(program_account(None), None),
+        none
+    );
+    let q = program_account(Some(&quota(Some(4), None)));
+    assert_eq!(shell_core::program_limits(q, None), q);
     let want = svc::Limits {
         held_bytes: 4 << 20,
         file_bytes: 32 << 20,
@@ -373,5 +373,8 @@ fn program_account_follows_the_memory_quota() {
     assert_eq!(program_account(Some(&quota(Some(32), None))), want);
     assert_eq!(program_account(Some(&quota(Some(32), Some(8)))), want);
     let huge = program_account(Some(&quota(Some(1 << 20), None)));
-    assert_eq!((huge.held_bytes, huge.file_bytes), (N - 1, N - 1));
+    assert_eq!(
+        (huge.held_bytes, huge.file_bytes),
+        (u32::MAX - 1, u32::MAX - 1)
+    );
 }

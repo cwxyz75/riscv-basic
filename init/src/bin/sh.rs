@@ -125,6 +125,8 @@ struct Os {
     killed: bool,
     /// The session's profile (UV5): its program grants replace `/etc/trusted`, and its identity is in every program's environment.
     session_env: Vec<(String, String)>,
+    /// The profile's quota (none without a profile or without a `quota` key): what each program's account at a file server may use.
+    quota: Option<profile::Quota>,
     /// `confine` grants, innermost last: while set, programs get exactly these (and `.`, `/dev`, `/tmp`).
     confined: Vec<Vec<(String, String)>>,
     /// The terminal is in raw mode (the shell is editing a line); programs run with it cooked.
@@ -847,6 +849,8 @@ impl Os {
             .collect();
         self.session_env = p.session_env();
         self.spawn_grant = p.spawn;
+        // (the account each program gets at the file servers follows the session's quota, QDEF2)
+        self.quota = p.quota.clone();
         true
     }
 
@@ -1120,7 +1124,10 @@ impl Os {
                         }
                         return true;
                     }
-                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
+                    svc::Begin::InFlight
+                    | svc::Begin::Quota
+                    | svc::Begin::NoMemory
+                    | svc::Begin::Lost => {
                         close_all(hs);
                         return true;
                     }
@@ -1783,7 +1790,10 @@ impl Os {
         // The program's account on the memory filesystem: made from the shell's full root, or (a program started by a program)
         // from its starter's own account, so that it is charged to it and the starter's limit holds for all that it starts.
         let mut accts = Accts {
-            limits: shell_core::program_limits(prog, parent.as_deref().map(|p| p.accts.limits)),
+            limits: shell_core::program_limits(
+                profile::program_account(self.quota.as_ref()),
+                parent.as_deref().map(|p| p.accts.limits),
+            ),
             on: true,
             ..Accts::default()
         };
@@ -3151,6 +3161,7 @@ pub fn app_main() -> i32 {
         ctl: ctl_ch.unwrap_or(u64::MAX),
         init_ch: init_ch.unwrap_or(u64::MAX),
         trusted: Vec::new(),
+        quota: None,
         registry: env.handle(Role::ServiceRegistry).map(Fs::new),
         tmp: env.handle(Role::TmpDir).map(Fs::new),
         dev: env.handle(Role::DevDir).map(Fs::new),

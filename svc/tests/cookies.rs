@@ -40,7 +40,9 @@ impl Stack {
     }
 
     fn open(&mut self) -> u64 {
-        self.conns.insert(&mut self.accounts, ROOT, ()).unwrap()
+        self.conns
+            .insert(&mut self.accounts, &mut svc::Always, ROOT, ())
+            .unwrap()
     }
 
     /// A request carrying `handles` handles arrives. Returns what was decided.

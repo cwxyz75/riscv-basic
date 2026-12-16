@@ -374,7 +374,10 @@ impl Console {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return;
                     }
-                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
+                    svc::Begin::InFlight
+                    | svc::Begin::Quota
+                    | svc::Begin::NoMemory
+                    | svc::Begin::Lost => {
                         for &h in hs {
                             sys::handle_close(h);
                         }
@@ -480,7 +483,10 @@ impl Console {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return true;
                     }
-                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
+                    svc::Begin::InFlight
+                    | svc::Begin::Quota
+                    | svc::Begin::NoMemory
+                    | svc::Begin::Lost => {
                         for &h in &handles[..nh] {
                             sys::handle_close(h);
                         }

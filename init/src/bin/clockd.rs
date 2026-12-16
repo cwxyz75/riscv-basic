@@ -100,14 +100,8 @@ impl Service for Clockd {
                 }
                 return;
             }
-            let limits = Limits {
-                conns: 4,
-                held_bytes: 4 * 1024,
-                inflight: 4,
-                stream_bytes: 0,
-                file_bytes: u32::MAX,
-            };
-            let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+            let limits = Limits::NONE;
+            let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
                 sys::handle_close(hs[0]);
                 return;
             };
@@ -203,13 +197,7 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 5;
     }
-    let pool = Limits {
-        conns: 32,
-        held_bytes: 32 * 1024,
-        inflight: 32,
-        stream_bytes: 0,
-        file_bytes: u32::MAX,
-    };
+    let pool = Limits::NONE;
     let mut d = Clockd {
         core: Core::new(
             p.a1 as u64,

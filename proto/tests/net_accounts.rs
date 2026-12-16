@@ -20,7 +20,7 @@ fn limits_for(conns: u32) -> Limits {
         conns,
         held_bytes: 64 * 1024,
         inflight: 16,
-        stream_bytes: limits::STREAM_BYTES_PER_ACCOUNT,
+        stream_bytes: u64::from(limits::STREAM_BYTES_PER_ACCOUNT),
         file_bytes: u32::MAX,
     }
 }
@@ -31,8 +31,12 @@ fn a_client_gets_thirty_two_connections_and_the_pool_holds_two_hundred_and_fifty
     let mut clients = vec![];
     for _ in 0..8 {
         clients.push(
-            a.open(svc::ROOT, limits_for(limits::CONNS_PER_ACCOUNT))
-                .unwrap(),
+            a.open(
+                &mut svc::Always,
+                svc::ROOT,
+                limits_for(limits::CONNS_PER_ACCOUNT),
+            )
+            .unwrap(),
         );
     }
     // one client alone: exactly 32, then Quota
@@ -50,7 +54,11 @@ fn a_client_gets_thirty_two_connections_and_the_pool_holds_two_hundred_and_fifty
     }
     assert_eq!(a.usage(svc::ROOT).unwrap().0, 256);
     let ninth = a
-        .open(svc::ROOT, limits_for(limits::CONNS_PER_ACCOUNT))
+        .open(
+            &mut svc::Always,
+            svc::ROOT,
+            limits_for(limits::CONNS_PER_ACCOUNT),
+        )
         .unwrap();
     assert_eq!(
         a.charge_conn(ninth),
@@ -70,8 +78,12 @@ fn random_charges_and_refunds_match_a_recount() {
         let mut a = Accounts::new(limits_for(limits::POOL_CONNS));
         let ids: Vec<_> = (0..12)
             .map(|_| {
-                a.open(svc::ROOT, limits_for(limits::CONNS_PER_ACCOUNT))
-                    .unwrap()
+                a.open(
+                    &mut svc::Always,
+                    svc::ROOT,
+                    limits_for(limits::CONNS_PER_ACCOUNT),
+                )
+                .unwrap()
             })
             .collect();
         let mut held = vec![0u32; ids.len()];
@@ -108,10 +120,10 @@ fn stream_bytes_are_charged_and_refunded_exactly_down_the_chain() {
     assert_eq!(limits::STREAM_BYTES_PER_ACCOUNT, 512 * 1024);
     assert_eq!(limits::POOL_STREAM_BYTES, 4 * 1024 * 1024);
     let mut pool = limits_for(limits::POOL_CONNS);
-    pool.stream_bytes = limits::POOL_STREAM_BYTES;
+    pool.stream_bytes = u64::from(limits::POOL_STREAM_BYTES);
     let mut a = Accounts::new(pool);
-    let c1 = a.open(svc::ROOT, limits_for(32)).unwrap();
-    let c2 = a.open(svc::ROOT, limits_for(32)).unwrap();
+    let c1 = a.open(&mut svc::Always, svc::ROOT, limits_for(32)).unwrap();
+    let c2 = a.open(&mut svc::Always, svc::ROOT, limits_for(32)).unwrap();
     let kib = 1024;
     // 16 default streams (32 KiB each) fill one account exactly
     for _ in 0..16 {
@@ -129,7 +141,7 @@ fn stream_bytes_are_charged_and_refunded_exactly_down_the_chain() {
     // the pool limit binds even when the client's own does not: 4 MiB in all
     let mut c = vec![];
     for _ in 0..8 {
-        c.push(a.open(svc::ROOT, limits_for(32)).unwrap());
+        c.push(a.open(&mut svc::Always, svc::ROOT, limits_for(32)).unwrap());
     }
     let mut charged = 512 * kib + 32 * kib;
     'fill: for &id in &c {
@@ -140,7 +152,7 @@ fn stream_bytes_are_charged_and_refunded_exactly_down_the_chain() {
             charged += 32 * kib;
         }
     }
-    assert_eq!(charged, limits::POOL_STREAM_BYTES);
+    assert_eq!(charged, u64::from(limits::POOL_STREAM_BYTES));
     assert_eq!(a.stream_usage(svc::ROOT), Ok(charged));
     // a refusal charged nothing; a refund is exact
     a.release_stream(c1, 512 * kib);
@@ -148,6 +160,9 @@ fn stream_bytes_are_charged_and_refunded_exactly_down_the_chain() {
     assert_eq!(a.stream_usage(svc::ROOT), Ok(charged - 512 * kib));
     // a child may not be given more than its parent
     let mut big = limits_for(32);
-    big.stream_bytes = limits::POOL_STREAM_BYTES + 1;
-    assert_eq!(a.open(svc::ROOT, big), Err(Refuse::Invalid));
+    big.stream_bytes = u64::from(limits::POOL_STREAM_BYTES) + 1;
+    assert_eq!(
+        a.open(&mut svc::Always, svc::ROOT, big),
+        Err(Refuse::Invalid)
+    );
 }

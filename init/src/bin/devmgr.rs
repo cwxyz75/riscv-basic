@@ -775,13 +775,7 @@ fn print_teardown_failed(bdf: Bdf, what: &str) {
 }
 
 /// The service's total pool (OD84): a supervisor and a few more.
-const POOL: svc::Limits = svc::Limits {
-    conns: 16,
-    held_bytes: 64 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: svc::Limits = svc::Limits::NONE;
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 

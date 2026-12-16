@@ -48,13 +48,7 @@ const MAX_PAGERS_PER_SCOPE: usize = 4;
 /// The exit code a job ended by `memd` is given.
 const OOM_EXIT: i32 = -137;
 
-const POOL: Limits = Limits {
-    conns: 1024,
-    held_bytes: 1536 * 1024,
-    inflight: 1024,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: Limits = Limits::NONE;
 
 #[derive(Clone, Copy)]
 enum Class {
@@ -394,10 +388,10 @@ impl Memd {
             conns: 1,
             held_bytes: 2048,
             inflight: 2,
-            stream_bytes: 0,
+            stream_bytes: u64::MAX,
             file_bytes: u32::MAX,
         };
-        let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+        let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
             sys::handle_close(hs[0]);
             return;
         };

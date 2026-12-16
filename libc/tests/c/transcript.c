@@ -775,6 +775,8 @@ int pts_test(int argc, char **argv);
 #define RUN_PTS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pts") == 0)
 int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
+int edquot_test(void);
+#define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int memlimit_test(void);
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
 int names_test(void);
@@ -824,6 +826,8 @@ static int pts_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PTS(argc, argv) 0
 static int posix2_test(void) { return 0; }
 #define RUN_POSIX2(argc, argv) 0
+static int edquot_test(void) { return 0; }
+#define RUN_EDQUOT(argc, argv) 0
 static int memlimit_test(void) { return 0; }
 #define RUN_MEMLIMIT(argc, argv) 0
 static int names_test(void) { return 0; }
@@ -915,6 +919,7 @@ int main(int argc, char **argv) {
     if (RUN_MMAP(argc, argv)) return mmap_test(argc, argv);
     if (RUN_PTS(argc, argv)) return pts_test(argc, argv);
     if (RUN_POSIX2(argc, argv)) return posix2_test();
+    if (RUN_EDQUOT(argc, argv)) return edquot_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);

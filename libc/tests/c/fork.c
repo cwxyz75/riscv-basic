@@ -286,8 +286,8 @@ static int threadbomb(void) {
 }
 
 /* `ctest spawnmany N SECS` (QDEF1): start up to N copies of `busybox sleep SECS` with `posix_spawn`, say `spawned K`, and wait for the K that started: many live
- * descendants of one program, which the shell serves without a cap of its own and without slowing down. A spawn that is refused (the file servers' account of
- * 16 connections is the parent's: R-SPEC, QDEF2) stops the starting and not the program: the ones that started are kept, as a program would keep them. */
+ * descendants of one program, which the shell serves without a cap of its own and without slowing down. A spawn that is refused (a session's quota)
+ * stops the starting and not the program: the ones that started are kept, as a program would keep them. */
 int spawnmany_test(int argc, char **argv) {
     int n = argc > 2 ? atoi(argv[2]) : 100;
     const char *secs = argc > 3 ? argv[3] : "30";

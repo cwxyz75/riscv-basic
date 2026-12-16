@@ -19,12 +19,16 @@ pub mod cookies;
 pub mod directory;
 pub mod ids;
 pub mod pipeline;
+pub mod room;
 
-pub use accounts::{AccountId, Accounts, Limits, DEFAULT_LIMITS, ROOT};
-pub use conns::{ConnTable, Held};
+pub use accounts::{
+    AccountId, Accounts, Limits, Subtree, ACCOUNT_BYTES, DEFAULT_LIMITS, MAX_ACCOUNT_DEPTH, ROOT,
+};
+pub use conns::{conn_bytes, ConnTable, Held};
 pub use cookies::{CookieBegin, CookieTable};
 pub use directory::{Directory, Lookup, View};
 pub use ids::{Begin, IdTable, Standalone};
+pub use room::{Always, Budget, Room};
 
 /// Why the runtime refused something. Never a client's fault to retry blindly: it is a policy answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,4 +41,6 @@ pub enum Refuse {
     NoSuchConn,
     /// The request itself is malformed for the operation (for example a child limit above its parent's).
     Invalid,
+    /// The server's heap cannot grow by what the new state costs (`Room`): nothing was changed, and the client gets `NO_MEMORY`.
+    NoMemory,
 }

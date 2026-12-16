@@ -8,6 +8,7 @@
 //! connection's account** as held bytes ([`ENTRY_BYTES`] and the reply's length), all or nothing along the chain of accounts, and
 //! released when the entry goes. Pure: no I/O; the runtime and the servers outside it call it.
 
+use crate::room::Room;
 use crate::{AccountId, Accounts, Refuse};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -51,6 +52,8 @@ pub enum Begin {
     InFlight,
     /// The account has no room for the entry: refuse the request (`QUOTA`) **without acting**.
     Quota,
+    /// The server's heap cannot grow by the entry (`Room`): refuse the request (`NO_MEMORY`) **without acting**.
+    NoMemory,
     /// A retry of a request whose large reply could not be kept: the first outcome is unknown to the table (the runtime ends the
     /// connection rather than act twice or answer wrongly).
     Lost,
@@ -99,6 +102,7 @@ impl IdTable {
     pub fn begin(
         &mut self,
         accounts: &mut Accounts,
+        room: &mut dyn Room,
         account: AccountId,
         id: u32,
         fp: u64,
@@ -108,11 +112,29 @@ impl IdTable {
             let e = &self.entries[i];
             if retry && e.fp == fp {
                 return match &e.state {
-                    State::Done(bytes) => Begin::Replay(bytes.clone()),
+                    State::Done(bytes) => {
+                        // (a copy that cannot fail the server: no memory is `NoMemory`, and the retry is refused unacted)
+                        let mut copy = Vec::new();
+                        if copy.try_reserve_exact(bytes.len()).is_err() {
+                            return Begin::NoMemory;
+                        }
+                        copy.extend_from_slice(bytes);
+                        Begin::Replay(copy)
+                    }
                     State::Pending => Begin::InFlight,
                     State::Lost => Begin::Lost,
                 };
             }
+        }
+        // the table's own storage, asked of the heap before anything changes: a refusal changes nothing (a full table grows no more)
+        if self.entries.len() < MAX_IDS
+            && self.entries.len() == self.entries.capacity()
+            && (!room.room(MAX_IDS * core::mem::size_of::<Entry>())
+                || self.entries.try_reserve(1).is_err())
+        {
+            return Begin::NoMemory;
+        }
+        if let Some(i) = self.position(id) {
             // a different request that reuses the id: the old outcome is no longer the one this id names
             self.drop_entry(accounts, account, i);
         }
@@ -242,8 +264,14 @@ impl Standalone {
 
     /// See [`IdTable::begin`].
     pub fn begin(&mut self, id: u32, fp: u64, retry: bool) -> Begin {
-        self.table
-            .begin(&mut self.accounts, crate::ROOT, id, fp, retry)
+        self.table.begin(
+            &mut self.accounts,
+            &mut crate::Always,
+            crate::ROOT,
+            id,
+            fp,
+            retry,
+        )
     }
 
     /// See [`IdTable::record`].

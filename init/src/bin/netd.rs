@@ -1115,7 +1115,12 @@ impl Netd {
                 let (snd, rcv) = clamp_bufs(snd_buf, rcv_buf);
                 let bytes = (snd + rcv) as u32;
                 self.gates_dirty = true;
-                if self.core.accounts().charge_stream(account, bytes).is_err() {
+                if self
+                    .core
+                    .accounts()
+                    .charge_stream(account, u64::from(bytes))
+                    .is_err()
+                {
                     self.forget_socket(sock);
                     return fail(self, pn::status::QUOTA);
                 }
@@ -1137,7 +1142,9 @@ impl Netd {
                         }
                     }
                     Err(e) => {
-                        self.core.accounts().release_stream(account, bytes);
+                        self.core
+                            .accounts()
+                            .release_stream(account, u64::from(bytes));
                         self.forget_socket(sock);
                         fail(self, status_of_connect_error(e));
                     }
@@ -1325,9 +1332,8 @@ impl Netd {
         let list: Vec<(u32, u64)> = self.accepts.iter().map(|(&c, &k)| (c, k)).collect();
         self.conn_work += list.len() as u64;
         let head = |d: &mut Netd, a: AccountId| -> u64 {
-            let acc = d.core.accounts();
-            let lim = acc.limits(a).map_or(0, |l| u64::from(l.stream_bytes));
-            lim.saturating_sub(u64::from(acc.stream_usage(a).unwrap_or(u32::MAX)))
+            // (the least room along the account's walk: its own and its limiting ancestors')
+            d.core.accounts().stream_left(a)
         };
         let mut pool = head(self, svc::ROOT);
         let mut used: BTreeMap<AccountId, u64> = BTreeMap::new();
@@ -1495,7 +1501,7 @@ impl Netd {
                         _ => None,
                     });
                 match account {
-                    Some(a) if self.core.accounts().charge_stream(a, bytes as u32).is_ok() => {
+                    Some(a) if self.core.accounts().charge_stream(a, bytes as u64).is_ok() => {
                         self.charged.insert(conn, (a, bytes as u32));
                     }
                     // no room after all (another stream took it first): reset it; the accept goes back to its listener
@@ -1525,7 +1531,9 @@ impl Netd {
                 }
                 self.streams.remove(&conn);
                 if let Some((account, bytes)) = self.charged.remove(&conn) {
-                    self.core.accounts().release_stream(account, bytes);
+                    self.core
+                        .accounts()
+                        .release_stream(account, u64::from(bytes));
                     // (the account may have been waiting only for this: close it if nothing else holds it)
                     let _ = self.core.accounts().close(account);
                 }
@@ -1948,10 +1956,10 @@ impl Service for Netd {
                     conns: pn::limits::CONNS_PER_ACCOUNT,
                     held_bytes: 64 * 1024,
                     inflight: 16,
-                    stream_bytes: pn::limits::STREAM_BYTES_PER_ACCOUNT,
+                    stream_bytes: u64::from(pn::limits::STREAM_BYTES_PER_ACCOUNT),
                     file_bytes: u32::MAX,
                 };
-                let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+                let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
                     sys::handle_close(hs[0]);
                     return;
                 };
@@ -2074,7 +2082,7 @@ pub fn app_main() -> i32 {
         conns: pn::limits::POOL_CONNS,
         held_bytes: 256 * 1024,
         inflight: 64,
-        stream_bytes: pn::limits::POOL_STREAM_BYTES,
+        stream_bytes: u64::from(pn::limits::POOL_STREAM_BYTES),
         file_bytes: u32::MAX,
     };
     let mut d = Netd {
