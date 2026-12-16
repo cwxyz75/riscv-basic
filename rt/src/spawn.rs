@@ -253,7 +253,7 @@ fn spawn_src_exact<S: Source + ?Sized>(
         return early(handles, sys_err(p.status));
     }
     let proc = p.a1 as u64;
-    label_process(proc, startup, handles.len());
+    label_process(proc, startup, handles);
     let mut moved = false;
     let result = build_and_start(proc, &parsed, image, startup, handles, job, &mut moved);
     match result {
@@ -284,14 +284,37 @@ fn spawn_src_exact<S: Source + ?Sized>(
 
 /// Give the new process (the full handle, before it is narrowed) a display name from the program's name in the startup message: the last path component
 /// of `args[0]`. **A label only (NM1)**: a dump or `ps` prints it; nothing looks a process up by it. Errors are ignored (an unnamed process is valid).
-fn label_process(proc: u64, startup: &[u8], handles: usize) {
-    // (a message whose strings are in a VMO has no name to give: the label is for display only)
-    let Ok(st) = proto::startup::Startup::decode(startup, handles) else {
+fn label_process(proc: u64, startup: &[u8], handles: &[u64]) {
+    let Ok(head) = proto::startup::Startup::decode_head(startup, handles.len()) else {
         return;
     };
-    let Some(arg0) = st.args.first() else {
+    // (the first string is all that is wanted: inline it follows the head, and in a VMO it is at its start, one read of a length word and the name's
+    // first 255 bytes, from a VMO that is plain committed memory: the label is display only and nothing waits for it)
+    let mut name = [0u8; 4 + 255];
+    let first: &[u8] = match head.strings_handle {
+        None => startup.get(head.head_len..).unwrap_or(&[]),
+        Some(at) => {
+            let Some(&h) = handles.get(at as usize) else {
+                return;
+            };
+            let want = head.strings_len.min(name.len());
+            if want < 4 || !crate::startup::plain_committed_vmo(h, want) {
+                return;
+            }
+            if sys::vmo_read_all(h, 0, &mut name[..want]) != 0 {
+                return;
+            }
+            &name[..want]
+        }
+    };
+    if head.argc == 0 || first.len() < 4 {
+        return;
+    }
+    let n = u32::from_le_bytes([first[0], first[1], first[2], first[3]]) as usize;
+    let Some(arg0) = first.get(4..4 + n.min(first.len() - 4)) else {
         return;
     };
+    // (a name cut short by the 255 bytes read is a label of its tail: the last component of what was read)
     let base = arg0.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     if let Ok(s) = core::str::from_utf8(base) {
         let _ = crate::name::set_fitted(proc, s);

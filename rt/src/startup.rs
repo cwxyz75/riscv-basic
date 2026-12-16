@@ -16,6 +16,8 @@ pub struct Env {
     pub startup: Startup,
     /// The handles that arrived with the message; the startup message's indices refer here.
     pub handles: Vec<u64>,
+    /// The value the strings' VMO's handle had (LLIM3), closed once read: a test asks the kernel whether it still stands.
+    pub strings_closed: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,11 +56,32 @@ impl Env {
     }
 }
 
+/// Is `h` a VMO a read of `len` bytes cannot wait on (LLIM3): an INSPECT handle of a VMO of at least `len` bytes whose own pages that long are all
+/// committed (a frame each now), so `vmo_read` finds every page and asks no pager. A pager's VMO that nobody has supplied, a RESERVE one nothing was
+/// committed in, and a child (its pages are its ancestor's) are refused: a refusal is a plain failure, a server never waits on its client (the shell
+/// reads a request's strings with its own thread). A pager that supplies the pages first and takes them back is the one case left, a drop the
+/// reclaimer makes of a clean page: the read then waits for the pager as any read of a pager's VMO does, and ends when the pager answers or dies.
+pub fn plain_committed_vmo(h: u64, len: usize) -> bool {
+    let Ok(b) = sys::handle_basic(h) else {
+        return false;
+    };
+    if b.kind != abi::info::kind::VMO
+        || !Rights(b.rights as u32).contains(Rights::INSPECT.union(Rights::READ))
+    {
+        return false;
+    }
+    let Ok(v) = sys::vmo_record(h) else {
+        return false;
+    };
+    let pages = (len as u64).div_ceil(4096);
+    v.size >= len as u64 && v.committed_pages >= pages
+}
+
 /// Read the strings of a split startup message from the VMO at handle `at` (LLIM3): check it is a VMO, copy exactly `len` bytes (one copy: a sender that
 /// keeps a writable handle can change only what its own child reads, and the child validates its copy), close the handle and put 0 in its slot.
 fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<Vec<u8>, StartupError> {
     let h = handles[at];
-    let is_vmo = sys::handle_basic(h).is_ok_and(|b| b.kind == abi::info::kind::VMO);
+    let is_vmo = plain_committed_vmo(h, len);
     let mut block: Vec<u8> = Vec::new();
     if !is_vmo || block.try_reserve_exact(len).is_err() {
         return Err(StartupError::BadIndex);
@@ -90,11 +113,13 @@ pub fn read() -> Result<Env, EnvError> {
         if r.status == 0 {
             let (nb, nh) = (r.a1, r.a2);
             let mut hs: Vec<u64> = handles[..nh].to_vec();
+            let mut strings_closed = None;
             let decoded = Startup::decode_head(&bytes[..nb], nh).and_then(|head: Head| match head
                 .strings_handle
             {
                 None => head.with_strings(&bytes[head.head_len..nb]),
                 Some(at) => {
+                    strings_closed = hs.get(at as usize).copied();
                     let block = take_block(&mut hs, at as usize, head.strings_len)?;
                     head.with_strings(&block)
                 }
@@ -104,6 +129,7 @@ pub fn read() -> Result<Env, EnvError> {
                     let env = Env {
                         startup,
                         handles: hs,
+                        strings_closed,
                     };
                     // (HD4: a program started with a debug resource prints with it)
                     if let Some(h) = env.handle(Role::Debug) {
@@ -167,7 +193,8 @@ pub fn pack(startup: &Startup, handles: Vec<u64>, job: u64) -> Result<(Vec<u8>, 
                 sys::handle_close(vmo);
                 return Err(w);
             }
-            let d = sys::handle_duplicate(vmo, Rights::READ.0 | Rights::TRANSFER.0);
+            let d =
+                sys::handle_duplicate(vmo, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0);
             sys::handle_close(vmo);
             if d.status != 0 {
                 return Err(d.status);

@@ -482,7 +482,9 @@ fn strings_vmo(strings: &[u8]) -> Result<u64, c_int> {
     }
     let vmo = v.a1 as u64;
     let w = sys::vmo_write_all(vmo, 0, strings);
-    let d = (w == 0).then(|| sys::handle_duplicate(vmo, Rights::READ.0 | Rights::TRANSFER.0));
+    let d = (w == 0).then(|| {
+        sys::handle_duplicate(vmo, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0)
+    });
     sys::handle_close(vmo);
     match d {
         Some(d) if d.status == 0 => Ok(d.a1 as u64),
@@ -517,6 +519,10 @@ fn start(
         .chain(env.iter().filter(|v| !is_limits(v)))
         .chain(limits.iter())
         .map(|v| v.as_slice());
+    // (PATH_MAX is 4096 with the NUL: a longer path is ENAMETOOLONG, as `execve` answers on Linux, before E2BIG)
+    if prog.len() >= 4096 {
+        return Err(36);
+    }
     if prog.len() >= proto::startup::ARG_STRLEN_MAX
         || counted
             .clone()

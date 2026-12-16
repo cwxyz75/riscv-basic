@@ -406,9 +406,7 @@ fn close_all(hs: &[u64]) {
 /// closes it). `None` if it is not a VMO, is shorter than `len`, or cannot be held. `len` is at most `proto::startup::BLOCK_MAX` (the request's decoder
 /// refuses more).
 fn read_strings_vmo(h: u64, len: usize) -> Option<Vec<u8>> {
-    if len > proto::startup::BLOCK_MAX
-        || !sys::handle_basic(h).is_ok_and(|b| b.kind == rt::abi::info::kind::VMO)
-    {
+    if len > proto::startup::BLOCK_MAX || !rt::startup::plain_committed_vmo(h, len) {
         return None;
     }
     let mut block: Vec<u8> = Vec::new();
@@ -1107,15 +1105,11 @@ impl Os {
                 }
                 match head.with_strings(&block) {
                     Ok(r) => r,
-                    Err(proto::spawn::SpawnError::TooBig) => {
+                    Err(e) => {
                         close_all(hs);
-                        reply(proto::file::status::ARG_TOO_BIG, 0, None);
-                        return true;
-                    }
-                    Err(_) => {
-                        close_all(hs);
-                        reply(proto::file::status::BAD_REQUEST, 0, None);
-                        return false;
+                        let (st, keep) = e.refusal();
+                        reply(st, 0, None);
+                        return keep;
                     }
                 }
             }
@@ -1216,9 +1210,9 @@ impl Os {
                 return true;
             }
             // (the arguments are over Linux's ARG_MAX or a string over MAX_ARG_STRLEN: the requester's `E2BIG`; the channel is fine)
-            Err(proto::spawn::SpawnError::TooBig) => {
+            Err(e) if e.refusal().1 => {
                 close_all(hs);
-                reply(proto::file::status::ARG_TOO_BIG, 0, None);
+                reply(e.refusal().0, 0, None);
                 return true;
             }
             Err(_) => {

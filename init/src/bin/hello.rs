@@ -52,10 +52,11 @@ pub fn app_main() -> i32 {
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"args")
         && env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"child")
     {
-        // (the strings' VMO was read and its handle closed by `rt::startup::read`: a VMO among the handles is one left open)
-        if env.handles.iter().any(|&h| {
-            h != 0 && rt::sys::handle_basic(h).is_ok_and(|b| b.kind == rt::abi::info::kind::VMO)
-        }) {
+        // (the strings' VMO was read and its handle closed: the value it had is no handle now. Nothing was made since that could have taken the value again)
+        if env
+            .strings_closed
+            .is_some_and(|h| rt::sys::handle_basic(h).is_ok())
+        {
             return 90;
         }
         let ours = |e: &[u8]| {

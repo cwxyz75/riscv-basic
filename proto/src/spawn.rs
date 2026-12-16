@@ -125,6 +125,17 @@ fn check_args<'a>(
     Ok(())
 }
 
+impl SpawnError {
+    /// What the shell answers a refused request with, and whether it keeps the connection: over the arguments' bounds (`TooBig`) it is
+    /// `file::status::ARG_TOO_BIG` (the requester's `E2BIG`) and the channel is fine; any other fault is `BAD_REQUEST` and the channel ends.
+    pub fn refusal(&self) -> (i32, bool) {
+        match self {
+            SpawnError::TooBig => (crate::file::status::ARG_TOO_BIG, true),
+            _ => (crate::file::status::BAD_REQUEST, false),
+        }
+    }
+}
+
 pub fn encode(
     txid: u32,
     prog: &[u8],
@@ -160,7 +171,8 @@ pub fn encode(
         dst.extend_from_slice(s);
     }
     if in_vmo {
-        if strings_len > startup::BLOCK_MAX {
+        // (the head is always inline: a program's name of 131,071 bytes with it can be over a message)
+        if strings_len > startup::BLOCK_MAX || out.len() > MAX_BYTES {
             return Err(SpawnError::TooBig);
         }
         return Ok(Encoded::Split { head: out, strings });

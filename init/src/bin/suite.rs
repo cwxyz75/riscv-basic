@@ -49567,6 +49567,107 @@ fn a_c_program_passes_linux_sized_arguments() -> Outcome {
     )
 }
 
+/// LLIM3: the strings VMO of a startup message or a spawn request is plain committed memory, and a server that reads it never waits on its sender. A VMO
+/// the sender wrote whole is taken; the same without INSPECT, one that is too small, a RESERVE one nothing was committed in and a pager's that nobody supplied
+/// are refused (the last would hold the reader until the pager answered). The launcher then takes a split startup (4,000 arguments: its strings are over the
+/// inline limit) and the program is given every argument and closes the VMO it came in (`hello`'s `args child` says what it was given and whether the handle
+/// still stands); the same request with a pager's VMO in its place is BAD_REQUEST, and nothing is started.
+fn a_strings_vmo_is_plain_memory_and_the_launcher_takes_it() -> Outcome {
+    let all = Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0;
+    let v = ok(sys::vmo_create_bytes(8192, 0, 0), "a VMO")?.a1 as u64;
+    ensure_eq!(sys::vmo_write_all(v, 0, &[7u8; 8192]), 0, "written whole");
+    let d = ok(sys::handle_duplicate(v, all), "the dup the senders make")?.a1 as u64;
+    ensure!(
+        rt::startup::plain_committed_vmo(d, 8192),
+        "a VMO written whole is plain"
+    );
+    ensure!(
+        rt::startup::plain_committed_vmo(d, 5000),
+        "and a part of it"
+    );
+    ensure!(
+        !rt::startup::plain_committed_vmo(d, 8193),
+        "a length past its size is refused"
+    );
+    let blind = ok(
+        sys::handle_duplicate(v, Rights::READ.0 | Rights::TRANSFER.0),
+        "a dup without INSPECT",
+    )?
+    .a1 as u64;
+    ensure!(
+        !rt::startup::plain_committed_vmo(blind, 8192),
+        "a handle that cannot be inspected is refused"
+    );
+    let r = ok(
+        sys::vmo_create_bytes(8192, 0, rt::abi::vmo_flags::RESERVE),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    ensure!(
+        !rt::startup::plain_committed_vmo(r, 8192),
+        "a VMO nothing was committed in is refused"
+    );
+    let pg = ok(sys::pager_create(), "a pager")?;
+    let pv = ok(
+        sys::pager_create_vmo(pg.a1 as u64, 1, 8192, 0),
+        "a pager's VMO",
+    )?
+    .a1 as u64;
+    ensure!(
+        !rt::startup::plain_committed_vmo(pv, 8192),
+        "a pager's VMO that nobody supplied is refused"
+    );
+    // the launcher: a split startup
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let mut args: Vec<Vec<u8>> = vec![
+        b"hello".to_vec(),
+        b"args".to_vec(),
+        b"child".to_vec(),
+        b"t".to_vec(),
+    ];
+    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
+    let st = Startup {
+        args,
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        ..Startup::default()
+    };
+    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
+    let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(hs.len(), 3, "the strings are the third handle");
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
+    ensure_eq!(status, 0, "the launcher started it");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    sys::handle_close(in_w);
+    let out = read_to_end(out_r)?;
+    ensure!(
+        out.starts_with(b"t: argc 4004, envc 0, bytes 40010, fnv "),
+        "what the program was given"
+    );
+    wait_ended(proc, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(proc).a1 as i64,
+        0,
+        "it saw no strings handle left open"
+    );
+    sys::handle_close(proc);
+    // the same with a pager's VMO in the strings' place
+    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
+    let (bytes, mut hs) =
+        rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    sys::handle_close(hs[2]);
+    hs[2] = pv;
+    let (status, proc) = ask_launcher(ch, bi, 2, off, len, &bytes, &hs)?;
+    ensure_eq!(status, proto::file::status::BAD_REQUEST, "a pager's VMO");
+    ensure!(proc.is_none(), "nothing was started");
+    sys::handle_close(in_w);
+    sys::handle_close(out_r);
+    for h in [v, d, blind, r, pg.a1 as u64] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// EPL2: `ctest fdkinds` (`libc/tests/c/fdkinds.c`): `eventfd`, `timerfd` and `signalfd`, each alone and in an epoll set. Its
 /// transcript is a Linux host's (`fdkinds.expected`); its `fork` children's `kill` of it comes back on its signal channel.
 fn a_c_program_uses_eventfd_timerfd_and_signalfd() -> Outcome {
@@ -57290,6 +57391,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_passes_linux_sized_arguments",
             a_c_program_passes_linux_sized_arguments,
+        ),
+        (
+            "a_strings_vmo_is_plain_memory_and_the_launcher_takes_it",
+            a_strings_vmo_is_plain_memory_and_the_launcher_takes_it,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",

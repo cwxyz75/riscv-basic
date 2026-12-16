@@ -1744,7 +1744,7 @@ extern "C" {
 
 /// The process's environment: one growable array, NUL-terminated (`v.last()` is null), owned by this library (LLIM3, OD408). `run_main` builds it from the
 /// startup message's environment and points `environ` at it; `setenv`, `putenv`, `unsetenv` and `clearenv` edit it in place, so a call costs the time of its
-/// scan and leaks no array. **Strings** a call makes stay leaked (a `getenv` result stays valid: glibc's choice); arrays are never leaked.
+/// scan and leaks no array. **Strings** a call makes stay leaked (a `getenv` result stays valid: glibc's choice); an array is never leaked by a call, but for the one a program's own assignment to `environ` replaced (it may still hold that pointer).
 struct EnvArray {
     v: alloc::vec::Vec<*mut c_char>,
 }
@@ -1794,7 +1794,9 @@ impl EnvArray {
             return false;
         }
         fresh.push(core::ptr::null_mut());
-        self.v = fresh;
+        // (the array `environ` pointed to before is kept, not freed: a program that saved that pointer and puts it back must find it whole. It is the
+        // library's own first array or one this call made, and each swap of `environ` by the program costs one such array, as in glibc)
+        core::mem::forget(core::mem::replace(&mut self.v, fresh));
         true
     }
 
