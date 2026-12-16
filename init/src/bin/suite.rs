@@ -25919,8 +25919,8 @@ extern "C" fn worker_read_one_later(arg: usize) -> ! {
     sys::thread_exit(r.status as i32)
 }
 
-/// OF3 (W-SPEC 3, OD266 D3, OD269, KLIM6): a channel end is WRITABLE while its peer's queue has room for a message of the maximum size (65,536 bytes, and
-/// its overhead: the cost the receiving job is charged), so a write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message
+/// OF3 (W-SPEC 3, OD266 D3, OD269, KLIM6): a channel end is WRITABLE while its peer's queue has room for `CHANNEL_CAPACITY_MIN` of cost (a maximum
+/// message with 253 handles: 65,536 bytes, 253 handles at 24 bytes and the overhead; the cost the receiving job is charged), so a write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message
 /// still goes in and the signal is down; reading makes it rise, and a thread waiting for WRITABLE is woken. The queue's size is its capacity, which
 /// `channel_set_capacity` sets, never below one maximum message with its handles (KLIM14), so an empty queue is always WRITABLE.
 fn a_writable_channel_takes_a_maximum_message() -> Outcome {
@@ -26046,6 +26046,32 @@ fn a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity()
         "the least capacity"
     );
     let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
+    // (room of 70,000 is between a maximum message without handles, 66,184, and the least capacity: not WRITABLE, since a write with 253 handles would not fit)
+    let held = (least - 70_000 - overhead) as usize;
+    ensure_eq!(
+        st(sys::channel_write(
+            a,
+            data.as_ptr(),
+            held,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a message that leaves 70,000 of room"
+    );
+    ensure!(!writable(), "70,000 of room is not room for the least");
+    let mut small = alloc::vec![0u8; MAX_MSG_BYTES];
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            small.as_mut_ptr(),
+            small.len(),
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read it"
+    );
     // (a message over the ABI's size is still TOO_BIG: the limit is the message's, not the queue's)
     let over = alloc::vec![0u8; MAX_MSG_BYTES + 1];
     ensure_eq!(

@@ -323,6 +323,11 @@ fn the_minimum_capacity_is_derived() {
     assert_eq!(HANDLE_COST, std::mem::size_of::<kcore::handle::Entry>());
     assert_eq!(HANDLE_COST, 24);
     assert_eq!(
+        MSG_OVERHEAD, 648,
+        "the overhead the ticket's figure is built on"
+    );
+    assert_eq!(CHANNEL_CAPACITY_MIN, 72_256);
+    assert_eq!(
         CHANNEL_CAPACITY_MIN,
         65_536 + 253 * 24 + MSG_OVERHEAD,
         "72,256 with a 648-byte overhead"

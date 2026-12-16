@@ -469,7 +469,7 @@ fn channels(lib: &Lib, r: &mut Report) {
     r.expect(
         lib,
         low.status == Status::InvalidArgs.code(),
-        "a capacity below a message's overhead is INVALID_ARGS",
+        "a capacity below one maximum message is INVALID_ARGS",
     );
     let bad = lib.call(
         "sys_channel_set_capacity",
