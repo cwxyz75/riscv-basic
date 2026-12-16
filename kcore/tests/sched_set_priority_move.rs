@@ -97,6 +97,9 @@ fn a_priority_set_on_a_thread_that_moves_between_harts_is_never_refused() {
     for m in movers {
         m.join().unwrap();
     }
-    eprintln!("pulls {}", s.pulls());
+    assert!(
+        s.pulls() > 0,
+        "no thread moved between the harts: the test shows nothing"
+    );
     assert_eq!(refused, 0, "set_priority_on refused a thread that exists");
 }

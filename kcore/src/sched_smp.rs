@@ -1863,8 +1863,16 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// the table is the implementor's to remove: the kernel does it under the shard's lock, with this call inside it (`Tt` before `RQ`, TTB1), so a lookup
     /// that finds the entry before it goes finds no record and answers that the thread is gone.
     pub fn reap_record(&self, tid: Tid) -> Result<(), Error> {
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.lq(home).reap(tid)
+        // (an exited record moves off a hart that is going offline: looked for again when it moved meanwhile, as in `set_priority_on`)
+        loop {
+            let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+            let mut q = self.lq(home);
+            if q.record(tid).is_some_and(|r| r.home.get() == home) {
+                return q.reap(tid);
+            }
+            drop(q);
+            self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        }
     }
 
     /// Change a thread's base priority; its hart is marked (or, if it is the caller's, looks at once).
