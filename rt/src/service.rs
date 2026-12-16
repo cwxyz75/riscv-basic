@@ -50,11 +50,26 @@ impl Room for HeapRoom {
     }
 
     fn room_blocks(&mut self, size: usize, count: usize) -> bool {
-        use alloc::alloc::{alloc, dealloc, Layout};
-        let Ok(layout) = Layout::from_size_align(size.max(1), 16) else {
+        let Ok(layout) = alloc::alloc::Layout::from_size_align(size.max(1), 16) else {
             return false;
         };
-        let count = count.min(PROBE_PIECES);
+        // (more than a batch is probed in batches: each is held at once, and the batches one after another)
+        let mut left = count;
+        while left > 0 {
+            let n = left.min(PROBE_PIECES);
+            if !Self::hold_and_free(layout, n) {
+                return false;
+            }
+            left -= n;
+        }
+        true
+    }
+}
+
+impl HeapRoom {
+    /// `count` (at most [`PROBE_PIECES`]) blocks of `layout` held at once, then freed: did the heap give them all?
+    fn hold_and_free(layout: alloc::alloc::Layout, count: usize) -> bool {
+        use alloc::alloc::{alloc, dealloc};
         let mut held = [core::ptr::null_mut::<u8>(); PROBE_PIECES];
         let mut got = 0;
         // SAFETY: the layout has a non-zero size; each block is freed with that layout, once, and none is read or written.

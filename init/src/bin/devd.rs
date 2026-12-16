@@ -199,6 +199,13 @@ impl Devd {
                     self.answer_read(fill.key, fill.txid, fill.charge, 0, &fill.bytes);
                 }
             }
+            Some((_, proto::random::status::NO_MEMORY, _)) => self.answer_read(
+                fill.key,
+                fill.txid,
+                fill.charge,
+                rt::abi::status::Status::NoMemory.code(),
+                &[],
+            ),
             _ => self.answer_read(fill.key, fill.txid, fill.charge, status::IO_ERROR, &[]),
         }
     }

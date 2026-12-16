@@ -693,6 +693,20 @@ pub fn encode_notice(level: Level) -> Vec<u8> {
     encode_reply(0, status::OK, &[level as u8])
 }
 
+/// [`encode_notice`] without an abort: `None` if the reservation is refused (a notice is advisory: the pager is asked at the next pass).
+pub fn try_encode_notice(level: Level, reserve: crate::Reserve<'_>) -> Option<Vec<u8>> {
+    let t = 0u32.to_le_bytes();
+    crate::build(
+        &[
+            &t,
+            &status::OK.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &[level as u8],
+        ],
+        reserve,
+    )
+}
+
 /// The level a notice asks a trim for (none for a reply that answers a request).
 pub fn notice_level(r: &Reply<'_>) -> Option<Level> {
     if r.txid != 0 || r.status != status::OK || r.payload.len() != 1 {

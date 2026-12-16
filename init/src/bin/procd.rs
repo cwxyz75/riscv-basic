@@ -492,11 +492,24 @@ impl Service for Procd {
         // take what the shell has told us first: a program may ask before the port reported the shell's message
         self.control();
         // (these requests carry no handle: one that does is refused at once)
-        if handles.is_empty() && self.reads_meminfo(key, msg) && self.ask_memd() {
-            self.core.park(key);
-            // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
-            self.memd_waiters.insert(key, msg.to_vec());
-            return;
+        if handles.is_empty() && self.reads_meminfo(key, msg) {
+            // (the copy of the request and a node of the map are asked for before the request is parked; a heap without them answers it now,
+            // as it does when memd is not there)
+            let copy = service::try_copy(msg).filter(|_| {
+                svc::tree_ask(
+                    &mut service::HeapRoom,
+                    8 + core::mem::size_of::<Vec<u8>>(),
+                    self.memd_waiters.len(),
+                )
+            });
+            if let Some(copy) = copy {
+                if self.ask_memd() {
+                    self.core.park(key);
+                    // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
+                    self.memd_waiters.insert(key, copy);
+                    return;
+                }
+            }
         }
         self.answer(key, msg, handles.first().copied());
     }

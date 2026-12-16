@@ -101,6 +101,9 @@ impl Random {
                         break;
                     }
                     pr::status::NOT_SEEDED => return Err(RandomError::NotSeeded),
+                    pr::status::NO_MEMORY => {
+                        return Err(RandomError::Sys(Status::NoMemory.code()));
+                    }
                     _ => return Err(RandomError::Garbled),
                 }
             }

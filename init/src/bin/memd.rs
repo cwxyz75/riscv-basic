@@ -190,7 +190,10 @@ impl Memd {
             at = Some(k);
             // (flushed here: inside a request a reply is kept back, and what was counted as sent must be what went; a write that failed closed the
             // connection)
-            let sent_to = self.core.send(k, pm::encode_notice(level), None);
+            let Some(notice) = pm::try_encode_notice(level, &mut proto::reserve_exact) else {
+                continue;
+            };
+            let sent_to = self.core.send(k, notice, None);
             self.core.flush();
             match sent_to {
                 Sent::Closed => {}
@@ -459,11 +462,13 @@ impl Service for Memd {
                     // a pager that registers while the level is bad is asked at once
                     let level = self.level();
                     if level != Level::Normal {
-                        let _ = self.core.send(key, pm::encode_notice(level), None);
-                        if let Some(c) = self.core.conn_mut(key) {
-                            c.noticed = true;
+                        if let Some(n) = pm::try_encode_notice(level, &mut proto::reserve_exact) {
+                            let _ = self.core.send(key, n, None);
+                            if let Some(c) = self.core.conn_mut(key) {
+                                c.noticed = true;
+                            }
+                            self.book.note_trim(Some(scope));
                         }
-                        self.book.note_trim(Some(scope));
                     }
                 }
                 None => self.reply(key, txid, pm::status::BAD_REQUEST, &[]),

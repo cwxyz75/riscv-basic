@@ -28,7 +28,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use proto::blk::{self, ring::Entry, Op, Status};
 use proto::devmgr::{self, PciClaim};
@@ -207,24 +206,34 @@ impl Dev {
         let pages = self.data_pages;
         dma_write(HDR, &virtio::blk::header(kind, sector), pages);
         dma_write(STATUS_BYTE, &[0xff], pages);
-        let mut chain = vec![virtio::Buf {
+        // (a fixed array: a request allocates nothing)
+        let mut chain = [virtio::Buf {
+            addr: 0,
+            len: 0,
+            device_writes: false,
+        }; 3];
+        let mut n = 0;
+        chain[n] = virtio::Buf {
             addr: self.data_io + HDR,
             len: virtio::blk::HEADER_BYTES,
             device_writes: false,
-        }];
+        };
+        n += 1;
         if data_len > 0 {
-            chain.push(virtio::Buf {
+            chain[n] = virtio::Buf {
                 addr: self.data_io + DATA,
                 len: data_len as u32,
                 device_writes: kind == virtio::blk::T_IN,
-            });
+            };
+            n += 1;
         }
-        chain.push(virtio::Buf {
+        chain[n] = virtio::Buf {
             addr: self.data_io + STATUS_BYTE,
             len: 1,
             device_writes: true,
-        });
-        let head = self.q.add(&mut Rings, &chain, true).map_err(|_| ())?;
+        };
+        n += 1;
+        let head = self.q.add(&mut Rings, &chain[..n], true).map_err(|_| ())?;
         self.t.notify(0);
         // the used ring is read only once the queue's interrupt fired (a spurious one, or a stale one, finds nothing and waits on)
         let deadline = sys::clock_get() + TIMEOUT;
@@ -784,8 +793,19 @@ impl Service for BlkServer {
             let max = blk::MAX_IO_SECTORS.to_le_bytes();
             let body: &[u8] = if vmo.is_some() { &max } else { &[] };
             match reply_bytes(txid, st, body) {
-                Some(b) => {
+                // (the full reply, or the header alone with NO_MEMORY: a refusal that carries a VMO would hand over what the client did not get an
+                // answer for, so the attach is undone: the handle is closed and the connection ends)
+                Some(b) if b.len() == blk::REPLY_HEADER + body.len() => {
                     let _ = self.core.send(key, b, vmo);
+                }
+                Some(_) | None if vmo.is_some() => {
+                    if let Some(v) = vmo {
+                        sys::handle_close(v);
+                    }
+                    self.core.close_conn(key);
+                }
+                Some(b) => {
+                    let _ = self.core.send(key, b, None);
                 }
                 None => {
                     if let Some(v) = vmo {

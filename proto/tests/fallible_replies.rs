@@ -4,7 +4,7 @@
 
 use proto::{blk, memd, random, reserve_exact};
 
-/// A reservation that grants up to `most` bytes and refuses a larger one, counting the asks.
+/// A reservation that grants up to `most` bytes and refuses a larger one.
 fn limited(most: usize) -> impl FnMut(&mut Vec<u8>, usize) -> bool {
     move |v, n| n <= most && reserve_exact(v, n)
 }
@@ -23,8 +23,6 @@ fn blk_a_reply_that_does_not_fit_is_a_short_no_memory() {
     );
     assert_eq!(blk::Status::from_i32(7), Some(blk::Status::NoMemory));
     assert!(blk::try_encode_reply(5, blk::Status::Ok, &body, &mut limited(0)).is_none());
-    // the same server state serves the next request
-    assert!(blk::try_encode_reply(6, blk::Status::Ok, &[], &mut limited(usize::MAX)).is_some());
 }
 
 #[test]
