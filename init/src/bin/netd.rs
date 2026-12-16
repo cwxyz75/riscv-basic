@@ -2409,8 +2409,10 @@ pub fn app_main() -> i32 {
     });
     d.refresh_accept_room();
     rt::println!(
-        "netd: pool {} bytes, {} orphans, {} TIME-WAIT",
+        "netd: pool {} bytes (room {} pages, ram {} pages), {} orphans, {} TIME-WAIT",
         budget.pool,
+        room.a2,
+        machine.ram_pages,
         budget.max_orphans,
         budget.max_tw
     );

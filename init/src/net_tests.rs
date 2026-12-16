@@ -2223,7 +2223,7 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
                 }
                 Err(e) => {
                     ensure!(
-                        e == no_buffers || e == Stack(proto::net::status::TIMED_OUT),
+                        e == no_buffers || e == rt::net::NetError::TimedOut,
                         "the pair beyond the pool is NoBuffers (or its SYN is dropped at the accept gate): {e:?}"
                     );
                     break;
@@ -3940,9 +3940,9 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
         configure_static(&mut cfg)?;
         let server = f.connect(b"net")?;
         let client = f.connect(b"net")?;
-        // as many 128 KiB-buffer accepts as fit the pool, about
+        // as many 128 KiB-buffer accepts as fit the pool, about (an accepted side is charged two 256 KiB chunks and its ranges)
         let n =
-            (netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)? / 280_000).max(1) as usize;
+            (netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)? / 560_000).max(1) as usize;
         for round in 0..6u16 {
             let l = server
                 .listen_stream(7300 + round, 0, 0, t(3000))
