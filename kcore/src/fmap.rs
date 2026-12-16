@@ -46,6 +46,23 @@ pub const fn blocks_for(entries: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoMem;
 
+/// The entries every `FMap` iteration has stepped over since the process began (feature `count-visits`, host tests): a lookup (`get`, `range`'s start, `remove`) is a
+/// binary search and steps over none, a walk steps over every entry it passes.
+#[cfg(feature = "count-visits")]
+static VISITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// See [`VISITS`].
+#[cfg(feature = "count-visits")]
+pub fn visits() -> u64 {
+    VISITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline(always)]
+fn visit() {
+    #[cfg(feature = "count-visits")]
+    VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// An ordered map from `K` to `V` whose allocations are all in `reserve`.
 #[derive(Debug)]
 pub struct FMap<K, V> {
@@ -368,9 +385,12 @@ impl<K: Ord + Copy, V> FMap<K, V> {
 
     /// Every entry, mutably, in key order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
-        self.chunks
-            .iter_mut()
-            .flat_map(|c| c.iter_mut().map(|e| (&e.0, &mut e.1)))
+        self.chunks.iter_mut().flat_map(|c| {
+            c.iter_mut().map(|e| {
+                visit();
+                (&e.0, &mut e.1)
+            })
+        })
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
@@ -440,6 +460,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
         if self.front >= self.back {
             return None;
         }
+        visit();
         let (ci, i) = self.front;
         let e = &self.map.chunks[ci][i];
         self.front = if i + 1 < self.map.chunks[ci].len() {
@@ -456,6 +477,7 @@ impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
         if self.front >= self.back {
             return None;
         }
+        visit();
         let (ci, i) = self.back;
         self.back = if i > 0 {
             (ci, i - 1)

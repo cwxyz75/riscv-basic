@@ -437,9 +437,10 @@ fn waiter(w: Arc<World>) {
     }
 }
 
-fn writer(w: Arc<World>) {
+/// (`jobs` is made by the caller, before the thread starts: since KLIM1 a directory of job slots costs the checker dozens of scheduling points to make, and made here
+/// they came before the write, so the closer almost always won the race and the write was refused, the controls' fault never reached.)
+fn writer(w: Arc<World>, mut jobs: Jobs) {
     let timers = TimerSet::new();
-    let mut jobs = Jobs::new();
     let mut ans = Answer::new();
     ans.fit(&w.shared).unwrap();
     {
@@ -502,6 +503,7 @@ fn race_model(v: Race) {
         done: AtomicU32::new(0),
         v,
     });
+    let jobs = Jobs::new();
     let ts = [
         {
             let w = w.clone();
@@ -509,7 +511,7 @@ fn race_model(v: Race) {
         },
         {
             let w = w.clone();
-            thread::spawn(move || writer(w))
+            thread::spawn(move || writer(w, jobs))
         },
         {
             let w = w.clone();
@@ -860,21 +862,19 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
 /// The schedules of shuttle's random scheduler (the "failing seed" a run that caught the fault printed, replayed with
 /// `check_random_with_seed(.., seed, 1)`) on which `race_model`'s planted faults are caught, so their controls are caught on every run, not on most
 /// (LGS3's ledger moved the race model's schedules: a random search of 3,000 then missed `PrepareAfterTheRegistration` about one run in four).
-/// Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
+/// (KLIM1 made the writer's `Jobs` cost scheduling points and moved them again: the controls were not caught at all, then in about 24 runs of 25; the writer's
+/// `Jobs` is made before the threads start, and the seeds are taken anew.) Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
 /// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
 const RACE_SEEDS: &[u64] = &[
+    1067730797401813800,
     2600196997370978402,
-    2855060856244818074,
-    3098059364533113745,
-    4921709639614891503,
-    7865167235999380590,
-    12276926559597359834,
-    14468309062010420569,
-    14472327117452888398,
-    15010595778677790956,
-    16668939451442254494,
-    16750106170076888059,
-    17341183796581071086,
+    10527235434806679359,
+    11896436658098627690,
+    11925327421004856677,
+    11998965184480111845,
+    12362069707863796823,
+    12660457357354457294,
+    13694750948914162142,
 ];
 
 /// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).

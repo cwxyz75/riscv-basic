@@ -1699,59 +1699,6 @@ fn random_reply_and_wait_agrees_with_the_reference() {
     );
 }
 
-/// KLIM6: a read by transaction id finds its message by the end's index, not by walking the queue. With 100,000 messages queued (a hundred for each of a thousand
-/// numbers), the read of one number looks at no more than `2 * log2(n)` entries of the end's maps, with two of its messages held by other reads that it steps
-/// over; before, it was linear in the queue.
-#[test]
-fn read_txid_finds_its_message_without_a_scan() {
-    let n = 100_000usize;
-    let mut own = kcore::ipc::KOwned::new();
-    own.cx().set_caps(abi::limits::MAX_OBJECTS, 1 << 30);
-    let mut reg = own.cx();
-    let mut t = HandleTable::new(64);
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    kcore::ipc::channel_set_capacity(&mut reg, &t, b, 1 << 30).unwrap();
-    for i in 0..n {
-        let mut m = ((i % 1000) as u32).to_le_bytes().to_vec();
-        m.extend_from_slice(&(i as u32).to_le_bytes());
-        channel_write(&mut reg, &mut t, a, &m, &[])
-            .unwrap_or_else(|e| panic!("message {i}: {e:?}"));
-    }
-    let bo = t.get(b).unwrap().obj;
-    let bound = 2 * (n.ilog2() as usize + 1);
-    let (found, looked) = kcore::ipc::channel_pick_probe(&reg, bo, Some(999)).unwrap();
-    assert_eq!(found, Some(999), "the oldest message of number 999");
-    assert!(
-        looked <= bound,
-        "looked at {looked} entries of {n}: more than {bound}"
-    );
-    // the oldest of all
-    let (found, looked) = kcore::ipc::channel_pick_probe(&reg, bo, None).unwrap();
-    assert_eq!((found, looked <= bound), (Some(0), true));
-    // two reads hold the first two messages of 999: the third is found, stepping over them
-    let h1 = kcore::ipc::channel_take(&mut reg, &t, b, Some(999), 64, 0).unwrap();
-    let h2 = kcore::ipc::channel_take(&mut reg, &t, b, Some(999), 64, 0).unwrap();
-    let (found, looked) = kcore::ipc::channel_pick_probe(&reg, bo, Some(999)).unwrap();
-    assert_eq!(found, Some(2999), "the third message of number 999");
-    assert!(looked <= bound, "looked at {looked} entries with two held");
-    kcore::ipc::channel_abort(&mut reg, h2);
-    kcore::ipc::channel_abort(&mut reg, h1);
-    let (found, _) = kcore::ipc::channel_pick_probe(&reg, bo, Some(999)).unwrap();
-    assert_eq!(
-        found,
-        Some(999),
-        "the held messages are readable again, in their place"
-    );
-    // and a read by number takes exactly its message
-    let got = channel_read_txid(&mut reg, &mut t, b, 5, 64, 0).unwrap();
-    assert_eq!(&got.data[..4], &5u32.to_le_bytes());
-    assert_eq!(
-        &got.data[4..],
-        &5u32.to_le_bytes(),
-        "the oldest message of number 5 is message 5"
-    );
-}
-
 /// KLIM6: a message of `MAX_MSG_HANDLES` (253) handles moves; one more is TOO_BIG. Before, the limit was 64.
 #[test]
 fn a_message_of_253_handles_moves() {
