@@ -6299,11 +6299,37 @@ impl Vmos {
         first: u64,
         pages: u64,
     ) -> Result<(), VmoError> {
+        self.commit_batch(mm, jobs, id, (first, pages), false)
+    }
+
+    /// `commit` for a grow-down stack's batch (KLIM4): a page out on swap is committed and charged already, and is left alone, where `vmo_commit` of it posts the
+    /// need for the page (`NeedPager`, SYSCALLS "A page out on swap"): a batch that asked the pager for a page would end the process.
+    pub fn commit_growth<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        pages: u64,
+    ) -> Result<(), VmoError> {
+        self.commit_batch(mm, jobs, id, (first, pages), true)
+    }
+
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
+    // INVARIANT: as `commit`
+    fn commit_batch<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (first, pages): (u64, u64),
+        skip_swapped: bool,
+    ) -> Result<(), VmoError> {
         let (end, mut done, paid) = self.commit_plan(mm, jobs, id, first, pages)?;
         for page in first..end {
-            // (a page out on swap is committed, and charged: a stack's batch can hold one, and a commit that asked the pager for it would end the process)
             if self.vmo(id).is_some_and(|v| {
-                v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
+                v.committed.contains(page)
+                    || (skip_swapped && matches!(v.committed.entry(page), Entry::Swap(_)))
             }) {
                 continue;
             }
@@ -9929,7 +9955,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let first = aligned.max(lo);
         let end = (aligned + grow).min(hi);
         let mark = jobs.growth_begin();
-        let r = vmos.commit(mm, jobs, plan.vmo, first, end - first);
+        let r = vmos.commit_growth(mm, jobs, plan.vmo, first, end - first);
         jobs.growth_end(mark);
         match r {
             Ok(()) => Ok(()),
