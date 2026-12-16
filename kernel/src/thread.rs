@@ -823,9 +823,8 @@ pub fn init(boot_prio: Prio) {
     .with_clock(crate::timer::now_ns); // (charge the running thread at every settle: no tick does it)
                                        // a wake never switches: the hart looks at its queues at its next defined point (`preempt_point`, SCHED-SMP-SPEC X7)
                                        // (KLIM1: the CPU accounting records are the job directory's slots', a view of the ledger's)
-    let job_table = alloc::sync::Arc::new(kcore::jobsched::JobSchedTable::on(
-        alloc::sync::Arc::clone(crate::kmem::ledger().dir()),
-    ));
+    let job_table =
+        alloc::sync::Arc::new(kcore::jobsched::JobSchedTable::over(crate::kmem::ledger()));
     sched.set_job_table(job_table.clone());
     // SAFETY: the one write (see `job_sched`): `init` runs once, with interrupts off on the boot hart, and no other hart reads `JOB_SCHED` until `SCHEDULER_READY` is set.
     unsafe { *addr_of_mut!(JOB_SCHED) = Some(job_table) };

@@ -1003,6 +1003,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     pub fn set_job_table(&self, table: Arc<crate::jobsched::JobSchedTable>) {
         for h in 0..self.harts() {
             self.lq(h).set_job_table(table.clone());
+            self.lq(h).set_hart(h);
         }
     }
 

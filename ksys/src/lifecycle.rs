@@ -176,7 +176,8 @@ pub fn thread_set_sched_target(
 }
 
 /// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS; no value may exceed the parent job's. Sets the job's
-/// scheduling limits and returns the job (the caller then lowers the priorities of its threads above the new maximum).
+/// scheduling limits and **clamps every job below it in one go** (the host tests' form; the kernel's is [`job_set_sched_own`] and the sliced clamp that follows it).
+/// Returns the job (the caller then lowers the priorities of its threads above the new maximum).
 pub fn job_set_sched(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
@@ -184,6 +185,23 @@ pub fn job_set_sched(
     me: u64,
     a: [u64; 6],
 ) -> Result<JobId, Status> {
+    let (job, limits) = job_set_sched_own(objs, procs, jobs, me, a)?;
+    jobs.at(|jl| {
+        let mut w = jl.walk(job);
+        while jl.clamp_below_step(&mut w, limits, usize::MAX, |_| {}) {}
+    });
+    Ok(job)
+}
+
+/// The first half of `job_set_sched` (KLIM12): the arguments and the handle checked, the job's own limits set. Returns the job and the limits, which the caller
+/// clamps the jobs below to ([`kcore::job::Jobs::clamp_below_step`]), in steps with a preemption point between them.
+pub fn job_set_sched_own(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: &crate::ProcTable,
+    jobs: &mut dyn JobsAt,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(JobId, SchedLimits), Status> {
     // (every argument error before the handle's: the ranges `Jobs::set_sched` enforces again, checked here first, T150)
     if !(1..=63).contains(&a[1]) || !(1..=65536).contains(&a[3]) || a[2] > kcore::job::RT_WINDOW_NS
     {
@@ -196,11 +214,11 @@ pub fn job_set_sched(
         rt_budget: a[2],
         cpu_weight: a[3] as u32,
     };
-    jobs.at(|jl| jl.set_sched(job, limits))
+    jobs.at(|jl| jl.set_sched_own(job, limits))
         .map_err(|e| match e {
             SchedError::NoSuchJob => Status::BadState,
             SchedError::AboveParent => Status::AccessDenied,
             SchedError::Invalid => Status::InvalidArgs,
         })?;
-    Ok(job)
+    Ok((job, limits))
 }
