@@ -6,7 +6,7 @@
 
 use heapcore::*;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -39,6 +39,8 @@ struct Sim {
     /// The program's own mappings in the chunk range (start, end), which a chunk's map overlaps; and every chunk address asked for.
     foreign: Mutex<Vec<(usize, usize)>>,
     chunk_asks: Mutex<Vec<usize>>,
+    /// The chunks mapped now (start of each): by a map at an address of the range, or `map_anywhere` of a chunk's size and alignment.
+    chunks: Mutex<BTreeSet<usize>>,
     /// Reads of the first word of a chunk (its free-page mask).
     mask_reads: AtomicUsize,
 }
@@ -58,6 +60,7 @@ impl Sim {
             foreign: Mutex::new(Vec::new()),
             chunk_asks: Mutex::new(Vec::new()),
             mask_reads: AtomicUsize::new(0),
+            chunks: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -159,6 +162,7 @@ impl Env for Sim {
         }
         self.maps.fetch_add(1, Ordering::Relaxed);
         r.insert(addr, (len, HashMap::new()));
+        self.chunks.lock().unwrap().insert(addr);
         Ok(())
     }
 
@@ -190,6 +194,9 @@ impl Env for Sim {
         // (one page apart, so that two mappings are never taken for one)
         *cursor = at + len + PAGE;
         self.maps.fetch_add(1, Ordering::Relaxed);
+        if len == CHUNK && align == CHUNK {
+            self.chunks.lock().unwrap().insert(at);
+        }
         Some(at)
     }
 
@@ -197,6 +204,7 @@ impl Env for Sim {
         assert!(!LOCKED.get(), "the lock held across an unmap");
         let mut r = self.regions.lock().unwrap();
         let region = r.remove(&addr).expect("unmapped something not mapped");
+        self.chunks.lock().unwrap().remove(&addr);
         assert_eq!(region.0, len, "unmapped a part of a mapping");
         true
     }
@@ -210,48 +218,49 @@ fn in_window(addr: usize) -> bool {
     (BASE..BASE + RANGE).contains(&addr)
 }
 
-/// Every chunk's bit in each `fits` class is what its own mask says (the longest free run is at least `2^class`), no slot without a
-/// chunk has one, and the summaries say what the words do.
+/// Every chunk is filed under the class its own mask says (the longest free run, by its power of two; none when it has no free page)
+/// and under no other, no chunk that is gone is filed, a chunk of the range is in a taken slot, and the summary says what the words do.
 fn check_fits(sim: &Sim) {
     let central = sim.central.lock().unwrap();
     assert!(central.summaries_hold(), "a summary out of step");
-    let mut expect = [0usize; RUN_CLASSES];
-    for (at, len) in sim.regions() {
-        // (a chunk the machine placed keeps its slot, one of the extra ones, in its second word; a large block never has one there)
-        let slot = if in_window(at) {
-            assert_eq!(len, CHUNK);
-            (at - BASE) / CHUNK
-        } else if len == CHUNK
-            && at % CHUNK == 0
-            && (SLOTS..SLOTS + EXTRA).contains(&sim.peek(at + 8))
-        {
-            sim.peek(at + 8)
-        } else {
-            continue;
-        };
-        assert!(central.taken(slot), "a chunk in a slot not taken");
-        // (a chunk is published once mapped; one still being mapped has no region yet, so every region here is published but for
-        // the instant between a map and its publication, which no single-threaded step sees)
-        let mask = sim.peek(at) as u64;
-        let longest = longest_run(mask);
-        for (class, count) in expect.iter_mut().enumerate() {
-            let want = longest >= 1 << class;
-            assert_eq!(
-                central.fits(class, slot),
-                want,
-                "slot {slot}: mask {mask:#x}, class {class}"
+    let mut filed: Vec<Vec<usize>> = Vec::new();
+    for class in 0..RUN_CLASSES {
+        let mut v = Vec::new();
+        central.each_filed(sim, class, |c| v.push(c));
+        filed.push(v);
+    }
+    let chunks = sim.chunks.lock().unwrap().clone();
+    let mut expect_total = 0;
+    for &at in &chunks {
+        if in_window(at) {
+            assert!((at - BASE).is_multiple_of(CHUNK));
+            assert!(
+                central.taken((at - BASE) / CHUNK),
+                "a chunk in a slot not taken"
             );
-            *count += usize::from(want);
+        } else {
+            assert!(
+                at.is_multiple_of(CHUNK),
+                "a chunk the machine placed, off its alignment"
+            );
         }
+        let longest = longest_run(sim.peek(at) as u64);
+        let class = (longest != 0).then(|| (31 - longest.leading_zeros()) as usize);
+        for (c, v) in filed.iter().enumerate() {
+            assert_eq!(
+                v.contains(&at),
+                Some(c) == class,
+                "chunk {at:#x}: mask {:#x}, class {c}",
+                sim.peek(at)
+            );
+        }
+        expect_total += usize::from(class.is_some());
     }
-    // (and no bit for a slot that holds no chunk)
-    for (class, &n) in expect.iter().enumerate() {
-        assert_eq!(
-            central.fits_len(class),
-            n,
-            "class {class}: a bit for no chunk"
-        );
-    }
+    assert_eq!(
+        filed.iter().map(Vec::len).sum::<usize>(),
+        expect_total,
+        "a chunk filed that is not there"
+    );
 }
 
 struct Rng(u64);
@@ -685,8 +694,8 @@ fn small_blocks_fill_more_than_the_old_range() {
 }
 
 #[test]
-fn more_than_4096_chunks_use_the_second_summary_level() {
-    // (slots past 4,095 are found through the second summary word: one block of 128 KiB to a chunk, 4,300 chunks, 1.05 GiB)
+fn more_than_4096_chunks_are_found_from_their_lists() {
+    // (thousands of chunks, each found from its list: one block of 128 KiB to a chunk, 4,300 chunks, 1.05 GiB)
     let sim = Sim::new();
     let blocks: Vec<usize> = (0..4300)
         .map(|_| alloc(&sim, None, MEDIUM_MAX, 8))
@@ -695,8 +704,7 @@ fn more_than_4096_chunks_use_the_second_summary_level() {
     let top = blocks.iter().map(|&at| (at - BASE) / CHUNK).max().unwrap();
     assert!(top >= 4096, "slot {top}");
     check_fits(&sim);
-    // every chunk has 31 free pages: 4,200 blocks of 16 pages are served from them with no new chunk, the search crossing from the
-    // first summary word to the second
+    // every chunk has 31 free pages: 4,200 blocks of 16 pages are served from them with no new chunk,
     let maps = sim.maps.load(Ordering::Relaxed);
     let small: Vec<usize> = (0..4200).map(|_| alloc(&sim, None, 64 * 1024, 8)).collect();
     assert!(small.iter().all(|&at| at != 0));
@@ -799,15 +807,15 @@ fn a_foreign_run_of_any_length_is_one_step_and_no_refusal() {
         for i in 0..2000 {
             held.push(take(&sim, None, 100 * 1024, 8, 2 + i).expect("no refusal"));
         }
-        assert!(
-            sim.chunk_asks
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|&&at| at < BASE + k * CHUNK)
-                .count()
-                == 1
-        );
+        // (the run is not asked for again while the range has a free slot; with one slot left, it is asked again when that is used)
+        let again = sim
+            .chunk_asks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&at| at < BASE + k * CHUNK)
+            .count();
+        assert!(again == 1 || k >= SLOTS - 2, "k {k}: asked {again} times");
         for b in held {
             give(&sim, None, b);
         }
@@ -830,8 +838,8 @@ fn the_whole_range_foreign_is_served_by_chunks_the_machine_places() {
     for i in 0..100_000 {
         held.push(take(&sim, Some(&mut cache), 16 + i % 64, 8, i + 1).expect("no refusal"));
     }
-    // (one ask in all: the range is given up at once)
-    assert_eq!(asks(&sim), 1);
+    // (a chunk the machine places is preceded by one ask of the range, which is given up whole at once: the range may be free again)
+    assert!(asks(&sim) <= sim.maps.load(Ordering::Relaxed) + 1);
     assert!(held.iter().all(|b| !in_window(b.at)));
     let mut big = Vec::new();
     for i in 0..500 {
@@ -920,26 +928,53 @@ fn foreign_mappings_arriving_and_leaving_between_calls() {
 }
 
 #[test]
-fn extra_chunks_are_all_the_room_the_range_loses() {
-    // with the range gone, small and medium blocks come from EXTRA more chunk slots (a chunk is found again from an address alone, so
-    // each needs a slot of its own); larger blocks are mappings of their own with no such bound. The memory is the cap otherwise.
+fn with_the_range_foreign_four_gib_of_small_and_medium_blocks_are_served() {
+    // (T376) no count bounds the chunks the machine places: the range foreign, 4 GiB of blocks of 128 KiB (a chunk each) and 4 KiB
+    // (two spans of 63 pages): not one refusal. Memory is the only limit.
     let sim = Sim::new();
     sim.foreign.lock().unwrap().push((BASE, BASE + RANGE));
+    let mut cache = ThreadCache::new();
     let mut held = Vec::new();
-    for i in 0..EXTRA {
-        held.push(take(&sim, None, MEDIUM_MAX, 8, i + 1).expect("an extra slot"));
+    for i in 0..4 * GIB / (CHUNK) {
+        held.push(
+            take(&sim, Some(&mut cache), MEDIUM_MAX, 8, i + 1).expect("memory is free: no refusal"),
+        );
     }
+    for i in 0..100_000 {
+        held.push(take(&sim, Some(&mut cache), 4096, 8, 100_000 + i).expect("no refusal"));
+    }
+    assert!(held.iter().all(|b| !in_window(b.at)));
     check_fits(&sim);
-    assert!(
-        take(&sim, None, MEDIUM_MAX, 8, 0).is_none(),
-        "the extra slots are all in use"
-    );
-    let big = take(&sim, None, MEDIUM_MAX + 1, 8, 1).expect("a large block needs no slot");
-    give(&sim, None, big);
+    // (and the memory is the cap: a limit gives a refusal, and room freed is room again)
+    sim.limit.store(sim.mapped_bytes(), Ordering::Relaxed);
+    assert!(take(&sim, Some(&mut cache), MEDIUM_MAX, 8, 0).is_none());
     for b in held {
-        give(&sim, None, b);
+        give(&sim, Some(&mut cache), b);
     }
+    retire(&sim, &mut cache);
     all_returned(&sim);
+}
+
+#[test]
+fn slots_given_up_for_a_foreign_mapping_come_back_when_it_is_gone() {
+    // (T376) the whole range is a program's own mapping: chunks are placed by the machine. It goes away: the next chunk is in the range
+    // again (and the program that maps and unmaps in the window over and over is never refused).
+    let sim = Sim::new();
+    for round in 0..5 {
+        sim.foreign.lock().unwrap().push((BASE, BASE + RANGE));
+        let outside = take(&sim, None, MEDIUM_MAX, 8, 1).expect("no refusal");
+        assert!(!in_window(outside.at), "round {round}");
+        sim.foreign.lock().unwrap().clear();
+        // (a chunk is needed again: the range is probed again, and its first slot is free)
+        let inside = take(&sim, None, MEDIUM_MAX, 8, 2).expect("no refusal");
+        assert!(
+            in_window(inside.at),
+            "round {round}: the slots were given up for good"
+        );
+        give(&sim, None, outside);
+        give(&sim, None, inside);
+        all_returned(&sim);
+    }
 }
 
 #[test]
