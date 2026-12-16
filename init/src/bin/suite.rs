@@ -27990,20 +27990,22 @@ fn a_job_limits_the_heap_not_the_heap(pages: u64, touch: bool) -> Outcome {
 fn a_programs_heap_grows_to_its_jobs_limit() -> Outcome {
     a_job_limits_the_heap_not_the_heap(64 * 256, true)?;
     let root = root_job()?;
-    let (used, limit) = job_use(root, R::Pages)?;
+    // (the room the machine has: the root job's own page limit is none, so the commit's room is what says whether 600 MiB can be had)
+    let (_, room) = job_use(root, R::PagesInForce)?;
     sys::handle_close(root);
     // (not touched: 600 MiB written is a minute of emulation for what the refusal alone shows)
-    if limit.saturating_sub(used) >= (600 + 64) * 256 {
+    if room >= (600 + 64) * 256 {
         a_job_limits_the_heap_not_the_heap(600 * 256, false)?;
     } else {
-        println!("a_programs_heap_grows_to_its_jobs_limit: the root job has no room for the 600 MiB case (limit {limit}, used {used} pages)");
+        println!("a_programs_heap_grows_to_its_jobs_limit: the root job has no room for the 600 MiB case (room {room} pages)");
     }
     Ok(())
 }
 
 /// T207 PR 5, LLIM1: in a child, memory made and freed three times over (the heap trims between), the job's limit is still a null allocation and not a fault.
 fn runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back() -> Outcome {
-    let pages = 96 * 256;
+    // (48 MiB: the three rounds are 32 MiB, and the full-system 256 MiB boot leaves a program about 80 MiB)
+    let pages = 48 * 256;
     let (blocks, footprint) = hello_hogs_in_a_job(b"trim", false, pages)?;
     let room = pages - footprint;
     ensure!(

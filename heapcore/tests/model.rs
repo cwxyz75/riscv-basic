@@ -675,6 +675,38 @@ fn small_blocks_fill_more_than_the_old_range() {
 }
 
 #[test]
+fn more_than_4096_chunks_use_the_second_summary_level() {
+    // (slots past 4,095 are found through the second summary word: one block of 128 KiB to a chunk, 4,300 chunks, 1.05 GiB)
+    let sim = Sim::new();
+    let blocks: Vec<usize> = (0..4300)
+        .map(|_| alloc(&sim, None, MEDIUM_MAX, 8))
+        .collect();
+    assert!(blocks.iter().all(|&at| at != 0 && in_window(at)));
+    let top = blocks.iter().map(|&at| (at - BASE) / CHUNK).max().unwrap();
+    assert!(top >= 4096, "slot {top}");
+    check_fits(&sim);
+    // every chunk has 31 free pages: 4,200 blocks of 16 pages are served from them with no new chunk, the search crossing from the
+    // first summary word to the second
+    let maps = sim.maps.load(Ordering::Relaxed);
+    let small: Vec<usize> = (0..4200).map(|_| alloc(&sim, None, 64 * 1024, 8)).collect();
+    assert!(small.iter().all(|&at| at != 0));
+    assert_eq!(
+        sim.maps.load(Ordering::Relaxed),
+        maps,
+        "served from the holes"
+    );
+    assert!(small.iter().any(|&at| (at - BASE) / CHUNK >= 4096));
+    check_fits(&sim);
+    for &at in &small {
+        free(&sim, None, at, 64 * 1024, 8);
+    }
+    for &at in &blocks {
+        free(&sim, None, at, MEDIUM_MAX, 8);
+    }
+    all_returned(&sim);
+}
+
+#[test]
 fn an_aligned_large_block_costs_its_size() {
     let sim = Sim::new();
     let mut held = Vec::new();
