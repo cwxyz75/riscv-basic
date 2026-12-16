@@ -945,3 +945,12 @@ of the reclaim and swap amendment; nothing else in either changes.
    - Each slot is copied as it was at some instant during the call. Slots the source makes after the call began are not copied.
    - A target whose copy is under way can neither be started nor given handles; both are BAD_STATE.
    - There is no TOO_BIG for a large table.
+
+## Amendment 2026-12-16: a VMO's place in the kernel's tables is reused; its identity is a 64-bit number that never is (T360, OD415) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-16: "Let's do #2", then "You have permission to update the kernel spec"); an agent may not amend a spec without it.**
+
+1. **Section 3.3, "Identifiers and counters never wrap (OD130)".** The section gains this bullet after the first one:
+   - **A VMO has an identity, its *uid*:** a 64-bit number assigned when the VMO is made, from a counter that is never reused. It is kept by the kernel and is not part of the system-call contract. A VMO's **place** in the kernel's tables is not an identifier: the tag of its family and its slot in the family are reused, and their generations wrap. **Every holder of a VMO holds its place and its uid together**, and every resolution of a place checks the uid. A place whose VMO has gone, or whose slot now holds another VMO, resolves as a VMO that has gone. So a holder that outlives its VMO (a futex sleeper, a swap write in flight, a pager wait) can never act on another VMO. A VMO's links to its parent and children inside its family are kept under the family's lock and need no uid.
+2. **CNT1** (the second bullet of section 3.3) reads: "no kernel counter wraps, except the generations of a VMO's place (above). A counter narrower than 64 bits either retires what it counts (a handle slot, a registry slot) or refuses with NO_MEMORY at its limit; none uses wrapping arithmetic. ..." The rest of the bullet is unchanged.
+3. **What this removes.** A boot no longer has a lifetime of about 2^32 VMO families, and a family's slots no longer retire after 2^16 uses. The only limit on how many VMOs a boot makes over its life is the uid counter, 2^64. A family holds at most 2^24 - 1 VMOs at once. This is an encoding figure: that many VMO records would take more than 60 GiB of kernel heap, so the job's quota and the live-objects backstop always bind first (section 2.5 as amended 2026-12-15).
