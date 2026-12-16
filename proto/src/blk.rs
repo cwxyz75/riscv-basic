@@ -238,11 +238,16 @@ pub fn try_encode_reply(
 }
 
 pub fn encode_info(i: &Info) -> Vec<u8> {
-    let mut b = Vec::with_capacity(INFO_BODY);
-    b.extend_from_slice(&i.sectors.to_le_bytes());
-    b.extend_from_slice(&i.sector_size.to_le_bytes());
-    b.extend_from_slice(&u32::from(i.read_only).to_le_bytes());
-    b.extend_from_slice(&i.max_io.to_le_bytes());
+    info_bytes(i).to_vec()
+}
+
+/// The bytes of [`encode_info`], with no allocation.
+pub fn info_bytes(i: &Info) -> [u8; INFO_BODY] {
+    let mut b = [0u8; INFO_BODY];
+    b[0..8].copy_from_slice(&i.sectors.to_le_bytes());
+    b[8..12].copy_from_slice(&i.sector_size.to_le_bytes());
+    b[12..16].copy_from_slice(&u32::from(i.read_only).to_le_bytes());
+    b[16..20].copy_from_slice(&i.max_io.to_le_bytes());
     b
 }
 

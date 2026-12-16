@@ -272,11 +272,16 @@ impl Service for Registry {
                     sys::handle_close(ep);
                     return self.send(key, txid, denied, 0, &[]);
                 }
-                let names: Vec<&[u8]> = if req.payload.is_empty() {
-                    Vec::new()
-                } else {
-                    req.payload.split(|&b| b == 0).collect()
-                };
+                // (the list of names is a pointer and a length each: built with `try_reserve`, and a heap that cannot hold it is NO_MEMORY)
+                let mut names: Vec<&[u8]> = Vec::new();
+                if !req.payload.is_empty() {
+                    let count = req.payload.iter().filter(|&&b| b == 0).count() + 1;
+                    if names.try_reserve_exact(count).is_err() {
+                        sys::handle_close(ep);
+                        return self.send(key, txid, Status::NoMemory.code(), 0, &[]);
+                    }
+                    names.extend(req.payload.split(|&b| b == 0));
+                }
                 let narrower = match view.restrict_in(&names, &mut service::HeapRoom) {
                     Ok(v) => Rc::new(v),
                     Err(e) => {

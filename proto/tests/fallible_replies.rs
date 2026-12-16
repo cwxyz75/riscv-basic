@@ -53,3 +53,89 @@ fn memd_a_reply_that_does_not_fit_is_a_short_no_room() {
     );
     assert!(memd::try_encode_reply(9, memd::status::OK, &payload, &mut limited(0)).is_none());
 }
+
+#[test]
+fn the_array_replies_are_the_vector_replies() {
+    assert_eq!(
+        proto::clock::reply_bytes(3, 0, 99, 2).to_vec(),
+        proto::clock::encode_reply(3, 0, 99, 2)
+    );
+    assert_eq!(
+        proto::devmgr::reply_bytes(4, proto::devmgr::Status::NoMemory).to_vec(),
+        proto::devmgr::encode_reply(4, proto::devmgr::Status::NoMemory)
+    );
+    assert_eq!(
+        proto::launch::reply_bytes(5, -3).to_vec(),
+        proto::launch::encode_reply(5, -3)
+    );
+    assert_eq!(
+        proto::console::reply_bytes(6, 1).to_vec(),
+        proto::console::encode_reply(6, 1)
+    );
+    assert_eq!(
+        proto::console::reply_value_bytes(7, 0, 9).to_vec(),
+        proto::console::encode_reply_value(7, 0, 9)
+    );
+    let info = blk::Info {
+        sectors: 77,
+        sector_size: 512,
+        read_only: true,
+        max_io: 8,
+    };
+    assert_eq!(blk::info_bytes(&info).to_vec(), blk::encode_info(&info));
+}
+
+#[test]
+fn a_listing_built_entry_by_entry_is_the_encoded_page_and_fails_cleanly() {
+    use proto::file::{encode_entries, push_entry, DirEntry};
+    use std::collections::BTreeMap;
+    let pids: BTreeMap<u32, ()> = (1..=300u32)
+        .filter(|p| p % 3 != 0)
+        .map(|p| (p, ()))
+        .collect();
+    for cookie in [&b""[..], b"50", b"meminfo", b"nonsense", b"99999"] {
+        for page in [64usize, 1000, 4096] {
+            let p = proto::procfs::root_page(&pids, cookie, page / 4);
+            let (want, n) = encode_entries(&p.entries, page);
+            let (got, m) =
+                proto::procfs::try_root_listing(&pids, cookie, page, &mut reserve_exact).unwrap();
+            assert_eq!((got, m), (want, n), "cookie {cookie:?} page {page}");
+        }
+    }
+    // a refused reservation is None, not a short page
+    assert!(proto::procfs::try_root_listing(&pids, b"", 4096, &mut limited(0)).is_none());
+    // one entry at a time: it stops at the byte bound, and reports a refusal
+    let mut out = Vec::new();
+    assert_eq!(
+        push_entry(&mut out, 8, false, false, b"abcd", &mut reserve_exact),
+        Some(true)
+    );
+    assert_eq!(
+        push_entry(&mut out, 8, false, false, b"abcd", &mut reserve_exact),
+        Some(false)
+    );
+    assert_eq!(
+        push_entry(&mut Vec::new(), 100, true, false, b"x", &mut limited(0)),
+        None
+    );
+    let _ = DirEntry {
+        is_dir: false,
+        is_link: false,
+        name: Vec::new(),
+    };
+    // the fixed lists resume as `entries_after` does
+    let names: [&[u8]; 3] = [b"status", b"stat", b"cmdline"];
+    for cookie in [&b""[..], b"stat", b"cmdline", b"7", b"zzz", b"status"] {
+        let all: Vec<DirEntry> = names
+            .iter()
+            .map(|n| DirEntry {
+                is_dir: false,
+                is_link: false,
+                name: n.to_vec(),
+            })
+            .collect();
+        let want = proto::file::entries_after(all, cookie).len();
+        let got = proto::procfs::static_from(&names, cookie).map_or(0, |i| names.len() - i);
+        assert_eq!(got, want, "cookie {cookie:?}");
+    }
+}

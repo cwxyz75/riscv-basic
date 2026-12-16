@@ -122,10 +122,15 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
 /// The launcher's reply: `txid:u32, status:i32` (and the process handle in the handle array
 /// on success).
 pub fn encode_reply(txid: u32, status: i32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&status.to_le_bytes());
-    out
+    reply_bytes(txid, status).to_vec()
+}
+
+/// The bytes of [`encode_reply`], with no allocation.
+pub fn reply_bytes(txid: u32, status: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0..4].copy_from_slice(&txid.to_le_bytes());
+    b[4..8].copy_from_slice(&status.to_le_bytes());
+    b
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32)> {

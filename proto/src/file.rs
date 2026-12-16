@@ -560,6 +560,41 @@ pub fn encode_entries(entries: &[DirEntry], max: usize) -> (Vec<u8>, usize) {
     (out, n)
 }
 
+/// Append one directory entry to `out` (the framing of [`encode_entries`]) unless it would take `out` past `max` bytes, reserving what it
+/// needs with `reserve` and never aborting: `None` if the reservation is refused, `Some(false)` if the entry does not fit under `max`
+/// (nothing is appended), `Some(true)` if it was appended. A server builds a page of a listing this way, one entry at a time, with no
+/// vector of entries.
+pub fn push_entry(
+    out: &mut Vec<u8>,
+    max: usize,
+    is_dir: bool,
+    is_link: bool,
+    name: &[u8],
+    reserve: crate::Reserve<'_>,
+) -> Option<bool> {
+    let need = 3 + name.len();
+    if out.len() + need > max {
+        return Some(false);
+    }
+    if out.capacity() - out.len() < need {
+        // (grown by what is there, so a page of many entries is a few reservations)
+        let more = need.max(out.len()).max(256);
+        if !reserve(out, more) && !reserve(out, need) {
+            return None;
+        }
+    }
+    out.push(if is_dir {
+        2
+    } else if is_link {
+        3
+    } else {
+        1
+    });
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(name);
+    Some(true)
+}
+
 pub fn decode_entries(b: &[u8]) -> Result<Vec<DirEntry>, FrameError> {
     let mut at = 0;
     let mut out = Vec::new();
@@ -608,9 +643,6 @@ pub struct StatInfo {
 /// The value of a `StatInfo` field the node has no attribute for.
 pub const ABSENT: u32 = u32::MAX;
 pub const STAT_PAYLOAD: usize = 21;
-/// What a listing of a handful of short names takes of a heap (the entries, a page of them, the reply), generously: a server that lists a
-/// fixed directory asks its heap for this much before it builds one.
-pub const DIR_PAGE_BOUND: usize = 2048;
 
 impl StatInfo {
     pub fn encode_payload(&self) -> Vec<u8> {

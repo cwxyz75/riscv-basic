@@ -3,7 +3,6 @@
 //! of the client's size, each costing the page, not `N`.
 use crate::file::DirEntry;
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Unbounded};
 
@@ -26,6 +25,27 @@ pub fn root_page<E>(pids: &BTreeMap<u32, E>, cookie: &[u8], max: usize) -> Page 
         entries: Vec::new(),
         visits: 0,
     };
+    page.visits = root_visit(pids, cookie, max, &mut |is_dir, name| {
+        page.entries.push(DirEntry {
+            is_dir,
+            is_link: false,
+            name: name.to_vec(),
+        });
+        true
+    });
+    page
+}
+
+/// Call `f(is_dir, name)` for the entries [`root_page`] lists, in order, until `f` answers `false` or `max` have been given; returns how many map
+/// entries and system-file names were visited. No allocation: a pid's name is formatted in a stack buffer.
+pub fn root_visit<E>(
+    pids: &BTreeMap<u32, E>,
+    cookie: &[u8],
+    max: usize,
+    f: &mut dyn FnMut(bool, &[u8]) -> bool,
+) -> u64 {
+    let mut visits = 0u64;
+    let mut given = 0usize;
     let number = core::str::from_utf8(cookie)
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
@@ -35,7 +55,7 @@ pub fn root_page<E>(pids: &BTreeMap<u32, E>, cookie: &[u8], max: usize) -> Page 
         SYS_NAMES.iter().position(|n| *n == cookie).map(|i| i + 1)
     };
     let Some(sys_from) = sys_from else {
-        return page;
+        return visits;
     };
     // (the pids come first, from the cookie's number on; a system file's cookie is past all of them)
     let pids_from = if cookie.is_empty() {
@@ -48,34 +68,95 @@ pub fn root_page<E>(pids: &BTreeMap<u32, E>, cookie: &[u8], max: usize) -> Page 
     };
     if let Some(from) = pids_from {
         for (&p, _) in pids.range((from, Unbounded)) {
-            if page.entries.len() >= max {
-                return page;
+            if given >= max {
+                return visits;
             }
-            page.visits += 1;
-            page.entries.push(DirEntry {
-                is_dir: true,
-                is_link: false,
-                name: format!("{p}").into_bytes(),
-            });
+            visits += 1;
+            let mut buf = [0u8; 10];
+            let mut at = buf.len();
+            let mut n = p;
+            loop {
+                at -= 1;
+                buf[at] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            given += 1;
+            if !f(true, &buf[at..]) {
+                return visits;
+            }
         }
     }
     for n in &SYS_NAMES[sys_from..] {
-        if page.entries.len() >= max {
-            return page;
+        if given >= max {
+            return visits;
         }
-        page.visits += 1;
-        page.entries.push(DirEntry {
-            is_dir: false,
-            is_link: false,
-            name: n.to_vec(),
-        });
+        visits += 1;
+        given += 1;
+        if !f(false, n) {
+            return visits;
+        }
     }
-    page
+    visits
+}
+
+/// The encoded page of `/proc`'s root after `cookie` (`file::encode_entries` of [`root_page`] for at most `page_bytes`), built entry by entry
+/// with `reserve` and no vector of entries: `None` if a reservation is refused (the caller answers NO_MEMORY), else the bytes and the count.
+pub fn try_root_listing<E>(
+    pids: &BTreeMap<u32, E>,
+    cookie: &[u8],
+    page_bytes: usize,
+    reserve: crate::Reserve<'_>,
+) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let (mut n, mut refused) = (0usize, false);
+    root_visit(
+        pids,
+        cookie,
+        page_bytes / 4,
+        &mut |is_dir, name| match crate::file::push_entry(
+            &mut out,
+            page_bytes,
+            is_dir,
+            false,
+            name,
+            &mut *reserve,
+        ) {
+            None => {
+                refused = true;
+                false
+            }
+            Some(false) => false,
+            Some(true) => {
+                n += 1;
+                true
+            }
+        },
+    );
+    (!refused).then_some((out, n))
+}
+
+/// Where a listing of the fixed `names` (none of them a number) resumes after `cookie`: from the start for an empty cookie or a number, after
+/// the name that is the cookie, and nowhere for any other (`file::entries_after`).
+pub fn static_from(names: &[&[u8]], cookie: &[u8]) -> Option<usize> {
+    if cookie.is_empty() {
+        return Some(0);
+    }
+    if let Some(i) = names.iter().position(|n| *n == cookie) {
+        return Some(i + 1);
+    }
+    let number = core::str::from_utf8(cookie)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
+    number.map(|_| 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use alloc::string::String;
 
     fn map(n: u32) -> BTreeMap<u32, ()> {

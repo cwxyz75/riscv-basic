@@ -797,7 +797,7 @@ impl DevMgr {
     fn reply(&mut self, key: u64, txid: u32, status: Status, handle: Option<u64>) {
         let _ = self
             .core
-            .send(key, devmgr::encode_reply(txid, status), handle);
+            .send_copy(key, &devmgr::reply_bytes(txid, status), handle);
     }
 }
 

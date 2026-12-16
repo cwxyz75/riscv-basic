@@ -156,7 +156,7 @@ impl Launcher {
     fn reply(&mut self, key: u64, txid: u32, status: i32, handle: Option<u64>) {
         let _ = self
             .core
-            .send(key, launch::encode_reply(txid, status), handle);
+            .send_copy(key, &launch::reply_bytes(txid, status), handle);
     }
 
     /// Start one request in a thread of its own (T377). What it reads of the client's VMOs (the image, the strings) may wait on a pager the client controls, for as
@@ -165,7 +165,22 @@ impl Launcher {
     /// the thread's end answers. A request the machine has no thread for is answered with the kernel's status (NO_MEMORY or QUOTA), never made to wait.
     fn spawn_for(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
-        let (m, h) = (msg.to_vec(), hs.to_vec());
+        // (the copies the thread owns, and the node of `pending` it will be put in, are asked of the heap before any thread is made: a refusal is NO_MEMORY
+        // and the connection lives)
+        let mut h: Vec<u64> = Vec::new();
+        let m = service::try_copy(msg).filter(|_| {
+            h.try_reserve_exact(hs.len()).is_ok()
+                && svc::tree_ask(
+                    &mut service::HeapRoom,
+                    8 + core::mem::size_of::<Pending>(),
+                    self.pending.len(),
+                )
+        });
+        let Some(m) = m else {
+            close_all(hs);
+            return self.reply(key, txid, abi::status::Status::NoMemory.code(), None);
+        };
+        h.extend_from_slice(hs);
         let jobs = self.jobs;
         let task = Task::start(move |tok| {
             let (status, proc) = spawn_job(jobs, &m, &h, tok);

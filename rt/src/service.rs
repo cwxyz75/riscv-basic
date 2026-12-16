@@ -651,6 +651,25 @@ impl<C> Core<C> {
     /// anything else the runtime writes, whichever comes first; the answer here is then `Sent`, and a write that fails later is handled as this one
     /// would have been (held, or the connection ended).
     pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+        self.send_vec(key, bytes, handle)
+    }
+
+    /// [`Core::send`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
+    /// the connection ends (a reply of this size cannot be made smaller), the handle is closed, and the server lives.
+    pub fn send_copy(&mut self, key: u64, bytes: &[u8], handle: Option<u64>) -> Sent {
+        match try_copy(bytes) {
+            Some(v) => self.send_vec(key, v, handle),
+            None => {
+                if let Some(h) = handle {
+                    sys::handle_close(h);
+                }
+                self.close_conn(key);
+                Sent::Closed
+            }
+        }
+    }
+
+    fn send_vec(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
