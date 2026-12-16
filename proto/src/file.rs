@@ -283,6 +283,9 @@ pub mod status {
     pub const NO_SPACE: i32 = -117;
     /// The program to start was built for another ABI than the running kernel's, or carries no ABI note (AC1b, P10; the launcher): the library says `ENOEXEC`.
     pub const ABI_MISMATCH: i32 = -118;
+    /// The arguments of a program to start are over Linux's `ARG_MAX` (2 MiB, counted as `execve` counts: `proto::startup::arg_size`) or a string is
+    /// 131,072 bytes (`MAX_ARG_STRLEN`, with its NUL) or more (LLIM3, OD408; the shell): the library says `E2BIG`.
+    pub const ARG_TOO_BIG: i32 = -119;
 }
 
 /// A request, borrowing its payload.

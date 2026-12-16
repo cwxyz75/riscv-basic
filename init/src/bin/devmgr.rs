@@ -1371,7 +1371,7 @@ impl DevMgr {
                 roles,
                 ..Startup::default()
             }
-            .encode()
+            .encode_inline()
             .ok()
         });
         let (Some(bytes), Some(image)) = (bytes, self.image) else {

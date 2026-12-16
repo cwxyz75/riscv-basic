@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use proto::file::status;
 use proto::launch::{self, LaunchError};
-use proto::startup::{Role, Startup};
+use proto::startup::{Head, Role, Startup};
 use rt::abi;
 use rt::fs::Fs;
 use rt::service::{self, Core, Service};
@@ -34,9 +34,10 @@ const PROGRAM_REGIONS: u64 = 1024;
 const PROGRAM_MAX_PRIO: u8 = 20;
 const PROGRAM_IPC_BYTES: u64 = 192 * 1024;
 
-/// Request limits (S4-SPEC section 6): handles = image VMO + at most the startup message's 32;
-/// bytes = the 28-byte header plus at most a 16 KiB startup message.
-const MAX_REQ_BYTES: usize = launch::HEADER + proto::startup::MAX_BYTES;
+/// Request limits (S4-SPEC section 6, LLIM3): handles = image VMO + at most the startup message's (a channel message's 253 in all);
+/// bytes = the 28-byte header plus the inline startup message, one channel message in all. (The startup's strings, when long, are in a VMO the
+/// launcher forwards with the other handles and never reads.)
+const MAX_REQ_BYTES: usize = abi::limits::MAX_MSG_BYTES;
 const MAX_REQ_HANDLES: usize = launch::MAX_HANDLES;
 
 /// What each program's account on a file server may use: R-SPEC's default (16 connections, 64 KiB held, 16 requests in
@@ -50,7 +51,7 @@ const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
 /// connection's own account, or a file-bytes limit it cannot hold), which ends the spawn as it ends the shell's start
 /// (`shell_core::mint_outcome`): the program is never run outside the account that was meant for it (a hung server makes spawns fail after its
 /// reply timeout); the caller closes every handle in `fwd`.
-fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
+fn account_namespace(startup: &Head, fwd: &mut [u64]) -> Result<(), i32> {
     for &(_, idx) in &startup.namespace {
         let slot = &mut fwd[idx as usize];
         let mut dir = Fs::new(*slot);
@@ -133,9 +134,12 @@ impl Launcher {
         // Element 0 is the image VMO; the rest are forwarded and must all be named by the
         // startup message (an unnamed handle would be authority handed over by mistake).
         let startup = match (!hs.is_empty())
-            .then(|| Startup::decode(req.startup, hs.len() - 1))
+            .then(|| Startup::decode_head(req.startup, hs.len() - 1))
             .and_then(Result::ok)
-        {
+            // (an inline message's strings are checked here too; a split one's are in a VMO the launcher never reads: the program checks its copy)
+            .filter(|h| {
+                h.strings_handle.is_some() || h.with_strings(&req.startup[h.head_len..]).is_ok()
+            }) {
             Some(s) => s,
             None => {
                 close_all(hs);
@@ -162,7 +166,6 @@ impl Launcher {
             sys::handle_close(image_vmo);
             return self.reply(key, txid, st, None);
         }
-        let forwarded = &fwd[..];
         // Every program gets a job of its own under the launcher's (S4.5): it can make no more
         // processes than its allowance (OD247), only a few threads, and a bounded amount of memory, whatever it does.
         // (PL8: the regions of its address space are a quota too, no constant: a field of the limits record, AC3)
@@ -181,7 +184,7 @@ impl Launcher {
             .with_regions(PROGRAM_REGIONS),
         );
         if j.status != 0 {
-            close_all(forwarded);
+            close_all(&fwd);
             sys::handle_close(image_vmo);
             return self.reply(key, txid, j.status, None);
         }
@@ -189,7 +192,24 @@ impl Launcher {
         // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
         // real-time budget. (Without this every job inherits the root's 63.)
         let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
-        let result = image.spawn_exact(req.startup, forwarded, job);
+        // (LLIM3: the strings of a request over the inline limit are in a VMO the sender made, in its own job: here they are copied into one of the new
+        // program's job, so the program pays for what it was given, and the sender's is closed at once; the copy is in pieces of one message's size, and the
+        // sender's VMO is first held to be plain committed memory, so no read waits for a pager)
+        if let Some(n) = startup.strings_handle.map(|n| n as usize) {
+            match rehome_strings(fwd[n], startup.strings_len, job) {
+                Ok(h) => {
+                    sys::handle_close(fwd[n]);
+                    fwd[n] = h;
+                }
+                Err(st) => {
+                    close_all(&fwd);
+                    sys::handle_close(job);
+                    sys::handle_close(image_vmo);
+                    return self.reply(key, txid, st, None);
+                }
+            }
+        }
+        let result = image.spawn_exact(req.startup, &fwd, job);
         // (the process holds the job now; ours is not needed, and must not be kept: a
         // handle to its own job's MANAGE would let the launcher outlive nothing useful)
         sys::handle_close(job);
@@ -209,6 +229,48 @@ impl Launcher {
             }
         }
     }
+}
+
+/// A copy of the `len` bytes of VMO `src` in a VMO charged to `job` (READ, TRANSFER and INSPECT), or the status to answer: BAD_REQUEST for a VMO that is
+/// not plain committed memory (a read of it could wait on its pager) or is over `BLOCK_MAX`, the kernel's for a job that cannot hold it.
+fn rehome_strings(src: u64, len: usize, job: u64) -> Result<u64, i32> {
+    if len > proto::startup::BLOCK_MAX || !startup::plain_committed_vmo(src, len) {
+        return Err(status::BAD_REQUEST);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(abi::limits::MAX_MSG_BYTES).is_err() {
+        return Err(abi::status::Status::NoMemory.code());
+    }
+    buf.resize(abi::limits::MAX_MSG_BYTES, 0);
+    let v = sys::vmo_create_bytes(len as u64, job, 0);
+    if v.status != 0 {
+        return Err(v.status);
+    }
+    let dst = v.a1 as u64;
+    let mut at = 0usize;
+    while at < len {
+        let n = (len - at).min(buf.len());
+        let st = match sys::vmo_read_all(src, at as u64, &mut buf[..n]) {
+            0 => sys::vmo_write_all(dst, at as u64, &buf[..n]),
+            e => e,
+        };
+        if st != 0 {
+            sys::handle_close(dst);
+            return Err(st);
+        }
+        at += n;
+    }
+    let d = sys::handle_duplicate(
+        dst,
+        abi::rights::Rights::READ.0
+            | abi::rights::Rights::TRANSFER.0
+            | abi::rights::Rights::INSPECT.0,
+    );
+    sys::handle_close(dst);
+    if d.status != 0 {
+        return Err(d.status);
+    }
+    Ok(d.a1 as u64)
 }
 
 #[no_mangle]

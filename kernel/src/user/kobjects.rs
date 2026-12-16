@@ -364,7 +364,7 @@ pub fn send_roots(end: &KernelEnd, roots: Roots) -> Result<(), Status> {
         namespace: Vec::new(),
         roles: Roots::roles(0).to_vec(),
     }
-    .encode();
+    .encode_inline();
     let Ok(msg) = msg else {
         roots.discard();
         return Err(Status::InvalidArgs);

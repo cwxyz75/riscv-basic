@@ -62,7 +62,7 @@ fn spawn_prog_env(
         env,
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, handles, job).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
@@ -647,7 +647,11 @@ fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Det
         ..Startup::default()
     };
     let reg = image
-        .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], rj)
+        .spawn_in(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[reg_theirs],
+            rj,
+        )
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish_conn = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
@@ -2741,7 +2745,11 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
             ..Startup::default()
         };
         let reg = image
-            .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], rj)
+            .spawn_in(
+                &s.encode_inline().map_err(|_| msg_at(line!()))?,
+                &[reg_theirs],
+                rj,
+            )
             .map_err(|_| msg_at(line!()))?;
         procs.push(reg);
         let mut root = Fs::new(reg_mine);
@@ -2942,7 +2950,7 @@ pub fn c_sockets_over_the_stack() -> Outcome {
                 .into_iter()
                 .collect(),
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let p = image
             .spawn(&bytes, &[out_theirs, svc_view.ch])
             .map_err(|e| {
@@ -3089,7 +3097,7 @@ fn run_with_svc(
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &handles).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));

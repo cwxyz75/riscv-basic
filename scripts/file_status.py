@@ -15,7 +15,7 @@ LIBC = "libc/src/fd.rs"
 # The servers that speak the file protocol (the others use their own status modules).
 SERVERS = ["devd", "fsd", "launcher", "memfsd", "procd", "registryd"]
 ERRNO = {"ENOENT": 2, "EEXIST": 17, "ENOTEMPTY": 39, "EISDIR": 21, "ENOTDIR": 20, "ENAMETOOLONG": 36, "EDQUOT": 122, "EINVAL": 22,
-         "EIO": 5, "ELOOP": 40, "EILSEQ": 84, "ENOSPC": 28, "ENOEXEC": 8}
+         "EIO": 5, "ELOOP": 40, "EILSEQ": 84, "ENOSPC": 28, "ENOEXEC": 8, "E2BIG": 7}
 
 
 def read(path, root):
@@ -63,7 +63,7 @@ def problems(root=ROOT):
     errnos = libc_errnos(read(LIBC, root))
     rows = {}
     errs = []
-    row_re = r"\|\s*(-?\d+)\s*\|\s*`([A-Z_]+)`\s*\|[^|]*\|\s*`(E[A-Z]+)` (\d+)\s*\|([^|]*)\|\s*$"
+    row_re = r"\|\s*(-?\d+)\s*\|\s*`([A-Z_]+)`\s*\|[^|]*\|\s*`(E[A-Z0-9]+)` (\d+)\s*\|([^|]*)\|\s*$"
     for line in read(DOC, root).splitlines():
         m = re.match(row_re, line)
         if m:

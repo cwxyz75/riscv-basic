@@ -525,7 +525,7 @@ pub fn request_ids_consoled() -> Outcome {
         ],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(
             &bytes,

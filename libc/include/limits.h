@@ -4,7 +4,7 @@
 #define PATH_MAX 4096
 #define NAME_MAX 255
 #define PIPE_BUF 4096
-#define ARG_MAX 131072
+#define ARG_MAX 2097152
 #define LINE_MAX 2048
 #define NGROUPS_MAX 65536
 #define SSIZE_MAX LONG_MAX

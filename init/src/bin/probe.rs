@@ -96,7 +96,8 @@ fn spawn_child(p: &prog::Prog) -> i32 {
     let Some(out) = p.stdout else {
         return -2;
     };
-    let msg = match proto::spawn::encode(1, b"probe", &[b"probe", b"accounts", b"once"], &[]) {
+    let msg = match proto::spawn::encode_inline(1, b"probe", &[b"probe", b"accounts", b"once"], &[])
+    {
         Ok(m) => m,
         Err(_) => return -3,
     };
@@ -183,7 +184,8 @@ fn retry_spawn(p: &prog::Prog) -> i32 {
     let (Some(ch), Some(out)) = (p.env.handle(proto::startup::Role::ServiceSpawn), p.stdout) else {
         return 1;
     };
-    let Ok(msg) = proto::spawn::encode(9, b"probe", &[b"probe", b"accounts", b"once"], &[]) else {
+    let Ok(msg) = proto::spawn::encode_inline(9, b"probe", &[b"probe", b"accounts", b"once"], &[])
+    else {
         return 2;
     };
     let mut hs = [0u64; 3];

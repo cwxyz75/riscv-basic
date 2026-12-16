@@ -23,7 +23,7 @@ impl Rng {
 
 #[test]
 fn startup_refuses_ambiguous_namespaces_and_nul() {
-    let enc = |s: &Startup| s.encode();
+    let enc = |s: &Startup| s.encode().map(|e| e.inline().unwrap());
     let dup = Startup {
         namespace: vec![(b".".to_vec(), 0), (b".".to_vec(), 1)],
         ..Startup::default()
@@ -50,7 +50,7 @@ fn startup_refuses_ambiguous_namespaces_and_nul() {
         roles: vec![(Role::Stdin, 2)],
         ..Startup::default()
     };
-    let mut bytes = good.encode().unwrap();
+    let mut bytes = good.encode().unwrap().inline().unwrap();
     assert_eq!(Startup::decode(&bytes, 3).unwrap(), good);
     let at = bytes.iter().position(|&b| b == b'/').unwrap();
     bytes[at] = b'.';
@@ -63,7 +63,7 @@ fn startup_refuses_handles_nobody_refers_to() {
         roles: vec![(Role::Stdin, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().unwrap();
+    let bytes = s.encode().unwrap().inline().unwrap();
     assert!(Startup::decode(&bytes, 1).is_ok());
     assert_eq!(
         Startup::decode(&bytes, 2),
@@ -98,10 +98,11 @@ fn the_startup_encoder_is_the_decoders_dual() {
 #[test]
 fn startup_golden_with_environment_pins_the_order() {
     // args ["a"], env ["E=1"], no namespace, roles [(Stdout, 0)], one handle
-    let want: Vec<u8> = "52 41 54 53 01 00 00 00 01 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 \
-         01 00 61 \
-         03 00 45 3d 31 \
-         02 00 00 00 00 00 00 00"
+    let want: Vec<u8> = "52 41 54 53 02 00 00 00 01 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 \
+         0c 00 00 00 ff ff ff ff \
+         02 00 00 00 00 00 00 00 \
+         01 00 00 00 61 \
+         03 00 00 00 45 3d 31"
         .split_whitespace()
         .map(|b| u8::from_str_radix(b, 16).unwrap())
         .collect();
@@ -111,7 +112,7 @@ fn startup_golden_with_environment_pins_the_order() {
         namespace: vec![],
         roles: vec![(Role::Stdout, 0)],
     };
-    assert_eq!(s.encode().unwrap(), want);
+    assert_eq!(s.encode().unwrap().inline().unwrap(), want);
     let d = Startup::decode(&want, 1).unwrap();
     assert_eq!(d.args, vec![b"a".to_vec()]);
     assert_eq!(d.env, vec![b"E=1".to_vec()]);
@@ -262,11 +263,11 @@ fn startup_namespace_prefixes_are_checked_paths() {
         b"/a/./b",
         b"/a b",
         b"/nul\0",
-        &[b'/'; 1025][..],
+        &[b'/'; 4097][..],
     ] {
         assert!(!valid_prefix(bad), "{:?}", bad);
     }
-    // a message with a /svc entry round-trips, and eight entries is the limit
+    // a message with a /svc entry round-trips, and 245 entries are more handles than a launch request carries
     let s = Startup {
         namespace: vec![
             (b"/".to_vec(), 0),
@@ -275,11 +276,13 @@ fn startup_namespace_prefixes_are_checked_paths() {
         ],
         ..Startup::default()
     };
-    let bytes = s.encode().unwrap();
+    let bytes = s.encode().unwrap().inline().unwrap();
     assert_eq!(Startup::decode(&bytes, 3).unwrap(), s);
     let many = Startup {
-        namespace: (0..9).map(|i| (format!("/n{i}").into_bytes(), i)).collect(),
+        namespace: (0..253)
+            .map(|i| (format!("/n{i}").into_bytes(), i))
+            .collect(),
         ..Startup::default()
     };
-    assert_eq!(many.encode(), Err(StartupError::Limit));
+    assert_eq!(many.encode(), Err(StartupError::TooBig));
 }

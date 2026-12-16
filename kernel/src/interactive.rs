@@ -109,7 +109,7 @@ pub fn run() -> crate::report::Report {
             namespace: Vec::new(),
             roles,
         }
-        .encode()
+        .encode_inline()
         .map_err(|e| format!("startup: {e:?}"))?;
         let [job, resource, debug] = roots.handles();
         if let Err(e) = end.write_handles(&msg, &[image, user_sock, job, resource, debug]) {

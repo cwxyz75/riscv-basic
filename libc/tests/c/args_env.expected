@@ -1,0 +1,7 @@
+env 1000 ok
+env 10000 ok
+a program's own environ array, then setenv: 1
+the program's array is as it was: 1
+putenv replaces in place: 1
+clearenv leaves none: 1
+env: 0 failures

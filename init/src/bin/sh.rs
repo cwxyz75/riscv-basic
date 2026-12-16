@@ -402,6 +402,19 @@ fn close_all(hs: &[u64]) {
     }
 }
 
+/// The strings of a spawn request that did not fit inline (LLIM3): `len` bytes from the start of the VMO `h` (a handle the requester made and sent; the caller
+/// closes it). `None` if it is not a VMO, is shorter than `len`, or cannot be held. `len` is at most `proto::startup::BLOCK_MAX` (the request's decoder
+/// refuses more).
+fn read_strings_vmo(h: u64, len: usize) -> Option<Vec<u8>> {
+    if len > proto::startup::BLOCK_MAX || !rt::startup::plain_committed_vmo(h, len) {
+        return None;
+    }
+    let mut block: Vec<u8> = Vec::new();
+    block.try_reserve_exact(len).ok()?;
+    block.resize(len, 0);
+    (sys::vmo_read_all(h, 0, &mut block) == 0).then_some(block)
+}
+
 /// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
 const ABI_MISMATCH_MSG: &str =
     "program was built for another ABI than this system's, or has no ABI note";
@@ -922,7 +935,7 @@ impl Os {
             let mut served = 0;
             let mut keep = true;
             while served < 4 {
-                let mut hs = [0u64; proto::spawn::HANDLES + 1];
+                let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
                 let ch = self.brokers[i].ch;
                 let r =
                     sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
@@ -1067,8 +1080,39 @@ impl Os {
                 }
             }
         };
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read here, once, and the handle closed)
+        let block: Vec<u8>;
+        let mut hs = hs;
         let req = match proto::spawn::decode_message(msg) {
             Ok(proto::spawn::Message::Spawn(r)) => r,
+            Ok(proto::spawn::Message::SpawnSplit(head)) => {
+                if hs.len() != proto::spawn::HANDLES_WITH_VMO {
+                    close_all(hs);
+                    reply(proto::file::status::BAD_REQUEST, 0, None);
+                    return false;
+                }
+                let vmo = hs[proto::spawn::HANDLES];
+                hs = &hs[..proto::spawn::HANDLES];
+                let read = read_strings_vmo(vmo, head.strings_len);
+                sys::handle_close(vmo);
+                match read {
+                    Some(b) => block = b,
+                    None => {
+                        close_all(hs);
+                        reply(proto::file::status::BAD_REQUEST, 0, None);
+                        return false;
+                    }
+                }
+                match head.with_strings(&block) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        close_all(hs);
+                        let (st, keep) = e.refusal();
+                        reply(st, 0, None);
+                        return keep;
+                    }
+                }
+            }
             Ok(proto::spawn::Message::Term { what, value, .. }) => {
                 close_all(hs);
                 // the terminal belongs to the foreground job: a program of its chains may read and set the mode and read the
@@ -1163,6 +1207,12 @@ impl Os {
                     None => proto::file::status::NOT_FOUND,
                 };
                 reply(st, 0, None);
+                return true;
+            }
+            // (the arguments are over Linux's ARG_MAX or a string over MAX_ARG_STRLEN: the requester's `E2BIG`; the channel is fine)
+            Err(e) if e.refusal().1 => {
+                close_all(hs);
+                reply(e.refusal().0, 0, None);
                 return true;
             }
             Err(_) => {
@@ -1457,6 +1507,19 @@ impl Os {
         env: &[(String, String)],
         io: ProcIo,
     ) -> Result<u64, HostError> {
+        // (LLIM3, OD408: a command ish starts is held to the limits a program's request is: Linux's ARG_MAX and MAX_ARG_STRLEN, refused before anything starts)
+        let pairs = env.iter().map(|(k, v)| k.len() + 1 + v.len());
+        let strings = argv.iter().map(|a| a.len()).chain(pairs.clone());
+        let too_long = strings.clone().any(|n| n >= proto::startup::ARG_STRLEN_MAX)
+            || argv
+                .first()
+                .is_some_and(|p| p.len() >= proto::startup::ARG_STRLEN_MAX)
+            || strings.fold(argv.first().map_or(1, |p| p.len() + 1), |n, l| {
+                n.saturating_add(proto::startup::arg_cost(l))
+            }) > proto::startup::ARG_MAX;
+        if too_long {
+            return Err(HostError::Other(String::from("argument list too long")));
+        }
         let bytes: Vec<Vec<u8>> = argv.iter().map(|a| a.as_bytes().to_vec()).collect();
         let envb: Vec<(Vec<u8>, Vec<u8>)> = env
             .iter()

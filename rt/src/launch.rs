@@ -31,7 +31,8 @@ pub fn spawn_via(
     txid: u32,
     processes: u16,
 ) -> Result<u64, i32> {
-    let startup_bytes = startup.encode().map_err(|_| -4)?;
+    // (LLIM3: strings over the inline limit go in a VMO of ours, which travels with the other handles: the launcher forwards it and never reads it)
+    let (startup_bytes, fwd) = crate::startup::pack(startup, forward.to_vec(), 0)?;
     let req = launch::Spawn {
         txid,
         image_offset: offset,
@@ -40,15 +41,19 @@ pub fn spawn_via(
         startup: &startup_bytes,
     }
     .encode()
-    .map_err(|_| -4)?;
+    .map_err(|_| {
+        close_extra(forward, &fwd);
+        -4
+    })?;
     // The launcher needs its own handle to the image (ours stays ours).
     let d = sys::handle_duplicate(image_vmo, Rights::SAME.0);
     if d.status != 0 {
+        close_extra(forward, &fwd);
         return Err(d.status);
     }
-    let mut hs: Vec<u64> = Vec::with_capacity(1 + forward.len());
+    let mut hs: Vec<u64> = Vec::with_capacity(1 + fwd.len());
     hs.push(d.a1 as u64);
-    hs.extend_from_slice(forward);
+    hs.extend_from_slice(&fwd);
     // A reply to an earlier request (one that arrived after its caller gave up) is discarded, with
     // the process handle it may carry (closing the last handle to a started process ends it).
     rpc::discard_queued(ch, &mut [0u8; 16]);
@@ -66,6 +71,7 @@ pub fn spawn_via(
         Ok(x) => x,
         Err(e) => {
             sys::handle_close(d.a1 as u64);
+            close_extra(forward, &fwd);
             return Err(e);
         }
     };
@@ -84,5 +90,12 @@ pub fn spawn_via(
             close_handles();
             Err(-4)
         }
+    }
+}
+
+/// Close the handle `pack` added (the strings' VMO), if there is one: the caller's own `forward` handles stay as `spawn_via` has always left them.
+fn close_extra(forward: &[u64], packed: &[u64]) {
+    if let Some(&h) = packed.get(forward.len()) {
+        sys::handle_close(h);
     }
 }

@@ -1,0 +1,14 @@
+sysconf(_SC_ARG_MAX) >= 2097152: 1
+a: argc 100004, envc 1, bytes 550021, fnv 6b6defdf
+a: spawned 1, exited with 0 1
+b: argc 5, envc 1, bytes 131092, fnv a7c793f3
+b: spawned 1, exited with 0 1
+c: argc 4, envc 1000, bytes 1000010, fnv 9484a004
+c: spawned 1, exited with 0 1
+d: the arguments total 2 MiB less 64 KiB by Linux's count: 1
+d: argc 205, envc 1, bytes 2029751, fnv bcf2a05b
+d: spawned 1, exited with 0 1
+a string of 131,072 bytes: E2BIG 1
+the arguments total over 2 MiB and 64 KiB: 1
+2 MiB and 64 KiB in all: E2BIG 1
+args: done

@@ -21,6 +21,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
     posix_tests.py --wait-self-test   (the epic gate, job `host (rest)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
+    posix_tests.py --args-c           print the host's transcript of `libc/tests/c/args.c` (`ctest args`, a Linux host's: `args.expected`; `--args-env-c`: `args_env.expected`)
     posix_tests.py --limits-c         print the host's transcript of `libc/tests/c/limits.c` (`ctest limits`, a Linux host's: `limits.expected`)
     posix_tests.py --rwlock-c         print the host's transcript of `libc/tests/c/rwlock.c` (`ctest rwlock`; a Linux host's: `rwlock.expected`)
     posix_tests.py --self-test
@@ -309,6 +310,9 @@ def wait_self_test():
     wait_c_expected("pollmany", "spawnin", expected="pipein.expected")
     wait_c_expected("fdkinds")
     wait_c_expected("limits")
+    # LLIM3: the arguments and the environment at Linux's size (the host is Linux: its own ARG_MAX is the transcript's oracle)
+    wait_c_expected("args", "args")
+    wait_c_expected("args", "args", "env", expected="args_env.expected")
     # (`ctest children` has its stop and continue lines: the host's run of it is the oracle there too)
     children_c_expected()
 
@@ -458,6 +462,10 @@ if __name__ == "__main__":
         print("\n".join(host_wait_c_transcript("epoll")))
     elif "--pollmany-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("pollmany")))
+    elif "--args-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("args", "args")))
+    elif "--args-env-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("args", "args", "env")))
     elif "--limits-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("limits")))
     elif "--fdkinds-c" in sys.argv:

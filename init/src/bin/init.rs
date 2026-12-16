@@ -88,7 +88,7 @@ pub fn app_main() -> i32 {
         roles: alloc::vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
         ..proto::startup::Startup::default()
     };
-    let Ok(lbytes) = launcher_startup.encode() else {
+    let Ok(lbytes) = launcher_startup.encode_inline() else {
         return 11;
     };
     let Ok(_launcher_proc) = rt::spawn::spawn(launcher_img, &lbytes, &[launcher_end, programs])
@@ -116,7 +116,7 @@ pub fn app_main() -> i32 {
         roles: alloc::vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
         ..proto::startup::Startup::default()
     };
-    let Ok(fbytes) = fs_startup.encode() else {
+    let Ok(fbytes) = fs_startup.encode_inline() else {
         return 16;
     };
     let Ok(_fs_proc) = rt::spawn::spawn(fs_img, &fbytes, &[fs_theirs, fs_image_dup.a1 as u64])
@@ -494,7 +494,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
         roles: alloc::vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
         ..proto::startup::Startup::default()
     };
-    let Ok(sbytes) = startup.encode() else {
+    let Ok(sbytes) = startup.encode_inline() else {
         return 23;
     };
     let Ok(consoled) = rt::spawn::spawn(cimg, &sbytes, &[serial, tty_theirs, ctl_theirs]) else {
@@ -547,7 +547,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
                                     roles: alloc::vec![(Role::Stdout, 0)],
                                     ..Default::default()
                                 };
-                                let bytes = st.encode().ok()?;
+                                let bytes = st.encode_inline().ok()?;
                                 let out_w = narrow_handle(
                                     out.a2 as u64,
                                     Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
@@ -1148,7 +1148,7 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
         ],
         ..proto::startup::Startup::default()
     };
-    let bytes = startup.encode().ok()?;
+    let bytes = startup.encode_inline().ok()?;
     let p = bin
         .spawn_in(&bytes, &[res, ctl_theirs, att_memd], services)
         .ok()?;
@@ -1248,7 +1248,7 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
         },
         ..proto::startup::Startup::default()
     };
-    let Ok(bytes) = startup.encode() else {
+    let Ok(bytes) = startup.encode_inline() else {
         return 53;
     };
     let mut handles = alloc::vec![image, ser, j, r];

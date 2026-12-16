@@ -15167,7 +15167,9 @@ fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
         offset: 0,
         len: total,
     };
-    let startup = Startup::default().encode().map_err(|_| msg_at(line!()))?;
+    let startup = Startup::default()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&startup, &[], j)
         .map_err(|e| detail(&alloc::format!("spawn: {e:?}")))?;
@@ -15412,7 +15414,7 @@ impl MemdRig {
             ],
             ..Startup::default()
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let proc = image
             .spawn_in(&bytes, &[res, ctl_theirs, attach_theirs], job)
             .map_err(|e| {
@@ -15535,7 +15537,7 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
         roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[in_r_child, out_w_child], job)
         .map_err(|e| {
@@ -16817,7 +16819,7 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
         roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let fj = job(root, u64::MAX, u64::MAX, u64::MAX);
     sys::handle_close(root);
@@ -17122,7 +17124,7 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         ],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let pd = image
         .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
         .map_err(|e| {
@@ -27716,7 +27718,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         args: vec![b"hello".to_vec()],
         ..Startup::default()
     }
-    .encode()
+    .encode_inline()
     .map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -27810,7 +27812,7 @@ fn abi_conformance_passes() -> Outcome {
 }
 
 fn send_startup(mine: u64, s: &Startup, handles: &[u64]) -> Outcome {
-    let bytes = s.encode().map_err(|e| {
+    let bytes = s.encode_inline().map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("encode: {e:?}"));
         d
@@ -28283,7 +28285,7 @@ fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
         roles: vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, theirs_jobs])
         .map(track)
@@ -28372,7 +28374,7 @@ fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail
         roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     Ok((bytes, in_w, in_r_child, out_r, out_w_child))
 }
 
@@ -28667,7 +28669,7 @@ fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
         roles: vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
         Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
         None => image.spawn(&bytes, &[theirs, image_dup]),
@@ -29398,7 +29400,7 @@ fn start_registry() -> Result<(u64, Fs), Detail> {
         roles: vec![(Role::ServiceRegistry, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[theirs]).map(track).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn registryd: {e:?}"));
@@ -29733,7 +29735,7 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
         roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher(
         lch,
         bi,
@@ -32614,7 +32616,7 @@ impl BlkRig {
                     roles,
                     ..Startup::default()
                 };
-                s.encode().map_err(|_| msg_at(line!()))
+                s.encode_inline().map_err(|_| msg_at(line!()))
             })();
             let bytes = match claimed {
                 Ok(b) => b,
@@ -36313,7 +36315,7 @@ fn c_transcript_matches_the_host() -> Outcome {
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, slash.ch, dot.ch])
         .map_err(|e| {
@@ -36375,7 +36377,7 @@ fn lua_script_matches_the_host_build() -> Outcome {
         roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
         .map_err(|e| {
@@ -36466,7 +36468,7 @@ fn run_lua_upstream(file: &str) -> Outcome {
         namespace: vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
         roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
         .map_err(|e| {
@@ -36569,7 +36571,7 @@ fn run_basic_golden(
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[out_theirs, ro.ch]).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn basic: {e:?}"));
@@ -37383,7 +37385,7 @@ fn spawn_devmgr(res: u64, bi: u64, theirs: u64, mj: u64, drivers: u64) -> Result
         ],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, &hs, mj).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn devmgr: {e:?}"));
@@ -37422,7 +37424,7 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
         roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, blk_ch])
         .map(track)
@@ -37537,7 +37539,7 @@ impl DiskRig {
             roles,
             ..Startup::default()
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
         let p = image.spawn_in(&bytes, &hs, fj).map(track).map_err(|e| {
             let mut d = Detail::new();
@@ -38247,7 +38249,7 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
         roles: vec![(Role::Stdout, 1), (Role::Stdin, 2)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let c = image
         .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
         .map_err(|e| {
@@ -38990,7 +38992,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
     };
     let reg = image
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[reg_theirs],
             job_h,
         )
@@ -39010,7 +39012,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
     };
     let clockd = image
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[devmgr_ch, publish.ch],
             job_h,
         )
@@ -39142,7 +39144,11 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         ..Startup::default()
     };
     image
-        .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], mj)
+        .spawn_in(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[reg_theirs],
+            mj,
+        )
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
@@ -39185,7 +39191,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     };
     cimage
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[cd_dm, clock_pub.ch],
             mj,
         )
@@ -39214,7 +39220,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     };
     image
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[vol_dm, publish.ch, bi_dup2],
             mj,
         )
@@ -40042,7 +40048,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     };
     let p = image
         .spawn(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[theirs, devds_registry],
         )
         .map(track)
@@ -40145,7 +40151,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         ..Startup::default()
     };
     let p = image
-        .spawn(&s.encode().map_err(|_| msg_at(line!()))?, &[theirs])
+        .spawn(&s.encode_inline().map_err(|_| msg_at(line!()))?, &[theirs])
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(mine);
@@ -49431,7 +49437,7 @@ fn serve_spawns(
             sys::clock_get() + 120_000_000_000,
         );
         ensure_eq!(w.status, 0, "a spawn request or the end of the program");
-        let mut hs = [0u64; proto::spawn::HANDLES + 1];
+        let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
         match r.status() {
             Some(S::Ok) => {}
@@ -49443,8 +49449,26 @@ fn serve_spawns(
                 return Err(d);
             }
         }
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read it and close it, as the shell does)
+        let block: Vec<u8>;
+        let mut nhs = proto::spawn::HANDLES;
         let req = match proto::spawn::decode_message(&buf[..r.a1]) {
             Ok(proto::spawn::Message::Spawn(req)) => req,
+            Ok(proto::spawn::Message::SpawnSplit(head)) => {
+                ensure_eq!(
+                    r.a2,
+                    proto::spawn::HANDLES_WITH_VMO,
+                    "three streams and the strings"
+                );
+                nhs = proto::spawn::HANDLES_WITH_VMO;
+                let vmo = hs[proto::spawn::HANDLES];
+                let mut b = vec![0u8; head.strings_len];
+                let rd = sys::vmo_read_all(vmo, 0, &mut b);
+                sys::handle_close(vmo);
+                ensure_eq!(rd, 0, "the strings VMO is read");
+                block = b;
+                head.with_strings(&block).map_err(|_| msg_at(line!()))?
+            }
             // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
             Ok(proto::spawn::Message::Signal { txid, sig, .. }) => {
                 let status = match signals_to {
@@ -49469,21 +49493,21 @@ fn serve_spawns(
             }
             _ => return Err(msg_at(line!())),
         };
-        ensure_eq!(r.a2, proto::spawn::HANDLES, "three streams");
+        ensure_eq!(r.a2, nhs, "three streams");
         let s = Startup {
             args: req.args.iter().map(|a| a.to_vec()).collect(),
             env: req.env.iter().map(|a| a.to_vec()).collect(),
             roles: vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
             ..Startup::default()
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let p = image
-            .spawn_in(&bytes, &hs[..proto::spawn::HANDLES], j)
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
-                d
-            })?;
+        // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
+        let (bytes, give) = rt::startup::pack(&s, hs[..proto::spawn::HANDLES].to_vec(), j)
+            .map_err(|_| msg_at(line!()))?;
+        let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
+            d
+        })?;
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
         let pid = match req.args.get(2) {
             Some(&a) if a == b"exitsame" => 77,
@@ -49521,6 +49545,147 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
         1,
     )
+}
+
+/// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
+/// 1,000 bytes and arguments of 2 MiB less 64 KiB by Linux's count, each child saying what it was given (the suite serves the spawn requests and starts
+/// `hello`'s `args` mode, which prints the same line: the strings of such a request travel in a VMO), and the parent is refused with `E2BIG` for a string of
+/// 131,072 bytes and for 2 MiB and 64 KiB in all. Then `ctest args env`, the environment edited in place, in a job of 64 MiB (as LLIM1's `hog`): 1,000 and 10,000
+/// variables, 100,000 `setenv`s over one name, 1,000 added, every name unset; each call leaked a copy of the whole array before. Both transcripts are a Linux
+/// host's (`args.expected`, `args_env.expected`; `scripts/posix_tests.py --args-c`, held to them by `--wait-self-test`).
+fn a_c_program_passes_linux_sized_arguments() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/args.expected");
+    const WANT_ENV: &str = include_str!("../../../libc/tests/c/args_env.expected");
+    children_run(&[b"ctest", b"args"], u64::MAX, WANT, 4)?;
+    started_run_in(
+        &[b"ctest", b"args", b"env"],
+        u64::MAX,
+        64 * 256,
+        WANT_ENV,
+        0,
+        b"bin/hello",
+    )
+}
+
+/// LLIM3: the strings VMO of a startup message or a spawn request is plain committed memory, and a server that reads it never waits on its sender. A VMO
+/// the sender wrote whole is taken; the same without INSPECT, one that is too small, a RESERVE one nothing was committed in and a pager's that nobody supplied
+/// are refused (the last would hold the reader until the pager answered). The launcher then takes a split startup (4,000 arguments: its strings are over the
+/// inline limit) and the program is given every argument and closes the VMO it came in (`hello`'s `args child` says what it was given and whether the handle
+/// still stands); the same request with a pager's VMO in its place is BAD_REQUEST, and nothing is started.
+fn a_strings_vmo_is_plain_memory_and_the_launcher_takes_it() -> Outcome {
+    let all = Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0;
+    let v = ok(sys::vmo_create_bytes(8192, 0, 0), "a VMO")?.a1 as u64;
+    ensure_eq!(sys::vmo_write_all(v, 0, &[7u8; 8192]), 0, "written whole");
+    let d = ok(sys::handle_duplicate(v, all), "the dup the senders make")?.a1 as u64;
+    ensure!(
+        rt::startup::plain_committed_vmo(d, 8192),
+        "a VMO written whole is plain"
+    );
+    ensure!(
+        rt::startup::plain_committed_vmo(d, 5000),
+        "and a part of it"
+    );
+    ensure!(
+        !rt::startup::plain_committed_vmo(d, 8193),
+        "a length past its size is refused"
+    );
+    let blind = ok(
+        sys::handle_duplicate(v, Rights::READ.0 | Rights::TRANSFER.0),
+        "a dup without INSPECT",
+    )?
+    .a1 as u64;
+    ensure!(
+        !rt::startup::plain_committed_vmo(blind, 8192),
+        "a handle that cannot be inspected is refused"
+    );
+    let r = ok(
+        sys::vmo_create_bytes(8192, 0, rt::abi::vmo_flags::RESERVE),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    ensure!(
+        !rt::startup::plain_committed_vmo(r, 8192),
+        "a VMO nothing was committed in is refused"
+    );
+    let pg = ok(sys::pager_create(), "a pager")?;
+    let pv = ok(
+        sys::pager_create_vmo(pg.a1 as u64, 1, 8192, 0),
+        "a pager's VMO",
+    )?
+    .a1 as u64;
+    ensure!(
+        !rt::startup::plain_committed_vmo(pv, 8192),
+        "a pager's VMO that nobody supplied is refused"
+    );
+    // a pager's VMO of two pages with only the second supplied: its committed count is the length asked for, and the first page would wait for the pager
+    let pg2 = ok(sys::pager_create(), "a second pager")?;
+    let pv2 = ok(sys::pager_create_vmo(pg2.a1 as u64, 2, 8192, 0), "its VMO")?.a1 as u64;
+    let src = ok(sys::vmo_create_bytes(4096, 0, 0), "the page to supply")?.a1 as u64;
+    ensure_eq!(sys::vmo_write_all(src, 0, &[9u8; 4096]), 0, "its bytes");
+    ok(
+        sys::pager_supply(pg2.a1 as u64, pv2, 4096, 4096, src, 0),
+        "the second page is supplied",
+    )?;
+    ensure!(
+        !rt::startup::plain_committed_vmo(pv2, 4096),
+        "a pager's VMO with another page supplied is refused"
+    );
+    ensure!(
+        !rt::startup::plain_committed_vmo(pv2, 8192),
+        "and for the whole of it"
+    );
+    for h in [pv2, src, pg2.a1 as u64] {
+        sys::handle_close(h);
+    }
+    // the launcher: a split startup
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let mut args: Vec<Vec<u8>> = vec![
+        b"hello".to_vec(),
+        b"args".to_vec(),
+        b"child".to_vec(),
+        b"t".to_vec(),
+    ];
+    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
+    let st = Startup {
+        args,
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        ..Startup::default()
+    };
+    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
+    let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(hs.len(), 3, "the strings are the third handle");
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
+    ensure_eq!(status, 0, "the launcher started it");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    sys::handle_close(in_w);
+    let out = read_to_end(out_r)?;
+    ensure!(
+        out.starts_with(b"t: argc 4004, envc 0, bytes 40010, fnv "),
+        "what the program was given"
+    );
+    wait_ended(proc, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(proc).a1 as i64,
+        0,
+        "it saw no strings handle left open"
+    );
+    sys::handle_close(proc);
+    // the same with a pager's VMO in the strings' place
+    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
+    let (bytes, mut hs) =
+        rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    sys::handle_close(hs[2]);
+    hs[2] = pv;
+    let (status, proc) = ask_launcher(ch, bi, 2, off, len, &bytes, &hs)?;
+    ensure_eq!(status, proto::file::status::BAD_REQUEST, "a pager's VMO");
+    ensure!(proc.is_none(), "nothing was started");
+    sys::handle_close(in_w);
+    sys::handle_close(out_r);
+    for h in [v, d, blind, r, pg.a1 as u64] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }
 
 /// EPL2: `ctest fdkinds` (`libc/tests/c/fdkinds.c`): `eventfd`, `timerfd` and `signalfd`, each alone and in an epoll set. Its
@@ -49564,7 +49729,7 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, dot.ch], j)
         .map_err(|e| {
@@ -49616,6 +49781,18 @@ fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcom
 
 /// [`children_run`] with the image the program's starts get.
 fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]) -> Outcome {
+    started_run_in(args, objects, u64::MAX, want, starts, kid)
+}
+
+/// [`started_run`] in a job whose page limit is `pages` (`u64::MAX`: none).
+fn started_run_in(
+    args: &[&[u8]],
+    objects: u64,
+    pages: u64,
+    want: &str,
+    starts: u32,
+    kid: &[u8],
+) -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -49630,8 +49807,9 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
         len,
     };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
     let mut limits = OPEN_LIMITS;
+    limits[2] = pages;
     limits[4] = objects;
     ensure_eq!(
         sys::job_set_limits_with(j, &sys::JobLimits::new(limits)).status,
@@ -49657,7 +49835,7 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
         roles,
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -49714,7 +49892,7 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
         args: vec![b"ctest".to_vec(), b"memlimit".to_vec()],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -49753,7 +49931,7 @@ fn a_c_program_names_its_threads() -> Outcome {
         args: vec![b"ctest".to_vec(), b"names".to_vec()],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[]).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -49980,7 +50158,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         args: vec![b"ctest".to_vec(), b"trim".to_vec()],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -50034,7 +50212,7 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         namespace: vec![(b"/".to_vec(), 0), (b".".to_vec(), 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[slash.ch, dot.ch], j)
         .map_err(|e| {
@@ -50126,7 +50304,7 @@ fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher_for(
         ch,
         bi,
@@ -50264,7 +50442,7 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
         .map_err(|e| {
@@ -57229,6 +57407,14 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_waits_for_200_children_by_events",
             a_c_program_waits_for_200_children_by_events,
+        ),
+        (
+            "a_c_program_passes_linux_sized_arguments",
+            a_c_program_passes_linux_sized_arguments,
+        ),
+        (
+            "a_strings_vmo_is_plain_memory_and_the_launcher_takes_it",
+            a_strings_vmo_is_plain_memory_and_the_launcher_takes_it,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",

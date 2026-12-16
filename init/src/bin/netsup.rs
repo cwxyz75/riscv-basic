@@ -406,7 +406,7 @@ fn spawn_driver(h: &Held, image: rt::spawn::ImageRef) -> Result<(u64, u64), i32>
         },
         ..Startup::default()
     };
-    let Ok(bytes) = s.encode() else {
+    let Ok(bytes) = s.encode_inline() else {
         for x in handles.into_iter().chain([stack_end]) {
             sys::handle_close(x);
         }
@@ -953,7 +953,7 @@ fn spawn_netd(
         },
         ..Startup::default()
     };
-    let Ok(bytes) = s.encode() else {
+    let Ok(bytes) = s.encode_inline() else {
         return Err(21);
     };
     match image.spawn(&bytes, &hs) {
@@ -1040,7 +1040,7 @@ fn spawn_dhcpc(h: &Held, image: rt::spawn::ImageRef, registry: u64) -> Result<u6
         namespace: alloc::vec![(b"/svc".to_vec(), 0)],
         ..Startup::default()
     };
-    let Ok(bytes) = s.encode() else {
+    let Ok(bytes) = s.encode_inline() else {
         return Err(21);
     };
     match image.spawn(&bytes, &[view.ch, blob]) {
