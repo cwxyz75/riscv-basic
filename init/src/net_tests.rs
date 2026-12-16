@@ -2239,9 +2239,23 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             "no room for one more pair: {} left, a pair is {pair_cost}",
             pool - full
         );
+        {
+            let line = alloc::format!(
+                "s9: pool {pool} base {base} listening {listening} pair {pair_cost} pairs {} full {full}\n",
+                cs.len()
+            );
+            sys::debug_write(line.as_bytes());
+        }
+        // (a connect that was refused has a charge in flight until its connection is released: one pair more, at most)
         ensure!(
-            full - listening <= cs.len() as u64 * pair_cost + pair_cost / 2,
+            full - listening <= (cs.len() as u64 + 1) * pair_cost,
             "the pairs cost about what the first cost, buffers at their current size"
+        );
+        let expected = (pool - listening) / pair_cost;
+        ensure!(
+            (cs.len() as u64).abs_diff(expected) <= 1,
+            "the pairs that fit are the pool over a pair's cost, within one: {} against {expected}",
+            cs.len()
         );
         ensure!(
             other
