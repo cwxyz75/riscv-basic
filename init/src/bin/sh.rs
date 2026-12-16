@@ -1487,11 +1487,12 @@ impl Os {
                 }
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
-                    HostError::Other(ref m) if m.starts_with("quota") => proto::file::status::QUOTA,
                     // (the launcher refused a program built for another ABI: the requester's `posix_spawn` says ENOEXEC, AC1b)
                     HostError::Other(ref m) if m.starts_with(ABI_MISMATCH_MSG) => {
                         proto::file::status::ABI_MISMATCH
                     }
+                    // (no memory is the requester's ENOMEM, a limit its EAGAIN, as `posix_spawn` says on Linux; anything else is EIO)
+                    HostError::Other(ref m) => shell_core::start_refusal_status(m),
                     _ => proto::file::status::UNAVAILABLE,
                 };
                 reply(st, 0, None);
@@ -1823,11 +1824,7 @@ impl Os {
             Some(Ok(a)) => accts.mem = Some(a),
             Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
                 drop_stdio(stdio);
-                let what = if e == proto::file::status::BAD_REQUEST {
-                    "bad account limits"
-                } else {
-                    "quota"
-                };
+                let what = shell_core::account_refusal_what(e);
                 return Err(HostError::Other(format!("{what} (memory filesystem: {e})")));
             }
             _ => {}
@@ -2231,11 +2228,7 @@ impl Os {
                         Err(e) if shell_core::account_refusal_ends_start(e) => {
                             sys::handle_close(vmo);
                             close_all(&forward);
-                            let what = if e == proto::file::status::BAD_REQUEST {
-                                "bad account limits"
-                            } else {
-                                "quota"
-                            };
+                            let what = shell_core::account_refusal_what(e);
                             return Err(HostError::Other(format!("{what} (volume: {e})")));
                         }
                         Err(_) => None,
@@ -2321,7 +2314,7 @@ impl Os {
                 if e == proto::file::status::ABI_MISMATCH {
                     return Err(HostError::Other(String::from(ABI_MISMATCH_MSG)));
                 }
-                Err(HostError::Other(format!("could not start ({e})")))
+                Err(HostError::Other(shell_core::launcher_refusal(e)))
             }
         }
     }
