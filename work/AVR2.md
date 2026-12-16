@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: async-vmo
-blocked_by: [AVR1]
-refs: [AVR0, OD416, OD406, OD161, OD192, OD259, OD284, OD415, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS, T324, T354]
+blocked_by: [AVR1, AVR6]
+refs: [AVR0, AVR6, OD416, OD417, OD406, OD161, OD192, OD259, OD284, OD415, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS, T324, T354]
 ---
 
 **What.** The kernel object and the two calls of KERNEL-V1-SPEC's second amendment of 2026-12-16 (read it first; it is the contract,
@@ -40,14 +40,12 @@ and OD416 records why each alternative was rejected). This item is the kernel on
    `vmo_read` waits (bounded, lending priority, OD284), in whichever thread runs the step.
 4. **Who runs steps.** `vmo_read_async` runs the first. Every ender of AVR1's index (`pager_supply`'s finish, `pager_fail`, the swap
    answer, `pager_shrunk`, `pager_destroyed`, `pager_died`) gets, beside the threads to wake, the requests it unlinked (already
-   `STEPPING`), and steps each after letting go, a batch of `BATCH` with a preemption point between batches. The supplier of a page is
+   `STEPPING`), and the close's death of AVR1 likewise, and steps each after letting go, a batch of `BATCH` with a preemption point between batches. The supplier of a page is
    the client's pager or `memd`: the copy is charged to who made the read wait.
-5. **Swap.** A read of a swapped-out page that cannot start for want of a frame or a window page is driven today by the waiting
-   thread's tick (`swap_pass`, T324). A request has no tick: the step that registers runs the one pass a thread's wait runs, and after
-   that the request advances on the swap path's own events (an answer, a write-out that frees room: `pager_flush` at each, as the
-   answer path does now). **The PR lists, for each state in which a swap read is unsent, the event that ends it**; a state with nothing
-   in flight and no frame is real exhaustion and ends the request NO_MEMORY. If a state has neither an event nor that meaning, stop
-   that part and write it up as a spec problem (engineer.md); do not add a timer.
+5. **Swap.** A request for a swapped-out page is a waiter of the area's pager like a thread, and AVR6 has made every state of
+   that wait end by an event (its table) with no tick. A request adds nothing to it: at AVR6's entry to the starved state the creating
+   call's first step runs the pass itself, as a thread's wait does, and a later step queues AVR6's `SWAP_STARVED` unit; the outcome
+   "no frame, nothing in flight" (S5) ends the request NO_MEMORY. The suite test of the swapped-out backing is run with a frame-starved machine too.
 6. **The calls.**
    - `vmo_read_async(vmo, offset, length, job) -> status, request`. Errors in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (READ on the
      VMO; then `job`: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no MANAGE or a creation policy that denies read requests, a new
