@@ -1,20 +1,29 @@
-//! The userland allocator's pure part (LSC1, OD280, OD372): what `rt::heap` does, with the machine behind [`Env`], so that the host
-//! can run the whole of it against a reference model (`tests/model.rs`).
+//! The userland allocator's pure part (LSC1, OD280, OD372, OD408): what `rt::heap` does, with the machine behind [`Env`], so that the
+//! host can run the whole of it against a reference model (`tests/model.rs`).
 //!
-//! **The shape.** One reserved range of [`RANGE`] bytes, in pages. Three sorts of request, chosen by size and alignment alone
-//! ([`kind`]), so that a free needs nothing but the address and the layout:
+//! **The shape.** Three sorts of request, chosen by size and alignment alone ([`kind`]), so that a free needs nothing but the address
+//! and the layout:
 //! - **small** (up to [`SMALL_MAX`], 32 size classes): served from the calling thread's [`ThreadCache`] with no lock and no atomic;
 //!   the cache refills and drains in batches from the central part, where a *span* (a run of pages of one class) holds the blocks;
 //! - **medium** (up to [`MEDIUM_MAX`]): a run of pages from a chunk, under the lock;
-//! - **large**: a run of the range of its own, mapped and unmapped by itself. One freed run of at most [`SPARE_MAX_PAGES`] is kept,
-//!   so a loop of allocate and free of a big buffer does not map and unmap each time.
+//! - **large** (over [`MEDIUM_MAX`], or aligned past a page): a mapping of its own that the machine places ([`Env::map_anywhere`], as
+//!   the `mmap` threshold of glibc and musl does), with no bookkeeping here: a free is an unmap, or the one kept spare run. Only
+//!   memory bounds it (the job's page limit, the machine's commit), and a refusal is a null return.
+//!
+//! **The chunk range** is [`RANGE`] bytes (16 GiB) at a fixed base ([`Env::base`]), in the window below the mapping arena that nothing
+//! the machine places can reach (`abi::user::HEAP_WINDOW_BASE`): the half of the window the base is drawn in (HD2) is the slack. It is
+//! cut in [`CHUNK`]-sized slots and only chunks lie in it (`chunk_of` needs a fixed base), so the bookkeeping is a bit per slot, not per
+//! page. A slot may hold a mapping some program made at a fixed address: the chunk's map is refused and the slot is given up for good.
 //!
 //! **Chunks** ([`CHUNK`] bytes) are what spans and medium runs are cut from. A chunk's first page holds its own bookkeeping (the
 //! free-page mask and a record per page), so the static part is only [`Central`]. A chunk with nothing in it goes back, except one.
+//! **Which chunk has room** is a bitmap per run length (`fits`, with a summary of its non-zero words, a bit per chunk): a request of
+//! `n` pages reads the first chunk whose longest free run is at least the next power of two above `n`, and so one chunk, never a chunk
+//! that has pages free but no run of `n`.
 //!
-//! **The lock** ([`Env::locked`]) guards [`Central`] and the chunks' bookkeeping. It is never held across [`Env::map`] or
-//! [`Env::unmap`]: pages of the range are *reserved* under the lock, mapped outside it, and published under it; a run to give back
-//! is taken out under the lock, unmapped outside it, and its pages of the range are released under it.
+//! **The lock** ([`Env::locked`]) guards [`Central`] and the chunks' bookkeeping. It is never held across [`Env::map`],
+//! [`Env::map_anywhere`] or [`Env::unmap`]: a slot is *reserved* under the lock, mapped outside it, and published under it; a chunk or
+//! run to give back is taken out under the lock and unmapped outside it, and a chunk's slot is released under it afterwards.
 //!
 //! **A free by another thread** puts the block in *that* thread's cache (there is no owning cache): the cache is bounded, so it
 //! reaches the central part in a batch (OD372).
@@ -27,12 +36,22 @@ pub const PAGE: usize = 4096;
 pub const CHUNK_PAGES: usize = 64;
 /// Bytes of a chunk.
 pub const CHUNK: usize = PAGE * CHUNK_PAGES;
-/// The largest heap: 128 MiB of address space.
-pub const RANGE: usize = 128 * 1024 * 1024;
-/// Pages of the range.
-pub const RANGE_PAGES: usize = RANGE / PAGE;
+/// The window below the mapping arena that the range's base is drawn in (32 GiB: `abi::user::HEAP_WINDOW_BASE` to `MAP_ARENA_BASE`).
+pub const WINDOW: usize = (abi::user::MAP_ARENA_BASE - abi::user::HEAP_WINDOW_BASE) as usize;
+/// The chunk range: half the window, 16 GiB of address space (the other half is the slack its base is drawn in). Only chunks, which
+/// hold the blocks of up to [`MEDIUM_MAX`] bytes, lie in it.
+pub const RANGE: usize = WINDOW / 2;
 /// Chunk-sized slots of the range.
 pub const SLOTS: usize = RANGE / CHUNK;
+/// Words of a bitmap with a bit per slot.
+const WORDS: usize = SLOTS / 64;
+/// Words of a summary of such a bitmap, a bit per word.
+const SUMS: usize = WORDS / 64;
+const _: () = assert!(SLOTS == WORDS * 64 && WORDS == SUMS * 64);
+/// The classes of free run a chunk is published under: at least 1, 2, 4, 8, 16 and 32 pages (the longest run asked of a chunk is
+/// [`MEDIUM_MAX`] / [`PAGE`] = 32 pages; a span is at most 8).
+pub const RUN_CLASSES: usize = 6;
+const _: () = assert!(MEDIUM_MAX / PAGE <= 1 << (RUN_CLASSES - 1));
 /// The largest request served from size classes.
 pub const SMALL_MAX: usize = 8192;
 /// The largest request served as a page run of a chunk.
@@ -112,7 +131,8 @@ pub enum Kind {
 /// The kind of a request of `size` bytes aligned to `align` (a power of two); `None` if no heap could hold it.
 pub fn kind(size: usize, align: usize) -> Option<Kind> {
     let size = size.max(1);
-    if size > RANGE || align > RANGE {
+    // (the bound of Rust's `Layout`; and an alignment no address of the user half has)
+    if size > isize::MAX as usize || align as u64 > abi::user::TOP {
         return None;
     }
     if align <= PAGE {
@@ -145,12 +165,27 @@ pub trait Env {
     fn read(&self, addr: usize) -> usize;
     /// Store `v` in the word at `addr`.
     fn write(&self, addr: usize, v: usize);
-    /// Make `len` bytes of zeroed memory at `addr`; false if the machine will not. Never called under the lock.
-    fn map(&self, addr: usize, len: usize) -> bool;
+    /// Make `len` bytes of zeroed memory at `addr`, inside the chunk range. Refused with [`MapError::Overlap`] when something of the
+    /// program's own is mapped there, and with [`MapError::Refused`] when the machine will not (the job's limit, no memory). Never
+    /// called under the lock.
+    fn map(&self, addr: usize, len: usize) -> Result<(), MapError>;
+    /// Make `len` bytes of zeroed memory at an address the machine chooses, outside the chunk range and aligned to `align` (a power of
+    /// two, at least a page), charging nothing beyond `len`; `None` if the machine will not. Never called under the lock.
+    fn map_anywhere(&self, len: usize, align: usize) -> Option<usize>;
     /// Give the memory at `addr` back. Never called under the lock.
     fn unmap(&self, addr: usize, len: usize) -> bool;
-    /// Where the range starts (a page address, not 0). Read once; may be called under the lock, so it must do nothing but compute.
+    /// Where the chunk range starts (a page address, not 0, with `base() + RANGE` at most `abi::user::MAP_ARENA_BASE`). Read once;
+    /// may be called under the lock, so it must do nothing but compute.
     fn base(&self) -> usize;
+}
+
+/// Why a chunk was not mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError {
+    /// The slot overlaps a mapping of the program's own (a fixed address in the window).
+    Overlap,
+    /// The machine refused (a quota, no memory).
+    Refused,
 }
 
 /// A thread's blocks: a list per class, linked through the blocks' first words. Only its thread touches it.
@@ -202,14 +237,123 @@ const PREV: usize = 48;
 /// A chunk with nothing in it: every page but the bookkeeping is free.
 const EMPTY: usize = !1;
 
-/// The central part: everything the lock guards besides the chunks' own pages.
+/// The length of the longest run of set bits in `mask` (a chunk's free-page mask): by clearing the last bit of every run in turn, at
+/// most 63 steps.
+pub fn longest_run(mask: u64) -> u32 {
+    let (mut m, mut n) = (mask, 0);
+    while m != 0 {
+        m &= m >> 1;
+        n += 1;
+    }
+    n
+}
+
+/// The class of free run that serves `n` pages: the `b` with `2^b >= n` least.
+const fn run_class(n: usize) -> usize {
+    (usize::BITS - (n - 1).leading_zeros()) as usize
+}
+
+/// A bit per slot with a summary (a bit per word, set while the word is not 0), so that the first set bit at or after a slot is found
+/// in at most [`SUMS`] + 64 word reads. All zeros at first, so that the static part is `.bss`.
+struct Level {
+    words: [u64; WORDS],
+    sum: [u64; SUMS],
+}
+
+impl Level {
+    const NEW: Level = Level {
+        words: [0; WORDS],
+        sum: [0; SUMS],
+    };
+
+    fn get(&self, slot: usize) -> bool {
+        self.words[slot / 64] & (1 << (slot % 64)) != 0
+    }
+
+    fn set(&mut self, slot: usize) {
+        let w = slot / 64;
+        self.words[w] |= 1 << (slot % 64);
+        self.sum[w / 64] |= 1 << (w % 64);
+    }
+
+    fn clear(&mut self, slot: usize) {
+        let w = slot / 64;
+        self.words[w] &= !(1 << (slot % 64));
+        if self.words[w] == 0 {
+            self.sum[w / 64] &= !(1 << (w % 64));
+        }
+    }
+
+    /// The first set bit at or after `from`.
+    fn next(&self, from: usize) -> Option<usize> {
+        if from >= SLOTS {
+            return None;
+        }
+        let w = from / 64;
+        let bits = self.words[w] & (!0u64 << (from % 64));
+        if bits != 0 {
+            return Some(w * 64 + bits.trailing_zeros() as usize);
+        }
+        let mut s = w / 64;
+        // (the words after `w` in its summary word, then each summary word)
+        let mut m = self.sum[s] & ((!0u64 << (w % 64)) << 1);
+        loop {
+            if m != 0 {
+                let w = s * 64 + m.trailing_zeros() as usize;
+                return Some(w * 64 + self.words[w].trailing_zeros() as usize);
+            }
+            s += 1;
+            if s == SUMS {
+                return None;
+            }
+            m = self.sum[s];
+        }
+    }
+
+    /// Whether the summary says what the words do.
+    fn consistent(&self) -> bool {
+        (0..WORDS).all(|w| (self.sum[w / 64] >> (w % 64)) & 1 == u64::from(self.words[w] != 0))
+    }
+}
+
+/// The slots that hold a chunk or are being mapped (or were given up, see [`MapError::Overlap`]): a bit each, with a summary of the
+/// words that are all ones (so that it too is all zeros at first).
+struct Taken {
+    words: [u64; WORDS],
+    full: [u64; SUMS],
+}
+
+impl Taken {
+    fn set(&mut self, slot: usize) {
+        let w = slot / 64;
+        self.words[w] |= 1 << (slot % 64);
+        if self.words[w] == !0 {
+            self.full[w / 64] |= 1 << (w % 64);
+        }
+    }
+
+    fn clear(&mut self, slot: usize) {
+        let w = slot / 64;
+        self.words[w] &= !(1 << (slot % 64));
+        self.full[w / 64] &= !(1 << (w % 64));
+    }
+
+    /// The lowest slot that is not taken: at most [`SUMS`] + 1 word reads.
+    fn first_free(&self) -> Option<usize> {
+        let s = self.full.iter().position(|&f| f != !0)?;
+        let w = s * 64 + (!self.full[s]).trailing_zeros() as usize;
+        Some(w * 64 + (!self.words[w]).trailing_zeros() as usize)
+    }
+}
+
+/// The central part: everything the lock guards besides the chunks' own pages. About 56 KiB of `.bss`.
 pub struct Central {
     /// Where the range starts (0 until first asked).
     base: usize,
-    /// The pages of the range that are in use or reserved, a bit each; word `s` is chunk slot `s`.
-    used: [u64; SLOTS],
-    /// The slots that hold a published chunk.
-    chunks: [u64; SLOTS / 64],
+    /// The slots that hold a chunk, are being mapped, or hold what a program mapped itself.
+    taken: Taken,
+    /// `fits[b]`: the published chunks whose longest free run is at least `2^b` pages.
+    fits: [Level; RUN_CLASSES],
     /// The spans of each class that have a block to give (the address of the span's first page; 0: none).
     partial: [usize; CLASSES],
     /// The one empty chunk kept (slot + 1; 0: none).
@@ -219,6 +363,9 @@ pub struct Central {
     spare_pages: usize,
     /// The slot that served the last page run.
     hint: usize,
+    /// The chunk just published and not yet touched (slot + 1; 0: none), so that a chunk found idle at the end of the section it was
+    /// published in is known to be empty without reading its mask.
+    fresh: usize,
     /// Bytes mapped now.
     mapped: usize,
 }
@@ -227,13 +374,17 @@ impl Central {
     pub const fn new() -> Central {
         Central {
             base: 0,
-            used: [0; SLOTS],
-            chunks: [0; SLOTS / 64],
+            taken: Taken {
+                words: [0; WORDS],
+                full: [0; SUMS],
+            },
+            fits: [Level::NEW; RUN_CLASSES],
             partial: [0; CLASSES],
             spare_chunk: 0,
             spare_run: 0,
             spare_pages: 0,
             hint: 0,
+            fresh: 0,
             mapped: 0,
         }
     }
@@ -243,11 +394,50 @@ impl Central {
         self.mapped
     }
 
+    /// Whether the chunk of `slot` is published with a free run of at least `2^class` pages (for the model's checks).
+    pub fn fits(&self, class: usize, slot: usize) -> bool {
+        self.fits[class].get(slot)
+    }
+
+    /// How many chunks are filed under `class` (for the model's checks).
+    pub fn fits_len(&self, class: usize) -> usize {
+        self.fits[class]
+            .words
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum()
+    }
+
+    /// Whether every summary says what its words do (for the model's checks).
+    pub fn summaries_hold(&self) -> bool {
+        self.fits.iter().all(Level::consistent)
+            && (0..WORDS).all(|w| {
+                (self.taken.full[w / 64] >> (w % 64)) & 1 == u64::from(self.taken.words[w] == !0)
+            })
+    }
+
+    /// Whether the slot holds a chunk, is being mapped, or was given up (for the model's checks).
+    pub fn taken(&self, slot: usize) -> bool {
+        self.taken.words[slot / 64] & (1 << (slot % 64)) != 0
+    }
+
     fn base<E: Env>(&mut self, env: &E) -> usize {
         if self.base == 0 {
             self.base = env.base();
         }
         self.base
+    }
+
+    /// Record the free runs of the published chunk of `slot`, whose free-page mask is `mask`.
+    fn set_fits(&mut self, slot: usize, mask: u64) {
+        let longest = longest_run(mask);
+        for (b, level) in self.fits.iter_mut().enumerate() {
+            if longest >= 1 << b {
+                level.set(slot);
+            } else {
+                level.clear(slot);
+            }
+        }
     }
 
     /// The chunk an address is in, and its page there.
@@ -290,56 +480,70 @@ impl Central {
         }
     }
 
-    /// A run of `n` pages (`n` < [`CHUNK_PAGES`]) from a published chunk.
+    /// A run of `n` pages (`n` at most [`MEDIUM_MAX`] / [`PAGE`]) from a published chunk: the first chunk, from the hint on, whose
+    /// longest free run is at least `n` (so it has one: it is read once, and no chunk without such a run is read at all).
     fn take_pages<E: Env>(&mut self, env: &E, n: usize) -> Option<usize> {
-        for k in 0..SLOTS / 64 + 1 {
-            // (the hint's word from the hint on first, then every word, the hint's again at the end)
-            let w = (self.hint / 64 + k) % (SLOTS / 64);
-            let mut bits = self.chunks[w];
-            if k == 0 {
-                bits &= !0u64 << (self.hint % 64);
-            }
-            while bits != 0 {
-                let slot = w * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let chunk = self.base + slot * CHUNK;
-                let mask = env.read(chunk) as u64;
-                // (bit `i` of `run`: pages `i` to `i + n - 1` are free)
-                let mut run = mask;
-                for _ in 1..n {
-                    run &= run >> 1;
-                }
-                if run == 0 {
-                    continue;
-                }
-                let page = run.trailing_zeros() as usize;
-                env.write(chunk, (mask & !(((1u64 << n) - 1) << page)) as usize);
-                if self.spare_chunk == slot + 1 {
-                    self.spare_chunk = 0;
-                }
-                self.hint = slot;
-                return Some(chunk + page * PAGE);
-            }
+        let fits = &self.fits[run_class(n)];
+        let slot = fits.next(self.hint).or_else(|| fits.next(0))?;
+        let chunk = self.base + slot * CHUNK;
+        let mask = env.read(chunk) as u64;
+        // (bit `i` of `run`: pages `i` to `i + n - 1` are free)
+        let mut run = mask;
+        for _ in 1..n {
+            run &= run >> 1;
         }
-        None
+        debug_assert!(run != 0, "a chunk filed under a run it does not have");
+        if run == 0 {
+            return None;
+        }
+        let page = run.trailing_zeros() as usize;
+        let mask = mask & !(((1u64 << n) - 1) << page);
+        env.write(chunk, mask as usize);
+        self.set_fits(slot, mask);
+        if self.spare_chunk == slot + 1 {
+            self.spare_chunk = 0;
+        }
+        if self.fresh == slot + 1 {
+            self.fresh = 0;
+        }
+        self.hint = slot;
+        Some(chunk + page * PAGE)
     }
 
     /// Give `n` pages at `at` back to their chunk. A chunk left empty, when one is already kept, is taken out and returned: the
-    /// caller unmaps it and then releases its pages of the range.
+    /// caller unmaps it and then releases its slot.
     fn free_pages<E: Env>(&mut self, env: &E, at: usize, n: usize) -> Option<usize> {
         let (chunk, page) = self.chunk_of(at);
         let mask = env.read(chunk) | ((((1u64 << n) - 1) << page) as usize);
         env.write(chunk, mask);
+        let slot = (chunk - self.base) / CHUNK;
         if mask != EMPTY {
+            self.set_fits(slot, mask as u64);
             return None;
         }
-        let slot = (chunk - self.base) / CHUNK;
+        self.emptied(slot)
+    }
+
+    /// The chunk of `slot` has nothing in it: it is the one kept, or, when one is kept already, it is taken out and returned.
+    fn emptied(&mut self, slot: usize) -> Option<usize> {
         if self.spare_chunk == 0 || self.spare_chunk == slot + 1 {
+            self.set_fits(slot, EMPTY as u64);
             self.spare_chunk = slot + 1;
             return None;
         }
-        self.chunks[slot / 64] &= !(1 << (slot % 64));
-        Some(chunk)
+        self.set_fits(slot, 0);
+        Some(self.base + slot * CHUNK)
+    }
+
+    /// The chunk published in this section, if nothing was taken from it: as [`Central::free_pages`] for a chunk left empty, with no
+    /// read.
+    fn idle_fresh(&mut self, chunk: usize) -> Option<usize> {
+        let slot = (chunk - self.base) / CHUNK;
+        if self.fresh != slot + 1 {
+            return None;
+        }
+        self.fresh = 0;
+        self.emptied(slot)
     }
 
     /// Up to `want` blocks of class `c`, pushed on the list at `head`; how many.
@@ -409,8 +613,8 @@ impl Central {
     /// A free chunk slot, reserved: its address.
     fn reserve_chunk<E: Env>(&mut self, env: &E) -> Option<usize> {
         let base = self.base(env);
-        let slot = self.used.iter().position(|&w| w == 0)?;
-        self.used[slot] = !0;
+        let slot = self.taken.first_free()?;
+        self.taken.set(slot);
         Some(base + slot * CHUNK)
     }
 
@@ -418,45 +622,14 @@ impl Central {
     fn publish_chunk<E: Env>(&mut self, env: &E, chunk: usize) {
         let slot = (chunk - self.base) / CHUNK;
         env.write(chunk, EMPTY);
-        self.chunks[slot / 64] |= 1 << (slot % 64);
+        self.set_fits(slot, EMPTY as u64);
+        self.fresh = slot + 1;
         self.mapped += CHUNK;
     }
 
-    /// `pages` free pages of the range whose address is aligned to `align`, reserved: the highest such run (chunks are taken from
-    /// the bottom, so large runs leave the low slots whole).
-    fn reserve_run<E: Env>(&mut self, env: &E, pages: usize, align: usize) -> Option<usize> {
-        let base = self.base(env);
-        let mut run = 0;
-        let mut p = RANGE_PAGES;
-        while p > 0 {
-            if p.is_multiple_of(64) && self.used[p / 64 - 1] == !0 {
-                p -= 64;
-                run = 0;
-                continue;
-            }
-            p -= 1;
-            if self.used[p / 64] & (1 << (p % 64)) != 0 {
-                run = 0;
-                continue;
-            }
-            run += 1;
-            let at = base + p * PAGE;
-            if run >= pages && at.is_multiple_of(align) {
-                for q in p..p + pages {
-                    self.used[q / 64] |= 1 << (q % 64);
-                }
-                return Some(at);
-            }
-        }
-        None
-    }
-
-    /// The pages of the range at `at` are free again (their memory is unmapped, or was never made).
-    fn release(&mut self, at: usize, pages: usize) {
-        let first = (at - self.base) / PAGE;
-        for q in first..first + pages {
-            self.used[q / 64] &= !(1 << (q % 64));
-        }
+    /// The slot of the chunk at `chunk` is free again (its memory is unmapped, or was never made).
+    fn release_chunk(&mut self, chunk: usize) {
+        self.taken.clear((chunk - self.base) / CHUNK);
     }
 
     fn take_spare_run(&mut self, pages: usize, align: usize) -> Option<usize> {
@@ -477,17 +650,17 @@ impl Central {
         (old.1 != 0).then_some(old)
     }
 
-    /// The kept run and the kept chunk, taken out to be unmapped.
-    fn take_spares(&mut self) -> [Option<(usize, usize)>; 2] {
+    /// The kept run and the kept chunk, taken out to be unmapped (the run: its address and pages; the chunk: its address).
+    fn take_spares(&mut self) -> (Option<(usize, usize)>, Option<usize>) {
         let run = (self.spare_pages != 0).then_some((self.spare_run, self.spare_pages));
         self.spare_pages = 0;
         let chunk = (self.spare_chunk != 0).then(|| {
             let slot = self.spare_chunk - 1;
-            self.chunks[slot / 64] &= !(1 << (slot % 64));
-            (self.base + slot * CHUNK, CHUNK_PAGES)
+            self.set_fits(slot, 0);
+            self.base + slot * CHUNK
         });
         self.spare_chunk = 0;
-        [run, chunk]
+        (run, chunk)
     }
 }
 
@@ -497,13 +670,21 @@ impl Default for Central {
     }
 }
 
-/// Unmap a run that has been taken out, then release its pages of the range. (A refused unmap, which cannot happen for a run of
-/// ours, leaves the pages reserved: memory that is still mapped is never handed out as new.)
-fn give_back<E: Env>(env: &E, at: usize, pages: usize) {
+/// Unmap a large run that has been taken out. (A refused unmap, which cannot happen for a run of ours, leaves it counted as mapped:
+/// memory that is still mapped is never forgotten.)
+fn give_back_run<E: Env>(env: &E, at: usize, pages: usize) {
     if env.unmap(at, pages * PAGE) {
+        env.locked(|c| c.mapped -= pages * PAGE);
+    }
+}
+
+/// Unmap a chunk that has been taken out, then release its slot. (A refused unmap leaves the slot taken: memory that is still mapped
+/// is never handed out as new.)
+fn give_back_chunk<E: Env>(env: &E, chunk: usize) {
+    if env.unmap(chunk, CHUNK) {
         env.locked(|c| {
-            c.release(at, pages);
-            c.mapped -= pages * PAGE;
+            c.release_chunk(chunk);
+            c.mapped -= CHUNK;
         });
     }
 }
@@ -522,7 +703,7 @@ fn give_blocks<E: Env>(env: &E, mut head: usize) {
             None
         });
         if let Some(chunk) = emptied {
-            give_back(env, chunk, CHUNK_PAGES);
+            give_back_chunk(env, chunk);
         }
     }
 }
@@ -547,14 +728,18 @@ fn reclaim<E: Env>(env: &E, cache: Option<&mut ThreadCache>) {
     if let Some(cache) = cache {
         empty(env, cache);
     }
-    let spares = env.locked(|c| c.take_spares());
-    for (at, pages) in spares.into_iter().flatten() {
-        give_back(env, at, pages);
+    let (run, chunk) = env.locked(|c| c.take_spares());
+    if let Some((at, pages)) = run {
+        give_back_run(env, at, pages);
+    }
+    if let Some(chunk) = chunk {
+        give_back_chunk(env, chunk);
     }
 }
 
 /// `f` under the lock, with a new chunk mapped (outside it) if `f` finds no room, and one more try after giving back what is
-/// kept if the machine or the range will not give a chunk.
+/// kept if the machine or the range will not give a chunk. A slot a program holds with a mapping of its own (the chunk's map is
+/// refused as an overlap) is given up for good and the next one tried, once in a call.
 fn with_room<E: Env, R>(
     env: &E,
     mut cache: Option<&mut ThreadCache>,
@@ -563,23 +748,33 @@ fn with_room<E: Env, R>(
     if let Some(r) = env.locked(&mut f) {
         return Some(r);
     }
-    let mut reclaimed = false;
+    let (mut reclaimed, mut stepped) = (false, false);
     loop {
         if let Some(chunk) = env.locked(|c| c.reserve_chunk(env)) {
-            if env.map(chunk, CHUNK) {
-                // Published and used in one section, so another thread cannot take all of it first. If `f` was served elsewhere (room
-                // was freed while the chunk was being mapped), the new chunk is empty: it is the one kept, or it goes back.
-                let (r, idle) = env.locked(|c| {
-                    c.publish_chunk(env, chunk);
-                    let r = f(c);
-                    (r, c.free_pages(env, chunk, 0))
-                });
-                if let Some(idle) = idle {
-                    give_back(env, idle, CHUNK_PAGES);
+            match env.map(chunk, CHUNK) {
+                Ok(()) => {
+                    // Published and used in one section, so another thread cannot take all of it first. If `f` was served elsewhere
+                    // (room was freed while the chunk was being mapped), the new chunk is empty: it is the one kept, or it goes back.
+                    let (r, idle) = env.locked(|c| {
+                        c.publish_chunk(env, chunk);
+                        let r = f(c);
+                        (r, c.idle_fresh(chunk))
+                    });
+                    if let Some(idle) = idle {
+                        give_back_chunk(env, idle);
+                    }
+                    return r;
                 }
-                return r;
+                // (the slot stays taken: never asked again)
+                Err(MapError::Overlap) => {
+                    if stepped {
+                        return None;
+                    }
+                    stepped = true;
+                    continue;
+                }
+                Err(MapError::Refused) => env.locked(|c| c.release_chunk(chunk)),
             }
-            env.locked(|c| c.release(chunk, CHUNK_PAGES));
         }
         if reclaimed {
             return None;
@@ -603,12 +798,9 @@ fn large<E: Env>(
         return at;
     }
     for last in [false, true] {
-        if let Some(at) = env.locked(|c| c.reserve_run(env, pages, align)) {
-            if env.map(at, pages * PAGE) {
-                env.locked(|c| c.mapped += pages * PAGE);
-                return at;
-            }
-            env.locked(|c| c.release(at, pages));
+        if let Some(at) = env.map_anywhere(pages * PAGE, align) {
+            env.locked(|c| c.mapped += pages * PAGE);
+            return at;
         }
         if !last {
             reclaim(env, cache.as_deref_mut());
@@ -685,12 +877,12 @@ pub fn free<E: Env>(
         }
         Some(Kind::Medium(n)) => {
             if let Some(chunk) = env.locked(|m| m.free_pages(env, addr, n)) {
-                give_back(env, chunk, CHUNK_PAGES);
+                give_back_chunk(env, chunk);
             }
         }
         Some(Kind::Large(n)) => {
             if let Some((at, pages)) = env.locked(|m| m.keep_run(addr, n)) {
-                give_back(env, at, pages);
+                give_back_run(env, at, pages);
             }
         }
     }
