@@ -228,8 +228,8 @@ static int refused(void) {
 }
 
 /* A fork bomb: fork until it is refused (the children wait on a pipe), say how many forks worked and why the next did not, then end every child.
- * With a count of processes in the job it stops there with EAGAIN; at the default, some other limit of the job (its objects) may stop it first
- * (ENOMEM or EAGAIN): the suite reads the line. */
+ * It stops at the process limit of the job it runs in (the suite gives it one), with
+ * EAGAIN, or ENOMEM if its memory runs out first: the suite reads the line. */
 static int bomb(void) {
     int fds[2];
     if (pipe(fds)) return 1;

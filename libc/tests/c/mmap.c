@@ -420,7 +420,32 @@ static int disk_test(const char *dir) {
     return 0;
 }
 
+/* QDEF1: the loop of `more` as a program of its own (`ctest mmap leak`): a program has no limit of its own, so a leaked handle or VMO per round shows only in a job
+ * that has one. The suite runs it in a job of 256 objects (`a_c_programs_mmap_rounds_leak_no_objects`); the return value says which round failed (0: none). */
+static int leak_test(void) {
+    PG = sysconf(_SC_PAGESIZE);
+    const char *path = "/tmp/s11mmap_l";
+    if (make_file(path) != 0) return 10;
+    int fd = open(path, O_RDWR), ro = open(path, O_RDONLY);
+    if (fd < 0 || ro < 0) return 11;
+    int leaks = 0;
+    for (int i = 0; i < 1500 && !leaks; i++) {
+        unsigned char *x = mmap(NULL, PG, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (x == MAP_FAILED) { leaks = 1; break; }
+        munmap(x, PG);
+        x = mmap(NULL, PG, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (x == MAP_FAILED || mprotect(x, PG, PROT_READ | PROT_WRITE) != 0) { leaks = 2; break; }
+        munmap(x, PG);
+        if (mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) != MAP_FAILED || errno != EACCES) { leaks = 3; break; }
+    }
+    close(ro);
+    close(fd);
+    unlink(path);
+    return leaks;
+}
+
 int mmap_test(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[2], "leak") == 0) return leak_test();
     if (argc > 2 && strcmp(argv[2], "resize") == 0) return resize_test();
     PG = sysconf(_SC_PAGESIZE);
     if (argc > 3 && strcmp(argv[2], "disk") == 0) return disk_test(argv[3]);
