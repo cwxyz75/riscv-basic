@@ -239,6 +239,10 @@ fn check_fits(sim: &Sim) {
     assert!(central.summaries_hold(), "a summary out of step");
     let mut filed: Vec<Vec<usize>> = Vec::new();
     for class in 0..RUN_CLASSES {
+        assert!(
+            central.listed_exactly(class),
+            "class {class}: the non-empty bit"
+        );
         let mut v = Vec::new();
         central.each_filed(sim, class, |c| v.push(c));
         filed.push(v);

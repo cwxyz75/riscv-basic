@@ -24,9 +24,9 @@
 //! head of six lists). A chunk anywhere is found from an address by its alignment (in the range, by its offset from the base). A chunk
 //! with nothing in it goes back, except one.
 //!
-//! **Which chunk has room**: every chunk with a free page is filed in a list by the power of two of its longest free run, linked
-//! through its first page, so a request of `n` pages reads the head of the first list of a class that holds a run of `n`, and so one
-//! chunk, never a chunk that has pages free but no run of `n`.
+//! **Which chunk has room**: every chunk with a free page is filed in a list by the length of its longest free run (32 or more in
+//! one class), linked through its first page, with a word of bits for the lists that are not empty. A request of `n` pages reads the
+//! head of the least non-empty list of class `n` or above: that chunk has a run of `n`, and no chunk that has one is in a lower class.
 //!
 //! **The lock** ([`Env::locked`]) guards [`Central`] and the chunks' bookkeeping. It is never held across [`Env::map`],
 //! [`Env::map_anywhere`] or [`Env::unmap`]: a slot (or a chunk the machine places) is *reserved* under the lock, mapped outside it, and published under it; a chunk or
@@ -392,6 +392,11 @@ impl Central {
             prev = chunk;
             chunk = env.read(chunk + LINK_NEXT);
         }
+    }
+
+    /// Whether the list of `class` is marked non-empty and is (for the model's checks).
+    pub fn listed_exactly(&self, class: usize) -> bool {
+        (self.listed >> class) & 1 == u64::from(self.filed[class] != 0)
     }
 
     /// Whether the slot was given up to a program's own mapping (for the model's checks).
