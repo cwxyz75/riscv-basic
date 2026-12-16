@@ -469,3 +469,52 @@ fn a_refused_admission_changes_nothing() {
     assert!(some.left() < 1 << 20, "the heap was asked");
     let _ = Always;
 }
+
+/// A finite stream limit equal to the room above it is no limit of its own (normalised to none): the account then counts only what is charged to
+/// it directly, and a charge to an account below it passes it by. (A limit above the room is `Invalid`: another test.)
+#[test]
+fn a_stream_limit_equal_to_the_room_above_is_none_of_its_own() {
+    let mut acc = Accounts::new(Limits::NONE);
+    let p = acc
+        .open(
+            &mut svc::Always,
+            ROOT,
+            Limits {
+                stream_bytes: 100,
+                ..Limits::NONE
+            },
+        )
+        .unwrap();
+    let c = acc
+        .open(
+            &mut svc::Always,
+            p,
+            Limits {
+                stream_bytes: 100,
+                ..Limits::NONE
+            },
+        )
+        .unwrap();
+    let g = acc
+        .open(
+            &mut svc::Always,
+            c,
+            Limits {
+                stream_bytes: 50,
+                ..Limits::NONE
+            },
+        )
+        .unwrap();
+    acc.charge_stream(g, 50).unwrap();
+    assert_eq!(acc.stream_usage(g), Ok(50));
+    assert_eq!(
+        acc.stream_usage(p),
+        Ok(50),
+        "the parent that limits counts it"
+    );
+    assert_eq!(
+        acc.stream_usage(c),
+        Ok(0),
+        "the middle one is none of its own: it counts only its own charges"
+    );
+}

@@ -139,6 +139,8 @@ pub enum Status {
     /// The PCI function exists and is never claimable: no MSI-X capability (IOMMU-SPEC 8.6), a virtio device that does not offer
     /// `VIRTIO_F_ACCESS_PLATFORM` (15.1 L1), no driver class this manager knows, or a configuration space it refused.
     Refused = 6,
+    /// The manager's heap cannot grow by what the request needs (QDEF2, SV1): no account is full, the machine is. A refusal, never an abort.
+    NoMemory = 7,
 }
 
 impl Status {
@@ -151,6 +153,7 @@ impl Status {
             4 => Status::BadRequest,
             5 => Status::Quota,
             6 => Status::Refused,
+            7 => Status::NoMemory,
             _ => return None,
         })
     }
@@ -716,6 +719,7 @@ mod tests {
         assert_eq!(decode_connect(&bad), Err(Some(9)));
         assert_eq!(decode_connect(&[]), Err(None));
         assert_eq!(Status::from_i32(5), Some(Status::Quota));
+        assert_eq!(Status::from_i32(7), Some(Status::NoMemory));
         assert_eq!(decode_request(&[]), Err(None));
         assert_eq!(decode_request(&[1, 2, 3, 4]), Err(Some(0x0403_0201)));
         assert_eq!(decode_request(&[5, 0, 0, 0, 9, 0, 0, 0]), Err(Some(5)));

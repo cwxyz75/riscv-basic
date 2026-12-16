@@ -30223,21 +30223,29 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         S::NoMemory.code(),
         "and the limit is the same again"
     );
-    // (the accounts' records of the first fill stay in the server's heap, which does not give them back: the second fill has what is left, and no
-    // less than half the first)
+    // nothing outlives the client (SV1): the second fill admits what the first did, to within a quarter (the heap is not compacted: a node freed in the middle of a chunk is reused, not returned)
     ensure!(
-        held2.len() * 2 >= first,
+        held2.len() * 4 >= first * 3 && first * 4 >= held2.len() * 3,
         "the second fill admitted {} of the first's {first}",
         held2.len()
     );
     for c in held2 {
         c.close();
     }
-    let (used, _) = job_use(mj, R::Pages)?;
-    ensure!(
-        used <= budget,
-        "the job stayed within its pages ({used} of {budget})"
-    );
+    // and the server's pages come back to where they were (the heap keeps one empty chunk of its own: a few pages); the server sees the closes
+    // as it reads them, so give it a moment
+    let deadline = sys::clock_get() + 20_000;
+    loop {
+        let (used, _) = job_use(mj, R::Pages)?;
+        if used <= base + 64 {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < deadline,
+            "the server's pages did not come back: {used} against a baseline of {base}"
+        );
+        rt::io::nap(10);
+    }
     sys::handle_close(rootj);
     Ok(())
 }
@@ -39126,7 +39134,8 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
     servers.0.push(p1);
     launcher_programs_have_accounts_on(&mut root)?;
     root.close();
-    wait_ended(p1, 5000)?;
+    // (fsd ends the connections of two programs' worth of clones, each one a stamp on the disk)
+    wait_ended(p1, 20_000).map_err(|_| msg_at(line!()))?;
     servers.done(p1);
     sys::handle_close(p1);
     sys::handle_close(mgr_ch);
@@ -40388,7 +40397,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
 /// own, charged to the reader's account as held bytes (64 and the bytes it will collect), and are sent as the service answers. 200
 /// connections each send a read of 64 bytes before any answer is read, so 72 wait; 20 of the waiting ones close before their turn and are
 /// dropped when they reach the front. The 180 live reads are all answered with 64 bytes, and a second round of the same size is too.
-/// (`devd` makes no accounts of its own, so the charge cannot be read back by a limit: the host cannot see it either, and the suite shows
+/// (`devd` makes no accounts of its own, so a limit cannot read the charge back here: `svc/tests/waitq.rs` holds the queue's charge and credit, and the suite shows
 /// that the queue works and that nothing is left in it.)
 fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
     const BACKEND: usize = 128;

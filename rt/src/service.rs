@@ -102,6 +102,13 @@ struct Slot<C> {
     /// The kernel object id of `ch`, to spot a client that hands over both ends of one channel.
     koid: u64,
     state: C,
+    /// The request waits on a back end (`park`): the connection is not read. A flag in the slot, so that it costs no allocation.
+    parked: bool,
+    /// The held reply was refused for quota or memory (see `Core::refused_head`): the connection is in the list of those, linked through the
+    /// slots themselves (no allocation, and the retry walks only them).
+    refused: bool,
+    refused_prev: Option<u64>,
+    refused_next: Option<u64>,
 }
 
 /// How a read from a connection ended.
@@ -140,7 +147,9 @@ pub struct Core<C> {
     exit: Option<i32>,
     /// Connections whose held reply the kernel refused for quota or memory (`Sent`'s `Quota`/`NoMemory`/`Retry`): WRITABLE is up for them (it is about the
     /// client's queue only), so they are not bound for it; `retry_refused` tries them on a timer.
-    refused: BTreeSet<u64>,
+    refused_head: Option<u64>,
+    refused_tail: Option<u64>,
+    refused_len: usize,
     /// The tick at which `retry_refused` next tries them (set when the first one is refused, and after each try).
     next_retry: u64,
     /// The reply `run` keeps back to send with its next wait (`channel_reply_wait`, IPF1): the last one a request produced.
@@ -149,8 +158,6 @@ pub struct Core<C> {
     defer: bool,
     /// The port keys of the back-end channels (`watch_backend`).
     backends: BTreeSet<u64>,
-    /// Connections whose request waits on a back end (`park`): not watched, so not read.
-    parked: BTreeSet<u64>,
 }
 
 /// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
@@ -193,12 +200,13 @@ impl<C> Core<C> {
             hold_timeout,
             closed: Vec::new(),
             exit: None,
-            refused: BTreeSet::new(),
+            refused_head: None,
+            refused_tail: None,
+            refused_len: 0,
             next_retry: 0,
             pending: None,
             defer: false,
             backends: BTreeSet::new(),
-            parked: BTreeSet::new(),
         }
     }
 
@@ -223,19 +231,26 @@ impl<C> Core<C> {
     /// keep their order, a client has one request waiting at a time, and every other connection is served meanwhile. A client
     /// that leaves meanwhile is seen at the resume (or by the admission check of a full account).
     pub fn park(&mut self, key: u64) {
-        if self.conns.get(key).is_some() && self.parked.insert(key) {
-            sys::port_unbind(self.port, key);
+        if let Some(slot) = self.conns.get_mut(key) {
+            if !slot.parked {
+                slot.parked = true;
+                sys::port_unbind(self.port, key);
+            }
         }
     }
 
     pub fn is_parked(&self, key: u64) -> bool {
-        self.parked.contains(&key)
+        self.conns.get(key).is_some_and(|s| s.parked)
     }
 
     /// The parked request of `key` has been answered (call it after the `send`): read the connection again. Nothing if the
     /// connection has ended, or if the reply is held for room (its binding reads the connection again when it has gone).
     pub fn resume(&mut self, key: u64) {
-        if !self.parked.remove(&key) || self.conns.is_held(key) {
+        match self.conns.get_mut(key) {
+            Some(slot) if slot.parked => slot.parked = false,
+            _ => return,
+        }
+        if self.conns.is_held(key) {
             return;
         }
         let Some(ch) = self.conns.get(key).map(|s| s.ch) else {
@@ -490,7 +505,10 @@ impl<C> Core<C> {
         if self.closed.capacity() < want {
             // (grown by doubling, so that this runs once in many admissions and keeps its capacity across the loop's pops)
             let target = want.max(2 * self.closed.capacity());
-            if !HeapRoom.room(target * core::mem::size_of::<C>())
+            let Some(want_bytes) = target.checked_mul(core::mem::size_of::<C>()) else {
+                return Err(svc::Refuse::NoMemory);
+            };
+            if !HeapRoom.room(want_bytes)
                 || self
                     .closed
                     .try_reserve_exact(target - self.closed.len())
@@ -503,7 +521,15 @@ impl<C> Core<C> {
             &mut self.accounts,
             &mut HeapRoom,
             account,
-            Slot { ch, koid, state },
+            Slot {
+                ch,
+                koid,
+                state,
+                parked: false,
+                refused: false,
+                refused_prev: None,
+                refused_next: None,
+            },
         )?;
         if sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key).status != 0
         {
@@ -527,13 +553,14 @@ impl<C> Core<C> {
                 sys::handle_close(handle);
             }
         }
-        self.refused.remove(&key);
-        self.parked.remove(&key);
+        self.refused_remove(key);
         let account = self.conns.account(key);
         if let Some(slot) = self.conns.remove(&mut self.accounts, key) {
             sys::port_unbind(self.port, key);
             sys::handle_close(slot.ch);
             self.own.remove(&slot.koid);
+            // (room for it was reserved when the connection was admitted: a close allocates nothing)
+            debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(slot.state);
             if let Some(a) = account {
                 self.reap_account(a);
@@ -742,13 +769,13 @@ impl<C> Core<C> {
     /// Bind a connection whose reply the kernel just refused with `why`: for room, wait on WRITABLE; for quota or memory (WRITABLE is up for those), the timer.
     fn watch_held(&mut self, key: u64, ch: u64, why: Option<Status>) {
         if why == Some(Status::ShouldWait) && self.bind(key, ch, Watch::Room) {
-            self.refused.remove(&key);
+            self.refused_remove(key);
         } else {
             // (quota or memory, or the port could not take the binding: the timer, and the hold timeout ends it if the client never reads)
-            if self.refused.is_empty() {
+            if self.refused_head.is_none() {
                 self.next_retry = sys::clock_get().saturating_add(REFUSED_RETRY_TICKS);
             }
-            self.refused.insert(key);
+            self.refused_add(key);
             self.bind(key, ch, Watch::Leaving);
         }
     }
@@ -768,7 +795,7 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => {
-                self.refused.remove(&key);
+                self.refused_remove(key);
                 if !self.bind(key, ch, Watch::Requests) {
                     // (a connection the port cannot watch cannot be served)
                     self.close_conn(key);
@@ -781,7 +808,11 @@ impl<C> Core<C> {
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still no room (or quota): keep it, with its first `since`
-                if self.conns.rehold(&mut self.accounts, key, h).is_err() {
+                if self
+                    .conns
+                    .rehold(&mut self.accounts, &mut HeapRoom, key, h)
+                    .is_err()
+                {
                     self.close_conn(key);
                 } else {
                     self.watch_held(key, ch, r.status());
@@ -807,13 +838,79 @@ impl<C> Core<C> {
     /// Try again every reply the kernel refused for quota or memory (the timer: no signal says that those have room).
     pub fn retry_refused(&mut self) {
         let now = sys::clock_get();
-        if self.refused.is_empty() || now < self.next_retry {
+        if self.refused_head.is_none() || now < self.next_retry {
             return;
         }
         self.next_retry = now.saturating_add(REFUSED_RETRY_TICKS);
-        for k in self.refused.iter().copied().collect::<Vec<_>>() {
+        // (the list is walked in place, and at most as many steps as it had: a retry that ends a connection may take others with it, then the
+        // walk goes on from the head, and a reply that is still refused stays where it is)
+        let mut budget = self.refused_len;
+        let mut cur = self.refused_head;
+        while let Some(k) = cur {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let next = self.conns.get(k).and_then(|s| s.refused_next);
             self.retry_held(k);
+            cur = match next {
+                Some(n) if self.conns.get(n).is_some_and(|s| s.refused) => Some(n),
+                // (cannot happen: a retry changes only its own connection; start again from the oldest if it ever does)
+                Some(_) => self.refused_head,
+                None => None,
+            };
         }
+    }
+
+    /// Put a connection in the list of refused replies, at the tail (the oldest refusal is retried first; nothing if it is there already).
+    /// No allocation.
+    fn refused_add(&mut self, key: u64) {
+        let tail = self.refused_tail;
+        match self.conns.get_mut(key) {
+            Some(slot) if !slot.refused => {
+                slot.refused = true;
+                slot.refused_prev = tail;
+                slot.refused_next = None;
+            }
+            _ => return,
+        }
+        match tail {
+            Some(t) => {
+                if let Some(s) = self.conns.get_mut(t) {
+                    s.refused_next = Some(key);
+                }
+            }
+            None => self.refused_head = Some(key),
+        }
+        self.refused_tail = Some(key);
+        self.refused_len += 1;
+    }
+
+    fn refused_remove(&mut self, key: u64) {
+        let (prev, next) = match self.conns.get_mut(key) {
+            Some(slot) if slot.refused => {
+                slot.refused = false;
+                (slot.refused_prev.take(), slot.refused_next.take())
+            }
+            _ => return,
+        };
+        match prev {
+            Some(p) => {
+                if let Some(s) = self.conns.get_mut(p) {
+                    s.refused_next = next;
+                }
+            }
+            None => self.refused_head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(s) = self.conns.get_mut(n) {
+                    s.refused_prev = prev;
+                }
+            }
+            None => self.refused_tail = prev,
+        }
+        self.refused_len -= 1;
     }
 
     /// End the connections whose reply has been held longer than the timeout (the client never reads).
@@ -833,7 +930,7 @@ impl<C> Core<C> {
     /// (A reply held for room has no timer but its timeout: it waits on WRITABLE.)
     pub fn next_hold_deadline(&self) -> Option<u64> {
         let expiry = self.conns.next_expiry(self.hold_timeout);
-        let retry = if self.refused.is_empty() {
+        let retry = if self.refused_head.is_none() {
             None
         } else {
             Some(self.next_retry)

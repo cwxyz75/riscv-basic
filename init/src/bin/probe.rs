@@ -22,7 +22,11 @@ fn code<T>(r: Result<T, i32>) -> i32 {
     }
 }
 
-/// Clone a namespace entry's connection until the server refuses; how many were made (held in `held`); `usize::MAX` if the
+/// How many connections `probe accounts once` asks of each entry: more than the 16 an account once held, fewer than the handles a program's
+/// job allows (a program has no connection limit of its own now, QDEF2, so the count is what it asked for).
+const ASKED: usize = 50;
+
+/// Clone a namespace entry's connection until the server refuses or `ASKED` are made; how many were made (held in `held`); `usize::MAX` if the
 /// program has no such entry.
 fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<Fs>) -> usize {
     let Some(h) = p.env.namespace(entry) else {
@@ -30,7 +34,7 @@ fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<
     };
     let mut dir = Fs::new(h);
     let mut n = 0;
-    while n < 1000 {
+    while n < ASKED {
         match dir.clone_conn(rights::READ | rights::ENUMERATE) {
             Ok(c) => held.push(c),
             Err(_) => break,
@@ -40,8 +44,8 @@ fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<
     n
 }
 
-/// `probe accounts once`: the connections the working directory and `/tmp` allow, one after the other. A program's connections to
-/// one server are all in one account (T293), so once the first has taken the account's room the second gets none.
+/// `probe accounts once`: fifty connections of the working directory and of `/tmp`, one after the other. A program has no limit on its
+/// connections to a server of its own (QDEF2, OD409): all are made.
 /// `probe accounts child`: three clones of the working directory, then one child (`probe accounts once`, asked of the shell through
 /// the spawn grant) that runs to its end: what the child can take is what is left of this program's account.
 fn accounts_once(p: &prog::Prog, with_child: bool) -> i32 {

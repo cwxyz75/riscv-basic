@@ -10,7 +10,7 @@
 
 use crate::room::Room;
 use crate::Refuse;
-use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What an account may use. Each field is a ceiling; `u32::MAX` (`u64::MAX` for the stream bytes) is "none of its own": allowed under
@@ -97,12 +97,17 @@ struct Acct {
     children: u32,
     /// The root is 1, a child its parent's plus one.
     depth: u8,
-    alive: bool,
 }
 
-/// What an account record costs its parent's chain, as held bytes: the record, rounded up to a multiple of 64 (the free list and the
-/// vector's growth are paid by the same figure, because the server asks its heap for it first: [`Room`]).
-pub const ACCOUNT_BYTES: u32 = (core::mem::size_of::<Acct>().div_ceil(64) * 64) as u32;
+/// What an account record costs its parent's chain, as held bytes, and what the heap is asked for before one is made: the record
+/// in an ordered map is in a node that is at least 5/11 full (a leaf is `16 + 11 * (key + record) + 12 * 8` bytes with the room for its
+/// edges), so one record's share is that node over 5; the nodes above it add at most a fifth; rounded up to a multiple of 64.
+/// `tests/conns.rs` holds a counting allocator to it.
+pub const ACCOUNT_BYTES: u32 = {
+    let node = crate::conns::node_bytes(4 + core::mem::size_of::<Acct>());
+    let share = node / 5;
+    ((share + share / 5).div_ceil(64) * 64) as u32
+};
 
 /// The resources an account counts.
 #[derive(Clone, Copy)]
@@ -151,9 +156,10 @@ impl Res {
 /// The accounts of one server.
 #[derive(Debug)]
 pub struct Accounts {
-    v: Vec<Acct>,
-    /// The first closed record, whose `next_sibling` leads to the next (no allocation at a close).
-    free: Option<u32>,
+    /// The records by id. A record is freed by the heap when its account closes, so nothing outlives its account (SV1: no high-water mark);
+    /// ids are taken from `next_id` and skip any that is alive, so a closed account's id is not used again until the counter wraps.
+    v: BTreeMap<u32, Acct>,
+    next_id: u32,
     /// Accounts alive, the root included (kept, not counted).
     live: usize,
     /// Accounts visited by every chain or subtree walk (for the step-count tests).
@@ -164,33 +170,41 @@ impl Accounts {
     /// A server whose total pool is `pool` (the root account's limits).
     pub fn new(pool: Limits) -> Accounts {
         Accounts {
-            v: alloc::vec![Acct {
-                parent: None,
-                up: None,
-                first_child: None,
-                next_sibling: None,
-                prev_sibling: None,
-                limits: pool,
-                conns: 0,
-                held: 0,
-                inflight: 0,
-                stream: 0,
-                violations: 0,
-                children: 0,
-                depth: 1,
-                alive: true,
-            }],
-            free: None,
+            v: BTreeMap::from([(
+                0,
+                Acct {
+                    parent: None,
+                    up: None,
+                    first_child: None,
+                    next_sibling: None,
+                    prev_sibling: None,
+                    limits: pool,
+                    conns: 0,
+                    held: 0,
+                    inflight: 0,
+                    stream: 0,
+                    violations: 0,
+                    children: 0,
+                    depth: 1,
+                },
+            )]),
+            next_id: 1,
             live: 1,
             steps: AtomicU64::new(0),
         }
     }
 
     fn rec(&self, id: AccountId) -> Result<&Acct, Refuse> {
-        self.v
-            .get(id.0 as usize)
-            .filter(|a| a.alive)
-            .ok_or(Refuse::NoSuchAccount)
+        self.v.get(&id.0).ok_or(Refuse::NoSuchAccount)
+    }
+
+    /// The record of an account known to be alive.
+    fn at(&self, id: AccountId) -> &Acct {
+        self.v.get(&id.0).expect("a linked account is alive")
+    }
+
+    fn at_mut(&mut self, id: AccountId) -> &mut Acct {
+        self.v.get_mut(&id.0).expect("a linked account is alive")
     }
 
     fn visit(&self, n: u64) {
@@ -274,23 +288,23 @@ impl Accounts {
             }
         }
         self.can_charge(parent, u64::from(ACCOUNT_BYTES), Res::Held)?;
-        // (the record, and the vector's doubling when no closed record is free and it is full: old and new are alive together)
-        let grow = if self.free.is_none() && self.v.len() == self.v.capacity() {
-            3 * self.v.capacity() * core::mem::size_of::<Acct>()
-        } else {
-            0
-        };
-        if !room.room(ACCOUNT_BYTES as usize + grow) {
+        // (the record and the nodes a tree insert may split: the same figure as a connection's, `node_bytes`)
+        if self.v.len() >= u32::MAX as usize {
+            return Err(Refuse::Quota);
+        }
+        if !room
+            .room(ACCOUNT_BYTES as usize + crate::conns::node_bytes(core::mem::size_of::<Acct>()))
+        {
             return Err(Refuse::NoMemory);
         }
         // The nearest limiting ancestor: the parent if it limits (the root always does), else the parent's own `up`.
-        let parent_limiting = parent == ROOT || self.v[parent.0 as usize].limits != Limits::NONE;
+        let parent_limiting = parent == ROOT || self.at(parent).limits != Limits::NONE;
         let up = if parent_limiting {
             Some(parent)
         } else {
-            self.v[parent.0 as usize].up
+            self.at(parent).up
         };
-        let first = self.v[parent.0 as usize].first_child;
+        let first = self.at(parent).first_child;
         let acct = Acct {
             parent: Some(parent),
             up,
@@ -305,25 +319,18 @@ impl Accounts {
             violations: 0,
             children: 0,
             depth,
-            alive: true,
         };
-        let id = match self.free {
-            Some(i) => {
-                self.free = self.v[i as usize].next_sibling.map(|n| n.0);
-                self.v[i as usize] = acct;
-                i
-            }
-            None => {
-                self.v.try_reserve(1).map_err(|_| Refuse::NoMemory)?;
-                self.v.push(acct);
-                self.v.len() as u32 - 1
-            }
-        };
+        let mut id = self.next_id;
+        while id == 0 || self.v.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.next_id = id.wrapping_add(1);
+        self.v.insert(id, acct);
         let id = AccountId(id);
         if let Some(f) = first {
-            self.v[f.0 as usize].prev_sibling = Some(id);
+            self.at_mut(f).prev_sibling = Some(id);
         }
-        let pr = &mut self.v[parent.0 as usize];
+        let pr = self.at_mut(parent);
         pr.first_child = Some(id);
         pr.children += 1;
         self.apply(parent, u64::from(ACCOUNT_BYTES), Res::Held);
@@ -358,20 +365,15 @@ impl Accounts {
         let parent = a.parent.expect("only the root has no parent");
         let (prev, next) = (a.prev_sibling, a.next_sibling);
         match prev {
-            Some(p) => self.v[p.0 as usize].next_sibling = next,
-            None => self.v[parent.0 as usize].first_child = next,
+            Some(p) => self.at_mut(p).next_sibling = next,
+            None => self.at_mut(parent).first_child = next,
         }
         if let Some(n) = next {
-            self.v[n.0 as usize].prev_sibling = prev;
+            self.at_mut(n).prev_sibling = prev;
         }
-        self.v[parent.0 as usize].children -= 1;
+        self.at_mut(parent).children -= 1;
         self.credit(parent, u64::from(ACCOUNT_BYTES), Res::Held);
-        let r = &mut self.v[id.0 as usize];
-        r.alive = false;
-        r.next_sibling = self.free.map(AccountId);
-        r.prev_sibling = None;
-        r.first_child = None;
-        self.free = Some(id.0);
+        self.v.remove(&id.0);
         self.live -= 1;
         Ok(())
     }
@@ -407,7 +409,7 @@ impl Accounts {
 
     /// Count a protocol violation against the account.
     pub fn note_violation(&mut self, id: AccountId) {
-        if let Some(a) = self.v.get_mut(id.0 as usize).filter(|a| a.alive) {
+        if let Some(a) = self.v.get_mut(&id.0) {
             a.violations = a.violations.saturating_add(1);
         }
     }
@@ -428,7 +430,7 @@ impl Accounts {
         let mut cur = Some(id);
         while let Some(c) = cur {
             self.visit(1);
-            let a = &mut self.v[c.0 as usize];
+            let a = self.at_mut(c);
             let up = a.up;
             *res.used_mut(a) += n;
             cur = up;
@@ -445,7 +447,7 @@ impl Accounts {
     fn credit(&mut self, id: AccountId, n: u64, res: Res) {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let Some(a) = self.v.get_mut(c.0 as usize).filter(|a| a.alive) else {
+            let Some(a) = self.v.get_mut(&c.0) else {
                 return;
             };
             self.steps.fetch_add(1, Ordering::Relaxed);
@@ -482,7 +484,7 @@ impl Accounts {
             if c == top {
                 return true;
             }
-            cur = self.v.get(c.0 as usize).and_then(|a| a.parent);
+            cur = self.v.get(&c.0).and_then(|a| a.parent);
         }
         false
     }
@@ -559,7 +561,7 @@ impl<'a> Iterator for Walk<'a> {
     type Item = (AccountId, &'a Acct);
     fn next(&mut self) -> Option<Self::Item> {
         let c = self.cur?;
-        let a = self.acc.v.get(c.0 as usize).filter(|a| a.alive)?;
+        let a = self.acc.v.get(&c.0)?;
         self.acc.visit(1);
         self.cur = a.up;
         Some((c, a))
@@ -579,7 +581,7 @@ impl Iterator for Subtree<'_> {
     fn next(&mut self) -> Option<AccountId> {
         let cur = self.next?;
         self.acc.visit(1);
-        let a = &self.acc.v[cur.0 as usize];
+        let a = &self.acc.v[&cur.0];
         self.next = match a.first_child {
             Some(c) => Some(c),
             None => {
@@ -588,7 +590,7 @@ impl Iterator for Subtree<'_> {
                     if x == self.top {
                         break None;
                     }
-                    let r = &self.acc.v[x.0 as usize];
+                    let r = &self.acc.v[&x.0];
                     if let Some(s) = r.next_sibling {
                         break Some(s);
                     }
