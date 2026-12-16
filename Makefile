@@ -441,7 +441,7 @@ os-models-machine:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-drain-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-drain-unmarked --test commit_concurrency --target-dir target/neg-shuttle
 
 # The kernel-limits epic's model checks and what they displaced (`models (jobs, swap)`, 2026-12-16; TESTING.md, Budgets): `models (machine)` was cancelled at its 10 minutes
-# (run 49796941961) and `models (ledger)` ran 9 m 36 s to 9 m 55 s on all three of the epic's runs, 6 m 49 s to 8 m 19 s on `main`'s. Moved, unchanged and in their order, from
+# (run 49796941961) and `models (ledger)` ran 9 m 36 s to 9 m 55 s on all three of the epic's runs, 6 m 49 s to 8 m 19 s on `main`'s. Moved, with unchanged flags and controls (the runs merged into one loom and one shuttle line), from
 # `os-models-ledger`: KLIM1's `job_closed_stack` and `job_listed_index` under loom with their three controls, KLIM13's `job_unlink_consumers` under shuttle with its control; from
 # `os-models-machine`: KLIM7's `swapmap_loom` and the shuttle run of `swapmap_concurrency` with their three controls (two are KLIM7's, one is older), and SIO1's shuttle run of
 # `rt::ring` with its two controls. The union of the three targets is what the two jobs ran.
