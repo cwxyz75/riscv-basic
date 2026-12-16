@@ -1,9 +1,9 @@
 //! The line discipline of the console server (S4-SPEC section 8), as a pure state machine:
 //! `consoled` feeds it serial bytes and client output and does the I/O itself.
 //!
-//! - Serial input goes through `console::LineEditor` unchanged (echo, backspace, Ctrl-U,
-//!   Ctrl-C, at most 255 bytes per line). Each finished line is delivered to the client with
-//!   its `\n`.
+//! - Serial input goes through `console::LineEditorN` (echo, backspace, Ctrl-U, Ctrl-C, at most
+//!   [`CANON_MAX`] bytes per line: Linux's `N_TTY_BUF_SIZE` less one, the longest canonical line it
+//!   delivers). Each finished line is delivered to the client with its `\n`.
 //! - **Ctrl-D (0x04)** at an empty line delivers the single byte `0x04` (the shell treats it
 //!   as `exit`); in the middle of a line it is ignored.
 //! - **Ctrl-C** asks the caller to kill the foreground set (`Input::kill`), discards the rest
@@ -24,7 +24,11 @@ use crate::console::mode;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec::Vec;
-use console::{Event, LineEditor};
+use console::{Event, LineEditorN};
+
+/// The longest canonical line: Linux's `N_TTY_BUF_SIZE` (4096) less one, the longest line its terminal delivers (QDEF3; the home computer's own
+/// editor keeps its 255, `console::MAX_LEN`).
+pub const CANON_MAX: usize = 4095;
 
 /// What a chunk of serial input asks the server to do.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,7 +52,7 @@ pub struct Input {
 pub const SIZE_QUERY: &[u8] = b"\x1b7\x1b[999;999H\x1b[6n\x1b8";
 
 pub struct Tty {
-    editor: LineEditor,
+    editor: LineEditorN<CANON_MAX>,
     /// Nothing is being edited (the line is empty), so Ctrl-D means end of input.
     fresh: bool,
     out: VecDeque<u8>,
@@ -66,7 +70,7 @@ impl Tty {
     /// `cap` is the most bytes held for the serial line.
     pub fn new(cap: usize) -> Tty {
         Tty {
-            editor: LineEditor::new(),
+            editor: LineEditorN::new(),
             fresh: true,
             out: VecDeque::new(),
             cap,
@@ -88,7 +92,7 @@ impl Tty {
         let m = m & mode::ALL;
         if m != self.mode {
             self.mode = m;
-            self.editor = LineEditor::new();
+            self.editor = LineEditorN::new();
             self.fresh = true;
         }
     }
@@ -201,7 +205,7 @@ impl Tty {
                 self.push_out(b"^Z\r\n");
             }
             // (a half-typed line is dropped, as for Ctrl-C)
-            self.editor = LineEditor::new();
+            self.editor = LineEditorN::new();
             self.fresh = true;
             input.stop = true;
             return;
@@ -211,7 +215,7 @@ impl Tty {
                 self.push_out(b"^\\\r\n");
             }
             // (a half-typed line is dropped, as for Ctrl-C)
-            self.editor = LineEditor::new();
+            self.editor = LineEditorN::new();
             self.fresh = true;
             input.quit = true;
             return;
@@ -347,13 +351,23 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_capped_at_255_bytes() {
+    fn a_line_is_capped_at_linuxs_canonical_length() {
         let mut t = Tty::new(4096);
-        let mut input = std::vec![b'x'; 300];
+        let mut input = std::vec![b'x'; CANON_MAX + 5];
         input.push(b'\r');
         let i = t.serial_in(&input);
-        assert_eq!(i.deliver.len(), 256);
+        assert_eq!(
+            i.deliver.len(),
+            CANON_MAX + 1,
+            "the bytes past 4095 are dropped"
+        );
         assert_eq!(*i.deliver.last().unwrap(), b'\n');
+        // a line of 1000 bytes arrives whole (it was cut at 255)
+        let mut t = Tty::new(4096);
+        let mut input = std::vec![b'y'; 1000];
+        input.push(b'\r');
+        let i = t.serial_in(&input);
+        assert_eq!(i.deliver.len(), 1001);
     }
 
     #[test]

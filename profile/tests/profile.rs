@@ -378,3 +378,16 @@ fn program_account_follows_the_memory_quota() {
         (u32::MAX - 1, u32::MAX - 1)
     );
 }
+
+#[test]
+fn a_program_mount_may_name_a_volume_of_251_bytes() {
+    // the local volume name's longest (`mounts::MAX_NAME`: a registry name less `vol-`); it was 32
+    let long = "v".repeat(251);
+    let ok = format!(
+        r#"{{"name":"a","uid":1,"home":"h","programs":{{"ls":{{"mounts":[{{"volume":"{long}"}}]}}}}}}"#
+    );
+    let p = Profile::parse(&ok).unwrap();
+    assert_eq!(p.programs[0].1.mounts[0].volume, long);
+    let bad = ok.replace(&long, &"v".repeat(252));
+    assert!(Profile::parse(&bad).is_err());
+}

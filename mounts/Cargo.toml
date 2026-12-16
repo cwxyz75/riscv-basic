@@ -5,6 +5,7 @@ edition = "2021"
 description = "OS track: the mount table of FS-SPEC section 6 (step 5e): parse /etc/mounts (uuid, local name, options) and decide which names a set of discovered volumes may publish. Pure, no_std, host-tested."
 
 [dependencies]
+names = { path = "../names" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

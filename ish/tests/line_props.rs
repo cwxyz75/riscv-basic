@@ -200,15 +200,18 @@ fn history_is_bounded_and_skips_repeats_and_blanks() {
     ed.remember("   ");
     ed.remember("b");
     assert_eq!(ed.history(), ["a", "b"]);
-    for i in 0..500 {
+    // bash's HISTSIZE default (it was 200)
+    assert_eq!(ish::line::MAX_HISTORY, 500);
+    for i in 0..700 {
         ed.remember(&format!("cmd {i}"));
     }
-    assert_eq!(ed.history().len(), ish::line::MAX_HISTORY);
-    assert_eq!(ed.history().last().unwrap(), "cmd 499");
+    assert_eq!(ed.history().len(), 500);
+    assert_eq!(ed.history().first().unwrap(), "cmd 200");
+    assert_eq!(ed.history().last().unwrap(), "cmd 699");
 }
 
 #[test]
-fn a_crlf_is_one_enter_and_a_long_line_is_capped() {
+fn a_crlf_is_one_enter_and_a_long_line_is_kept_whole() {
     let mut ed = LineEditor::new("$ ");
     let mut none = |_: &str| Completion::default();
     ed.begin();
@@ -218,7 +221,8 @@ fn a_crlf_is_one_enter_and_a_long_line_is_capped() {
         vec![Event::Line("ab".into()), Event::Line("cd".into())]
     );
     ed.begin();
-    let long = vec![b'x'; ish::line::MAX_LINE + 100];
+    // (no limit but the shell's memory: it was cut at 4096)
+    let long = vec![b'x'; 100_000];
     ed.feed(&long, &mut none);
-    assert_eq!(ed.text().len(), ish::line::MAX_LINE);
+    assert_eq!(ed.text().len(), 100_000);
 }

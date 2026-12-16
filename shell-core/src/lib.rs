@@ -15,8 +15,8 @@ pub mod chains;
 
 use alloc::vec::Vec;
 
-pub const MAX_STAGES: usize = 16;
-pub const MAX_WORDS: usize = 64;
+// (A line has no count of stages or words to refuse: both are bounded by the line, which the terminal bounds (`proto::tty::CANON_MAX`), and
+// what reaches a program by the startup message's own limits; each stage is a process of the `apps` job, which its quota bounds.)
 
 /// One stage of a pipeline: the command name followed by its arguments.
 pub type Stage = Vec<Vec<u8>>;
@@ -27,8 +27,6 @@ pub enum ParseError {
     UnterminatedQuote,
     /// A `|` with no command on one side of it.
     EmptyStage,
-    TooManyStages,
-    TooManyWords,
 }
 
 impl ParseError {
@@ -37,8 +35,6 @@ impl ParseError {
         match self {
             ParseError::UnterminatedQuote => "unterminated quote",
             ParseError::EmptyStage => "empty command in pipeline",
-            ParseError::TooManyStages => "too many commands in pipeline",
-            ParseError::TooManyWords => "too many words",
         }
     }
 }
@@ -52,17 +48,12 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
     let mut quote: Option<u8> = None;
     let mut seen_pipe = false;
     let mut i = 0;
-    let end_word =
-        |words: &mut Stage, cur: &mut Vec<u8>, in_word: &mut bool| -> Result<(), ParseError> {
-            if *in_word {
-                if words.len() >= MAX_WORDS {
-                    return Err(ParseError::TooManyWords);
-                }
-                words.push(core::mem::take(cur));
-                *in_word = false;
-            }
-            Ok(())
-        };
+    let end_word = |words: &mut Stage, cur: &mut Vec<u8>, in_word: &mut bool| {
+        if *in_word {
+            words.push(core::mem::take(cur));
+            *in_word = false;
+        }
+    };
     while i < line.len() {
         let b = line[i];
         i += 1;
@@ -79,14 +70,11 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
                 quote = Some(b);
                 in_word = true;
             }
-            b' ' | b'\t' => end_word(&mut words, &mut cur, &mut in_word)?,
+            b' ' | b'\t' => end_word(&mut words, &mut cur, &mut in_word),
             b'|' => {
-                end_word(&mut words, &mut cur, &mut in_word)?;
+                end_word(&mut words, &mut cur, &mut in_word);
                 if words.is_empty() {
                     return Err(ParseError::EmptyStage);
-                }
-                if stages.len() + 1 >= MAX_STAGES {
-                    return Err(ParseError::TooManyStages);
                 }
                 stages.push(core::mem::take(&mut words));
                 seen_pipe = true;
@@ -101,15 +89,12 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
     if quote.is_some() {
         return Err(ParseError::UnterminatedQuote);
     }
-    end_word(&mut words, &mut cur, &mut in_word)?;
+    end_word(&mut words, &mut cur, &mut in_word);
     if words.is_empty() {
         if seen_pipe {
             return Err(ParseError::EmptyStage); // `a |`
         }
         return Ok(stages); // an empty or comment-only line
-    }
-    if stages.len() >= MAX_STAGES {
-        return Err(ParseError::TooManyStages);
     }
     stages.push(words);
     Ok(stages)
@@ -390,18 +375,15 @@ mod tests {
     }
 
     #[test]
-    fn limits() {
-        let ok = vec!["a"; MAX_STAGES].join("|");
-        assert_eq!(p(&ok).unwrap().len(), MAX_STAGES);
-        let too_many = vec!["a"; MAX_STAGES + 1].join("|");
-        assert_eq!(p(&too_many), Err(ParseError::TooManyStages));
-        let words = vec!["w"; MAX_WORDS].join(" ");
-        assert_eq!(p(&words).unwrap()[0].len(), MAX_WORDS);
-        let too_many_words = vec!["w"; MAX_WORDS + 1].join(" ");
-        assert_eq!(p(&too_many_words), Err(ParseError::TooManyWords));
-        // the word limit is per stage
+    fn a_line_has_no_count_limits() {
+        // it was 16 stages and 64 words (`TooManyStages`, `TooManyWords`)
+        let hundred = vec!["a"; 100].join("|");
+        assert_eq!(p(&hundred).unwrap().len(), 100);
+        let words = vec!["w"; 10_000].join(" ");
+        assert_eq!(p(&words).unwrap()[0].len(), 10_000);
         let two = std::format!("{} | {}", words, words);
-        assert_eq!(p(&two).unwrap().len(), 2);
+        let stages = p(&two).unwrap();
+        assert_eq!((stages.len(), stages[1].len()), (2, 10_000));
     }
 
     #[test]

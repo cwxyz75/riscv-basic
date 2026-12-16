@@ -53,8 +53,8 @@ enum Esc {
     Ss3,
 }
 
-pub const MAX_HISTORY: usize = 200;
-pub const MAX_LINE: usize = 4096;
+/// The history's length: bash's `HISTSIZE` default (QDEF3). The line itself has no limit but the shell's memory (bash and readline have none).
+pub const MAX_HISTORY: usize = 500;
 
 pub struct LineEditor {
     prompt: String,
@@ -98,7 +98,7 @@ impl LineEditor {
 
     /// Start a line: the bytes that print the prompt. The buffer is empty.
     pub fn begin(&mut self) -> Vec<u8> {
-        self.buf.clear();
+        self.buf = Vec::new(); // (not `clear`: a long line must not leave its room allocated)
         self.cur = 0;
         self.browse = None;
         self.esc = Esc::None;
@@ -171,9 +171,6 @@ impl LineEditor {
     }
 
     fn insert(&mut self, out: &mut Vec<u8>, c: char) {
-        if self.buf.len() >= MAX_LINE {
-            return;
-        }
         self.buf.insert(self.cur, c);
         self.cur += 1;
         Self::put(out, &self.buf[self.cur - 1..]);
@@ -296,7 +293,7 @@ impl LineEditor {
                 // end the line on the terminal (past any text after the cursor)
                 Self::right(&mut fed.out, self.buf.len() - self.cur);
                 fed.out.push(b'\n');
-                self.buf.clear();
+                self.buf = Vec::new(); // (not `clear`: a long line must not leave its room allocated)
                 self.cur = 0;
                 self.browse = None;
                 fed.events.push(Event::Line(line));
@@ -305,7 +302,7 @@ impl LineEditor {
             0x02 => self.move_left(&mut fed.out),
             0x03 => {
                 fed.out.extend_from_slice(b"^C\n");
-                self.buf.clear();
+                self.buf = Vec::new(); // (not `clear`: a long line must not leave its room allocated)
                 self.cur = 0;
                 self.browse = None;
                 fed.events.push(Event::Interrupt);

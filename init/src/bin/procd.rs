@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -35,14 +36,16 @@ use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::Limits;
+use svc::{Limits, Room};
 
 const POOL: Limits = Limits::NONE;
 const CTL_KEY: u64 = 1 << 63;
 /// The port key of the channel to `memd` (a back end of the loop).
 const MEMD_KEY: u64 = 1 << 63 | 1;
+/// Port keys of the entries' process handles, bound for TERMINATED: the tag with the pid in the low 32 bits (the tag's two top bits
+/// are set, which `CTL_KEY` and `MEMD_KEY` do not have together).
+const ENTRY_KEY: u64 = 3 << 62;
 const PAGE_KB: u64 = 4;
-const MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PidFile {
@@ -78,22 +81,29 @@ const PID_FILES: [(&[u8], PidFile); 3] = [
     (b"stat", PidFile::Stat),
     (b"cmdline", PidFile::Cmdline),
 ];
+/// (`proto::procfs::SYS_NAMES` lists the same names in the same order, for the page of the root directory.)
 const SYS_FILES: [(&[u8], SysFile); 4] = [
-    (b"meminfo", SysFile::Meminfo),
-    (b"cpuinfo", SysFile::Cpuinfo),
-    (b"uptime", SysFile::Uptime),
-    (b"loadavg", SysFile::Loadavg),
+    (proto::procfs::SYS_NAMES[0], SysFile::Meminfo),
+    (proto::procfs::SYS_NAMES[1], SysFile::Cpuinfo),
+    (proto::procfs::SYS_NAMES[2], SysFile::Uptime),
+    (proto::procfs::SYS_NAMES[3], SysFile::Loadavg),
 ];
 
 struct Entry {
-    pid: u32,
     args: Vec<u8>,
     handle: u64,
+    /// Its TERMINATED has been seen (and counted out of `running`, and the handle unbound).
+    ended: bool,
 }
+
+/// What an entry costs the heap besides its arguments: the map's node share and the record.
+const ENTRY_BYTES: usize = core::mem::size_of::<(u32, Entry)>() + 64;
 
 struct Conn {
     node: Node,
     rights: u32,
+    /// The connection's port key (set once the runtime has given it): a waiter for `memd`'s figures is found, and dropped, by it.
+    key: u64,
 }
 
 struct Procd {
@@ -106,9 +116,13 @@ struct Procd {
     memd_figures: Option<proto::memd::Stat>,
     /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
     /// outstanding for all of them.
-    memd_waiters: Vec<(u64, Vec<u8>)>,
+    memd_waiters: BTreeMap<u64, Vec<u8>>,
     ctl: u64,
-    entries: Vec<Entry>,
+    /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
+    /// each is admitted through the heap's room.
+    entries: BTreeMap<u32, Entry>,
+    /// Entries whose process has not ended, kept from the TERMINATED events (`/proc/loadavg` reads it, no system call per entry).
+    running: usize,
 }
 
 fn parse_pid(name: &[u8]) -> Option<u32> {
@@ -177,7 +191,7 @@ impl Procd {
     }
 
     fn entry(&self, pid: u32) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.pid == pid)
+        self.entries.get(&pid)
     }
 
     /// The name to show: the process's display name when it has one (OF6), else the first argument. **To print only (NM1)**: no entry is found, matched or ordered
@@ -310,38 +324,25 @@ impl Procd {
                 format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10).into_bytes()
             }
             Node::Sys(SysFile::Loadavg) => {
-                let running = self
-                    .entries
-                    .iter()
-                    .filter(|e| Self::exited(e).is_none())
-                    .count();
-                let last = self.entries.iter().map(|e| e.pid).max().unwrap_or(0);
-                format!("0.00 0.00 0.00 {running}/{} {last}\n", self.entries.len()).into_bytes()
+                let last = self.entries.last_key_value().map_or(0, |(p, _)| *p);
+                format!(
+                    "0.00 0.00 0.00 {}/{} {last}\n",
+                    self.running,
+                    self.entries.len()
+                )
+                .into_bytes()
             }
             _ => Vec::new(),
         }
     }
 
-    fn dir_entries(&self, node: Node) -> Vec<file::DirEntry> {
+    /// One page of a directory after `cookie`. The root reads one page of the pids (`proto::procfs`), not every pid.
+    fn dir_page(&self, node: Node, cookie: &[u8], page_bytes: usize) -> Vec<file::DirEntry> {
         let mut v = Vec::new();
         match node {
+            // (the shortest entry is a one-byte name and its 3 bytes of framing)
             Node::Root => {
-                let mut pids: Vec<u32> = self.entries.iter().map(|e| e.pid).collect();
-                pids.sort_unstable();
-                for p in pids {
-                    v.push(file::DirEntry {
-                        is_dir: true,
-                        is_link: false,
-                        name: format!("{p}").into_bytes(),
-                    });
-                }
-                for (n, _) in SYS_FILES {
-                    v.push(file::DirEntry {
-                        is_dir: false,
-                        is_link: false,
-                        name: n.to_vec(),
-                    });
-                }
+                return proto::procfs::root_page(&self.entries, cookie, page_bytes / 4).entries
             }
             Node::Pid(_) => {
                 for (n, _) in PID_FILES {
@@ -354,7 +355,7 @@ impl Procd {
             }
             _ => {}
         }
-        v
+        file::entries_after(v, cookie)
     }
 
     fn send(&mut self, key: u64, txid: u32, st: i32, a: u64, payload: &[u8]) {
@@ -375,6 +376,38 @@ impl Procd {
         }
     }
 
+    /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
+    /// watch for TERMINATED (it needs WAIT) are refused, and the handle stays the caller's.
+    fn add_entry(&mut self, pid: u32, args: &[u8], h: u64) -> bool {
+        if self.entries.contains_key(&pid) || !service::HeapRoom.room(ENTRY_BYTES + args.len()) {
+            return false;
+        }
+        let Some(a) = service::try_copy(args) else {
+            return false;
+        };
+        if sys::port_bind(
+            self.core.port(),
+            h,
+            signals::TERMINATED,
+            ENTRY_KEY | u64::from(pid),
+        )
+        .status
+            != 0
+        {
+            return false;
+        }
+        self.entries.insert(
+            pid,
+            Entry {
+                args: a,
+                handle: h,
+                ended: false,
+            },
+        );
+        self.running += 1;
+        true
+    }
+
     /// The shell's control channel: add and remove entries.
     fn control(&mut self) {
         loop {
@@ -389,26 +422,19 @@ impl Procd {
             match (msg.first(), msg.get(1..5)) {
                 (Some(b'A'), Some(p)) if msg.len() >= 5 => {
                     let pid = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    match handle {
-                        Some(h)
-                            if self.entries.len() < MAX_ENTRIES && self.entry(pid).is_none() =>
-                        {
-                            self.entries.push(Entry {
-                                pid,
-                                args: msg[5..].to_vec(),
-                                handle: h,
-                            });
-                        }
-                        Some(h) => {
+                    if let Some(h) = handle {
+                        if !self.add_entry(pid, &msg[5..], h) {
                             sys::handle_close(h);
                         }
-                        None => {}
                     }
                 }
                 (Some(b'D'), Some(p)) if msg.len() == 5 => {
                     let pid = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    if let Some(i) = self.entries.iter().position(|e| e.pid == pid) {
-                        let e = self.entries.remove(i);
+                    if let Some(e) = self.entries.remove(&pid) {
+                        if !e.ended {
+                            self.running -= 1;
+                            sys::port_unbind(self.core.port(), ENTRY_KEY | u64::from(pid));
+                        }
                         sys::handle_close(e.handle);
                     }
                     if let Some(h) = handle {
@@ -440,6 +466,16 @@ impl Service for Procd {
     fn other_event(&mut self, key: u64, observed: u32) {
         if key == CTL_KEY && observed & signals::READABLE != 0 {
             self.control();
+        } else if key & ENTRY_KEY == ENTRY_KEY && observed & signals::TERMINATED != 0 {
+            // (the process ended: counted out of `running` once, and no longer watched, or the level would report it again. A packet
+            // taken in the same wait as a `D` and an `A` of the same pid names the new entry: its process is asked)
+            if let Some(e) = self.entries.get_mut(&(key as u32)) {
+                if !e.ended && Self::exited(e).is_some() {
+                    sys::port_unbind(self.core.port(), key);
+                    e.ended = true;
+                    self.running -= 1;
+                }
+            }
         }
     }
 
@@ -449,10 +485,8 @@ impl Service for Procd {
         // (these requests carry no handle: one that does is refused at once)
         if handles.is_empty() && self.reads_meminfo(key, msg) && self.ask_memd() {
             self.core.park(key);
-            // (a client that left while it waited: at most one entry per live connection)
-            let core = &self.core;
-            self.memd_waiters.retain(|(k, _)| core.has_conn(*k));
-            self.memd_waiters.push((key, msg.to_vec()));
+            // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
+            self.memd_waiters.insert(key, msg.to_vec());
             return;
         }
         self.answer(key, msg, handles.first().copied());
@@ -468,7 +502,9 @@ impl Service for Procd {
         }
     }
 
-    fn closed(&mut self, _conn: Conn) {}
+    fn closed(&mut self, conn: Conn) {
+        self.memd_waiters.remove(&conn.key);
+    }
 }
 
 impl Procd {
@@ -547,21 +583,29 @@ impl Procd {
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
-                if let Err(e) = self.core.try_add_conn(
+                match self.core.try_add_conn(
                     ep,
                     account,
                     Conn {
                         node: target,
                         rights: req.rights,
+                        key: 0,
                     },
                 ) {
-                    sys::handle_close(ep);
-                    let st = match e {
-                        svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
-                        svc::Refuse::Quota => status::QUOTA,
-                        _ => status::BAD_REQUEST,
-                    };
-                    return self.send(key, txid, st, 0, &[]);
+                    Ok(k) => {
+                        if let Some(c) = self.core.conn_mut(k) {
+                            c.key = k;
+                        }
+                    }
+                    Err(e) => {
+                        sys::handle_close(ep);
+                        let st = match e {
+                            svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                            svc::Refuse::Quota => status::QUOTA,
+                            _ => status::BAD_REQUEST,
+                        };
+                        return self.send(key, txid, st, 0, &[]);
+                    }
                 }
                 self.send(key, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
             }
@@ -569,8 +613,9 @@ impl Procd {
                 if !need(pr::ENUMERATE) {
                     return self.send(key, txid, denied, 0, &[]);
                 }
-                let entries = file::entries_after(self.dir_entries(node), req.payload);
-                let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
+                let page = file::dir_page(req.b);
+                let entries = self.dir_page(node, req.payload, page);
+                let (bytes, n) = file::encode_entries(&entries, page);
                 self.send(key, txid, 0, n as u64, &bytes);
             }
             op::STAT | op::FSTAT => {
@@ -648,23 +693,25 @@ pub fn app_main() -> i32 {
             .handle(Role::ServiceMemd)
             .map(|ch| Backend::new(ch, 1, 256)),
         memd_figures: None,
-        memd_waiters: Vec::new(),
+        memd_waiters: BTreeMap::new(),
         ctl,
-        entries: Vec::new(),
+        entries: BTreeMap::new(),
+        running: 0,
     };
     sys::port_bind(port, ctl, signals::READABLE, CTL_KEY);
-    if d.core
-        .add_conn(
-            root_ch,
-            svc::ROOT,
-            Conn {
-                node: Node::Root,
-                rights: pr::READ | pr::ENUMERATE,
-            },
-        )
-        .is_none()
-    {
+    let Some(root_key) = d.core.add_conn(
+        root_ch,
+        svc::ROOT,
+        Conn {
+            node: Node::Root,
+            rights: pr::READ | pr::ENUMERATE,
+            key: 0,
+        },
+    ) else {
         return 5;
+    };
+    if let Some(c) = d.core.conn_mut(root_key) {
+        c.key = root_key;
     }
     if let Some(ch) = d.memd.as_ref().map(|m| m.channel()) {
         if !d.core.watch_backend(ch, MEMD_KEY) {
