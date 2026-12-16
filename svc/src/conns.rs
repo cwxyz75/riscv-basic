@@ -248,9 +248,20 @@ impl<C> ConnTable<C> {
     }
 
     /// Put a reply back that `take_held` returned and could not be sent, keeping its first `since`.
-    pub fn rehold(&mut self, accounts: &mut Accounts, key: u64, held: Held) -> Result<(), Refuse> {
+    pub fn rehold(
+        &mut self,
+        accounts: &mut Accounts,
+        room: &mut dyn Room,
+        key: u64,
+        held: Held,
+    ) -> Result<(), Refuse> {
         let c = self.map.get_mut(&key).ok_or(Refuse::NoSuchConn)?;
         let n = held.bytes.len() as u32;
+        accounts.can_charge_held(c.account, n)?;
+        // (the set of holds grows by a node; the bytes are the server's already)
+        if !room.room(node_bytes(16)) {
+            return Err(Refuse::NoMemory);
+        }
         accounts.charge_held(c.account, n)?;
         self.holds.insert((held.since, key));
         c.held = Some(held);

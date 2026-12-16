@@ -148,6 +148,7 @@ pub struct Core<C> {
     /// Connections whose held reply the kernel refused for quota or memory (`Sent`'s `Quota`/`NoMemory`/`Retry`): WRITABLE is up for them (it is about the
     /// client's queue only), so they are not bound for it; `retry_refused` tries them on a timer.
     refused_head: Option<u64>,
+    refused_tail: Option<u64>,
     refused_len: usize,
     /// The tick at which `retry_refused` next tries them (set when the first one is refused, and after each try).
     next_retry: u64,
@@ -200,6 +201,7 @@ impl<C> Core<C> {
             closed: Vec::new(),
             exit: None,
             refused_head: None,
+            refused_tail: None,
             refused_len: 0,
             next_retry: 0,
             pending: None,
@@ -503,7 +505,10 @@ impl<C> Core<C> {
         if self.closed.capacity() < want {
             // (grown by doubling, so that this runs once in many admissions and keeps its capacity across the loop's pops)
             let target = want.max(2 * self.closed.capacity());
-            if !HeapRoom.room(target * core::mem::size_of::<C>())
+            let Some(want_bytes) = target.checked_mul(core::mem::size_of::<C>()) else {
+                return Err(svc::Refuse::NoMemory);
+            };
+            if !HeapRoom.room(want_bytes)
                 || self
                     .closed
                     .try_reserve_exact(target - self.closed.len())
@@ -554,6 +559,8 @@ impl<C> Core<C> {
             sys::port_unbind(self.port, key);
             sys::handle_close(slot.ch);
             self.own.remove(&slot.koid);
+            // (room for it was reserved when the connection was admitted: a close allocates nothing)
+            debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(slot.state);
             if let Some(a) = account {
                 self.reap_account(a);
@@ -801,7 +808,11 @@ impl<C> Core<C> {
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still no room (or quota): keep it, with its first `since`
-                if self.conns.rehold(&mut self.accounts, key, h).is_err() {
+                if self
+                    .conns
+                    .rehold(&mut self.accounts, &mut HeapRoom, key, h)
+                    .is_err()
+                {
                     self.close_conn(key);
                 } else {
                     self.watch_held(key, ch, r.status());
@@ -844,29 +855,34 @@ impl<C> Core<C> {
             self.retry_held(k);
             cur = match next {
                 Some(n) if self.conns.get(n).is_some_and(|s| s.refused) => Some(n),
+                // (cannot happen: a retry changes only its own connection; start again from the oldest if it ever does)
                 Some(_) => self.refused_head,
                 None => None,
             };
         }
     }
 
-    /// Put a connection in the list of refused replies (at the head; nothing if it is there already). No allocation.
+    /// Put a connection in the list of refused replies, at the tail (the oldest refusal is retried first; nothing if it is there already).
+    /// No allocation.
     fn refused_add(&mut self, key: u64) {
-        let head = self.refused_head;
+        let tail = self.refused_tail;
         match self.conns.get_mut(key) {
             Some(slot) if !slot.refused => {
                 slot.refused = true;
-                slot.refused_prev = None;
-                slot.refused_next = head;
+                slot.refused_prev = tail;
+                slot.refused_next = None;
             }
             _ => return,
         }
-        if let Some(h) = head {
-            if let Some(s) = self.conns.get_mut(h) {
-                s.refused_prev = Some(key);
+        match tail {
+            Some(t) => {
+                if let Some(s) = self.conns.get_mut(t) {
+                    s.refused_next = Some(key);
+                }
             }
+            None => self.refused_head = Some(key),
         }
-        self.refused_head = Some(key);
+        self.refused_tail = Some(key);
         self.refused_len += 1;
     }
 
@@ -886,10 +902,13 @@ impl<C> Core<C> {
             }
             None => self.refused_head = next,
         }
-        if let Some(n) = next {
-            if let Some(s) = self.conns.get_mut(n) {
-                s.refused_prev = prev;
+        match next {
+            Some(n) => {
+                if let Some(s) = self.conns.get_mut(n) {
+                    s.refused_prev = prev;
+                }
             }
+            None => self.refused_tail = prev,
         }
         self.refused_len -= 1;
     }
