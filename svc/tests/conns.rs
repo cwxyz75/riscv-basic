@@ -104,6 +104,8 @@ use std::cell::Cell;
 
 thread_local! {
     static BYTES: Cell<usize> = const { Cell::new(0) };
+    /// What is allocated now (allocations less frees).
+    static LIVE: Cell<isize> = const { Cell::new(0) };
 }
 
 struct Counting;
@@ -112,13 +114,16 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         BYTES.with(|b| b.set(b.get() + l.size()));
+        LIVE.with(|b| b.set(b.get() + l.size() as isize));
         System.alloc(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.with(|b| b.set(b.get() - l.size() as isize));
         System.dealloc(p, l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         BYTES.with(|b| b.set(b.get() + n));
+        LIVE.with(|b| b.set(b.get() + n as isize - l.size() as isize));
         System.realloc(p, l, n)
     }
 }
@@ -158,7 +163,94 @@ fn what_a_connection_costs_is_within_conn_bytes() {
 #[test]
 fn an_account_record_is_within_account_bytes_and_a_multiple_of_64() {
     assert_eq!(ACCOUNT_BYTES % 64, 0);
-    let (_acc, bytes) = allocated(|| Accounts::new(Limits::NONE));
-    // (the root's record is what `new` allocated: the record is at least that big, and rounded up by less than 64)
-    assert!(bytes as u32 <= ACCOUNT_BYTES && ACCOUNT_BYTES < bytes as u32 + 64);
+    let mut acc = Accounts::new(Limits::NONE);
+    // ten thousand siblings: the heap holds no more than they are charged for, in all and at every step of the way
+    let live0 = LIVE.with(|b| b.get());
+    let mut ids = vec![];
+    for i in 1..=10_000isize {
+        ids.push(acc.open(&mut Always, ROOT, Limits::NONE).unwrap());
+        let held = LIVE.with(|b| b.get()) - live0;
+        assert!(
+            held <= i * ACCOUNT_BYTES as isize,
+            "{held} bytes for {i} accounts"
+        );
+    }
+}
+
+/// SV1: nothing outlives its account. A thousand accounts made and closed in any order leave the heap where it was: no high-water mark
+/// of records (the records were once a vector that did not shrink).
+#[test]
+fn closed_accounts_give_their_records_back_to_the_heap() {
+    let mut acc = Accounts::new(Limits::NONE);
+    // (one account of each kind first: the root's own bookkeeping, nothing else, may be left)
+    let live0 = LIVE.with(|b| b.get());
+    let mut x = 12345u64;
+    for round in 0..3 {
+        let mut ids: Vec<AccountId> = (0..20_000)
+            .map(|_| acc.open(&mut Always, ROOT, Limits::NONE).unwrap())
+            .collect();
+        // a seeded shuffle, so that the closes are in no order they were made in
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, (next(&mut x) % (i as u64 + 1)) as usize);
+        }
+        let peak = LIVE.with(|b| b.get()) - live0;
+        assert!(
+            peak > 20_000 * 100,
+            "round {round}: the records are on the heap ({peak})"
+        );
+        for id in ids {
+            acc.close(id).unwrap();
+        }
+        let after = LIVE.with(|b| b.get()) - live0;
+        assert!(
+            after.abs() < 512,
+            "round {round}: {after} bytes left after closing them all"
+        );
+        assert_eq!(acc.count(), 1);
+    }
+}
+
+/// The page-count bound of an admission (QDEF2 review, finding 6). The runtime asks its heap for one block of `conn_bytes + SLACK` before
+/// it admits (`rt::service::HeapRoom`, `SLACK = 2 * proto::file::MAX_MESSAGE`); a success leaves a free run of that many bytes in a chunk,
+/// from which every span the insert needs is cut. What the insert needs, at most: a B-tree of `n` entries is at least half full below the
+/// root (a node has 5 to 11 entries, so 6 to 12 edges), so its height is at most `ceil(log6 n) + 1`, and one insert splits at most one node per
+/// level and adds a root: `height + 1` new nodes in each of the three structures of `conn_bytes`, each no larger than the node it counts.
+/// The test holds that product within the slack, for the connection counts a heap can hold (a connection costs more than 64 bytes, so a 4 GiB
+/// heap holds under 2^26), and holds the measured worst insert within it.
+const SLACK: usize = 2 * 33 * 1024;
+
+fn height_bound(n: u64) -> usize {
+    let mut h = 1;
+    let mut reach = 6u64;
+    while reach < n {
+        reach *= 6;
+        h += 1;
+    }
+    h + 1
+}
+
+#[test]
+fn an_admissions_split_chain_is_within_the_probes_slack() {
+    for n in [1u64, 100, 10_000, 1 << 20, 1 << 26] {
+        let chain = (height_bound(n) + 1) * conn_bytes::<[u64; 12]>();
+        assert!(
+            chain <= SLACK + conn_bytes::<[u64; 12]>(),
+            "n = {n}: {chain}"
+        );
+        let big = (height_bound(n) + 1) * conn_bytes::<[u64; 40]>();
+        assert!(
+            big <= SLACK + conn_bytes::<[u64; 40]>(),
+            "n = {n}: {big} (a 320-byte state)"
+        );
+    }
+    // and what the allocator saw, over a hundred thousand inserts, never exceeded the chain's bound for that count
+    let mut acc = Accounts::new(Limits::NONE);
+    let mut t: ConnTable<[u64; 12]> = ConnTable::new();
+    for i in 0..100_000u64 {
+        let (_, b) = allocated(|| t.insert(&mut acc, &mut Always, ROOT, [0; 12]).unwrap());
+        assert!(
+            b <= (height_bound(i + 1) + 1) * conn_bytes::<[u64; 12]>(),
+            "insert {i}: {b}"
+        );
+    }
 }

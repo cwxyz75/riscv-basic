@@ -23,7 +23,7 @@ pub struct Held {
 
 /// The bytes the heap must be able to take for a node of an ordered map or set that holds one more entry of `entry` bytes: the whole
 /// node a lone entry may need (11 entries and 12 edges, and its header).
-const fn node_bytes(entry: usize) -> usize {
+pub(crate) const fn node_bytes(entry: usize) -> usize {
     16 + 11 * entry + 12 * 8
 }
 

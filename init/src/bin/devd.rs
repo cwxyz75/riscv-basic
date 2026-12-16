@@ -7,7 +7,7 @@
 //!
 //! A read of `urandom` is a pipelined call to the random service (OD280 D7): the connection is parked until the bytes come, the
 //! others are served meanwhile. The random service's channel holds [`RANDOM_DEPTH`] requests; a read that finds it full waits in a queue
-//! with no count of its own, charged to the reader's account as held bytes (QDEF2: [`WAITING_BYTES`] and the bytes it will collect), and
+//! with no count of its own, charged to the reader's account as held bytes (QDEF2: [`svc::waitq::entry_bytes`] and the bytes it will collect), and
 //! is sent when a reply has made room; the queue is the memory of the server, which admits a new entry only if its heap can grow
 //! (`NO_MEMORY` otherwise). Once the service has died a read is an I/O error.
 #![no_std]
@@ -15,7 +15,6 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
@@ -23,15 +22,14 @@ use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Limits, Room};
+use svc::waitq::WaitQueue;
+use svc::{AccountId, Limits};
 
 /// None of its own in any field (QDEF2): the waiting reads and the connections are charged to their accounts and admitted by the heap.
 const POOL: Limits = Limits::NONE;
 
 /// The most reads of the random service outstanding at once: what its channel holds. Reads beyond it wait in `Devd::waiting`.
 const RANDOM_DEPTH: usize = 128;
-/// What a waiting read costs its account besides the bytes it will collect: its place in the queue.
-const WAITING_BYTES: u32 = 64;
 /// The port key of the random service's channel.
 const RANDOM_KEY: u64 = 1 << 63;
 
@@ -44,13 +42,6 @@ struct Fill {
     bytes: Vec<u8>,
     /// What the read is charged to its reader's account (held bytes) while it waits and until it is answered.
     charge: Option<(AccountId, u32)>,
-}
-
-/// A read that found the random service's channel full: queued, with what it is charged.
-struct Waiting {
-    fill: Fill,
-    account: AccountId,
-    bytes: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,7 +62,7 @@ struct Devd {
     random: Option<Backend<Fill>>,
     /// The reads that wait for room in the random service's channel, oldest first. A read whose connection has closed is dropped when
     /// it reaches the front (its charge credited then): no close walks the queue.
-    waiting: VecDeque<Waiting>,
+    waiting: WaitQueue<Fill>,
 }
 
 impl Devd {
@@ -100,29 +91,27 @@ impl Devd {
     }
 
     /// Queue a read that cannot be sent yet: charged to the reader's account as held bytes, and admitted only if the heap can grow.
-    fn enqueue(&mut self, mut fill: Fill) {
+    fn enqueue(&mut self, fill: Fill) {
         let refuse = |me: &mut Devd, fill: Fill, st: i32| {
             me.answer_read(fill.key, fill.txid, fill.charge, st, &[]);
         };
         let Some(account) = self.core.account_of(fill.key) else {
             return;
         };
-        let bytes = WAITING_BYTES.saturating_add(u32::try_from(fill.len).unwrap_or(u32::MAX));
-        if self.core.accounts().charge_held(account, bytes).is_err() {
-            return refuse(self, fill, status::QUOTA);
-        }
-        let no_room = !service::HeapRoom.room(core::mem::size_of::<Waiting>() * 2)
-            || self.waiting.try_reserve(1).is_err();
-        if no_room {
-            self.core.release_held(account, bytes);
-            return refuse(self, fill, rt::abi::status::Status::NoMemory.code());
-        }
-        fill.charge = None;
-        self.waiting.push_back(Waiting {
-            fill,
+        let own = u32::try_from(fill.len).unwrap_or(u32::MAX);
+        if let Err((fill, e)) = self.waiting.enqueue(
+            self.core.accounts(),
+            &mut service::HeapRoom,
             account,
-            bytes,
-        });
+            own,
+            fill,
+        ) {
+            let st = match e {
+                svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                _ => status::QUOTA,
+            };
+            refuse(self, fill, st);
+        }
     }
 
     /// The channel has room: send the reads that wait, oldest first. One whose connection has closed is dropped and its charge
@@ -133,12 +122,13 @@ impl Devd {
             .as_ref()
             .is_some_and(|r| !r.is_dead() && r.outstanding() < RANDOM_DEPTH)
         {
-            let Some(mut w) = self.waiting.pop_front() else {
+            let Some(w) = self.waiting.pop() else {
                 return;
             };
+            let mut fill = w.item;
             // (a reader whose connection has closed: the connection is not watched while its read waits, so the close is seen here, by its
             // channel, as the runtime sees it when an account is full)
-            let key = w.fill.key;
+            let key = fill.key;
             let left = self.core.channel_of(key).is_some_and(|ch| {
                 let r = sys::object_signals(ch);
                 r.status == 0 && r.a1 as u32 & rt::abi::signals::PEER_CLOSED != 0
@@ -150,21 +140,16 @@ impl Devd {
                 self.core.release_held(w.account, w.bytes);
                 continue;
             }
-            w.fill.charge = Some((w.account, w.bytes));
-            self.ask_random(w.fill, false);
+            fill.charge = Some((w.account, w.bytes));
+            self.ask_random(fill, false);
         }
         // (a back end that has died answers the ones that wait: their reads fail, as the ones outstanding did)
         if self.random.as_ref().is_none_or(|r| r.is_dead()) {
-            while let Some(mut w) = self.waiting.pop_front() {
-                if self.core.has_conn(w.fill.key) {
-                    w.fill.charge = Some((w.account, w.bytes));
-                    self.answer_read(
-                        w.fill.key,
-                        w.fill.txid,
-                        w.fill.charge,
-                        status::IO_ERROR,
-                        &[],
-                    );
+            while let Some(w) = self.waiting.pop() {
+                let mut fill = w.item;
+                if self.core.has_conn(fill.key) {
+                    fill.charge = Some((w.account, w.bytes));
+                    self.answer_read(fill.key, fill.txid, fill.charge, status::IO_ERROR, &[]);
                 } else {
                     self.core.release_held(w.account, w.bytes);
                 }
@@ -509,7 +494,7 @@ pub fn app_main() -> i32 {
     let mut d = Devd {
         core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, 30_000),
         random,
-        waiting: VecDeque::new(),
+        waiting: WaitQueue::new(),
     };
     if d.core
         .add_conn(

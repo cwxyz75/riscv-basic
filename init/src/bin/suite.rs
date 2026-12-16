@@ -40388,7 +40388,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
 /// own, charged to the reader's account as held bytes (64 and the bytes it will collect), and are sent as the service answers. 200
 /// connections each send a read of 64 bytes before any answer is read, so 72 wait; 20 of the waiting ones close before their turn and are
 /// dropped when they reach the front. The 180 live reads are all answered with 64 bytes, and a second round of the same size is too.
-/// (`devd` makes no accounts of its own, so the charge cannot be read back by a limit: the host cannot see it either, and the suite shows
+/// (`devd` makes no accounts of its own, so a limit cannot read the charge back here: `svc/tests/waitq.rs` holds the queue's charge and credit, and the suite shows
 /// that the queue works and that nothing is left in it.)
 fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
     const BACKEND: usize = 128;

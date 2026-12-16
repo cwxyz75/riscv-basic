@@ -859,7 +859,7 @@ impl Service for DevMgr {
                         sys::handle_close(h);
                     }
                     let st = match e {
-                        svc::Refuse::NoMemory => Status::Quota,
+                        svc::Refuse::NoMemory => Status::NoMemory,
                         svc::Refuse::Quota => Status::Quota,
                         _ => Status::BadRequest,
                     };
