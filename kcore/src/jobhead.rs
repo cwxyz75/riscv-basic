@@ -1,5 +1,5 @@
-//! The job heads (JBO1, OD336 (3)): one head per job slot of the ledger (`MAX_JOBS`, by `JobId::index`), made with the ledger and kept outside it and
-//! outside any lock. A head holds what a holder of a job reads with no lock: the job's one object, its parent, and `direct`, the count that keeps the
+//! The job heads (JBO1, OD336 (3)): one head per job slot of the ledger (`JobSlot::head`, by `JobId::index`: KLIM1, the heads live in the job directory's
+//! slots beside the ledger's records), made with them and kept outside the ledger and outside any lock. A head holds what a holder of a job reads with no lock: the job's one object, its parent, and `direct`, the count that keeps the
 //! object alive while the job has processes or live child job objects (Zircon's rule: the object is the job).
 //!
 //! | Field | Written | Read |
@@ -8,6 +8,8 @@
 //! | `parent` | `Jobs::create`, before the record is reachable | with no lock by any holder of a use of the record or of a descendant's |
 //! | `direct` | [`JobHeads::up`] and [`JobHeads::down`] | with no lock |
 //! | `exc_state` (JBO2) | under the job object's `OBJ`, in the take that changes its exception channel end (`ipc::JobObj::exc`), or by the object's destroyer, which owns the dead body | with no lock |
+//! | `closed_link` (KLIM10) | by [`JobHeads::note_closed`] (0 to 1 by a compare-and-swap, then the next job's word, then the stack's head by a compare-and-swap) and by [`JobHeads::next_closed`] (back to 0, after the next job's word was read) | by the same, `Acquire` |
+//! | `listed` (KLIM11) | under the job's own lock, in the take that makes a list of the job's (its memory-pressure objects, its pagers) not empty or empty: [`JobHeads::note_listed`] and [`JobHeads::note_unlisted`] | with no lock, `Acquire`, by [`JobHeads::seek_listed`] |
 //! | `np_shown` (LGS3) | under the job object's `OBJ`, in the take that sets the object's NO_PROCESSES to the same value (`ipc::sync_job_signals`), `SeqCst` | with no lock, `SeqCst` |
 //!
 //! A head is reset when its record is freed (`Jobs::release`, by the holder of its last use). **The reader rule:** a lock-free reader of `obj` holds the object
@@ -25,13 +27,12 @@
 //! install is being undone (a spawn no longer counts it; no second one starts yet). [`JobHeads::with_channel`] counts the jobs with bit 0 set (the fault path's "no job has a
 //! channel" test): it is raised before a bit is set and lowered after one is cleared, so it is never below the number of bits set.
 
-use crate::job::{JobId, MAX_JOBS};
+use crate::job::{JobDir, JobId};
 use crate::object::ObjId;
-use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use alloc::vec::Vec;
+use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// One job's head (see the module comment).
-pub struct JobHead {
+pub(crate) struct JobHead {
     /// The object's slot index plus one (0: the job has no object).
     obj_index: AtomicU32,
     /// The object's generation (meaningful only while `obj_index` is not 0: generation 0 is a valid generation).
@@ -42,6 +43,13 @@ pub struct JobHead {
     direct: AtomicU64,
     /// JBO2: bit 0, the job's object holds an exception channel end (`EXC_CHANNEL`); bit 1 and bits 2 to 63, an install under way (OLF4).
     exc_state: AtomicU64,
+    /// KLIM10: this job's place on the stack of jobs whose exception channel's user end closed ([`JobHeads::note_closed`]): 0 not on it (and not in a claimed list
+    /// being walked), 1 on it and last, `n + 2` on it with job slot `n` next. Never reset with the head: a job that goes while queued stays queued for the reap
+    /// to look at (it finds nothing, or what a new job in the slot has).
+    closed_link: AtomicU32,
+    /// KLIM11: bit 0, the job's list of memory-pressure objects is not empty; bit 1, its list of pagers is not (the index the walks of those lists go through,
+    /// [`JobHeads::seek_listed`]). Written under the job's own lock, in the take that makes the list not empty or empty. A byte in the head's padding.
+    listed: AtomicU8,
     /// LGS3: the value of NO_PROCESSES the job's object shows (true at creation: a new job has no process), stored in the take of the object's `OBJ`
     /// that sets the signal, so `ipc::sync_job_signals` skips a level whose flag would not change with no lock at all.
     np_shown: AtomicBool,
@@ -58,14 +66,36 @@ const EXC_UNDOING: u64 = 2;
 /// The install's number starts at this bit.
 const EXC_SERIAL: u32 = 2;
 
+/// The two lists of a job the walks go through an index of (KLIM11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// The job's memory-pressure objects (`Jobs::pressure_next`).
+    Pressure = 0,
+    /// The job's pagers (`Jobs::pager_next`).
+    Pagers = 1,
+}
+
+impl Listed {
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
 impl JobHead {
-    fn new() -> JobHead {
+    /// The parent's slot (`None`: the root or a free slot), for the CPU accounting's climb (no lock).
+    pub(crate) fn parent_slot(&self) -> Option<u32> {
+        self.parent.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    pub(crate) fn new() -> JobHead {
         JobHead {
             obj_index: AtomicU32::new(0),
             obj_gen: AtomicU64::new(0),
             parent: AtomicU32::new(0),
             direct: AtomicU64::new(0),
             exc_state: AtomicU64::new(0),
+            closed_link: AtomicU32::new(0),
+            listed: AtomicU8::new(0),
             np_shown: AtomicBool::new(true),
             killed_at: AtomicU64::new(0),
             kill_code: AtomicU64::new(0),
@@ -85,17 +115,35 @@ pub enum Held {
     Gone,
 }
 
-/// The table of heads, one per ledger slot.
+/// The table of heads, one per ledger slot (a view of the job directory's slots, KLIM1).
 pub struct JobHeads {
-    heads: Vec<JobHead>,
+    dir: alloc::sync::Arc<dyn JobDir>,
     /// JBO2: how many jobs have `exc_state` bit 0 set (never fewer: see the module comment).
     with_channel: AtomicUsize,
     /// OLF4: how many jobs have an install under way that spawns count (never fewer).
     installing: AtomicUsize,
     /// OLF1: how many `job_kill`s there have been.
     kills: AtomicU64,
+    /// KLIM11: the index over the `listed` bytes, per kind of list (the pressure objects' first, then the pagers'): for each chunk of [`crate::job::JOB_CHUNK`] slots the
+    /// number of its jobs whose byte is set (`chunk_counts`, at most 64), and for each word of 64 chunks the sum of those (`word_counts`). **Exact counts, not bits:**
+    /// a job adds one at its byte's 0 to 1 and takes one at its 1 to 0, both under its own lock, so there is no stale state to clear and no clear-and-look-again
+    /// that a second walker could meet half done. A count is never below the number of bytes set whose lister has returned. Sized for the directory's capacity when
+    /// the heads are made (a byte per 64 slots and a word per 4,096, for each kind), so a job costs nothing of its own.
+    chunk_counts: alloc::boxed::Box<[AtomicU8]>,
+    word_counts: alloc::boxed::Box<[AtomicU32]>,
+    chunks: usize,
+    words: usize,
+    /// KLIM12: how many job slots (heads, index words, chunk counts) walks have looked at since the heads were made: a diagnostic, added to once a step (never a
+    /// per-slot write), that the host tests read to show a call does not walk the table ([`JobHeads::slot_looks`]).
+    looks: AtomicU64,
+    /// KLIM10: the first job on the stack of closed exception channels (its slot plus one; 0: none), linked through `JobHead::closed_link`.
+    closed: AtomicU32,
+    /// (the negative control `fault-closed-clear-late`: the job whose link is cleared at the next take)
+    #[cfg(feature = "fault-closed-clear-late")]
+    late: AtomicU32,
 }
 
+#[cfg(feature = "std-cells")]
 impl Default for JobHeads {
     fn default() -> Self {
         JobHeads::new()
@@ -103,28 +151,61 @@ impl Default for JobHeads {
 }
 
 impl JobHeads {
-    /// `MAX_JOBS` empty heads (allocates them all now: no write to a head ever allocates).
+    /// Heads of their own over a host directory of the default capacity (the tests that need no ledger).
+    #[cfg(feature = "std-cells")]
     pub fn new() -> JobHeads {
-        JobHeads::with_slots(MAX_JOBS)
+        JobHeads::with_slots(crate::job::HostJobDir::DEFAULT_CAPACITY)
     }
 
-    /// `slots` empty heads, at most `MAX_JOBS` (a ledger of fewer slots: the model checkers' small worlds).
-    pub fn with_slots(slots: usize) -> JobHeads {
-        let n = slots.min(MAX_JOBS);
-        let mut heads = Vec::with_capacity(n);
-        for _ in 0..n {
-            heads.push(JobHead::new());
-        }
+    /// Heads of their own over a host directory of at most `slots` jobs (the model checkers' small worlds).
+    #[cfg(feature = "std-cells")]
+    pub fn with_slots(slots: u32) -> JobHeads {
+        JobHeads::on(alloc::sync::Arc::new(
+            crate::job::HostJobDir::with_capacity(slots),
+        ))
+    }
+
+    /// The heads of the slots of `dir` (the ledger's own, and the kernel's).
+    pub fn on(dir: alloc::sync::Arc<dyn JobDir>) -> JobHeads {
+        let chunks = (dir.capacity() as usize).div_ceil(crate::job::JOB_CHUNK as usize);
+        let words = chunks.div_ceil(64);
         JobHeads {
-            heads,
+            chunk_counts: (0..chunks.saturating_mul(2))
+                .map(|_| AtomicU8::new(0))
+                .collect(),
+            word_counts: (0..words.saturating_mul(2))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            chunks,
+            words,
+            dir,
             with_channel: AtomicUsize::new(0),
             installing: AtomicUsize::new(0),
             kills: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
+            closed: AtomicU32::new(0),
+            #[cfg(feature = "fault-closed-clear-late")]
+            late: AtomicU32::new(0),
+        }
+    }
+
+    /// KLIM12: how many job slots walks have looked at, in all (see `looks`): the whole-table forms add the table, a sliced walk its step, the index of
+    /// KLIM11 each look at one of its words, counts or chunks, and the host's directory every lookup of a slot. A call that does not walk the table leaves it where it was.
+    pub fn slot_looks(&self) -> u64 {
+        self.looks
+            .load(Ordering::Relaxed)
+            .saturating_add(self.dir.lookups())
+    }
+
+    /// (a host test's diagnostic: the kernel's build does not write it)
+    pub(crate) fn note_looks(&self, n: usize) {
+        if cfg!(feature = "std-cells") {
+            self.looks.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
 
     fn head(&self, id: JobId) -> Option<&JobHead> {
-        self.heads.get(id.index() as usize)
+        self.dir.slot(id.index()).map(crate::job::JobSlot::head)
     }
 
     /// The job's object (`None`: it has none). Lock-free only under the reader rule (the module comment); a scan that keeps nothing alive reads it
@@ -230,6 +311,11 @@ impl JobHeads {
             if h.exc_state.swap(0, Ordering::AcqRel) >> EXC_SERIAL != 0 {
                 self.installing.fetch_sub(1, Ordering::AcqRel);
             }
+            debug_assert_eq!(
+                h.listed.load(Ordering::Acquire),
+                0,
+                "a freed job still lists pressure objects or pagers"
+            );
             h.np_shown.store(true, Ordering::SeqCst);
             h.killed_at.store(0, Ordering::SeqCst);
         }
@@ -383,26 +469,224 @@ impl JobHeads {
 
     /// JBO2: the jobs whose head says they have an exception channel, lowest slot first, read with no lock (a scan's list of candidates: each is
     /// then looked at through its object, under the job's own lock and the object's `OBJ`, one after the other). None at all when no job has one.
-    pub fn with_channels(&self) -> impl Iterator<Item = JobId> + '_ {
+    /// **The whole table in one step** (to the high-water mark): for the audits and the tests, never the reap (KLIM10: the reap takes the jobs
+    /// whose channel closed off [`JobHeads::next_closed`]'s list, so it costs the closes, not the jobs).
+    pub fn with_channels_whole_table(&self) -> impl Iterator<Item = JobId> + '_ {
         let n = if self.any_channel() {
-            self.heads.len() as u32
+            self.dir.published()
         } else {
             0
         };
+        self.note_looks(n as usize);
         (0..n)
             .map(JobId::from_index)
             .filter(move |&id| self.has_channel(id))
     }
 
-    /// JBO2: the first job at or after slot `from` whose head says it has an exception channel (the reap's fallback scan, a cursor: each step looks only
-    /// at the slots after the last, so a whole scan is one pass over the heads). None when no job has one.
-    pub fn next_with_channel(&self, from: u32) -> Option<JobId> {
-        if !self.any_channel() {
+    /// KLIM10: the user end of job `id`'s exception channel closed (the registry's watch, `Dying::peer_told`, after the kernel end's word was stored): put the
+    /// job on the stack the reap takes from, unless it is on it already (or in a list a reaper claimed and has not reached: that reaper looks at the job after
+    /// this close, see below). No allocation, no lock, no wait: the node is the job's own head.
+    ///
+    /// **Ordering.** The 0 to 1 step of `closed_link` is an acquire-release compare-and-swap: it takes the head's link from a reaper's release store of 0
+    /// (so the reaper's read of the link's old next word is over before the word is written again). The next word is stored, then the stack's head swung
+    /// to this job by a release compare-and-swap, so a reaper's acquire swap of the head sees the word (and, through the chain of read-modify-writes, the
+    /// words of every job below). **No close is lost:** a push refused because the job is queued is a close the reaper that claims it still sees: that
+    /// reaper stores 0 in the link *before* it looks at the job's channel, and the look takes the end's lock, which the close's take (before this call)
+    /// released: either the look comes after the close (and sees it), or the close's take is after the look's, which is after the 0, and then this
+    /// compare-and-swap, after the close's take, sees the 0 and pushes.
+    /// The look reads the job's object and its end under their locks and not the head's hint bit (a store then a load with nothing to order them). One close the
+    /// entry cannot cover: the user end closed while its install was between the begin and the commit (the end is not the job's yet); the commit looks at the
+    /// end itself after it stores it (`ksys::exception::install_commit`).
+    pub fn note_closed(&self, id: JobId) -> bool {
+        let Some(h) = self.head(id) else { return false };
+        if h.closed_link
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return true;
+        }
+        let me = id.index().saturating_add(1);
+        let mut top = self.closed.load(Ordering::Relaxed);
+        loop {
+            // (the word is the stack's head plus one past the nil: 1 is the bottom, `n + 2` the job of slot `n` below)
+            h.closed_link
+                .store(top.saturating_add(1), Ordering::Relaxed);
+            let order = if cfg!(feature = "fault-closed-relaxed") {
+                Ordering::Relaxed
+            } else {
+                Ordering::Release
+            };
+            match self
+                .closed
+                .compare_exchange_weak(top, me, order, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => top = now,
+            }
+        }
+    }
+
+    /// KLIM10: are there jobs on the stack of closed channels? One load (the reap's look before it claims).
+    pub fn closed_pending(&self) -> bool {
+        self.closed.load(Ordering::Acquire) != 0
+    }
+
+    /// KLIM10: take every job off the stack of closed channels at once (one swap: the list is the caller's alone, however many reapers there are, and no
+    /// pop can meet a head that was pushed again, so there is no ABA). The cursor [`JobHeads::next_closed`] walks; 0 for an empty stack.
+    pub fn claim_closed(&self) -> u32 {
+        self.closed.swap(0, Ordering::Acquire)
+    }
+
+    /// KLIM10: the next job of a claimed list, the cursor moved on (0 at the end). The job's link is read first and then set to 0, so a close after it
+    /// pushes the job again, and the caller looks at the job's channel **after** this call: a close that was refused while the job was in the list is seen
+    /// by that look (see [`JobHeads::note_closed`]). A job can have gone, and its slot be another's: the caller reads everything it acts on through
+    /// the job's object (a stale entry is a look at nothing).
+    pub fn next_closed(&self, cursor: &mut u32) -> Option<JobId> {
+        #[cfg(feature = "fault-closed-clear-late")]
+        if *cursor == 0 {
+            let before = self.late.swap(0, Ordering::AcqRel);
+            if let Some(p) = before
+                .checked_sub(1)
+                .and_then(|i| self.head(JobId::from_index(i)))
+            {
+                p.closed_link.store(0, Ordering::Release);
+            }
+        }
+        let me = cursor.checked_sub(1)?;
+        let id = JobId::from_index(me);
+        let Some(h) = self.head(id) else {
+            // (a slot that is not made cannot have been pushed: a stale or invented cursor ends the walk)
+            *cursor = 0;
+            return None;
+        };
+        let link = h.closed_link.load(Ordering::Acquire);
+        debug_assert!(link >= 1, "a job in a claimed list has its link set");
+        *cursor = link.saturating_sub(1);
+        #[cfg(not(feature = "fault-closed-clear-late"))]
+        h.closed_link.store(0, Ordering::Release);
+        #[cfg(feature = "fault-closed-clear-late")]
+        {
+            // (the negative control: the link is cleared when the next job is taken, so after the caller's look at this one: a close that is refused
+            // meanwhile is a close nobody looks at)
+            let before = self.late.swap(me.saturating_add(1), Ordering::AcqRel);
+            if let Some(p) = before
+                .checked_sub(1)
+                .and_then(|i| self.head(JobId::from_index(i)))
+            {
+                p.closed_link.store(0, Ordering::Release);
+            }
+        }
+        Some(id)
+    }
+
+    /// The counts of chunk `chunk` for `kind`: its own and its word's.
+    fn counts_of(&self, kind: Listed, chunk: u32) -> Option<(&AtomicU8, &AtomicU32)> {
+        let c = chunk as usize;
+        if c >= self.chunks {
             return None;
         }
-        (from..self.heads.len() as u32)
-            .map(JobId::from_index)
-            .find(|&id| self.has_channel(id))
+        let at = (kind as usize).checked_mul(self.chunks)?.checked_add(c)?;
+        let w = (kind as usize)
+            .checked_mul(self.words)?
+            .checked_add(c / 64)?;
+        Some((self.chunk_counts.get(at)?, self.word_counts.get(w)?))
+    }
+
+    /// KLIM11: the job's list of `kind` is not empty now. **Under the job's own lock, after the insert** (so the writers of one head are serialised, and a walker
+    /// that locks the job finds the entry): the head's byte, then the chunk's count and its word's. A job already listed does nothing.
+    pub(crate) fn note_listed(&self, id: JobId, kind: Listed) {
+        let Some(h) = self.head(id) else { return };
+        if h.listed.load(Ordering::Relaxed) & kind.bit() != 0 {
+            return;
+        }
+        h.listed.fetch_or(kind.bit(), Ordering::Release);
+        if let Some((c, w)) = self.counts_of(kind, id.index() / crate::job::JOB_CHUNK) {
+            c.fetch_add(1, Ordering::AcqRel);
+            w.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// KLIM11: the job's list of `kind` is empty now. **Under the job's own lock, after the removal that emptied it**: the byte goes, then the counts come down.
+    pub(crate) fn note_unlisted(&self, id: JobId, kind: Listed) {
+        if cfg!(feature = "fault-listed-stays") {
+            return;
+        }
+        let Some(h) = self.head(id) else { return };
+        if h.listed.fetch_and(!kind.bit(), Ordering::AcqRel) & kind.bit() == 0 {
+            return;
+        }
+        if let Some((c, w)) = self.counts_of(kind, id.index() / crate::job::JOB_CHUNK) {
+            c.fetch_sub(1, Ordering::AcqRel);
+            w.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// KLIM11: the first slot of chunk `chunk`, from `from` in it, whose job's list of `kind` is not empty.
+    fn first_listed(&self, kind: Listed, chunk: u32, from: u32) -> Option<u32> {
+        (from..crate::job::JOB_CHUNK).find(|&k| {
+            let slot = chunk
+                .saturating_mul(crate::job::JOB_CHUNK)
+                .saturating_add(k);
+            self.head(JobId::from_index(slot))
+                .is_some_and(|h| h.listed.load(Ordering::Acquire) & kind.bit() != 0)
+        })
+    }
+
+    /// KLIM11: move `*at` to the first slot at or after it whose job's list of `kind` is not empty, by the counts: a word with a count of 0 is skipped (4,096
+    /// slots at a look), a chunk with a count of 0 is not read, and a chunk with a count is read (`JOB_CHUNK` bytes). True with `*at` on that slot. False with
+    /// `*at` where the next call goes on: the budget is spent (it counts a look at a word of the index, at its chunks' counts and at a chunk's bytes), or the slots are
+    /// over (`*at` at or past the high-water mark: the caller says the walk ended).
+    ///
+    /// **What bounds the work**, for a whole pass: `published / 4096` word counts, the 64 chunk counts under each word that has a listed job, and `JOB_CHUNK` bytes
+    /// for each chunk that has one: it follows the jobs that hold entries (at most `64 + 64 x 64` loads for a job, shared with the others in its chunk and word),
+    /// not the jobs. No clearing, no second look: a walk writes nothing, so any number of walks may run at once and none can hide a job from another. A job
+    /// listed while the pass runs is seen or not; one listed before the pass began (its lister returned and told the walker, as every caller does through
+    /// the registry) is seen.
+    pub(crate) fn seek_listed(&self, kind: Listed, at: &mut u32, budget: &mut usize) -> bool {
+        let start = *budget;
+        let found = self.seek_listed_in(kind, at, budget);
+        self.note_looks(start.saturating_sub(*budget));
+        found
+    }
+
+    fn seek_listed_in(&self, kind: Listed, at: &mut u32, budget: &mut usize) -> bool {
+        loop {
+            if *budget == 0 || *at >= self.dir.published() {
+                return false;
+            }
+            let chunk = *at / crate::job::JOB_CHUNK;
+            let word = chunk / 64;
+            let word_end = word.saturating_add(1).saturating_mul(64);
+            *budget = budget.saturating_sub(1);
+            let held = self
+                .counts_of(kind, chunk)
+                .is_some_and(|(_, w)| w.load(Ordering::Acquire) != 0);
+            let next = if held {
+                (chunk..word_end).find(|&c| {
+                    self.counts_of(kind, c)
+                        .is_some_and(|(n, _)| n.load(Ordering::Acquire) != 0)
+                })
+            } else {
+                None
+            };
+            let Some(c) = next else {
+                *at = word_end.saturating_mul(crate::job::JOB_CHUNK);
+                continue;
+            };
+            if c != chunk {
+                *at = c.saturating_mul(crate::job::JOB_CHUNK);
+            }
+            if *budget == 0 {
+                return false;
+            }
+            *budget = budget.saturating_sub(1);
+            let from = *at % crate::job::JOB_CHUNK;
+            if let Some(k) = self.first_listed(kind, c, from) {
+                *at = c.saturating_mul(crate::job::JOB_CHUNK).saturating_add(k);
+                return true;
+            }
+            *at = c.saturating_add(1).saturating_mul(crate::job::JOB_CHUNK);
+        }
     }
 
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a
@@ -410,9 +694,11 @@ impl JobHeads {
     /// the read was made live by a creation through a handle, which the sweep's table walk or its insert barrier shaded. **The one exception to the
     /// reader rule:** it holds nothing, so a name may be stale or, if the head is cleared and set again between the two words' loads, mixed; its result
     /// may only be shaded (an extra mark, or an id the registry finds dead and skips), never retained, locked or acted on. A scan that acts on what it
-    /// finds reads under the job's own lock.
-    pub fn held_objects(&self) -> impl Iterator<Item = ObjId> + '_ {
-        (0..self.heads.len() as u32).filter_map(move |i| {
+    /// finds reads under the job's own lock. **The whole table in one step**: for the audits and the tests; the sweep's roots use
+    /// [`JobHeads::held_objects_step`].
+    pub fn held_objects_whole_table(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.note_looks(self.dir.published() as usize);
+        (0..self.dir.published()).filter_map(move |i| {
             let id = JobId::from_index(i);
             if self.direct(id) > 0 {
                 self.obj(id)
@@ -420,6 +706,29 @@ impl JobHeads {
                 None
             }
         })
+    }
+
+    /// One step of the walk [`JobHeads::held_objects_whole_table`] makes (KLIM1: the sweep's roots, `budget` heads a slice): the objects of the heads from `*cursor` on, no
+    /// more than `budget` heads looked at, are given to `f` (under `held_objects_whole_table`' reading rule), and the cursor moves past them. True while heads remain.
+    pub fn held_objects_step(
+        &self,
+        cursor: &mut u32,
+        budget: usize,
+        mut f: impl FnMut(ObjId),
+    ) -> bool {
+        let mut n = 0usize;
+        while n < budget && *cursor < self.dir.published() {
+            let id = JobId::from_index(*cursor);
+            *cursor = cursor.saturating_add(1);
+            n = n.saturating_add(1);
+            if self.direct(id) > 0 {
+                if let Some(o) = self.obj(id) {
+                    f(o);
+                }
+            }
+        }
+        self.note_looks(n);
+        *cursor < self.dir.published()
     }
 
     /// One more process or child job object in `id` (the 0 -> 1 step of the module comment), at the creation's admission, in the section that resolved
@@ -520,5 +829,69 @@ mod tests {
         heads.end_install(id, 2);
         assert!(!heads.covers(id));
         assert!(!heads.any_cover());
+    }
+
+    /// KLIM10: the stack of closed channels queues a job once, hands every job over once, and queues it again after it was handed over.
+    #[test]
+    fn the_closed_stack_queues_once_and_hands_over_each_job_once() {
+        let heads = JobHeads::with_slots(16);
+        let (a, b, c) = (
+            JobId::from_index(3),
+            JobId::from_index(7),
+            JobId::from_index(1),
+        );
+        assert!(!heads.closed_pending());
+        assert_eq!(heads.claim_closed(), 0, "an empty stack claims nothing");
+        for j in [a, b, a, c, b] {
+            assert!(heads.note_closed(j));
+        }
+        assert!(heads.closed_pending());
+        let mut cursor = heads.claim_closed();
+        assert!(!heads.closed_pending(), "the claim took the whole stack");
+        let mut seen = alloc::vec::Vec::new();
+        while let Some(j) = heads.next_closed(&mut cursor) {
+            if seen.is_empty() {
+                // (a close while the list is walked: the job it names is not in the walk's rest, so it is queued again)
+                assert!(heads.note_closed(j));
+            }
+            seen.push(j.index());
+        }
+        assert_eq!(seen, alloc::vec![1, 7, 3], "last in, first out, each once");
+        assert_eq!(cursor, 0);
+        assert!(
+            heads.closed_pending(),
+            "the job closed during the walk is queued"
+        );
+        let mut cursor = heads.claim_closed();
+        assert_eq!(heads.next_closed(&mut cursor).map(JobId::index), Some(1));
+        assert_eq!(heads.next_closed(&mut cursor), None);
+    }
+
+    /// KLIM10: 10,000 closes are 10,000 hand-overs and no more, whatever the table's size; and the head costs no more than it did (the link fits the
+    /// padding a head had).
+    #[test]
+    fn the_closed_stack_costs_the_closes() {
+        let jobs = crate::job::Jobs::new();
+        let ids: alloc::vec::Vec<JobId> = (0..10_000)
+            .map(|_| {
+                jobs.create(JobId::ROOT, crate::job::Limits::UNLIMITED)
+                    .unwrap()
+            })
+            .collect();
+        let heads = jobs.heads();
+        for &id in &ids {
+            assert!(heads.note_closed(id));
+        }
+        let mut cursor = heads.claim_closed();
+        let mut n = 0;
+        while heads.next_closed(&mut cursor).is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 10_000);
+        assert!(
+            core::mem::size_of::<JobHead>() <= 56,
+            "a head is {} bytes",
+            core::mem::size_of::<JobHead>()
+        );
     }
 }

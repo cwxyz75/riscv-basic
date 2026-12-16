@@ -216,6 +216,7 @@ pub const CALLS: &[usize] = &[
     nr::CHANNEL_WRITE,
     nr::CHANNEL_READ,
     nr::CHANNEL_READ_TXID,
+    nr::CHANNEL_SET_CAPACITY,
     nr::SOCKET_CREATE,
     nr::SOCKET_WRITE,
     nr::SOCKET_READ,
@@ -251,7 +252,9 @@ pub const CALLS: &[usize] = &[
 /// The kind of handle each call wants first.
 fn wants(n: usize) -> Option<Kind> {
     Some(match n {
-        nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => Kind::Channel,
+        nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_READ_TXID | nr::CHANNEL_SET_CAPACITY => {
+            Kind::Channel
+        }
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
@@ -452,6 +455,15 @@ impl Gen {
                 c.args = [self.job(m), flags, limit, 0, 0, 0]
             }
             nr::RESOURCE_SWAP => c.args[1] = self.job(m),
+            // (KLIM6: a capacity of any size, now and then below the minimum or huge)
+            nr::CHANNEL_SET_CAPACITY => {
+                c.args[1] = match self.below(6) {
+                    0 => self.below(128),
+                    1 => self.next_u64(),
+                    2 => 4096,
+                    _ => self.below(1 << 22),
+                }
+            }
             nr::CHANNEL_WRITE => {
                 let len = self.size(64);
                 let body = self.ptr(len.max(1));

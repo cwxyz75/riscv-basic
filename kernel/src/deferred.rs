@@ -458,6 +458,11 @@ fn worker_main(i: usize) {
         while batch.run_next().is_some() {
             w.ran.fetch_add(1, Ordering::Relaxed);
             kick_owed();
+            // (KLIM7: an item that freed a swap area's last slot (a dead pager's death, a dying VMO's drain, a teardown) left its place retired for the collector's reap;
+            // no call end follows it, so the worker wakes the collector, as `call_end` does for the job slots waiting for the unlink)
+            if crate::user::collector::unlinks_pending() {
+                crate::user::collector::kick();
+            }
             // (a batch left unfinished is waiting too: timed from here, so the bound sees a worker that a thread preempts in the middle of its work)
             if !w.q.is_empty() {
                 let _ = w.since.compare_exchange(

@@ -144,16 +144,22 @@ impl Launcher {
         };
         let image_vmo = hs[0];
         let mut fwd: Vec<u64> = hs[1..].to_vec();
-        let Some(image) = spawn::read_image(image_vmo, req.image_offset, req.image_len) else {
+        // (KLIM4: the image is streamed from its VMO as the program is made, never copied whole into this heap: a request that names bytes past the VMO's
+        // end is BAD_REQUEST, and what the program's job cannot hold is refused where its memory is made. The handle stays open until the spawn is done)
+        if spawn::VmoSource::new(image_vmo, req.image_offset, req.image_len).is_none() {
             close_all(hs);
             return self.reply(key, txid, status::BAD_REQUEST, None);
+        }
+        let image = spawn::ImageRef {
+            vmo: image_vmo,
+            offset: req.image_offset,
+            len: req.image_len,
         };
-        sys::handle_close(image_vmo);
         // Every directory connection the program is given becomes the root of an account of its own on its file server (OD186,
         // R-SPEC section 3): what the program opens or clones is charged to that account and stops at its limit.
         if let Err(st) = account_namespace(&startup, &mut fwd) {
             close_all(&fwd);
-            drop(image);
+            sys::handle_close(image_vmo);
             return self.reply(key, txid, st, None);
         }
         let forwarded = &fwd[..];
@@ -176,18 +182,18 @@ impl Launcher {
         );
         if j.status != 0 {
             close_all(forwarded);
-            drop(image);
+            sys::handle_close(image_vmo);
             return self.reply(key, txid, j.status, None);
         }
         let job = j.a1 as u64;
         // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
         // real-time budget. (Without this every job inherits the root's 63.)
         let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
-        let result = spawn::spawn_in_exact(&image, req.startup, forwarded, job);
+        let result = image.spawn_exact(req.startup, forwarded, job);
         // (the process holds the job now; ours is not needed, and must not be kept: a
         // handle to its own job's MANAGE would let the launcher outlive nothing useful)
         sys::handle_close(job);
-        drop(image);
+        sys::handle_close(image_vmo);
         match result {
             // (the runtime owns the process handle from here: it closes it if the reply cannot go)
             Ok(proc) => self.reply(key, txid, 0, Some(proc)),

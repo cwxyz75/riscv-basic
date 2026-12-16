@@ -735,7 +735,7 @@ pub fn charge_running() {
 }
 
 /// The user thread `tid` belongs to job `job` from now on: its CPU time is charged there (needs interrupts off, like the rest).
-pub fn set_job(tid: Tid, job: u32) {
+pub fn set_job(tid: Tid, job: u64) {
     let _ = sched().set_job(tid, job);
 }
 
@@ -822,7 +822,9 @@ pub fn init(boot_prio: Prio) {
     })
     .with_clock(crate::timer::now_ns); // (charge the running thread at every settle: no tick does it)
                                        // a wake never switches: the hart looks at its queues at its next defined point (`preempt_point`, SCHED-SMP-SPEC X7)
-    let job_table = alloc::sync::Arc::new(kcore::jobsched::JobSchedTable::new());
+                                       // (KLIM1: the CPU accounting records are the job directory's slots', a view of the ledger's)
+    let job_table =
+        alloc::sync::Arc::new(kcore::jobsched::JobSchedTable::over(crate::kmem::ledger()));
     sched.set_job_table(job_table.clone());
     // SAFETY: the one write (see `job_sched`): `init` runs once, with interrupts off on the boot hart, and no other hart reads `JOB_SCHED` until `SCHEDULER_READY` is set.
     unsafe { *addr_of_mut!(JOB_SCHED) = Some(job_table) };
@@ -2412,9 +2414,10 @@ pub fn timer_interrupt() -> bool {
     switch
 }
 
-/// The CPU timers of this hart had more due than one interrupt fires: its next event is now (OF2).
-pub fn raise_cpu_hit(h: usize) {
-    sched().raise_cpu_hit(h);
+/// The CPU timers of this hart had more due than one interrupt fires (a full batch of a subject's, or a walk of the subjects not finished: KLIM2): `again` is put
+/// on the hart, whose next event is now (OF2).
+pub fn raise_cpu_hits(h: usize, again: kcore::cpuclock::CpuHits) {
+    sched().raise_cpu_hits(h, again);
 }
 
 /// A timer call that may have changed what the harts must be armed for (`timer_set`, `timer_take`) is over: send the pokes it owes (a CPU timer's alarm changed:

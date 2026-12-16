@@ -1033,16 +1033,10 @@ pub fn app_main() -> i32 {
     else {
         return 3;
     };
-    // Only the table is needed to build the tree: read a prefix of the image.
-    let total = rt::sys::vmo_size(image_vmo).a1;
-    let table_len = total.min(128 * 1024);
-    let Some(prefix) = rt::spawn::read_image(image_vmo, 0, table_len as u64) else {
-        return 4;
-    };
-    let Ok(entries) = proto::bootimg::parse_prefix(&prefix, total) else {
+    // Only the table is needed to build the tree.
+    let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
         return 5;
     };
-    drop(prefix);
     let mut fs = Fs::with_store(Limits::default(), PagedStore::new(SysVmos));
     // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
     fs.set_held_limit(POOL.file_bytes as usize);

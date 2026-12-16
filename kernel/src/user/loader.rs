@@ -85,11 +85,11 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         if parsed.pie {
             base = ksys::place_anywhere(&mut random, &aspace, parsed.span, None)
                 .ok_or(LoadError::NoMemory)?;
-            let total = (STACK_PAGES + 2) * 4096;
+            let total = (STACK_RESERVE_PAGES + 2) * 4096;
             let slots =
                 (abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE - total) / 4096 + 1;
             let at = abi::user::STACK_ARENA_BASE + random(slots) * 4096;
-            stack_top = at + 4096 + STACK_PAGES * 4096;
+            stack_top = at + 4096 + STACK_RESERVE_PAGES * 4096;
         }
         for seg in &parsed.segments {
             let (first, end) = seg.pages();
@@ -125,33 +125,43 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         }
         let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
         k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
+                                                                // (KLIM4, OD407 (4): the main stack is 8 MiB reserved, a RESERVE VMO of which the top `STACK_COMMIT_INITIAL` pages are committed (and charged) now, and
+                                                                // mapped grow-down: a fault below them commits 16 pages at a time. Its page tables are built for the whole reservation here, as for any mapping:
+                                                                // a fault builds none)
         let stack = k
             .vmos
-            .create_in(k.jobs, STACK_PAGES, JobId::ROOT)
+            .create_with(k.jobs, STACK_RESERVE_PAGES, JobId::ROOT, true)
             .map_err(|_| LoadError::NoMemory)?;
         vmo_ids.push(stack);
+        k.vmos
+            .commit(
+                k.mm,
+                k.jobs,
+                stack,
+                STACK_RESERVE_PAGES - abi::user::STACK_COMMIT_INITIAL,
+                abi::user::STACK_COMMIT_INITIAL,
+            )
+            .map_err(|_| LoadError::NoMemory)?;
+        let stack_lo = stack_top - STACK_RESERVE_PAGES * 4096;
         aspace
             .reserve_regions(k.jobs, 1)
             .map_err(|_| LoadError::NoMemory)?;
         aspace
-            .reserve_tables(
-                k.mm,
-                k.jobs,
-                JobId::ROOT,
-                stack_top - STACK_PAGES * 4096,
-                STACK_PAGES,
-            )
+            .reserve_tables(k.mm, k.jobs, JobId::ROOT, stack_lo, STACK_RESERVE_PAGES)
             .map_err(|_| LoadError::NoMemory)?;
         aspace
             .map_region(
                 k.vmos,
-                stack_top - STACK_PAGES * 4096,
-                STACK_PAGES,
+                stack_lo,
+                STACK_RESERVE_PAGES,
                 stack,
                 0,
                 Perms::RW.user(),
             )
             .map_err(|_| LoadError::NoMemory)?;
+        if !aspace.set_growsdown(k.vmos, stack_lo) {
+            return Err(LoadError::NoMemory);
+        }
         // AB7: the system library, at a random place of its own
         let (range, _span) = super::syslib::map_into(&mut mem, JobId::ROOT, &mut aspace)
             .map_err(|_| LoadError::NoMemory)?;
@@ -196,7 +206,13 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         (hold, clock)
     });
     let tag = shared.asids.alloc();
-    let built = built.and_then(|()| hold.map(|_| ()).ok_or(LoadError::NoMemory));
+    // (KLIM8: a process holds a cell of the pool from its creation, as `process_create`'s do: the cell's index is its slot in the tables of the processes on their way out)
+    let pooled = shared.as_pool.take();
+    let built = built.and_then(|()| {
+        hold.zip(pooled.as_ref())
+            .map(|_| ())
+            .ok_or(LoadError::NoMemory)
+    });
     let pid = hold.map_or(0, |(_, _, pid)| pid);
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
     aspace.set_owner_in(&mut mem, pid);
@@ -209,12 +225,20 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
             let f = mem.fam(id);
             let _ = f.vmos.release(f.mm, f.jobs, id);
         }
+        if let Some(cell) = pooled {
+            shared.as_pool.give(cell);
+        }
         if hold.is_some() {
             shared.release_process();
         }
         return Err(e);
     }
-    let cell = alloc::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace));
+    #[allow(clippy::expect_used)] // INVARIANT: `built` was an error without a cell
+    let mut cell = pooled.expect("a pooled cell for the first process");
+    #[allow(clippy::panic)] // INVARIANT: the pool gives a cell no one else holds
+    if klock::aslock::AsCell::arm(&mut cell, pid, aspace).is_err() {
+        panic!("a cell the pool gave is shared");
+    }
     // (boot: running out of memory here is a failure to start)
     let handles = kcore::fbox::FBox::try_new(klock::htcell::HtCell::new(
         pid,

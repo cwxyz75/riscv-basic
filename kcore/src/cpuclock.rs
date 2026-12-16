@@ -29,7 +29,7 @@ use crate::sync::{fence, AtomicU32, AtomicU64, Ordering};
 pub const NEVER: u64 = u64::MAX;
 
 /// What a timer is set on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Subject {
     /// The monotonic clock: no subject.
     None,
@@ -40,12 +40,13 @@ pub enum Subject {
 }
 
 /// Whose alarm a hart's charge found passed (K19, P17): at most two subjects (the running thread and its process), and `all` when a third came or when the
-/// cause is not a charge (a batch that was full, an alarm set past an already reached clock, a hart going offline): the timer interrupt then takes every
-/// bucket of the CPU list rather than the ones the subjects hash to. No allocation: two words and a flag.
+/// cause is not a charge (an alarm set past an already reached clock, a hart going offline): the timer interrupt then walks the CPU list's subjects (KLIM2: at most `timer::SCAN_SUBJECTS` of them in one interrupt, so no interrupt's work grows with the timers), and `walk` says the walk an earlier
+/// interrupt began is to go on from where it stopped. No allocation: two words and two flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuHits {
     subs: [Option<Subject>; 2],
     all: bool,
+    walk: bool,
 }
 
 impl CpuHits {
@@ -53,24 +54,45 @@ impl CpuHits {
     pub const NONE: CpuHits = CpuHits {
         subs: [None; 2],
         all: false,
+        walk: false,
     };
 
-    /// A hit of no subject in particular: every bucket is looked at.
+    /// The walk of the CPU list's subjects goes on from where it stopped (no new cause: the cursor is not rewound).
+    pub const fn walk_on() -> CpuHits {
+        CpuHits {
+            subs: [None; 2],
+            all: false,
+            walk: true,
+        }
+    }
+
+    /// A hit of no subject in particular: every subject is looked at, a budget at a time (a walk, `timer::SCAN_SUBJECTS`).
     pub const fn all() -> CpuHits {
         CpuHits {
             subs: [None; 2],
             all: true,
+            walk: false,
         }
     }
 
     /// Is there a hit at all?
     pub fn any(&self) -> bool {
-        self.all || self.subs.iter().any(Option::is_some)
+        self.all || self.walk || self.subs.iter().any(Option::is_some)
     }
 
-    /// Does the hit name no subject, so that every bucket must be looked at?
+    /// Does the hit name no subject, so that every subject must be looked at (a new cause: a walk of every subject is wanted after the one going on)?
     pub fn scan_all(&self) -> bool {
         self.all
+    }
+
+    /// Is an earlier walk of the subjects to go on?
+    pub fn walking(&self) -> bool {
+        self.walk
+    }
+
+    /// Say the walk goes on.
+    pub fn set_walk(&mut self) {
+        self.walk = true;
     }
 
     /// The subjects named (at most two).
@@ -92,6 +114,7 @@ impl CpuHits {
     /// Fold another hart's hit in.
     pub fn merge(&mut self, o: CpuHits) {
         self.all |= o.all;
+        self.walk |= o.walk;
         for s in o.subs.into_iter().flatten() {
             self.add(s);
         }
@@ -102,10 +125,10 @@ impl CpuHits {
 /// call that takes one answers as for a process that is gone.
 pub type ClockTag = u32;
 
-/// The bits of a tag that are the slot (the rest is the generation: 12 bits); a tag is 32 bits to keep the scheduler's per-thread record small (KT13). 2^20 slots:
-/// the process backstop's most (`limits::Backstops`, T335 F). A slot is held while any scheduler record or the process carries its tag, so a generation wrapping
-/// after 4096 uses of one slot cannot meet a tag of an earlier use.
-const SLOT_BITS: u32 = 20;
+/// The bits of a tag that are the slot (the rest is the generation: 10 bits); a tag is 32 bits to keep the scheduler's per-thread record small (KT13). 2^22 slots:
+/// the process backstop's most (`limits::Backstops`, T335 F, KLIM3). A slot is held while any scheduler record or the process carries its tag, so a generation wrapping
+/// after 1024 uses of one slot cannot meet a tag of an earlier use.
+const SLOT_BITS: u32 = 22;
 /// The mask of a tag's slot.
 pub const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
 /// The generation's mask (the bits above the slot).
@@ -117,7 +140,7 @@ pub const MIN_STEP: u64 = 20_000;
 /// The most records a table holds: one for each slot a tag can name.
 pub const MAX_PROC_CLOCKS: usize = 1 << SLOT_BITS;
 /// The tag a process object carries once its clock was freed (the record is gone while the object lives on until its teardown ends): never issued, since no table
-/// has the slot it would name (`ClockTable::new` stops one short of 2^20 records), so it names nothing.
+/// has the slot it would name (`ClockTable::new` stops one short of 2^22 records), so it names nothing.
 pub const RELEASED: ClockTag = u32::MAX;
 /// The end of the free list.
 const NONE: u32 = u32::MAX;
@@ -128,7 +151,7 @@ const LIVE: u64 = 1;
 const MAKING: u64 = 2;
 /// The process is gone but a thread of it still has a scheduler record carrying the tag (it can still be charged): the slot is held until the last record is
 /// reaped, so that a slot handed out again never receives the charge of a dead process's thread.
-const DYING: u64 = 3;
+const CLOCK_DYING: u64 = 3;
 /// In `Rec::refs`: `free` was called (the slot is released when the count of scheduler records reaches 0).
 const FREED: u64 = 1 << 32;
 
@@ -190,7 +213,7 @@ impl Default for ClockTable {
 
 impl ClockTable {
     /// A table of `n` records (at most [`MAX_PROC_CLOCKS`]), all free, on the free list in order.
-    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^20, so an index plus one fits 32 bits
+    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^22, so an index plus one fits 32 bits
     pub fn new(n: usize) -> ClockTable {
         let n = n.min(MAX_PROC_CLOCKS - 1);
         let mut recs = crate::chunkvec::ChunkVec::with_capacity(n);
@@ -281,13 +304,13 @@ impl ClockTable {
     fn rec_charged(&self, tag: ClockTag) -> Option<&Rec> {
         let r = self.recs.get((tag & SLOT_MASK) as usize)?;
         let s = r.state.load(Ordering::Acquire);
-        (tag != 0 && s >> 2 == u64::from(tag >> SLOT_BITS) && matches!(s & 3, LIVE | DYING))
+        (tag != 0 && s >> 2 == u64::from(tag >> SLOT_BITS) && matches!(s & 3, LIVE | CLOCK_DYING))
             .then_some(r)
     }
 
     /// Hand out a free record, at zero with no alarm and no threads (`None` when every record is in use: that process has no CPU clock; the table is sized so
     /// that this is not so while the process backstop holds). The tag is never 0.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 12 bits and the slot index is below 2^20 (see `MAX_PROC_CLOCKS`)
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 10 bits and the slot index is below 2^22 (see `MAX_PROC_CLOCKS`)
     pub fn alloc(&self) -> Option<ClockTag> {
         // (the slot popped is this caller's alone until its record is shown LIVE: nobody reads a record that is not LIVE, so the fields are set before it is)
         let i = self.pop_free()?;
@@ -311,7 +334,7 @@ impl ClockTable {
             self.armed.fetch_sub(1, Ordering::SeqCst);
         }
         let s = r.state.load(Ordering::Relaxed);
-        r.state.store(s & !3 | DYING, Ordering::Release);
+        r.state.store(s & !3 | CLOCK_DYING, Ordering::Release);
         if r.refs.fetch_or(FREED, Ordering::AcqRel) & (FREED - 1) == 0 {
             r.state.store(s & !3 | FREE, Ordering::Release);
             self.push_free(tag & SLOT_MASK);

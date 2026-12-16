@@ -13,6 +13,9 @@ iommucore = { path = "../iommucore" }
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []
+# KLIM6: `kcore::fmap::visits()` counts the entries an iteration of an `FMap` steps over (a lookup by key steps over none), so that a test can show that a call
+# which promises an index does not walk a map. Host tests only (the dev-dependency on itself below); the kernel never turns it on.
+count-visits = []
 # OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
 # shade of a new handle (`sweep_slices` must fail with it).
 # ODV1's negative controls (`deferred_model`, loom and shuttle, must fail with each): the worker looks at its queue before it prepares to sleep, an owed
@@ -222,9 +225,21 @@ fault-ledger-charge-no-remark = []
 # LGS3's negative control: a NO_PROCESSES set that does not read the process count again after it (`JobHeads::sync_np`): a change of the count between
 # the set's read and its store of the head is lost; `no_processes_concurrency` (loom) must fail with it.
 fault-np-no-reread = []
-# LGS3 (the Fable review): a subtree walk keeps a use of a child it found in a set without looking at the bit again after taking it, so a slot
-# freed and made another job's child is walked (`kcore/tests/job_walk_concurrency.rs` must fail)
-fault-job-walk-no-recheck = []
+# KLIM1's negative control (it replaced LGS3's `fault-job-walk-no-recheck`, whose check the unlink made unneeded): `free_record` gives the slot back at once, as if
+# no parent's child list held it, so a walk under the old parent's lock can retain the slot after another job's `create` made it a child of someone else
+# (`kcore/tests/job_walk_concurrency.rs` must fail, under shuttle)
+fault-job-unlink-early = []
+# KLIM13's negative control: two consumers of the unlink stack meet the same slot (a pop whose head moves on by a store, not by a
+# compare-and-swap that proves the slot still the head's): a slot is unlinked twice (`kcore/tests/job_unlink_consumers.rs` must fail, under shuttle)
+fault-unlink-shared-consume = []
+# KLIM10's negative controls (`kcore/tests/job_closed_stack.rs` must fail, under loom): `fault-closed-relaxed` pushes a closed job's channel on the stack with a
+# relaxed compare-and-swap of the head (the reaper's swap then need not see the job's next word: a job is lost or looked at twice), `fault-closed-clear-late` clears
+# a job's link only after the caller's look at it (a close refused meanwhile is looked at by nobody).
+fault-closed-relaxed = []
+fault-closed-clear-late = []
+# KLIM11's negative control (`kcore/tests/job_listed_index.rs` must fail, under loom and on the host): `fault-listed-stays` leaves a job's byte and its counts when
+# its list empties (a walk retains a job with an empty list).
+fault-listed-stays = []
 # LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
 # per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
 # in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then
@@ -250,6 +265,11 @@ fault-commit-merge-unmarked = []
 fault-commit-flush-outside-move = []
 fault-machine-note-gives-up = []
 fault-swapmap-sub-then-empty = []
+# KLIM7: `swapmap_concurrency` (shuttle) must fail with `fault-swap-summary-before-leaf` (a free that sets the summary's bits before it clears the leaf bit: a claim that
+# fills the word between the two clears the summary bit, and the slot the free then makes free is under a clear bit: a claim answers `None` while a slot is free).
+fault-swap-summary-before-leaf = []
+# KLIM7 follow-up's negative control (`swapmap_loom`, loom, must fail with it): the clear/free pair of a summary bit with the weakest orderings, not `SeqCst`
+fault-swap-summary-weak-order = []
 fault-commit-drain-unmarked = []
 # TTB2's negative controls (OD352). `donate_concurrency` (loom and shuttle) must fail with each: a chain walk that does not look at the generation of the edge it
 # followed (a walk that outlives an edge's end adds a contribution that no edge owns), the check of a new edge made before it is published (three makers of A to
@@ -298,7 +318,7 @@ shuttle = "0.8"
 # The model, concurrency and allocation tests of `kcore::iodomain` drive the simulated IOMMU as the hardware (IOMMU3).
 [dev-dependencies]
 iommucore = { path = "../iommucore", features = ["sim"] }
-kcore = { path = ".", features = ["std-cells"] }
+kcore = { path = ".", features = ["std-cells", "count-visits"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "cfg(kani)"] }

@@ -476,6 +476,7 @@ fn mm_slot() -> &'static MmSlot {
 #[allow(clippy::expect_used)] // INVARIANT: boot only; the frame database exists since `init`
 pub fn size_for(harts: usize) {
     OP_HELD.init(harts);
+    job_dir_size_for(harts);
     SECTION_MM.init(harts);
     PLAIN_MM.init(harts);
     let mut g = FRAMES.lock();
@@ -1028,6 +1029,12 @@ impl Default for LazyJobs {
 }
 
 impl kcore::job::JobsAt for LazyJobs {
+    fn step_point(&mut self) {
+        // (the gate holds interrupts off: let go of it first)
+        self.gate = None;
+        crate::irq::window();
+    }
+
     fn ledger(&mut self) -> &kcore::job::Jobs {
         if self.gate.is_none() {
             self.gate = Some(ledger_gate(false));
@@ -1069,6 +1076,13 @@ impl kcore::job::JobsAt for LazyJobs {
 static LEDGER: core::sync::atomic::AtomicPtr<kcore::job::Jobs> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// The job ledger if it is made (null before `init`): for the collector's looks, which may run before it.
+pub fn ledger_if_made() -> Option<&'static kcore::job::Jobs> {
+    let p = LEDGER.load(Ordering::Acquire);
+    // SAFETY: as `ledger`.
+    unsafe { p.as_ref() }
+}
+
 /// The job ledger, with no lock and outside the gate (for readers the audit does not care about: a count, a policy, a job's scheduling limits).
 #[allow(clippy::expect_used)] // INVARIANT: `init` stores the pointer before anything that reaches a job runs
 pub fn ledger() -> &'static kcore::job::Jobs {
@@ -1078,35 +1092,42 @@ pub fn ledger() -> &'static kcore::job::Jobs {
     unsafe { p.as_ref() }.expect("the job ledger is made at boot")
 }
 
-/// The per-job locks (LGS3, OD342, `kcore::job::JobLocks`): a `klock` spin lock of class `JOB` per job slot, the instance the job's index, and a count
-/// of the takes of each (`debug_stat` 355: the suite's process churn below a job takes no lock of the jobs above it).
-struct KernelJobLocks {
-    locks: alloc::boxed::Box<[klock::Spin<kcore::job::JobBody, crate::lockcheck::Machine>]>,
-}
+/// The directory of job slots (KLIM1, OD407 (1), `klock::jobdir`): chunks of 64 slots that never move, each slot the job's record and its `klock` spin lock
+/// of class `JOB` (the instance the job's index), made on demand up to the objects backstop. One share is kept here for good for `size_for` (the caches of free
+/// slots of the harts once their number is known); the ledger, the job heads and the CPU accounting table hold the others.
+type JobDirectory = klock::jobdir::Dir<crate::lockcheck::Machine>;
 
-/// Takes of each job's lock since boot (`debug_stat` 355), by job index.
-static JOB_TAKES: [AtomicU64; kcore::job::MAX_JOBS] =
-    [const { AtomicU64::new(0) }; kcore::job::MAX_JOBS];
+/// The directory `init` made (null before it), a share of the ledger's.
+static JOB_DIR: core::sync::atomic::AtomicPtr<JobDirectory> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+// A job slot's memory: the record the directory keeps and the job's lock beside it, as the allocator charges a slot of them (`kcore::job::JOB_RECORD_BYTES` holds
+// twice that, a chunk being made whole). The kernel's share, the lock of the body, is what `KERNEL_JOB_SLOT_EXTRA` allows.
+const _: () = assert!(
+    core::mem::size_of::<klock::Spin<kcore::job::JobBody, crate::lockcheck::Machine>>()
+        <= kcore::job::KERNEL_JOB_SLOT_EXTRA as usize
+);
+const _: () = assert!(
+    core::mem::size_of::<klock::jobdir::KSlot<crate::lockcheck::Machine>>()
+        <= core::mem::size_of::<kcore::job::JobSlot>() + kcore::job::KERNEL_JOB_SLOT_EXTRA as usize
+);
 
 /// The takes of job `index`'s lock since boot (`debug_stat` 355).
 pub fn job_lock_takes(index: usize) -> u64 {
-    JOB_TAKES
-        .get(index)
-        .map_or(0, |c| c.load(Ordering::Relaxed))
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| ledger().dir().slot(i))
+        .map_or(0, kcore::job::JobSlot::takes)
 }
 
-impl kcore::job::JobLocks for KernelJobLocks {
-    fn slots(&self) -> usize {
-        self.locks.len()
-    }
-
-    fn with(&self, job: usize, f: &mut dyn FnMut(&mut kcore::job::JobBody)) {
-        let Some(l) = self.locks.get(job) else { return };
-        if let Some(c) = JOB_TAKES.get(job) {
-            c.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut g = l.lock();
-        f(&mut g);
+/// Give the job directory's free slots a cache for each of `harts` harts (`size_for`).
+fn job_dir_size_for(harts: usize) {
+    let p = JOB_DIR.load(Ordering::Acquire);
+    // SAFETY: the pointer is null or the one `init` kept from the `Arc` it made the directory in (never freed).
+    if let Some(d) = unsafe { p.as_ref() } {
+        // SAFETY: boot, one hart, before any other hart starts (`smp::size_for`'s contract), so no other reference to the directory's pool is in use: the
+        // ledger's lookups end with each call, and none runs across this one.
+        unsafe { d.size_for(harts) };
     }
 }
 
@@ -1189,69 +1210,71 @@ impl kcore::commit::Harts for KernelHarts {
     }
 }
 
-/// The swap areas' bitmaps (`kcore::swapmap::SwapStore`): a block of words on the heap for each place, its address and length kept in
-/// atomics. `kcore::swapmap` makes a place's block at an attach (serialised with deaths by the swap table, `ksys::UserState::swap`), reads it only while it
-/// holds a use of the area there, and frees it only from the holder of the area's last use, so a block is never freed while it is read.
+/// The swap areas' maps (`kcore::swapmap::SwapStore`): for each place the box of its map (`kcore::swapmap::Blocks`, made outside the ledger's gate by
+/// `swap_prepare` and charged to the job that attaches the area), its address kept in an atomic. `kcore::swapmap` puts a place's box at an attach (the place is
+/// the attach's by a compare-and-swap of its state word), reads it only while it holds a use of the area there, and takes it out only for the reaper, after the
+/// area's last use is gone, so a box is never freed while it is read.
 struct KernelStore {
-    blocks: [core::sync::atomic::AtomicPtr<AtomicU64>; kcore::swapmap::SWAP_AREAS_MAX],
-    lens: [AtomicUsize; kcore::swapmap::SWAP_AREAS_MAX],
+    maps: [core::sync::atomic::AtomicPtr<kcore::swapmap::Blocks>; kcore::swapmap::SWAP_AREAS_MAX],
 }
 
 impl KernelStore {
     const fn new() -> KernelStore {
         KernelStore {
-            blocks: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
+            maps: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
                 kcore::swapmap::SWAP_AREAS_MAX],
-            lens: [const { AtomicUsize::new(0) }; kcore::swapmap::SWAP_AREAS_MAX],
         }
     }
 }
 
 impl kcore::swapmap::SwapStore for KernelStore {
-    fn make(&self, i: usize, words: usize) -> bool {
-        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
-            return false;
+    fn put(
+        &self,
+        i: usize,
+        map: kcore::fbox::FBox<kcore::swapmap::Blocks>,
+    ) -> Result<(), kcore::fbox::FBox<kcore::swapmap::Blocks>> {
+        let Some(slot) = self.maps.get(i) else {
+            return Err(map);
         };
-        let mut v: alloc::vec::Vec<AtomicU64> = alloc::vec::Vec::new();
-        // (an area's map is as large as its slots ask: a refusal is the attach's NO_MEMORY)
-        if v.try_reserve_exact(words).is_err() {
-            return false;
+        let raw = alloc::boxed::Box::into_raw(map.into_box()).cast::<kcore::swapmap::Blocks>();
+        // (the box before the pointer: a reader that sees the pointer sees the map; the swap map publishes the area after both)
+        match slot.compare_exchange(
+            core::ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // SAFETY: `raw` is the box just leaked above, taken back unchanged; the place's box is another's.
+                Err(kcore::fbox::FBox::from_box(unsafe {
+                    alloc::boxed::Box::from_raw(raw.cast::<[kcore::swapmap::Blocks; 1]>())
+                }))
+            }
         }
-        v.extend((0..words).map(|_| AtomicU64::new(0)));
-        let block = alloc::boxed::Box::into_raw(v.into_boxed_slice());
-        // (the length before the pointer: a reader that sees the block sees its length; the swap map publishes the area after both)
-        l.store(words, Ordering::Release);
-        let old = b.swap(block.cast::<AtomicU64>(), Ordering::AcqRel);
-        debug_assert!(old.is_null(), "a swap place made twice");
-        true
     }
 
-    fn words(&self, i: usize) -> &[AtomicU64] {
-        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
-            return &[];
-        };
-        let p = b.load(Ordering::Acquire);
-        if p.is_null() {
-            return &[];
-        }
-        // SAFETY: `p` is the block `make` leaked for place `i`, of `lens[i]` words (stored before the swap map published the area, which the
-        // caller's use of the area was taken from), and the caller holds a use of the area, so `free` has not run and cannot run until the use is
-        // dropped: the words are live for the borrow, and are only reached through `&` (atomics).
-        unsafe { core::slice::from_raw_parts(p, l.load(Ordering::Acquire)) }
+    fn word(&self, i: usize, w: u64) -> Option<&AtomicU64> {
+        let p = self.maps.get(i)?.load(Ordering::Acquire);
+        // SAFETY: `p` is the box `put` leaked for place `i`, and the caller holds a use of the area there, so the reaper has not taken it out (it takes it
+        // only after the area's last use is gone) and cannot until the use is dropped: the map is live for the borrow, and is only reached through `&`
+        // (its words are atomics).
+        unsafe { p.as_ref() }?.get(w)
     }
 
-    fn free(&self, i: usize) {
-        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
-            return;
-        };
-        let p = b.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    fn take(&self, i: usize) -> Option<kcore::fbox::FBox<kcore::swapmap::Blocks>> {
+        let p = self
+            .maps
+            .get(i)?
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if p.is_null() {
-            return;
+            return None;
         }
-        let len = l.swap(0, Ordering::AcqRel);
-        // SAFETY: `p` and `len` are the block `make` leaked as a boxed slice of `len` words; the swap above took it out of the store, and the
-        // caller took the area's last use (or found none at its death), so no reference into it is live.
-        drop(unsafe { alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, len)) });
+        // SAFETY: `p` is the box `put` leaked (a one-element box of the map); the swap above took it out of the store, and the caller took the area's last use (or
+        // found none at its death), so no reference into it is live.
+        Some(kcore::fbox::FBox::from_box(unsafe {
+            alloc::boxed::Box::from_raw(p.cast::<[kcore::swapmap::Blocks; 1]>())
+        }))
     }
 }
 
@@ -1599,11 +1622,11 @@ pub fn init() {
         mm.mem.zero_frame(pfn);
     }
     // (PL8) the DMA backstop is derived from RAM, like the others
-    let dma_cap = kcore::limits::Backstops::for_ram(
+    let backstops = kcore::limits::Backstops::for_ram(
         (memory_frames as u64).saturating_mul(PAGE_SIZE),
         kcore::kwindow::user_slots((memory_frames as u64).saturating_mul(PAGE_SIZE)) as usize,
-    )
-    .dma_total_pages;
+    );
+    let dma_cap = backstops.dma_total_pages;
     // (LGS2, OD341: the machine's state, one share kept for good for the paths that take no ledger lock, `machine`; the pressure input is
     // noted in the frame ledger's cell from here, as UNLIMITED until the limit is set at the end of boot)
     let machine = alloc::sync::Arc::new(kcore::machine::Machine::new(
@@ -1617,16 +1640,15 @@ pub fn init() {
         core::sync::atomic::Ordering::Release,
     );
     // (LGS3, OD342: the ledger's counters with each hart's stock, the per-job locks, one handle kept for good: `ledger`)
-    let locks = KernelJobLocks {
-        locks: (0..kcore::job::MAX_JOBS)
-            .map(|i| klock::Spin::new(klock::Class::Job, i as u32, kcore::job::JobBody::new()))
-            .collect(),
-    };
-    let ledger = kcore::job::Jobs::with_parts(
-        machine,
-        alloc::boxed::Box::new(KernelStocks),
-        alloc::boxed::Box::new(locks),
+    let dir = alloc::sync::Arc::new(
+        JobDirectory::new(crate::percpu::count(), backstops.objects as u64)
+            .expect("the job directory's top array"),
     );
+    JOB_DIR.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&dir)).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    let ledger = kcore::job::Jobs::with_parts(machine, alloc::boxed::Box::new(KernelStocks), dir);
     // (JBO1: the job heads, one share kept for good, read with no lock: `job_heads`)
     JOB_HEADS.store(
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(ledger.heads_shared())).cast_mut(),
@@ -1641,7 +1663,7 @@ pub fn init() {
     make_views(&PLAIN_MM, 0, &mm, false);
     *FRAMES.lock() = Some(mm);
     // the families' store and the kernel's own family (T305 B), once the ledger and the frames are there
-    crate::vmofam::init(zero, dma_cap);
+    crate::vmofam::init(zero, dma_cap, backstops.objects);
     let token = crate::arch::aspace_token(root);
     KERNEL_ASPACE.store(token, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: the new table maps everything the kernel is executing from and

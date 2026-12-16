@@ -3227,6 +3227,273 @@ fn a_mapping_with_no_permissions_has_no_access_until_a_protect_gives_it_some() {
     assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 0);
 }
 
+/// KLIM4 (OD407 (4)): `GROWSDOWN` is for a RESERVE VMO, and never with REPLACE; a mapping that has it grows by the fault (`kcore/tests/growsdown.rs`), and one that
+/// does not (the same VMO mapped without the flag) does not.
+#[test]
+fn growsdown_needs_a_reserve_vmo_and_refuses_replace() {
+    const GROWSDOWN: u64 = abi::map_flags::GROWSDOWN;
+    let (mut w, ph) = world();
+    let plain = w.vmo(4, JobId::ROOT);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, plain, VA, 0, 4 * 4096, R | W | GROWSDOWN]
+        ),
+        Status::InvalidArgs,
+        "an ordinary VMO"
+    );
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        0,
+        "and nothing is left mapped"
+    );
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 3, 1).unwrap();
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, v, VA, 0, 4 * 4096, R | W | GROWSDOWN | REPLACE]
+        ),
+        Status::InvalidArgs,
+        "with REPLACE"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W | GROWSDOWN]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+}
+
+/// KLIM4 (OD407 (4)): a SNAPSHOT clone (what `fork` makes of every region) of a grow-down stack costs the pages the stack holds, not its 8 MiB: the part
+/// below the first page with anything behind it is a new RESERVE VMO in the target, grow-down, and the rest is the copy-on-write child. Both halves work in
+/// the child: the parent's bytes are there, and a touch deep in the unclaimed part commits a batch of 16.
+#[test]
+fn a_snapshot_of_a_growing_stack_copies_only_what_the_stack_holds() {
+    const PAGES: u64 = 2048;
+    const TOP: u64 = 64;
+    let (mut w, ph, ph3) = world_of_four(3000);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
+    w.vmos
+        .commit(&mut w.mm, &mut w.jobs, id, PAGES - TOP, TOP)
+        .unwrap();
+    w.ok(
+        nr::PROCESS_MAP,
+        [
+            ph1,
+            v,
+            VA,
+            0,
+            PAGES * 4096,
+            R | W | abi::map_flags::GROWSDOWN,
+        ],
+    );
+    put(&mut w, 1, VA + (PAGES - 1) * 4096, 7);
+    let pages = |w: &W| {
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(kcore::job::Resource::Pages)
+    };
+    let before = pages(&w);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    let paid = pages(&w) - before;
+    assert!(
+        paid <= 2 * TOP + 8,
+        "the clone paid {paid} pages for a stack that holds {TOP}, not for its {PAGES}"
+    );
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        2,
+        "the unclaimed part and the copy"
+    );
+    assert_eq!(
+        byte(&mut w, 2, VA + (PAGES - 1) * 4096),
+        7,
+        "the parent's byte"
+    );
+    put(&mut w, 2, VA + (PAGES - TOP) * 4096, 9); // (the copy's own page)
+    let before = pages(&w);
+    // (a store deep in the part nobody had: committed by the fault, 16 pages, charged to the child's job)
+    let t = w.procs.get(&2).unwrap();
+    t.aspace
+        .held_mut()
+        .handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            VA + 1000 * 4096,
+            kcore::aspace::Access::Write,
+        )
+        .unwrap();
+    assert_eq!(pages(&w) - before, 16, "a batch");
+    // and the parent's own stack is as it was
+    assert_eq!(byte(&mut w, 1, VA + (PAGES - 1) * 4096), 7);
+    // a second fork of the same parent: its stack VMO now hangs under a hidden node and holds no entry of its own, so what the stack holds is behind it
+    // (found through the ancestor), and the copy has the bytes
+    let before = pages(&w);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph3, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert!(
+        pages(&w) - before <= 2 * TOP + 8,
+        "the second fork paid {}",
+        pages(&w) - before
+    );
+    assert_eq!(
+        byte(&mut w, 3, VA + (PAGES - 1) * 4096),
+        7,
+        "the second child's copy"
+    );
+}
+
+/// A fork of a stack whose committed pages are not one run at the top (KLIM4 follow-up): the program touched a page deep in the stack (a big array on it), so
+/// the VMO holds the top, a batch far below, and holes between them. The part below the lowest page that holds anything is the new grow-down reserve; the part
+/// from there up is the copy-on-write child, holes and all, and what the parent had is what the child reads. A hole between is still a page the child may
+/// touch: it must not end the child (the parent's would have grown).
+#[test]
+fn a_snapshot_of_a_stack_with_holes_keeps_what_it_holds_and_lets_the_holes_be_touched() {
+    const PAGES: u64 = 2048;
+    const TOP: u64 = 64;
+    let (mut w, ph, _) = world_of_four(3000);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
+    w.vmos
+        .commit(&mut w.mm, &mut w.jobs, id, PAGES - TOP, TOP)
+        .unwrap();
+    w.ok(
+        nr::PROCESS_MAP,
+        [
+            ph1,
+            v,
+            VA,
+            0,
+            PAGES * 4096,
+            R | W | abi::map_flags::GROWSDOWN,
+        ],
+    );
+    put(&mut w, 1, VA + (PAGES - 1) * 4096, 7);
+    // a page deep in the stack: its batch of 16 is committed, with a hole of nearly a thousand pages between it and the top
+    put(&mut w, 1, VA + 1000 * 4096, 5);
+    put(&mut w, 1, VA + 993 * 4096, 6);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert_eq!(byte(&mut w, 2, VA + (PAGES - 1) * 4096), 7);
+    assert_eq!(byte(&mut w, 2, VA + 1000 * 4096), 5, "the deep batch");
+    assert_eq!(byte(&mut w, 2, VA + 993 * 4096), 6);
+    // below the deep batch: the new reserve, which grows
+    put(&mut w, 2, VA + 100 * 4096, 1);
+    // in the hole between the deep batch and the top: the parent's would grow, and so does the child's
+    put(&mut w, 2, VA + 1500 * 4096, 2);
+    assert_eq!(byte(&mut w, 2, VA + 1500 * 4096), 2);
+    // and the parent is as it was
+    assert_eq!(byte(&mut w, 1, VA + 1000 * 4096), 5);
+    assert_eq!(
+        byte(&mut w, 1, VA + 1500 * 4096),
+        0,
+        "the parent's hole is its own"
+    );
+}
+
+/// `clone_grown`'s refusals (KLIM4 follow-up): a fork of a growing stack that fails part way (the lower part is made first, the copy of what the stack holds
+/// after it) leaves nothing: no region, no table, nothing charged, no VMO, no frame, and the same call is then the fork. The refusals tried are the job's
+/// pages (room for the lower part's page tables and not for the copy of the 64 pages the stack holds) and the machine's frames, with every number of frames
+/// left below what the fork needs (so that each step of the fork, the lower part's tables, its record, the copy's, is the one that fails in turn).
+///
+/// Mutation check (by hand): skip `clone_unmap_low` in `clone_grown` and the pages refusal fails on the region the lower part left.
+#[test]
+fn a_snapshot_of_a_growing_stack_refused_part_way_leaves_nothing() {
+    use kcore::job::Resource;
+    const PAGES: u64 = 2048;
+    const TOP: u64 = 64;
+    let state = |w: &W| {
+        let p = &w.procs[&2];
+        (
+            p.aspace.held_ref().region_count(),
+            p.aspace.held_ref().table_pages(),
+            w.jobs.usage(JobId::ROOT).unwrap(),
+            w.vmos.count(),
+            w.mm.db.free_count(),
+        )
+    };
+    // refusals 0..80: the job's pages, 80..160: its kernel bytes (the records and the tables), 160..200: the machine's frames, all but a few of them taken
+    for refusal in 0..200usize {
+        let (mut w, ph, _) = world_of_four(3000);
+        let ph1 = w.handle_to(1);
+        let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
+        w.vmos
+            .commit(&mut w.mm, &mut w.jobs, id, PAGES - TOP, TOP)
+            .unwrap();
+        w.ok(
+            nr::PROCESS_MAP,
+            [
+                ph1,
+                v,
+                VA,
+                0,
+                PAGES * 4096,
+                R | W | abi::map_flags::GROWSDOWN,
+            ],
+        );
+        put(&mut w, 1, VA + (PAGES - 1) * 4096, 7);
+        let before = state(&w);
+        let a = [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0];
+        let mut held = Vec::new();
+        let want = if refusal < 160 {
+            let more = (refusal % 80) as u64;
+            w.jobs
+                .set_limits(
+                    JobId::ROOT,
+                    if refusal < 80 {
+                        Limits {
+                            pages: before.2.get(Resource::Pages) + more,
+                            ..Limits::UNLIMITED
+                        }
+                    } else {
+                        Limits {
+                            kernel_bytes: before.2.get(Resource::KernelBytes) + more * 128,
+                            ..Limits::UNLIMITED
+                        }
+                    },
+                )
+                .unwrap();
+            Status::Quota
+        } else {
+            let take = w.mm.db.free_count().saturating_sub(refusal - 160);
+            held = (0..take).map(|_| w.mm.db.alloc().unwrap()).collect();
+            Status::NoMemory
+        };
+        let r = w.call(nr::PROCESS_CLONE_REGION, a);
+        let refused = r.is_err();
+        if refused {
+            assert_eq!(r.err().map(|e| e.0), Some(want), "refusal {refusal}");
+            assert_eq!(
+                state(&w),
+                {
+                    let mut s = before;
+                    s.4 = w.mm.db.free_count();
+                    s
+                },
+                "refusal {refusal} left something"
+            );
+        }
+        for f in held {
+            w.mm.db.dec(f).unwrap();
+        }
+        if refused {
+            assert_eq!(state(&w), before, "refusal {refusal} left something");
+            // room again: the same call is the fork
+            w.jobs.set_limits(JobId::ROOT, Limits::UNLIMITED).unwrap();
+            w.ok(nr::PROCESS_CLONE_REGION, a);
+        }
+        assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 2);
+        assert_eq!(byte(&mut w, 2, VA + (PAGES - 1) * 4096), 7);
+    }
+}
+
 #[test]
 fn replace_swaps_a_range_for_the_new_mapping_and_keeps_the_rest() {
     let (mut w, ph) = world();
@@ -3745,98 +4012,432 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
     nothing_yet(&w);
 }
 
-/// KW1 (AC7): the copy walks every slot of the source in one section, so a source table of more than `CLONE_HANDLE_SLOTS` slots is TOO_BIG, after the
-/// handle, right, job and state checks and before any charge or reference; a table of exactly that many is copied.
-#[test]
-fn process_clone_handles_refuses_a_source_table_over_its_slot_limit_before_any_effect() {
-    let (mut w, _) = world();
-    // (a source table that may grow past the limit: `world`'s holds 64)
-    w.procs.get_mut(&1).unwrap().handles = kcore::fbox::FBox::try_new(
+/// Process `pid`'s table may hold as many handles as a table can (`world`'s hold 64): the source and the target of a large clone.
+fn big_table(w: &mut W, pid: u64) {
+    w.procs.get_mut(&pid).unwrap().handles = kcore::fbox::FBox::try_new(
         klock::htcell::HtCell::standalone(0, kcore::handle::MAX_SLOTS),
     )
     .ok()
     .expect("a handle table");
-    let ph = w.handle_to(2);
-    let ph1 = w.handle_to(1);
-    let cap = abi::limits::CLONE_HANDLE_SLOTS;
-    let e = event(&mut w);
-    let nothing_yet = |w: &W| {
-        assert!(
-            w.procs[&2].handles.held_mut().is_empty()
-                && w.procs[&2].handles.held_mut().charged() == 0
-        )
-    };
-    // fill the source's table to the limit (the slots are what the copy walks: a duplicate each)
-    while w.procs[&1].handles.held_ref().slot_count() < cap {
-        let p = w.procs.get(&1).unwrap();
+}
+
+/// Close `h` in process 1's table.
+fn close1(w: &mut W, h: abi::Handle) {
+    w.procs[&1]
+        .handles
+        .held_mut()
+        .close(&mut w.objs.cx(), h)
+        .unwrap();
+}
+
+/// A duplicate of `h` in process 1's table.
+fn dup1(w: &mut W, h: abi::Handle) -> abi::Handle {
+    w.procs[&1]
+        .handles
+        .held_mut()
+        .duplicate(&mut w.objs.cx(), h, Rights::SAME)
+        .unwrap()
+}
+
+/// Process 1's handle table, to change.
+fn src(w: &W) -> &mut kcore::handle::HandleTable {
+    w.procs[&1].handles.held_mut()
+}
+
+/// Duplicates of `e` in process 1's table until it has `slots` slots (the slots are what the copy walks).
+fn fill_slots(w: &mut W, e: abi::Handle, slots: usize) {
+    let p = w.procs.get(&1).unwrap();
+    while p.handles.held_ref().slot_count() < slots {
         p.handles
             .held_mut()
             .duplicate(&mut w.objs.cx(), e, Rights::SAME)
             .unwrap();
     }
-    assert_eq!(w.procs[&1].handles.held_ref().slot_count(), cap);
-    // one slot more: refused, and nothing changed (no reference taken, nothing charged, the target as it was)
-    let extra = {
-        let p = w.procs.get(&1).unwrap();
-        p.handles
-            .held_mut()
-            .duplicate(&mut w.objs.cx(), e, Rights::SAME)
-            .unwrap()
-    };
-    let refs = w
-        .objs
-        .refs(w.procs[&1].handles.held_ref().get(e).unwrap().obj)
-        .unwrap();
+}
+
+/// OD407 (5), KLIM5 (the old fixed cap on the slots, and its TOO_BIG, are gone): a source of 200,000 slots (65,536 was the most) is copied whole, slot for slot, with
+/// the same generations, each handle owning a reference of its own; the kernel bytes of the target's table are charged a step at a time and are what the table says
+/// it was charged.
+#[test]
+fn process_clone_handles_copies_a_table_of_200000_slots() {
+    const SLOTS: usize = 200_000;
+    let (mut w, _) = world();
+    for pid in [1, 2] {
+        big_table(&mut w, pid);
+    }
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    fill_slots(&mut w, e, SLOTS);
+    // (a few slots with a history and one without DUPLICATE, so that the copy has more than one kind of slot to get right)
+    let (mid, last) = (SLOTS / 2, SLOTS - 1);
+    let nodup = Rights(Rights::EVENT.0 & !Rights::DUPLICATE.0);
+    let h_mid = src(&w).handle_values().nth(mid).unwrap();
+    let h_nodup = narrow(&mut w, h_mid.0, nodup);
+    let h_last = src(&w).handle_values().nth(last - 1).unwrap();
+    assert_eq!(
+        src(&w).slot_count(),
+        SLOTS + 1,
+        "the handle to the target is one"
+    );
+    let obj = src(&w).get(e).unwrap().obj;
+    let refs = w.objs.refs(obj).unwrap();
+    let live = src(&w).len();
+    let copies_of_event = table_of(&w, 1)
+        .iter()
+        .filter(|x| x.1 == obj && x.2.contains(Rights::DUPLICATE))
+        .count() as u32;
     let kb = w
         .jobs
         .usage(JobId::ROOT)
         .unwrap()
         .get(Resource::KernelBytes);
+    w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
+    let t = w.procs[&2].handles.held_ref();
     assert_eq!(
-        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
-        Status::TooBig
+        t.slot_count(),
+        SLOTS + 1,
+        "every slot of the source, free ones too"
     );
+    assert!(!t.is_cloning());
+    // everything with DUPLICATE: the handle that was narrowed is the one that is not copied, and every other is the same value
+    assert_eq!(t.len(), live - 1, "all but the narrowed handle are copied");
+    assert_eq!(t.get(h_nodup), Err(Status::BadHandle));
+    for h in [e, h_last] {
+        assert_eq!(t.get(h), src(&w).get(h), "{h:?}");
+    }
     assert_eq!(
-        w.objs
-            .refs(w.procs[&1].handles.held_ref().get(e).unwrap().obj)
-            .unwrap(),
-        refs
+        w.objs.refs(obj).unwrap(),
+        refs + copies_of_event,
+        "a reference for each copy"
     );
     assert_eq!(
         w.jobs
             .usage(JobId::ROOT)
             .unwrap()
-            .get(Resource::KernelBytes),
-        kb
+            .get(Resource::KernelBytes)
+            - kb,
+        t.charged(),
+        "charged once, and as much as the table holds"
     );
-    nothing_yet(&w);
-    // (the order: a refusal of the handles or the state comes first)
-    w.procs.get(&2).unwrap().aspace.set_exit_code(0);
-    assert_eq!(
-        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
-        Status::BadState,
-        "an ended target before the size"
-    );
-    w.procs
-        .get(&2)
-        .unwrap()
-        .aspace
-        .life()
-        .force(kcore::procstate::RUNNING, None, None);
-    // a table that went back under the limit is not: the slots are what is counted, and a closed slot stays a slot
-    w.procs
-        .get(&1)
-        .unwrap()
+    assert!(t.charged() >= t.slot_bytes());
+    // the copies are ordinary handles now: the first one made goes in a free slot or a new one, never into a value the source held
+    let more = w.procs[&2]
         .handles
         .held_mut()
-        .close(&mut w.objs.cx(), extra)
+        .duplicate(&mut w.objs.cx(), e, Rights::SAME)
         .unwrap();
+    assert_ne!(more, h_nodup);
+    w.procs[&2].handles.held_mut().drain(&mut w.objs.cx());
+    assert_eq!(w.objs.refs(obj).unwrap(), refs);
+}
+
+/// OD407 (5): the room and the whole charge are taken first, so a refusal (QUOTA at the charge) leaves nothing behind: the target's table is empty and
+/// can be cloned into again, no reference was taken, nothing stays charged. The table is large enough that the room is made in several steps, the last of
+/// which pays.
+#[test]
+fn a_clone_is_refused_whole_by_quota() {
+    const SLOTS: usize = 40_000; // (more than two steps of `CLONE_RESERVE`)
+    let (mut w, _) = world();
+    for pid in [1, 2] {
+        big_table(&mut w, pid);
+    }
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    fill_slots(&mut w, e, SLOTS);
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: 4096,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.procs.get_mut(&2).unwrap().job = tight;
+    w.procs.get_mut(&1).unwrap().job = tight;
+    let refs: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
-        Status::TooBig,
-        "a free slot is walked too"
+        Status::Quota
     );
-    nothing_yet(&w);
+    let t = w.procs[&2].handles.held_ref();
+    assert_eq!(
+        (t.slot_count(), t.len(), t.charged(), t.is_cloning()),
+        (0, 0, 0, false),
+        "the target's table is empty, and is not marked"
+    );
+    assert_eq!(
+        w.jobs.usage(tight).unwrap().get(Resource::KernelBytes),
+        0,
+        "nothing stays charged"
+    );
+    let after: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    assert_eq!(refs, after, "no reference was taken");
+    // the job gets room, and the same call is the clone
+    w.jobs
+        .set_limits(
+            tight,
+            Limits {
+                kernel_bytes: 1 << 30,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
+    assert_eq!(w.procs[&2].handles.held_ref().slot_count(), SLOTS);
+}
+
+/// Drive a clone a step at a time, as the kernel does (a section a step, in the host one `PCtx`): `between` runs after every step that is not the last, with the
+/// world as it is then. Returns the number of steps.
+fn clone_by_steps(
+    w: &mut W,
+    a: [u64; 6],
+    mut between: impl FnMut(&mut W, usize),
+) -> Result<usize, Status> {
+    let mut steps = 0;
+    let mut run = {
+        let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            objs: w.objs.cx(),
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        match ksys::clone_handles_begin(&a, &mut c)? {
+            Some(run) => run,
+            None => return Ok(0),
+        }
+    };
+    loop {
+        let done = {
+            let mut c = PCtx {
+                spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+                objs: w.objs.cx(),
+                procs: &mut w.procs,
+                me: 1,
+                mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                machine: &mut w.tlb,
+            };
+            ksys::clone_handles_step(&mut run, &mut c)?
+        };
+        steps += 1;
+        if done {
+            return Ok(steps);
+        }
+        between(w, steps);
+    }
+}
+
+/// A clone in the middle: the target's table is marked, a second clone is BAD_STATE and nothing can be put into the table, the slots are there in slices of
+/// `CLONE_SLICE` after the room, and when the last step has run all of it is over. (`process_start`'s refusal is `start_calls.rs`.)
+#[test]
+fn a_second_clone_and_an_insert_during_a_clone_are_bad_state() {
+    use kcore::handle::{CLONE_RESERVE, CLONE_SLICE};
+    const SLOTS: usize = 600;
+    let (mut w, _) = world();
+    for pid in [1, 2] {
+        big_table(&mut w, pid);
+    }
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    fill_slots(&mut w, e, SLOTS);
+    let n = w.procs[&1].handles.held_ref().slot_count();
+    let a = [ph1, ph, 0, 0, 0, 0];
+    let mut seen = vec![];
+    let steps = clone_by_steps(&mut w, a, |w, step| {
+        let t = w.procs[&2].handles.held_ref();
+        assert!(t.is_cloning(), "marked until the last slice, step {step}");
+        seen.push(t.slot_count());
+        let obj = w.procs[&1].handles.held_ref().get(e).unwrap().obj;
+        assert_eq!(
+            w.procs[&2]
+                .handles
+                .held_mut()
+                .insert(&mut w.objs.cx(), obj, Rights::EVENT),
+            Err(Status::BadState),
+            "an insert during the clone"
+        );
+        assert_eq!(
+            w.err(nr::PROCESS_CLONE_HANDLES, a),
+            Status::BadState,
+            "a second clone, step {step}"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        steps,
+        n.div_ceil(CLONE_RESERVE) + n.div_ceil(CLONE_SLICE),
+        "the room, a step of CLONE_RESERVE slots at most, then the slices"
+    );
+    let rooms = n.div_ceil(CLONE_RESERVE);
+    assert!(
+        seen[..rooms].iter().all(|&s| s == 0),
+        "no slot before the room is made"
+    );
+    assert_eq!(
+        seen[rooms..],
+        (1..n.div_ceil(CLONE_SLICE))
+            .map(|k| k * CLONE_SLICE)
+            .collect::<Vec<_>>(),
+        "a slice is CLONE_SLICE slots"
+    );
+    let t = w.procs[&2].handles.held_ref();
+    assert!(!t.is_cloning());
+    assert_eq!(t.slot_count(), n);
+    // over: the table is an ordinary one, which a clone is not made into again (it has held handles)
+    assert_eq!(w.err(nr::PROCESS_CLONE_HANDLES, a), Status::BadState);
+    // and it takes handles as any table does
+    w.procs[&2]
+        .handles
+        .held_mut()
+        .duplicate(&mut w.objs.cx(), e, Rights::SAME)
+        .unwrap();
+}
+
+/// The copy is not a snapshot (OD407 (5)): between two slices the source's handles are closed and opened. Every handle in the target was held by the source
+/// with DUPLICATE at some instant of the call, with its slot, generation and rights; a handle closed after its slot was copied stays, one closed before is
+/// not there, one opened in a slot the copy had not reached is there, one opened in a slot already copied, or past the snapshot length, is not; and no
+/// generation goes back.
+#[test]
+fn a_source_change_between_slices_is_seen_or_not_never_half() {
+    use kcore::handle::CLONE_SLICE;
+    const SLOTS: usize = 1500;
+    let (mut w, _) = world();
+    for pid in [1, 2] {
+        big_table(&mut w, pid);
+    }
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    fill_slots(&mut w, e, SLOTS);
+    let n = src(&w).slot_count();
+    let slot_values: Vec<abi::Handle> = src(&w).handle_values().collect();
+    assert_eq!(
+        slot_values.len(),
+        n,
+        "every slot is live: the i-th value is slot i's"
+    );
+    let obj = src(&w).get(e).unwrap().obj;
+    let refs = w.objs.refs(obj).unwrap();
+    // every (value, rights) the source held with DUPLICATE at some instant of the call
+    let mut ever: std::collections::BTreeMap<u64, Rights> = std::collections::BTreeMap::new();
+    let mut note = |w: &W| {
+        for (h, _, r) in table_of(w, 1) {
+            if r.contains(Rights::DUPLICATE) {
+                ever.insert(h, r);
+            }
+        }
+    };
+    note(&w);
+    let dup = |w: &mut W| dup1(w, e);
+    let (mut closed_before, mut closed_after, mut closed_far) = (None, None, None);
+    let (mut made_before, mut made_far, mut made_copied, mut made_past) = (None, None, None, None);
+    let steps = clone_by_steps(&mut w, [ph1, ph, 0, 0, 0, 0], |w, step| match step {
+        // the room is made, no slot is copied: slot 10 closes (its slice is not taken) and a new handle takes its place
+        1 => {
+            assert_eq!(w.procs[&2].handles.held_ref().slot_count(), 0);
+            close1(w, slot_values[10]);
+            closed_before = Some(slot_values[10]);
+            made_before = Some(dup(w));
+            note(w);
+        }
+        // the first slice is copied (slots 0 to 255): slot 5 closes (copied: stays in the target), slot 1000 closes (not reached) and a handle takes it
+        // (the free list gives the last slot freed first), then slot 5's place is made again at a new generation, which the target's slot 5 does not hold
+        2 => {
+            assert_eq!(w.procs[&2].handles.held_ref().slot_count(), CLONE_SLICE);
+            close1(w, slot_values[5]);
+            closed_after = Some(slot_values[5]);
+            close1(w, slot_values[1000]);
+            closed_far = Some(slot_values[1000]);
+            made_far = Some(dup(w));
+            made_copied = Some(dup(w));
+            note(w);
+        }
+        // a slot past the snapshot's length
+        3 => {
+            made_past = Some(dup(w));
+            note(w);
+        }
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(steps, 1 + n.div_ceil(CLONE_SLICE));
+    let t = w.procs[&2].handles.held_ref();
+    assert_eq!(
+        t.slot_count(),
+        n,
+        "the slots the source had when the copy began"
+    );
+    // (the slots the script used are the ones the free list gave: 10, then 1000, then 5, then a new one)
+    let (mb, mf, mc, mp) = (
+        made_before.unwrap(),
+        made_far.unwrap(),
+        made_copied.unwrap(),
+        made_past.unwrap(),
+    );
+    assert_eq!(
+        [
+            mb.0 & 0xff_ffff,
+            mf.0 & 0xff_ffff,
+            mc.0 & 0xff_ffff,
+            mp.0 & 0xff_ffff
+        ],
+        [11, 1001, 6, n as u64 + 1],
+        "the slots the new handles took"
+    );
+    for (h, _, r) in table_of(&w, 2) {
+        assert_eq!(
+            ever.get(&h),
+            Some(&r),
+            "{h:#x} was held by the source with DUPLICATE, with these rights"
+        );
+    }
+    assert_eq!(
+        t.get(closed_before.unwrap()),
+        Err(Status::BadHandle),
+        "closed before its slice"
+    );
+    assert!(
+        t.get(closed_after.unwrap()).is_ok(),
+        "closed after its slice: stays"
+    );
+    assert_eq!(
+        t.get(closed_far.unwrap()),
+        Err(Status::BadHandle),
+        "closed before its slice"
+    );
+    assert!(t.get(mb).is_ok(), "made in a slot not yet reached: copied");
+    assert!(t.get(mf).is_ok(), "made in a slot not yet reached: copied");
+    assert_eq!(
+        t.get(mc),
+        Err(Status::BadHandle),
+        "made in a slot already copied: not seen"
+    );
+    assert_eq!(
+        t.get(mp),
+        Err(Status::BadHandle),
+        "made past the snapshot: not seen"
+    );
+    // a reference for each handle of the source and of the target, no more (the copy took one for each handle it made, and the source's own changes
+    // are its own)
+    let naming = |pid: u64| table_of(&w, pid).iter().filter(|x| x.1 == obj).count() as u32;
+    assert_eq!(w.objs.refs(obj).unwrap(), naming(1) + naming(2));
+    assert!(w.objs.refs(obj).unwrap() > refs, "the copy took references");
 }
 
 #[test]
@@ -5145,6 +5746,123 @@ fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
             r.expect_err("the source went").0,
             Status::BadHandle,
             "flags {flags}, second SNAPSHOT {twice}"
+        );
+    }
+}
+
+/// A world for the steps of a clone that go wrong: a source of `slots` slots, a target in a job of its own (`tight`), and the clone's arguments.
+fn clone_world(slots: usize) -> (W, [u64; 6], JobId, abi::Handle) {
+    let (mut w, _) = world();
+    for pid in [1, 2] {
+        big_table(&mut w, pid);
+    }
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    fill_slots(&mut w, e, slots);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = job;
+    w.procs.get_mut(&1).unwrap().job = job;
+    (w, [ph1, ph, 0, 0, 0, 0], job, e)
+}
+
+fn job_kernel_bytes(w: &W, j: JobId) -> u64 {
+    w.jobs.usage(j).unwrap().get(Resource::KernelBytes)
+}
+
+/// Each step of the room pays for what it made (KLIM5 review): a refusal in the second step leaves the table with the room the first step made and paid for, no
+/// more, and the charge the table holds is what the job was charged; the table is empty and not marked, and the same call is then the clone.
+#[test]
+fn a_clone_refused_part_way_keeps_what_it_paid_for() {
+    use kcore::handle::CLONE_RESERVE;
+    let slots = CLONE_RESERVE * 2 + 100;
+    let (mut w, a, job, _) = clone_world(slots);
+    let refs: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    let r = clone_by_steps(&mut w, a, |w, step| {
+        assert_eq!(step, 1, "the refusal comes in the second step");
+        let used = job_kernel_bytes(w, job);
+        assert_eq!(used, w.procs[&2].handles.held_ref().charged());
+        assert!(used > 0, "the first step paid");
+        w.jobs
+            .set_limits(
+                job,
+                Limits {
+                    kernel_bytes: used + 1024,
+                    ..Limits::UNLIMITED
+                },
+            )
+            .unwrap();
+    });
+    assert_eq!(r, Err(Status::Quota));
+    let t = w.procs[&2].handles.held_ref();
+    assert!(!t.is_cloning() && t.slot_count() == 0);
+    assert_eq!(
+        t.charged(),
+        job_kernel_bytes(&w, job),
+        "what the table holds is what the job was charged"
+    );
+    assert!(t.charged() > 0, "the first step's room stays, paid for");
+    let after: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    assert_eq!(refs, after, "no reference was taken");
+    // room for the job: the same call is the clone
+    w.jobs.set_limits(job, Limits::UNLIMITED).unwrap();
+    w.ok(nr::PROCESS_CLONE_HANDLES, a);
+    let t = w.procs[&2].handles.held_ref();
+    assert_eq!(t.slot_count(), slots);
+    assert!(t.charged() >= t.slot_bytes());
+    assert_eq!(job_kernel_bytes(&w, job), t.charged());
+}
+
+/// A clone whose process ends between two steps is BAD_STATE, and what it leaves is accounted (KLIM5 review). While the room is made a target that lives is
+/// given back (empty, not marked, the room it holds paid for); once the copy has begun it stays marked, holds the references its slots took, and its teardown
+/// gives every one of them back and credits what it was charged.
+#[test]
+fn a_clone_whose_process_ends_between_steps_is_bad_state_and_leaves_nothing_owed() {
+    use kcore::handle::{CLONE_RESERVE, CLONE_SLICE};
+    let slots = CLONE_RESERVE + 600;
+    // (which ends, in which step of the clone: the room has two steps, the copy follows)
+    for (ends, at) in [(1u64, 1usize), (2, 1), (1, 3), (2, 3)] {
+        let (mut w, a, job, e) = clone_world(slots);
+        let obj = w.procs[&1].handles.held_ref().get(e).unwrap().obj;
+        let refs = w.objs.refs(obj).unwrap();
+        let r = clone_by_steps(&mut w, a, |w, step| {
+            if step == at {
+                w.procs.get(&ends).unwrap().aspace.set_killed(9);
+            }
+        });
+        assert_eq!(r, Err(Status::BadState), "ends {ends} at step {at}");
+        let t = w.procs[&2].handles.held_ref();
+        assert_eq!(
+            t.charged(),
+            job_kernel_bytes(&w, job),
+            "ends {ends} at {at}"
+        );
+        if at == 1 && ends == 1 {
+            assert!(
+                !t.is_cloning() && t.slot_count() == 0,
+                "the room was being made: the living target is as it was"
+            );
+        }
+        if at == 3 {
+            assert!(t.is_cloning(), "the copy had begun: the table stays marked");
+            assert!(t.slot_count() >= CLONE_SLICE);
+        }
+        // the target's teardown (the host one process's): every reference comes back
+        w.procs[&2].handles.held_mut().drain(&mut w.objs.cx());
+        assert_eq!(
+            w.objs.refs(obj).unwrap(),
+            refs,
+            "ends {ends} at {at}: references"
         );
     }
 }

@@ -3,11 +3,12 @@
 //! its job is credited. A leak report reads this to say how long each surviving or vanished process has been ending and where its
 //! teardown is, so a teardown that is slow is told from one that is stuck, and a process that is out of the table but still charged to
 //! its job is named. Lock-free (a few atomics per slot), so any path can note a step whatever it holds; a diagnostic, never a decision.
+//!
+//! The record has a slot for each address-space cell of the pool (KLIM8, OD407), indexed by the cell: a process holds its cell from its creation to after
+//! its teardown has credited its job, so the index is the process's own, with no scan and no limit but the process backstop, and every process ending is
+//! listed.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
-/// How many processes can be ending at once before the record overflows (counted, not recorded).
-const SLOTS: usize = 64;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 /// Where a process is on its way out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,43 +47,78 @@ struct Slot {
     stage: AtomicU64,
 }
 
-static RECORD: [Slot; SLOTS] = [const {
-    Slot {
-        pid: AtomicU64::new(0),
-        since: AtomicU64::new(0),
-        taken: AtomicU64::new(0),
-        stage: AtomicU64::new(0),
+/// The slots, one for each address-space cell (made once at boot by `init`, and kept for good).
+static RECORD: AtomicPtr<kcore::chunkvec::ChunkVec<Slot>> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The slots in use now, the most there have been at once, and the processes recorded since boot (`debug_stat` 388 and 389: counters the suite reads
+/// without a race with the teardowns, KLIM8).
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// The most processes that have been on the record at once.
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
+pub(crate) fn peak() -> u64 {
+    PEAK.load(Ordering::Relaxed)
+}
+
+/// The processes recorded since boot (each is counted when its first note finds its slot free).
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
+pub(crate) fn claims() -> u64 {
+    CLAIMS.load(Ordering::Relaxed)
+}
+
+/// The record, `n` slots (one for each address-space cell). Boot, once, before any process is made.
+#[allow(clippy::expect_used)] // INVARIANT: boot only: an allocation failure there is a failure to start
+pub(crate) fn init(n: usize) {
+    let mut table = kcore::chunkvec::ChunkVec::new();
+    table
+        .try_reserve(n)
+        .expect("memory for the dying-process record");
+    for _ in 0..n {
+        table.push(Slot {
+            pid: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            stage: AtomicU64::new(0),
+        });
     }
-}; SLOTS];
+    let old = RECORD.swap(
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(table)),
+        Ordering::Release,
+    );
+    assert!(old.is_null(), "the dying-process record is made once");
+}
 
-/// Notes that could not be recorded because every slot was in use.
-static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+fn record() -> Option<&'static kcore::chunkvec::ChunkVec<Slot>> {
+    // SAFETY: the pointer is null or the box `init` leaked, which is never freed or changed after it is stored; it is read only through `&` (its
+    // fields are atomics).
+    unsafe { RECORD.load(Ordering::Acquire).as_ref() }
+}
 
-/// Note that process `pid` has reached `stage` (a later stage replaces an earlier one; an earlier one never replaces a later, so a second
-/// kill of a process already in teardown changes nothing).
-pub(crate) fn note(pid: u64, stage: Stage) {
+/// Note that process `pid`, which holds address-space cell `index`, has reached `stage` (a later stage replaces an earlier one; an earlier one never
+/// replaces a later, so a second kill of a process already in teardown changes nothing).
+#[inline(never)] // (KT13: a frame of its own, not inlined into `teardown`, which is on the deepest chain of the kernel's stacks)
+pub(crate) fn note(index: usize, pid: u64, stage: Stage) {
     let now = crate::thread::ticks();
     let word = (crate::thread::current() << 8) | stage as u64;
-    let slot = RECORD
-        .iter()
-        .find(|s| s.pid.load(Ordering::Acquire) == pid)
-        .or_else(|| {
-            // (a free slot's other fields were cleared by `done` before it was freed; only a slot that reads free is tried)
-            RECORD.iter().find(|s| {
-                s.pid.load(Ordering::Acquire) == 0
-                    && s.pid
-                        .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    && {
-                        s.since.store(now, Ordering::Release);
-                        true
-                    }
-            })
-        });
-    let Some(slot) = slot else {
-        OVERFLOW.fetch_add(1, Ordering::Relaxed);
+    let Some(slot) = record().and_then(|r| r.get(index)) else {
         return;
     };
+    // (the cell is the process's, so the slot is free or this process's: a free slot's other fields were cleared by `done` before it was freed; the
+    // first note claims it, and a note racing with it finds the pid there)
+    if slot
+        .pid
+        .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        slot.since.store(now, Ordering::Release);
+        CLAIMS.fetch_add(1, Ordering::Relaxed);
+        PEAK.fetch_max(
+            LIVE.fetch_add(1, Ordering::Relaxed).saturating_add(1),
+            Ordering::Relaxed,
+        );
+    }
     if stage as u64 >= Stage::Taken as u64 {
         let _ = slot
             .taken
@@ -100,14 +136,14 @@ pub(crate) fn note(pid: u64, stage: Stage) {
     }
 }
 
-/// Process `pid` is gone: its teardown has credited its job.
-pub(crate) fn done(pid: u64) {
-    for s in &RECORD {
-        if s.pid.load(Ordering::Acquire) == pid {
-            s.since.store(0, Ordering::Release);
-            s.taken.store(0, Ordering::Release);
-            s.stage.store(0, Ordering::Release);
-            s.pid.store(0, Ordering::Release);
+/// The process in cell `index` is gone: its teardown has credited its job (before the cell goes back to the pool, so the next holder finds a free slot).
+pub(crate) fn done(index: usize) {
+    if let Some(s) = record().and_then(|r| r.get(index)) {
+        s.since.store(0, Ordering::Release);
+        s.taken.store(0, Ordering::Release);
+        s.stage.store(0, Ordering::Release);
+        if s.pid.swap(0, Ordering::AcqRel) != 0 {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -118,7 +154,7 @@ pub(crate) fn done(pid: u64) {
 pub(crate) fn report(in_table: impl Fn(u64) -> bool) -> alloc::vec::Vec<alloc::string::String> {
     let now = crate::thread::ticks();
     let mut out = alloc::vec::Vec::new();
-    for s in &RECORD {
+    for s in record().into_iter().flat_map(|r| r.iter()) {
         let pid = s.pid.load(Ordering::Acquire);
         if pid == 0 {
             continue;
@@ -144,20 +180,21 @@ pub(crate) fn report(in_table: impl Fn(u64) -> bool) -> alloc::vec::Vec<alloc::s
             }
         ));
     }
-    let lost = OVERFLOW.load(Ordering::Relaxed);
-    if lost != 0 {
-        out.push(alloc::format!(
-            "leak: dying: {lost} notes found the record full"
-        ));
-    }
     out
 }
 
 /// How many processes are on their way out (for the line a failed leak check prints after its wait).
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests`)
 pub(crate) fn count() -> usize {
-    RECORD
-        .iter()
+    record()
+        .into_iter()
+        .flat_map(|r| r.iter())
         .filter(|s| s.pid.load(Ordering::Acquire) != 0)
         .count()
+}
+
+/// How many processes the leak report lists now (`debug_stat` 387: the suite reads it while a job of hundreds is torn down, to see that the record holds
+/// them all).
+pub(crate) fn listed() -> usize {
+    report(|_| true).len()
 }

@@ -106,7 +106,7 @@ impl Epoch for World {
 
 fn world() -> Arc<World> {
     Arc::new(World {
-        tab: Famtab::new(HARTS, 2, 4, 8),
+        tab: Famtab::new(HARTS, 2, 4, 8, kcore::vmofam::MIN_INDEX_BITS),
         domain: Domain::new(
             HARTS,
             Config {

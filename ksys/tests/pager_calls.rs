@@ -456,17 +456,24 @@ fn a_destroyed_pager_fails_every_wait_and_refuses_new_ones() {
     assert_eq!(w.waits(), 0);
 }
 
+/// How many pager requests (40 bytes each, and the overhead of the message's entries) the user end's queue holds at its default capacity (KLIM6: a capacity in
+/// cost bytes, not a count).
+fn requests_that_fit() -> u64 {
+    (abi::limits::CHANNEL_CAPACITY_DEFAULT / (abi::pager::REQUEST_BYTES + kcore::ipc::MSG_OVERHEAD))
+        as u64
+}
+
 #[test]
 fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending() {
     let mut w = world();
     let (vmo, _) = w.pager_vmo(1, 1024);
     // fill the channel: requests that do not fit stay pending, and the waiters stay registered
-    for t in 0..(abi::limits::MAX_QUEUED_MSGS as u64 + 5) {
+    for t in 0..(requests_that_fit() + 5) {
         w.begin(100 + t, vmo, t).unwrap();
     }
     assert!(w.any_unsent(), "the channel is full");
     let before = w.waits();
-    assert_eq!(before as u64, abi::limits::MAX_QUEUED_MSGS as u64 + 5);
+    assert_eq!(before as u64, requests_that_fit() + 5);
     // the pager reads some: a flush writes the rest
     let got = w.requests();
     assert!(!got.is_empty());
@@ -548,7 +555,7 @@ fn a_cancelled_wait_takes_its_request_and_a_supplied_page_is_not_waited_for() {
 fn an_unsent_request_passes_to_the_next_waiter_and_is_written_once() {
     let mut w = world();
     let (vmo, _) = w.pager_vmo(1, 1024);
-    let full = abi::limits::MAX_QUEUED_MSGS as u64;
+    let full = requests_that_fit();
     for t in 0..full {
         w.begin(200 + t, vmo, 1 + t).unwrap();
     }

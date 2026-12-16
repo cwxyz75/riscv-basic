@@ -96,6 +96,11 @@ pub enum FaultError {
     NeedPager(PagerNeed),
     /// The page is of a RESERVE VMO and has not been committed (`vmo_commit`): a program bug, not an exhausted machine (OD192 point 3). Ends the process.
     Uncommitted,
+    /// A fault on an uncommitted page of a grow-down mapping (`abi::map_flags::GROWSDOWN`) could not commit its batch: the VMO's job, or one above it, is at
+    /// its page limit (KLIM4, OD407 (4)). Final at once: no reclaim, no wait; the process ends with `arch::fault::STACK_OVERFLOW`.
+    StackQuota,
+    /// As `StackQuota`, for want of a frame (or of room for the commit's bookkeeping).
+    StackNoMemory,
     /// A walk over the VMO's mappings holds the access off for its length (T335 slice C): a **write** to a page the VMO does not own while a SNAPSHOT
     /// of it is under way (the fence: no copy is made until every mapper of the source has lost its write permission), or any access to the source of
     /// a `pager_supply` under way (its frames are leaving it). Nothing was changed: a user fault returns to the instruction (after a switch point),
@@ -172,6 +177,8 @@ pub struct FaultPlan {
     /// The page is mapped and allows the access, but the aging pass took its accessed flag away (T321, Svade): the access faulted so that the use is seen,
     /// and the fault sets the flag again (`fault_aged`) with nothing to fetch or map.
     aged: bool,
+    /// The region is a grow-down one (`Region::growsdown`): a page of its RESERVE VMO that is not committed is committed, a batch at a time, by the fault.
+    grows: bool,
 }
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
@@ -269,6 +276,8 @@ pub struct RegionInfo {
     pub vmo_page: u64,
     pub perms: Perms,
     pub max_perms: Perms,
+    /// The mapping grows down by the fault (`GROWSDOWN`, KLIM4).
+    pub grows: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1540,7 +1549,8 @@ struct SubtreeNext {
     best: Option<(usize, u64, u64)>,
 }
 
-/// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
+/// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`). An encoding
+/// figure, the low half of a VMO id that only the kernel sees (KLIM3: it stays; a family's VMOs are bounded by `MAX_FAMILY_DEPTH` and the job's quota).
 pub const FAMILY_MAX_VMOS: usize = 0xffff;
 const FAMILY_GEN_MAX: u32 = 0xffff;
 
@@ -3561,7 +3571,7 @@ impl Vmos {
     }
 
     /// A swap area takes VMO `id` as its window (T324): a reference on it, and it may not be shrunk while any area holds it. `false` when the VMO is gone.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most `AREAS_MAX` areas hold one VMO
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most `AREAS_MAX` (32) areas hold one VMO, and the count is a `u32`
     pub fn hold_swap_window(&mut self, id: u64) -> bool {
         if self.retain(id).is_err() {
             return false;
@@ -4522,6 +4532,32 @@ impl Vmos {
                 );
             }
         }
+    }
+
+    /// How many pages at the start of `from .. from + pages` of VMO `id` have nothing behind them: no entry (frame, hole or swap slot) in the VMO or in
+    /// any ancestor it inherits from (KLIM4: the part of a grow-down stack a `fork` need not copy, since the child's own stack grows down by the fault).
+    /// The cost is the leaves of the chain the walk passes, never the pages.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: from + pages was checked inside the VMO; `delta` is a sum of link offsets inside their VMOs
+    pub fn uncommitted_prefix(&self, id: u64, from: u64, pages: u64) -> u64 {
+        let end = from.saturating_add(pages);
+        let (mut node, mut delta, mut limit, mut first) = (id, 0u64, end, end);
+        for _ in 0..MAX_FAMILY_DEPTH + 1 {
+            let Some(v) = self.vmo(node) else {
+                return 0;
+            };
+            if let Some((p, _)) = v.committed.next_entry_at_or_after(from + delta) {
+                if p >= delta && p - delta < limit {
+                    first = first.min(p - delta);
+                }
+            }
+            let Some(l) = v.parent else {
+                break;
+            };
+            limit = limit.min(v.inherit.saturating_sub(delta));
+            delta += l.offset;
+            node = l.id;
+        }
+        first.saturating_sub(from)
     }
 
     /// The hidden node a SNAPSHOT of `offset .. offset + pages` of `source` can hang its child under without making a new one: the source's
@@ -6263,9 +6299,38 @@ impl Vmos {
         first: u64,
         pages: u64,
     ) -> Result<(), VmoError> {
+        self.commit_batch(mm, jobs, id, (first, pages), false)
+    }
+
+    /// `commit` for a grow-down stack's batch (KLIM4): a page out on swap is committed and charged already, and is left alone, where `vmo_commit` of it posts the
+    /// need for the page (`NeedPager`, SYSCALLS "A page out on swap"): a batch that asked the pager for a page would end the process.
+    pub fn commit_growth<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        pages: u64,
+    ) -> Result<(), VmoError> {
+        self.commit_batch(mm, jobs, id, (first, pages), true)
+    }
+
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
+    // INVARIANT: as `commit`
+    fn commit_batch<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (first, pages): (u64, u64),
+        skip_swapped: bool,
+    ) -> Result<(), VmoError> {
         let (end, mut done, paid) = self.commit_plan(mm, jobs, id, first, pages)?;
         for page in first..end {
-            if self.vmo(id).is_some_and(|v| v.committed.contains(page)) {
+            if self.vmo(id).is_some_and(|v| {
+                v.committed.contains(page)
+                    || (skip_swapped && matches!(v.committed.entry(page), Entry::Swap(_)))
+            }) {
                 continue;
             }
             // (an inherited frame no other node sees is taken over, as a touch does: the hidden node must not keep a frame nobody sees, or a page
@@ -7498,8 +7563,27 @@ struct Region {
     /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (RETRY).
     /// The replacement's token (`AddressSpace::replace_begin_in`), 0 when none: a replacement swaps or puts back only the regions it marked.
     replacing: u32,
-    /// The region maps a LARGE VMO (T318): its protect, unmap and replace cut only at block boundaries, and it does not merge across one that is not.
-    large: bool,
+    /// What kind of mapping this is (`Shape`): a LARGE VMO's (T318), a grow-down one (KLIM4). In a byte of its own so that the record stays 56 bytes.
+    shape: Shape,
+}
+
+/// The two kinds of mapping a `Region` may be besides the plain one, in a byte (so that a region stays 56 bytes):
+/// * LARGE (T318): the region maps a LARGE VMO; its protect, unmap and replace cut only at block boundaries, and it does not merge across one that is not.
+/// * GROWS (KLIM4, `abi::map_flags::GROWSDOWN`): its VMO is a RESERVE one, and a fault on a page of it that is not committed commits the `STACK_GROW_PAGES`
+///   pages that hold it instead of ending the process. A split gives both halves the flag; a merge needs both to agree (the shapes are equal).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape(u8);
+
+impl Shape {
+    fn new(large: bool, grows: bool) -> Shape {
+        Shape(u8::from(large) | u8::from(grows) << 1)
+    }
+    fn large(self) -> bool {
+        self.0 & 1 != 0
+    }
+    fn grows(self) -> bool {
+        self.0 & 2 != 0
+    }
 }
 
 /// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`). The cell's side
@@ -7541,7 +7625,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Translations a copy-on-write fault replaced since the last `take_replaced` (MM8): other harts may still cache the old, read-only ones.
     replaced: u64,
     /// Most regions this space may hold: the job's quota as the caller last set it (`set_region_limit`), never above `MAX_REGIONS` (PL8).
-    region_limit: u16,
+    region_limit: u32,
     /// The id the VMOs' lists of mappings know this space by (T207 ML1): unique among spaces, never reused (a counter), so a walker that has gone
     /// past one owner cannot meet it again.
     owner: u64,
@@ -7556,7 +7640,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     meter: Option<JobId>,
     /// The region records charged so far (at least `regions.len()`): a call that can make regions first `reserve_regions`, and `settle_regions` gives
     /// back what it did not use.
-    region_paid: u16,
+    region_paid: u32,
     /// Counts the times `release_tables` freed a table: a large mapping that builds its tables in slices with the lock let go between them (`ksys::tables_step`)
     /// finds out that some may be gone again.
     prune_gen: u32,
@@ -7615,7 +7699,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
-            region_limit: abi::limits::MAX_REGIONS as u16,
+            region_limit: abi::limits::MAX_REGIONS as u32,
             owner: NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             tables,
             meter: None,
@@ -7675,7 +7759,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
-            region_limit: abi::limits::MAX_REGIONS as u16,
+            region_limit: abi::limits::MAX_REGIONS as u32,
             owner,
             tables,
             meter: None,
@@ -7744,9 +7828,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Set the most regions this space may hold (the job's quota: `Jobs::region_limit`); the hard backstop `MAX_REGIONS` caps it. A space already over it keeps its
     /// regions and can add none.
     pub fn set_region_limit(&mut self, limit: u64) {
-        self.region_limit = u16::try_from(limit)
-            .unwrap_or(u16::MAX)
-            .min(abi::limits::MAX_REGIONS as u16);
+        self.region_limit = u32::try_from(limit)
+            .unwrap_or(u32::MAX)
+            .min(abi::limits::MAX_REGIONS as u32);
     }
 
     /// The changes made to the space's translations since the last call, and forget them: the caller flushes them (`unmapbatch`) on every hart that
@@ -7855,7 +7939,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying: false,
                 fam: vmos.family_key(),
                 replacing: 0,
-                large: vmos.is_large(vmo),
+                shape: Shape::new(vmos.is_large(vmo), false),
             },
         );
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
@@ -7866,6 +7950,19 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.meter,
         );
         Ok(())
+    }
+
+    /// Make the region at `start` a grow-down one (`abi::map_flags::GROWSDOWN`, KLIM4): a fault on an uncommitted page of its VMO commits a batch instead of
+    /// ending the process. `false` when no region starts there, or its VMO is not a RESERVE one (nothing is changed). Called with the space's lock held, right
+    /// after the region was made and before any merge, so no fault sees it half made.
+    pub fn set_growsdown(&mut self, vmos: &Vmos, start: u64) -> bool {
+        match self.regions.get_mut(&start) {
+            Some(r) if vmos.is_reserve(r.vmo) => {
+                r.shape = Shape::new(r.shape.large(), true);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The checks of `map_region_max` that need no region: the range (its end), the permissions, and the window onto the VMO. A frame of its own
@@ -8008,6 +8105,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             vmo_page: r.vmo_page,
             perms: r.perms.get(),
             max_perms: r.max_perms.get(),
+            grows: r.shape.grows(),
         }
     }
 
@@ -8035,7 +8133,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Does the region that starts at `start` map a LARGE VMO (`process_map_info`'s LARGE flag)? Not in `RegionInfo`: a record of the region is copied through
     /// several calls' frames (KT13), and the flag is read once.
     pub fn region_is_large(&self, start: u64) -> bool {
-        self.regions.get(&start).is_some_and(|r| r.large)
+        self.regions.get(&start).is_some_and(|r| r.shape.large())
     }
 
     /// Does any region overlap `[lo, hi)`?
@@ -8211,7 +8309,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     RegionError::TooMany
                 }
             })?;
-        self.region_paid = u16::try_from(want).unwrap_or(u16::MAX);
+        self.region_paid = u32::try_from(want).unwrap_or(u32::MAX);
         Ok(())
     }
 
@@ -8220,7 +8318,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let Some(job) = self.meter else {
             return;
         };
-        let have = u16::try_from(self.regions.len()).unwrap_or(u16::MAX);
+        let have = u32::try_from(self.regions.len()).unwrap_or(u32::MAX);
         if self.region_paid > have {
             // (the room the map's vectors kept for the regions that went goes with their records, T254)
             self.regions.trim();
@@ -8327,10 +8425,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let (lower_gen, upper_gen) = (self.next_gen, self.next_gen.saturating_add(1));
         self.next_gen = self.next_gen.saturating_add(2);
         let mut koid = 0;
+        let mut growsdown = false;
         if let Some(low) = self.regions.get_mut(&start) {
             low.pages = lower_pages;
             low.gen = lower_gen;
             koid = low.koid; // (the upper half maps the same VMO object)
+            growsdown = low.shape.grows(); // (and grows as the lower half does)
         }
         self.regions.insert_reserved(
             va,
@@ -8345,7 +8445,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying,
                 fam: vmos.family_key(),
                 replacing: 0,
-                large: vmos.is_large(vmo),
+                shape: Shape::new(vmos.is_large(vmo), growsdown),
             },
         );
         vmos.maps_set_pages(vmo, (self.owner, start), lower_pages);
@@ -8460,7 +8560,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         [start, end]
             .into_iter()
             .all(|cut| match self.regions.range(..=cut).next_back() {
-                Some((&s, r)) if r.large && s < cut && cut < s + r.pages * PAGE_SIZE => {
+                Some((&s, r)) if r.shape.large() && s < cut && cut < s + r.pages * PAGE_SIZE => {
                     (r.vmo_page + (cut - s) / PAGE_SIZE).is_multiple_of(BLOCK_PAGES)
                 }
                 _ => true,
@@ -9009,9 +9109,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     && x.koid == y.koid
                     && x.vmo_page + x.pages == y.vmo_page
                     // (T318: a block that lay across the boundary would be mapped by a leaf where its two halves were mapped by pages)
-                    && (!x.large || y.vmo_page.is_multiple_of(BLOCK_PAGES))
+                    && (!x.shape.large() || y.vmo_page.is_multiple_of(BLOCK_PAGES))
                     && x.perms == y.perms
                     && x.max_perms == y.max_perms
+                    && x.shape == y.shape
             }
             _ => false,
         }
@@ -9603,7 +9704,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying: false,
                 fam,
                 replacing: 0,
-                large,
+                shape: Shape::new(large, false),
             },
         );
         self.next_gen = self.next_gen.saturating_add(1);
@@ -9808,7 +9909,16 @@ impl<F: PageTableFormat> AddressSpace<F> {
         plan: &FaultPlan,
     ) -> Result<(Pfn, bool, u64), FaultError> {
         let (fetch_vmo, fetch_page) = plan.vmo_page();
-        let (pfn, own) = vmos.page_for(mm, jobs, fetch_vmo, fetch_page, plan.write, true, false)?;
+        let found = vmos.page_for(mm, jobs, fetch_vmo, fetch_page, plan.write, true, false);
+        let (pfn, own) = match found {
+            // (KLIM4, OD407 (4)) a page of a grow-down mapping that was never committed: the batch that holds it is committed here, in this section (the family's
+            // lock, the ledger and the frames, as `vmo_commit` takes them), and the page found again; a refusal is final
+            Err(FaultError::Uncommitted) if plan.grows => {
+                Self::grow_stack(mm, vmos, jobs, plan)?;
+                vmos.page_for(mm, jobs, fetch_vmo, fetch_page, plan.write, true, false)?
+            }
+            other => other?,
+        };
         // (T321: a page a fault used is a page the reclaim sweep leaves its second chance)
         vmos.touch(fetch_vmo, fetch_page);
         // a write to a page that is mapped read-only (the VMO now owns its own copy, or the source's mappings were write-protected
@@ -9825,6 +9935,35 @@ impl<F: PageTableFormat> AddressSpace<F> {
             vmos.note_replaced();
         }
         Ok((pfn, own, replaced))
+    }
+
+    /// The commit of a grow-down mapping's batch (KLIM4): the `STACK_GROW_PAGES` pages of the VMO that hold the faulting page, aligned down to that many
+    /// pages, clipped to the region, committed and charged to the VMO's job by the same code as `vmo_commit` (all or nothing). **Final at once**
+    /// (CONCURRENCY rule 4): a refusal is `StackQuota` or `StackNoMemory`, with no reclaim and no wait; the caller ends the process. The work is at most
+    /// `STACK_GROW_PAGES` frames zeroed (the bound of 16 faults). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the plan's page is below the region's pages, and the region lies inside its VMO
+    #[inline(never)]
+    fn grow_stack<M: PhysMem>(
+        mm: &mut Mm<M>,
+        vmos: &mut Vmos,
+        jobs: &mut dyn JobsAt,
+        plan: &FaultPlan,
+    ) -> Result<(), FaultError> {
+        let grow = abi::user::STACK_GROW_PAGES;
+        let (lo, hi) = (plan.vmo_page, plan.vmo_page + plan.pages);
+        let aligned = (plan.vmo_page + plan.page) / grow * grow;
+        let first = aligned.max(lo);
+        let end = (aligned + grow).min(hi);
+        let mark = jobs.growth_begin();
+        let r = vmos.commit_growth(mm, jobs, plan.vmo, first, end - first);
+        jobs.growth_end(mark);
+        match r {
+            Ok(()) => Ok(()),
+            Err(VmoError::Quota) => Err(FaultError::StackQuota),
+            // (a walk over the VMO's mappings holds it off: the fault's own wait for the walk, nothing was changed)
+            Err(VmoError::Busy) => Err(FaultError::Fenced),
+            Err(_) => Err(FaultError::StackNoMemory),
+        }
     }
 
     /// What the page table shows at `page_va` for an `access` (a frame of its own: KT13).
@@ -9907,6 +10046,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             write: access == Access::Write,
             cow,
             aged,
+            grows: region.shape.grows(),
         }))
     }
 
@@ -9982,7 +10122,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     #[inline(never)]
     fn block_slot_at(&self, start: u64, page_va: u64) -> bool {
         self.regions.get(&start).is_some_and(|region| {
-            region.large
+            region.shape.large()
                 && LargeGeo::new(start, region.pages, region.vmo_page)
                     .slot(page_va & !(BLOCK_BYTES - 1))
         })

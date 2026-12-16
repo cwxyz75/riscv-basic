@@ -31,11 +31,54 @@ fn view<'a>(
     View::new(reg.shared(), &reg.timers, ans)
 }
 
+/// A channel whose two ends have had a message each, by the full path, and read back: the maps of an end hold no block until its first message (KLIM15), and a
+/// hot write that finds none answers `Full(QueueRoom)` (the first test below), so the tests of the hot calls begin with the floors made.
+fn floored_pair(
+    reg: &mut kcore::ipc::KOwned,
+    t: &mut HandleTable,
+    jobs: &mut Jobs,
+) -> (Handle, Handle) {
+    let (a, b) = channel_create_in(&mut reg.cx(), t, &mut Quota::uncharged(jobs)).unwrap();
+    for (from, to) in [(a, b), (b, a)] {
+        channel_write_in(&mut reg.cx(), t, from, &[0], &[], jobs).unwrap();
+        channel_read_in(&mut reg.cx(), t, to, 8, 0, jobs).unwrap();
+    }
+    (a, b)
+}
+
+/// KLIM15: the first message of an end is not a hot write's (the maps hold no block, and a hot write never allocates under a lock): it answers `Full(QueueRoom)`
+/// with nothing changed, the full path makes the floor and queues the message, and the next writes are hot.
 #[test]
-fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
+fn the_first_message_of_an_end_is_the_full_paths_and_the_next_are_hot() {
     let (mut reg, mut t, mut jobs) = world();
     let (a, b) =
         channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        assert_eq!(
+            hot::channel_write(&mut v, &mut t, a, b"one".to_vec(), &[], &mut jobs, None),
+            Err(HotError::Full(Full::QueueRoom))
+        );
+    }
+    assert_eq!(reg.cx().meter(), 0, "the refused write charged nothing");
+    channel_write_in(&mut reg.cx(), &mut t, a, b"one", &[], &mut jobs).unwrap();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, a, b"two".to_vec(), &[], &mut jobs, None).unwrap();
+    }
+    for want in [&b"one"[..], b"two"] {
+        let got = channel_read_in(&mut reg.cx(), &mut t, b, 8, 0, &mut jobs).unwrap();
+        assert_eq!(got.data, want);
+    }
+    reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
+}
+
+#[test]
+fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
+    let (mut reg, mut t, mut jobs) = world();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     let ev_obj = t.get(ev).unwrap().obj;
     let mut ans = Answer::new();
@@ -104,13 +147,13 @@ fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
     assert_eq!(t.get(got.handles[0]).unwrap().obj, ev_obj);
     assert!(ans.is_empty(), "nothing was left for the full path");
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 #[test]
 fn a_hot_read_takes_the_oldest_and_commits_once() {
     let (mut reg, mut t, mut jobs) = world();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let mut ans = Answer::new();
     let mut v = view(&reg.reg, &mut ans);
     for m in [&b"one"[..], b"two"] {
@@ -162,8 +205,7 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
 #[test]
 fn a_queue_at_its_capacity_answers_full_and_the_full_path_grows_it() {
     let (mut reg, mut t, mut jobs) = world();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     let mut ans = Answer::new();
     let mut n = 0u8;
@@ -195,6 +237,7 @@ fn a_queue_at_its_capacity_answers_full_and_the_full_path_grows_it() {
         assert_eq!(got.data, [k]);
     }
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 #[test]
@@ -264,6 +307,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     assert_eq!(keys(&rest), [3]);
     assert_eq!(reg.cx().meter(), 0);
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 #[test]
@@ -326,8 +370,7 @@ fn a_call_whose_reply_another_read_holds_waits_and_the_holders_abort_wakes_it() 
     let (mut reg, mut t, mut jobs) = world();
     reg.cx().obs_enable().unwrap();
     reg.cx().obs_admit(CALLER).unwrap();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let txid = 0x8000_0001u32;
     // the call waits for its reply on its end `a`; the server's reply arrives and wakes it (the entry counts it)
     assert!(
@@ -380,6 +423,7 @@ fn a_call_whose_reply_another_read_holds_waits_and_the_holders_abort_wakes_it() 
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
     }
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, review M5: while another read holds the only message of an end whose peer is closed, a read is told SHOULD_WAIT, not PEER_CLOSED (the
@@ -389,8 +433,7 @@ fn a_call_whose_reply_another_read_holds_waits_and_the_holders_abort_wakes_it() 
 fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
     let (mut reg, mut t, mut jobs) = world();
     reg.cx().obs_enable().unwrap();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
@@ -426,6 +469,7 @@ fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
         Some(ReadError::Status(Status::PeerClosed))
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// What a one-section read of `end` (a buffer of four handles) takes, with the reader's table `t`.
@@ -455,8 +499,7 @@ fn once_read(
 fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
     let (mut reg, mut t, mut jobs) = world();
     reg.cx().obs_enable().unwrap();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     let ev_obj = t.get(ev).unwrap().obj;
     let mut ans = Answer::new();
@@ -495,6 +538,7 @@ fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
     );
     assert!(ans.is_empty(), "nothing was left for the full path");
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// IPF1 (review L1): a reader turned away for a lent message is told of the end of the stream when that read succeeds: an EDGE binding of
@@ -503,8 +547,7 @@ fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
 fn a_reader_turned_away_is_told_the_stream_ended_when_the_copy_succeeds() {
     let (mut reg, mut t, mut jobs) = world();
     reg.cx().obs_enable().unwrap();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let port = port_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     port_bind_flags_in(
         &mut reg.cx(),
@@ -556,8 +599,7 @@ fn a_reader_turned_away_is_told_the_stream_ended_when_the_copy_succeeds() {
 #[test]
 fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
     let (mut reg, mut t, mut jobs) = world();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let mut ans = Answer::new();
     channel_write_in(&mut reg.cx(), &mut t, a, &[0], &[], &mut jobs).unwrap();
     let mut n = 1u8;
@@ -597,8 +639,7 @@ fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
 #[test]
 fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
     let (mut reg, mut t, mut jobs) = world();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     let live = reg.cx().live();
     let mut ans = Answer::new();
@@ -621,6 +662,7 @@ fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
     assert_eq!(reg.cx().live(), live - 2, "the end and the event went");
     assert_eq!(reg.cx().meter(), 0);
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// A poll (`hot::port_poll`) of `port` whose copy runs `during` on the registry (another thread's calls while the poll copies with no lock held) and
@@ -699,6 +741,7 @@ fn a_poll_put_back_skips_a_binding_unbound_during_its_copy() {
             .is_empty()
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, re-review B4: an EDGE binding the poll reported (its pending edge taken) is unbound while the poll copies and bound again **with the same
@@ -748,6 +791,7 @@ fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy
         1
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, review M2: a level binding whose object's signals dropped while the poll copied is not put back on the ready list for them.
@@ -778,6 +822,7 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
         1
     );
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3 (review test gap): `hot::channel_call` queues the request and registers the call's wait on the caller's own end **in one take** of the
@@ -790,8 +835,7 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
     reg.cx().obs_enable().unwrap();
     reg.cx().obs_admit(CALLER).unwrap();
     let rec = reg.cx().obs_rec_of(CALLER).unwrap();
-    let (a, b) =
-        channel_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
     let txid = 0x8000_0002u32;
     let mut ans = Answer::new();
     // (the call's entry in its end's map needs room, made by the full path's first call on the end: the registry's own view)
@@ -850,6 +894,7 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
     }
     reg.cx().obs_audit().unwrap();
+    audit_bound_index(&reg.reg).unwrap();
 }
 
 /// OSP4 part 3, review M1 (re-review B2: the kernel's branch, `user::hot::call_wait_reply`, decides by `hot::reply_step`): a read that finds nothing

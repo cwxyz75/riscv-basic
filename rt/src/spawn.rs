@@ -8,14 +8,49 @@ use crate::sys;
 use abi::rights::{ProcessRights, Rights};
 use abi::user::STACK_TOP;
 use alloc::vec::Vec;
-use kcore::elf;
+use kcore::elf::{self, Source};
 
-/// Largest image, segments and total mapped memory a spawn accepts (S4-SPEC section 6).
-pub const MAX_IMAGE: usize = 4 * 1024 * 1024;
-pub const MAX_SEGMENTS: usize = 16;
-pub const MAX_MAPPED: u64 = 16 * 1024 * 1024;
-/// The stack every spawned process gets: 256 KiB below `STACK_TOP`, committed lazily.
-pub const STACK_PAGES: u64 = 64;
+/// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
+/// what it can hold). The VMO handle is the caller's; it is only read.
+pub struct VmoSource {
+    vmo: u64,
+    base: u64,
+    len: u64,
+}
+
+impl VmoSource {
+    /// The `len` bytes of `vmo` from `offset`; `None` if they are not inside the VMO (or the VMO cannot be asked its size).
+    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource> {
+        let size = sys::vmo_size(vmo);
+        if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
+            return None;
+        }
+        Some(VmoSource {
+            vmo,
+            base: offset,
+            len,
+        })
+    }
+}
+
+impl Source for VmoSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(buf.len() as u64) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        buf.is_empty()
+            || sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
+    }
+}
+
+/// The bytes a copy of an image's segment from its source to the segment's VMO moves at a time (KLIM4).
+const COPY_PIECE: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnError {
@@ -49,8 +84,13 @@ fn running_abi() -> Option<(u32, u32)> {
 /// this tree's rules and is refused (AC1b). The check every path that makes a process from an ELF makes: [`spawn_in_exact`] before it creates anything,
 /// and [`map_image`] for a caller that builds the process itself.
 pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {
+    check_abi_src(image)
+}
+
+/// [`check_abi`] of an image a [`Source`] holds (the note is walked in place, a piece at a time).
+pub fn check_abi_src<S: Source + ?Sized>(image: &S) -> Result<(), SpawnError> {
     match running_abi() {
-        Some(running) if elf::abi_fits(image, running) => Ok(()),
+        Some(running) if elf::abi_fits_source(image, running) => Ok(()),
         _ => Err(SpawnError::AbiMismatch),
     }
 }
@@ -134,32 +174,72 @@ pub fn spawn_in_exact(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
+    spawn_src_exact(image, startup, handles, job)
+}
+
+/// Create a process from the ELF image in `len` bytes of `vmo` from `offset`, streamed segment by segment from the VMO (KLIM4): `spawn` for an image that is
+/// not in memory. The image has no size of its own: the job's quota refuses what it cannot hold, where the segment's memory is made. A VMO that does not hold
+/// the extent is `BadElf`. The handles are consumed as `spawn` consumes them.
+pub fn spawn_from_vmo(
+    vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &[u8],
+    handles: &[u64],
+) -> Result<u64, SpawnError> {
+    spawn_from_vmo_in(vmo, offset, len, startup, handles, 0)
+}
+
+/// [`spawn_from_vmo`] charged to `job` (a job handle with MANAGE; 0: the caller's own), as [`spawn_in`].
+pub fn spawn_from_vmo_in(
+    vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<u64, SpawnError> {
+    let (bytes, hs) = with_debug(startup, handles);
+    spawn_from_vmo_exact(vmo, offset, len, &bytes, &hs, job)
+}
+
+/// [`spawn_from_vmo_in`] with exactly the startup message and handles given, as [`spawn_in_exact`].
+pub fn spawn_from_vmo_exact(
+    vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<u64, SpawnError> {
+    let Some(src) = VmoSource::new(vmo, offset, len) else {
+        for &h in handles {
+            sys::handle_close(h);
+        }
+        return Err(SpawnError::BadElf);
+    };
+    spawn_src_exact(&src, startup, handles, job)
+}
+
+/// `spawn_in_exact` for an image a [`Source`] holds.
+fn spawn_src_exact<S: Source + ?Sized>(
+    image: &S,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<u64, SpawnError> {
     let early = |handles: &[u64], e: SpawnError| {
         for &h in handles {
             sys::handle_close(h);
         }
         Err(e)
     };
-    if image.len() > MAX_IMAGE {
-        return early(handles, SpawnError::TooBig);
-    }
-    let Ok(parsed) = elf::parse(image) else {
+    let Ok(parsed) = elf::parse_source(image) else {
         return early(handles, SpawnError::BadElf);
     };
     // (AC1b: before any process, VMO or mapping is made, so a refusal leaves nothing behind)
-    if let Err(e) = check_abi(image) {
+    if let Err(e) = check_abi_src(image) {
         return early(handles, e);
-    }
-    if parsed.segments.len() > MAX_SEGMENTS {
-        return early(handles, SpawnError::BadElf);
-    }
-    let mut total = STACK_PAGES * 4096;
-    for seg in &parsed.segments {
-        let (first, end) = seg.pages();
-        total += (end - first) * 4096;
-    }
-    if total > MAX_MAPPED {
-        return early(handles, SpawnError::TooBig);
     }
     let p = sys::process_create_in(job);
     if p.status != 0 {
@@ -218,7 +298,20 @@ pub fn map_image(
     image: &[u8],
     job: u64,
 ) -> Result<(u64, u64), SpawnError> {
-    check_abi(image)?;
+    map_image_src(proc, parsed, image, job)
+}
+
+/// [`map_image`] for an image a [`Source`] holds (a [`VmoSource`], or a slice): each segment's file bytes are copied from the source to the segment's VMO through
+/// one buffer of 32 KiB (KLIM4), so nothing the size of the image is held in the spawner's heap. A static-PIE's relocations are applied **in place** in the
+/// segment's VMO, which is mapped read-write into the spawner for the length of that and unmapped.
+pub fn map_image_src<S: Source + ?Sized>(
+    proc: u64,
+    parsed: &elf::Image,
+    image: &S,
+    job: u64,
+) -> Result<(u64, u64), SpawnError> {
+    use abi::user::{STACK_COMMIT_INITIAL, STACK_RESERVE_PAGES};
+    check_abi_src(image)?;
     // HD2: a static-PIE's base is where the kernel put a reservation of its span (made and given back at once: the child has not run, nothing else
     // maps into it); its stack is placed the same way, a guard page below and above. An `ET_EXEC` image and stack are where they were linked.
     let mut base = 0u64;
@@ -228,17 +321,24 @@ pub fn map_image(
         let Ok(b) = reserve(proc, parsed.span, job) else {
             return Err(SpawnError::TooBig);
         };
-        let st = reserve(proc, (STACK_PAGES + 2) * 4096, job);
+        let st = reserve(proc, (STACK_RESERVE_PAGES + 2) * 4096, job);
         let given = sys::process_unmap_range(proc, b, parsed.span).status;
         let Ok(st) = st else {
             return Err(SpawnError::TooBig);
         };
-        if given != 0 || sys::process_unmap_range(proc, st, (STACK_PAGES + 2) * 4096).status != 0 {
+        if given != 0
+            || sys::process_unmap_range(proc, st, (STACK_RESERVE_PAGES + 2) * 4096).status != 0
+        {
             return Err(SpawnError::TooBig);
         }
         base = b;
-        stack_top = st + 4096 + STACK_PAGES * 4096;
+        stack_top = st + 4096 + STACK_RESERVE_PAGES * 4096;
     }
+    let mut piece: Vec<u8> = Vec::new();
+    if piece.try_reserve_exact(COPY_PIECE).is_err() {
+        return Err(SpawnError::TooBig);
+    }
+    piece.resize(COPY_PIECE, 0);
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
         let (first, end) = (first + base / 4096, end + base / 4096);
@@ -249,33 +349,15 @@ pub fn map_image(
         }
         let vmo = v.a1 as u64;
         let lead = seg.vaddr % 4096;
-        let Some(bytes) = image.get(seg.offset as usize..(seg.offset + seg.filesz) as usize) else {
+        if let Err(e) = copy_segment(image, seg, vmo, lead, &mut piece) {
             sys::handle_close(vmo);
-            return Err(SpawnError::BadElf);
-        };
-        let relocated;
-        let bytes = if parsed.pie && !parsed.relocs.is_empty() {
-            let mut copy = Vec::new();
-            if copy.try_reserve_exact(bytes.len()).is_err() {
+            return Err(e);
+        }
+        if parsed.pie && parsed.relocs_in(seg) {
+            if let Err(e) = relocate_in_place(parsed, seg, vmo, (pages, lead), base) {
                 sys::handle_close(vmo);
-                return Err(SpawnError::TooBig);
+                return Err(e);
             }
-            copy.extend_from_slice(bytes);
-            parsed.relocate(seg, &mut copy, base);
-            relocated = copy;
-            &relocated[..]
-        } else {
-            bytes
-        };
-        let mut done = 0usize;
-        while done < bytes.len() {
-            let n = (bytes.len() - done).min(32 * 1024);
-            let w = sys::vmo_write(vmo, lead + done as u64, bytes[done..].as_ptr(), n);
-            if w.status != 0 {
-                sys::handle_close(vmo);
-                return Err(sys_err(w.status));
-            }
-            done += n;
         }
         let mut flags = PF_R;
         if seg.perms.write {
@@ -290,18 +372,28 @@ pub fn map_image(
             return Err(sys_err(m.status));
         }
     }
-    let s = sys::vmo_create_in(STACK_PAGES, job);
+    // (KLIM4, OD407 (4): the main stack is a RESERVE VMO of 8 MiB, its top 64 pages committed now and the rest by the faults that grow it down)
+    let s = sys::vmo_create_flags(STACK_RESERVE_PAGES, job, abi::vmo_flags::RESERVE);
     if s.status != 0 {
         return Err(sys_err(s.status));
     }
     let stack = s.a1 as u64;
+    let c = sys::vmo_commit(
+        stack,
+        (STACK_RESERVE_PAGES - STACK_COMMIT_INITIAL) * 4096,
+        STACK_COMMIT_INITIAL * 4096,
+    );
+    if c.status != 0 {
+        sys::handle_close(stack);
+        return Err(sys_err(c.status));
+    }
     let m = sys::process_map(
         proc,
         stack,
-        stack_top - STACK_PAGES * 4096,
+        stack_top - STACK_RESERVE_PAGES * 4096,
         0,
-        STACK_PAGES * 4096,
-        PF_R | PF_W,
+        STACK_RESERVE_PAGES * 4096,
+        PF_R | PF_W | abi::map_flags::GROWSDOWN,
     );
     sys::handle_close(stack);
     if m.status != 0 {
@@ -310,16 +402,75 @@ pub fn map_image(
     Ok((base + parsed.entry, stack_top))
 }
 
-fn build_and_start(
+/// The `seg.filesz` file bytes of `seg` from the source into `vmo` at `lead`, through `piece`.
+fn copy_segment<S: Source + ?Sized>(
+    image: &S,
+    seg: &elf::Segment,
+    vmo: u64,
+    lead: u64,
+    piece: &mut [u8],
+) -> Result<(), SpawnError> {
+    let mut done = 0u64;
+    while done < seg.filesz {
+        let n = (seg.filesz - done).min(piece.len() as u64) as usize;
+        let Some(buf) = piece.get_mut(..n) else {
+            return Err(SpawnError::BadElf);
+        };
+        if !image.read(seg.offset + done, buf) {
+            return Err(SpawnError::BadElf);
+        }
+        let w = sys::vmo_write(vmo, lead + done, buf.as_ptr(), n);
+        if w.status != 0 {
+            return Err(sys_err(w.status));
+        }
+        done += n as u64;
+    }
+    Ok(())
+}
+
+/// A static-PIE segment's relocations applied in place (KLIM4): `vmo` (`pages` pages, the segment's bytes at `lead`) is mapped read-write into the caller, the
+/// relocations of the segment are written into it, and it is unmapped again. The work is the segment's relocations (`Image::relocate` finds them by search).
+fn relocate_in_place(
+    parsed: &elf::Image,
+    seg: &elf::Segment,
+    vmo: u64,
+    (pages, lead): (u64, u64),
+    base: u64,
+) -> Result<(), SpawnError> {
+    let me = sys::process_self();
+    if me.status != 0 {
+        return Err(sys_err(me.status));
+    }
+    let me = me.a1 as u64;
+    let m = sys::process_map_anywhere(me, vmo, 0, pages * 4096, PF_R | PF_W);
+    if m.status != 0 {
+        sys::handle_close(me);
+        return Err(sys_err(m.status));
+    }
+    let at = m.a1 as u64;
+    // SAFETY: `[at, at + pages * 4096)` was just mapped read-write into this process from `vmo`, which holds the segment's `filesz` bytes from `lead`
+    // (`parse` checked `lead + filesz` inside the segment's pages); nothing else maps the VMO, which no handle but ours names, until it is unmapped below.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut((at + lead) as *mut u8, seg.filesz as usize) };
+    parsed.relocate(seg, bytes, base);
+    let gone = sys::process_unmap_range(me, at, pages * 4096).status;
+    sys::handle_close(me);
+    if gone != 0 {
+        return Err(sys_err(gone));
+    }
+    Ok(())
+}
+
+fn build_and_start<S: Source + ?Sized>(
     proc: u64,
     parsed: &elf::Image,
-    image: &[u8],
+    image: &S,
     startup: &[u8],
     handles: &[u64],
     job: u64,
     moved: &mut bool,
 ) -> Result<(), SpawnError> {
-    let (entry, stack_top) = map_image(proc, parsed, image, job)?;
+    let (entry, stack_top) = map_image_src(proc, parsed, image, job)?;
     let c = sys::channel_create();
     if c.status != 0 {
         return Err(sys_err(c.status));
@@ -366,24 +517,86 @@ fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, ()> {
     Ok(m.a1 as u64)
 }
 
-/// Read `len` bytes at `offset` from a VMO into memory (for an image). `None` if the extent is
-/// outside the VMO or too large.
-pub fn read_image(vmo: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
-    if len == 0 || len > MAX_IMAGE as u64 {
+/// Where a program's image is: `len` bytes of `vmo` from `offset` (an entry of the boot image, say). Spawning from it streams the image from the VMO
+/// (KLIM4): a service keeps the extent, and no copy of the image, for as long as it may start the program again. The VMO handle is the holder's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRef {
+    pub vmo: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl ImageRef {
+    /// [`spawn_from_vmo`] of this image.
+    pub fn spawn(&self, startup: &[u8], handles: &[u64]) -> Result<u64, SpawnError> {
+        spawn_from_vmo(self.vmo, self.offset, self.len, startup, handles)
+    }
+
+    /// [`spawn_from_vmo_in`] of this image.
+    pub fn spawn_in(&self, startup: &[u8], handles: &[u64], job: u64) -> Result<u64, SpawnError> {
+        spawn_from_vmo_in(self.vmo, self.offset, self.len, startup, handles, job)
+    }
+
+    /// [`spawn_from_vmo_exact`] of this image.
+    pub fn spawn_exact(
+        &self,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+    ) -> Result<u64, SpawnError> {
+        spawn_from_vmo_exact(self.vmo, self.offset, self.len, startup, handles, job)
+    }
+
+    /// The whole extent in memory: for a file of data (a table, a manifest) that a service must read whole, never for a program.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        read_bytes(self.vmo, self.offset, self.len)
+    }
+}
+
+/// The boot image's entry `name`, from the VMO `bi` that holds the image: the table is read (its first 128 KiB, or the whole image if it is smaller) and
+/// parsed, and the entry's extent is returned; nothing of the entry itself is read.
+pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
+    let entries = boot_entries(bi)?;
+    let e = entries.iter().find(|e| e.name == name)?;
+    Some(ImageRef {
+        vmo: bi,
+        offset: u64::from(e.offset),
+        len: u64::from(e.size),
+    })
+}
+
+/// The table of the boot image in the VMO `bi`: a prefix of 64 KiB is read and parsed, and the prefix doubles while the table does not fit in it (the image has
+/// no cap on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
+pub fn boot_entries(bi: u64) -> Option<Vec<proto::bootimg::Entry>> {
+    let total = sys::vmo_size(bi).a1 as u64;
+    let mut take = total.min(64 * 1024);
+    loop {
+        let prefix = read_bytes(bi, 0, take)?;
+        match proto::bootimg::parse_prefix(&prefix, total as usize) {
+            Ok(entries) => return Some(entries),
+            Err(proto::bootimg::BootImageError::Truncated) if take < total => {
+                take = take.saturating_mul(2).min(total);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Read `len` bytes at `offset` from a VMO into memory, in pieces: a table or a file of data that a program must hold whole (a boot image's table, a test
+/// image a test changes). **Never a program image to spawn**: that is [`spawn_from_vmo`], which copies from the VMO to the segments and holds none of it.
+/// `None` if the extent is outside the VMO or the memory for it cannot be had.
+pub fn read_bytes(vmo: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+    if len == 0 {
         return None;
     }
-    let size = sys::vmo_size(vmo);
-    if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
-        return None;
-    }
+    let src = VmoSource::new(vmo, offset, len)?;
     let mut img = Vec::new();
-    img.try_reserve_exact(len as usize).ok()?;
-    img.resize(len as usize, 0);
+    img.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+    img.resize(usize::try_from(len).ok()?, 0);
     let mut at = 0usize;
     while at < img.len() {
-        let n = (img.len() - at).min(32 * 1024);
-        let r = sys::vmo_read(vmo, offset + at as u64, img[at..].as_mut_ptr(), n);
-        if r.status != 0 {
+        let n = (img.len() - at).min(COPY_PIECE);
+        if !src.read(at as u64, img.get_mut(at..at + n)?) {
             return None;
         }
         at += n;

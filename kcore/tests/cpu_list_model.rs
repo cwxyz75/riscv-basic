@@ -76,9 +76,7 @@ fn model(rearms: &'static [u64], end: bool) {
 
         // (the first arming is made before the threads start: the list holds the timer when the expiry looks)
         {
-            let plan = ts
-                .cpu_plan(id(), spec(100), CpuSubject::Thread(1), false)
-                .unwrap();
+            let plan = ts.cpu_plan(id(), spec(100), CpuSubject::Thread(1)).unwrap();
             let mut t = body.lock().unwrap();
             t.set_cpu(&qs, id(), spec(100), plan);
             assert!(ts.cpu_sync_snapshot(id(), None, t.cpu_wait(), Some(&plan)));
@@ -89,10 +87,7 @@ fn model(rearms: &'static [u64], end: bool) {
             thread::spawn(move || {
                 for &d in rearms {
                     thread::yield_now();
-                    let listed = body.lock().unwrap().cpu_wait().is_some();
-                    let plan = ts
-                        .cpu_plan(id(), spec(d), CpuSubject::Thread(1), listed)
-                        .unwrap();
+                    let plan = ts.cpu_plan(id(), spec(d), CpuSubject::Thread(1)).unwrap();
                     with_body(&body, |t| {
                         let was = t.cpu_wait().map(|w| w.subject);
                         t.set_cpu(&qs, id(), spec(d), plan);

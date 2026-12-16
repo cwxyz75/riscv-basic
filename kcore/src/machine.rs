@@ -42,6 +42,8 @@ pub struct Machine {
     /// differences in either order, with no lock between them.
     stack: AtomicU64,
     grant: AtomicU64,
+    /// The RAM pages the kernel manages (KLIM9): written once at boot beside the commit limit, read with no lock; 0 until then.
+    ram_pages: AtomicU64,
 }
 
 impl Machine {
@@ -64,6 +66,7 @@ impl Machine {
             own: [AtomicU64::new(0), AtomicU64::new(0)],
             stack: AtomicU64::new(0),
             grant: AtomicU64::new(0),
+            ram_pages: AtomicU64::new(0),
         }
     }
 
@@ -106,6 +109,16 @@ impl Machine {
     /// The commit's limit.
     pub fn commit_limit(&self) -> u64 {
         self.commit.limit()
+    }
+
+    /// The RAM pages the kernel manages, the figure the backstops derive from (KLIM9; 0 before boot sets it).
+    pub fn ram_pages(&self) -> u64 {
+        self.ram_pages.load(Ordering::Acquire)
+    }
+
+    /// Record the RAM pages (once, at boot, beside [`Machine::set_commit_limit`]).
+    pub fn set_ram_pages(&self, pages: u64) {
+        self.ram_pages.store(pages, Ordering::Release);
     }
 
     /// Set the RAM part of the commit's limit.

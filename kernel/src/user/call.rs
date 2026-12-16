@@ -308,6 +308,10 @@ pub(super) fn call_end(mut cx: CallCx) {
         super::collector::kick();
     }
     let _ = pay(&mut sec, false);
+    // (KLIM1: a destruction that freed a job's record left its slot for the collector's unlink; the setter cannot kick, so the end of the payment does)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
     give_section(sec);
     // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point. Not on a
     // page fault's path (OMM3, X7: a pager wait's tick that closed a dead pager's end): that work takes windows and locks, and is left to the next call's
@@ -402,5 +406,9 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
     }
     thread::paying_leave();
     crate::census::set_path_off(was);
+    // (KLIM1: as `call_end`: a payment outside a call's end, `pay_dying`'s, wakes the collector for the unlinks it left)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
     slices
 }

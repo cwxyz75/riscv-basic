@@ -172,6 +172,17 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
     channel_write_in(&mut w.reg.cx(), &mut w.t, a, b"hi", &[], &mut w.jobs).unwrap();
     let got = channel_read_in(&mut w.reg.cx(), &mut w.t, b, 16, 0, &mut w.jobs).unwrap();
     assert_eq!(got.data, b"hi");
+    // (the first message made the floor of the receiving end's maps, charged to the job with it, KLIM15: the full path's pair is written to as well)
+    channel_write_in(
+        &mut full.reg.cx(),
+        &mut full.t,
+        fa,
+        b"hi",
+        &[],
+        &mut full.jobs,
+    )
+    .unwrap();
+    channel_read_in(&mut full.reg.cx(), &mut full.t, fb, 16, 0, &mut full.jobs).unwrap();
     // the other kinds: the same rights, and the same charge
     let e = hot_event(&mut w).unwrap();
     let pe = payer(&full, abi::deny::EVENT);

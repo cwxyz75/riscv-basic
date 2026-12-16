@@ -78,7 +78,7 @@ fn a_charge_for_a_job_that_is_gone_is_dropped_when_the_slot_is_reused() {
 #[test]
 fn an_out_of_range_job_is_ignored() {
     let t = JobSchedTable::new();
-    t.charge(u32::MAX, MS, true, 5 * MS);
+    t.charge(u64::from(u32::MAX), MS, true, 5 * MS);
     assert_eq!(t.cpu(u32::MAX), 0);
 }
 

@@ -1,4 +1,4 @@
-//! The process and thread calls that run with **no `OBJ0`** (OLF1): `process_create`, `process_start`, `process_self`, `process_clone_handles`,
+//! The process and thread calls that run with **no `OBJ0`** (OLF1): `process_create`, `process_start`, `process_self`, `process_clone_handles` (in steps),
 //! `process_suspend`, `process_resume`, `thread_spawn`, and `object_get_info`'s PROCESS and THREAD topics (and the name of a process).
 //!
 //! Each runs over the shared part of the user state (`super::shared()`, `ksys::Shared`) and the call's own section (`call::CallCx`). What a process
@@ -32,7 +32,8 @@ pub(super) fn route(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
     Some(match n {
         nr::PROCESS_CREATE => create(cx, a),
         nr::PROCESS_START => start(cx, a),
-        nr::PROCESS_SELF | nr::PROCESS_CLONE_HANDLES => table_call(cx, n, a),
+        nr::PROCESS_SELF => table_call(cx, n, a),
+        nr::PROCESS_CLONE_HANDLES => clone_handles(cx, a),
         nr::PROCESS_SUSPEND => stop(cx, a, true),
         nr::PROCESS_RESUME => stop(cx, a, false),
         nr::THREAD_SPAWN => thread_spawn_call(cx, a),
@@ -503,9 +504,130 @@ fn thread_spawn_call(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         return bad(Status::NoMemory);
     };
     let me = cx.pid;
-    let (handle, tid) =
-        pinned(|| spawn_pinned(cx, me, a, prepared, pin)).map_err(|e| (e, None, None))?;
-    Ok((Some(handle), Some(tid)))
+    // (a stack of more than `ksys::TABLE_CHUNK_PAGES` pages has its page tables built a slice at a time first, each a section of its own with the switch point
+    // between, and never inside the epoch read section the spawn runs in: KLIM4 follow-up)
+    match spawn_plan(cx, me, a) {
+        Some(plan) => spawn_sliced(cx, (me, a), (Some(prepared), pin), plan),
+        None => spawn_plain(cx, (me, a), (prepared, pin)),
+    }
+}
+
+/// `thread_spawn_call` for a call with no large stack (or one that will be refused): the spawn itself. A stack that turned large since the plan was made says
+/// RETRY and is planned again. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_plain(
+    cx: &mut CallCx,
+    (me, a): (u64, [u64; 6]),
+    (prepared, pin): (thread::PreparedThread, Option<usize>),
+) -> Reply {
+    match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), ksys::SPAWN_SLICED)) {
+        Ok((handle, tid)) => Ok((Some(handle), Some(tid))),
+        Err(Status::Retry) => match spawn_plan(cx, me, a) {
+            Some(plan) => spawn_sliced(cx, (me, a), (None, pin), plan),
+            None => bad(Status::Retry),
+        },
+        Err(e) => bad(e),
+    }
+}
+
+/// How many times a spawn with a large stack is started again after the tables it built went stale (a sibling freed one, or took the place: see
+/// `ksys::thread_spawn_plan`).
+const SPAWN_ATTEMPTS: u32 = 8;
+
+/// `thread_spawn_call` for a large stack: its tables built in slices, then the spawn; what was built goes back (a slice at a time) when the spawn is refused
+/// or went stale. The process or the thread killed meanwhile leaves nothing owed: a target that is gone has its tables credited by its teardown
+/// (`tables_undo_step`). A frame of its own (KT13).
+#[inline(never)]
+fn spawn_sliced(
+    cx: &mut CallCx,
+    (me, a): (u64, [u64; 6]),
+    (mut prepared, pin): (Option<thread::PreparedThread>, Option<usize>),
+    mut plan: ksys::TablePlan,
+) -> Reply {
+    for _ in 0..SPAWN_ATTEMPTS {
+        match spawn_once(cx, (me, a), (&mut prepared, pin), &mut plan) {
+            Ok(r) => return r,
+            // (stale: plan again; the kernel stack was made again by the attempt)
+            Err(()) => match spawn_plan(cx, me, a) {
+                Some(fresh) => plan = fresh,
+                None => return bad(Status::Retry),
+            },
+        }
+    }
+    bad(Status::Retry)
+}
+
+/// One attempt of `spawn_sliced`: the slices, then the spawn. `Err`: the tables went stale (given back already), try again. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_once(
+    cx: &mut CallCx,
+    (me, a): (u64, [u64; 6]),
+    (prepared, pin): (&mut Option<thread::PreparedThread>, Option<usize>),
+    plan: &mut ksys::TablePlan,
+) -> Result<Reply, ()> {
+    if let Err(e) = super::calls::map_build(cx, plan) {
+        super::calls::map_undo(cx, plan);
+        return Ok(bad(e));
+    }
+    let Some(prepared) = prepared.take().or_else(thread::prepare_user_thread) else {
+        super::calls::map_undo(cx, plan);
+        return Ok(bad(Status::NoMemory));
+    };
+    let pre = ksys::spawn_pre(plan.start, plan.pages, plan.gen);
+    match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), pre)) {
+        Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
+        Err(e) => {
+            super::calls::map_undo(cx, plan);
+            if e == Status::Retry {
+                Err(())
+            } else {
+                Ok(bad(e))
+            }
+        }
+    }
+}
+
+/// The plan for a large stack's tables (`ksys::thread_spawn_plan`), with the locks the checks need, in a section of its own: `None` when the call has no
+/// such stack or will be refused (the call itself says why). Changes nothing. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_plan(cx: &mut CallCx, me: u64, a: [u64; 6]) -> Option<ksys::TablePlan> {
+    pinned(|| spawn_plan_pinned(cx, me, a))
+}
+
+/// `spawn_plan`'s section: the record, the target's `PROC` and `AS`, the memory locks (all let go on return). A frame of its own (KT13).
+#[inline(never)]
+fn spawn_plan_pinned(cx: &mut CallCx, me: u64, a: [u64; 6]) -> Option<ksys::TablePlan> {
+    let shared = shared();
+    let creator = calls::creator_prio(shared);
+    let tpid = ksys::spawn_target(&shared.reg, &shared.procs, me, a[0])?;
+    let p = shared.procs.get(&tpid)?;
+    let mut us = ProcCx {
+        shared,
+        sec: cx.sec(),
+    };
+    let rec = spawn_record(shared, me, a).ok()?;
+    let mut g = p.lock();
+    plan_in(&mut us, (me, creator, &a), &rec, (tpid, p, &mut g))
+}
+
+/// `ksys::thread_spawn_plan` under the target's address-space lock and the memory locks (a frame of its own, KT13).
+#[inline(never)]
+fn plan_in(
+    us: &mut ProcCx<'_>,
+    (me, creator, a): (u64, kcore::sched::Prio, &[u64; 6]),
+    rec: &ksys::SpawnRecord,
+    (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
+) -> Option<ksys::TablePlan> {
+    let mut held = AsLocks::one(us.shared, tpid);
+    let mut mem = crate::vmofam::Session::call();
+    ksys::thread_spawn_plan(
+        us,
+        &mut held,
+        &mut mem,
+        (me, creator),
+        (a, rec),
+        Some((p, g)),
+    )
 }
 
 /// The caller's table (and the kernel's when the target is covered), the record copied in under the caller's `AS`, then the target's `PROC` over the call,
@@ -515,8 +637,8 @@ fn spawn_pinned(
     cx: &mut CallCx,
     me: u64,
     a: [u64; 6],
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
+    (prepared, pin): (thread::PreparedThread, Option<usize>),
+    pre: u64,
 ) -> Result<(u64, Tid), Status> {
     let shared = shared();
     let creator = calls::creator_prio(shared);
@@ -527,11 +649,34 @@ fn spawn_pinned(
         shared,
         sec: cx.sec(),
     };
-    let rec = spawn_record(shared, me, a)?;
+    spawn_read(
+        &mut us,
+        (me, creator, &a, pre),
+        (target, kt),
+        (prepared, pin),
+    )
+}
+
+/// `spawn_pinned` once the table locks are taken: the record read, then the call (a frame of its own: KT13).
+#[inline(never)]
+fn spawn_read(
+    us: &mut ProcCx<'_>,
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
+    (target, kt): (Option<u64>, htlocks::KernelHold),
+    (prepared, pin): (thread::PreparedThread, Option<usize>),
+) -> Result<(u64, Tid), Status> {
+    let shared = us.shared;
+    let rec = spawn_record(shared, me, *a)?;
     match target.and_then(|t| shared.procs.get(&t).map(|p| (t, p))) {
-        Some(found) => spawn_locked(&mut us, (me, creator, &a), &rec, (found, kt), prepared, pin),
+        Some(found) => spawn_locked(
+            us,
+            (me, creator, a, pre),
+            &rec,
+            (found, kt),
+            (prepared, pin),
+        ),
         // (the call refuses the handle with the same lookup, before it reaches a space or a process)
-        None => Err(spawn_refused(&mut us, (me, creator, &a), &rec)),
+        None => Err(spawn_refused(us, (me, creator, a), &rec)),
     }
 }
 
@@ -544,7 +689,7 @@ fn spawn_refused(
 ) -> Status {
     let mut held = AsLocks::none();
     let mut mem = crate::vmofam::Session::call();
-    ksys::thread_spawn_locked(us, &mut held, &mut mem, (me, creator), a, rec, None)
+    ksys::thread_spawn_locked(us, &mut held, &mut mem, (me, creator), (a, 0), rec, None)
         .err()
         .unwrap_or(Status::BadState)
 }
@@ -553,11 +698,10 @@ fn spawn_refused(
 #[inline(never)]
 fn spawn_locked(
     us: &mut ProcCx<'_>,
-    (me, creator, a): (u64, kcore::sched::Prio, &[u64; 6]),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
     rec: &ksys::SpawnRecord,
     ((tpid, p), mut kt): ((u64, &ksys::Process), htlocks::KernelHold),
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
+    (prepared, pin): (thread::PreparedThread, Option<usize>),
 ) -> Result<(u64, Tid), Status> {
     let mut g = p.lock();
     // (a channel began to cover the target since the look: the kernel's table is taken before the process's lock, never under it)
@@ -567,20 +711,25 @@ fn spawn_locked(
         g = p.lock();
     }
     let _kt = kt;
-    spawn_held(us, (me, creator, a), rec, (tpid, p, &mut g), prepared, pin)
+    spawn_held(
+        us,
+        (me, creator, a, pre),
+        rec,
+        (tpid, p, &mut g),
+        (prepared, pin),
+    )
 }
 
 /// `spawn_locked` with the target's `PROC` held: the call, then the spawn and its registration (the `Spawn` lives in this frame only: KT13).
 #[inline(never)]
 fn spawn_held(
     us: &mut ProcCx<'_>,
-    (me, creator, a): (u64, kcore::sched::Prio, &[u64; 6]),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
     rec: &ksys::SpawnRecord,
     (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
-    prepared: thread::PreparedThread,
-    pin: Option<usize>,
+    (prepared, pin): (thread::PreparedThread, Option<usize>),
 ) -> Result<(u64, Tid), Status> {
-    let mut spawn = spawn_in(us, (me, creator, a), rec, (tpid, p, g))?;
+    let mut spawn = spawn_in(us, (me, creator, a, pre), rec, (tpid, p, g))?;
     Ok((
         spawn.handle,
         spawn_registered(us, prepared, &mut spawn, pin, (p, g)),
@@ -592,13 +741,21 @@ fn spawn_held(
 #[inline(never)]
 fn spawn_in(
     us: &mut ProcCx<'_>,
-    (me, creator, a): (u64, kcore::sched::Prio, &[u64; 6]),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
     rec: &ksys::SpawnRecord,
     (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
 ) -> Result<ksys::Spawn, Status> {
     let mut held = AsLocks::one(us.shared, tpid);
     let mut mem = crate::vmofam::Session::call();
-    ksys::thread_spawn_locked(us, &mut held, &mut mem, (me, creator), a, rec, Some((p, g)))
+    ksys::thread_spawn_locked(
+        us,
+        &mut held,
+        &mut mem,
+        (me, creator),
+        (a, pre),
+        rec,
+        Some((p, g)),
+    )
 }
 
 /// `ksys::thread_spawn_record` under the caller's address-space lock and the memory locks (both let go on return: a frame of its own, KT13).
@@ -637,9 +794,107 @@ fn stop(cx: &mut CallCx, a: [u64; 6], stop: bool) -> Reply {
     Ok((None, None))
 }
 
+// ---- process_clone_handles, in steps (OD407 (5), KLIM5) ----
+
+/// `process_clone_handles(source, target)`: the checks and the mark on the target's table in one section, then the room for the copy and the copy itself, a
+/// step a section ([`ksys::clone_handles_step`]: [`kcore::handle::CLONE_RESERVE`] slots of room or [`kcore::handle::CLONE_SLICE`] of copy), each holding the
+/// target's table (the room) or the two tables (ascending, as one section has always held them: P31; the copy) and ended before the preemption point after it. **What bounds the total work** is the
+/// source's slot count, at most `kcore::handle::MAX_SLOTS` (the 24 bits of a handle value): every step does a bounded amount of work, and there are at
+/// most that many slots over a step's size of them. **No window is taken in an epoch pin**: a section is a `pinned` closure, and the window comes after it.
+/// A caller that is killed between two steps ends the call (BAD_STATE, a reply nobody reads): the target is given back as it was while the room is made, and
+/// stays marked, which nothing can start, once the copy has begun; it is torn down with its creator's handle or its job, giving back what the copy took.
+#[inline(never)]
+fn clone_handles(cx: &mut CallCx, a: [u64; 6]) -> Reply {
+    let me = cx.pid;
+    let mut run = match pinned(|| clone_begin_section(cx, me, &a)).map_err(|e| (e, None, None))? {
+        Some(run) => run,
+        None => return Ok((None, None)),
+    };
+    loop {
+        match pinned(|| clone_step_section(cx, me, &a, &mut run)) {
+            Ok(true) => return Ok((None, None)),
+            // (a caller that was killed stops between two steps, as an install does)
+            Ok(false) if super::lifecycle::killed_now().is_some() => {
+                pinned(|| clone_cancel_section(cx, me, &a, &run));
+                return Err((Status::BadState, None, None));
+            }
+            Ok(false) => irq::window(),
+            Err(e) => return Err((e, None, None)),
+        }
+    }
+}
+
+/// The first section of `process_clone_handles`: the tables the handles name, then `ksys::clone_handles_begin` (a frame of its own: KT13).
+#[inline(never)]
+fn clone_begin_section(
+    cx: &mut CallCx,
+    me: u64,
+    a: &[u64; 6],
+) -> Result<Option<ksys::CloneRun>, Status> {
+    let shared = shared();
+    let _ht = htlocks::TableLocks::of_call(shared, me, nr::PROCESS_CLONE_HANDLES, a); // (the source's and the target's, ascending)
+    let mut held = AsLocks::of_call(shared, me, nr::PROCESS_CLONE_HANDLES, a);
+    let mut mem = crate::vmofam::Session::call();
+    let mut machine = calls::KernelMachine::default();
+    let mut ctx = ksys::PCtx {
+        objs: cx.objs(),
+        procs: &shared.procs,
+        spaces: &mut held,
+        me,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    ksys::clone_handles_begin(a, &mut ctx)
+}
+
+/// One later section of `process_clone_handles`: the two tables of the run, then `ksys::clone_handles_step` (a frame of its own: KT13).
+#[inline(never)]
+fn clone_step_section(
+    cx: &mut CallCx,
+    me: u64,
+    a: &[u64; 6],
+    run: &mut ksys::CloneRun,
+) -> Result<bool, Status> {
+    let shared = shared();
+    // (the processes the first section found, not the caller's handles again: a thread of the caller may have closed them since; a process that ended meanwhile
+    // has no record or a marked one, and the step says BAD_STATE)
+    let _ht = htlocks::TableLocks::need(shared, run.step_tables());
+    let mut held = AsLocks::of_call(shared, me, nr::PROCESS_CLONE_HANDLES, a);
+    let mut mem = crate::vmofam::Session::call();
+    let mut machine = calls::KernelMachine::default();
+    let mut ctx = ksys::PCtx {
+        objs: cx.objs(),
+        procs: &shared.procs,
+        spaces: &mut held,
+        me,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    ksys::clone_handles_step(run, &mut ctx)
+}
+
+/// A clone given up because its caller was killed: while the room is made, the target is given back as it was (under its table only).
+#[inline(never)]
+fn clone_cancel_section(cx: &mut CallCx, me: u64, a: &[u64; 6], run: &ksys::CloneRun) {
+    let shared = shared();
+    let _ht = htlocks::TableLocks::need(shared, ksys::TableNeed::One(run.processes().1));
+    let mut held = AsLocks::of_call(shared, me, nr::PROCESS_CLONE_HANDLES, a);
+    let mut mem = crate::vmofam::Session::call();
+    let mut machine = calls::KernelMachine::default();
+    let mut ctx = ksys::PCtx {
+        objs: cx.objs(),
+        procs: &shared.procs,
+        spaces: &mut held,
+        me,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    ksys::clone_handles_cancel(run, &mut ctx);
+}
+
 // ---- the calls of the process table ----
 
-/// `process_self`, `process_clone_handles`, the PROCESS and THREAD topics of `object_get_info` and the name of a process (`ksys::proc_call`).
+/// `process_self`, the PROCESS and THREAD topics of `object_get_info` and the name of a process (`ksys::proc_call`).
 #[inline(never)]
 fn table_call(cx: &mut CallCx, n: usize, a: [u64; 6]) -> Reply {
     if n == nr::OBJECT_GET_INFO && matches!(a[1], abi::info::THREAD | abi::info::PROCESS) {
@@ -668,7 +923,7 @@ fn table_pinned(
     a: [u64; 6],
 ) -> Reply {
     let shared = shared();
-    let _ht = htlocks::TableLocks::of_call(shared, me, n, &a); // (`HT` before `PROC` and `AS`; a clone's source and target)
+    let _ht = htlocks::TableLocks::of_call(shared, me, n, &a); // (`HT` before `PROC` and `AS`)
     if n == nr::OBJECT_GET_INFO {
         machine.read_cpu(shared, me, a);
         if machine.no_memory() {

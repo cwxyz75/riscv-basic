@@ -230,6 +230,12 @@ impl AsCell {
         self.pool_slot
     }
 
+    /// The cell's index in its pool, as a `usize`: dense, and unique among the cells that are taken (KLIM8: a process holds its cell from its creation
+    /// to after its teardown has credited its job, so this indexes the tables of the processes on their way out).
+    pub fn index(&self) -> usize {
+        self.pool_slot as usize
+    }
+
     /// Set by the pool that owns the cell, before anything else holds it.
     pub(crate) fn set_pool_slot(&mut self, slot: u32) {
         self.pool_slot = slot;

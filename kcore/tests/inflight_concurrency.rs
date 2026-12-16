@@ -86,7 +86,10 @@ fn model() {
     let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
     let mut wtable = HandleTable::new(16);
-    let (wa, _wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    let (wa, wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    // (the hot write below is not the first message of its end: that is the full path's, which makes the floor of the maps, KLIM15)
+    kcore::ipc::channel_write(&mut reg.cx(), &mut wtable, wa, b"", &[]).unwrap();
+    kcore::ipc::channel_read(&mut reg.cx(), &mut wtable, wb, 8, 0).unwrap();
     let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
@@ -259,6 +262,17 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 9805228974619065136,
                 10019285440807187592,
                 11415700541997776837,
+                // (KLIM15 and KLIM12 moved them again: ten of `fault-takeout-no-shade`'s, found by replaying 400,000 seeds one schedule each, about one in 40,000)
+                14902425304463155735,
+                11846052149685698670,
+                9641092201112417271,
+                1549714582792519959,
+                2631795930649901115,
+                1417987692868563413,
+                13167108878725359472,
+                712328166026054835,
+                11697171012290933150,
+                512168387858662786,
             ],
         );
         shuttle::check_random(move || f(), 1000);

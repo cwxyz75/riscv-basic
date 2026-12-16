@@ -60,15 +60,41 @@ fn held_to_maximum(t: ksys::SchedTarget) {
 #[inline(never)]
 pub(super) fn job_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;
-    let job = pinned(|| {
+    let (job, limits) = pinned(|| {
         let shared = shared();
-        let job = ksys::job_set_sched(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)?;
-        thread::job_sched().sync_budgets(kmem::jobs().jobs());
-        Ok(job)
+        ksys::job_set_sched_own(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)
     })
     .map_err(|e: Status| (e, None, None))?;
+    clamp_below(job, limits);
     cap_priorities(job);
     Ok((None, None))
+}
+
+/// The limits of every job below `job` clamped to `limits` (PR1) and their real-time budgets mirrored into the CPU accounting table (the job's own too), the jobs found
+/// through the child lists and no more than `kcore::job::JOB_WALK_BUDGET` of them a step (KLIM12, KW1): a preemption point between steps, each step in a pin of its
+/// own, none inside one. The walk holds a use of the job it stands on between steps, so the jobs it has not reached cannot be freed under it. The cost follows the
+/// subtree whose limits this call changes, never the number of jobs, and no lock is held across a step (the ordering argument is `Jobs::clamp_below_step`'s).
+#[inline(never)]
+fn clamp_below(job: JobId, limits: kcore::job::SchedLimits) {
+    let mut walk = pinned(|| {
+        let mut guard = kmem::jobs();
+        let jobs = guard.jobs();
+        thread::job_sched().sync_budget(jobs, job);
+        jobs.walk(job)
+    });
+    loop {
+        let more = pinned(|| {
+            let mut guard = kmem::jobs();
+            let jobs = guard.jobs();
+            jobs.clamp_below_step(&mut walk, limits, kcore::job::JOB_WALK_BUDGET, |j| {
+                thread::job_sched().sync_budget(jobs, j)
+            })
+        });
+        if !more {
+            return;
+        }
+        irq::window();
+    }
 }
 
 /// The threads of `job` and everything below it held to the maximum their own job now allows: the thread table a shard at a time under a pin, with

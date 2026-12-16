@@ -17,7 +17,7 @@ use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
-use abi::user::{MAX_DEBUG_WRITE, STACK_PAGES, STACK_TOP};
+use abi::user::{MAX_DEBUG_WRITE, STACK_RESERVE_PAGES, STACK_TOP};
 use abi::Handle;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -325,9 +325,20 @@ fn fresh_state() {
     // (OSP4) the registry's slots in the kernel's store (the registry's shared part holds them; its share kept for good below, `obj_shared`, keeps
     // them for good)
     // (OSP5: a cache of free slots for each hart the kernel was sized for)
-    let cells = alloc::sync::Arc::new(ObjCells::with_harts(crate::percpu::count()));
+    // (KLIM3: the store's top array is sized from the objects backstop, RAM / 4096, the same figure the registry's cap and the VMO families' tags come from)
+    let objects = kcore::limits::Backstops::for_ram(
+        kmem::stats().memory_frames.saturating_mul(4096),
+        crate::kstack::max_slots() as usize,
+    )
+    .objects;
+    let cells = alloc::sync::Arc::new(ObjCells::with_capacity(crate::percpu::count(), objects));
     // (TTB3: the user threads' parts are in their records in the thread table)
-    let mut s = UserState::with_cells(cells, crate::aia::slots(), &thread::KERNEL_PARTS);
+    let mut s = UserState::with_cells(
+        cells,
+        crate::aia::slots(),
+        &thread::KERNEL_PARTS,
+        kmem::job_heads_shared(),
+    );
     // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its
     // index kept for good, `proc_head`)
     s.boot_mut().procs = ksys::ProcTable::for_harts(crate::percpu::count());
@@ -350,6 +361,9 @@ fn fresh_state() {
     s.boot_mut().clocks = thread::clock_table();
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
+    // (KLIM8: the table of the processes on their way out, one slot for each of those cells, indexed by the cell)
+    crate::ledger::init_dying(b.processes);
+    dying::init(b.processes);
     s.objs().set_caps(b.objects, b.ipc_bytes);
     // (OSP4 phase 2) an observer record for every thread the kernel-stack window can hold (user and kernel): sized now, while the registry owns its shared part
     // alone, then one share is kept for good (`obj_shared`)
@@ -424,7 +438,6 @@ fn fresh_state() {
     // (JBO1, OD336 (1)) the job heads the sweep reads the kernel-held job objects from (the ledger's own), and the root job's one object, made once
     // with a reference the kernel keeps for good, before any process counts in the root and after the `ff=` counters (so its koid and slot generation are theirs); every program the kernel starts gets a new handle to it
     // (`Roots::make`)
-    s.boot_mut().job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
     s.reg_boot().bind_ledger(kmem::ledger());
     // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
@@ -930,7 +943,7 @@ fn dump_state_header(s: &ksys::Shared) {
         crate::console::Console,
         "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}, busy {:?}",
         // (JBO2: the jobs whose head has a channel, each end read through its object, a job at a time)
-        ksys::exception::job_channels(s, &mut kmem::lazy_jobs())
+        ksys::exception::job_channels_whole_table(s, &mut kmem::lazy_jobs())
             .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),

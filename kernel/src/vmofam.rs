@@ -89,9 +89,9 @@ const _: () = assert!(
 );
 /// The bytes of one slot of the table (`klock::famtab`: a cell address, a generation and a link).
 const TABLE_SLOT_BYTES: usize = 16;
-/// Slots in a chunk of the table, and the chunks it may have (`MAX_FAMILIES` in all).
+/// Slots in a chunk of the table; the chunks it may have are `max_families(index_bits)` of them (KLIM3: the split of a tag is chosen at boot from the objects
+/// backstop, `kcore::vmofam::index_bits_for`).
 const TABLE_CHUNK: usize = 256;
-const TABLE_CHUNKS: usize = 4096;
 
 impl FamCell {
     fn new(tag: u32) -> FamCell {
@@ -213,9 +213,13 @@ impl Epoch for KEpoch {
 }
 
 /// The store a section of an id of no family is over (instance 0 of `VMO`, never a family's tag): always empty, every operation on it finds
-/// nothing. Its tag (`1 << 20`, generation 1 of slot "0") is one `FamSlots` never hands out.
+/// nothing. Its tag (generation 1 of slot "0": `1 << index_bits`, see `void_tag`) is one `FamSlots` never hands out.
 static VOID: Lock<Option<Vmos>> = klock::Spin::new(klock::Class::Vmo, 0, None);
-const VOID_TAG: u32 = 1 << 20;
+
+/// The void's tag in a table of `index_bits` bits of slot: generation 1, no index.
+const fn void_tag(index_bits: u32) -> u32 {
+    1 << index_bits
+}
 
 /// The DMA backstop over every family (PL8, ODV3): one budget every family's store holds (`Vmos::share_dma_budget`), in which a build reserves its
 /// pages in one atomic step, so no lock of another family is taken to know what the others hold. Set once at boot (`init`), an `Arc::into_raw`.
@@ -304,7 +308,7 @@ fn store<'a>(
 /// Make the table, the store, the void and the kernel's family (boot, one hart; `kmem::init`, which made the zero frame).
 #[allow(clippy::expect_used)] // INVARIANT: boot code: a kernel that cannot hold its first family cannot run
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store, made once)
-pub fn init(zero: Option<Pfn>, dma_cap: u64) {
+pub fn init(zero: Option<Pfn>, dma_cap: u64, objects: usize) {
     // (the budget is made once for the kernel's life: a second `init` (a store rebuilt; boot code, one hart) sets the cap of the one there, so no budget is
     // leaked and none is left with a stale cap)
     match dma_budget() {
@@ -323,17 +327,21 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
     if let Some(n) = crate::dtb::ff_value("vmogen") {
         FIRST_VMO_GEN.store(u32::try_from(n).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
+    // (KLIM3: the split of a tag between slot and generation follows the objects backstop, so the live ceiling of families does)
+    let index_bits = kcore::vmofam::index_bits_for(objects);
+    let families = kcore::vmofam::max_families(index_bits);
     let tab = Famtab::new(
         crate::percpu::count(),
         TABLE_CHUNK,
-        TABLE_CHUNKS,
-        kcore::vmofam::MAX_FAMILIES,
+        families.div_ceil(TABLE_CHUNK),
+        families,
+        index_bits,
     );
     if let Some(n) = crate::dtb::ff_value("vmotag") {
         tab.set_first_generation(u32::try_from(n).unwrap_or(u32::MAX));
     }
     TABLE.store(Box::into_raw(Box::new(tab)), Ordering::Release);
-    *VOID.lock() = Some(Vmos::new_family(VOID_TAG, 0, None));
+    *VOID.lock() = Some(Vmos::new_family(void_tag(index_bits), 0, None));
     *STORE.lock() = Some(Store {
         private: [
             Private::new(),
@@ -464,6 +472,8 @@ struct Ledger {
     /// The ledger's charges on this hart when this section entered the gate (a fault's section counts what it charged, `debug_stat` 265: the
     /// section stays on its hart, interrupts off, while it is inside).
     charges_at: u64,
+    /// The charges a grow-down stack's commits made in this section (`growth_end`): not a fault's charge (KLIM4).
+    growth: u32,
     /// A page fault's session (`Session::fault`).
     fault: bool,
 }
@@ -477,6 +487,7 @@ impl Ledger {
         let gate = crate::kmem::ledger_gate(self.fault);
         let j = crate::kmem::ledger();
         self.charges_at = j.charges_on(j.here());
+        self.growth = 0;
         if self.fault {
             FAULT_JOBS_TAKES.fetch_add(1, Ordering::Relaxed);
         }
@@ -490,7 +501,9 @@ impl Ledger {
             if self.fault {
                 let j = crate::kmem::ledger();
                 FAULT_CHARGES.fetch_add(
-                    j.charges_on(j.here()).wrapping_sub(self.charges_at),
+                    j.charges_on(j.here())
+                        .wrapping_sub(self.charges_at)
+                        .saturating_sub(u64::from(self.growth)),
                     Ordering::Relaxed,
                 );
             }
@@ -503,6 +516,19 @@ impl JobsAt for Ledger {
     fn ledger(&mut self) -> &Jobs {
         self.take();
         crate::kmem::ledger()
+    }
+
+    fn growth_begin(&mut self) -> u64 {
+        self.take();
+        let j = crate::kmem::ledger();
+        j.charges_on(j.here())
+    }
+
+    fn growth_end(&mut self, mark: u64) {
+        let j = crate::kmem::ledger();
+        self.growth = self.growth.saturating_add(
+            u32::try_from(j.charges_on(j.here()).wrapping_sub(mark)).unwrap_or(u32::MAX),
+        );
     }
 
     fn heads(&self) -> &kcore::jobhead::JobHeads {
@@ -583,6 +609,7 @@ impl Session {
             jobs: Ledger {
                 gate: None,
                 charges_at: 0,
+                growth: 0,
                 fault: false,
             },
             kas: None,

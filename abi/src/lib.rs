@@ -513,6 +513,10 @@ pub mod map_flags {
     /// The range may already be mapped (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30): whatever is mapped there is replaced by the new mapping in one
     /// call, all or nothing, as NT's `MEM_REPLACE_PLACEHOLDER`; the C library's `MAP_FIXED` uses it. Not with ANYWHERE.
     pub const REPLACE: u64 = 16;
+    /// A grow-down mapping (KLIM4, OD407 (4)): the VMO must be a RESERVE one (INVALID_ARGS otherwise), and a fault on one of its pages that is not committed
+    /// commits the 16 pages that hold it (`user::STACK_GROW_PAGES`, clipped to the mapping) and charges the VMO's job, as `vmo_commit` does, instead of ending the
+    /// process; a refusal ends it with `arch::fault::STACK_OVERFLOW`. The one kind of touch that charges. Not with REPLACE.
+    pub const GROWSDOWN: u64 = 32;
     /// Reserved (HD5, KERNEL-V1-SPEC 7.5): a shadow-stack mapping. Named so that adding the mechanism changes nothing that exists; refused with
     /// NOT_SUPPORTED.
     pub const SHADOW_STACK: u64 = 1 << 8;
@@ -657,8 +661,12 @@ pub mod info {
     pub const TIMER: u64 = 5;
     /// The display name of a process, thread, VMO, job, channel, port or timer (OF6): [`NameInfo`]. **For display only (NM1, [`crate::name`]).**
     pub const NAME: u64 = 6;
+    /// The machine (KLIM9, OD407 (9)): [`MachineInfo`]. Handle 0 is the only handle it takes, and it needs no right: these are machine-wide figures.
+    pub const MACHINE: u64 = 7;
+    /// A channel end (KLIM6, OD407 (6)): [`ChannelInfo`], the end's inbound queue. Needs INSPECT, which a channel's default rights include.
+    pub const CHANNEL: u64 = 8;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 7;
+    pub const TOPICS: u64 = 9;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -858,6 +866,40 @@ pub mod info {
             deny_own,
             /// The effective one: its own OR every ancestor's.
             deny_effective,
+            /// The page limit in force (KLIM9): the smallest `pages_limit` along the job and its ancestors, at most the machine's commit limit
+            /// (`MachineInfo::commit_limit`). A job with no limit of its own reads its ancestors' or the machine's.
+            pages_in_force,
+            /// The pages the job may still commit: the smallest `limit - usage` along the chain, at most the machine's `commit_room`.
+            pages_room,
+            /// The job's level in the tree: the root is 1.
+            depth,
+        }
+    }
+
+    record! {
+        /// CHANNEL (KLIM6, OD407 (6)): a channel end's inbound queue, what `FIONREAD` and `getsockopt(SO_RCVBUF)` read for a channel socket.
+        ChannelInfo {
+            /// The cost of the messages queued, in the bytes the receiving end's job is charged for them (data, the per-message overhead and the handles);
+            /// a message a read is taking is not counted.
+            queued_cost,
+            /// The messages queued (the same exclusion).
+            queued_messages,
+            /// The queue's capacity in the same bytes (`channel_set_capacity`; the default is [`crate::limits::CHANNEL_CAPACITY_DEFAULT`]).
+            capacity,
+        }
+    }
+
+    record! {
+        /// MACHINE (KLIM9, OD407 (9); handle 0 only, no right needed): the machine's size, read with no lock. A page is 4096 bytes.
+        MachineInfo {
+            /// The RAM pages the kernel manages: the figure the backstops are derived from.
+            ram_pages,
+            /// The commit limit in pages: RAM less the kernel's reserve, plus the slots of the live swap areas.
+            commit_limit,
+            /// The pages of the commit limit not yet promised.
+            commit_room,
+            /// The harts online (the JOB topic's `processors`).
+            harts_online,
         }
     }
 
@@ -1136,12 +1178,13 @@ pub mod limits {
     /// The largest record size `port_wait_many` accepts (the rule of the versioned records).
     pub const PORT_PACKET_MAX_RECORD: usize = 4096;
     pub const MAX_MSG_BYTES: usize = 65536;
-    pub const MAX_MSG_HANDLES: usize = 64;
-    pub const MAX_QUEUED_MSGS: usize = 128;
-    /// Bytes a channel endpoint may have queued (so 128 large messages cannot pile up).
-    pub const MAX_QUEUED_BYTES: usize = 256 * 1024;
-    /// Kernel objects in existence at once; creating more is NO_MEMORY. A stand-in for
-    /// per-job quotas (OS-ARCHITECTURE Q9).
+    /// Handles one message carries: Linux's `SCM_MAX_FD` (KLIM6, OD407 (6)). It bounds one call's work (the handles one write moves) and is a wire figure.
+    pub const MAX_MSG_HANDLES: usize = 253;
+    /// The default capacity of a channel end's inbound queue, in the cost bytes the receiving job is charged per message (data, the per-message
+    /// overhead and the handles): Linux's `net.core.rmem_default` (KLIM6, OD407 (6)). The end's reader may set it (`channel_set_capacity`).
+    pub const CHANNEL_CAPACITY_DEFAULT: usize = 212_992;
+    /// Kernel objects in existence at once; creating more is NO_MEMORY. The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
+    /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_OBJECTS: usize = 16384;
     /// Largest device tree the kernel reads at boot and keeps for `resource_dtb` to share (T342, OD279: a `MAX_HARTS`-hart tree is about 3 MB, and a
     /// host test holds the bound over it). `kcore::fdt::MAX_BOOT_DTB_BYTES` is this number.
@@ -1151,13 +1194,13 @@ pub mod limits {
     pub const MAX_DMA_TOTAL_PAGES: u64 = 1024;
     /// Most pages one `vmo_commit` call may commit (the kernel zeroes them inside the one call).
     pub const MAX_COMMIT_PAGES: u64 = 1024;
-    /// Live processes at once on a machine with little memory: the floor of the process backstop, which is RAM / 1 MiB, at most 2^20 (`kcore::limits::Backstops`).
+    /// Live processes at once on a machine with little memory: the floor of the process backstop, which is RAM / 1 MiB, at most 2^22 (`kcore::limits::Backstops`).
     pub const MAX_PROCESSES: usize = 64;
-    /// Live user threads in the whole system (each costs a 32 KiB kernel stack from the
-    /// kernel heap (an 8 MiB boot heap that grows from the frame database); a stand-in for per-job quotas, OS-ARCHITECTURE Q9).
+    /// Live user threads in the whole system (each costs a 32 KiB kernel stack). The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
+    /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_USER_THREADS: usize = 4096;
-    /// Bytes buffered in all channels and sockets together (another stand-in for per-job
-    /// quotas, Q9): a write that would exceed it fails with NO_MEMORY.
+    /// Bytes buffered in all channels and sockets together: the floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`, KERNEL-V1-SPEC 2.5; a
+    /// job's quota is what a program meets first); a write that would exceed it fails with NO_MEMORY.
     pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
     /// Bytes buffered per socket endpoint.
     pub const SOCKET_BUFFER: usize = 65536;
@@ -1167,12 +1210,9 @@ pub mod limits {
     /// The most pages one `pager_supply`, `pager_fail`, `pager_query_dirty`, `pager_writeback_begin` or `pager_writeback_done` may name (KW1, AC7: each
     /// works over its range in one section; a supply's and a writeback's begin visit the mappers one address space at a time): 64 MiB. A longer range is TOO_BIG.
     pub const MAX_PAGER_RANGE_PAGES: u64 = 16384;
-    /// The most slots (free ones included) the source's handle table may have for `process_clone_handles` (KW1, AC7): the copy walks every slot of the
-    /// source and of the plan in one section, so a larger table is TOO_BIG, before any effect (a `fork` of a program whose table has grown past it is
-    /// refused, as Linux's `fork` is when the descriptor table cannot be copied).
-    pub const CLONE_HANDLE_SLOTS: usize = 65536;
-    /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
-    pub const MAX_REGIONS: usize = 16384;
+    /// Mapped regions in one address space: the hard backstop, Linux's `vm.max_map_count` (65,530; KLIM3, OD407 (3)); a job's regions limit (`job_create`,
+    /// `job_set_limits`) lowers it for its processes (PL8). The records are charged to the job as kernel bytes, so the job's kernel bytes refuse first.
+    pub const MAX_REGIONS: usize = 65_530;
 }
 
 /// Display names (OF6; KERNEL-V1-SPEC, the amendment of 2026-12-03, item 4; INVARIANTS NM1, SYSCALLS.md `object_set_name`).
@@ -1334,6 +1374,8 @@ pub mod syscall {
         /// `channel_reply_wait(args, size) -> (status, count, sent)` (IPF1, OD364): write one message to a channel, then wait on a port for up to
         /// `capacity` packets, as `port_wait_many` does (seL4's ReplyRecv, QNX's reply-then-receive). `args` is a versioned record ([`reply_wait`]).
         CHANNEL_REPLY_WAIT = 25,
+        /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): set the capacity of this end's inbound queue, in cost bytes; needs READ (SO_RCVBUF's meaning).
+        CHANNEL_SET_CAPACITY = 26,
         EVENT_CREATE = 30,
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
@@ -1503,10 +1545,12 @@ pub mod swap {
     pub const READ: u64 = 2;
     /// The most pages a window holds (and the most requests in flight on an area).
     pub const WINDOW_MAX: u64 = 64;
-    /// The most slots an area offers.
-    pub const SLOTS_MAX: u64 = 1 << 22;
-    /// The most areas at once.
-    pub const AREAS_MAX: u64 = 8;
+    /// The most slots an area offers: 2^34, 64 TiB of 4 KiB pages (a slot's local number is below 2^40; the area's state word counts up to 2^35 uses). The
+    /// area's map is charged to the job that attaches it as kernel bytes (about `slots / 8` bytes and a 64th more for its summary), so a quota bounds what a
+    /// caller can ask for in practice (KLIM7, OD407 (7)).
+    pub const SLOTS_MAX: u64 = 1 << 34;
+    /// The most areas at once (Linux's `MAX_SWAPFILES`).
+    pub const AREAS_MAX: u64 = 32;
 }
 
 pub mod pager {
@@ -1527,8 +1571,14 @@ pub mod user {
     pub const TOP: u64 = crate::arch::USER_TOP;
     /// Initial `sp`.
     pub const STACK_TOP: u64 = crate::arch::USER_STACK_TOP;
-    /// Pages of lazily committed stack below `STACK_TOP`.
-    pub const STACK_PAGES: u64 = 64;
+    /// Pages of the main stack's reservation below `STACK_TOP`: 8 MiB, Linux's default `RLIMIT_STACK` (KLIM4, OD407 (4)). The stack is a RESERVE VMO of this size
+    /// mapped with `map_flags::GROWSDOWN`: only the top `STACK_COMMIT_INITIAL` pages are committed (and charged) when the process is made, and a fault on a page
+    /// below them commits the 16 pages around it (and charges the VMO's job) or, when that is refused, ends the process with `arch::fault::STACK_OVERFLOW`.
+    pub const STACK_RESERVE_PAGES: u64 = 2048;
+    /// Pages of the main stack committed when the process is made (256 KiB, the top of the reservation).
+    pub const STACK_COMMIT_INITIAL: u64 = 64;
+    /// Pages a fault on a grow-down mapping commits at once (aligned down to this many pages of the VMO, clipped to the region).
+    pub const STACK_GROW_PAGES: u64 = 16;
     /// Longest `debug_write`.
     pub const MAX_DEBUG_WRITE: usize = 4096;
     /// The stack arena: where `thread_spawn` maps the stacks it provisions and the loader a static-PIE's main stack (32 GiB nothing else is given).
@@ -1537,7 +1587,7 @@ pub mod user {
     /// which grows at fixed addresses and reserves nothing.
     pub const MAP_ARENA_BASE: u64 = 0x9_0000_0000;
     /// The pages an ANYWHERE mapping keeps from the main stack on both sides (T208, OD266 D2; Linux's `stack_guard_gap` is 1 MiB, 256 pages): from the stack
-    /// below `STACK_TOP` (`STACK_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the
+    /// below `STACK_TOP` (`STACK_RESERVE_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the
     /// main stack a started process has wherever its spawner put it (`process_start` notes it). Other mappings may be adjacent.
     pub const ANYWHERE_STACK_GAP_PAGES: u64 = 256;
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
@@ -1551,8 +1601,6 @@ pub mod spawn {
     pub const ARGS_BYTES: usize = 56;
     /// Stack bytes when the record says 0.
     pub const DEFAULT_STACK: u64 = 256 * 1024;
-    /// The most stack bytes one thread may ask for.
-    pub const MAX_STACK: u64 = 64 * 1024 * 1024;
     /// Flag: round robin within the priority level.
     pub const ROUND_ROBIN: u32 = 1;
     /// Flag: no handle is returned (nothing to join).

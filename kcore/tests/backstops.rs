@@ -25,14 +25,24 @@ fn a_large_machine_has_the_figures_of_the_table() {
 }
 
 #[test]
-fn processes_follow_the_ram_to_two_to_the_twentieth_with_the_old_constant_as_the_floor() {
+fn processes_follow_the_ram_to_two_to_the_twenty_second_with_the_old_constant_as_the_floor() {
     assert_eq!(Backstops::for_ram(256 * MIB, 32768).processes, 256);
     assert_eq!(Backstops::for_ram(16 * MIB, 32768).processes, 64);
-    assert_eq!(Backstops::for_ram(GIB << 20, usize::MAX).processes, 1 << 20);
+    assert_eq!(Backstops::for_ram(GIB << 20, usize::MAX).processes, 1 << 22);
     assert_eq!(
         Backstops::for_ram(4096 * GIB, usize::MAX).processes,
-        1 << 20,
-        "RAM / 1 MiB is 4 Mi, at most 2^20"
+        1 << 22,
+        "RAM / 1 MiB is 4 Mi, exactly 2^22 (Linux's PID_MAX_LIMIT)"
+    );
+    // KLIM3: 8 TiB is 8 Mi processes by RAM, and 2^22 is the most
+    assert_eq!(
+        Backstops::for_ram(8192 * GIB, usize::MAX).processes,
+        1 << 22
+    );
+    assert_eq!(
+        Backstops::for_ram(2048 * GIB, usize::MAX).processes,
+        2 << 20,
+        "below the bound the figure is RAM / 1 MiB: 2 Mi at 2 TiB"
     );
 }
 

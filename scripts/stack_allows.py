@@ -80,6 +80,7 @@ BOOT = {
     # a process record put in the table by the boot loader (`kernel::user::loader::spawn_first`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks
+    ("kcore/src/stdcells.rs", "new"),  # KLIM1: the host's job slot, built by a test (feature `std-cells`)
     ("kcore/src/aiatree.rs", "discover_with"),
     ("kcore/src/iommutree.rs", "pci_memory_windows"),
     ("kcore/src/iommutree.rs", "discover"),
@@ -96,7 +97,8 @@ BOOT = {
     ("kcore/src/isa.rs", "extensions_of"),
     ("kcore/src/devwin.rs", "device_windows"),
     ("kcore/src/frame.rs", "with_ranges"),
-    ("kcore/src/elf.rs", "parse"),
+    ("kcore/src/elf.rs", "parse_source"),
+    ("kcore/src/elf.rs", "abi_note_source"),
     ("kcore/src/elf.rs", "check_relocations"),
     # the ABI note (AC1b): read by the loader's `build_and_start` (boot) and by user code's `rt::spawn`, never on a thread's or an interrupt's kernel stack
     ("kcore/src/elf.rs", "phdr_table"),
@@ -108,6 +110,7 @@ BOOT = {
     ("kcore/src/aspace.rs", "audit_maps"),
     ("kcore/src/buddy.rs", "audit"),
     ("kcore/src/ipc.rs", "port_audit"),
+    ("kcore/src/ipc.rs", "audit_bound_index"),
     ("kcore/src/ipc.rs", "timers_audit"),
     ("kcore/src/observe.rs", "obs_audit"),
     ("kcore/src/observe.rs", "audit_buckets"),
@@ -116,6 +119,7 @@ BOOT = {
     ("kcore/src/donate.rs", "audit"),
     ("kcore/src/donate.rs", "add"),  # (the host tests' graph, `std-cells`: not in the kernel)
     ("kcore/src/timer.rs", "audit"),
+    ("kcore/src/swapmap.rs", "preset_all_used_but"),
     ("kcore/src/pifutex.rs", "audit"),
     ("kcore/src/sched.rs", "audit"),
     ("kcore/src/sched2.rs", "audit"),

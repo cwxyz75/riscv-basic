@@ -169,6 +169,10 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
         // (the tick: the requests not written are tried again, and the pager's channel is looked at: a reader that went is its death, carried out here)
         let unsent = ksys::pager::pager_wait_tick(&mut env, &mut mem, obj);
         mem.end();
+        // (KLIM7: the tick may have carried out a swap pager's death, which retires the area's place for the collector's reap; a fault's wait has no call end after it)
+        if super::collector::unlinks_pending() {
+            super::collector::kick();
+        }
         // (T324: a read of a page out on swap that still waits for a frame or a window page: pages are written out, so that one comes free)
         if swap_page && unsent {
             super::calls::swap_pass(
@@ -295,14 +299,45 @@ pub(super) fn pager_destroyed(o: ipc::KObj) {
     }
 }
 
-/// `swap_attach`'s last part with no `OBJ0` (`ksys::swap::swap_attach_finish`). A frame of its own (KT13).
+/// `swap_attach`'s last part with no `OBJ0` (`ksys::swap::swap_attach_finish`), the area's map `held` put in its place on success. A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn swap_attach_finish(at: ksys::swap::Attach) -> Result<(), Status> {
+pub(super) fn swap_attach_finish(
+    at: ksys::swap::Attach,
+    held: &mut Option<kcore::swapmap::Held>,
+) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };
     let mut mem = crate::vmofam::Session::call();
-    let r = ksys::swap::swap_attach_finish(&mut env, &mut mem, at);
+    let r = ksys::swap::swap_attach_finish(&mut env, &mut mem, at, held);
     mem.end();
     r
+}
+
+/// `swap_attach`'s map, made and charged to `job` with no section, no lock and no gate held between blocks (`ksys::swap::swap_attach_map`). A frame of its own
+/// (KT13).
+#[inline(never)]
+pub(super) fn swap_attach_map(
+    job: kcore::job::JobId,
+    slots: u64,
+) -> Result<kcore::swapmap::Held, Status> {
+    let Some(mut env) = KernelEnv::new() else {
+        return Err(Status::BadState);
+    };
+    ksys::swap::swap_attach_map(&mut env, job, slots)
+}
+
+/// A map the attach did not take, dropped (`ksys::swap::swap_attach_unmade`). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn swap_attach_unmade(held: Option<kcore::swapmap::Held>) {
+    if held.is_none() {
+        return;
+    }
+    // (the registry exists once a call that made a map ran: `swap_attach_map` took it)
+    let Some(mut env) = KernelEnv::new() else {
+        // (unreachable: the registry exists; a debug kernel stops here rather than leak the map's charge)
+        debug_assert!(false, "swap_attach_unmade: no job registry");
+        return;
+    };
+    ksys::swap::swap_attach_unmade(&mut env, held);
 }

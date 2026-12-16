@@ -377,6 +377,8 @@ pub mod sys {
         IoVectors,
         /// NONPAGED (the job's or an ancestor's), and the job's own flag.
         Nonpaged,
+        /// The page limit in force along the job's chain (at most the machine's commit limit) and the room under it (KLIM9).
+        PagesInForce,
     }
 
     impl Reading {
@@ -399,6 +401,7 @@ pub mod sys {
                 Reading::IoPages => (r.io_pages_used, r.io_pages_limit),
                 Reading::IoVectors => (r.io_vectors_used, r.io_vectors_limit),
                 Reading::Nonpaged => (r.nonpaged, r.nonpaged_own),
+                Reading::PagesInForce => (r.pages_in_force, r.pages_room),
             }
         }
     }
@@ -625,6 +628,15 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes the receiving job is charged per
+    /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one maximum message with its
+    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,256 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
+    pub fn channel_set_capacity(ch: u64, bytes: u64) -> Ret {
+        syscall(
+            CHANNEL_SET_CAPACITY,
+            [ch as usize, bytes as usize, 0, 0, 0, 0],
+        )
+    }
     pub fn event_create() -> Ret {
         syscall(EVENT_CREATE, [0; 6])
     }
@@ -717,6 +729,10 @@ pub mod sys {
     pub fn handle_basic(h: u64) -> Result<abi::info::HandleBasic, Ret> {
         record(h, abi::info::HANDLE_BASIC).map(|b| abi::info::HandleBasic::from_bytes(&b))
     }
+    /// The MACHINE topic (KLIM9; handle 0, no right): the RAM pages, the commit limit and its room, and the harts online.
+    pub fn machine() -> Result<abi::info::MachineInfo, Ret> {
+        record(0, abi::info::MACHINE).map(|b| abi::info::MachineInfo::from_bytes(&b))
+    }
     /// The VMO topic (INSPECT).
     pub fn vmo_record(h: u64) -> Result<abi::info::VmoInfo, Ret> {
         record(h, abi::info::VMO).map(|b| abi::info::VmoInfo::from_bytes(&b))
@@ -728,6 +744,10 @@ pub mod sys {
     /// The THREAD topic (INSPECT; handle 0 is the calling thread).
     pub fn thread_record(h: u64) -> Result<abi::info::ThreadInfo, Ret> {
         record(h, abi::info::THREAD).map(|b| abi::info::ThreadInfo::from_bytes(&b))
+    }
+    /// The CHANNEL topic (INSPECT; KLIM6): the cost queued at the end, the messages queued, and the capacity (what `FIONREAD` and `getsockopt(SO_RCVBUF)` read).
+    pub fn channel_record(h: u64) -> Result<abi::info::ChannelInfo, Ret> {
+        record(h, abi::info::CHANNEL).map(|b| abi::info::ChannelInfo::from_bytes(&b))
     }
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {

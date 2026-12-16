@@ -663,6 +663,11 @@ fn collector_stat_of(reg: &kcore::object::Registry<ipc::KObj>, a: [u64; 6]) -> O
     if a[1] == 327 {
         return Some(reg.set_cap_checked(a[2] as usize) as u64);
     }
+    // (KLIM15) 390 to 392: the channel ends alive, those with their maps' floor, those with room kept for the kernel's messages
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if (390..=392).contains(&a[1]) {
+        return Some(ipc::channel_floor_stat(reg, a[1]));
+    }
     super::collector::stat(reg, a[1])
 }
 
@@ -978,6 +983,13 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         376..=378 => Some(drain_stat(a[1])),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
+        // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
+        387 => Some(super::dying::listed() as u64),
+        // (KLIM8) 388: the most processes on the dying record at once; 389: the processes recorded since boot
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        388 => Some(super::dying::peak()),
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        389 => Some(super::dying::claims()),
         _ => collector_stat_of(objs, a),
     }
 }
@@ -1708,9 +1720,9 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
 #[inline(never)]
 fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     let va = fault.address;
-    let (mut resolved, pager_need, fenced) =
+    let (mut resolved, pager_need, miss) =
         resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
-    if fenced {
+    if miss == Miss::Fenced {
         // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
         // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
         super::calls::cow_sync_fault();
@@ -1737,6 +1749,17 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     // on purpose and the shell tests read the console line by line)
     if cfg!(feature = "fault-log") {
         fault_log_unresolved(frame, fault);
+    }
+    if miss == Miss::Stack {
+        // (KLIM4, OD407 (4): the grow-down main stack could not commit its batch, a refusal that was final at once: the process ends as Linux's does when
+        // stack growth fails, with its own kind, which its parent reads from the exit code; a handler may still take it, as any exception)
+        raise_fault(ksys::exception::Fault {
+            kind: abi::arch::fault::STACK_OVERFLOW,
+            pc: fault.pc,
+            address: fault.address,
+            cause: fault.code,
+        });
+        return;
     }
     match pager_status {
         Some(status) => raise_fault(ksys::exception::Fault {
@@ -1771,17 +1794,21 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 /// `UserState`).
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
-fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
+fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
     let (mut ok, mut need, mut miss) = resolve_user_fault_once(va, access);
     if let Miss::Fenced = miss {
-        return (false, need, true);
+        return (false, need, Miss::Fenced);
+    }
+    // (KLIM4: a grow-down stack's refused commit is final at once, CONCURRENCY rule 4: no drain helped, no reclaim pass, no swap, no second try)
+    if let Miss::Stack = miss {
+        return (false, need, Miss::Stack);
     }
     // (OMM4, owner answer 1: a page refused for want of room while a drain of dying VMOs is pending (a VMO this thread closed holds its pages and their charge
     // until the memory worker gives them back) helps the drain, with switch points between its units (X7), and is tried once more)
     if matches!(miss, Miss::NoMemory | Miss::Quota) && crate::vmofam::help_drain(help_stop) {
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
-            return (false, need, true);
+            return (false, need, Miss::Fenced);
         }
     }
     let mut no_memory = miss == Miss::NoMemory;
@@ -1798,7 +1825,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
             // (a walk began during the reclaim pass: held off, not refused)
-            return (false, need, true);
+            return (false, need, Miss::Fenced);
         }
         no_memory = miss == Miss::NoMemory;
     }
@@ -1811,11 +1838,11 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
         let miss;
         (ok, need, miss) = resolve_user_fault_once(va, access);
         if let Miss::Fenced = miss {
-            return (false, need, true);
+            return (false, need, Miss::Fenced);
         }
         no_memory = miss == Miss::NoMemory;
     }
-    (ok, need, false)
+    (ok, need, Miss::Other)
 }
 
 /// A help to the drain (a refused call's or a fault's) stops for a thread that was killed (its process's end is published with no lock, ORG4).
@@ -1836,6 +1863,9 @@ enum Miss {
     /// `WALKS_ENDED` here (read under the family's lock when the fault was refused), then the instruction is tried again.
     /// (The fence's need is the try's need.)
     Fenced,
+    /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
+    /// with `arch::fault::STACK_OVERFLOW`, and nothing is retried.
+    Stack,
 }
 
 /// The fault at `va` in `aspace` (its lock held by the caller), under a local memory session: the answer, and the fence's need when a walk held it off
@@ -1911,6 +1941,10 @@ fn resolve_user_fault_once(
                 Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
                 Err(kcore::aspace::FaultError::Quota) => Miss::Quota,
                 Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
+                Err(
+                    kcore::aspace::FaultError::StackQuota
+                    | kcore::aspace::FaultError::StackNoMemory,
+                ) => Miss::Stack,
                 _ => Miss::Other,
             };
             (r.is_ok(), pager_need, miss)
@@ -2593,6 +2627,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_WRITE
         | nr::CHANNEL_READ
         | nr::CHANNEL_READ_TXID
+        // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
+        | nr::CHANNEL_SET_CAPACITY
         | nr::EVENT_CREATE
         | nr::EVENT_SIGNAL
         | nr::PORT_CREATE

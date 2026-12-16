@@ -120,6 +120,14 @@ impl PairTo {
 }
 
 impl ObjId {
+    /// The least id in the order of the derive (a bound for a range over ids, never a live object's).
+    pub const MIN: ObjId = ObjId { index: 0, gen: 0 };
+    /// The greatest id in that order.
+    pub const MAX: ObjId = ObjId {
+        index: u32::MAX,
+        gen: u64::MAX,
+    };
+
     /// An id that names no object ever (no slot has the last index): a placeholder in a batch's array.
     pub const NONE: ObjId = ObjId {
         index: u32::MAX,
@@ -195,6 +203,16 @@ pub trait Object: Send + 'static {
     /// holds none. Never changes what `meter`, `charged_bytes` and `record_bytes` say: the destruction counted those when it began.
     fn take_held(&mut self, _out: &mut [ObjId]) -> usize {
         0
+    }
+    /// The work a destroyed body still has to do besides its references, in units of [`Object::shed`] (a channel's queued messages beyond what one drop frees
+    /// at once: KLIM6): 0 when dropping the body is bounded work. A body with some leaves the full path's inline drop for the dying list's slices.
+    fn shell_units(&self) -> usize {
+        0
+    }
+    /// Free up to `max` of the units `shell_units` counts, from the destroyed body (no lock the body's slot's, no allocation); true while any remain. Never
+    /// changes what `meter`, `charged_bytes` and `record_bytes` say.
+    fn shed(&mut self, _max: usize) -> bool {
+        false
     }
     /// The object this one is paired with, if any (a channel's other end). A peer
     /// reference is *weak*: it does not keep the peer alive.
@@ -2885,12 +2903,19 @@ impl<'a, T: Object> Reach<'a, T> {
                 l.pressure_remove(job, id);
             }
         };
+        // (KLIM10: a job's exception channel whose user end closed is pushed on the job heads' stack, so the reap costs the closes; no ledger, no jobs)
+        let watch_told = |kind: usize, tag: u64| {
+            if let (CLOSE_JOB_EXC, Some(l), Ok(index)) = (kind, ledger, u32::try_from(tag)) {
+                let _ = l.heads().note_closed(JobId::from_index(index));
+            }
+        };
         let mut env = crate::dying::DyEnv {
             shared: self.shared,
             timers: self.timers,
             ans,
             credit: &credit,
             unlist: &unlist,
+            watch_told: &watch_told,
         };
         f(&mut env)
     }
@@ -3440,6 +3465,7 @@ pub(crate) fn take_out<T: Object>(s: &mut Slot<T>) -> Taken<T> {
 fn hot_ok<T: Object>(o: &T, queues: bool) -> bool {
     o.hot_destroyable()
         && o.held_count() == 0
+        && o.shell_units() == 0
         && o.close_watch().is_none()
         && o.track_key().is_none()
         && (o.timer().is_none() || queues)

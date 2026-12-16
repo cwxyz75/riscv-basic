@@ -286,12 +286,60 @@ fn bootimg_rejects_malformed_images() {
     let mut d = bootimg::build(&two).unwrap();
     d[21] = b'a';
     assert_eq!(bootimg::parse(&d), Err(BootImageError::DuplicateName));
-    // empty name, too many entries
+    // empty name
     let empty: [(&[u8], &[u8]); 1] = [(b"", b"1")];
     assert_eq!(bootimg::build(&empty), Err(BootImageError::BadName));
+    // a count that is wrong (KLIM4: there is no count of entries of its own, the table's bytes bound it): the entries it names are not there
     let mut c = good.clone();
     c[5] = 1;
-    assert_eq!(bootimg::parse(&c), Err(BootImageError::TooMany));
+    assert!(bootimg::parse(&c).is_err());
+}
+
+/// KLIM4 (OD407 (4)): the boot image has no entry cap (it was 256): 5,000 entries build and parse, in sorted-name time (the duplicate and conflict checks
+/// sort, they do not compare every pair), and a duplicate or a name that is also a directory is still found among them.
+#[test]
+fn a_boot_image_of_5000_entries_parses() {
+    let names: Vec<Vec<u8>> = (0..5000)
+        .map(|i| format!("bin/p{i:05}").into_bytes())
+        .collect();
+    let files: Vec<(&[u8], &[u8])> = names.iter().map(|n| (n.as_slice(), &b"x"[..])).collect();
+    let img = bootimg::build(&files).unwrap();
+    let entries = bootimg::parse(&img).unwrap();
+    assert_eq!(entries.len(), 5000);
+    assert_eq!(
+        bootimg::find(&img, &entries, b"bin/p04999"),
+        Some(&b"x"[..])
+    );
+    // a duplicate at the far end, and a conflict between two names far apart in the table
+    let mut dup = files.clone();
+    dup.push((names[17].as_slice(), &b"y"[..]));
+    assert_eq!(bootimg::build(&dup), Err(BootImageError::DuplicateName));
+    let mut clash = files.clone();
+    clash.push((b"bin/p00042/x", &b"y"[..]));
+    assert_eq!(bootimg::build(&clash), Err(BootImageError::Conflict));
+    let mut dir_first = files.clone();
+    dir_first.insert(0, (b"zz/a", &b"y"[..]));
+    dir_first.push((b"zz", &b"y"[..]));
+    assert_eq!(bootimg::build(&dir_first), Err(BootImageError::Conflict));
+}
+
+/// A `count` that the table's bytes cannot hold is `Truncated` before anything is allocated for it: a header that names 4 billion entries costs nothing.
+#[test]
+fn a_count_the_length_cannot_hold_is_truncated_with_no_allocation() {
+    for count in [1u32, 2, 1000, u32::MAX] {
+        let mut img = b"BIMG".to_vec();
+        img.extend_from_slice(&count.to_le_bytes());
+        assert_eq!(
+            bootimg::parse(&img),
+            Err(BootImageError::Truncated),
+            "{count}"
+        );
+        assert_eq!(
+            bootimg::parse_prefix(&img, usize::MAX),
+            Err(BootImageError::Truncated),
+            "{count}"
+        );
+    }
 }
 
 #[test]
@@ -500,9 +548,16 @@ fn launch_golden_and_errors() {
     let mut zero = want.clone();
     zero[16..24].fill(0);
     assert_eq!(launch::decode_spawn(&zero), Err(LaunchError::BadImage));
+    // KLIM4: the image has no size of its own (it was 4 MiB): the launcher checks the extent against the VMO; 8 GiB encodes and decodes
     let mut huge = want.clone();
-    huge[16..24].copy_from_slice(&(launch::MAX_IMAGE + 1).to_le_bytes());
-    assert_eq!(launch::decode_spawn(&huge), Err(LaunchError::BadImage));
+    huge[16..24].copy_from_slice(&(1u64 << 33).to_le_bytes());
+    assert_eq!(launch::decode_spawn(&huge).unwrap().image_len, 1 << 33);
+    let big_image = Spawn {
+        image_len: 1 << 33,
+        ..with.clone()
+    };
+    let enc = big_image.encode().unwrap();
+    assert_eq!(launch::decode_spawn(&enc).unwrap(), big_image);
     let mut wrap = want.clone();
     wrap[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
     assert_eq!(

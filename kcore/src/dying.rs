@@ -11,7 +11,7 @@
 //!
 //! **Paying** ([`Dying::pay`]): take the top slot's references out of its body a few at a time (`Object::take_held`), and for each leave the queues
 //! (`Shared::infl_out`, IF1) and release it, which may push the object it names on this list in turn; a body that holds no more is finished: its slot goes
-//! to the epoch retire and the body is dropped (after the slot's lock), or, for a kind with a cleanup, it moves to the **ready** list. **The cleanup**
+//! to the epoch retire and the body is dropped (after the slot's lock; a channel end's queue of more than `INLINE_DROP_MSGS` messages is freed first, `Object::shed`, up to `BATCH` messages a step under the slot's lock, KLIM6), or, for a kind with a cleanup, it moves to the **ready** list. **The cleanup**
 //! ([`Dying::take_cleanup`]) hands one ready body to the caller, who runs the owner's work with **no lock held**, in its own context (the destroyer's: nothing
 //! runs on an unrelated call's tail). A call returns only with its list empty ([`Dying::is_empty`]).
 //!
@@ -40,6 +40,9 @@ pub struct DyEnv<'a, T: Object> {
     pub credit: &'a dyn Fn(JobId, usize, u64),
     /// A destroyed object with a `track_key` (a memory-pressure object) leaves the list of the job that pays for it (ORG2, K18: the job tree holds it).
     pub unlist: &'a dyn Fn(JobId, ObjId),
+    /// A survivor watched for its peer's death was told, `(kind, tag)` of its watch (KLIM10): the owner puts what the tag names where its reaper will find it, with
+    /// no allocation and no wait (a job's exception channel: the job is pushed on the heads' stack of closed channels). Called before the kind's count is bumped.
+    pub watch_told: &'a dyn Fn(usize, u64),
 }
 
 impl<T: Object> DyEnv<'_, T> {
@@ -209,7 +212,9 @@ impl Dying {
     /// A survivor watched for its peer's death was told (ORG1, KSC4): counted for its owner's reaper, after the survivor's word was stored (a reaper that
     /// swaps the counter then finds the death in the object), and noted in this list's own mask.
     fn peer_told<T: Object>(&mut self, env: &mut DyEnv<'_, T>, watch: Option<(usize, u64)>) {
-        if let Some((kind, _)) = watch {
+        if let Some((kind, tag)) = watch {
+            // (the entry first, the count after: a reaper that swaps the count finds the entry)
+            (env.watch_told)(kind, tag);
             if env.shared.dead_peer_bump(kind) {
                 self.dead |= 1u8.checked_shl(kind as u32).unwrap_or(0);
             }
@@ -241,6 +246,9 @@ impl Dying {
         if port {
             shared.obs_counters().port_gone();
         }
+        // (KLIM11: the object leaves its job's lists **before** the credit, which gives back the use that keeps the job's record: a record freed with a list
+        // still naming this object would meet a late removal on a free slot)
+        env.untrack(&obj, id, job);
         if let Some(job) = job {
             (env.credit)(
                 job,
@@ -250,9 +258,8 @@ impl Dying {
         }
         shared.meter_sub(obj.meter().saturating_add(T::q_meter(&q)));
         obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
-        env.untrack(&obj, id, job);
         drop(q);
-        let holds = obj.held_count() > 0;
+        let holds = obj.held_count() > 0 || obj.shell_units() > 0;
         if !holds && !obj.needs_cleanup() {
             shared.release_slot(id.index(), retire);
             return;
@@ -290,17 +297,24 @@ impl Dying {
             let want = budget.saturating_sub(units).clamp(1, BATCH);
             let mut buf = [ObjId::from_parts(0, 0); BATCH];
             let mut n = 0usize;
+            // (nothing taken, but work done: references remain past what one call looks at, or messages were freed and more remain: KLIM6)
+            let mut more = false;
             let cells = env.shared.cells();
             at_in(cells, i, |s| {
                 if let Some(o) = s.obj.as_mut() {
                     if let Some(window) = buf.get_mut(..want) {
                         n = o.take_held(window);
                     }
+                    if n == 0 {
+                        more = o.held_count() > 0 || o.shed(BATCH);
+                    }
                 }
             });
             if n == 0 {
-                self.finish(env, i);
                 units = units.saturating_add(1);
+                if !more {
+                    self.finish(env, i);
+                }
                 continue;
             }
             for &r in buf.iter().take(n) {

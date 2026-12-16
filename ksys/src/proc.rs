@@ -127,8 +127,22 @@ pub trait Machine {
     fn harts_online(&self) -> u64 {
         1
     }
-    /// CPU nanoseconds the threads of job `job` itself have run (SCHED-SMP-SPEC 4.10; the JOB topic sums them over the job's subtree).
-    fn job_cpu_ns(&self, _job: JobId) -> u64 {
+    /// The RAM pages the kernel manages (the MACHINE topic's `ram_pages`, KLIM9); 0 where there is no machine.
+    fn ram_pages(&self) -> u64 {
+        0
+    }
+    /// The machine's commit limit in pages (the MACHINE topic; the JOB topic's page limit in force is never above it); `u64::MAX` (none) where there is
+    /// no machine.
+    fn commit_limit(&self) -> u64 {
+        u64::MAX
+    }
+    /// The pages of the commit limit not yet promised (the MACHINE topic and the JOB topic's room); `u64::MAX` (none) where there is no machine.
+    fn commit_room(&self) -> u64 {
+        u64::MAX
+    }
+    /// CPU nanoseconds the threads of job `job` and of the jobs below it have run, ever (SCHED-SMP-SPEC 4.10; the JOB topic's `cpu_ns`). One load, kept as the jobs
+    /// charge (KLIM12): no walk of the jobs.
+    fn job_subtree_cpu_ns(&self, _job: JobId) -> u64 {
         0
     }
     /// Nanoseconds job `job`'s threads have run at a real-time base priority in the current 100 ms window (the JOB topic's `rt_used`).
@@ -2342,7 +2356,7 @@ fn arena_stretches(own: Option<(u64, u64)>) -> [(u64, u64); 3] {
     let hi = abi::user::STACK_ARENA_BASE - GAP;
     let mut zones = [
         (
-            abi::user::STACK_TOP - abi::user::STACK_PAGES * 4096 - GAP,
+            abi::user::STACK_TOP - abi::user::STACK_RESERVE_PAGES * 4096 - GAP,
             abi::user::STACK_TOP + GAP,
         ),
         (hi, hi),
@@ -2380,7 +2394,7 @@ pub fn place_anywhere(
     const BLOCK: u64 = kcore::aspace::BLOCK_BYTES;
     const GAP: u64 = abi::user::ANYWHERE_STACK_GAP_PAGES * 4096;
     // (the stack and its gaps: nothing of ANYWHERE's lands in `[ZONE_LO, ZONE_HI)`, nor within a gap of the arena's top)
-    const ZONE_LO: u64 = abi::user::STACK_TOP - abi::user::STACK_PAGES * 4096 - GAP;
+    const ZONE_LO: u64 = abi::user::STACK_TOP - abi::user::STACK_RESERVE_PAGES * 4096 - GAP;
     const ZONE_HI: u64 = abi::user::STACK_TOP + GAP;
     let hi = abi::user::STACK_ARENA_BASE - GAP;
     // (T318: for a LARGE VMO mapped from page `phase` of it, a place whose page number is congruent to `phase` modulo a block, so that the mapping's whole
@@ -2708,9 +2722,15 @@ fn map_flags(vmos: &Vmos, vid: u64, a: &[u64; 6]) -> Result<(bool, Perms), Statu
     }
     let anywhere = flags & abi::map_flags::ANYWHERE != 0;
     let replace = flags & abi::map_flags::REPLACE != 0;
-    let flags = flags & !(abi::map_flags::ANYWHERE | abi::map_flags::REPLACE);
+    let growsdown = flags & abi::map_flags::GROWSDOWN != 0;
+    let flags =
+        flags & !(abi::map_flags::ANYWHERE | abi::map_flags::REPLACE | abi::map_flags::GROWSDOWN);
     // (REPLACE names the range it replaces: never with ANYWHERE, T306)
     if anywhere && (vaddr != 0 || replace) {
+        return Err(Status::InvalidArgs);
+    }
+    // (KLIM4: a grow-down mapping commits the pages of a RESERVE VMO as faults reach them: no other kind of VMO, and no replacement of a range by one)
+    if growsdown && (replace || !vmos.is_reserve(vid)) {
         return Err(Status::InvalidArgs);
     }
     let probe = if anywhere { abi::user::BASE } else { vaddr };
@@ -2773,12 +2793,32 @@ fn map_commit<M: PhysMem>(
             _ => Status::InvalidArgs,
         });
     }
+    // (KLIM4: marked before the tables and the merge, with the space's lock held: no fault sees the region without it; `map_flags` checked the VMO)
+    if a[5] & abi::map_flags::GROWSDOWN != 0 {
+        map_growsdown(space, mem, (vid, vaddr))?;
+    }
     if !prebuilt {
         map_tables((tjob, &mut *space), mem, (vid, vaddr, offset, length))?;
     }
     // a mapping that touches one of the same VMO with the same permissions becomes part of it (fewer regions)
     space.merge_near_in(mem, vaddr, vaddr + length);
     Ok(())
+}
+
+/// Mark the mapping `map_commit` just made as one that grows down (KLIM4); it was checked to be a RESERVE VMO's, and a refusal takes the mapping away
+/// again. A frame of its own (KT13).
+#[inline(never)]
+fn map_growsdown<M: PhysMem>(
+    space: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    (vid, vaddr): (u64, u64),
+) -> Result<(), Status> {
+    let f = mem.fam(vid);
+    if space.set_growsdown(f.vmos, vaddr) {
+        return Ok(());
+    }
+    let _ = space.unmap_region(f.mm, f.vmos, f.jobs, vaddr);
+    Err(Status::InvalidArgs)
 }
 
 /// The page tables of a mapping `map_commit` just made, charged exactly; a refusal takes the mapping away again. A frame of its own (KT13).
@@ -3084,56 +3124,145 @@ fn process_clone_region<M: PhysMem, X: Machine>(
     Ok((None, None))
 }
 
-/// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` (OD235 (5), a frame of its own: KT13): `process_clone_handles(source, target)` copies every handle of
-/// the source that has DUPLICATE into the same slot, with the same generation and rights, of the target's empty table, so that a handle value means the
-/// same object in the target as in the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running,
-/// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
-/// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
-/// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs both tables (the
-/// two tables and the registry) and the job ledger, like `handle_duplicate` and a transfer; no address space.
+/// A `process_clone_handles` under way (OD235 (5), OD407 (5), KLIM5): what [`clone_handles_begin`] decided and [`clone_handles_step`] goes on from. The kernel
+/// drives the steps, each in a section of its own (`CloneRun::step_tables` says which tables it holds), with a preemption point between two; it keeps nothing else between them.
+#[derive(Debug)]
+pub struct CloneRun {
+    spid: u64,
+    tpid: u64,
+    job: JobId,
+    /// Whether the room is made and paid for, and the copy is what is left.
+    copying: bool,
+}
+
+impl CloneRun {
+    /// The source's and the target's process ids.
+    pub fn processes(&self) -> (u64, u64) {
+        (self.spid, self.tpid)
+    }
+}
+
+/// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` on the host (the kernel takes the steps below itself, a section each): the whole call in one hold of both tables.
 #[inline(never)]
 fn process_clone_handles<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
+    let Some(mut run) = clone_handles_begin(a, c)? else {
+        return Ok((None, None));
+    };
+    while !clone_handles_step(&mut run, c)? {}
+    Ok((None, None))
+}
+
+/// `process_clone_handles(source, target)` (OD235 (5), T315, a frame of its own: KT13) copies every handle of the source that has DUPLICATE into the same slot,
+/// with the same generation and rights, of the target's table (which has never held a handle), so that a handle value means the same object in the target as in
+/// the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running, both in the same
+/// job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the target's table never
+/// having held a handle (BAD_STATE otherwise). It works in steps (KW1, AC7), a section holding the two tables each and a preemption point between two:
+///
+/// 1. **This one** (the first section): the checks, then the target's table is marked as being cloned into (no handle can be inserted, `process_start` is
+///    refused, a second clone is refused) for `n` slots, `n` being the source's slot count now (a slot it makes later is not copied). Nothing is allocated.
+/// 2. [`clone_handles_step`] makes the room for the `n` slots (their vector, the free list and the readers' cells), [`CLONE_RESERVE`](kcore::handle::CLONE_RESERVE)
+///    slots a step, each step holding the target's table alone and charging what it made to the target's job as kernel bytes (QUOTA or NO_MEMORY, and then the
+///    step's room is given back and the target is empty and unmarked, with the room the earlier steps paid for).
+/// 3. Then it copies [`CLONE_SLICE`](kcore::handle::CLONE_SLICE) slots a step, each handle taking a new reference of its object. Nothing in the copy can fail.
+///
+/// The copy is not one snapshot of the source: each slice is the source as it was in its own section. No authority is made by that (every handle copied was held
+/// with DUPLICATE at some instant of the call). Returns the run to step, or `None` when there is nothing to copy (the source has no slot).
+#[inline(never)]
+pub fn clone_handles_begin<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<Option<CloneRun>, Status> {
     let PCtx {
-        objs,
-        procs,
-        mem,
-        me,
-        ..
+        objs, procs, me, ..
     } = c;
     let (spid, tpid, job) = clone_handles_check(a, objs, procs, *me)?;
-    // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
-    // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
-    let plan = clone_plan_of(procs, spid, tpid)?;
+    let source = procs.get(&spid).ok_or(Status::BadState)?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    let jobs = mem.ledger();
+    let n = source.handles.held_ref().slot_count();
+    let limit = source.handles.held_ref().handle_limit();
+    // (one process is both: its table has no slot, and so has nothing to copy: the call is not made on one table twice)
+    if spid == tpid {
+        return Ok(None);
+    }
+    target.handles.held_mut().clone_begin(n, limit)?;
+    Ok(target.handles.held_ref().is_cloning().then_some(CloneRun {
+        spid,
+        tpid,
+        job,
+        copying: false,
+    }))
+}
+
+impl CloneRun {
+    /// The tables a step holds: the target's while the room is made (only it is written), both while the handles are copied (the source's is read).
+    pub fn step_tables(&self) -> crate::handles::TableNeed {
+        if self.copying {
+            crate::handles::TableNeed::Pair(self.spid, self.tpid)
+        } else {
+            crate::handles::TableNeed::One(self.tpid)
+        }
+    }
+}
+
+/// One step of a `process_clone_handles` (see [`clone_handles_begin`]), under the locks `CloneRun::step_tables` says: a step of the room (each step pays for what
+/// it made), or a slice of the copy. `Ok(true)` when the call is done. BAD_STATE when the source or the target has ended meanwhile (while the room is made, a
+/// target that lives is given back as it was, with the room made so far, and can be cloned into again; once the copy has begun it is left as it is, for its teardown,
+/// and can never be started); QUOTA or NO_MEMORY from a step of the room (the step's room is given back, and the target is as above). The copy cannot fail.
+#[inline(never)]
+pub fn clone_handles_step<M: PhysMem, X: Machine>(
+    run: &mut CloneRun,
+    c: &mut PCtx<'_, M, X>,
+) -> Result<bool, Status> {
+    let PCtx {
+        objs, procs, mem, ..
+    } = c;
+    let target = procs.get(&run.tpid).ok_or(Status::BadState)?;
+    // (a source whose record is gone is an ended one: the target is given back below, as for one that is ending)
+    let source = procs.get(&run.spid);
+    // (a process that has ended is being torn down, which empties its table a slice at a time: no handle may be added to it, nor a dying table read as a source)
+    if source.is_none_or(|s| s.exit_code().is_some() || s.killed().is_some())
+        || target.exit_code().is_some()
+        || target.killed().is_some()
+    {
+        if !run.copying && target.exit_code().is_none() && target.killed().is_none() {
+            let _ = target.handles.held_mut().clone_cancel();
+        }
+        return Err(Status::BadState);
+    }
+    if !run.copying {
+        let jobs = mem.ledger();
+        let job = run.job;
+        let ready = target.handles.held_mut().clone_reserve(|n| {
+            jobs.at(|j| j.charge(job, kcore::job::Resource::KernelBytes, n))
+                .map_err(crate::job_status)
+        })?;
+        run.copying = ready;
+        return Ok(false);
+    }
+    // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
+    let own = target.obj();
+    let source = source.ok_or(Status::BadState)?; // (cannot be none here: checked above)
     target
         .handles
         .held_mut()
-        .install_clone(objs, plan, |n| {
-            jobs.at(|j| j.charge(job, kcore::job::Resource::KernelBytes, n))
-                .map_err(crate::job_status)
-        })
-        .map(|_| (None, None))
+        .clone_slice(source.handles.held_ref(), objs, own)
 }
 
-/// The plan of `process_clone_handles`: the source's table read for the handles to copy, leaving out the target's own process object (a frame of its
-/// own: KT13).
+/// A `process_clone_handles` given up between two steps (its caller was killed), under the target's table only (`TableNeed::One`): while the room is made the target
+/// is given back as it was; once the copy has begun it stays as it is. Never fails.
 #[inline(never)]
-fn clone_plan_of(
-    procs: &ProcTable,
-    spid: u64,
-    tpid: u64,
-) -> Result<kcore::handle::ClonePlan, Status> {
-    let own = procs.get(&tpid).and_then(|t| t.obj());
-    procs
-        .get(&spid)
-        .ok_or(Status::BadState)?
-        .handles
-        .held_ref()
-        .clone_plan(own)
+pub fn clone_handles_cancel<M: PhysMem, X: Machine>(run: &CloneRun, c: &mut PCtx<'_, M, X>) {
+    if run.copying {
+        return;
+    }
+    if let Some(target) = c.procs.get(&run.tpid) {
+        if target.exit_code().is_none() && target.killed().is_none() {
+            let _ = target.handles.held_mut().clone_cancel();
+        }
+    }
 }
 
 /// The process id a handle of `me` names, with `need` (a frame of its own: KT13).
@@ -3175,13 +3304,9 @@ fn clone_handles_check(
         return Err(Status::BadState);
     }
     let job = target.job;
-    // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
-    if target.handles.held_ref().slot_count() != 0 {
+    // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it; and one a clone is filling)
+    if target.handles.held_ref().slot_count() != 0 || target.handles.held_ref().is_cloning() {
         return Err(Status::BadState);
-    }
-    // (KW1, AC7: the copy walks every slot of the source, and of the plan, in one section: a table of more slots is TOO_BIG, before any effect)
-    if source.handles.held_ref().slot_count() > abi::limits::CLONE_HANDLE_SLOTS {
-        return Err(Status::TooBig);
     }
     Ok((spid, tpid, job))
 }
@@ -3205,6 +3330,18 @@ fn clone_do<M: PhysMem, X: Machine>(
     cl: &CloneCall,
     prebuilt: bool,
 ) -> Result<(), Status> {
+    // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
+    // grows by the fault as the parent's did, and costs nothing to make: a fork does not pay for 8 MiB of stack, only for the pages the parent has)
+    if cl.snapshot && cl.region.grows {
+        let gap = {
+            let f = c.mem.fam(cl.region.vmo);
+            f.vmos
+                .uncommitted_prefix(cl.region.vmo, cl.region.vmo_page, cl.region.pages)
+        };
+        if gap > 0 {
+            return clone_grown(c, cl, gap, prebuilt);
+        }
+    }
     let (map_vmo, map_page, child) = {
         let f = c.mem.fam(cl.region.vmo);
         clone_source(f.vmos, f.jobs, &cl.region, cl.vmo_job, cl.snapshot)?
@@ -3225,6 +3362,129 @@ fn clone_do<M: PhysMem, X: Machine>(
         clone_attach(c, ch, &cl.region);
     }
     Ok(())
+}
+
+/// `clone_do` of a grow-down region whose first `gap` pages have nothing behind them (KLIM4): those pages are a new RESERVE VMO in the target's job, mapped
+/// grow-down (nothing is charged), and the rest is the SNAPSHOT child as for any region. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: gap is at most the region's pages; the region's end was checked
+#[inline(never)]
+fn clone_grown<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    cl: &CloneCall,
+    gap: u64,
+    prebuilt: bool,
+) -> Result<(), Status> {
+    let fresh = clone_fresh_reserve(&mut *c.mem, gap, cl.target_job)?;
+    let low = kcore::aspace::RegionInfo {
+        pages: gap,
+        vmo: fresh,
+        koid: 0,
+        vmo_page: 0,
+        grows: true,
+        ..cl.region
+    };
+    let end_low = cl.vaddr + gap * 4096;
+    let placed = clone_map(
+        c,
+        cl.tpid,
+        &low,
+        (cl.vaddr, end_low, cl.target_job, prebuilt),
+        (fresh, 0, None),
+    );
+    let marked = placed.and_then(|()| clone_mark_grows(c, cl.tpid, fresh, cl.vaddr));
+    {
+        // (the region holds its own reference now, or nothing was made)
+        let f = c.mem.fam(fresh);
+        let _ = f.vmos.release(f.mm, f.jobs, fresh);
+    }
+    marked?;
+    if gap == cl.region.pages {
+        return Ok(());
+    }
+    let high = kcore::aspace::RegionInfo {
+        pages: cl.region.pages - gap,
+        vmo_page: cl.region.vmo_page + gap,
+        ..cl.region
+    };
+    let rest = (|| {
+        let (map_vmo, map_page, child) = {
+            let f = c.mem.fam(high.vmo);
+            clone_source(f.vmos, f.jobs, &high, cl.vmo_job, true)?
+        };
+        clone_map(
+            c,
+            cl.tpid,
+            &high,
+            (
+                end_low,
+                cl.vaddr + cl.region.pages * 4096,
+                cl.target_job,
+                prebuilt,
+            ),
+            (map_vmo, map_page, child),
+        )?;
+        if let Some(ch) = child {
+            clone_attach(c, ch, &high);
+        }
+        Ok(())
+    })();
+    if rest.is_err() {
+        // (nothing of the call is left: the lower part goes again; no page of it was ever mapped)
+        clone_unmap_low(c, cl, (fresh, gap));
+    }
+    rest
+}
+
+/// A new RESERVE VMO of `pages` pages in a family of its own, charged to `job` (nothing: RESERVE). A frame of its own (KT13).
+#[inline(never)]
+fn clone_fresh_reserve<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pages: u64,
+    job: JobId,
+) -> Result<u64, Status> {
+    let f = mem.fresh()?;
+    f.vmos.reserve_one()?;
+    f.vmos
+        .create_with(f.jobs, pages, job, true)
+        .map_err(|x| match x {
+            kcore::aspace::VmoError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        })
+}
+
+/// Mark the region just made at `vaddr` in `tpid` as one that grows down (its VMO `vmo` is RESERVE). A frame of its own (KT13).
+#[inline(never)]
+fn clone_mark_grows<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    tpid: u64,
+    vmo: u64,
+    vaddr: u64,
+) -> Result<(), Status> {
+    let CallCtx { mem, spaces, .. } = c;
+    let f = mem.fam(vmo);
+    if spaces.get_mut(tpid).set_growsdown(f.vmos, vaddr) {
+        Ok(())
+    } else {
+        let _ = spaces
+            .get_mut(tpid)
+            .unmap_region(f.mm, f.vmos, f.jobs, vaddr);
+        Err(Status::InvalidArgs)
+    }
+}
+
+/// `clone_grown`'s lower region taken away again after the rest failed, and the page tables it had built given back to the target's job (nothing of the
+/// target ever ran, so no walk of them is cached: no flush is owed). A frame of its own (KT13).
+#[inline(never)]
+fn clone_unmap_low<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    cl: &CloneCall,
+    (fresh, gap): (u64, u64),
+) {
+    let CallCtx { mem, spaces, .. } = c;
+    let f = mem.fam(fresh);
+    let target = spaces.get_mut(cl.tpid);
+    let _ = target.unmap_region(f.mm, f.vmos, f.jobs, cl.vaddr);
+    target.release_tables(f.mm, f.jobs, cl.target_job, cl.vaddr, gap);
 }
 
 /// A SNAPSHOT clone's child joins the family only now (nothing could fail since `child_prepare`); the region holds its own reference, and the

@@ -125,12 +125,20 @@ pub struct ThreadSched {
     pub cpu_alarm: Time,
     /// The CPU clock of the thread's process, which every charge of this thread adds to (OF2): its tag in the `ClockTable`; 0 for a kernel thread.
     pub pclock: crate::cpuclock::ClockTag,
-    pub group: u32,
-    pub job: u32,
+    /// The job's tag for the CPU accounting (`jobsched::JobSchedTable::tag`): the slot's generation above its slot, 32 bits each (KLIM1); 0 for none.
+    pub job_words: [u32; 2],
     pub class_words: [u64; 4],
     /// The park word (SCHED-SMP-SPEC 3.7): whether a wake counts. (Plain here: this core runs under one lock; the
     /// atomic protocol is `kcore::park`.)
     pub park: crate::park::ParkState,
+}
+
+impl ThreadSched {
+    /// The job's CPU accounting tag (`JobSchedTable::tag`: 32 bits of generation above 32 of slot; 0 for none), kept as two words so that the record stays the
+    /// size it was (KT13: the scheduler's frames hold records by value).
+    pub fn job(&self) -> u64 {
+        u64::from(self.job_words[0]) | (u64::from(self.job_words[1]) << 32)
+    }
 }
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
@@ -175,8 +183,7 @@ fn debug_threadsched_2(s: &ThreadSched, d: &mut core::fmt::DebugStruct<'_, '_>) 
     d.field("started", &s.started);
     d.field("cpu", &s.cpu);
     d.field("cpu_alarm", &s.cpu_alarm);
-    d.field("group", &s.group);
-    d.field("job", &s.job);
+    d.field("job", &s.job());
 }
 
 /// Fields of `ThreadSched`'s `Debug`, a few per frame (KT13).
@@ -943,6 +950,8 @@ pub struct HartRq<N: Class> {
     pub bad_picks: u32,
     /// Where the running thread's job is charged (SCHED-SMP-SPEC 4.10): the table is shared by every hart's queue.
     jobs: Option<alloc::sync::Arc<crate::jobsched::JobSchedTable>>,
+    /// This queue's hart (KLIM12: the cells a charge goes to).
+    hart: usize,
     /// The RT window (`now / RT_WINDOW`) the figures below belong to, and the RT-band time this hart has run in it (NM1's throttle).
     win: u64,
     rt_ran: Time,
@@ -975,6 +984,7 @@ impl<N: Class> HartRq<N> {
             next_tid: 1,
             bad_picks: 0,
             jobs: None,
+            hart: 0,
             win: 0,
             rt_ran: 0,
             demoted: BTreeSet::new(),
@@ -995,9 +1005,17 @@ impl<N: Class> HartRq<N> {
         self.jobs = Some(table);
     }
 
+    /// This queue is hart `hart`'s: its charges go to that hart's cells of the job table.
+    pub fn set_hart(&mut self, hart: usize) {
+        self.hart = hart;
+    }
+
     /// Which job a thread's time is charged to (a kernel thread keeps job 0, the root's).
-    pub fn set_job(&mut self, tid: Tid, job: u32) -> Result<(), Error> {
-        self.threads.get_mut(&tid).ok_or(Error::NoSuchThread)?.job = job;
+    pub fn set_job(&mut self, tid: Tid, job: u64) -> Result<(), Error> {
+        self.threads
+            .get_mut(&tid)
+            .ok_or(Error::NoSuchThread)?
+            .job_words = [job as u32, (job >> 32) as u32];
         Ok(())
     }
 
@@ -1028,7 +1046,11 @@ impl<N: Class> HartRq<N> {
                 put((self.now + (RT_HART_MAX - self.rt_ran)).min(window_end));
             }
             if band(t.base.prio) == Band::Rt {
-                if let Some(left) = self.jobs.as_ref().and_then(|j| j.rt_left(t.job, self.now)) {
+                if let Some(left) = self
+                    .jobs
+                    .as_ref()
+                    .and_then(|j| j.rt_left(t.job(), self.now))
+                {
                     // (other harts drain the same budget and this hart cannot see them: look again every `RT_ACCT_PERIOD`, so an exhausted job
                     // is found within that, on every hart that runs one of its real-time threads)
                     put((self.now + left.clamp(1, RT_ACCT_PERIOD)).min(window_end));
@@ -1135,7 +1157,7 @@ impl<N: Class> HartRq<N> {
             && self
                 .jobs
                 .as_ref()
-                .is_some_and(|j| j.exhausted(t.job, self.now))
+                .is_some_and(|j| j.exhausted(t.job(), self.now))
     }
 
     /// Demote `t` (a thread that is running or about to be queued) if its base is real-time and its job has used its budget in this
@@ -1147,7 +1169,7 @@ impl<N: Class> HartRq<N> {
         if t.demoted_window != 0 || band(t.base.prio) != Band::Rt || band(t.eff) != Band::Rt {
             return false;
         }
-        if !j.exhausted(t.job, self.now) {
+        if !j.exhausted(t.job(), self.now) {
             return false;
         }
         t.undemoted = t.eff;
@@ -1197,8 +1219,9 @@ impl<N: Class> HartRq<N> {
         if let Some(j) = &self.jobs {
             // (real-time time is what a thread of real-time **base** priority runs *in the band*: a demoted thread runs as a normal one, and
             // counting it would keep the figure growing for the rest of the window after the budget is spent)
-            j.charge(
-                t.job,
+            j.charge_on(
+                self.hart,
+                t.job(),
                 ran,
                 band(t.base.prio) == Band::Rt && t.demoted_window == 0,
                 self.now,
@@ -1253,8 +1276,7 @@ impl<N: Class> HartRq<N> {
                 cpu: 0,
                 cpu_alarm: crate::cpuclock::NEVER,
                 pclock: 0,
-                group: 0,
-                job: 0,
+                job_words: [0; 2],
                 class_words: [0; 4],
                 park: crate::park::ParkState::Idle,
             },
@@ -1668,7 +1690,8 @@ impl<N: Class> HartRq<N> {
 
     /// Say a CPU alarm is (still) reached: this hart's next event is now (the timer table had more due than one interrupt takes).
     pub fn raise_cpu_hit(&mut self) {
-        self.cpu_hit = crate::cpuclock::CpuHits::all();
+        // (merged: the subjects the hit already names stay named, for a walk finds them only after the cursor reaches them)
+        self.cpu_hit.merge(crate::cpuclock::CpuHits::all());
     }
 
     /// Give thread `tid` its CPU alarm (the CPU time at which a timer on its clock waits; `NEVER`: none).
@@ -1860,8 +1883,7 @@ impl<N: Class> HartRq<N> {
                 cpu: 0,
                 cpu_alarm: crate::cpuclock::NEVER,
                 pclock: 0,
-                group: 0,
-                job: 0,
+                job_words: [0; 2],
                 class_words: [0; 4],
                 park: crate::park::ParkState::Idle,
             },

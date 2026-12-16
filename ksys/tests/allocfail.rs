@@ -365,13 +365,10 @@ fn dispatch(w: &mut World, n: usize, a: [u64; 6]) -> Reply {
 fn armed_cleanup(w: &mut World) {
     // (T177: the sweep of what nothing can reach runs here too, under the failing allocator: it must give up without freeing anything reachable)
     let mut roots: Vec<kcore::object::ObjId> = Vec::new();
-    if roots
-        .try_reserve(w.handles.len() + kcore::job::MAX_JOBS)
-        .is_ok()
-    {
+    if roots.try_reserve(w.handles.len() + w.jobs.slots()).is_ok() {
         roots.extend(w.handles.objects());
         // (JBO1: a job object held by its structure reference is a root)
-        roots.extend(w.jobs.heads().held_objects());
+        roots.extend(w.jobs.heads().held_objects_whole_table());
         w.objs.cx().sweep(&roots);
     }
     while let Some(o) = w.objs.cx().take_cleanup() {
@@ -390,6 +387,8 @@ fn armed_cleanup(w: &mut World) {
     }
     let n = w.objs.cx().take_notify();
     w.objs.cx().recycle_notify(n);
+    // (KLIM1: the collector's unlink of the jobs that died: their slots leave their parents' lists and the parents' uses go)
+    w.jobs.unlink_pending(usize::MAX);
 }
 
 /// The child: run one scenario with the `n`-th allocation failing (and, in the persistent mode, every one after it) and check what is left.
@@ -813,6 +812,38 @@ fn pscenarios() -> Vec<PScenario> {
                             .replace(&mut w.objs.cx(), e, nodup)
                             .unwrap();
                     }
+                }
+                let _ = go(w, nr::PROCESS_CLONE_HANDLES, [h1.0, ph, 0, 0, 0, 0]);
+            },
+        },
+        PScenario {
+            // KLIM5 (OD407 (5)): a table of more than one step of room (`CLONE_RESERVE` slots), so that an allocation fails in the first step, in the second, and
+            // in a slice's push (which must have its room): after each NO_MEMORY the table is empty and unmarked (the scenario runs the call once per armed allocation: it does not retry)
+            name: "process_clone_handles_in_steps",
+            run: |w, go| {
+                for pid in [1, 2] {
+                    w.procs.get_mut(&pid).unwrap().handles = kcore::fbox::FBox::try_new(
+                        klock::htcell::HtCell::standalone(0, kcore::handle::MAX_SLOTS),
+                    )
+                    .ok()
+                    .expect("a handle table");
+                }
+                let (ph, _v) = w.handles(2);
+                let p = w.procs.get(&1).unwrap();
+                let (h1, _) = kcore::ipc::process_object_create_in(
+                    &mut w.objs.cx(),
+                    p.handles.held_mut(),
+                    1,
+                    false,
+                    &mut PW::quota(&mut w.jobs),
+                )
+                .unwrap();
+                let e = kcore::ipc::event_create(&mut w.objs.cx(), p.handles.held_mut()).unwrap();
+                while p.handles.held_ref().slot_count() < kcore::handle::CLONE_RESERVE + 100 {
+                    p.handles
+                        .held_mut()
+                        .duplicate(&mut w.objs.cx(), e, abi::rights::Rights::SAME)
+                        .unwrap();
                 }
                 let _ = go(w, nr::PROCESS_CLONE_HANDLES, [h1.0, ph, 0, 0, 0, 0]);
             },

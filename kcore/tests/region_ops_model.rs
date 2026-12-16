@@ -520,6 +520,49 @@ fn range_operations_at_the_region_limit_need_exactly_the_room_they_use() {
     );
 }
 
+/// KLIM3: the limit and the count of regions are 32 bits. A job limit of 40,000 answers QUOTA at the 40,001st region (a `u16` clamped it to 16,384, and
+/// the backstop to 16,384 as well), the backstop 65,530 answers TOO_MANY at the 65,531st.
+#[test]
+fn a_job_limit_above_sixteen_thousand_is_quota_and_the_backstop_is_sixty_five_thousand() {
+    use abi::limits::MAX_REGIONS;
+    assert_eq!(MAX_REGIONS, 65_530, "Linux's vm.max_map_count");
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let id = vmos.create(&mut jobs, 2);
+    let at = |i: usize| BASE + (i as u64) * 4 * PAGE;
+    let rw = pm(true, true, false);
+    // a job's limit of 40,000
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    a.set_region_limit(40_000);
+    for i in 0..40_000 {
+        a.map_region(&mut vmos, at(i), 2, id, 0, rw).unwrap();
+    }
+    assert_eq!(
+        a.map_region(&mut vmos, at(40_000), 2, id, 0, rw),
+        Err(RegionError::Quota),
+        "the 40,001st is the job's limit"
+    );
+    assert_eq!(a.region_count(), 40_000);
+    // a limit above the backstop is the backstop, and a limit beyond 32 bits too
+    for limit in [MAX_REGIONS as u64 + 1, u64::from(u32::MAX) + 5, u64::MAX] {
+        a.set_region_limit(limit);
+        for i in a.region_count()..MAX_REGIONS {
+            a.map_region(&mut vmos, at(i), 2, id, 0, rw).unwrap();
+        }
+        assert_eq!(a.region_count(), MAX_REGIONS, "limit {limit}");
+        assert_eq!(
+            a.map_region(&mut vmos, at(MAX_REGIONS), 2, id, 0, rw),
+            Err(RegionError::TooMany),
+            "the 65,531st is the machine's, not the job's"
+        );
+    }
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
+}
+
 /// T306 (T208 (4)): a thread's stack is freed by its VMO. A stack whose program protected its foot to no access (a guard page) and a page in its middle
 /// read-only is four regions; freeing the regions of its VMO in its range takes all four, with their pages, and leaves a neighbour of another VMO
 /// alone. Freeing only the region at its base (what the kernel did) would leave three.

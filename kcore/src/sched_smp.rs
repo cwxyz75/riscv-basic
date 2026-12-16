@@ -762,7 +762,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 r.state,
                 r.park,
                 r.deadline,
-                r.job,
+                r.job(),
                 r.cpu / 1_000_000
             )
         })
@@ -945,6 +945,12 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.lq(h).raise_cpu_hit();
     }
 
+    /// Put `hits` on hart `h` (the CPU timers' interrupt had more due than one fires: the subjects that still have timers due, and a walk of the subjects to go
+    /// on): its next event is now.
+    pub fn raise_cpu_hits(&self, h: usize, hits: crate::cpuclock::CpuHits) {
+        self.lq(h).merge_cpu_hit(hits);
+    }
+
     /// Give thread `tid` the CPU time at which a timer on its clock waits (`NEVER`: none) and make its hart look at its alarm again (marked: one poke is owed).
     /// The record's home is looked at again under the lock (a pull or a migrating wake moves it).
     pub fn set_cpu_alarm(&self, tid: Tid, at: Time) -> Result<(), Error> {
@@ -972,7 +978,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.clocks.set_alarm(tag, at);
         if at != crate::cpuclock::NEVER && self.clocks.reached(tag, at) {
             if let Some(h) = (0..self.harts()).find(|&h| self.is_online(h)) {
-                self.lq(h).raise_cpu_hit();
+                // (the hit names the process: found by a search of its own, not by the walk of every subject)
+                let mut hit = crate::cpuclock::CpuHits::NONE;
+                hit.add(crate::cpuclock::Subject::Process(tag));
+                self.lq(h).merge_cpu_hit(hit);
             }
         }
         self.mark_all_online();
@@ -994,6 +1003,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     pub fn set_job_table(&self, table: Arc<crate::jobsched::JobSchedTable>) {
         for h in 0..self.harts() {
             self.lq(h).set_job_table(table.clone());
+            self.lq(h).set_hart(h);
         }
     }
 
@@ -1005,7 +1015,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// The job a thread's time is charged to (default 0: the root's, which is where kernel threads stay).
-    pub fn set_job(&self, tid: Tid, job: u32) -> Result<(), Error> {
+    pub fn set_job(&self, tid: Tid, job: u64) -> Result<(), Error> {
         let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
         self.lq(home).set_job(tid, job)
     }
@@ -1492,8 +1502,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             cpu: 0,
             cpu_alarm: crate::cpuclock::NEVER,
             pclock: 0,
-            group: 0,
-            job: 0,
+            job_words: [0; 2],
             class_words: [0; 4],
             park: crate::park::ParkState::Idle,
         };

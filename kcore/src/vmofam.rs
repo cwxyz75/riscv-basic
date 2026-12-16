@@ -163,6 +163,14 @@ impl JobsAt for SecJobs<'_> {
     fn promised_build(&mut self, f: &mut dyn FnMut()) {
         self.inner.promised_build(f)
     }
+
+    fn growth_begin(&mut self) -> u64 {
+        self.inner.growth_begin()
+    }
+
+    fn growth_end(&mut self, mark: u64) {
+        self.inner.growth_end(mark)
+    }
 }
 
 /// Every VMO in one store: every section is that store (`Vmos::new`).
@@ -264,18 +272,58 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
 /// fit. A VMO made is a family made, so `job::VMO_RECORD_BYTES` pays for it (`kcore/tests/record_bytes.rs`).
 pub const FAMILY_CELL_BYTES: usize = 640;
 
-/// Bits of a tag that name the slot (`index + 1`); the rest are the slot's generation.
-pub const TAG_INDEX_BITS: u32 = 20;
-/// The most families at once.
-pub const MAX_FAMILIES: usize = (1 << TAG_INDEX_BITS) - 1;
-/// The last generation of a family slot: it is retired after it (CNT1).
-pub const TAG_GEN_MAX: u32 = (1 << (32 - TAG_INDEX_BITS)) - 1;
+/// The fewest bits of a tag that name the slot (`index + 1`); the rest are the slot's generation. The split is chosen at boot from RAM (KLIM3,
+/// OD407 (3)): [`index_bits_for`] gives the table's, 20 (a generation of 12 bits) below 4 GiB of RAM and up to [`MAX_INDEX_BITS`] above.
+pub const MIN_INDEX_BITS: u32 = 20;
+/// The most bits of a tag that name the slot: 2^26 families at a generation of 6 bits, the bound of the object cells (`klock::objcells`).
+pub const MAX_INDEX_BITS: u32 = 26;
+
+/// The bits of a tag that name the slot (`index + 1`) in a table made for `objects` live objects (the objects backstop, RAM / 4096): the smallest
+/// number whose slots (less the one that means "no slot") number at least the objects, between [`MIN_INDEX_BITS`] and [`MAX_INDEX_BITS`], so the
+/// live ceiling of families follows the objects backstop. Up to 4 GiB less a page of RAM is today's 20 / 12 (4 GiB itself, 2^20 objects, is 21 / 11); 256 GiB is 26 / 6.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `leading_zeros` is at most `usize::BITS`, so the difference does not underflow
+pub fn index_bits_for(objects: usize) -> u32 {
+    let n = objects.saturating_add(1);
+    // (ceil(log2(n)): the bits that count `n` values)
+    let bits = usize::BITS - n.saturating_sub(1).leading_zeros();
+    bits.clamp(MIN_INDEX_BITS, MAX_INDEX_BITS)
+}
+
+/// The most families at once in a table of `index_bits` bits of slot.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `index_bits` is MIN_INDEX_BITS to MAX_INDEX_BITS, so the shift is below 64 and the power is at least 1
+pub const fn max_families(index_bits: u32) -> usize {
+    (1usize << index_bits) - 1
+}
+
+/// The last generation of a family slot in a table of `index_bits` bits of slot: the slot is retired after it (CNT1).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `index_bits` is MIN_INDEX_BITS to MAX_INDEX_BITS, so 32 - index_bits is 6 to 12 and the power is at least 1
+pub const fn tag_gen_max(index_bits: u32) -> u32 {
+    ((1u64 << (32 - index_bits)) - 1) as u32
+}
+
+/// The tag of slot `i` at generation `gen` in a table of `index_bits` bits of slot.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < max_families(index_bits) and gen <= tag_gen_max(index_bits): the sum fits 32 bits
+pub const fn make_tag(index_bits: u32, i: u32, gen: u32) -> u32 {
+    (gen << index_bits) | (i + 1)
+}
+
+/// The slot a tag names in a table of `index_bits` bits of slot (`None` for a tag with no index).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `index_bits` is MIN_INDEX_BITS to MAX_INDEX_BITS, so the shift is below 32 and the power is at least 1
+pub const fn tag_slot(index_bits: u32, tag: u32) -> Option<u32> {
+    (tag & ((1u32 << index_bits) - 1)).checked_sub(1)
+}
+
+/// The generation a tag has in a table of `index_bits` bits of slot.
+pub const fn tag_gen(index_bits: u32, tag: u32) -> u32 {
+    tag >> index_bits
+}
 
 /// The families' tags: a slot per family alive, a generation per slot so that a tag (and every id it is the high half of) is never valid again
 /// once its family has gone, and a slot whose generation is exhausted retired, never reused (CNT1). The free slots are a list threaded through a
 /// vector kept as long as the slots, so freeing never allocates; `reserve` makes the room a new slot needs before anything changes (KT9).
-#[derive(Default)]
 pub struct FamSlots {
+    /// Bits of a tag that name the slot (`index_bits_for`).
+    index_bits: u32,
     /// Per slot: its generation, and whether a family holds it.
     gens: crate::chunkvec::ChunkVec<(u32, bool)>,
     /// Per slot on the free list: the next free slot (index + 1, 0 for none).
@@ -289,17 +337,41 @@ pub struct FamSlots {
 }
 
 impl FamSlots {
-    pub fn new() -> FamSlots {
-        FamSlots::default()
+    /// No family yet, tags of `index_bits` bits of slot (`MIN_INDEX_BITS` to `MAX_INDEX_BITS`: [`index_bits_for`]).
+    pub fn new(index_bits: u32) -> FamSlots {
+        FamSlots {
+            index_bits: index_bits.clamp(MIN_INDEX_BITS, MAX_INDEX_BITS),
+            gens: crate::chunkvec::ChunkVec::new(),
+            next: crate::chunkvec::ChunkVec::new(),
+            free_head: 0,
+            live: 0,
+            first_gen: 0,
+            retired: 0,
+        }
+    }
+
+    /// The bits of a tag that name the slot.
+    pub fn index_bits(&self) -> u32 {
+        self.index_bits
+    }
+
+    /// The most families at once.
+    pub fn max_families(&self) -> usize {
+        max_families(self.index_bits)
+    }
+
+    /// The last generation of a slot: it is retired after it.
+    pub fn gen_max(&self) -> u32 {
+        tag_gen_max(self.index_bits)
     }
 
     /// Room for one more family: after `Ok`, `alloc` does not allocate.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: gens.len() < MAX_FAMILIES when a slot is added
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: gens.len() < max_families() when a slot is added
     pub fn reserve(&mut self) -> Result<(), Status> {
         if self.free_head != 0 {
             return Ok(());
         }
-        if self.gens.len() >= MAX_FAMILIES {
+        if self.gens.len() >= self.max_families() {
             return Err(Status::NoMemory);
         }
         self.gens.try_reserve(1).map_err(|_| Status::NoMemory)?;
@@ -307,7 +379,7 @@ impl FamSlots {
     }
 
     /// A tag for a new family (its slot's index is `index_of(tag)`). After `reserve`.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < gens.len() == next.len(); i < MAX_FAMILIES, so i + 1 fits the index bits
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < gens.len() == next.len(); i < max_families(), so i + 1 fits the index bits
     pub fn alloc(&mut self) -> u32 {
         let i = match (self.free_head as usize).checked_sub(1) {
             Some(i) => {
@@ -323,11 +395,11 @@ impl FamSlots {
         };
         self.gens[i].1 = true;
         self.live += 1;
-        Self::tag(i, self.gens[i].0)
+        self.tag(i, self.gens[i].0)
     }
 
     /// The family of `tag` has gone: its slot's generation moves on (or the slot is retired) and the slot is free again.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: index_of checked the slot; the generation is below TAG_GEN_MAX when incremented
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: index_of checked the slot; the generation is below gen_max() when incremented
     pub fn free(&mut self, tag: u32) {
         let Some(i) = self.index_of(tag) else {
             return;
@@ -335,7 +407,7 @@ impl FamSlots {
         let g = &mut self.gens[i];
         g.1 = false;
         self.live -= 1;
-        if g.0 == TAG_GEN_MAX {
+        if g.0 == tag_gen_max(self.index_bits) {
             self.retired += 1;
             return; // (retired: its tags stay invalid for ever)
         }
@@ -347,15 +419,14 @@ impl FamSlots {
     /// The slot of a live family's tag (`None`: no family has it now).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the index bits are at least 1 when checked_sub passes
     pub fn index_of(&self, tag: u32) -> Option<usize> {
-        let i = ((tag & ((1 << TAG_INDEX_BITS) - 1)) as usize).checked_sub(1)?;
+        let i = tag_slot(self.index_bits, tag)? as usize;
         let &(gen, live) = self.gens.get(i)?;
-        (live && gen == tag >> TAG_INDEX_BITS).then_some(i)
+        (live && gen == tag_gen(self.index_bits, tag)).then_some(i)
     }
 
     /// The tag of slot `i` at generation `gen`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < MAX_FAMILIES and gen <= TAG_GEN_MAX: the sum fits 32 bits
-    fn tag(i: usize, gen: u32) -> u32 {
-        (gen << TAG_INDEX_BITS) | (i as u32 + 1)
+    fn tag(&self, i: usize, gen: u32) -> u32 {
+        make_tag(self.index_bits, i as u32, gen)
     }
 
     /// Slots ever made (the bound of `index_of`).
@@ -376,13 +447,14 @@ impl FamSlots {
     /// For test builds (`ff=vmotag:<n>`, CNT1): slots made from now on start at generation `gen` (at most the last one), so the retirement
     /// of an exhausted slot is reached in a few reuses.
     pub fn set_first_generation(&mut self, gen: u32) {
-        self.first_gen = gen.min(TAG_GEN_MAX);
+        self.first_gen = gen.min(self.gen_max());
     }
 
     /// For tests (CNT1): the slots made from now on start at generation `gen` (the retirement of an exhausted slot is reached in a few reuses).
     pub fn age_all(&mut self, gen: u32) {
+        let max = self.gen_max();
         for g in self.gens.iter_mut() {
-            g.0 = g.0.max(gen.min(TAG_GEN_MAX));
+            g.0 = g.0.max(gen.min(max));
         }
     }
 }
@@ -413,8 +485,13 @@ impl Default for Families {
 
 impl Families {
     pub fn new() -> Families {
+        Families::with_index_bits(MIN_INDEX_BITS)
+    }
+
+    /// A store whose tags have `index_bits` bits of slot (`index_bits_for`).
+    pub fn with_index_bits(index_bits: u32) -> Families {
         Families {
-            tags: FamSlots::new(),
+            tags: FamSlots::new(index_bits),
             fams: crate::chunkvec::ChunkVec::new(),
             void: Vmos::new(),
             zero: None,

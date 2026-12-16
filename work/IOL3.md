@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: io-limits
-blocked_by: [KLIM9]
+blocked_by: []
 refs: [IOL0, OD406, OD410, OD212, OD236, OD246, T322, FS-SPEC, X-MEMORY]
 ---
 

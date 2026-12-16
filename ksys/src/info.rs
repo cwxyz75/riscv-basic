@@ -129,6 +129,17 @@ fn build<M: PhysMem, X: Machine>(
         current_thread(c.machine, &mut w);
         return Ok(w.len());
     }
+    // (KLIM9: the machine's figures, handle 0 only, no right: nothing here belongs to an object; atomics only, no lock)
+    if topic == info::MACHINE {
+        if h.0 != 0 {
+            return Err(Status::InvalidArgs);
+        }
+        w.push(c.machine.ram_pages());
+        w.push(c.machine.commit_limit());
+        w.push(c.machine.commit_room());
+        w.push(c.machine.harts_online());
+        return Ok(w.len());
+    }
     // (the topics that read the memory locks' state, the VMO store and the ledger, after the others)
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
@@ -157,6 +168,7 @@ fn checked<M: PhysMem, X: Machine>(
                     | (info::THREAD, KObj::Thread(_))
                     | (info::JOB, KObj::Job(_))
                     | (info::TIMER, KObj::Timer(_))
+                    | (info::CHANNEL, KObj::Channel(_))
             );
             (fits, obj.kind_code())
         })?;
@@ -191,6 +203,14 @@ fn checked<M: PhysMem, X: Machine>(
             }
             KObj::Timer(t) => {
                 timer(t, c, w);
+                Ok(Target::Done)
+            }
+            // (KLIM6: the end's inbound queue, kept with it: no walk)
+            KObj::Channel(ch) => {
+                let (cost, messages, capacity) = ch.info();
+                w.push(cost as u64);
+                w.push(messages as u64);
+                w.push(capacity as u64);
                 Ok(Target::Done)
             }
             KObj::Vmo(id) => Ok(Target::Vmo(*id)),
@@ -335,7 +355,7 @@ fn sched(s: Option<SchedReading>, w: &mut Words<'_>) {
 
 /// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id` (a destroyed object's credit
 /// is given at its destruction, LGS3, so the counts are current). Bounded: the ledger's counters, walks of the job's ancestors (the depth of the
-/// job tree), and one pass over the live jobs for the subtree's CPU time (AC6 names it).
+/// job tree), and one load for the subtree's CPU time (KLIM12), whatever the number of jobs.
 #[inline(never)]
 fn job<M: PhysMem, X: Machine>(
     id: JobId,
@@ -344,7 +364,9 @@ fn job<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let jobs = c.mem.ledger();
     let machine = c.machine;
-    jobs.at(|jobs| job_words(jobs, id, machine, w))
+    // (KLIM12: the subtree's CPU time is one load of the scheduler's record of the job, kept as the jobs below it charge: no look at any other job)
+    let cpu = machine.job_subtree_cpu_ns(id);
+    jobs.at(|jobs| job_words(jobs, id, machine, cpu, w))
 }
 
 /// `job`'s words, read under the ledger (and nothing else: OSP4 part 2).
@@ -352,6 +374,7 @@ fn job_words<X: Machine>(
     jobs: &Jobs,
     id: JobId,
     machine: &X,
+    cpu: u64,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     if !jobs.exists(id) {
@@ -360,7 +383,7 @@ fn job_words<X: Machine>(
     for r in RESOURCES {
         resource(jobs, id, r, w);
     }
-    scheduling(jobs, id, machine, w);
+    scheduling(jobs, id, machine, cpu, w);
     w.push(jobs.region_limit(id).min(abi::limits::MAX_REGIONS as u64));
     w.push(jobs.io_usage(id, IoResource::MappedPages).unwrap_or(0));
     w.push(jobs.io_limit(id, IoResource::MappedPages));
@@ -370,6 +393,10 @@ fn job_words<X: Machine>(
     w.push(u64::from(jobs.is_nonpaged_own(id)));
     w.push(own_deny(jobs, id));
     w.push(jobs.effective_deny(id));
+    // (KLIM9: the limit in force and the room under it, never past the machine's commit, and the level)
+    w.push(jobs.pages_in_force(id).min(machine.commit_limit()));
+    w.push(jobs.pages_room(id).min(machine.commit_room()));
+    w.push(jobs.depth(id));
     Ok(())
 }
 
@@ -404,19 +431,13 @@ fn resource(jobs: &Jobs, id: JobId, r: Resource, w: &mut Words<'_>) {
 
 /// The scheduling limits, the processors, the real-time figure and the CPU time of the job and the jobs below it (a frame of its own, KT13).
 #[inline(never)]
-fn scheduling<X: Machine>(jobs: &Jobs, id: JobId, machine: &X, w: &mut Words<'_>) {
+fn scheduling<X: Machine>(jobs: &Jobs, id: JobId, machine: &X, cpu: u64, w: &mut Words<'_>) {
     let s = jobs.sched(id);
     w.push(s.map_or(0, |s| u64::from(s.max_prio)));
     w.push(s.map_or(0, |s| s.rt_budget));
     w.push(s.map_or(0, |s| u64::from(s.cpu_weight)));
     w.push(machine.harts_online());
     w.push(machine.job_rt_used(id));
-    let mut cpu = 0u64;
-    jobs.for_each_live(|j| {
-        if jobs.is_within(j, id) {
-            cpu = cpu.saturating_add(machine.job_cpu_ns(j));
-        }
-    });
     w.push(cpu);
 }
 

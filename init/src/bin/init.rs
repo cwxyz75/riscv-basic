@@ -17,7 +17,7 @@ mod session;
 use session::*;
 
 /// Read the boot image table through the VMO: (header, then entries) as `proto::bootimg::parse`
-/// wants contiguous bytes, so read the whole image (it is small) into the heap.
+/// wants contiguous bytes, so read the whole image (the REPL's test images are small) into the heap.
 fn read_image(vmo: u64) -> Option<Vec<u8>> {
     let size = rt::sys::vmo_size(vmo);
     if size.status != 0 {
@@ -1110,12 +1110,19 @@ const SERVICES_LIMITS: rt::sys::Limits = [
 /// ever ended and a commit that does not fit is refused, as in NT). `None` if `memd` could not be started.
 fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) -> Option<u64> {
     use rt::sys;
-    let entry = |name: &[u8]| -> Option<Vec<u8>> {
+    let entry = |name: &[u8]| -> Option<rt::spawn::ImageRef> {
         let e = entries.iter().find(|e| e.name == name)?;
-        rt::spawn::read_image(image_vmo, u64::from(e.offset), u64::from(e.size))
+        Some(rt::spawn::ImageRef {
+            vmo: image_vmo,
+            offset: u64::from(e.offset),
+            len: u64::from(e.size),
+        })
     };
+    // (KLIM4: the program is streamed from the boot image's VMO as it is spawned; only the manifest is read whole)
     let bin = entry(b"bin/memd")?;
-    let manifest = entry(b"etc/boot").unwrap_or_default();
+    let manifest = entry(b"etc/boot")
+        .and_then(|r| r.bytes())
+        .unwrap_or_default();
     let honor = core::str::from_utf8(&manifest)
         .unwrap_or("")
         .lines()
@@ -1142,7 +1149,9 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
         ..proto::startup::Startup::default()
     };
     let bytes = startup.encode().ok()?;
-    let p = rt::spawn::spawn_in(&bin, &bytes, &[res, ctl_theirs, att_memd], services).ok()?;
+    let p = bin
+        .spawn_in(&bytes, &[res, ctl_theirs, att_memd], services)
+        .ok()?;
     sys::handle_close(p);
     // the policy first, and its answer, so that it is in force before any session opens its scope
     let flags = if honor { proto::memd::HONOR_OFFERS } else { 0 };
@@ -1178,11 +1187,7 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     if total.status != 0 {
         return 4;
     }
-    let mut head = alloc::vec![0u8; total.a1.min(64 * 1024)];
-    if sys::vmo_read(image_vmo, 0, head.as_mut_ptr(), head.len()).status != 0 {
-        return 4;
-    }
-    let Ok(entries) = proto::bootimg::parse_prefix(&head, total.a1) else {
+    let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
         return 5;
     };
     let Some(e) = entries.iter().find(|e| e.name == b"bin/sessiond") else {

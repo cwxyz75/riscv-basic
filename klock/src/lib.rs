@@ -35,6 +35,7 @@ pub mod hostcell;
 pub mod htcell;
 pub mod htdir;
 pub mod iodir;
+pub mod jobdir;
 pub mod kdomain;
 pub mod objcells;
 pub mod owner;

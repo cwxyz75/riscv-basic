@@ -142,10 +142,22 @@ pub(super) fn reap_dead_peers() {
 #[inline(never)]
 fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0 {
-        super::call::with_section(|s| {
+        // (KLIM10: the stack of closed channels is taken once, and one step is one job's look, in a section and a pin of its own, a preemption point between two:
+        // none is held there. The work is the number of closes, not the number of jobs)
+        let mut cursor = super::call::with_section(|s| {
             let _pin = klock::kdomain::pin();
-            ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
+            ksys::exception::reap_job_channels_begin(s, &kmem::lazy_jobs())
         });
+        while cursor != 0 {
+            let more = super::call::with_section(|s| {
+                let _pin = klock::kdomain::pin();
+                ksys::exception::reap_job_channels_step(s, &mut kmem::lazy_jobs(), &mut cursor)
+            });
+            if !more {
+                break;
+            }
+            crate::irq::window();
+        }
     }
     // (the reaps close kernel ends: what they freed is on this thread's list)
     pay_dying();
@@ -157,7 +169,12 @@ fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
 /// outer loop pays what the cleanup added (the stack stays one level deep whatever chain of objects holds the next).
 #[inline(never)]
 pub(crate) fn pay_dying() -> u64 {
-    pay_dying_in(false)
+    let slices = pay_dying_in(false);
+    // (KLIM1: the early returns of `pay_dying_in` reach no `pay`, whose end kicks the collector for the job slots waiting for the unlink)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
+    slices
 }
 
 /// `pay_dying` that takes its section even when the list is empty (the census check of the wrapper's path, `smp_tests`).
@@ -396,7 +413,7 @@ fn mark_killed(pid: u64, code: i32) -> bool {
             !cfg!(feature = "fault-skip-kill-ipi"),
             || {
                 never = p.aspace.life().kill(code) == kcore::procstate::Killed::NeverStarted;
-                super::dying::note(pid, super::dying::Stage::Ending);
+                super::dying::note(p.aspace.index(), pid, super::dying::Stage::Ending);
             },
         );
         if never {

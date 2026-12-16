@@ -5,12 +5,17 @@
 //! size:u32`, then the data; every entry's data starts at a page (4096-byte) boundary, and every byte of the data area that is no
 //! file's is zero (T307, T29): a page-granular VMO child of one file's pages (`memfsd`'s `GETVMO`) shows that file and zeros, nothing
 //! of another file.
+//!
+//! The image has no count of entries of its own (KLIM4, OD407 (4)): the table's bytes bound it (an entry takes at least 11 bytes of table), and the offsets and
+//! sizes are 32 bits, a wire format: **a boot image is at most 4 GiB**.
 
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"BIMG";
-pub const MAX_ENTRIES: usize = 256;
+/// The least bytes an entry takes in the table: `name_len:u16`, a name of one byte, `offset:u32`, `size:u32`. A `count` that the bytes cannot hold is
+/// [`BootImageError::Truncated`] before anything is allocated for it.
+pub const MIN_ENTRY_BYTES: usize = 11;
 pub const MAX_NAME: usize = 255;
 /// Every entry's data starts at a multiple of this (a page).
 pub const ALIGN: usize = 4096;
@@ -26,7 +31,6 @@ pub struct Entry {
 pub enum BootImageError {
     BadMagic,
     Truncated,
-    TooMany,
     BadName,
     DuplicateName,
     /// Data outside the image or before the table's end.
@@ -43,13 +47,27 @@ pub enum BootImageError {
     Conflict,
 }
 
-/// Does any name equal `a` followed by `/` and more of another name?
+/// Does any name equal `a` followed by `/` and more of another name? Each name's directory prefixes (the bytes before each `/`) are looked up among the
+/// sorted names: no pass over every pair (at most `MAX_NAME` lookups of a binary search a name).
 fn has_conflict(names: &[&[u8]]) -> bool {
-    names.iter().any(|a| {
-        names
-            .iter()
-            .any(|b| b.len() > a.len() && b.starts_with(a) && b[a.len()] == b'/')
+    let mut sorted: Vec<&[u8]> = names.to_vec();
+    sorted.sort_unstable();
+    names.iter().any(|b| {
+        b.iter()
+            .enumerate()
+            .filter(|&(_, &c)| c == b'/')
+            .any(|(at, _)| {
+                b.get(..at)
+                    .is_some_and(|dir| sorted.binary_search(&dir).is_ok())
+            })
     })
+}
+
+/// Is a name there twice? Sorted, then neighbours compared: no pass over every pair.
+fn has_duplicate(names: &[&[u8]]) -> bool {
+    let mut sorted: Vec<&[u8]> = names.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[0] == w[1])
 }
 
 /// An image name is a relative path of non-empty components, none of them `.` or `..`, with
@@ -64,14 +82,9 @@ fn valid_name(n: &[u8]) -> bool {
 
 /// Build an image from `(name, data)` pairs, in order.
 pub fn build(files: &[(&[u8], &[u8])]) -> Result<Vec<u8>, BootImageError> {
-    if files.len() > MAX_ENTRIES {
-        return Err(BootImageError::TooMany);
-    }
     let all: Vec<&[u8]> = files.iter().map(|(n, _)| *n).collect();
-    for (i, n) in all.iter().enumerate() {
-        if all[..i].contains(n) {
-            return Err(BootImageError::DuplicateName);
-        }
+    if has_duplicate(&all) {
+        return Err(BootImageError::DuplicateName);
     }
     if has_conflict(&all) {
         return Err(BootImageError::Conflict);
@@ -149,11 +162,16 @@ pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImag
         return Err(BootImageError::BadMagic);
     }
     let count = rd_u32(img, 4).ok_or(BootImageError::Truncated)? as usize;
-    if count > MAX_ENTRIES {
-        return Err(BootImageError::TooMany);
+    // (a count the table's bytes cannot hold is refused before anything is allocated for it: the bytes bound the entries)
+    if count
+        .checked_mul(MIN_ENTRY_BYTES)
+        .and_then(|n| n.checked_add(8))
+        .is_none_or(|n| n > img.len())
+    {
+        return Err(BootImageError::Truncated);
     }
     let mut at = 8usize;
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::with_capacity(count);
     for _ in 0..count {
         let n = rd_u16(img, at).ok_or(BootImageError::Truncated)? as usize;
         if n == 0 || n > MAX_NAME {
@@ -169,12 +187,12 @@ pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImag
         let offset = rd_u32(img, at + 2 + n).ok_or(BootImageError::Truncated)?;
         let size = rd_u32(img, at + 6 + n).ok_or(BootImageError::Truncated)?;
         at += 10 + n;
-        if entries.iter().any(|e| e.name == name) {
-            return Err(BootImageError::DuplicateName);
-        }
         entries.push(Entry { name, offset, size });
     }
     let all: Vec<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
+    if has_duplicate(&all) {
+        return Err(BootImageError::DuplicateName);
+    }
     if has_conflict(&all) {
         return Err(BootImageError::Conflict);
     }

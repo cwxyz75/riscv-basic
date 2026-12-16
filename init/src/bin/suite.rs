@@ -2500,7 +2500,7 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     let image = IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
-    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     for _ in 0..ROUNDS {
         covered_spawn_round()?;
@@ -5400,7 +5400,8 @@ fn ipc_limited_job(ipc: u64) -> Result<(u64, u64), Detail> {
 /// and a message that then fills the job to exactly L is accepted (never refused early for the stock on other harts), after which one byte more is
 /// refused.
 fn a_refusal_is_exact_with_stock_on_other_harts() -> Outcome {
-    const L: u64 = 16 * 1024;
+    // (KLIM6: a message of 100 bytes costs 748 with its overhead, and the helpers queue 24 of them)
+    const L: u64 = 64 * 1024;
     let (root, j) = ipc_limited_job(L)?;
     let r = with_stock_elsewhere(j, &mut |j, cost| {
         let (c, d) = {
@@ -6292,7 +6293,7 @@ fn reply_and_wait_write_limits() -> Outcome {
     let mut queued = 0;
     while sys::channel_write(server, b"full".as_ptr(), 4, core::ptr::null(), 0).status == 0 {
         queued += 1;
-        ensure!(queued <= 128, "no end to the queue");
+        ensure!(queued <= 1000, "no end to the queue");
     }
     let r = sys::channel_reply_wait(server, b"more", &[], port, &mut packets, 0);
     ensure_eq!((st(r), r.a2), (Some(S::ShouldWait), 0), "a full queue");
@@ -8977,78 +8978,98 @@ fn a_thread_cpu_timer_fires_when_its_process_is_killed() -> Outcome {
     r
 }
 
-/// OF2: only so many timers may wait on CPU clocks at once (256): the next set is QUOTA and changes nothing, re-arming one that waits is fine, and a
-/// cancel makes room.
-fn cpu_timers_are_bounded_and_a_refused_set_changes_nothing() -> Outcome {
+/// KLIM2 (OD407 (2), SYSCALLS.md `timer_create`, `timer_set`): the CPU timers a job can arm are limited by its memory, not by a count of the system's. A
+/// timer pays its places in the CPU list as kernel bytes of its job when it is made, so a job with room for 300 timers (more than the old system-wide 256)
+/// makes exactly 300 and is then QUOTA at `timer_create`, and every one of the 300 arms on a CPU clock; and in the suite's own job 1,000 CPU timers arm
+/// and all fire (a batch of 16 an interrupt, the rest at the next).
+fn cpu_timers_are_limited_by_the_jobs_memory() -> Outcome {
     use rt::abi::timer::CLOCK_THREAD_CPU;
-    const MOST: usize = 256;
+    const FITS: u64 = 300;
+    const MANY: usize = 1_000;
     CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
     let spin = new_thread(cpu_clock_spinner, 0)?;
-    let mut ts = Vec::new();
+    let root = root_job()?;
+    let mut owned = Vec::new();
     let r = (|| {
         let far = thread_cpu(spin)? + 3_600_000_000_000;
-        for _ in 0..=MOST {
-            ts.push(timer()?);
-        }
-        for t in &ts[..MOST] {
+        // (what one timer costs a job in kernel bytes, measured in a job of no limits)
+        let probe = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+        let per = (|| {
+            let start = job_use(probe, R::KernelBytes)?.0;
+            let t = ok(sys::timer_create_in(probe), "timer_create_in")?.a1 as u64;
+            let per = job_use(probe, R::KernelBytes)?.0 - start;
+            sys::handle_close(t);
+            Ok::<u64, Detail>(per)
+        })();
+        sys::handle_close(probe);
+        let per = per?;
+        ensure!(per > 0, "a timer is charged no kernel bytes");
+        // (a job with the room for FITS of them and no more)
+        let b = job_kb(root, u64::MAX, u64::MAX, u64::MAX, FITS * per)?;
+        owned.push(b);
+        let mut ts = Vec::new();
+        let refused = loop {
+            let r = sys::timer_create_in(b);
+            match st(r) {
+                Some(S::Ok) => ts.push(r.a1 as u64),
+                other => break other,
+            }
+            ensure!(
+                ts.len() < 2 * FITS as usize,
+                "the job's kernel bytes did not limit its timers"
+            );
+        };
+        owned.extend(ts.iter().copied());
+        ensure_eq!(
+            refused,
+            Some(S::Quota),
+            "timer_create at the job's kernel bytes"
+        );
+        ensure_eq!(ts.len() as u64, FITS, "the timers the job's bytes paid for");
+        // (every one of them waits on the CPU clock: there is no count of the system's to refuse the 257th)
+        for t in &ts {
             ok(
                 sys::timer_set_cpu(*t, CLOCK_THREAD_CPU, spin, far, 0),
-                "a CPU timer within the bound",
+                "a CPU timer of a job's own bytes",
             )?;
         }
-        let last = ts[MOST];
-        let before = sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?;
-        ensure_eq!(
-            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0)),
-            Some(S::Quota),
-            "the 257th CPU timer"
-        );
-        ensure_eq!(
-            sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?,
-            before,
-            "the refused set changed nothing"
-        );
-        ensure_eq!(
-            st(sys::timer_set_cpu(
-                ts[0],
-                CLOCK_THREAD_CPU,
-                spin,
-                far + 1,
-                0
-            )),
-            Some(S::Ok),
-            "re-arming a timer that waits"
-        );
-        // (a deadline that is reached fires in the call and takes no place)
-        ensure_eq!(
-            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, 1, 0)),
-            Some(S::Ok),
-            "a deadline already reached"
-        );
-        // (the bound is of CPU timers: a timer on the monotonic clock is not refused for it)
-        ensure_eq!(
-            st(sys::timer_set(
-                last,
-                sys::clock_ns() + 3_600_000_000_000,
-                0,
-                0
-            )),
-            Some(S::Ok),
-            "a monotonic timer while the CPU list is full"
-        );
-        ensure_eq!(st(sys::timer_cancel(ts[1])), Some(S::Ok), "cancel one");
-        ok(
-            sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0),
-            "a cancel made room",
-        )?;
+        // (and 1,000 in this job, which fire as the thread runs)
+        let soon = thread_cpu(spin)? + 20_000_000;
+        let mut mine = Vec::new();
+        for _ in 0..MANY {
+            let t = cpu_timer(CLOCK_THREAD_CPU, spin, soon)?;
+            mine.push(t);
+        }
+        owned.extend(mine.iter().copied());
+        let until = sys::clock_get() + 20_000;
+        loop {
+            let mut up = 0usize;
+            for t in &mine {
+                if signalled(*t)? {
+                    up += 1;
+                }
+            }
+            if up == MANY {
+                break;
+            }
+            ensure!(
+                sys::clock_get() < until,
+                "only {up} of {MANY} CPU timers fired in 20 s"
+            );
+            nap(5)?;
+        }
+        for t in &ts {
+            ensure!(!signalled(*t)?, "a timer an hour of CPU time away fired");
+        }
         Ok(())
     })();
-    for t in ts {
-        sys::handle_close(t);
+    for h in owned {
+        sys::handle_close(h);
     }
     CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
     let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
     sys::handle_close(spin);
+    sys::handle_close(root);
     r
 }
 
@@ -11522,7 +11543,7 @@ fn launch_image_with(
     ensure!(image != 0, "no image was fetched");
     // (the image is read whole and parsed by the runtime's loader, which places a static-PIE, relocates it and maps its stack: HD2)
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
-    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     let proc = if job == 0 {
         proc_create()?
@@ -11723,7 +11744,8 @@ fn programs_are_placed_at_random() -> Outcome {
                 let next = ok(sys::process_map_info(proc, at, &mut rec), "map_info")?.a1 as u64;
                 if rec[2] & 0b100 != 0 {
                     text = rec[0];
-                } else if rec[1] == 64 * 4096 && rec[2] & 0b010 != 0 {
+                } else if rec[1] == rt::abi::user::STACK_RESERVE_PAGES * 4096 && rec[2] & 0b010 != 0
+                {
                     stack = rec[0];
                 }
                 if next == 0 {
@@ -14393,6 +14415,125 @@ fn process_kill_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
+/// KLIM5: a table of `n` handles made of a few objects (on the default boot the objects backstop is 65,536, so 100,000 distinct objects cannot exist): the
+/// originals (a VMO, an event, a channel's two ends), then `n` duplicates of them in turn. Returns `(originals, duplicates)`.
+fn handles_of_a_few_objects(n: usize) -> Result<([u64; 4], Vec<u64>), Detail> {
+    let v = vmo(1)?;
+    let e = event()?;
+    let (a, b) = channel()?;
+    let of = [v, e, a, b];
+    let mut dups = Vec::new();
+    dups.try_reserve_exact(n)
+        .map_err(|_| detail("room for the handles"))?;
+    for i in 0..n {
+        dups.push(
+            ok(
+                sys::handle_duplicate(of[i % 3], Rights::SAME.0),
+                "duplicate",
+            )?
+            .a1 as u64,
+        );
+    }
+    Ok((of, dups))
+}
+
+/// `process_clone_handles` of a table of 100,000 handles (OD407 (5), KLIM5) is copied in slices of 256 slots with a preemption point between two, and the
+/// room before them in steps of 16,384 slots with one between two: at least `100000 / 256 - 1` windows are taken (`debug_stat` 300), read right after the call.
+fn process_clone_handles_takes_windows_in_slices() -> Outcome {
+    const HANDLES: usize = 100_000;
+    let (of, dups) = handles_of_a_few_objects(HANDLES)?;
+    let p = proc_create()?;
+    let src = me()?;
+    let r = sys::process_clone_handles(src, p);
+    let got = windows_of_last_call(); // (the call before it: read before any other call)
+    ensure_eq!(st(r), Some(S::Ok), "copy the table into the new process");
+    at_least_between_slices("process_clone_handles", got, HANDLES as u64, 256)?;
+    // the target's table, torn down in slices as it ends (T206), gives every reference back
+    let r = sys::process_kill(p, 1);
+    ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
+    wait_ended(p, 6000)?;
+    for d in dups {
+        sys::handle_close(d);
+    }
+    for h in of {
+        sys::handle_close(h);
+    }
+    sys::handle_close(src);
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// OD407 (5), KLIM5 (a table of more than 65,536 slots was TOO_BIG): a program holding 100,000 handles (duplicates of a few objects) is cloned as a `fork`
+/// clones it, and the clone, started with `NO_BOOTSTRAP`, finds its parent's handles at the same values: the last of them, in a slot far past the old limit,
+/// is the one it signals the parent's event through (`crash` mode 147).
+fn a_fork_with_100000_handles_works() -> Outcome {
+    const HANDLES: usize = 100_000;
+    ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
+    let image = IMAGE.load(Ordering::Relaxed);
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let t = proc_create()?;
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the clone"))?;
+    let (of, dups) = handles_of_a_few_objects(HANDLES)?;
+    // (the event's duplicates are the ones at index 1, 4, 7, ...: the last of them)
+    let last_of_event = *dups
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, _)| i % 3 == 1)
+        .map(|(_, h)| h)
+        .ok_or_else(|| detail("an event duplicate"))?;
+    ensure!(
+        last_of_event & 0xff_ffff > 65_536,
+        "the handle the clone is to use is in a slot above the old limit"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me()?, t)),
+        Some(S::Ok),
+        "clone our handles"
+    );
+    let v = ok(sys::vmo_create(1), "a page")?.a1 as u64;
+    ok(
+        sys::vmo_write(v, 0, last_of_event.to_le_bytes().as_ptr(), 8),
+        "write the handle value",
+    )?;
+    ok(
+        sys::process_map(t, v, rt::abi::user::STACK_ARENA_END, 0, 4096, PF_R),
+        "map it into the clone",
+    )?;
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            147,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::Ok),
+        "start it with NO_BOOTSTRAP"
+    );
+    let r = wait_signal(of[1], 1 << 24, 6000, "the clone signalled our event")?;
+    ensure!(r.a1 as u32 & (1 << 24) != 0, "the user bit is up");
+    wait_ended(t, 6000)?;
+    ensure_eq!(
+        sys::process_exit_code(t).a1 as i64,
+        0,
+        "the clone ended with code 0: its handle value, in a slot past 65,536, named the event"
+    );
+    for d in dups {
+        sys::handle_close(d);
+    }
+    for h in of {
+        sys::handle_close(h);
+    }
+    sys::handle_close(v);
+    sys::handle_close(t);
+    Ok(())
+}
+
 /// `process_resume` of a process of 64 threads wakes them 16 at a time, a preemption point between two batches (KW1, AC7); a kill of a running process
 /// wakes them the same way.
 fn process_resume_takes_windows_in_slices() -> Outcome {
@@ -14759,6 +14900,187 @@ fn a_touch_of_an_uncommitted_reserve_page_ends_the_toucher() -> Outcome {
     Ok(())
 }
 
+/// KLIM4 (OD407 (4)): the main stack is 8 MiB, grown by the fault: a child (crash mode 171) recurses 7 MiB deep over frames that each hold a checked
+/// pattern and exits 0 (a stack of 64 pages, as it was, would have ended it at the first page below them). Its job is charged 16 pages at a time for
+/// the pages it touched, and gives them all back when it ends.
+fn the_main_stack_grows_to_8_mib() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, _m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 171, j)?;
+    wait_ended(p, 20_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "every frame of a 7 MiB recursion held its pattern"
+    );
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// KLIM4 (OD407 (4), OD192 as amended): a stack that grows is charged, and a refused growth ends the process at once with the stack-overflow kind (exit
+/// code -1007), not the page-fault kind a touch of a page nobody committed gave before. A child (crash mode 12, which recurses until it faults) runs in a
+/// job whose page limit is its idle charge and 600 pages: its stack reaches the limit well before the 8 MiB, and the end is a refusal, not the guard page.
+/// The same child with no limit runs to the guard page below the 8 MiB: a page fault.
+fn stack_growth_past_the_quota_ends_the_process() -> Outcome {
+    let root = root_job()?;
+    let image = IMAGE.load(Ordering::Relaxed);
+    // the idle charge: a child that waits (mode 14) in a job of its own
+    let idle_job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    // (KLIM15: what an idle child holds, and the channel ends it adds: the kernel bytes of its job, and `debug_stat` 390 to 392, the ends alive, those whose maps hold
+    // their floor and those with room kept for the kernel's messages, before the child and with it, reported for the record)
+    let ends = || {
+        (
+            sys::debug_stat(390),
+            sys::debug_stat(391),
+            sys::debug_stat(392),
+        )
+    };
+    let (e0, f0, r0) = ends();
+    let (idle, _m) = launch_image_in(image, 14, idle_job)?;
+    let base = job_use(idle_job, R::Pages)?.0;
+    let (e1, f1, r1) = ends();
+    println!(
+        "stack_growth_past_the_quota_ends_the_process: an idle child holds {} kernel bytes; channel ends alive {e0} -> {e1}, with a floor {f0} -> {f1}, with room kept {r0} -> {r1}",
+        job_use(idle_job, R::KernelBytes)?.0
+    );
+    let _ = sys::process_kill(idle, 0);
+    wait_ended(idle, 3000)?;
+    sys::handle_close(idle);
+    sys::handle_close(idle_job);
+    let tight = job(root, u64::MAX, u64::MAX, base + 600)?;
+    let (p, _m) = launch_image_in(image, 12, tight)?;
+    wait_ended(p, 20_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        i64::from(rt::abi::arch::fault::exit_code(
+            rt::abi::arch::fault::STACK_OVERFLOW
+        )),
+        "a refused growth ends the process with the stack-overflow kind"
+    );
+    sys::handle_close(p);
+    job_settled(tight, R::Pages, 0)?;
+    sys::handle_close(tight);
+    // with room for all of it the 8 MiB end is the guard page below the reservation
+    let roomy = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, _m) = launch_image_in(image, 12, roomy)?;
+    wait_ended(p, 30_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        i64::from(rt::abi::arch::fault::exit_code(
+            rt::abi::arch::fault::PAGE_FAULT
+        )),
+        "past the whole reservation it is the guard page"
+    );
+    sys::handle_close(p);
+    job_settled(roomy, R::Pages, 0)?;
+    sys::handle_close(roomy);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// KLIM4 (OD407 (4)): a program image has no size cap (it was 4 MiB, and 128 MiB of mapped bytes): a hand-built ELF of 6 MiB in a VMO, whose data segment has
+/// 6 MiB of file bytes and 64 MiB in memory, is spawned from the VMO by `rt::spawn` (the image is parsed and copied in pieces, never held whole). Its code
+/// loads the byte the test put 5 MiB into the segment, and stores to the segment's last byte; the exit code -1002 (an illegal instruction after both) says the
+/// bytes arrived and the segment is all there (a wrong byte, or a missing page, would end it with -1001).
+fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
+    const DATA: u64 = 0x400_0000;
+    const FILE_BYTES: u64 = 6 << 20;
+    let code: [u32; 10] = [
+        0x0400_02b7, // lui t0, 0x4000      (t0 = DATA)
+        0x0050_0e37, // lui t3, 0x500       (5 MiB)
+        0x01c2_82b3, // add t0, t0, t3
+        0x0002_c303, // lbu t1, 0(t0)
+        0x0a50_0393, // addi t2, x0, 0xa5
+        0x0073_1863, // bne t1, t2, +16 (the store that faults)
+        0x0800_03b7, // lui t2, 0x8000      (t2 = DATA + 64 MiB)
+        0xfe63_8fa3, // sb t1, -1(t2)
+        0x0000_0000, // an illegal instruction
+        0x0000_3023, // sd x0, 0(x0)
+    ];
+    let mut b = vec![0u8; 64];
+    b[..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2;
+    b[5] = 1;
+    b[6] = 1;
+    b[16..18].copy_from_slice(&2u16.to_le_bytes());
+    b[18..20].copy_from_slice(&243u16.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[52..54].copy_from_slice(&64u16.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&3u16.to_le_bytes());
+    let ph = |flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64| {
+        let mut h = vec![0u8; 56];
+        h[0..4].copy_from_slice(&1u32.to_le_bytes());
+        h[4..8].copy_from_slice(&flags.to_le_bytes());
+        h[8..16].copy_from_slice(&offset.to_le_bytes());
+        h[16..24].copy_from_slice(&vaddr.to_le_bytes());
+        h[24..32].copy_from_slice(&vaddr.to_le_bytes());
+        h[32..40].copy_from_slice(&filesz.to_le_bytes());
+        h[40..48].copy_from_slice(&memsz.to_le_bytes());
+        h[48..56].copy_from_slice(&4096u64.to_le_bytes());
+        h
+    };
+    b.extend(ph(5, 0x1000, 0x1_0000, 28, 28));
+    b.extend(ph(6, 0x2000, DATA, FILE_BYTES, 64 << 20));
+    // (the ABI note, in a segment of its own: `rt::spawn` refuses a program without the pair it was built for)
+    let mut note_ph = ph(4, 0x1100, 0, 28, 28);
+    note_ph[0..4].copy_from_slice(&4u32.to_le_bytes());
+    b.extend(note_ph);
+    b.resize(0x1000, 0);
+    for w in code {
+        b.extend_from_slice(&w.to_le_bytes());
+    }
+    b.resize(0x1100, 0);
+    b.extend_from_slice(&rt::abi::version::note(
+        rt::abi::version::MAJOR,
+        rt::abi::version::MINOR,
+    ));
+    b.resize(0x2000, 0);
+    let total = 0x2000 + FILE_BYTES;
+    let v = vmo(total.div_ceil(4096))?;
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, b.as_ptr(), b.len())),
+        Some(S::Ok),
+        "write the image"
+    );
+    // (the byte the program looks for, 5 MiB into the segment's file bytes; the rest of the image reads zero)
+    ensure_eq!(
+        st(sys::vmo_write(v, 0x2000 + (5 << 20), [0xa5u8].as_ptr(), 1)),
+        Some(S::Ok),
+        "write the byte"
+    );
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let image = rt::spawn::ImageRef {
+        vmo: v,
+        offset: 0,
+        len: total,
+    };
+    let startup = Startup::default().encode().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&startup, &[], j)
+        .map_err(|e| detail(&alloc::format!("spawn: {e:?}")))?;
+    wait_ended(p, 20_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        i64::from(rt::abi::arch::fault::exit_code(
+            rt::abi::arch::fault::ILLEGAL
+        )),
+        "the byte arrived, the last byte of the 64 MiB segment was stored, then the illegal instruction"
+    );
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    for h in [j, root, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T297 (OD187, OD192): the machine is filled from several jobs, and every refusal is at a call. Three jobs (one with a page limit of its own) make VMOs of
 /// 4096, then 64, then 1 page until a call says no: QUOTA for the job with the limit, NO_MEMORY for the machine (its commit limit is all that can be
 /// promised, and the kernel's reserve is outside it). A refused call changes nothing. Then every page of every VMO is written, and every write succeeds:
@@ -14964,7 +15286,11 @@ impl MemdRig {
     fn start(honor: bool) -> Result<MemdRig, Detail> {
         let bi = boot_image_vmo()?;
         let (off, len) = image_entry(bi, b"bin/memd")?;
-        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
         let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
         let root = root_job()?;
         let job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -14981,7 +15307,8 @@ impl MemdRig {
             ..Startup::default()
         };
         let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let proc = rt::spawn::spawn_in(&image, &bytes, &[res, ctl_theirs, attach_theirs], job)
+        let proc = image
+            .spawn_in(&bytes, &[res, ctl_theirs, attach_theirs], job)
             .map_err(|e| {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn memd: {e:?}"));
@@ -15082,7 +15409,11 @@ impl MemdRig {
 fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (in_w, in_r) = socket()?;
     let (out_r, out_w) = socket()?;
     let in_r_child = weaker(in_r, Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
@@ -15099,11 +15430,13 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[in_r_child, out_w_child], job).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn hello: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn_in(&bytes, &[in_r_child, out_w_child], job)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn hello: {e:?}"));
+            d
+        })?;
     // (the line it prints once it holds the pages)
     let until = sys::clock_get() + 20_000;
     let mut line = Vec::new();
@@ -15536,6 +15869,54 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
     })
 }
 
+/// KLIM7 (OD407 (7)): the machine may have 32 swap areas, as Linux has `MAX_SWAPFILES`: 32 pagers attach with small areas, the 33rd is refused (BAD_STATE, as a
+/// pager that is an area already), and once the areas' channels are closed (each takes its area out, and the collector reaps its map) the 33rd attaches.
+fn thirty_two_swap_areas_attach() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let mut areas: Vec<(u64, u64, u64)> = Vec::new();
+    for n in 0..33 {
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let win = vmo(2)?;
+        ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
+        areas.push((r.a1 as u64, r.a2 as u64, win));
+        if n < 32 {
+            ok(
+                sys::swap_attach(swap, r.a1 as u64, win, 2, 4, 0),
+                "swap_attach, one of 32",
+            )?;
+        }
+    }
+    let last = areas[32];
+    ensure_eq!(
+        st(sys::swap_attach(swap, last.0, last.2, 2, 4, 0)),
+        Some(S::BadState),
+        "the 33rd area"
+    );
+    for a in &areas[..32] {
+        sys::handle_close(a.1);
+    }
+    let mut taken = false;
+    for _ in 0..500 {
+        if st(sys::swap_attach(swap, last.0, last.2, 2, 4, 0)) == Some(S::Ok) {
+            taken = true;
+            break;
+        }
+        rt::io::nap(2);
+    }
+    ensure!(
+        taken,
+        "an area's place is free again once its pager is gone"
+    );
+    sys::handle_close(last.1);
+    for a in &areas {
+        sys::handle_close(a.0);
+        sys::handle_close(a.2);
+    }
+    sys::handle_close(swap);
+    Ok(())
+}
+
 /// T324 (OD254): `swap_attach` and `swap_done` check their arguments, in the order SYSCALLS.md lists, and a refused call changes nothing. `swap_attach`: no handle
 /// (BAD_HANDLE), an event for the swap resource (WRONG_TYPE), a swap resource without MANAGE, a window without WRITE (ACCESS_DENIED), a window or slot count out of
 /// its range (INVALID_ARGS), a window whose pages are not committed or a pager that is an area already (BAD_STATE), a pager whose channel is closed (PEER_CLOSED); an
@@ -15572,7 +15953,8 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
         Some(S::AccessDenied),
         "a window without WRITE"
     );
-    for (pages, slots) in [(0, 4), (65, 4), (1, 0), (1, 1 << 23)] {
+    // (KLIM7: an area is up to 2^34 slots, 64 TiB of pages; one slot more is out of range)
+    for (pages, slots) in [(0, 4), (65, 4), (1, 0), (1, (1 << 34) + 1), (1, u64::MAX)] {
         ensure_eq!(
             st(sys::swap_attach(swap, pg, win, pages, slots, 0)),
             Some(S::InvalidArgs),
@@ -15611,10 +15993,26 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
     );
     sys::handle_close(pager_vmo);
     ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
-    ok(
-        sys::swap_attach(swap, pg, win, 2, 4, scope),
-        "swap_attach, all right",
-    )?;
+    // (KLIM7: 2^30 slots, 4 TiB of pages, is an area: the commit limit rises by them, and the area's map, 128 MiB charged to this job's kernel bytes, is made in
+    // blocks of 64 KiB outside the call's sections)
+    // (The map is 128 MiB of kernel heap, 32,768 frames, and a refusal of the machine's memory is NO_MEMORY with nothing changed. On a machine of 256 MiB that
+    // the earlier tests and the servers have taken their share of, the room is near the map's size (35,068 frames available at this point, 34,822 for the
+    // commit, with KLIM6's channel ends holding their maps; KLIM15 made the ends' maps lazy and the boot showed 35,334 frames available, 266 more: the room is still short), so: with 32 MiB more than the map the attach must be made; with less, it is made or refused as
+    // NO_MEMORY and, refused, an area of 2^26 slots (an 8 MiB map) stands for it, so that what follows runs on either. The 4 GiB boots always make it.)
+    const MAP_FRAMES: u64 = 1 << 15;
+    let room = sys::debug_stat(332);
+    println!("swap_attach_and_done_check_their_arguments: {room} frames available for the 2^30-slot map of 32768");
+    let r = sys::swap_attach(swap, pg, win, 2, 1 << 30, scope);
+    if room >= MAP_FRAMES + (32 << 8) {
+        ok(r, "swap_attach, all right (2^30 slots)")?;
+    } else if st(r) == Some(S::NoMemory) {
+        ok(
+            sys::swap_attach(swap, pg, win, 2, 1 << 26, scope),
+            "swap_attach, all right (2^26 slots, the 2^30 map not held by the machine)",
+        )?;
+    } else {
+        ok(r, "swap_attach, all right (2^30 slots)")?;
+    }
     ensure_eq!(
         st(sys::swap_attach(swap, pg, win, 2, 4, scope)),
         Some(S::BadState),
@@ -16302,7 +16700,11 @@ impl Fake {
 fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/fsd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     let s = Startup {
         args: vec![b"fsd".to_vec()],
@@ -16314,7 +16716,8 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
     let fj = job(root, u64::MAX, u64::MAX, u64::MAX);
     sys::handle_close(root);
     let fj = fj?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[theirs, blk], fj)
+    let p = image
+        .spawn_in(&bytes, &[theirs, blk], fj)
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     Ok((p, Fs::new(mine), fj))
@@ -16588,7 +16991,11 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
     // procd, as the session starts it
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/procd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (root_mine, root_theirs) = channel()?;
     let (ctl_mine, ctl_theirs) = channel()?;
     let jh = ok(
@@ -16610,17 +17017,13 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let pd = rt::spawn::spawn_in(
-        &image,
-        &bytes,
-        &[root_theirs, jh, ctl_theirs, for_procd],
-        sess,
-    )
-    .map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn procd: {e:?}"));
-        d
-    })?;
+    let pd = image
+        .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn procd: {e:?}"));
+            d
+        })?;
     let mut proc_root = Fs::new(root_mine);
     let mut meminfo = proc_root
         .open(b"meminfo", 0, prt::READ)
@@ -19439,6 +19842,65 @@ fn a_job_channel_outlives_the_job_handles() -> Outcome {
     Ok(())
 }
 
+/// KLIM10: closing the user end of the exception channel of the last of many jobs reaps that job's kernel end and no other: the reap finds the job
+/// by the close that named it (the heads' stack of closed channels), not by a look at every job with a channel. The job's kernel bytes, which the channel
+/// (both ends and the queue's room) was charged to, are back at what the job cost without it once the call that closed the end returns (the reap runs at its
+/// tail); every other job still holds its channel's charge, and a second close after the first is reaped as well.
+fn closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end() -> Outcome {
+    const N: usize = 200;
+    let root = root_job()?;
+    let mut jobs: Vec<(u64, u64)> = Vec::new();
+    let mut bare = 0u64;
+    let mut held = 0u64;
+    for i in 0..N {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let before = job_use(j, R::KernelBytes)?.0;
+        let ch = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+        if i == 0 {
+            bare = before;
+            held = job_use(j, R::KernelBytes)?.0;
+            ensure!(
+                held > bare,
+                "a channel is charged to its job ({held} over {bare})"
+            );
+        }
+        jobs.push((j, ch));
+    }
+    let (last, last_ch) = jobs[N - 1];
+    ensure_eq!(
+        job_use(last, R::KernelBytes)?.0,
+        held,
+        "the last job holds its channel's charge"
+    );
+    sys::handle_close(last_ch);
+    job_settled(last, R::KernelBytes, bare)?;
+    for &(j, _) in &jobs[..N - 1] {
+        ensure_eq!(
+            job_use(j, R::KernelBytes)?.0,
+            held,
+            "the other jobs keep their channels"
+        );
+    }
+    // (a job in the middle, and then the first: the same, one close each)
+    for k in [N / 2, 0] {
+        sys::handle_close(jobs[k].1);
+        job_settled(jobs[k].0, R::KernelBytes, bare)?;
+    }
+    ensure_eq!(
+        job_use(jobs[1].0, R::KernelBytes)?.0,
+        held,
+        "a neighbour keeps its channel"
+    );
+    for (k, &(j, ch)) in jobs.iter().enumerate() {
+        if ![0, N / 2, N - 1].contains(&k) {
+            sys::handle_close(ch);
+        }
+        sys::handle_close(j);
+    }
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// A process with a pending exception that is killed leaks nothing (the end-of-suite checks count objects, frames and charges), and a process
 /// whose channel nobody reads any more ends as it always did.
 fn a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped(
@@ -21363,6 +21825,68 @@ fn many_children_do_not_leak() -> Outcome {
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 2);
         sys::handle_close(p);
     }
+    Ok(())
+}
+
+/// KLIM8 (OD407): a job of 200 processes, each blocked in a wait, is killed at once, and every teardown ends. The table of the processes on their way out
+/// had 128 slots and the kernel panicked when more overlapped; it has a slot for each address-space cell now (the ledger's and the T278 record share the
+/// cell's index). What is checked does not depend on how the teardowns race the kill: the record took a first note of every one of the 200 (`debug_stat` 389,
+/// a count of claims since boot: the old 64-slot record lost the rest), and at the peak more than 64 were on it at once (388; the kill marks all 200 in a
+/// loop of microseconds each while a teardown takes milliseconds, and the kill is made at a real-time priority so that no teardown runs before it has marked them
+/// all, at one hart too, where a victim would otherwise run at the end of the killer's time slice: 61 were on the record at once on a CI runner; the bound is the old
+/// record's 64 and not the ledger's 128). The leak report lists what is on it (387).
+fn killing_a_job_of_200_processes_tears_them_all_down() -> Outcome {
+    const KIDS: usize = 200;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard = KillOnDrop(j);
+    let mut kids = Vec::new();
+    for _ in 0..KIDS {
+        // (crash mode 16: the only thread blocks in a wait for ever)
+        let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
+        sys::handle_close(m);
+        kids.push(p);
+    }
+    let claims0 = sys::debug_stat(389);
+    // (the kill is made at a real-time priority: at one hart a victim woken by it runs, and its teardown ends, whenever this thread's time slice (10 ms)
+    // does, so how many are on the record at once would be the number of kills a slice holds, a matter of how fast the machine is: 61 on a CI runner, in a
+    // debug build; at one hart no thread of the normal band runs before the call returns, and the peak is the 200, whatever the speed; at more harts the victims run on the others as before)
+    let base = ok(sys::thread_sched(0), "the priority")?.a1 as u8;
+    ok(
+        sys::thread_set_sched(0, 40, 0),
+        "kill at a real-time priority",
+    )?;
+    let killed = sys::job_kill(j, -1);
+    let back = sys::thread_set_sched(0, base, 0);
+    ensure_eq!(st(killed), Some(S::Ok), "kill the job");
+    ok(back, "back to the priority")?;
+    let mut listed = sys::debug_stat(387);
+    let until = sys::clock_get() + 60_000;
+    loop {
+        let r = sys::object_wait(j, sig::NO_PROCESSES, sys::clock_get() + 1);
+        if r.status == 0 {
+            break;
+        }
+        listed = listed.max(sys::debug_stat(387));
+        ensure!(
+            sys::clock_get() < until,
+            "the job's processes did not all end"
+        );
+    }
+    for p in kids {
+        sys::handle_close(p);
+    }
+    sys::handle_close(j);
+    sys::handle_close(root);
+    let (claimed, peak) = (sys::debug_stat(389) - claims0, sys::debug_stat(388));
+    ensure!(
+        claimed >= KIDS as u64,
+        "the record took a note of {claimed} of the {KIDS} processes ending"
+    );
+    ensure!(
+        peak > 64,
+        "at most {peak} processes were on the record at once (the report listed {listed})"
+    );
     Ok(())
 }
 
@@ -25423,9 +25947,10 @@ extern "C" fn worker_read_one_later(arg: usize) -> ! {
     sys::thread_exit(r.status as i32)
 }
 
-/// OF3 (W-SPEC 3, OD266 D3): a channel end is WRITABLE while its peer's queue has room for a message of the maximum size (65,536 bytes) and a free slot, so a
-/// write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message still goes in and the signal is down; reading makes it
-/// rise, and a thread waiting for WRITABLE is woken.
+/// OF3 (W-SPEC 3, OD266 D3, OD269, KLIM6): a channel end is WRITABLE while its peer's queue has room for `CHANNEL_CAPACITY_MIN` of cost (a maximum
+/// message with 253 handles: 65,536 bytes, 253 handles at 24 bytes and the overhead; the cost the receiving job is charged), so a write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message
+/// still goes in and the signal is down; reading makes it rise, and a thread waiting for WRITABLE is woken. The queue's size is its capacity, which
+/// `channel_set_capacity` sets, never below one maximum message with its handles (KLIM14), so an empty queue is always WRITABLE.
 fn a_writable_channel_takes_a_maximum_message() -> Outcome {
     let (a, b) = channel()?;
     let big = alloc::vec![0xabu8; 65536];
@@ -25439,24 +25964,59 @@ fn a_writable_channel_takes_a_maximum_message() -> Outcome {
         ))
     };
     let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
+    let info = sys::channel_record(b).map_err(|r| detail_of("CHANNEL", r))?;
+    ensure_eq!(
+        info.capacity,
+        rt::abi::limits::CHANNEL_CAPACITY_DEFAULT as u64,
+        "the default capacity"
+    );
     ensure!(writable(), "a fresh channel is WRITABLE");
-    for i in 0..3 {
+    // (the overhead of a message, from the queue's own account: one empty message)
+    ensure_eq!(write(0), Some(S::Ok), "an empty message");
+    let overhead = sys::channel_record(b)
+        .map_err(|r| detail_of("CHANNEL", r))?
+        .queued_cost;
+    let mut one = [0u8; 4];
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            one.as_mut_ptr(),
+            4,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read the empty message"
+    );
+    let max_cost = 65536 + overhead;
+    let room = |i: u64| info.capacity - i * max_cost;
+    for i in 0..2 {
         ensure!(writable(), "WRITABLE with {i} maximum messages queued");
         ensure_eq!(write(65536), Some(S::Ok), "a maximum message {i}");
     }
-    // 192 KiB queued: exactly one maximum message of room is left
+    // two queued: the room left holds exactly the maximum message's cost or more
     ensure!(
-        writable(),
-        "WRITABLE with room for exactly one maximum message"
+        room(2) >= max_cost && writable(),
+        "WRITABLE with room for one maximum message"
     );
-    ensure_eq!(write(1), Some(S::Ok), "one byte more");
-    ensure!(!writable(), "63 KiB and 1023 bytes of room is not WRITABLE");
+    ensure_eq!(write(65536), Some(S::Ok), "the third maximum message");
+    ensure!(
+        room(3) < max_cost && !writable(),
+        "{} bytes of room is not WRITABLE",
+        room(3)
+    );
     ensure_eq!(
         write(65536),
         Some(S::ShouldWait),
         "and a maximum message does not fit"
     );
     ensure_eq!(write(100), Some(S::Ok), "a small message still does");
+    let q = sys::channel_record(b).map_err(|r| detail_of("CHANNEL", r))?;
+    ensure_eq!(
+        (q.queued_messages, q.queued_cost),
+        (4, 3 * max_cost + 100 + overhead),
+        "the queue's account"
+    );
     // a thread waits for WRITABLE while the reader frees a maximum message's room
     let t = new_thread(worker_read_one_later, b as usize)?;
     let r = sys::object_wait(a, sig::WRITABLE, sys::clock_get() + 500);
@@ -25471,41 +26031,425 @@ fn a_writable_channel_takes_a_maximum_message() -> Outcome {
         "the reader ended"
     );
     ensure_eq!(sys::thread_exit_code(t).a1 as i64, 0, "the reader's status");
-    // 128 messages is the other bound: the slot
-    let (c, d) = channel()?;
-    for i in 0..128 {
-        ensure!(
-            sys::object_signals(c).a1 as u32 & sig::WRITABLE != 0,
-            "WRITABLE with {i} messages"
-        );
-        ensure_eq!(
-            st(sys::channel_write(c, big.as_ptr(), 0, core::ptr::null(), 0)),
-            Some(S::Ok),
-            "message {i}"
-        );
-    }
+    Ok(())
+}
+
+/// KLIM14: the least capacity of a channel end is one maximum message (65,536 bytes and 253 handles, with the overhead): at that capacity the end is WRITABLE
+/// while the queue is empty, and a maximum message with 253 handles written after WRITABLE is accepted; with it queued the end is not WRITABLE and a
+/// second write waits; read, it is WRITABLE again and the same message goes in again.
+fn a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity() -> Outcome {
+    let (a, b) = channel()?;
+    let data = alloc::vec![0x5au8; MAX_MSG_BYTES];
+    // (the overhead, from the queue's own account of an empty message)
     ensure_eq!(
-        sys::object_signals(c).a1 as u32 & sig::WRITABLE,
-        0,
-        "no free slot: not WRITABLE"
+        st(sys::channel_write(
+            a,
+            data.as_ptr(),
+            0,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "an empty message"
     );
+    let overhead = sys::channel_record(b)
+        .map_err(|r| detail_of("CHANNEL", r))?
+        .queued_cost;
     let mut one = [0u8; 4];
     ensure_eq!(
         st(sys::channel_read(
-            d,
+            b,
             one.as_mut_ptr(),
             4,
             core::ptr::null_mut(),
             0
         )),
         Some(S::Ok),
-        "read one"
+        "read it"
+    );
+    let least = (MAX_MSG_BYTES + MAX_MSG_HANDLES * 24) as u64 + overhead;
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, least)),
+        Some(S::Ok),
+        "the least capacity"
+    );
+    let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
+    // (room of 70,000 is between a maximum message without handles, 66,184, and the least capacity: not WRITABLE, since a write with 253 handles would not fit)
+    let held = (least - 70_000 - overhead) as usize;
+    ensure_eq!(
+        st(sys::channel_write(
+            a,
+            data.as_ptr(),
+            held,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a message that leaves 70,000 of room"
+    );
+    ensure!(!writable(), "70,000 of room is not room for the least");
+    let mut small = alloc::vec![0u8; MAX_MSG_BYTES];
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            small.as_mut_ptr(),
+            small.len(),
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read it"
+    );
+    // (a message over the ABI's size is still TOO_BIG: the limit is the message's, not the queue's)
+    let over = alloc::vec![0u8; MAX_MSG_BYTES + 1];
+    ensure_eq!(
+        st(sys::channel_write(
+            a,
+            over.as_ptr(),
+            over.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::TooBig),
+        "a message over the maximum"
+    );
+    let mut rdata = alloc::vec![0u8; MAX_MSG_BYTES];
+    let mut rh = [0u64; MAX_MSG_HANDLES];
+    for round in 0..2 {
+        ensure!(writable(), "WRITABLE at the least capacity (round {round})");
+        let mut hs = [0u64; MAX_MSG_HANDLES];
+        for h in hs.iter_mut() {
+            *h = event()?;
+        }
+        ensure_eq!(
+            st(sys::channel_write(
+                a,
+                data.as_ptr(),
+                data.len(),
+                hs.as_ptr(),
+                hs.len()
+            )),
+            Some(S::Ok),
+            "a maximum message with 253 handles after WRITABLE (round {round})"
+        );
+        ensure!(!writable(), "full: not WRITABLE");
+        ensure_eq!(
+            st(sys::channel_write(
+                a,
+                data.as_ptr(),
+                0,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::ShouldWait),
+            "the queue is full"
+        );
+        let r = sys::channel_read(
+            b,
+            rdata.as_mut_ptr(),
+            rdata.len(),
+            rh.as_mut_ptr(),
+            rh.len(),
+        );
+        ensure_eq!(st(r), Some(S::Ok), "read it");
+        ensure_eq!((r.a1, r.a2), (MAX_MSG_BYTES, MAX_MSG_HANDLES), "all of it");
+        for &h in rh.iter() {
+            sys::handle_close(h);
+        }
+    }
+    ensure!(writable(), "empty again: WRITABLE");
+    Ok(())
+}
+
+/// KLIM6 (OD407 (6)): a channel end's inbound queue holds its capacity in cost bytes (a message's bytes, its overhead and its handles: what the receiving job is
+/// charged), set by the reader with `channel_set_capacity`. The cost is charged to the receiving job and credited when the message leaves; the capacity decides
+/// SHOULD_WAIT; thousands of small messages queue when it is big enough (no count of its own); lowering it below what is queued keeps what is queued; the CHANNEL
+/// topic reads the cost, the messages and the capacity.
+fn a_channel_capacity_is_set_and_charged_per_message() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let used = |j: u64| -> Result<u64, Detail> {
+        Ok(sys::job_record(j)
+            .map_err(|r| detail_of("JOB", r))?
+            .ipc_bytes_used)
+    };
+    let r = ok(sys::channel_create_in(j), "channel_create_in")?;
+    let (a, b) = (r.a1 as u64, r.a2 as u64);
+    let rec = |h: u64| sys::channel_record(h).map_err(|r| detail_of("CHANNEL", r));
+    let eight = [7u8; 8];
+    let put = |n: usize| {
+        st(sys::channel_write(
+            a,
+            eight.as_ptr(),
+            n,
+            core::ptr::null(),
+            0,
+        ))
+    };
+    // the cost of one message of 8 bytes, from the queue's account and the job's
+    let base = used(j)?;
+    ensure_eq!(put(8), Some(S::Ok), "one message");
+    let cost = rec(b)?.queued_cost;
+    ensure!(cost > 8, "a message costs more than its bytes: {cost}");
+    ensure_eq!(
+        used(j)? - base,
+        cost,
+        "the receiving job is charged the queue's cost"
+    );
+    ensure_eq!(rec(b)?.queued_messages, 1, "one message");
+    let mut buf = [0u8; 16];
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read it"
+    );
+    ensure_eq!(used(j)?, base, "credited when the message leaves");
+    ensure_eq!(rec(b)?.queued_cost, 0, "the queue is empty");
+    // a capacity of ten messages holds ten and the eleventh waits (KLIM14: the least capacity is one maximum message with its handles, so the messages
+    // here are of 8,192 bytes, ten of which are over it)
+    const BIG: usize = 8192;
+    let big = alloc::vec![7u8; BIG];
+    let mut bigbuf = alloc::vec![0u8; BIG];
+    let put_big = || {
+        st(sys::channel_write(
+            a,
+            big.as_ptr(),
+            BIG,
+            core::ptr::null(),
+            0,
+        ))
+    };
+    let mut read_big = || {
+        st(sys::channel_read(
+            b,
+            bigbuf.as_mut_ptr(),
+            BIG,
+            core::ptr::null_mut(),
+            0,
+        ))
+    };
+    let least = (MAX_MSG_BYTES + MAX_MSG_HANDLES * 24) as u64 + (cost - 8);
+    ensure_eq!(put_big(), Some(S::Ok), "one big message");
+    let bc = rec(b)?.queued_cost;
+    ensure_eq!(read_big(), Some(S::Ok), "read it");
+    ensure!(
+        10 * bc > least,
+        "ten big messages are over the least capacity"
     );
     ensure_eq!(
-        sys::object_signals(c).a1 as u32 & sig::WRITABLE,
-        sig::WRITABLE,
-        "a slot is free again"
+        st(sys::channel_set_capacity(b, 10 * bc)),
+        Some(S::Ok),
+        "set"
     );
+    ensure_eq!(rec(b)?.capacity, 10 * bc, "the topic reads it");
+    for i in 0..10 {
+        ensure_eq!(put_big(), Some(S::Ok), "message {i}");
+    }
+    ensure_eq!(put_big(), Some(S::ShouldWait), "the eleventh");
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "no room: not WRITABLE"
+    );
+    // lowering it below what is queued keeps the queue, and nothing more goes in
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, least)),
+        Some(S::Ok),
+        "lower"
+    );
+    let q = rec(b)?;
+    ensure_eq!(
+        (q.queued_messages, q.queued_cost, q.capacity),
+        (10, 10 * bc, least),
+        "kept"
+    );
+    ensure_eq!(put_big(), Some(S::ShouldWait), "still full");
+    // (a queue of `n` big messages takes one more while n + 1 of them are within the least capacity)
+    let n = (least / bc) as usize - 1;
+    for i in 0..(10 - n - 1) {
+        ensure_eq!(read_big(), Some(S::Ok), "read {i}");
+        ensure_eq!(put_big(), Some(S::ShouldWait), "not room for one yet ({i})");
+    }
+    ensure_eq!(read_big(), Some(S::Ok), "read to {n} queued");
+    ensure_eq!(put_big(), Some(S::Ok), "now one goes in");
+    ensure_eq!(used(j)? - base, (n as u64 + 1) * bc, "{} queued", n + 1);
+    // no count of messages of its own: a big capacity takes thousands of small ones (the job's bytes are the bound)
+    for i in 0..=n {
+        ensure_eq!(read_big(), Some(S::Ok), "empty it {i}");
+    }
+    const MANY: u64 = 2000;
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, MANY * cost)),
+        Some(S::Ok),
+        "a big one"
+    );
+    for i in 0..MANY {
+        ensure_eq!(put(8), Some(S::Ok), "small message {i}");
+    }
+    ensure_eq!(put(8), Some(S::ShouldWait), "the capacity is the bound");
+    let q = rec(b)?;
+    ensure_eq!(
+        (q.queued_messages, q.queued_cost),
+        (MANY, MANY * cost),
+        "the account"
+    );
+    ensure_eq!(used(j)? - base, MANY * cost, "and the job's");
+    // closing the reader gives it all back
+    sys::handle_close(b);
+    sys::handle_close(a);
+    ensure_eq!(used(j)?, base, "credited with the queue");
+    sys::handle_close(j);
+    // the capacity is not a reservation: a capacity of 4 MiB in a job whose IPC bytes are 1 MiB is bounded by the job, so the writes answer QUOTA near 1 MiB
+    // queued, not SHOULD_WAIT
+    let (_root, lj) = ipc_limited_job(1 << 20)?;
+    let r = ok(sys::channel_create_in(lj), "channel_create_in")?;
+    let (c, d) = (r.a1 as u64, r.a2 as u64);
+    ensure_eq!(
+        st(sys::channel_set_capacity(d, 4 << 20)),
+        Some(S::Ok),
+        "4 MiB in a job of 1 MiB"
+    );
+    let chunk = alloc::vec![5u8; 4096];
+    let mut sent = 0u64;
+    let end = loop {
+        let w = st(sys::channel_write(
+            c,
+            chunk.as_ptr(),
+            chunk.len(),
+            core::ptr::null(),
+            0,
+        ));
+        if w != Some(S::Ok) {
+            break w;
+        }
+        sent += 1;
+        ensure!(sent < 10_000, "no end to the queue");
+    };
+    ensure_eq!(
+        end,
+        Some(S::Quota),
+        "the job's limit answers, not the capacity"
+    );
+    let q = rec(d)?;
+    ensure!(
+        q.queued_cost <= 1 << 20 && q.queued_cost + 4096 + 1024 > 1 << 20,
+        "queued {} of 1 MiB",
+        q.queued_cost
+    );
+    sys::handle_close(d);
+    sys::handle_close(c);
+    sys::handle_close(lj);
+    Ok(())
+}
+
+/// KLIM6: `channel_set_capacity`'s errors in their order (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS for a capacity below one maximum message
+/// with its handles, KLIM14), no maximum of its own, and the CHANNEL topic's own rules (INSPECT, a channel end only).
+fn channel_set_capacity_checks_its_arguments() -> Outcome {
+    let (a, b) = channel()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::channel_set_capacity(BAD, 1 << 20)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::channel_set_capacity(e, 1 << 20)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let write_only = ok(sys::handle_duplicate(b, Rights::WRITE.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::channel_set_capacity(write_only, 0)),
+        Some(S::AccessDenied),
+        "the right before the figure"
+    );
+    for bad in [0u64, 1, 64] {
+        ensure_eq!(
+            st(sys::channel_set_capacity(b, bad)),
+            Some(S::InvalidArgs),
+            "{bad} bytes"
+        );
+    }
+    let cost = {
+        ensure_eq!(
+            st(sys::channel_write(
+                a,
+                b"x".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "one byte"
+        );
+        let c = sys::channel_record(b)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .queued_cost;
+        let mut one = [0u8; 4];
+        ensure_eq!(
+            st(sys::channel_read(
+                b,
+                one.as_mut_ptr(),
+                4,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::Ok),
+            "read it back"
+        );
+        c
+    };
+    // the least capacity is one maximum message with all its handles (KLIM14); the overhead is the queue's own account of an empty message
+    let least = (MAX_MSG_BYTES + MAX_MSG_HANDLES * 24) as u64 + (cost - 1);
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, least - 1)),
+        Some(S::InvalidArgs),
+        "one under the least"
+    );
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, cost)),
+        Some(S::InvalidArgs),
+        "a message of one byte is not enough"
+    );
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, least)),
+        Some(S::Ok),
+        "the least"
+    );
+    // no maximum of its own
+    ensure_eq!(
+        st(sys::channel_set_capacity(b, u64::MAX)),
+        Some(S::Ok),
+        "u64::MAX"
+    );
+    ensure_eq!(
+        sys::channel_record(b)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .capacity,
+        u64::MAX,
+        "kept as given"
+    );
+    // the topic needs INSPECT and a channel end
+    let no_inspect = ok(sys::handle_duplicate(b, Rights::READ.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        sys::channel_record(no_inspect).err().and_then(st),
+        Some(S::AccessDenied),
+        "the topic needs INSPECT"
+    );
+    ensure_eq!(
+        sys::channel_record(e).err().and_then(st),
+        Some(S::WrongType),
+        "an event is no channel"
+    );
+    for h in [no_inspect, write_only, e, b, a] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -25994,6 +26938,18 @@ fn the_object_cap_is_reached_without_a_kernel_panic() -> Outcome {
     let mut chans = [0u64; 10];
     for i in 0..5 {
         let (a, b) = channel()?;
+        // (KLIM6: a queue holds at most its capacity, 212,992 cost bytes by default: about 100 of these messages. The test wants the object cap to be what ends
+        // it, so each end's queue is given room for all of them)
+        ensure_eq!(
+            st(sys::channel_set_capacity(a, 1 << 40)),
+            Some(S::Ok),
+            "capacity"
+        );
+        ensure_eq!(
+            st(sys::channel_set_capacity(b, 1 << 40)),
+            Some(S::Ok),
+            "capacity"
+        );
         chans[2 * i] = a;
         chans[2 * i + 1] = b;
     }
@@ -26163,7 +27119,9 @@ fn mappings_per_process_are_bounded() -> Outcome {
     let base = FIXED_WINDOW; // (free in a fresh child, T272)
     let mut n = 0u64;
     let mut refused = None;
-    while n < 20_000 {
+    // (KLIM3: the backstop is Linux's 65,530; the loop runs a little past it)
+    let most = rt::abi::limits::MAX_REGIONS as u64;
+    while n < most + 1000 {
         let r = sys::process_map(p, v, base + n * 8192, 0, 4096, PF_R);
         if r.status != 0 {
             refused = st(r);
@@ -26176,13 +27134,21 @@ fn mappings_per_process_are_bounded() -> Outcome {
         Some(S::NoMemory),
         "a limit on regions (reached at {n})"
     );
-    ensure!(n >= 512, "the limit is not absurdly low ({n})");
+    ensure!(
+        n <= most && n + 16 >= most,
+        "the limit is the backstop of {most} regions less the few the process holds ({n})"
+    );
     ok(sys::process_unmap(p, base), "unmap one")?;
     ensure_eq!(
         st(sys::process_map(p, v, base, 0, 4096, PF_R)),
         Some(S::Ok),
         "room again"
     );
+    // (KLIM3: the process holds some 65,000 regions. The close of its last handle leaves its teardown to the teardown worker, which runs it at the top of the
+    // ordinary priorities on one hart, for a second or more on a slow host: the kernel's helper thread of the next tests (`fetch_the_hello_image`, 500 ms) then
+    // waits behind it, as long as the starvation bound of 500 ms. The teardown is waited for here, so that no test starts under it)
+    ok(sys::process_kill(p, 1), "kill the process")?;
+    wait_ended(p, 60_000)?;
     sys::handle_close(p);
     sys::handle_close(v);
     Ok(())
@@ -26603,13 +27569,16 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
         R::Processes,
         R::Threads,
         R::Pages,
-        R::Jobs,
         R::Objects,
         R::IpcBytes,
         R::KernelBytes,
     ] {
         job_settled(j, which, 0)?;
     }
+    // (the Jobs count: a job the program made below `j` is credited to `j` by the collector's unlink of the dead job's slot (KLIM1), which has no event of its
+    // own: a bounded wait for it, the others having waited for theirs above)
+    job_quiet(j)?;
+    usage_settles(j, R::Jobs, 0, 5000)?;
     sys::handle_close(j);
     Ok(heap_before.wrapping_sub(sys::debug_stat(109)) as i64)
 }
@@ -26623,7 +27592,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     let hello = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(hello != 0, "no hello image was fetched");
     let size = ok(sys::vmo_size(hello), "the image's size")?.a1 as u64;
-    let image = rt::spawn::read_image(hello, 0, size).ok_or_else(|| detail("read the image"))?;
+    let image = rt::spawn::read_bytes(hello, 0, size).ok_or_else(|| detail("read the image"))?;
     let (major, minor) = (abi::version::MAJOR, abi::version::MINOR);
     let note = abi::version::note(major, minor);
     let at = image
@@ -26896,13 +27865,16 @@ fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcom
     let image = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
-    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let root = root_job()?;
     let j = job_kb(
         root,
         u64::MAX,
         u64::MAX,
-        image_footprint(&bytes)? + 1024,
+        image_footprint(rt::spawn::ImageRef {
+            vmo: image,
+            offset: 0,
+            len: size,
+        })? + 1024,
         1 << 20,
     )?;
     let (p, mine) = launch_image_in(image, 0, j)?;
@@ -27098,7 +28070,7 @@ const BOOT_IMAGE_FETCH_TICKS: u64 = 10_000;
 fn image_entry(vmo: u64, name: &[u8]) -> Result<(u64, u64), Detail> {
     // only the table at the front is needed, not the whole image (which is megabytes)
     let size = sys::vmo_size(vmo).a1;
-    let prefix = rt::spawn::read_image(vmo, 0, (size as u64).min(128 * 1024)).ok_or_else(|| {
+    let prefix = rt::spawn::read_bytes(vmo, 0, (size as u64).min(128 * 1024)).ok_or_else(|| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
             &mut d,
@@ -27129,7 +28101,11 @@ fn start_launcher() -> Result<(u64, u64, u64), Detail> {
 fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/launcher")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     // (T294: the launcher makes every program's job under the one it is given)
     let root = root_job()?;
@@ -27146,7 +28122,8 @@ fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs, theirs_jobs])
+    let p = image
+        .spawn(&bytes, &[theirs, theirs_jobs])
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -27436,7 +28413,7 @@ fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
     let (off, len) = image_entry(bi, b"bin/hello")?;
     // vmo_read and vmo_write move at most MAX_MSG_BYTES a call (TooBig beyond), so the image is written in chunks
     let mut image =
-        rt::spawn::read_image(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
+        rt::spawn::read_bytes(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
     let note = abi::version::note(abi::version::MAJOR, abi::version::MINOR);
     let at = image
         .windows(note.len())
@@ -27516,7 +28493,11 @@ fn start_memfsd() -> Result<(u64, Fs, u64), Detail> {
 fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/memfsd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
     let s = Startup {
@@ -27526,8 +28507,8 @@ fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
-        Some(j) => rt::spawn::spawn_in(&image, &bytes, &[theirs, image_dup], j),
-        None => rt::spawn::spawn(&image, &bytes, &[theirs, image_dup]),
+        Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
+        None => image.spawn(&bytes, &[theirs, image_dup]),
     };
     let p = spawned.map(track).map_err(|e| {
         let mut d = Detail::new();
@@ -28244,7 +29225,11 @@ fn memfsd_protocol_violations() -> Outcome {
 fn start_registry() -> Result<(u64, Fs), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/registryd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     let s = Startup {
         args: vec![b"registryd".to_vec()],
@@ -28252,13 +29237,11 @@ fn start_registry() -> Result<(u64, Fs), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs])
-        .map(track)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn registryd: {e:?}"));
-            d
-        })?;
+    let p = image.spawn(&bytes, &[theirs]).map(track).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn registryd: {e:?}"));
+        d
+    })?;
     Ok((p, Fs::new(mine)))
 }
 
@@ -29710,7 +30693,7 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
             "read the VMO"
         );
     }
-    let file = rt::spawn::read_image(bi, hoff, hlen).ok_or_else(|| msg_at(line!()))?;
+    let file = rt::spawn::read_bytes(bi, hoff, hlen).ok_or_else(|| msg_at(line!()))?;
     ensure!(whole[..hlen as usize] == file[..], "the VMO holds the file");
     ensure!(
         whole[hlen as usize..].iter().all(|&b| b == 0),
@@ -31410,7 +32393,7 @@ impl BlkRig {
     /// The same for the disk at `slot` of bus 0.
     fn spawn_at(&self, slot: u64) -> Result<BlkDriver, Detail> {
         let (off, len) = image_entry(self.bi, b"bin/blkd")?;
-        let image = rt::spawn::read_image(self.bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let image = rt::spawn::read_bytes(self.bi, off, len).ok_or_else(|| msg_at(line!()))?;
         let conn = devmgr_connect(self.mgr_ch, 1)?;
         let dj = match job(self.job, u64::MAX, u64::MAX, u64::MAX) {
             Ok(j) => j,
@@ -35149,7 +36132,11 @@ fn once_and_semaphore() -> Outcome {
 fn c_transcript_matches_the_host() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (out_mine, out_theirs) = socket()?;
     // a memory filesystem for the program's files: `/` is its root (read-only) and `.` its /tmp (the only
     // writable place), so the program's relative paths are scratch files
@@ -35165,11 +36152,13 @@ fn c_transcript_matches_the_host() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[out_theirs, slash.ch, dot.ch]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn(&bytes, &[out_theirs, slash.ch, dot.ch])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -35206,7 +36195,11 @@ fn c_transcript_matches_the_host() -> Outcome {
 fn lua_script_matches_the_host_build() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/lua")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (out_mine, out_theirs) = socket()?;
     let err_theirs = ok(sys::handle_duplicate(out_theirs, Rights::SAME.0), "dup")?.a1 as u64;
     let (_fsd, mut root, _bi) = start_memfsd()?;
@@ -35221,13 +36214,13 @@ fn lua_script_matches_the_host_build() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[out_theirs, err_theirs, slash.ch, dot.ch]).map_err(
-        |e| {
+    let p = image
+        .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
+        .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn lua: {e:?}"));
             d
-        },
-    )?;
+        })?;
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -35285,7 +36278,11 @@ fn lua_script_matches_the_host_build() -> Outcome {
 fn run_lua_upstream(file: &str) -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/lua")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (out_mine, out_theirs) = socket()?;
     let err_theirs = ok(sys::handle_duplicate(out_theirs, Rights::SAME.0), "dup")?.a1 as u64;
     let (_fsd, mut root, _bi) = start_memfsd()?;
@@ -35308,13 +36305,13 @@ fn run_lua_upstream(file: &str) -> Outcome {
         roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[out_theirs, err_theirs, slash.ch, dot.ch]).map_err(
-        |e| {
+    let p = image
+        .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
+        .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn lua: {e:?}"));
             d
-        },
-    )?;
+        })?;
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -35397,7 +36394,11 @@ lua_upstream_tests! {
 
 /// Run `basic --golden NAME` with `/` bound to a read-only clone of `root`, and return everything
 /// it wrote to stdout (the program never judges itself).
-fn run_basic_golden(image: &[u8], root: &mut Fs, name: &[u8]) -> Result<Vec<u8>, Detail> {
+fn run_basic_golden(
+    image: rt::spawn::ImageRef,
+    root: &mut Fs,
+    name: &[u8],
+) -> Result<Vec<u8>, Detail> {
     let (out_mine, out_theirs) = socket()?;
     let ro = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let s = Startup {
@@ -35407,7 +36408,7 @@ fn run_basic_golden(image: &[u8], root: &mut Fs, name: &[u8]) -> Result<Vec<u8>,
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(image, &bytes, &[out_theirs, ro.ch]).map_err(|e| {
+    let p = image.spawn(&bytes, &[out_theirs, ro.ch]).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn basic: {e:?}"));
         d
@@ -35441,11 +36442,15 @@ fn basic_golden_corpus_on_the_target() -> Outcome {
         .collect();
     ensure_eq!(scripts.len(), 68, "the whole corpus is in the boot image");
     let (off, len) = image_entry(bi, b"bin/basic")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let mut failed: Vec<Vec<u8>> = Vec::new();
     let mut first: Option<(Vec<u8>, Vec<u8>)> = None;
     for name in &scripts {
-        let got = run_basic_golden(&image, &mut root, name)?;
+        let got = run_basic_golden(image, &mut root, name)?;
         let mut path = b"etc/basic/golden/".to_vec();
         path.extend_from_slice(name);
         path.extend_from_slice(b".out");
@@ -36192,7 +37197,11 @@ fn start_devmgr_with_drivers(res: u64) -> Result<(u64, u64, u64, u64), Detail> {
 /// each driver's job under: IOMMU10).
 fn spawn_devmgr(res: u64, bi: u64, theirs: u64, mj: u64, drivers: u64) -> Result<u64, Detail> {
     let (off, len) = image_entry(bi, b"bin/devmgr")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let dup = |h: u64, what: &str| {
         ok(sys::handle_duplicate(h, Rights::SAME.0), what).map(|r| r.a1 as u64)
     };
@@ -36213,7 +37222,7 @@ fn spawn_devmgr(res: u64, bi: u64, theirs: u64, mj: u64, drivers: u64) -> Result
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    rt::spawn::spawn_in(&image, &bytes, &hs, mj).map_err(|e| {
+    image.spawn_in(&bytes, &hs, mj).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn devmgr: {e:?}"));
         d
@@ -36240,7 +37249,11 @@ fn open_disk(mgr_ch: u64, mut txid: u32, index: u16) -> Result<u64, Detail> {
 fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/fsd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     let s = Startup {
         args: vec![b"fsd".to_vec()],
@@ -36248,7 +37261,8 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs, blk_ch])
+    let p = image
+        .spawn(&bytes, &[theirs, blk_ch])
         .map(track)
         .map_err(|e| {
             let mut d = Detail::new();
@@ -36343,7 +37357,11 @@ impl DiskRig {
         };
         let bi = boot_image_vmo()?;
         let (off, len) = image_entry(bi, b"bin/fsd")?;
-        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
         let (mine, theirs) = channel()?;
         let mut roles = vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)];
         let mut hs = vec![theirs, blk];
@@ -36359,13 +37377,11 @@ impl DiskRig {
         };
         let bytes = s.encode().map_err(|_| msg_at(line!()))?;
         let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
-        let p = rt::spawn::spawn_in(&image, &bytes, &hs, fj)
-            .map(track)
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn fsd: {e:?}"));
-                d
-            })?;
+        let p = image.spawn_in(&bytes, &hs, fj).map(track).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn fsd: {e:?}"));
+            d
+        })?;
         self.servers.0.push(p);
         Ok((p, Fs::new(mine), fj))
     }
@@ -37055,7 +38071,11 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
     let (p, mut root, fj) = rig.fsd(&[])?;
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (out_mine, out_theirs) = socket()?;
     let (in_mine, in_theirs) = socket()?;
     let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
@@ -37066,11 +38086,13 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let c = rt::spawn::spawn(&image, &bytes, &[dot.ch, out_theirs, in_theirs]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let c = image
+        .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     // (the program says it is ready, or that it is done, and waits to be told to go on)
     let turn = || -> Outcome {
         let mut b = [0u8; 1];
@@ -37793,36 +38815,44 @@ const RTC_BASE_NS: u64 = 1_907_755_200 * 1_000_000_000;
 /// A registry, a connection that can publish, and a clock service on `devmgr_ch`: (the view of `clock`, the processes).
 fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), Detail> {
     let (off, len) = image_entry(bi, b"bin/registryd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (reg_mine, reg_theirs) = channel()?;
     let s = Startup {
         args: vec![b"registryd".to_vec()],
         roles: vec![(Role::ServiceRegistry, 0)],
         ..Startup::default()
     };
-    let reg = rt::spawn::spawn_in(
-        &image,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[reg_theirs],
-        job_h,
-    )
-    .map_err(|_| msg_at(line!()))?;
+    let reg = image
+        .spawn_in(
+            &s.encode().map_err(|_| msg_at(line!()))?,
+            &[reg_theirs],
+            job_h,
+        )
+        .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
     let (off, len) = image_entry(bi, b"bin/clockd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let s = Startup {
         args: vec![b"clockd".to_vec()],
         roles: vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
         ..Startup::default()
     };
-    let clockd = rt::spawn::spawn_in(
-        &image,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[devmgr_ch, publish.ch],
-        job_h,
-    )
-    .map_err(|_| msg_at(line!()))?;
+    let clockd = image
+        .spawn_in(
+            &s.encode().map_err(|_| msg_at(line!()))?,
+            &[devmgr_ch, publish.ch],
+            job_h,
+        )
+        .map_err(|_| msg_at(line!()))?;
     let view = root
         .view(&[b"clock"], prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
@@ -37938,20 +38968,20 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     // (the process handle is kept: closing the last handle to a process kills it; the rig ends with its job)
     let _mgr = spawn_devmgr(res, bi, dm_theirs, mj, mj)?;
     let (off, len) = image_entry(bi, b"bin/registryd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (reg_mine, reg_theirs) = channel()?;
     let s = Startup {
         args: vec![b"registryd".to_vec()],
         roles: vec![(Role::ServiceRegistry, 0)],
         ..Startup::default()
     };
-    rt::spawn::spawn_in(
-        &image,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[reg_theirs],
-        mj,
-    )
-    .map_err(|_| msg_at(line!()))?;
+    image
+        .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], mj)
+        .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
     // the clock service, as a second client of the device manager, so that the volume server can stamp files with wall time
@@ -37981,19 +39011,23 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     sys::channel_read(dm_mine, rb.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
     let clock_pub = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
     let (off, len) = image_entry(bi, b"bin/clockd")?;
-    let cimage = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let cimage = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let s = Startup {
         args: vec![b"clockd".to_vec()],
         roles: vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
         ..Startup::default()
     };
-    rt::spawn::spawn_in(
-        &cimage,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[cd_dm, clock_pub.ch],
-        mj,
-    )
-    .map_err(|_| msg_at(line!()))?;
+    cimage
+        .spawn_in(
+            &s.encode().map_err(|_| msg_at(line!()))?,
+            &[cd_dm, clock_pub.ch],
+            mj,
+        )
+        .map_err(|_| msg_at(line!()))?;
     let (vol_dm, kept) = if stand_in {
         let (ours, theirs) = channel()?;
         (theirs, Some((ours, dm_mine)))
@@ -38002,7 +39036,11 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     };
     let bi_dup2 = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup the image")?.a1 as u64;
     let (off, len) = image_entry(bi, b"bin/volmgr")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let s = Startup {
         args: vec![b"volmgr".to_vec()],
         roles: vec![
@@ -38012,13 +39050,13 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         ],
         ..Startup::default()
     };
-    rt::spawn::spawn_in(
-        &image,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[vol_dm, publish.ch, bi_dup2],
-        mj,
-    )
-    .map_err(|_| msg_at(line!()))?;
+    image
+        .spawn_in(
+            &s.encode().map_err(|_| msg_at(line!()))?,
+            &[vol_dm, publish.ch, bi_dup2],
+            mj,
+        )
+        .map_err(|_| msg_at(line!()))?;
     Ok((root, mj, kept))
 }
 
@@ -38828,7 +39866,11 @@ fn no_reply_yet(ch: u64) -> bool {
 fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/devd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     let (registry, devds_registry) = channel()?;
     let s = Startup {
@@ -38836,13 +39878,13 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
         ..Startup::default()
     };
-    let p = rt::spawn::spawn(
-        &image,
-        &s.encode().map_err(|_| msg_at(line!()))?,
-        &[theirs, devds_registry],
-    )
-    .map(track)
-    .map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(
+            &s.encode().map_err(|_| msg_at(line!()))?,
+            &[theirs, devds_registry],
+        )
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
     // the fake registry: `devd` opens `random`, and the endpoint it sends is the fake service's end
     let random = {
         wait_signal(registry, signals::READABLE, 5000, "devd opens random")?;
@@ -38929,14 +39971,19 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
 fn devd_serves_null_and_zero() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/devd")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (mine, theirs) = channel()?;
     let s = Startup {
         args: vec![b"devd".to_vec()],
         roles: vec![(Role::ServiceFs, 0)],
         ..Startup::default()
     };
-    let p = rt::spawn::spawn(&image, &s.encode().map_err(|_| msg_at(line!()))?, &[theirs])
+    let p = image
+        .spawn(&s.encode().map_err(|_| msg_at(line!()))?, &[theirs])
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(mine);
@@ -45277,7 +46324,7 @@ fn job_settled_within(j: u64, which: R, want: u64, ticks: u64) -> Outcome {
     job_is(j, which, want)
 }
 
-/// Wait (up to `ticks`) for a job's usage of `which` to reach `want`. Kept only for a reading that has no event (T308), each caller saying why: the
+/// Wait (up to `ticks`) for a job's usage of `which` to reach `want`. Kept only for a reading that has no event (T308), each caller saying why: a job's count of the jobs below it, which the collector's unlink credits (no event of its own, KLIM1); the
 /// root job, which counts the whole system (this program's own heap and stacks, the servers, the teardowns of earlier tests' processes), so no event
 /// says the rest of it has stopped moving; and a charge a server gives back in its own time (a device manager dropping a claim). Each caller has
 /// waited for the event its own credit follows first, where there is one.
@@ -46652,12 +47699,13 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
-    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     let (v, base) = shared_page()?;
     let t = proc_create()?;
-    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
-        .map_err(|_| detail("map the image into the child"))?;
+    // (KLIM4: the clone comes first. The image of a static-PIE and its 8 MiB stack are placed in the child by the kernel, which under `aslr=off` takes the
+    // first fit, as it did for `base` in this process: an image mapped first could hold the address the region is to have. Mapped after it, the image and the
+    // stack are placed around the region)
     ensure_eq!(
         st(sys::process_clone_region(
             me()?,
@@ -46668,6 +47716,8 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
         Some(S::Ok),
         "clone the shared region"
     );
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the child"))?;
     // the page the child reads the region's address from
     let a = vmo(1)?;
     ok(
@@ -48181,14 +49231,19 @@ fn child_footprint() -> Result<u64, Detail> {
     let image = IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
-    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    image_footprint(&bytes)
+    image_footprint(rt::spawn::ImageRef {
+        vmo: image,
+        offset: 0,
+        len: size,
+    })
 }
 
-/// `child_footprint` of an image in memory.
-fn image_footprint(bytes: &[u8]) -> Result<u64, Detail> {
-    let parsed = kcore::elf::parse(bytes).map_err(|_| detail("parse the image"))?;
-    let mut pages = rt::spawn::STACK_PAGES;
+/// `child_footprint` of an image in a VMO: its segments and the committed top of its stack (the rest of the stack is reserved, and charged as it grows).
+fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
+    let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
+        .ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse_source(&src).map_err(|_| detail("parse the image"))?;
+    let mut pages = abi::user::STACK_COMMIT_INITIAL;
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
         pages += end - first;
@@ -48200,7 +49255,7 @@ fn image_footprint(bytes: &[u8]) -> Result<u64, Detail> {
 /// program itself: see its `children` mode) with the arguments and the three streams asked for, in job `j`, and answers with its process. Ends when the program has.
 fn serve_spawns(
     ch: u64,
-    image: &[u8],
+    image: rt::spawn::ImageRef,
     j: u64,
     // (a `Signal` request is passed on there, as a shell passes one to its program; with none it is NOT_FOUND)
     signals_to: Option<u64>,
@@ -48260,8 +49315,9 @@ fn serve_spawns(
             ..Startup::default()
         };
         let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let p =
-            rt::spawn::spawn_in(image, &bytes, &hs[..proto::spawn::HANDLES], j).map_err(|e| {
+        let p = image
+            .spawn_in(&bytes, &hs[..proto::spawn::HANDLES], j)
+            .map_err(|e| {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
                 d
@@ -48321,7 +49377,11 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
     const WANT: &str = include_str!("../../../libc/tests/c/pollmany.expected");
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let mut limits = OPEN_LIMITS;
@@ -48343,11 +49403,13 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[out_theirs, dot.ch], j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn_in(&bytes, &[out_theirs, dot.ch], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     let got = read_to_end(out_mine)?;
     wait_ended(p, 60_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
@@ -48394,9 +49456,17 @@ fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcom
 fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]) -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let (off, len) = image_entry(bi, kid)?;
-    let kid = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let kid = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let mut limits = OPEN_LIMITS;
@@ -48426,13 +49496,13 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &give, j).map_err(|e| {
+    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
     })?;
     // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-    let spawned = serve_spawns(spawn_mine, &kid, kids, fdkinds.then_some(sig_mine))?;
+    let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine))?;
     sys::handle_close(spawn_mine);
     let got = read_to_end(out_mine)?;
     wait_ended(p, 30_000_000_000)?;
@@ -48471,15 +49541,19 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
 fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, image_footprint(&image)? + 2048)?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
     let s = Startup {
         args: vec![b"ctest".to_vec(), b"memlimit".to_vec()],
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[], j).map_err(|e| {
+    let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
@@ -48508,13 +49582,17 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
 fn a_c_program_names_its_threads() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let s = Startup {
         args: vec![b"ctest".to_vec(), b"names".to_vec()],
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[]).map_err(|e| {
+    let p = image.spawn(&bytes, &[]).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
@@ -48729,15 +49807,19 @@ fn map_fixed_replace_is_atomic() -> Outcome {
 fn partial_munmap_gives_the_pages_back() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, image_footprint(&image)? + 2048)?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
     let s = Startup {
         args: vec![b"ctest".to_vec(), b"trim".to_vec()],
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[], j).map_err(|e| {
+    let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
         d
@@ -48768,12 +49850,16 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
 fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let root = root_job()?;
     let pages = if extra_pages == u64::MAX {
         u64::MAX
     } else {
-        image_footprint(&image)? + extra_pages
+        image_footprint(image)? + extra_pages
     };
     let j = job(root, u64::MAX, u64::MAX, pages)?;
     let (fsd, mut fsroot, _bi) = start_memfsd()?;
@@ -48787,11 +49873,13 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn_in(&image, &bytes, &[slash.ch, dot.ch], j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
+    let p = image
+        .spawn_in(&bytes, &[slash.ch, dot.ch], j)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
     wait_ended(p, 60_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
@@ -48995,7 +50083,11 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
 fn open_posix_fork_cases_match_the_host() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (out_mine, out_theirs) = socket()?;
@@ -49011,8 +50103,9 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p =
-        rt::spawn::spawn_in(&image, &bytes, &[out_theirs, slash.ch, dot.ch], j).map_err(|e| {
+    let p = image
+        .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
+        .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
             d
@@ -49761,7 +50854,7 @@ fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_va
     ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
-    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
@@ -50108,6 +51201,87 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
         sys::handle_close(h);
     }
     Ok(())
+}
+
+/// KLIM9: the MACHINE topic reads the RAM the kernel manages (the figure `debug_stat` 102 gives and the backstops derive from), the commit limit and its
+/// room, and the harts online (the JOB topic's `processors`).
+fn the_machine_topic_reads_ram_and_the_commit() -> Outcome {
+    let m = ok_machine()?;
+    ensure!(m.ram_pages > 0, "ram_pages is {}", m.ram_pages);
+    ensure_eq!(
+        m.ram_pages,
+        sys::debug_stat(102),
+        "the pages the boot gave the kernel (<= -m)"
+    );
+    ensure_eq!(
+        m.ram_pages / 16,
+        sys::debug_stat(124),
+        "the DMA backstop is RAM / 16"
+    );
+    ensure!(
+        m.commit_limit > 0 && m.commit_limit <= m.ram_pages,
+        "the commit limit {} against RAM {} (a boot with no swap)",
+        m.commit_limit,
+        m.ram_pages
+    );
+    ensure!(
+        m.commit_room <= m.commit_limit,
+        "room {} within the limit",
+        m.commit_room
+    );
+    let root = root_job()?;
+    ensure_eq!(
+        m.harts_online,
+        job_use(root, R::Processors)?.0,
+        "harts online, as the JOB topic's processors"
+    );
+    // handle 0 only: a real handle is INVALID_ARGS
+    let r = sys::object_get_info(root, rt::abi::info::MACHINE, &mut [0u8; 64]);
+    ensure_eq!(st(r), Some(S::InvalidArgs), "MACHINE with a job handle");
+    Ok(())
+}
+
+/// KLIM9: a job with no limit anywhere above it reads the machine's commit limit as its page limit in force, and its room falls and comes back with
+/// what it commits.
+fn a_job_without_a_page_limit_reads_the_machines_commit() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let m = ok_machine()?;
+    let (force, room0) = job_use(j, R::PagesInForce)?;
+    ensure_eq!(
+        force,
+        m.commit_limit,
+        "the limit in force of a job with no limit"
+    );
+    ensure!(room0 <= m.commit_limit, "room {room0}");
+    let reserve = rt::abi::vmo_flags::RESERVE;
+    let v = ok(sys::vmo_create_flags(256, j, reserve), "a VMO of 256 pages")?.a1 as u64;
+    ok(sys::vmo_commit(v, 0, 1 << 20), "commit 1 MiB")?;
+    let (_, room1) = job_use(j, R::PagesInForce)?;
+    ensure!(
+        room1 + 192 <= room0,
+        "the room fell by about 256 pages (at least 192: other credits may land meanwhile): {room0} then {room1}"
+    );
+    sys::handle_close(v);
+    job_settled(j, R::Pages, 0)?;
+    let (_, room2) = job_use(j, R::PagesInForce)?;
+    ensure!(
+        room2 >= room1 + 192,
+        "the room came back with the VMO: {room1} then {room2}"
+    );
+    sys::handle_close(j);
+    Ok(())
+}
+
+fn ok_machine() -> Result<rt::abi::info::MachineInfo, Detail> {
+    sys::machine().map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!("the MACHINE topic: status {}", e.status),
+        );
+        d
+    })
 }
 
 /// MM2, IOMMU12 (IOMMU-SPEC 4.7): DMA VMOs (`vmo_create_dma_in`, not promised contiguous and with no per-object limit) are made and
@@ -51141,28 +52315,7 @@ fn thread_spawn_error_cases() -> Outcome {
     );
     let nothing = rt::SpawnArgs { entry: 0, ..good };
     ensure_eq!(go(me, &nothing), Some(S::InvalidArgs), "entry 0");
-    let cases: [(&str, rt::SpawnArgs); 7] = [
-        (
-            "stack bytes over 64 MiB",
-            rt::SpawnArgs {
-                stack_bytes: 64 * 1024 * 1024 + 4096,
-                ..good
-            },
-        ),
-        (
-            "a huge stack",
-            rt::SpawnArgs {
-                stack_bytes: u64::MAX,
-                ..good
-            },
-        ),
-        (
-            "a huge guard",
-            rt::SpawnArgs {
-                guard_bytes: u64::MAX,
-                ..good
-            },
-        ),
+    let cases: [(&str, rt::SpawnArgs); 4] = [
         ("a reserved flag", rt::SpawnArgs { flags: 16, ..good }),
         (
             "priority 64",
@@ -51186,6 +52339,33 @@ fn thread_spawn_error_cases() -> Outcome {
     ];
     for (what, rec) in &cases {
         ensure_eq!(go(me, rec), Some(S::InvalidArgs), "{what}");
+    }
+    // KLIM4 (OD407 (4)): a stack or a guard has no maximum but the arena (it was 64 MiB): a size the arena cannot hold is NO_MEMORY, whatever its size
+    let arena = rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE;
+    for (what, rec) in [
+        (
+            "a stack of the arena and a page",
+            rt::SpawnArgs {
+                stack_bytes: arena + 4096,
+                ..good
+            },
+        ),
+        (
+            "a huge stack",
+            rt::SpawnArgs {
+                stack_bytes: u64::MAX,
+                ..good
+            },
+        ),
+        (
+            "a huge guard",
+            rt::SpawnArgs {
+                guard_bytes: u64::MAX,
+                ..good
+            },
+        ),
+    ] {
+        ensure_eq!(go(me, &rec), Some(S::NoMemory), "{what}");
     }
     let outside = rt::SpawnArgs {
         flags: rt::abi::spawn::CALLER_STACK,
@@ -51427,9 +52607,9 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
     // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
     let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
     let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
-    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and 256 KiB a channel)
+    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and a queue's default capacity, 208 KiB (KLIM6), of which three of these messages fill 193 KiB)
     let buf = vec![0x5au8; 65536];
-    let mut chans = vec![0u64; (sys::debug_stat(121) / (256 * 1024) + 8) as usize * 2];
+    let mut chans = vec![0u64; (sys::debug_stat(121) / (192 * 1024) + 8) as usize * 2];
     let (mut nv, mut nr, mut ne, mut nm, mut nc) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut odd: Option<(&str, usize, Option<S>)> = None;
     let (mut last_r, mut last_e) = (None, None);
@@ -51656,6 +52836,152 @@ fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
     sys::event_signal(ev, 0, 1 << 24);
     sys::object_wait(r.a1 as u64, sig::TERMINATED, sys::clock_get() + 2000);
     sys::handle_close(r.a1 as u64);
+    sys::handle_close(ev);
+    Ok(())
+}
+
+/// KLIM4 (OD407 (4)): a thread's stack has no maximum but the arena: 128 MiB (the old cap was 64 MiB) is made, runs, and is given back; a length the arena
+/// cannot hold is NO_MEMORY.
+fn thread_spawn_takes_a_128_mib_stack() -> Outcome {
+    let me = me()?;
+    let ev = event()?;
+    let big = rt::SpawnArgs {
+        arg: ev,
+        stack_bytes: 128 * 1024 * 1024,
+        ..spawn_rec(spawn_wait_event)
+    };
+    let root = root_job()?;
+    let before = job_use(root, R::Pages)?.0;
+    let r = ok(sys::thread_spawn(me, &big), "a 128 MiB stack")?;
+    let t = r.a1 as u64;
+    let held = job_use(root, R::Pages)?.0;
+    sys::handle_close(root);
+    ensure!(
+        held >= before + 128 * 256,
+        "the stack is charged whole ({before} then {held})"
+    );
+    sys::event_signal(ev, 0, 1 << 24);
+    let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+    ensure_eq!(w.status, 0, "it ran and ended");
+    sys::handle_close(t);
+    let huge = rt::SpawnArgs {
+        stack_bytes: rt::abi::user::STACK_ARENA_END - rt::abi::user::STACK_ARENA_BASE + 4096,
+        ..big
+    };
+    ensure_eq!(
+        st(sys::thread_spawn(me, &huge)),
+        Some(S::NoMemory),
+        "more than the arena can hold"
+    );
+    sys::handle_close(ev);
+    Ok(())
+}
+
+/// KLIM4 follow-up: a thread's stack of more than one slice of page tables (`ksys::TABLE_CHUNK_PAGES` pages, 128 MiB) has its tables built before the call's
+/// own section, a slice at a time, and freed a slice at a time when the thread ends. A child that makes and ends three threads on 130 MiB stacks (crash mode
+/// 172) ends with 0 and leaves its job as it found it. A `thread_spawn` into a job with room for the first slice's tables and not for the rest is QUOTA and
+/// leaves the job as it found it (the first slice is given back); with room it is made, and the process ends with nothing owed.
+fn a_stack_longer_than_a_slice_is_built_and_freed_in_slices() -> Outcome {
+    const STACK: u64 = 130 * 1024 * 1024;
+    let root = root_job()?;
+    let image = IMAGE.load(Ordering::Relaxed);
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, _m) = launch_image_in(image, 172, j)?;
+    wait_ended(p, 120_000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "three threads on 130 MiB stacks ran and were waited for"
+    );
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
+    sys::handle_close(j);
+    // a refusal after the first slice: rooms from too little for the first slice's 64 tables to enough for all of them, the first that is enough makes the thread
+    let jq = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, _m) = launch_image_in(image, 16, jq)?;
+    child_settled(p)?;
+    let base = (job_use(jq, R::KernelBytes)?.0, job_use(jq, R::Pages)?.0);
+    let limits = |kb: u64| {
+        [
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            kb,
+            u64::MAX,
+        ]
+    };
+    let rec = rt::SpawnArgs {
+        entry: child_entry(p)?,
+        flags: rt::abi::spawn::SUSPENDED,
+        stack_bytes: STACK,
+        ..rt::SpawnArgs::default()
+    };
+    let mut made = None;
+    for room in 0..=600u64 {
+        ensure_eq!(
+            st(sys::job_set_limits(jq, &limits(base.0 + room * 4096))),
+            Some(S::Ok),
+            "the kernel-bytes limit"
+        );
+        let r = sys::thread_spawn(p, &rec);
+        if r.status == 0 {
+            made = Some((room, r.a1 as u64));
+            break;
+        }
+        ensure_eq!(st(r), Some(S::Quota), "room {room}: the tables do not fit");
+        ensure_eq!(
+            (job_use(jq, R::KernelBytes)?.0, job_use(jq, R::Pages)?.0),
+            base,
+            "room {room}: what the slices built was given back and nothing else was charged"
+        );
+    }
+    let (room, t) = made.ok_or_else(|| msg_at(line!()))?;
+    // (64 tables of the first slice and a few more: the refusals before it are in the first slice, the ones after it in the rest)
+    ensure!(
+        room > 64,
+        "the first room that fits ({room}) is more than the first slice's 64 tables"
+    );
+    println!(
+        "kw1: thread_spawn: refused for every room below {room} frames, each given back whole"
+    );
+    sys::handle_close(t);
+    // (the process ends with its thread suspended on the stack: the teardown owes nothing)
+    let _ = sys::process_kill(p, 0);
+    wait_ended(p, 20_000)?;
+    sys::handle_close(p);
+    job_settled(jq, R::Pages, 0)?;
+    job_settled(jq, R::KernelBytes, 0)?;
+    sys::handle_close(jq);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// KLIM4 follow-up (KW1): `thread_spawn` with a 130 MiB stack builds its page tables in two slices of `TABLE_CHUNK_PAGES` (128 MiB) with a preemption point between
+/// them, outside the epoch read section the spawn runs in (the call before it made none: one section built all of it).
+fn thread_spawn_takes_windows_in_slices() -> Outcome {
+    let me = me()?;
+    let ev = event()?;
+    let big = rt::SpawnArgs {
+        arg: ev,
+        stack_bytes: 130 * 1024 * 1024,
+        ..spawn_rec(spawn_wait_event)
+    };
+    let r = sys::thread_spawn(me, &big);
+    let got = windows_of_last_call();
+    let t = ok(r, "a 130 MiB stack")?.a1 as u64;
+    println!("kw1: thread_spawn: {got} preemption points for a stack of 33280 pages in slices of 32768 (at least 1)");
+    ensure!(
+        got >= 1,
+        "thread_spawn: {got} preemption points for two slices of page tables: at least one expected"
+    );
+    sys::event_signal(ev, 0, 1 << 24);
+    let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+    ensure_eq!(w.status, 0, "it ran and ended");
+    sys::handle_close(t);
     sys::handle_close(ev);
     Ok(())
 }
@@ -52218,6 +53544,108 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
+}
+
+/// KLIM1 (OD407 (1)): the job table is chunked and has no count of its own below the objects backstop. 2,000 jobs live at once below one job (40 children, each with 49
+/// of its own: levels 2 to 4 of the tree), where the old table stopped at 256, and 100 of the leaves each hold a process; then every handle is closed and the jobs
+/// are gone (the collector unlinks them from their parents' lists and gives the slots back). The creation of the whole tree takes no ancestor's lock above its
+/// own parent: the root job's own lock (`debug_stat` 355, instance 0) is not taken once for each of the 2,000 creations (other work under the root may take it a few times).
+fn a_job_tree_of_thousands_is_made_and_freed() -> Outcome {
+    const FAN: usize = 40;
+    const LEAVES: usize = 49;
+    const WITH_PROCESS: usize = 100;
+    let root = root_job()?;
+    let top = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut mids: Vec<u64> = Vec::new();
+    let mut leaves: Vec<u64> = Vec::new();
+    let mut procs: Vec<u64> = Vec::new();
+    let root_before = job_lock_takes_of(0);
+    let r = (|| -> Outcome {
+        for _ in 0..FAN {
+            let m = job(top, u64::MAX, u64::MAX, u64::MAX)?;
+            mids.push(m);
+            for _ in 0..LEAVES {
+                leaves.push(job(m, u64::MAX, u64::MAX, u64::MAX)?);
+            }
+        }
+        let root_takes = job_lock_takes_of(0).wrapping_sub(root_before);
+        ensure!(
+            root_takes < 100,
+            "the root job's lock was taken {root_takes} times by the creation of {} jobs below its child",
+            FAN * (LEAVES + 1)
+        );
+        ensure_eq!(
+            job_use(top, R::Jobs)?.0,
+            (FAN * (LEAVES + 1)) as u64,
+            "the jobs below the top job"
+        );
+        for &l in leaves.iter().take(WITH_PROCESS) {
+            procs.push(proc_create_in(l)?);
+        }
+        ensure_eq!(
+            job_use(top, R::Processes)?.0,
+            WITH_PROCESS as u64,
+            "the processes made"
+        );
+        Ok(())
+    })();
+    for p in procs.drain(..) {
+        let _ = end_unstarted(p);
+    }
+    for h in leaves.drain(..) {
+        sys::handle_close(h);
+    }
+    for h in mids.drain(..) {
+        sys::handle_close(h);
+    }
+    // (a leaf's record is freed by its last close; a middle job's by its last child's unlink, the collector's (KLIM1: a slot is out of its parent's list before it
+    // is reused, and the parent's use goes with it), so the count of jobs reaches 0 when the collector has run, not at the call)
+    let gone = job_quiet(top)
+        .and(usage_settles(top, R::Jobs, 0, 20_000))
+        .and(job_is(top, R::Processes, 0));
+    sys::handle_close(top);
+    sys::handle_close(root);
+    r.and(gone)
+}
+
+/// KLIM1 (OD407 (1)): a job tree is 16 levels deep at most, the root being level 1. The jobs are made down from the root, one below the other, until the level
+/// read from the JOB topic's `depth` word is 16; the next `job_create` is NO_MEMORY, and a sibling at a shallower level is still made. Then the chain is freed.
+fn job_create_past_depth_16_is_no_memory() -> Outcome {
+    let root = root_job()?;
+    let level = |h: u64| -> Result<u64, Detail> {
+        Ok(sys::job_record(h).map_err(|r| detail_of("JOB", r))?.depth)
+    };
+    let mut chain: Vec<u64> = Vec::new();
+    let r = (|| -> Outcome {
+        let mut at = root;
+        ensure_eq!(level(root)?, 1, "the root job is level 1");
+        for want in 2..=16u64 {
+            let c = job(at, u64::MAX, u64::MAX, u64::MAX)?;
+            chain.push(c);
+            ensure_eq!(
+                level(c)?,
+                want,
+                "the level of the job made below level {}",
+                want - 1
+            );
+            at = c;
+        }
+        ensure_eq!(
+            st(sys::job_create(at, &OPEN_LIMITS)),
+            Some(S::NoMemory),
+            "a job below level 16"
+        );
+        // (the refusal changed nothing: a sibling higher up is made, and the level-16 job is still there)
+        let sib = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        chain.push(sib);
+        ensure_eq!(level(sib)?, 2, "a sibling of the chain's first job");
+        Ok(())
+    })();
+    for h in chain.drain(..).rev() {
+        sys::handle_close(h);
+    }
+    sys::handle_close(root);
+    r
 }
 
 // --- Benchmarks (slice B, SCHED-SMP-SPEC 6.1) ------------------------------------------------------------------
@@ -54252,7 +55680,7 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     scaling_row("mappings", sizes, scale_mappings, false, exact, &mut bad)?;
     scaling_row("bindings", sizes, scale_bindings, false, exact, &mut bad)?;
     scaling_row("packets", sizes, scale_packets, false, exact, &mut bad)?;
-    // (jobs and processes are bounded by the machine: the ledger holds 256 jobs at once, the process backstop is its megabytes of RAM)
+    // (jobs are bounded by the objects backstop, KLIM1, and processes by the process backstop, its megabytes of RAM)
     scaling_row(
         "child_jobs",
         (16, 128),
@@ -54722,6 +56150,10 @@ pub fn app_main() -> i32 {
             vmo_closed_while_mapped_keeps_its_pages,
         ),
         ("many_children_do_not_leak", many_children_do_not_leak),
+        (
+            "killing_a_job_of_200_processes_tears_them_all_down",
+            killing_a_job_of_200_processes_tears_them_all_down,
+        ),
         ("caller_stack_argument_checks", caller_stack_argument_checks),
         (
             "threads_share_memory_and_report_exit_codes",
@@ -55149,6 +56581,18 @@ pub fn app_main() -> i32 {
             a_writable_channel_takes_a_maximum_message,
         ),
         (
+            "a_channel_capacity_is_set_and_charged_per_message",
+            a_channel_capacity_is_set_and_charged_per_message,
+        ),
+        (
+            "a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity",
+            a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity,
+        ),
+        (
+            "channel_set_capacity_checks_its_arguments",
+            channel_set_capacity_checks_its_arguments,
+        ),
+        (
             "port_wait_levels_timeouts_and_fairness",
             port_wait_levels_timeouts_and_fairness,
         ),
@@ -55537,6 +56981,10 @@ pub fn app_main() -> i32 {
             process_kill_takes_windows_in_slices,
         ),
         (
+            "process_clone_handles_takes_windows_in_slices",
+            process_clone_handles_takes_windows_in_slices,
+        ),
+        (
             "process_resume_takes_windows_in_slices",
             process_resume_takes_windows_in_slices,
         ),
@@ -55555,6 +57003,27 @@ pub fn app_main() -> i32 {
         (
             "a_touch_of_an_uncommitted_reserve_page_ends_the_toucher",
             a_touch_of_an_uncommitted_reserve_page_ends_the_toucher,
+        ),
+        ("the_main_stack_grows_to_8_mib", the_main_stack_grows_to_8_mib),
+        (
+            "stack_growth_past_the_quota_ends_the_process",
+            stack_growth_past_the_quota_ends_the_process,
+        ),
+        (
+            "a_program_with_a_64_mib_data_segment_runs",
+            a_program_with_a_64_mib_data_segment_runs,
+        ),
+        (
+            "thread_spawn_takes_a_128_mib_stack",
+            thread_spawn_takes_a_128_mib_stack,
+        ),
+        (
+            "a_stack_longer_than_a_slice_is_built_and_freed_in_slices",
+            a_stack_longer_than_a_slice_is_built_and_freed_in_slices,
+        ),
+        (
+            "thread_spawn_takes_windows_in_slices",
+            thread_spawn_takes_windows_in_slices,
         ),
         ("prot_none_is_a_guard_page", prot_none_is_a_guard_page),
         ("map_fixed_replace_is_atomic", map_fixed_replace_is_atomic),
@@ -55639,6 +57108,10 @@ pub fn app_main() -> i32 {
         (
             "swap_attach_and_done_check_their_arguments",
             swap_attach_and_done_check_their_arguments,
+        ),
+        (
+            "thirty_two_swap_areas_attach",
+            thirty_two_swap_areas_attach,
         ),
         (
             "memd_ends_only_a_marked_hog",
@@ -55731,6 +57204,10 @@ pub fn app_main() -> i32 {
         (
             "a_job_channel_outlives_the_job_handles",
             a_job_channel_outlives_the_job_handles,
+        ),
+        (
+            "closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end",
+            closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end,
         ),
         (
             "a_pager_serves_a_vmo_to_a_reader_in_another_process",
@@ -55835,6 +57312,10 @@ pub fn app_main() -> i32 {
             cloned_handles_keep_their_values,
         ),
         (
+            "a_fork_with_100000_handles_works",
+            a_fork_with_100000_handles_works,
+        ),
+        (
             "a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values",
             a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values,
         ),
@@ -55856,6 +57337,14 @@ pub fn app_main() -> i32 {
         ),
         ("jobs_do_not_leak", jobs_do_not_leak),
         ("the_page_index_is_charged_to_the_job", the_page_index_is_charged_to_the_job),
+        (
+            "the_machine_topic_reads_ram_and_the_commit",
+            the_machine_topic_reads_ram_and_the_commit,
+        ),
+        (
+            "a_job_without_a_page_limit_reads_the_machines_commit",
+            a_job_without_a_page_limit_reads_the_machines_commit,
+        ),
         (
             "dma_runs_are_allocated_and_freed_repeatedly",
             dma_runs_are_allocated_and_freed_repeatedly,
@@ -56262,8 +57751,8 @@ pub fn app_main() -> i32 {
             a_thread_cpu_timer_fires_when_its_process_is_killed,
         ),
         (
-            "cpu_timers_are_bounded_and_a_refused_set_changes_nothing",
-            cpu_timers_are_bounded_and_a_refused_set_changes_nothing,
+            "cpu_timers_are_limited_by_the_jobs_memory",
+            cpu_timers_are_limited_by_the_jobs_memory,
         ),
         (
             "a_process_that_ends_with_armed_timers_leaves_nothing",
@@ -56292,6 +57781,14 @@ pub fn app_main() -> i32 {
         (
             "job_create_sees_the_credit_of_a_job_closed_just_before",
             job_create_sees_the_credit_of_a_job_closed_just_before,
+        ),
+        (
+            "a_job_tree_of_thousands_is_made_and_freed",
+            a_job_tree_of_thousands_is_made_and_freed,
+        ),
+        (
+            "job_create_past_depth_16_is_no_memory",
+            job_create_past_depth_16_is_no_memory,
         ),
         (
             "fsd_keeps_files_across_a_restart",
@@ -56436,8 +57933,8 @@ pub fn app_main() -> i32 {
     ];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
-    // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine. The list is in `scripts/os_boot_test.py` too.
-    const SHARD_C: [&str; 15] = [
+    // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
+    const SHARD_C: [&str; 20] = [
         "map_fixed_replace_is_atomic",
         "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
         "cost_does_not_grow_with_the_number_of_objects",
@@ -56453,6 +57950,11 @@ pub fn app_main() -> i32 {
         "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
         "the_object_cap_is_reached_without_a_kernel_panic",
         "kernel_records_are_charged_for_what_they_hold",
+        "a_c_program_uses_eventfd_timerfd_and_signalfd",
+        "mappings_per_process_are_bounded",
+        "a_c_program_waits_for_200_children_by_events",
+        "process_clone_handles_takes_windows_in_slices",
+        "a_fork_with_100000_handles_works",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");

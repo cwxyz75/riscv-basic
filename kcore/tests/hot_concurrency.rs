@@ -275,13 +275,24 @@ fn pair_worker(
     }
 }
 
+/// A channel whose ends have had a message each by the full path, and read back: an end's maps hold no block until its first message (KLIM15), and the first hot
+/// write answers `Full(QueueRoom)`, which these models are not about.
+fn floored_pair(reg: &mut kcore::ipc::KOwned, t: &mut HandleTable) -> (abi::Handle, abi::Handle) {
+    let (a, b) = channel_create(&mut reg.cx(), t).unwrap();
+    for (from, to) in [(a, b), (b, a)] {
+        channel_write(&mut reg.cx(), t, from, &[0], &[]).unwrap();
+        channel_read(&mut reg.cx(), t, to, 8, 0).unwrap();
+    }
+    (a, b)
+}
+
 fn pairs_model(v: Pairs) {
     let cells = Arc::new(RecCells::new(v == Pairs::OneLock));
     let mut reg = kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(cells.clone()));
     let mut ends = Vec::new();
     for _ in 0..2 {
         let mut t = HandleTable::new(8);
-        let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+        let (a, b) = floored_pair(&mut reg, &mut t);
         let ids = [t.get(a).unwrap().obj, t.get(b).unwrap().obj];
         ends.push((t, a, b, ids));
     }
@@ -437,9 +448,10 @@ fn waiter(w: Arc<World>) {
     }
 }
 
-fn writer(w: Arc<World>) {
+/// (`jobs` is made by the caller, before the thread starts: since KLIM1 a directory of job slots costs the checker dozens of scheduling points to make, and made here
+/// they came before the write, so the closer almost always won the race and the write was refused, the controls' fault never reached.)
+fn writer(w: Arc<World>, mut jobs: Jobs) {
     let timers = TimerSet::new();
-    let mut jobs = Jobs::new();
     let mut ans = Answer::new();
     ans.fit(&w.shared).unwrap();
     {
@@ -479,7 +491,7 @@ fn race_model(v: Race) {
     let mut reg = kcore::ipc::KOwned::new();
     reg.cx().obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
-    let (hw, hr) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    let (hw, hr) = floored_pair(&mut reg, &mut wtable);
     // (the reader end's handle moves to the waiter's table)
     let mut rtable = HandleTable::new(8);
     let e = wtable.remove_for_transfer(&mut reg, hr).unwrap();
@@ -502,6 +514,7 @@ fn race_model(v: Race) {
         done: AtomicU32::new(0),
         v,
     });
+    let jobs = Jobs::new();
     let ts = [
         {
             let w = w.clone();
@@ -509,7 +522,7 @@ fn race_model(v: Race) {
         },
         {
             let w = w.clone();
-            thread::spawn(move || writer(w))
+            thread::spawn(move || writer(w, jobs))
         },
         {
             let w = w.clone();
@@ -555,7 +568,7 @@ fn bind_world() -> Bw {
     let mut reg = kcore::ipc::KOwned::new();
     reg.cx().obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
-    let (w, hr) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    let (w, hr) = floored_pair(&mut reg, &mut wtable);
     let mut btable = HandleTable::new(8);
     let e = wtable.remove_for_transfer(&mut reg, hr).unwrap();
     let r = btable.insert(&mut reg, e.obj, e.rights).unwrap();
@@ -860,21 +873,23 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
 /// The schedules of shuttle's random scheduler (the "failing seed" a run that caught the fault printed, replayed with
 /// `check_random_with_seed(.., seed, 1)`) on which `race_model`'s planted faults are caught, so their controls are caught on every run, not on most
 /// (LGS3's ledger moved the race model's schedules: a random search of 3,000 then missed `PrepareAfterTheRegistration` about one run in four).
-/// Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
+/// (KLIM1 made the writer's `Jobs` cost scheduling points and moved them again: the controls were not caught at all, then in about 24 runs of 25; KLIM15's first writes by the full path before the threads moved them once more, and four seeds were added; the writer's
+/// `Jobs` is made before the threads start, and the seeds are taken anew.) Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
 /// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
 const RACE_SEEDS: &[u64] = &[
+    30616509701426554,
+    1067730797401813800,
     2600196997370978402,
-    2855060856244818074,
-    3098059364533113745,
-    4921709639614891503,
-    7865167235999380590,
-    12276926559597359834,
-    14468309062010420569,
-    14472327117452888398,
-    15010595778677790956,
-    16668939451442254494,
-    16750106170076888059,
-    17341183796581071086,
+    6855837206013792604,
+    7604747505488578135,
+    10527235434806679359,
+    11896436658098627690,
+    11925327421004856677,
+    11998965184480111845,
+    12362069707863796823,
+    12660457357354457294,
+    13694750948914162142,
+    16019419559523449522,
 ];
 
 /// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).

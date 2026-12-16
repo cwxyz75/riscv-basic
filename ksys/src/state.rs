@@ -60,7 +60,7 @@ pub struct Shared {
     pub irq_owners: alloc::sync::Arc<kcore::irqown::IrqOwners>,
     /// The job heads (JBO1, `kcore::jobhead`): a share of the ledger's (`Jobs::heads_shared`), which the kernel sets at boot and a host world that pairs a
     /// ledger with this state sets from it; a fresh, empty table otherwise. Read by the whole-graph sweep for its roots: a job object held only by its
-    /// structure reference (`JobHeads::held_objects`) is reachable.
+    /// structure reference (`JobHeads::held_objects_whole_table`) is reachable.
     pub job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
     /// The process table (`klock::ptab`: a lock per shard for an insert and a remove, none to read).
     pub procs: crate::ProcTable,
@@ -319,14 +319,14 @@ impl UserState {
     /// Every object something outside the registry can still reach: all processes' handles
     /// **and the kernel's own** (the creator ends of bootstrap channels). Any sweep must use
     /// all of these (a root left out is destroyed, whatever still points at it).
-    pub fn roots(&self) -> Vec<kcore::object::ObjId> {
+    pub fn roots_whole_table(&self) -> Vec<kcore::object::ObjId> {
         let mut all: Vec<kcore::object::ObjId> = Vec::new();
         for q in self.procs.values() {
             q.handles.with_table(|t| all.extend(t.objects()));
         }
         self.ktable.with_table(|t| all.extend(t.objects()));
         all.extend(self.root_job);
-        all.extend(self.job_heads.held_objects());
+        all.extend(self.job_heads.held_objects_whole_table());
         all
     }
 }
@@ -347,8 +347,9 @@ impl UserState {
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         slots: usize,
         parts: &'static dyn crate::part::PartDir,
+        job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
     ) -> UserState {
-        let mut s = UserState::over(cells, parts);
+        let mut s = UserState::over(cells, parts, job_heads);
         s.boot_mut().irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
@@ -360,6 +361,7 @@ impl UserState {
         UserState::over(
             host_cells(),
             alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::part::HostParts::new())),
+            alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
         )
     }
 
@@ -369,6 +371,7 @@ impl UserState {
     fn over(
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         parts: &'static dyn crate::part::PartDir,
+        job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
     ) -> UserState {
         let backstops = kcore::limits::Backstops::DEFAULT;
         let shared = Shared {
@@ -393,7 +396,7 @@ impl UserState {
             process_count: kcore::backstop::Backstop::new(PROCESS_BATCH, 1),
             thread_count: kcore::backstop::Backstop::new(THREAD_BATCH, 1),
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
-            job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
+            job_heads,
         };
         let mut s = UserState {
             shared: alloc::sync::Arc::new(shared),

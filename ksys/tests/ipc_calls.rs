@@ -931,3 +931,46 @@ fn big_messages_are_copied_outside_the_call() {
     assert_eq!(r.unwrap().unwrap().0, Some(4096));
     assert_eq!(d.expect("left for the caller").data(), &msg[..]);
 }
+
+/// KLIM6: `channel_set_capacity(channel, bytes)` through the syscall layer: the errors in order (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS below
+/// `CHANNEL_CAPACITY_MIN`), the capacity applied to the end's own queue (what its peer's writes meet), and no maximum of its own.
+#[test]
+fn channel_set_capacity_rows() {
+    let mut w = world();
+    let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+    let least = kcore::ipc::CHANNEL_CAPACITY_MIN as u64;
+    assert_eq!(
+        w.err(nr::CHANNEL_SET_CAPACITY, [0x999, least, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::CHANNEL_SET_CAPACITY, [ev, least, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    let write_only = w.narrow(y, Rights::WRITE);
+    assert_eq!(
+        w.err(nr::CHANNEL_SET_CAPACITY, [write_only, 0, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "the right before the figure"
+    );
+    for bad in [0, 1, kcore::ipc::MSG_OVERHEAD as u64 + 1, least - 1] {
+        assert_eq!(
+            w.err(nr::CHANNEL_SET_CAPACITY, [y, bad, 0, 0, 0, 0]),
+            Status::InvalidArgs,
+            "{bad} bytes"
+        );
+    }
+    // (KLIM14: the least is one maximum message with its handles; one under it is INVALID_ARGS)
+    w.ok(nr::CHANNEL_SET_CAPACITY, [y, least, 0, 0, 0, 0]);
+    // y's queue now holds `least` of cost: a maximum message and the rest of it, exactly; one more waits
+    let rest =
+        least - (MAX_MSG_BYTES + kcore::ipc::MSG_OVERHEAD) as u64 - kcore::ipc::MSG_OVERHEAD as u64;
+    w.ok(nr::CHANNEL_WRITE, [x, BASE, MAX_MSG_BYTES as u64, 0, 0, 0]);
+    w.ok(nr::CHANNEL_WRITE, [x, BASE, rest, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::CHANNEL_WRITE, [x, BASE, 0, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    w.ok(nr::CHANNEL_SET_CAPACITY, [y, u64::MAX, 0, 0, 0, 0]);
+}

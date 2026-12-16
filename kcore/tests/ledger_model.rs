@@ -14,7 +14,7 @@
 //! times (a charge of `unit` counts `unit` towards the batch).
 mod common;
 use common::{Rng, SEEDS, STEPS};
-use kcore::job::{IoResource, JobError, JobId, Jobs, Limits, Resource, MAX_JOBS, UNLIMITED};
+use kcore::job::{IoResource, JobError, JobId, Jobs, Limits, Resource, JOB_CHUNK, UNLIMITED};
 use kcore::jobhead::JobHeads;
 use kcore::ledger::{stock_index, Config, Ledger, BATCH, STOCKED_RESOURCES};
 
@@ -161,7 +161,7 @@ impl World {
             Err(e) => {
                 // (any slot the model knows is free: the ledger must refuse before it fills one)
                 let live = self.live();
-                let free = (1..MAX_JOBS as u32)
+                let free = (1..JOB_CHUNK)
                     .map(JobId::from_index)
                     .find(|j| !live.contains(j))
                     .unwrap();
@@ -206,6 +206,8 @@ impl World {
         }
         self.reference.release(j);
         assert!(!self.reference.exists(j));
+        // (the collector's unlink: the slot goes back and the parent's use with it, as the ledger's records are reused at once)
+        assert_eq!(self.reference.unlink_pending(usize::MAX), 1);
         let h = self.hart();
         self.ledger.free(h, j, None);
         self.jobs.retain(|&(x, _)| x != j);
@@ -275,6 +277,37 @@ impl World {
         }
     }
 
+    /// KLIM9: `pages_in_force`, `pages_room` and `depth` of `j` against a naive walk of this world's own parent list.
+    fn check_chain(&self, j: JobId, step: u64) {
+        let (mut in_force, mut room, mut depth) = (UNLIMITED, UNLIMITED, 0u64);
+        let mut cur = Some(j);
+        while let Some(c) = cur {
+            depth += 1;
+            let limit = self.reference.limits(c).unwrap().pages;
+            in_force = in_force.min(limit);
+            if limit != UNLIMITED {
+                let used = self.reference.usage(c).unwrap().pages;
+                room = room.min(limit.saturating_sub(used));
+            }
+            cur = self.jobs.iter().find(|(id, _)| *id == c).map(|(_, p)| *p);
+        }
+        assert_eq!(
+            self.reference.pages_in_force(j),
+            in_force,
+            "step {step}: pages in force for {j:?}"
+        );
+        assert_eq!(
+            self.reference.pages_room(j),
+            room,
+            "step {step}: pages room for {j:?}"
+        );
+        assert_eq!(
+            self.reference.depth(j),
+            depth,
+            "step {step}: depth of {j:?}"
+        );
+    }
+
     /// The report equals the reference's for every live job; no counter is above its limit while stock is held below it.
     fn check(&self, step: u64) {
         for j in self.live() {
@@ -290,6 +323,7 @@ impl World {
                     "step {step}: device usage {r:?} of {j:?}"
                 );
             }
+            self.check_chain(j, step);
             let limits = self.reference.limits(j).unwrap();
             for r in ALL {
                 let counted = self.ledger.counted(j, r);
@@ -355,7 +389,6 @@ fn the_ledger_answers_and_reports_as_the_reference_with_the_kernels_batches() {
 #[test]
 fn the_ledger_answers_and_reports_as_the_reference_with_small_batches_and_few_cells() {
     run(Config {
-        jobs: MAX_JOBS,
         cells: 3,
         batch: [4, 4, 4096, 4096],
     });
@@ -445,7 +478,6 @@ fn a_credit_evicts_no_other_jobs_cell() {
     let l = Ledger::new(
         1,
         Config {
-            jobs: 3,
             cells: 1,
             batch: [4; 4],
         },

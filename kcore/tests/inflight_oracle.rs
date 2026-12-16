@@ -356,20 +356,22 @@ fn apply(w: &mut World, op: &Op) {
             let _ = w.tables[t].close(&mut w.reg.cx(), h);
         }
         Op::Kill(t) => {
+            // (a process is killed, and another takes its place: a table that never held a handle, which a clone may fill)
             w.tables[t].drain(&mut w.reg.cx());
+            w.tables[t] = HandleTable::new(48);
         }
         Op::Clone(from, to) => {
-            if from != to && w.tables[to].is_empty() {
-                if let Ok(plan) = w.tables[from].clone_plan(None) {
-                    let (a, b) = if from < to {
-                        let (x, y) = w.tables.split_at_mut(to);
-                        (&x[from], &mut y[0])
-                    } else {
-                        let (x, y) = w.tables.split_at_mut(from);
-                        (&y[0], &mut x[to])
-                    };
-                    let _ = a;
-                    let _ = b.install_clone(&mut w.reg.cx(), plan, |_| Ok(()));
+            if from != to && w.tables[to].slot_count() == 0 {
+                let (a, b) = if from < to {
+                    let (x, y) = w.tables.split_at_mut(to);
+                    (&x[from], &mut y[0])
+                } else {
+                    let (x, y) = w.tables.split_at_mut(from);
+                    (&y[0], &mut x[to])
+                };
+                if b.clone_begin(a.slot_count(), a.handle_limit()).is_ok() && b.is_cloning() {
+                    while !b.clone_reserve(|_| Ok(())).unwrap() {}
+                    while !b.clone_slice(a, &mut w.reg.cx(), None).unwrap() {}
                 }
             }
         }

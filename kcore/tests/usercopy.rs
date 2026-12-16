@@ -2,7 +2,7 @@
 //! VMO reads and writes.
 mod common;
 use abi::status::Status;
-use abi::user::{BASE, STACK_PAGES, STACK_TOP, TOP};
+use abi::user::{BASE, STACK_RESERVE_PAGES, STACK_TOP, TOP};
 use common::{FakeMem, Rng, SEEDS};
 use kcore::aspace::{AddressSpace, VmoError, Vmos};
 use kcore::frame::FrameDb;
@@ -84,7 +84,12 @@ impl World {
         )
     }
     fn teardown(mut self) {
-        let starts: Vec<u64> = vec![0x1_0000, 0x2_0000, 0x3_0000, STACK_TOP - STACK_PAGES * 4096];
+        let starts: Vec<u64> = vec![
+            0x1_0000,
+            0x2_0000,
+            0x3_0000,
+            STACK_TOP - STACK_RESERVE_PAGES * 4096,
+        ];
         for s in starts {
             let _ = self
                 .proc
@@ -225,8 +230,8 @@ fn a_process_table_shares_the_kernel_half_and_frees_only_its_own() {
 #[test]
 fn a_stack_region_commits_lazily_and_a_guard_below_it_is_refused() {
     let mut w = world();
-    let bottom = STACK_TOP - STACK_PAGES * 4096;
-    region(&mut w, bottom, STACK_PAGES, Perms::RW.user());
+    let bottom = STACK_TOP - STACK_RESERVE_PAGES * 4096;
+    region(&mut w, bottom, STACK_RESERVE_PAGES, Perms::RW.user());
     assert_eq!(
         w.write(STACK_TOP - 8, &[1; 8]),
         Ok(()),

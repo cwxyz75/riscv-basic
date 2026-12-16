@@ -2,15 +2,14 @@
 //! take handles (SYSCALLS.md, "Channels" and "Events"). Pure logic over a
 //! [`Registry`] and a [`HandleTable`]; the syscall layer only copies bytes in and out.
 
+use crate::fmap::FMap;
 use crate::handle::{Entry, HandleTable};
 use crate::hview::Lookup;
 use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry, SlotCells, SlotTicket, SlotTickets};
 use crate::observe::Settled;
 use crate::observe::View;
-use abi::limits::{
-    MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_BYTES, MAX_QUEUED_MSGS, SOCKET_BUFFER,
-};
+use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_BUFFER};
 use abi::rights::{kind, Need, Rights};
 use abi::signals;
 use abi::status::Status;
@@ -41,8 +40,32 @@ pub struct Message {
     held: bool,
 }
 
-/// Kernel memory a queued message costs beyond its bytes (the queue node and the `Message`).
-const MSG_OVERHEAD: usize = 64;
+/// What one queued message holds of the kernel heap beyond its bytes and its handle entries (KLIM6, OD407 (6)): its entry in the end's queue (the key, the `Message`)
+/// and its entry in the end's index of transaction ids, each its share of its map's chunks as the allocator charges them (`fmap::entry_bytes`, the worst case: a
+/// map of `n` entries keeps at most `n / 4 + 1` chunks). It is what the receiving job is charged per message beyond the bytes and the handles (`Message::cost`),
+/// and the count of queued messages is bounded by the capacity over it. Each map's list of chunks is a block the allocator rounds up (a list that doubled to 12 KiB
+/// is charged 16 KiB), which `entry_bytes` does not count: one more slot of the list for each map (`size_of::<Vec<()>>()`, two of them) is added. Held by
+/// `kcore/tests/record_bytes.rs` against a counting allocator.
+pub const MSG_OVERHEAD: usize = (crate::fmap::entry_bytes(core::mem::size_of::<(u64, Message)>())
+    + crate::fmap::entry_bytes(core::mem::size_of::<((u32, u64), ())>())
+    + 2 * core::mem::size_of::<alloc::vec::Vec<()>>() as u64)
+    as usize;
+/// What one handle in a message costs: its entry (`Message::cost`).
+pub const HANDLE_COST: usize = core::mem::size_of::<Entry>();
+/// The least capacity a channel end's queue can be given (KLIM14, OD406, OD407 (6)): one message of the largest size the ABI allows, its data bytes, all its
+/// handles and its overhead. `channel_set_capacity` refuses less (INVALID_ARGS), so an empty queue takes every legal message and the peer's WRITABLE is plainly
+/// room for this much cost (`Channel::writable`): a write after WRITABLE is never refused for room. A limit, not a reservation: nothing is charged for it.
+pub const CHANNEL_CAPACITY_MIN: usize =
+    MAX_MSG_BYTES + MAX_MSG_HANDLES * HANDLE_COST + MSG_OVERHEAD;
+/// The exception messages the kernel keeps room for on the user end of an exception channel (T257): a kernel design figure, not a limit on programs. The room
+/// is made once (`channel_reserve_queue`), so a message the kernel writes there never grows the queue.
+pub const EXC_QUEUE_MSGS: usize = 128;
+/// The messages of a destroyed channel end's queue a call of its dying list looks at (`Object::take_held`).
+const DRAIN_VISIT: usize = 32;
+/// The entries of room a queue keeps beyond what it needs when its maps are lowered: one block of each map (`fmap::blocks_for` steps every `CHUNK / 4`).
+const LOWER_SLACK: usize = crate::fmap::CHUNK / 4;
+/// The most messages a destroyed end's body frees with its drop (`Object::shell_units`): more go to the dying list in slices of `Object::shed`.
+const INLINE_DROP_MSGS: usize = 128;
 /// What one port binding costs.
 const BINDING_COST: usize = 32;
 /// What one queued user packet costs (OF3): a slot of the port (the key, the 32 bytes of payload and the links), against the port's job and the system-wide
@@ -78,50 +101,212 @@ impl Message {
     /// handle entries (they are kernel memory too: found by the trust-boundary audit).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
-        self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * core::mem::size_of::<Entry>()
+        self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * HANDLE_COST
     }
 }
 
 impl Channel {
-    /// The data bytes queued here (KSC4: kept with the queue, so a signal evaluation and a write's room test are O(1); `queue_scan` is the sum it replaced, the
-    /// oracle of the tests).
-    fn queued_bytes(&self) -> usize {
-        self.queued
+    /// The cost of the messages queued here (KSC4: kept with the queue, so a signal evaluation and a write's room test are O(1); `queue_scan` is the sum it
+    /// replaced, the oracle of the tests). A message a read is taking out whole (`hot::OnceRead`) is not counted: its cost is the read's until it ends.
+    fn queued_cost(&self) -> usize {
+        self.queued_cost
     }
 
-    /// The sum of the queue's data bytes, walked (the oracle of `queued`).
+    /// The sum of the queue's costs, walked (the oracle of `queued_cost`).
     fn queue_scan(&self) -> usize {
-        self.queue.iter().map(|m| m.len()).sum()
+        self.queue.values().map(Message::cost).sum()
     }
 
-    /// Does this end's queue have room for one more message of `len` bytes (a free message slot, and `len` bytes under the queue's limit)? The test of every
-    /// write (`write_peer`, `exception_peer`) and, for `MAX_MSG_BYTES`, the peer's WRITABLE (OF3, `writable`): one rule, so the signal and the write agree.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the queue's bytes are bounded by MAX_QUEUED_BYTES and len by MAX_MSG_BYTES
-    fn has_room_for(&self, len: usize) -> bool {
-        self.queue.len() + self.held < MAX_QUEUED_MSGS
-            && self.queued_bytes() + self.held_bytes + len <= MAX_QUEUED_BYTES
+    /// Does this end's queue have room for one more message that costs `cost` (what `Message::cost` says, charged to this end's job: the bytes, the overhead
+    /// of its two entries and its handles) under the end's capacity? The test of every write (`write_peer`), and, for the largest message, the peer's WRITABLE
+    /// (OF3, `writable`): one rule, so the signal and the write agree. The places held for kernel messages count.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the costs are bounded by the job's IPC bytes and the system meter, far below usize::MAX
+    fn has_room_for(&self, cost: usize) -> bool {
+        self.queued_cost
+            .saturating_add(self.held_cost)
+            .saturating_add(cost)
+            <= self.capacity
     }
 
-    /// A writer of the peer end is WRITABLE while this queue has room for a message of the largest size (`MAX_MSG_BYTES`) and a free message slot (OF3, as a pipe is
-    /// writable for `PIPE_BUF`: a write of up to the maximum would succeed now). The queue only, not the quota of this end's job (QUOTA stays its own error, OD266 D3);
-    /// the handles of a message are not limited by the queue (they cost the job's quota). Another writer of the same end may take the room first.
+    /// A writer of the peer end is WRITABLE while this queue has room for [`CHANNEL_CAPACITY_MIN`] of cost: one message of the largest size the ABI allows, with
+    /// every handle it may carry (KLIM14; as a pipe is writable for `PIPE_BUF`). The capacity is never below it, so an empty queue is always WRITABLE and a write
+    /// after WRITABLE is never refused for room (another writer of the same end may take the room first). The queue only, not the quota of this end's job (QUOTA
+    /// stays its own error, OD266 D3).
     fn writable(&self) -> bool {
         // (the negative control `fault-writable-some-room`: the rule before OF3, room for some message)
         let need = if cfg!(feature = "fault-writable-some-room") {
-            1
+            1 + MSG_OVERHEAD
         } else {
-            MAX_MSG_BYTES
+            CHANNEL_CAPACITY_MIN
         };
         self.has_room_for(need)
+    }
+
+    /// The entries the two maps must be able to take with no allocation for one more message: the queued messages, the places held for the kernel's, the
+    /// messages out with reads (`lent`, which go back to their places), and one more; at least the room kept for the kernel's own exception messages.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of messages in memory
+    fn entries_for(&self, lent: usize) -> usize {
+        let n = self.queue.len() + self.held + lent + 1;
+        if self.reserved != 0 {
+            n.max(EXC_QUEUE_MSGS)
+        } else {
+            n
+        }
+    }
+
+    /// Are the maps kept with room for one more message ([`FMap::fits`]) and for every message out with a read to go back? Allocates nothing.
+    fn maps_fit(&self, lent: usize) -> bool {
+        let n = self.entries_for(lent);
+        self.queue.fits(n) && self.by_txid.fits(n)
+    }
+
+    /// Make the room [`Channel::maps_fit`] looks for (NO_MEMORY, nothing queued changes). **Allocates**: for a path that may allocate under the end's lock, or
+    /// before any lock (`channel_create`).
+    fn fit_maps(&mut self, lent: usize) -> Result<(), crate::fmap::NoMem> {
+        let n = self.entries_for(lent);
+        // (grown only when the maps do not fit, then lowered with the slack: `fit_for` alone would lower to the exact floor and undo `lower_maps`' slack)
+        if !self.queue.fits(n) {
+            self.queue.fit_for(n)?;
+        }
+        if !self.by_txid.fits(n) {
+            self.by_txid.fit_for(n)?;
+        }
+        self.queue.lower_for(n.saturating_add(LOWER_SLACK));
+        self.by_txid.lower_for(n.saturating_add(LOWER_SLACK));
+        // (this path may allocate: the room the lists of chunks kept from a longer queue is given back too)
+        self.queue.trim();
+        self.by_txid.trim();
+        Ok(())
+    }
+
+    /// Make the floor of an end that has none (KLIM15), at the write of its first message: the floor's bytes are charged to the end's job (`job`, the receiving end's:
+    /// QUOTA, nothing changed) and the maps are made ([`Channel::fit_maps`]: NO_MEMORY, the charge undone and the maps given up whole, which holds nothing, for no message was
+    /// ever queued, held or lent while the floor was none). An end that has the floor only has its room made again. **Allocates**: only on a path that may.
+    fn make_floor(
+        &mut self,
+        lent: usize,
+        (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    ) -> Result<(), Status> {
+        if self.floored {
+            return self.fit_maps(lent).map_err(|_| Status::NoMemory);
+        }
+        if let Some(j) = job {
+            jobs.at(|jl| jl.charge(j, Resource::KernelBytes, CHANNEL_FLOOR_BYTES))
+                .map_err(|e| e.status())?;
+        }
+        if self.fit_maps(lent).is_err() {
+            self.release_floor();
+            if let Some(j) = job {
+                jobs.at(|jl| jl.credit(j, Resource::KernelBytes, CHANNEL_FLOOR_BYTES));
+            }
+            return Err(Status::NoMemory);
+        }
+        self.floored = true;
+        Ok(())
+    }
+
+    /// An end with no floor (and so no message queued, held or lent) gives back whatever a refused `fit_maps` made: its maps are empty again. Frees; allocates nothing.
+    fn release_floor(&mut self) {
+        debug_assert!(!self.floored && self.queue.is_empty() && self.held == 0);
+        *self.queue = FMap::new();
+        *self.by_txid = FMap::new();
+    }
+
+    /// Give back the room the maps keep beyond [`Channel::entries_for`] (never allocates): what a queue that shrank held is not kept, so that the maps hold what
+    /// the messages are charged for (T254).
+    fn lower_maps(&mut self, lent: usize) {
+        // (one block more than the entries need, `LOWER_SLACK` entries' worth: a queue that moves across a boundary of `blocks_for` does not free a chunk and make
+        // it again with each message; the block is part of `CHANNEL_FLOOR_BYTES`)
+        let n = self.entries_for(lent).saturating_add(LOWER_SLACK);
+        self.queue.lower_for(n);
+        self.by_txid.lower_for(n);
+    }
+
+    /// The end's own audit (KLIM6): no insert found no room, the index is no bigger than the queue, the counters are
+    /// the walk's, and the maps are kept for the messages out with reads (`lent`).
+    fn audit(&self, lent: usize) -> Result<(), alloc::string::String> {
+        if self.queue.short_inserts() != 0 || self.by_txid.short_inserts() != 0 {
+            return Err("a channel's map took an insert with no room made".into());
+        }
+        if self.by_txid.len() > self.queue.len() {
+            return Err("a channel's index holds more than its queue".into());
+        }
+        if self.queued_handles != self.queue.values().map(|m| m.handles.len()).sum::<usize>() {
+            return Err("a channel's count of queued handles is not the walk's".into());
+        }
+        if self.queued_cost != self.queue_scan() {
+            return Err("a channel's queued cost is not the walk's".into());
+        }
+        // (the room for the one more message is made by the next write's admit: what must always hold is the places of what is queued, held and out)
+        let n = self
+            .queue
+            .len()
+            .saturating_add(self.held)
+            .saturating_add(lent);
+        if !self.floored {
+            // (KLIM15: an end with no floor holds no block, so it holds no message, place or lent message either)
+            if n != 0
+                || self.reserved != 0
+                || self.queue.largest_block() != 0
+                || self.by_txid.largest_block() != 0
+            {
+                return Err("a channel's end with no floor holds a message or a block".into());
+            }
+            return Ok(());
+        }
+        if !(self.queue.fits(n) && self.by_txid.fits(n)) {
+            return Err("a channel's maps are not kept for its messages and places".into());
+        }
+        Ok(())
+    }
+
+    /// Queue `m` (its `serial` set) with its entry in the index of transaction ids. Allocates nothing: the room was made ([`Channel::fit_maps`]).
+    fn put(&mut self, m: Message) {
+        self.queued_cost = self.queued_cost.saturating_add(m.cost());
+        self.queued_handles = self.queued_handles.saturating_add(m.handles.len());
+        if let Some(t) = txid_of(&m.data) {
+            self.by_txid.insert_reserved((t, m.serial), ());
+        }
+        self.queue.insert_reserved(m.serial, m);
+    }
+
+    /// Take the message `serial` out of the queue, and its entry (`txid`: the transaction id its bytes began with when it was queued, which a message held by a
+    /// read no longer shows). Allocates nothing.
+    fn take(&mut self, serial: u64, txid: Option<u32>) -> Option<Message> {
+        let m = self.queue.remove(&serial)?;
+        self.queued_cost = self.queued_cost.saturating_sub(m.cost());
+        self.queued_handles = self.queued_handles.saturating_sub(m.handles.len());
+        if let Some(t) = txid {
+            self.by_txid.remove(&(t, serial));
+        }
+        Some(m)
     }
 }
 
 pub struct Channel {
     peer: Option<ObjId>,
-    /// Messages written by the peer, waiting to be read from this end.
-    queue: VecDeque<Message>,
-    /// The data bytes of `queue`, kept with it (KSC4): added where a message is queued, taken off where one leaves.
-    queued: usize,
+    /// Messages written by the peer, waiting to be read from this end, by serial (KLIM6, OD407 (6)): the serials rise along the queue, so the oldest message is
+    /// the first key and the message a call waits for (`calls`) is a lookup. A map with fallible growth (`fmap`): its blocks are of the stated order, and what
+    /// it needs is made before anything changes (`fit_maps`: room for the queued messages, the places held and the messages a read has out, and one more).
+    /// (Behind a box, so that a channel end's body stays within its size class: KT13, `kernel/src/user/mod.rs`.)
+    queue: crate::fbox::FBox<FMap<u64, Message>>,
+    /// `(transaction id, serial)` of every queued message of at least 4 bytes (its first four bytes, little endian): a read by number is a range lookup, not a scan.
+    by_txid: crate::fbox::FBox<FMap<(u32, u64), ()>>,
+    /// Whether the two maps hold their floor of blocks (KLIM15): none is made with the end (an end that never receives a message holds none), the first message
+    /// (or the room kept for the kernel's, `channel_reserve_queue`) makes it, and it is kept until the end is destroyed (not given back at a drain: a channel that
+    /// carries traffic would make and free it with each message). The floor's bytes ([`CHANNEL_FLOOR_BYTES`]) are charged then and credited with the object
+    /// (`Object::record_bytes`). Once set, the maps are kept for what is queued, held and lent, so a message put back after a read never allocates.
+    floored: bool,
+    /// The cost of `queue` (`Message::cost`), kept with it (KSC4): added where a message is queued, taken off where one leaves.
+    queued_cost: usize,
+    /// The handles in the messages of `queue` (those a read has not moved out): `held_count` is this, not a walk of the queue.
+    queued_handles: usize,
+    /// A destroyed end's walk over its queue for the handles it still holds ([`Object::take_held`]): the serial from which a message may still hold one.
+    drain_from: u64,
+    /// The capacity of the queue in the same bytes (`channel_set_capacity`; the reader sets it, SO_RCVBUF's meaning): [`CHANNEL_CAPACITY_DEFAULT`] to begin with.
+    capacity: usize,
+    /// The messages of `queue` a read holds where they are (`hot::HeldRead`: `Message::held`), so that "is one held?" is a count, not a scan.
+    held_msgs: usize,
     peer_closed: bool,
     /// The owner's watch of the death of this end's peer (KSC4): the kind and tag the registry counts when the peer is destroyed (`Shared::dead_peers_take`,
     /// ORG1). Armed until then.
@@ -131,10 +316,9 @@ pub struct Channel {
     /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
     /// the object (`Object::record_bytes`).
     reserved: u64,
-    /// Places on the queue held for a message being made, and their data bytes (`exception_hold`: the kernel's exception message, whose object is made
-    /// between the take that holds the place and the take that fills it). They count as queued for the room of every write.
+    /// Places on the queue held for a message being made (`exception_hold`: the kernel's exception message, whose object is made between the take that holds the
+    /// place and the take that fills it). They count as queued for the room of every write (`held_cost`).
     held: usize,
-    held_bytes: usize,
     /// The cost of the held places (`Message::cost` of the kernel's messages to come): counted in this end's `meter` and `charged_bytes`, so a
     /// destruction between the hold and the put gives the charge and the bytes back as it does a queued message's (OSP4 re-review finding 2).
     held_cost: usize,
@@ -1007,8 +1191,8 @@ impl Object for KObj {
             // (a held message is another read's until it commits or aborts: not deliverable, so a call waits for it rather than looking again at once)
             KObj::Channel(c) => Some(
                 pick_at(
+                    c,
                     crate::observe::call_serial_in(Some(&c.calls), txid),
-                    &c.queue,
                     Some(txid),
                 )
                 .is_some(),
@@ -1027,7 +1211,7 @@ impl Object for KObj {
 
     fn held_count(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(|m| m.handles.len()).sum(),
+            KObj::Channel(c) => c.queued_handles,
             _ => 0,
         }
     }
@@ -1035,7 +1219,19 @@ impl Object for KObj {
     fn take_held(&mut self, out: &mut [ObjId]) -> usize {
         let KObj::Channel(c) = self else { return 0 };
         let mut n = 0usize;
-        for m in c.queue.iter_mut() {
+        let mut resume = c.drain_from;
+        // (from the first message that may still hold a handle, at most `DRAIN_VISIT` messages a call: the work of a call is bounded whatever the queue holds,
+        // and the walk of all the calls is one pass, not one a call)
+        let mut next = c.drain_from;
+        let mut seen = 0usize;
+        while seen < DRAIN_VISIT {
+            let Some(serial) = c.queue.range(next..).next().map(|(k, _)| *k) else {
+                break;
+            };
+            seen = seen.saturating_add(1);
+            let Some(m) = c.queue.get_mut(&serial) else {
+                break;
+            };
             while n < out.len() {
                 let Some(e) = m.handles.pop() else { break };
                 if let Some(slot) = out.get_mut(n) {
@@ -1044,15 +1240,53 @@ impl Object for KObj {
                 }
             }
             if n >= out.len() {
+                resume = serial;
                 break;
             }
+            next = serial.saturating_add(1);
+            resume = next;
         }
+        if seen == 0 {
+            // (nothing is left to look at: the count says so too, or the dying list would wait for a handle that is not there)
+            debug_assert_eq!(c.queued_handles, 0, "the count of queued handles");
+            c.queued_handles = 0;
+        }
+        c.drain_from = resume;
+        c.queued_handles = c.queued_handles.saturating_sub(n);
         n
+    }
+
+    fn shell_units(&self) -> usize {
+        match self {
+            // (a queue of up to `INLINE_DROP_MSGS` messages is freed with the body, as the old bound of 128 was)
+            KObj::Channel(c) if c.queue.len() > INLINE_DROP_MSGS => c.queue.len(),
+            _ => 0,
+        }
+    }
+
+    fn shed(&mut self, max: usize) -> bool {
+        let KObj::Channel(c) = self else { return false };
+        for _ in 0..max {
+            let Some(serial) = c.queue.first_key_value().map(|(k, _)| *k) else {
+                break;
+            };
+            let Some(m) = c.queue.remove(&serial) else {
+                break;
+            };
+            if let Some(t) = txid_of(&m.data) {
+                c.by_txid.remove(&(t, serial));
+            }
+        }
+        // (the room the emptier maps do not need goes with them, a few blocks a call)
+        let (q, t) = (c.queue.len(), c.by_txid.len());
+        c.queue.lower_for(q);
+        c.by_txid.lower_for(t);
+        !c.queue.is_empty()
     }
 
     fn held(&self, out: &mut dyn FnMut(ObjId)) {
         if let KObj::Channel(c) = self {
-            for m in &c.queue {
+            for m in c.queue.values() {
                 for e in &m.handles {
                     out(e.obj);
                 }
@@ -1084,7 +1318,7 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
     fn meter(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum::<usize>() + c.held_cost,
+            KObj::Channel(c) => c.queued_cost.saturating_add(c.held_cost),
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -1093,7 +1327,7 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `meter`
     fn charged_bytes(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum::<usize>() + c.held_cost,
+            KObj::Channel(c) => c.queued_cost.saturating_add(c.held_cost),
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -1102,9 +1336,14 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
+            KObj::Job(j) => job_record_bytes(j.id),
             KObj::Timer(_) => crate::timer::record_bytes(),
             KObj::Port(_) => port_record_bytes(),
-            KObj::Channel(c) => c.reserved,
+            KObj::Channel(c) => c
+                .reserved
+                .saturating_add(CHANNEL_RECORD_BYTES)
+                .saturating_add(if c.floored { CHANNEL_FLOOR_BYTES } else { 0 }),
             _ => 0,
         }
     }
@@ -1417,6 +1656,25 @@ pub fn interrupt_owns(reg: &Registry<KObj>, id: ObjId, irq: u32) -> bool {
 pub const OBJECT_BYTES: u64 =
     crate::job::charged_bytes((core::mem::size_of::<KObj>() + crate::object::SLOT_OVERHEAD) as u64);
 
+/// The kernel heap an empty channel end holds beside its body (KLIM6, KLIM15), charged to the creating job's kernel bytes with the object and credited with it
+/// (`Object::record_bytes`): the two boxes its maps are in (the maps themselves hold no block until the end's first message, [`CHANNEL_FLOOR_BYTES`]). Held by
+/// `kcore/tests/record_bytes.rs` against a counting allocator.
+pub const CHANNEL_RECORD_BYTES: u64 =
+    2 * crate::job::charged_bytes(core::mem::size_of::<FMap<u64, ()>>() as u64);
+/// The kernel heap a channel end's two maps hold from its first message on (KLIM6, OD407 (6), KLIM15), charged to the end's job with that message and credited with the
+/// object (`Object::record_bytes`, `Channel::floored`): what `fmap` says every map holds whatever its size is not an entry's, the owner's: the first chunk and the
+/// two spare ones of each of the two maps (`Channel::fit_maps` keeps room for the queued messages and one more, which is [`MSG_OVERHEAD`] each and these blocks beyond
+/// them, and `Channel::lower_maps` leaves one more: four blocks), and each map's lists of chunks. Held by `kcore/tests/record_bytes.rs` against a counting allocator.
+pub const CHANNEL_FLOOR_BYTES: u64 =
+    4 * (crate::job::charged_bytes(
+        (crate::fmap::CHUNK * core::mem::size_of::<(u64, Message)>()) as u64,
+    ) + crate::job::charged_bytes(
+        (crate::fmap::CHUNK * core::mem::size_of::<((u32, u64), ())>()) as u64,
+    )) + 2 * FMAP_FIXED_BYTES;
+/// What an `FMap` holds of the heap in its two lists beyond its chunks, as the allocator charges them (the list of chunks' first block, the box of the spare list and
+/// its first block).
+const FMAP_FIXED_BYTES: u64 = 1024;
+
 /// The kernel memory a port's state holds beside its body (IPF2: its bindings and packets have their own charge, the 64 lists of its waiters are here), at
 /// the allocator's size for it: charged to the creating job's kernel bytes with the body and credited with it.
 pub fn port_record_bytes() -> u64 {
@@ -1669,12 +1927,12 @@ fn create_room(reg: &mut Kobjs, table: &mut HandleTable, n: usize) -> Result<(),
     Ok(())
 }
 
-/// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (the queue's block, at the allocator's size for it).
+/// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (their entries in the two maps, [`MSG_OVERHEAD`] each).
 pub const fn queue_room_bytes(n: usize) -> u64 {
-    crate::job::charged_bytes((n as u64).saturating_mul(core::mem::size_of::<Message>() as u64))
+    (n as u64).saturating_mul(MSG_OVERHEAD as u64)
 }
 
-/// Keep room for `MAX_QUEUED_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
+/// Keep room for `EXC_QUEUE_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
 /// job and credited with it (T257: an exception channel's user end, so that a message the kernel writes there never grows the queue). QUOTA or
 /// NO_MEMORY with nothing changed. Room kept already: nothing more.
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `channel_of` resolved a channel
@@ -1686,38 +1944,52 @@ pub fn channel_reserve_queue(
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
     let job = reg.job_of(me);
-    if with_channel(reg, me, |c| c.reserved != 0).unwrap_or(true) {
+    // (the end's state at the first look: reserved already, and whether it has its floor)
+    let (done, floored) =
+        with_channel(reg, me, |c| (c.reserved != 0, c.floored)).unwrap_or((true, true));
+    if done {
         return Ok(());
     }
-    let bytes = queue_room_bytes(MAX_QUEUED_MSGS);
+    let bytes = queue_room_bytes(EXC_QUEUE_MSGS);
+    // (and the floor's, if the end has none yet: the room kept makes it, KLIM15; given back below if a write made it meanwhile)
+    let floor = if floored { 0 } else { CHANNEL_FLOOR_BYTES };
+    let charge = bytes.saturating_add(floor);
     if let Some(job) = job {
-        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, bytes))
+        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
             .map_err(|e| e.status())?;
     }
     // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
     // this charge goes back; OSP4 review finding 5)
-    let lent = reg.shared().lent(me) as usize;
+    let shared = reg.shared();
+    // (what of the charge goes back: `None` for a refusal, which is all of it)
     let kept = with_channel(reg, me, |c| {
         if c.reserved != 0 {
-            return Some(false);
+            return Some(charge);
         }
-        let more = MAX_QUEUED_MSGS
-            .saturating_sub(c.queue.len())
-            .max(c.held.saturating_add(lent));
-        if c.queue.try_reserve_exact(more).is_err() {
+        // (read in the take that uses it: a read that lends a place meanwhile is counted)
+        let lent = shared.lent(me) as usize;
+        // (the room of the maps is made first, for the kept messages and those the reads in progress have out; `entries_for` counts the room once it is kept)
+        let (was, had_floor) = (c.reserved, c.floored);
+        c.reserved = bytes;
+        if c.fit_maps(lent).is_err() {
+            c.reserved = was;
+            if !had_floor {
+                c.release_floor();
+            }
             return None;
         }
-        c.reserved = bytes;
-        Some(true)
+        c.floored = true;
+        Some(if had_floor { floor } else { 0 })
     })
     .flatten();
-    if kept != Some(true) {
-        if let Some(job) = job {
-            jobs.at(|j| j.credit(job, Resource::KernelBytes, bytes));
+    if let Some(job) = job {
+        let back = kept.unwrap_or(charge);
+        if back != 0 {
+            jobs.at(|j| j.credit(job, Resource::KernelBytes, back));
         }
-        if kept.is_none() {
-            return Err(Status::NoMemory);
-        }
+    }
+    if kept.is_none() {
+        return Err(Status::NoMemory);
     }
     Ok(())
 }
@@ -1771,7 +2043,7 @@ fn exception_hold_queue(
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
 ) -> Result<ObjId, Status> {
     let route = PairTo::new(me, peer);
-    exception_hold(reg, jobs, &route, m.words.len(), cost)?;
+    exception_hold(reg, jobs, &route, cost)?;
     Ok(exception_queue(
         reg,
         (&route, tobj, cost),
@@ -1781,7 +2053,7 @@ fn exception_hold_queue(
 }
 
 /// `exception_send`'s place on the peer's queue, held for it in **one take** of the pair's locks (the room is looked at where it is taken: OSP4 review
-/// finding 5): a free place in the room kept and room for `len` bytes (SHOULD_WAIT), the system's queued bytes (SHOULD_WAIT: the kernel's message
+/// finding 5): a free place in the room kept (SHOULD_WAIT), the system's queued bytes (SHOULD_WAIT: the kernel's message
 /// waits), the receiving end's job charged `cost` (QUOTA), and the meter. The message is made after (its exception object needs the registry) and put in
 /// the held place (`exception_queue`); the held place's cost is the end's (`Channel::held_cost`) until then.
 #[inline(never)]
@@ -1789,7 +2061,6 @@ fn exception_hold(
     reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
     route: &PairTo,
-    len: usize,
     cost: usize,
 ) -> Result<(), Status> {
     reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
@@ -1797,8 +2068,8 @@ fn exception_hold(
         let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
             return refused(Err(Status::PeerClosed));
         };
-        let kept = p.held.saturating_add(lent_places(cx.shared, route.to()));
-        if p.queue.len().saturating_add(kept) >= p.queue.capacity() || !p.has_room_for(len) {
+        // (the kernel's own message: it takes the room kept for it (`channel_reserve_queue`), whatever capacity the reader has set, and never grows the maps)
+        if !p.maps_fit(lent_places(cx.shared, route.to())) {
             return refused(Err(Status::ShouldWait));
         }
         // (the system's budget: taken atomically, so two writers under different locks cannot both find room for one: OSP4 re-review finding 3)
@@ -1812,7 +2083,6 @@ fn exception_hold(
             }
         }
         p.held = p.held.saturating_add(1);
-        p.held_bytes = p.held_bytes.saturating_add(len);
         p.held_cost = p.held_cost.saturating_add(cost);
         // (the place held counts against the writer's WRITABLE: the pair is settled)
         Settled {
@@ -1868,19 +2138,17 @@ fn exception_queue(
             return refused(false);
         };
         p.held = p.held.saturating_sub(1);
-        p.held_bytes = p.held_bytes.saturating_sub(mm.data.len());
         // (the held cost becomes the queued message's: the meter and the job's charge stay as they are)
         p.held_cost = p.held_cost.saturating_sub(cost);
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
-        p.queued = p.queued.saturating_add(mm.data.len());
         mm.serial = serial;
         // (OSP6, IF1: the thread's and the exception's references are in flight from this step)
         for e in &mm.handles {
             cx.shared.infl_in(e.obj);
         }
         cx.shared.set_carries(route.to());
-        p.queue.push_back(mm); // (room kept: `channel_reserve_queue`, and the place held)
+        p.put(mm); // (room kept: `channel_reserve_queue`, and the place held)
         Settled {
             out: true,
             changed: true,
@@ -2032,35 +2300,42 @@ fn channel_of(
     resolve(reg, table, h, Some(abi::info::kind::CHANNEL), need).map(|r| r.id)
 }
 
-/// The messages a new channel end's queue has room for (OSP4 part 3: a hot write never grows a queue under its lock; one that is full to its capacity
-/// goes to the full path, which grows it by doubling).
-pub const QUEUE_FIRST: usize = 4;
+/// A new end's two maps, empty (a hot write never makes room under an end's lock: the first message finds none and goes to the full path, which makes it,
+/// [`Channel::make_floor`]). NO_MEMORY changes nothing.
+pub struct Inbox {
+    queue: crate::fbox::FBox<FMap<u64, Message>>,
+    by_txid: crate::fbox::FBox<FMap<(u32, u64), ()>>,
+}
 
-/// A new end's queue, with room for `QUEUE_FIRST` messages (NO_MEMORY).
-fn first_queue() -> Result<VecDeque<Message>, Status> {
-    let mut q = VecDeque::new();
-    q.try_reserve_exact(QUEUE_FIRST)
-        .map_err(|_| Status::NoMemory)?;
-    Ok(q)
+/// A new end's queue and index: empty maps in their boxes, holding no block (KLIM15: the first message makes the room, `Channel::make_floor`). NO_MEMORY.
+pub fn first_queue() -> Result<Inbox, Status> {
+    let queue = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
+    let by_txid = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
+    Ok(Inbox { queue, by_txid })
 }
 
 /// One end of a new channel, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13).
-fn new_channel_end(reg: &mut Kobjs, q: &mut Quota, queue: VecDeque<Message>) -> ObjId {
-    q.make(reg, channel_body(queue))
+fn new_channel_end(reg: &mut Kobjs, q: &mut Quota, inbox: Inbox) -> ObjId {
+    q.make(reg, channel_body(inbox))
 }
 
-/// A new channel end's body, with no peer yet, over `queue` (made before any lock).
-fn channel_body(queue: VecDeque<Message>) -> KObj {
+/// A new channel end's body, with no peer yet, over `inbox` (made before any lock).
+pub fn channel_body(inbox: Inbox) -> KObj {
     KObj::Channel(Channel {
         peer: None,
-        queue,
-        queued: 0,
+        queue: inbox.queue,
+        by_txid: inbox.by_txid,
+        floored: false,
+        queued_cost: 0,
+        queued_handles: 0,
+        drain_from: 0,
+        capacity: CHANNEL_CAPACITY_DEFAULT,
+        held_msgs: 0,
         peer_closed: false,
         close_tag: None,
         next_serial: 0,
         reserved: 0,
         held: 0,
-        held_bytes: 0,
         held_cost: 0,
         name: crate::name::DisplayName::EMPTY,
         calls: crate::fmap::FMap::new(),
@@ -2074,11 +2349,10 @@ pub fn channel_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
-    // (each end's queue starts with room for `QUEUE_FIRST` messages, so a hot write does not need the full path to grow it until it holds more:
-    // OSP4 part 3, K6. Made first: a refusal changes nothing)
+    // (each end's two maps start empty and hold no block until its first message, KLIM15. Made first: a refusal changes nothing)
     let (qa, qb) = (first_queue()?, first_queue()?);
     create_room(reg, table, 2)?;
-    q.objects(reg, 2, abi::deny::CHANNEL)?;
+    q.objects_with(reg, 2, CHANNEL_RECORD_BYTES, abi::deny::CHANNEL)?;
     let a = new_channel_end(reg, q, qa);
     let b = new_channel_end(reg, q, qb);
     // (the two ends joined and their words settled in one take)
@@ -2421,9 +2695,9 @@ fn enqueue_take(
         return refused(Err(Status::PeerClosed.into()));
     };
     // (no message is not reached: looked at before anything is charged)
-    let Some(len) = msg.as_ref().map(|m| m.data.len()) else {
+    if msg.is_none() {
         return refused(Err(Status::BadState.into()));
-    };
+    }
     if call {
         if let Err(e) = call_room(cx.may_grow, me) {
             return refused(Err(e));
@@ -2434,7 +2708,7 @@ fn enqueue_take(
     if msg.as_ref().is_some_and(|m| !m.handles.is_empty()) {
         cx.shared.set_carries(to);
     }
-    admit_put(cx, p, msg, (job, jobs), (len, cost, lent))
+    admit_put(cx, p, msg, (job, jobs), (cost, lent))
 }
 
 /// `enqueue_take`'s admission and put (a frame of its own: KT13).
@@ -2444,9 +2718,9 @@ fn admit_put(
     p: &mut Channel,
     msg: &mut Option<Message>,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    (len, cost, lent): (usize, usize, usize),
+    (cost, lent): (usize, usize),
 ) -> Settled<Result<(), HotError>> {
-    if let Err(e) = admit_message(cx, p, (job, jobs), (len, lent), cost) {
+    if let Err(e) = admit_message(cx, p, (job, jobs), lent, cost) {
         return refused(Err(e));
     }
     let Some(m) = msg.take() else {
@@ -2491,10 +2765,9 @@ fn put_message(
     }
     let serial = p.next_serial;
     p.next_serial = serial.wrapping_add(1);
-    p.queued = p.queued.saturating_add(m.data.len());
     let arrived = txid_of(&m.data).map(|t| (t, serial));
     m.serial = serial;
-    p.queue.push_back(m); // (room made by `admit_message`)
+    p.put(m); // (room made by `admit_message`)
     Settled {
         out: Ok(()),
         changed: true,
@@ -2503,27 +2776,30 @@ fn put_message(
     }
 }
 
-/// `enqueue_message`'s admission, under the pair's locks: the queue's room for `len` bytes (SHOULD_WAIT), the system's queued bytes reserved (NO_MEMORY),
+/// `enqueue_message`'s admission, under the pair's locks: the message's cost against the end's capacity (SHOULD_WAIT when the
+/// queue's contents are in the way; the capacity is never below a maximum message, so none is too big for it), the system's queued bytes reserved (NO_MEMORY),
 /// the receiving end's job charged `cost` (QUOTA), the queue's place for it (NO_MEMORY). Nothing taken on `Err`. A frame of its own (KT13).
 #[inline(never)]
 fn admit_message(
     cx: &crate::observe::SettleCx<'_, KObj>,
     p: &mut Channel,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    (len, lent): (usize, usize),
+    lent: usize,
     cost: usize,
 ) -> Result<(), HotError> {
     let shared = cx.shared;
-    if !p.has_room_for(len) {
+    // (KLIM14: the capacity is never below the cost of a maximum message, so a message the ABI allows fits an empty queue and waits only for what is queued)
+    if !p.has_room_for(cost) {
         return Err(Status::ShouldWait.into());
     }
-    // (the queue's place: grown under the lock only on the registry's own path; a hot write whose queue is full to its capacity goes to the full path,
-    // before anything is taken. K6)
-    // (the places kept are not a write's to use: an exception's, and a lent message's, which goes back with no allocation, IPF1)
-    let kept = p.held.saturating_add(lent);
-    if !cx.may_grow && p.queue.len().saturating_add(kept) >= p.queue.capacity() {
+    // (the queue's place: the two maps' room is made under the lock only on the registry's own path; a hot write whose maps are full to what they keep goes to
+    // the full path, before anything is taken. K6) (the places kept are not a write's to use: an exception's, and a lent message's, which goes back with no
+    // allocation, IPF1: `entries_for` counts them)
+    if !cx.may_grow && !p.maps_fit(lent) {
         return Err(HotError::Full(Full::QueueRoom));
     }
+    // (the room the queue does not need any more is given back, so that the maps hold what the messages are charged for: allocates nothing)
+    p.lower_maps(lent);
     // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
     if !shared.meter_try_add(cost) {
         return Err(Status::NoMemory.into());
@@ -2535,9 +2811,16 @@ fn admit_message(
             return Err(quota_or_full(cx, e.status()));
         }
     }
-    if cx.may_grow && p.queue.try_reserve(kept.saturating_add(1)).is_err() {
-        unadmit_message(shared, (job, jobs), cost);
-        return Err(Status::NoMemory.into());
+    if cx.may_grow {
+        // (the first message of an end makes its floor, charged to the end's job: a refusal undoes the message's charge too, KLIM15)
+        if let Err(e) = p.make_floor(lent, (job, &mut *jobs)) {
+            unadmit_message(shared, (job, jobs), cost);
+            return Err(if e == Status::NoMemory {
+                e.into()
+            } else {
+                quota_or_full(cx, e)
+            });
+        }
     }
     Ok(())
 }
@@ -2601,31 +2884,42 @@ fn txid_of(data: &[u8]) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
-/// The index of the message a read would take: the oldest, or the oldest with `txid` in its first four bytes.
-#[allow(clippy::indexing_slicing)] // INVARIANT: the length test precedes the slice
-fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
-    // (a message a read in progress holds is that read's: skipped, OSP4 re-review finding 1)
-    match txid {
-        Some(t) => q
-            .iter()
-            .position(|m| !m.is_held() && m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
-        None => q.iter().position(|m| !m.is_held()),
-    }
+/// The serial of the message a read would take: the oldest, or the oldest with `txid` in its first four bytes (KLIM6: by the end's index of transaction ids, a
+/// range lookup, not a scan). A message a read in progress holds is that read's and is skipped (OSP4 re-review finding 1): there are at most as many as reads in
+/// progress, so the skip is bounded by them, not by the queue.
+fn pick(c: &Channel, txid: Option<u32>) -> Option<u64> {
+    pick_counted(c, txid).0
+}
+
+/// `pick`, and how many entries of the two maps it looked at (the test of the bound reads it: a lookup and the held messages it steps over, never the queue).
+fn pick_counted(c: &Channel, txid: Option<u32>) -> (Option<u64>, usize) {
+    let mut looked = 0usize;
+    let found = match txid {
+        Some(t) => c
+            .by_txid
+            .range((t, 0)..=(t, u64::MAX))
+            .map(|(k, _)| k.1)
+            .find(|s| {
+                looked = looked.saturating_add(2);
+                c.queue.get(s).is_some_and(|m| !m.is_held())
+            }),
+        None => c.queue.iter().map(|(s, m)| (*s, m)).find_map(|(s, m)| {
+            looked = looked.saturating_add(1);
+            (!m.is_held()).then_some(s)
+        }),
+    };
+    (found, looked)
 }
 
 /// `pick`, through the end's call map when the read is for a transaction id a call waits for (WOB1): the reply's serial is known (`serial`, from
-/// `obs_call_serial`, read from the end's own map under its lock), so the message is found by a search of the queue's serials (they rise along it), not
-/// a look at every message. A read for a number no call waits for scans, as before.
-fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
+/// `obs_call_serial`, read from the end's own map under its lock), so the message is a lookup by it. A read for a number no call waits for goes by the index.
+fn pick_at(c: &Channel, serial: Option<u64>, txid: Option<u32>) -> Option<u64> {
     if let Some(serial) = serial {
-        let at = q.partition_point(|m| m.serial < serial);
-        if q.get(at)
-            .is_some_and(|m| m.serial == serial && !m.is_held())
-        {
-            return Some(at);
+        if c.queue.get(&serial).is_some_and(|m| !m.is_held()) {
+            return Some(serial);
         }
     }
-    pick(q, txid)
+    pick(c, txid)
 }
 
 /// The full path's channel read, its take (`hot::read_begin` over the registry's own view, the room the caller's table has): the message held, its
@@ -2737,7 +3031,7 @@ pub fn channel_peek(
             (table.room(), &|| reg.shared().lent_wanted(me)),
         )
         .map_err(read_error)?;
-        let m = c.queue.get(i).ok_or(ReadError::Status(Status::BadState))?;
+        let m = c.queue.get(&i).ok_or(ReadError::Status(Status::BadState))?;
         Ok((m.data.len(), m.handles.len()))
     })
     .expect("resolved")
@@ -2835,13 +3129,29 @@ pub fn signals_of_object(reg: &Registry<KObj>, obj: ObjId) -> Option<u32> {
     object_signals(reg, obj)
 }
 
+#[inline(never)]
+fn audit_channels(reg: &Registry<KObj>) -> Result<(), alloc::string::String> {
+    for id in reg.live_ids().iter().copied() {
+        // (the true count: the fault that leaves the lend out of `lent_places` must show here)
+        let lent = reg.shared().lent(id) as usize;
+        if let Some(r) = with_channel(reg, id, |c| c.audit(lent)) {
+            r?;
+        }
+    }
+    Ok(())
+}
+
 /// Audit (KT9, T177, OF3): for every live port, its slab, its ready list and its dead chain are consistent and the list equals the scan (P1), the bound
 /// objects' own lists of bindings (`Slot::binds`, OSP4) hold exactly the bindings of the live ports to live objects (a dead object's list goes with it;
 /// the port prunes its binding later), and no add to one ever found no reserved room.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
 pub fn audit_bound_index(reg: &Registry<KObj>) -> Result<(), alloc::string::String> {
     if reg.bound_short_inserts() != 0 {
         return Err("the bound index took an insert with no room reserved".into());
     }
+    // (KLIM6: the two maps of every channel end took no insert without room made, hold what the queue's counters say, and are kept for the messages out
+    // with reads as well: what a put-back relies on)
+    audit_channels(reg)?;
     let mut bindings = 0usize;
     for port in reg.live_ids().iter().copied() {
         let objs = port_bound_objects(reg, port);
@@ -3082,10 +3392,12 @@ fn signals_in(sigs: &alloc::collections::BTreeMap<ObjId, Option<u32>>, obj: ObjI
 
 /// Is there a message with transaction id `txid` (its first four bytes, little endian) queued at channel end `obj`? (`channel_call`'s wait, L21d.)
 pub fn channel_has_txid(reg: &Registry<KObj>, obj: ObjId, txid: u32) -> bool {
+    // (the end's index of transaction ids: a lookup. A message a read holds is counted, as it was queued with the number)
     with_channel(reg, obj, |c| {
-        c.queue
-            .iter()
-            .any(|m| m.data.get(..4) == Some(&txid.to_le_bytes()[..]))
+        c.by_txid
+            .range((txid, 0)..=(txid, u64::MAX))
+            .next()
+            .is_some()
     })
     .unwrap_or(false)
 }
@@ -3728,6 +4040,80 @@ pub(crate) fn socket_shutdown_in(
         _ => refused(()),
     });
     Ok(())
+}
+
+/// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes a queued message is charged
+/// ([`Message::cost`]). Rights: READ (the reader owns the queue it pays for; SO_RCVBUF's meaning). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
+/// INVALID_ARGS (below [`CHANNEL_CAPACITY_MIN`]: one maximum message, its handles included, must fit an empty queue). There is no maximum of its own: what bounds a queue is the receiving job's
+/// IPC bytes (QUOTA at the write that passes them) and the system's meter (NO_MEMORY), and setting a capacity charges nothing, so it never answers QUOTA.
+/// Lowering it below what is queued is allowed: writes see SHOULD_WAIT until the queue drains, and the peer's WRITABLE is derived again in the same take.
+pub fn channel_set_capacity(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    channel_set_capacity_in(&mut reg.view(), table, h, bytes)
+}
+
+/// `channel_set_capacity` over a view.
+pub(crate) fn channel_set_capacity_in(
+    reg: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    let (r, peer) = resolve_in(
+        reg.cells(),
+        table,
+        h,
+        Some(abi::info::kind::CHANNEL),
+        Rights::READ,
+        |o, _| match o {
+            KObj::Channel(c) => c.peer,
+            _ => None,
+        },
+    )?;
+    if bytes < CHANNEL_CAPACITY_MIN as u64 {
+        return Err(Status::InvalidArgs);
+    }
+    let capacity = usize::try_from(bytes).unwrap_or(usize::MAX);
+    // (the change and the pair's settle in one take, so the peer's WRITABLE is derived again with the capacity it is evaluated against: OSP4 review finding 4)
+    reg.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Channel(c)) => {
+            c.capacity = capacity;
+            Settled {
+                out: (),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
+        }
+        _ => refused(()),
+    });
+    Ok(())
+}
+
+impl Channel {
+    /// The CHANNEL topic's words (`abi::info::ChannelInfo`): the cost queued, the messages queued, the capacity.
+    pub fn info(&self) -> (usize, usize, usize) {
+        (self.queued_cost, self.queue.len(), self.capacity)
+    }
+}
+
+/// `debug_stat` 390 to 392 (KLIM15): the channel ends alive (390), those whose maps hold their floor (391) and those with room kept for the kernel's messages
+/// (392, `channel_reserve_queue`: the user end of an exception channel). A walk of every live object: for the suite's report of what the floors cost, not a hot path.
+pub fn channel_floor_stat(reg: &Registry<KObj>, which: u64) -> u64 {
+    let mut n = 0u64;
+    for id in reg.live_ids().iter().copied() {
+        let hit = with_channel(reg, id, |c| match which {
+            390 => true,
+            391 => c.floored,
+            _ => c.reserved != 0,
+        });
+        n = n.saturating_add(u64::from(hit.unwrap_or(false)));
+    }
+    n
 }
 
 // --- ports ---
@@ -5026,6 +5412,16 @@ pub fn job_object_make(
     job_object_body(reg, id, q, name)
 }
 
+/// The kernel bytes a job object is charged (KLIM1): [`crate::job::JOB_RECORD_BYTES`], the job's slot and its place in its parent's list; the root job's slot is the
+/// table's first, made at boot with the table, so its object pays none (and is credited none).
+fn job_record_bytes(id: JobId) -> u64 {
+    if id == JobId::ROOT {
+        0
+    } else {
+        crate::job::JOB_RECORD_BYTES
+    }
+}
+
 /// The object of [`job_object_create`] and [`job_object_make`]: charged, made, and named by its job's head (`Jobs::object_made`, a take of the ledger
 /// of its own after the object is made and before its first handle exists).
 ///
@@ -5041,7 +5437,7 @@ fn job_object_body(
         // (a job has one object, JBO1: a second is refused before anything is taken)
         return Err(Status::BadState);
     }
-    q.objects(reg, 1, abi::deny::JOB)?;
+    q.objects_with(reg, 1, job_record_bytes(id), abi::deny::JOB)?;
     let no_processes = q.jobs.at(|j| j.usage(id).is_none_or(|u| u.processes == 0));
     let obj = q.make(
         reg,
@@ -5319,7 +5715,7 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
             true
         });
         steps = steps.saturating_add(1);
-        cur = if steps > crate::job::MAX_JOBS {
+        cur = if steps >= crate::job::JOB_DEPTH_MAX as usize {
             None
         } else {
             heads.parent(id)
@@ -5397,7 +5793,7 @@ pub fn sync_pressure_view(
     loop {
         let mut batch = [ObjId::from_parts(0, 0); PRESSURE_BATCH];
         let n = jobs.at(|j| j.pressure_next(&mut cursor, &mut batch));
-        if n == 0 {
+        if n == 0 && cursor.ended() {
             return;
         }
         for &o in batch.iter().take(n) {
@@ -5414,6 +5810,8 @@ pub fn sync_pressure_view(
                 _ => refused(None),
             });
         }
+        // (KLIM1, KW1: a preemption point between two steps of 256 looks and takes)
+        jobs.step_point();
     }
 }
 
@@ -5568,8 +5966,8 @@ fn timer_set_cpu_arm(
 }
 
 /// `timer_set` (OF1, OF2): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have, or a `subject`
-/// on the monotonic clock; on a CPU clock the subject handle is resolved (`cpu_subject_of`) and the deadline is absolute CPU time of the subject; QUOTA at
-/// [`crate::timer::MAX_CPU_TIMERS`]. Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit. On the
+/// on the monotonic clock; on a CPU clock the subject handle is resolved (`cpu_subject_of`) and the deadline is absolute CPU time of the subject; NO_MEMORY if the room for the
+/// timer's places in the CPU list cannot be made (there is no count to be QUOTA at: the timer paid for them when it was made, KLIM2). Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit. On the
 /// monotonic clock: one take of the timer's `OBJ`, and under it its old hart's `TIMERQ`, then (if it moves) the calling hart's.
 pub fn timer_set_in(
     reg: &mut Kobjs,
@@ -5683,7 +6081,7 @@ fn timer_set_cpu_body(
     .ok_or(Status::BadHandle)
 }
 
-/// `timer_set` of timer `obj` on a CPU clock whose subject is resolved: the plan (the bound, the subject's clock read) before the timer changes, the change
+/// `timer_set` of timer `obj` on a CPU clock whose subject is resolved: the plan (the room made, the subject's clock read) before the timer changes, the change
 /// under its `OBJ`, and the CPU list after it. Whether the signal changed.
 fn timer_set_cpu(
     reg: &mut Kobjs,
@@ -5691,9 +6089,7 @@ fn timer_set_cpu(
     spec: crate::timer::Spec,
     sub: crate::timer::CpuSubject,
 ) -> Result<bool, Status> {
-    // (whether the timer holds a place in the CPU list already: read before the plan, which takes one if it does not)
-    let listed = with_timer(reg, obj, |t| t.timer.cpu_wait().is_some()).unwrap_or(false);
-    let plan = reg.timers.cpu_plan(obj, spec, sub, listed)?;
+    let plan = reg.timers.cpu_plan(obj, spec, sub)?;
     let changed = timer_set_cpu_body(reg, obj, spec, plan).inspect_err(|_| {
         // (no timer to change: the place the plan took goes back)
         reg.timers.cpu_release(&plan);
@@ -5890,20 +6286,47 @@ pub fn timers_raise_in(
 
 /// A hart's charge found a CPU clock at its alarm (OF2): the timers on CPU clocks whose deadline has been reached fire (their signal goes up), at most one batch;
 /// every one is touched, as `timers_expire`'s are. Two steps: the CPU list's buckets (one at a time, no registry lock) name what is due, then each timer's `OBJ` raises
-/// it and the list follows it. Returns how many were due: a full batch means more may be (the caller raises the hart's hit again).
+/// it and the list follows it. Returns how many were due: a full batch, or a walk of the subjects not finished, means more may be (the caller raises the hart's hit
+/// again: [`cpu_timers_expire_again`]). This one is the whole walk, for the callers that want every due timer: it goes on until the walk is finished.
+#[doc(hidden)] // (the host tests': the whole walk in one call, which no kernel path may make)
 pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
-    cpu_timers_expire_in(&mut reg.view(), crate::cpuclock::CpuHits::all())
+    let mut total = 0usize;
+    let mut hits = crate::cpuclock::CpuHits::all();
+    let mut v = reg.view();
+    while hits.any() {
+        let (n, again) = cpu_timers_expire_again(&mut v, hits);
+        total = total.saturating_add(n);
+        hits = again;
+    }
+    total
 }
 
-/// `cpu_timers_expire` over a view, for the buckets `hits` names (every bucket if it names none), with no `&mut` registry: the timer interrupt's (K19: it
-/// holds no `OBJ0`, takes the subjects' buckets one at a time, and collects its wakes into the hart's interrupt answer). Allocates nothing.
+/// `cpu_timers_expire` over a view, for the subjects `hits` names (a walk of every subject if it names none), with no `&mut` registry: the timer interrupt's (K19: it
+/// holds no `OBJ0`, takes the subjects' buckets one at a time, and collects its wakes into the hart's interrupt answer). Allocates nothing. A hit that names no
+/// subject walks the subjects, a budget at a time (`timer::SCAN_SUBJECTS`).
 pub fn cpu_timers_expire_in(v: &mut View<'_, KObj>, hits: crate::cpuclock::CpuHits) -> usize {
+    cpu_timers_expire_again(v, hits).0
+}
+
+/// `cpu_timers_expire_in`, and the hit to raise again (the subjects with timers still due, and `walk` while the walk of every subject is unfinished): what the
+/// timer interrupt puts back on its hart so that its next event is now. The work of one call is bounded as `CpuTimers::expire`'s.
+pub fn cpu_timers_expire_again(
+    v: &mut View<'_, KObj>,
+    hits: crate::cpuclock::CpuHits,
+) -> (usize, crate::cpuclock::CpuHits) {
     let mut out = [None; crate::timer::BATCH];
-    let n = v.timers().expire_cpu(hits, &mut out);
-    for p in out.iter().take(n).flatten() {
+    let mut again = crate::cpuclock::CpuHits::NONE;
+    let n = v.timers().expire_cpu_into(hits, &mut out, &mut again);
+    cpu_timers_raise_each(v, out.get(..n).unwrap_or(&[]));
+    (n, again)
+}
+
+/// The second step for each timer an expiry popped (a frame of its own: KT13).
+#[inline(never)]
+fn cpu_timers_raise_each(v: &mut View<'_, KObj>, popped: &[Option<crate::timer::Popped>]) {
+    for p in popped.iter().flatten() {
         cpu_timer_raise_in(v, *p);
     }
-    n
 }
 
 /// A CPU expiry's second step for one timer (a frame of its own: KT13): under its `OBJ`, raised if its arming is the one popped, and the CPU list follows it in
@@ -5930,12 +6353,23 @@ fn cpu_timer_raise_in(v: &mut View<'_, KObj>, p: crate::timer::Popped) {
     // (a timer that is gone leaves the list with its record: the destruction's own sync may have run before)
     if r.is_none() {
         // (the object is gone, or is not a timer: the record, if it is still in the list, is found by its place in the buckets)
-        v.timers().cpu_forget(p.obj);
+        v.timers().cpu_forget(p.obj, p.bucket);
     }
 }
 
 /// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
 pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
+    cpu_subject_gone_with(reg, subject, &mut || true);
+}
+
+/// [`cpu_subject_gone`] with `between` run after each full batch, where no timer's lock is held: a subject can have as many timers as its job's memory pays
+/// for, so the caller puts its preemption point there (KW1: the work of one step is one batch of 16). `between` says whether to go on: a caller that cannot
+/// reach a preemption point where it is stops after one batch and finishes later, where it can (the call is idempotent).
+pub fn cpu_subject_gone_with(
+    reg: &mut Kobjs,
+    subject: crate::timer::Subject,
+    between: &mut dyn FnMut() -> bool,
+) {
     loop {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
@@ -5947,6 +6381,9 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
             });
         }
         if n < crate::timer::BATCH {
+            break;
+        }
+        if !between() {
             break;
         }
     }
@@ -6818,8 +7255,30 @@ pub fn channel_watch_peer_close(
     }
 }
 
-/// The two figures of the data bytes queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the
-/// tests compare them after random operations). `None` for an object that is not a live channel end.
+/// The two figures of the cost queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the tests compare
+/// them after random operations). `None` for an object that is not a live channel end.
 pub fn channel_queued_check(reg: &Registry<KObj>, obj: ObjId) -> Option<(usize, usize)> {
-    with_channel(reg, obj, |c| (c.queued_bytes(), c.queue_scan()))
+    with_channel(reg, obj, |c| (c.queued_cost(), c.queue_scan()))
+}
+
+/// A channel end's queue as the CHANNEL topic and the tests read it (KLIM6): `(queued cost, queued messages, capacity)`. `None` for an object that is not a
+/// live channel end.
+pub fn channel_state(reg: &Registry<KObj>, obj: ObjId) -> Option<(usize, usize, usize)> {
+    with_channel(reg, obj, |c| (c.queued_cost(), c.queue.len(), c.capacity))
+}
+
+/// How many entries of the end's two maps a read of `txid` (`None`: the oldest) looks at to find its message, and the serial it finds (the test of the bound:
+/// KLIM6 holds it to a lookup and the messages held, never the queue). `None` for an object that is not a live channel end.
+pub fn channel_pick_probe(
+    reg: &Registry<KObj>,
+    obj: ObjId,
+    txid: Option<u32>,
+) -> Option<(Option<u64>, usize)> {
+    with_channel(reg, obj, |c| pick_counted(c, txid))
+}
+
+/// The room the maps of a channel end keep: the entries they are fitted for, and the entries the end's messages and places need (the audits read both:
+/// the first is never below the second).
+pub fn channel_room_check(reg: &Registry<KObj>, obj: ObjId, lent: usize) -> Option<(bool, usize)> {
+    with_channel(reg, obj, |c| (c.maps_fit(lent), c.entries_for(lent)))
 }

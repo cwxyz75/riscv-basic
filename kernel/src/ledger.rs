@@ -146,84 +146,117 @@ static BASELINE_FRAMES: AtomicI64 = AtomicI64::new(0);
 /// The baseline is taken: the debug check has something to compare with.
 static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// How many processes can be between `teardown_take` and the credit of their job at once (the address-space pool bounds the processes alive).
-const DYING: usize = 128;
-
-/// The processes on their way out of the books (the teardown has taken them out of the process table, and their memory and their charges are
-/// still counted): each slot is a pid (0: free), the root of the process's table (0: its tables are freed) and the table frames it was charged.
-/// A slot is claimed with a compare-and-swap (`dying_begin`: two teardowns run at once, OLF3) and filled with interrupts off, in the region that
-/// takes the process out of the table, or written under the memory locks (the other two); the audit reads them with the other harts stopped where
-/// they take interrupts and the memory locks held, so no reading falls between a process leaving the table and its charges and frames leaving the
-/// books (T294).
-/// A slot claimed and not yet filled (no process has this id).
-const CLAIMED: u64 = u64::MAX;
-static D_PID: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
-static D_ROOT: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
-static D_CHARGE: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
-/// 1 once the process's tables are being freed in slices (what they hold is at most what they were charged until they are all gone).
-static D_FREEING: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
-/// The region records it was charged as kernel bytes (credited with its job at `dying_end`).
-static D_REGIONS: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
-
-/// Process `pid` leaves the process table (`teardown_take`, interrupts off) with the root of its table and the table frames it was charged.
-pub fn dying_begin(pid: u64, root: u64, (charge, regions): (u64, u64)) {
-    for i in 0..DYING {
-        // (claimed before it is filled, so another teardown does not fill the same slot)
-        if D_PID[i]
-            .compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            D_ROOT[i].store(root, Ordering::Release);
-            D_CHARGE[i].store(charge, Ordering::Release);
-            D_REGIONS[i].store(regions, Ordering::Release);
-            D_PID[i].store(pid, Ordering::Release);
-            return;
-        }
-    }
-    panic!("more processes ending than the frame ledger records");
+/// A process on its way out of the books (the teardown has taken it out of the process table, and its memory and its charges are still counted):
+/// `pid` (0: the slot is free), the root of the process's table (0: its tables are freed), the table frames it was charged, 1 in `freeing` once its
+/// tables are being freed in slices (what they hold is at most what they were charged until they are all gone), and the region records it was charged
+/// as kernel bytes (credited with its job at `dying_end`).
+struct DyingRec {
+    pid: AtomicU64,
+    root: AtomicU64,
+    charge: AtomicU64,
+    freeing: AtomicU64,
+    regions: AtomicU64,
 }
 
-/// The table frames dying process `pid` was charged (the root and the tables of its regions), until its job is credited.
-pub fn dying_charge(pid: u64) -> (u64, u64) {
-    for i in 0..DYING {
-        if D_PID[i].load(Ordering::Acquire) == pid {
-            return (
-                D_CHARGE[i].load(Ordering::Acquire),
-                D_REGIONS[i].load(Ordering::Acquire),
-            );
-        }
-    }
-    (0, 0)
-}
-
-/// The tables of dying process `pid` begin to be freed, a slice at a time (`teardown_mappings`): L3 is then "at most the charge" instead of equality (the flag is set before the first frame goes, and it is a hint: the audit that reads it early still sees equality).
-pub fn dying_tables_freeing(pid: u64) {
-    for i in 0..DYING {
-        if D_PID[i].load(Ordering::Acquire) == pid {
-            D_FREEING[i].store(1, Ordering::Release);
+impl DyingRec {
+    const fn new() -> DyingRec {
+        DyingRec {
+            pid: AtomicU64::new(0),
+            root: AtomicU64::new(0),
+            charge: AtomicU64::new(0),
+            freeing: AtomicU64::new(0),
+            regions: AtomicU64::new(0),
         }
     }
 }
 
-/// The tables of dying process `pid` are freed (`finish_destroy_user`, under the memory locks, in the same section).
-pub fn dying_tables_freed(pid: u64) {
-    for i in 0..DYING {
-        if D_PID[i].load(Ordering::Acquire) == pid {
-            D_ROOT[i].store(0, Ordering::Release);
-        }
+/// The processes on their way out, one record for each address-space cell of the pool (KLIM8, OD407: the pool is sized to the process backstop, and a
+/// process holds its cell from its creation to after `dying_end`, so the cell's index is the process's own slot, unique while it is held: no scan, no
+/// claim, and no limit but the backstop). Made once at boot (`init_dying`) and kept for good, read with `Acquire` as `kmem`'s `LEDGER` is. A slot is
+/// filled with interrupts off, in the region that takes the process out of the table, or written under the memory locks (the other fields); the audit
+/// reads them with the other harts stopped where they take interrupts and the memory locks held, so no reading falls between a process leaving the table
+/// and its charges and frames leaving the books (T294).
+static DYING_TABLE: core::sync::atomic::AtomicPtr<kcore::chunkvec::ChunkVec<DyingRec>> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The table of dying processes, `n` slots (one for each address-space cell: `fill_as_pool`'s `n`). Boot, once, before any process is made.
+#[allow(clippy::expect_used)] // INVARIANT: boot only: an allocation failure there is a failure to start
+pub fn init_dying(n: usize) {
+    let mut table = kcore::chunkvec::ChunkVec::new();
+    table
+        .try_reserve(n)
+        .expect("memory for the dying-process table");
+    for _ in 0..n {
+        table.push(DyingRec::new());
+    }
+    let old = DYING_TABLE.swap(
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(table)),
+        Ordering::Release,
+    );
+    assert!(old.is_null(), "the dying-process table is made once");
+}
+
+/// The table (empty before `init_dying`).
+fn dying_table() -> Option<&'static kcore::chunkvec::ChunkVec<DyingRec>> {
+    // SAFETY: the pointer is null or the box `init_dying` leaked, which is never freed or changed after it is stored; it is read only through `&`
+    // (its fields are atomics).
+    unsafe { DYING_TABLE.load(Ordering::Acquire).as_ref() }
+}
+
+/// Slot `index` of the table.
+fn rec(index: usize) -> Option<&'static DyingRec> {
+    dying_table()?.get(index)
+}
+
+/// Process `pid`, which holds address-space cell `index`, leaves the process table (`teardown_take`, interrupts off) with the root of its table and the
+/// table frames it was charged.
+pub fn dying_begin(index: usize, pid: u64, root: u64, (charge, regions): (u64, u64)) {
+    let Some(r) = rec(index) else {
+        return;
+    };
+    debug_assert_eq!(
+        r.pid.load(Ordering::Acquire),
+        0,
+        "the dying slot of a cell is free when its process leaves the table"
+    );
+    r.root.store(root, Ordering::Release);
+    r.charge.store(charge, Ordering::Release);
+    r.regions.store(regions, Ordering::Release);
+    r.pid.store(pid, Ordering::Release);
+}
+
+/// The table frames the dying process in cell `index` was charged (the root and the tables of its regions), until its job is credited.
+pub fn dying_charge(index: usize) -> (u64, u64) {
+    rec(index).map_or((0, 0), |r| {
+        (
+            r.charge.load(Ordering::Acquire),
+            r.regions.load(Ordering::Acquire),
+        )
+    })
+}
+
+/// The tables of the dying process in cell `index` begin to be freed, a slice at a time (`teardown_mappings`): L3 is then "at most the charge" instead of equality (the flag is set before the first frame goes, and it is a hint: the audit that reads it early still sees equality).
+pub fn dying_tables_freeing(index: usize) {
+    if let Some(r) = rec(index) {
+        r.freeing.store(1, Ordering::Release);
     }
 }
 
-/// The job of dying process `pid` is credited (`teardown_credits`, under the memory locks, in the same section): it leaves the books.
-pub fn dying_end(pid: u64) {
-    for i in 0..DYING {
-        if D_PID[i].load(Ordering::Acquire) == pid {
-            D_CHARGE[i].store(0, Ordering::Release);
-            D_REGIONS[i].store(0, Ordering::Release);
-            D_FREEING[i].store(0, Ordering::Release);
-            D_ROOT[i].store(0, Ordering::Release);
-            D_PID[i].store(0, Ordering::Release);
-        }
+/// The tables of the dying process in cell `index` are freed (`finish_destroy_user`, under the memory locks, in the same section).
+pub fn dying_tables_freed(index: usize) {
+    if let Some(r) = rec(index) {
+        r.root.store(0, Ordering::Release);
+    }
+}
+
+/// The job of the dying process in cell `index` is credited (`teardown_credits`, under the memory locks, in the same section): it leaves the books.
+pub fn dying_end(index: usize) {
+    if let Some(r) = rec(index) {
+        r.charge.store(0, Ordering::Release);
+        r.regions.store(0, Ordering::Release);
+        r.freeing.store(0, Ordering::Release);
+        r.root.store(0, Ordering::Release);
+        r.pid.store(0, Ordering::Release);
     }
 }
 
@@ -265,12 +298,15 @@ fn read_processes(t: &mut Terms) {
 /// The processes on their way out: their table frames (while they have any) and what they were charged for them. The memory locks are held.
 #[inline(never)]
 fn read_dying(t: &mut Terms) {
-    for i in 0..DYING {
-        if D_PID[i].load(Ordering::Acquire) == 0 {
+    let Some(table) = dying_table() else {
+        return;
+    };
+    for r in table.iter() {
+        if r.pid.load(Ordering::Acquire) == 0 {
             continue;
         }
-        let root = D_ROOT[i].load(Ordering::Acquire);
-        let charged = D_CHARGE[i].load(Ordering::Acquire);
+        let root = r.root.load(Ordering::Acquire);
+        let charged = r.charge.load(Ordering::Acquire);
         let frames = if root == 0 {
             0
         } else {
@@ -279,7 +315,7 @@ fn read_dying(t: &mut Terms) {
         t.user_tables += frames;
         t.table_charge += charged;
         // (exact: the tables a dying process still has are the tables it was charged for, until they are freed all at once)
-        let freeing = D_FREEING[i].load(Ordering::Acquire) != 0;
+        let freeing = r.freeing.load(Ordering::Acquire) != 0;
         if root != 0 && (frames > charged || (!freeing && frames != charged)) {
             t.table_over += frames.abs_diff(charged);
         }
@@ -311,9 +347,12 @@ pub fn held_seen() -> u64 {
 /// `f` with every frame a user mapping of a dying process names.
 #[inline(never)]
 fn each_dying_frame(f: &mut dyn FnMut(u64)) {
-    for i in 0..DYING {
-        let root = D_ROOT[i].load(Ordering::Acquire);
-        if D_PID[i].load(Ordering::Acquire) != 0 && root != 0 {
+    let Some(table) = dying_table() else {
+        return;
+    };
+    for r in table.iter() {
+        let root = r.root.load(Ordering::Acquire);
+        if r.pid.load(Ordering::Acquire) != 0 && root != 0 {
             PageTable::from_root(root).for_each_user_frame(&DirectMap, f);
         }
     }
@@ -451,6 +490,8 @@ fn set_commit_limit(t: &Terms) {
     PRESSURE.set_thresholds(kcore::pressure::Thresholds::for_ram(total));
     // (the machine notes its input in the cell since it was made, `kmem::init`: UNLIMITED until now)
     kmem::machine().set_commit_limit(t.committed + room);
+    // (KLIM9: the RAM the backstops are derived from, kept for the MACHINE topic: `kmem::stats().memory_frames`, the figure `user::fresh_state` and `kmem::init` use)
+    kmem::machine().set_ram_pages(kmem::stats().memory_frames);
     kmem::set_tight_marks(reserve, harts);
     kmem::set_class_n_reserve(kcore::limits::class_n_reserve_frames(slots));
 }

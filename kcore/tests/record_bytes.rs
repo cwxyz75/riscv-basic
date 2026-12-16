@@ -14,7 +14,8 @@ use common::{FakeMem, EXEMPT};
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{
-    btree_entry_bytes, charged_bytes, JobId, Jobs, Resource, REGION_RECORD_BYTES, VMO_RECORD_BYTES,
+    btree_entry_bytes, charged_bytes, JobId, Jobs, Limits, Resource, JOB_RECORD_BYTES,
+    REGION_RECORD_BYTES, VMO_RECORD_BYTES,
 };
 use kcore::pagemap::LEAF_BYTES;
 use kcore::pagetable::{PageTable, Perms};
@@ -89,6 +90,40 @@ const READ: Perms = Perms {
     exec: false,
     user: true,
 };
+
+/// KLIM1: jobs made below the root, in fans of 50 (so that the parents' child lists grow too): what the directory's chunks, each job's place in its parent's list and
+/// the lists' spare room hold is at most `JOB_RECORD_BYTES` for each job (charged with the job's object, which this test's ledger does not make: the figure is added).
+#[test]
+fn a_jobs_slot_and_place_in_its_parents_list_are_paid_for() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for n in [8u64, 64, 700, 3000] {
+        let jobs = Jobs::with_capacity(4096);
+        // (the first chunk and the root's list's first room are the table's, before the count)
+        let warm = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut ids = vec![warm];
+        let mut parents = vec![JobId::ROOT];
+        ids.reserve(n as usize);
+        let h0 = held();
+        for i in 0..n {
+            let parent = parents[(i / 50) as usize % parents.len()];
+            let id = jobs.create(parent, Limits::UNLIMITED).unwrap();
+            if i % 50 == 0 && parents.len() < 8 {
+                parents.push(id);
+            }
+            ids.push(id);
+        }
+        let heap = held() - h0;
+        let paid = (n * JOB_RECORD_BYTES) as i64;
+        println!(
+            "{n} jobs: heap {heap}, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} jobs hold {heap} heap bytes and are charged {paid} (JOB_RECORD_BYTES {JOB_RECORD_BYTES})"
+        );
+    }
+}
 
 /// VMOs of one page, each committed and mapped once into a process's space (the space's own map of regions is the process's record, not the
 /// VMO's: it is made before the count starts), and one VMO of 64 leaves: what the store, the indexes and the lists of mappings hold is at most the
@@ -428,4 +463,137 @@ fn a_btree_entry_is_no_more_than_its_bound() {
 /// A display name of the longest length (OF6): every VMO these tests measure has one, since the cell it is kept in is part of what a VMO's record pays for.
 fn a_name() -> kcore::name::DisplayName {
     kcore::name::DisplayName::new(b"a display name of exactly 32 by!").unwrap()
+}
+
+/// KLIM6, KLIM15: a channel end's two maps (its queue and the index by transaction number) are paid for. A pair is made (an end holds no block of its maps: only
+/// `CHANNEL_RECORD_BYTES` with the object, `OBJECT_BYTES`) and then written to on both ends with empty messages (no data, no handles: what a message adds to
+/// the heap is its two map entries, which `MSG_OVERHEAD` is derived for), and what the code holds is at most what the ends are charged (`CHANNEL_FLOOR_BYTES`
+/// with the first message of each end, and `MSG_OVERHEAD` for each message queued beyond the first room).
+#[test]
+fn a_channel_ends_maps_and_queued_messages_pay_for_what_they_hold() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{
+        channel_create, channel_write, KOwned, CHANNEL_FLOOR_BYTES, CHANNEL_RECORD_BYTES,
+        MSG_OVERHEAD, OBJECT_BYTES,
+    };
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = KOwned::new();
+    let mut reg = own.cx();
+    reg.set_caps(1 << 20, 1 << 30);
+    let mut t = HandleTable::new(1 << 16);
+    // (the table's and the store's first rooms are made before the count)
+    let (wa, _wb) = channel_create(&mut reg, &mut t).unwrap();
+    channel_write(&mut reg, &mut t, wa, b"", &[]).unwrap();
+    let mut pairs = Vec::new();
+    for n in [4u64, 32, 200] {
+        let h0 = held();
+        let first = pairs.len();
+        for _ in 0..n {
+            pairs.push(channel_create(&mut reg, &mut t).unwrap());
+        }
+        let heap = held() - h0;
+        let paid = (n * 2 * (CHANNEL_RECORD_BYTES + OBJECT_BYTES)) as i64;
+        println!(
+            "{n} empty pairs: heap {heap}, charged {paid} ({} a pair)",
+            heap / n as i64
+        );
+        // (beside the bodies and the maps' boxes, the heap holds what the registry's vector and the handle table's entries are: not a record's, `OBJECT_BYTES`)
+        assert!(
+            heap <= paid + (n * 2 * 256) as i64,
+            "{n} empty channel pairs hold {heap} heap bytes and are charged {paid} (CHANNEL_RECORD_BYTES {CHANNEL_RECORD_BYTES})"
+        );
+        // the first message of each end makes its floor
+        let h1 = held();
+        for &(a, b) in &pairs[first..] {
+            channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+            channel_write(&mut reg, &mut t, b, b"", &[]).unwrap();
+        }
+        let floors = held() - h1;
+        let paid = (n * 2 * CHANNEL_FLOOR_BYTES) as i64;
+        println!(
+            "{n} pairs' first messages: heap {floors}, charged {paid} ({} a pair)",
+            floors / n as i64
+        );
+        assert!(
+            floors <= paid,
+            "{n} channel pairs' floors hold {floors} heap bytes and are charged {paid} (CHANNEL_FLOOR_BYTES {CHANNEL_FLOOR_BYTES})"
+        );
+    }
+    // messages queued on one end, beyond the first room: each is charged MSG_OVERHEAD (and nothing else, being empty)
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    kcore::ipc::channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
+    // (the end's floor is made by its first message, charged above)
+    channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+    for n in [50u64, 1000, 5000] {
+        let h0 = held();
+        for _ in 0..n {
+            channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+        }
+        let heap = held() - h0;
+        let paid = (n * MSG_OVERHEAD as u64) as i64;
+        println!(
+            "{n} messages: heap {heap}, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} queued messages hold {heap} heap bytes and are charged {paid} (MSG_OVERHEAD {MSG_OVERHEAD})"
+        );
+    }
+}
+
+/// KLIM6 (review M1): a queue drained by one-section reads (`hot::read_once` and `done`: the hot path, which takes the end's lock but never frees a spare chunk
+/// at its end) gives its room back, so a drained end holds no more than a fresh one beside a bounded rest, not what its longest queue needed.
+#[test]
+fn a_queue_drained_by_hot_reads_gives_its_room_back() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{channel_create, channel_set_capacity, hot, KOwned};
+    use kcore::observe::{Answer, View};
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = KOwned::new();
+    let mut reg = own.cx();
+    reg.set_caps(1 << 20, 1 << 30);
+    let mut jobs = kcore::job::Jobs::new();
+    let mut t = HandleTable::new(1 << 16);
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
+    // (warm: the lists and the first chunks are made before the count)
+    for _ in 0..4 {
+        kcore::ipc::channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+    }
+    let mut ans = Answer::new();
+    let drain = |own: &mut KOwned,
+                 t: &mut HandleTable,
+                 jobs: &mut kcore::job::Jobs,
+                 ans: &mut Answer,
+                 n: u64| {
+        for _ in 0..n {
+            ans.fit(own.reg.shared()).unwrap();
+            let mut v = View::new(own.reg.shared(), &own.reg.timers, ans);
+            let at = hot::once_end(&v, t, b).unwrap();
+            let ask = hot::OnceAsk {
+                txid: None,
+                max: (16, 4),
+                calls_only: false,
+            };
+            let mut read = hot::OnceRead::new();
+            hot::read_once(&mut v, Some(&mut *t), at, &ask, jobs, &mut read).unwrap();
+            read.done(&mut v, Some(&mut *t), jobs);
+        }
+    };
+    // everything the first queue held is read back by the hot path
+    let h0 = held();
+    for _ in 0..5000 {
+        let mut r = own.cx();
+        kcore::ipc::channel_write(&mut r, &mut t, a, b"", &[]).unwrap();
+    }
+    let peak = held() - h0;
+    drain(&mut own, &mut t, &mut jobs, &mut ans, 5004);
+    let after = held() - h0;
+    println!("peak {peak}, after the drain {after}");
+    assert!(
+        // (what is left is the lists of chunks' room: `trim` allocates, so it is the next full-path write's, `fit_maps`; the chunks themselves are all back)
+        after < peak / 10,
+        "a drained queue holds {after} heap bytes of the {peak} it needed"
+    );
 }

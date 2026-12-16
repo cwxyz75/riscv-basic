@@ -188,7 +188,10 @@ pub(crate) fn teardown(pid: u64) -> i32 {
         // does the teardown.
         return i32::MIN;
     };
-    dying::note(pid, dying::Stage::Taken);
+    // (KLIM8: the process holds its address-space cell until `teardown_memory` gives it back, so the cell's index is its slot in the tables of the
+    // processes on their way out)
+    let index = process.aspace.index();
+    dying::note(index, pid, dying::Stage::Taken);
     // A process that vanished without a recorded code is not mistaken for `exit(-1)`.
     let code = process.exit_code().or(process.killed()).unwrap_or(i32::MIN);
     let (obj, job) = (process.obj(), process.job);
@@ -197,11 +200,10 @@ pub(crate) fn teardown(pid: u64) -> i32 {
     // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are quarantined now, before its memory goes: the cleanup begins each
     // destruction (step 1: the device is blocked at once, its mappings' holds keep the VMOs' pages); the device worker ends it (ODV1)
     crate::chaos::point(crate::chaos::Point::Teardown);
-    dying::note(pid, dying::Stage::Iommu);
+    dying::note(index, pid, dying::Stage::Iommu);
     super::wake::pay_dying();
-    dying::note(pid, dying::Stage::Memory);
-    teardown_memory(pid, process);
-    dying::done(pid);
+    dying::note(index, pid, dying::Stage::Memory);
+    teardown_memory(pid, process); // (ends the record of the process, `dying::done`, before the cell goes back)
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
@@ -228,6 +230,10 @@ fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::J
             }
         });
     });
+    // (KLIM1: the release of the process's use of its job may have freed the job's record, whose slot waits for the collector's unlink: no payment follows here)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
     teardown_settled();
 }
 
@@ -259,7 +265,11 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
 /// The timers on a CPU clock whose subject has ended fire (OF2); a frame of its own, for the batch they are collected in (KT13).
 #[inline(never)]
 fn cpu_subject_gone(objs: &mut kcore::ipc::Kobjs, subject: kcore::timer::Subject) {
-    ipc::cpu_subject_gone(objs, subject);
+    // (a subject can have as many timers as its job's memory pays for: a preemption point between the batches of 16, KW1)
+    ipc::cpu_subject_gone_with(objs, subject, &mut || {
+        crate::irq::window();
+        true
+    });
 }
 
 /// The set of the live threads of a process that left the table, moved out from under its `PROC` (a frame of its own: KT13).
@@ -363,7 +373,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
                 futex_index = a.futex_index_if_any().cloned();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
-            crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
+            crate::ledger::dying_begin(p.aspace.index(), pid, p.aspace.root(), (charge, regions));
             if p.threads_alive() != 0 {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
@@ -532,7 +542,7 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     {
         let ran = process.aspace.ran_on().after_change();
-        teardown_mappings(pid, aspace, &ran, &asids);
+        teardown_mappings(process.aspace.index(), aspace, &ran, &asids);
     }
     // (OMM4: a big VMO's pages go back in batches on the memory worker, whose `DRAIN_WORK` each release's section end queued: the teardown does not drain on
     // its own path, so its pages come back when the worker has drained them, as a close's do)
@@ -542,7 +552,13 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     }
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
-    teardown_credits(pid, &process);
+    teardown_credits(&process);
+    give_back_cell(process);
+}
+
+/// The end of `teardown_memory`: the process's cell goes back to the pool. A frame of its own (KT13).
+#[inline(never)]
+fn give_back_cell(process: kcore::fbox::FBox<Process>) {
     // (the cell is taken by a reference of its own, and the record is dropped in its box: `into_inner` would copy the whole record onto this
     // stack, KT13; once the box is gone the pool's cell has this one holder again)
     let cell = alloc::sync::Arc::clone(&process.aspace);
@@ -550,6 +566,8 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // (OSP3: the cells the process's table published are taken out of the pooled cell and retired through the epoch, so that the next process to use the
     // cell starts with none: a reader that began before this has finished with them before they are freed)
     cell.reset_handle_dir();
+    // (KLIM8: the process's record ends before its cell is back in the pool, so the next holder finds the slot free)
+    dying::done(cell.index());
     super::shared().as_pool.give(cell);
 }
 
@@ -619,7 +637,7 @@ fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
 /// `teardown_memory`, part 1.
 #[inline(never)]
 fn teardown_mappings(
-    pid: u64,
+    index: usize,
     mut aspace: kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
@@ -636,7 +654,7 @@ fn teardown_mappings(
         }
         irq::window();
     }
-    crate::ledger::dying_tables_freeing(pid);
+    crate::ledger::dying_tables_freeing(index);
     loop {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
@@ -650,7 +668,7 @@ fn teardown_mappings(
     {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        teardown_finish(pid, aspace, ran, asids);
+        teardown_finish(index, aspace, ran, asids);
         irq::restore(was);
     }
 }
@@ -693,7 +711,7 @@ fn teardown_tables_chunk(
 /// The root and what is left of a dying space (interrupts off), with the flush of each ASID whole. A frame of its own (KT13).
 #[inline(never)]
 fn teardown_finish(
-    pid: u64,
+    index: usize,
     mut aspace: kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
@@ -702,7 +720,7 @@ fn teardown_finish(
     let mut batch = aspace.take_batch();
     batch.note_tables();
     aspace.finish_destroy_user(f_g.mm());
-    crate::ledger::dying_tables_freed(pid); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
+    crate::ledger::dying_tables_freed(index); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
     crate::smp::flush_gone_space(ran, asids, &batch);
 }
 
@@ -767,13 +785,15 @@ fn teardown_vmo_release(id: u64) {
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
-fn teardown_credits(pid: u64, process: &Process) {
+fn teardown_credits(process: &Process) {
+    // (the process holds its cell: its index is its slot in the dying tables)
+    let index = process.aspace.index();
     // (the table's charge is read before the ledger's gate is taken: `HT` comes first)
     let table_charge = process.handles.with_table(|t| t.charged());
     let mut j_g = kmem::jobs();
     let k = j_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
-    let (tables, regions) = crate::ledger::dying_charge(pid);
+    let (tables, regions) = crate::ledger::dying_charge(index);
     k.jobs.credit_frames(process.job, tables);
     // (the records of the regions it still had: T297)
     k.jobs.credit(
@@ -790,39 +810,115 @@ fn teardown_credits(pid: u64, process: &Process) {
     );
     // (the process itself is credited in `teardown_end`, with the sync of its job's signals and the release of its use of the job, in one section:
     // a process count of 0 then means every job record a process held is let go too)
-    crate::ledger::dying_end(pid); // (in this section, inside the ledger's gate: the audit reads with the gate shut)
+    crate::ledger::dying_end(index); // (in this section, inside the ledger's gate: the audit reads with the gate shut)
 }
 
-/// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
-/// kernel stack, so the stack it stood on in user mode is nobody's; the shootdown comes before the frames can be reused.
-/// The stack goes by its VMO (T306): every region of the stack's VMO in its range, so a stack its program protected in part (a guard page at its
-/// foot, say, which splits the region) is freed whole, not only the region that starts at its base.
-pub(super) fn free_spawn_stack(p: &Process, tid: Tid) {
-    let Some(st) = p.lock().stacks.remove(&tid) else {
+/// Unmap and free the stack `thread_spawn` gave thread `tid` of process `pid`, if it has one, in bounded steps (KLIM4 follow-up): the stack's regions are
+/// marked dying, their mappings go a batch at a time (`UNMAP_STEP_PTES` entries), then their page tables a slice at a time (`ksys::TABLE_CHUNK_PAGES` pages,
+/// 64 tables), each step a section of its own with the switch point between, and the stack's VMO last. **The total work is the stack's own size**: at most
+/// the job's pages and the arena's 32 GiB, `len / TABLE_CHUNK_PAGES` table slices (256 for the whole arena) and as many mapping steps as it has mappings
+/// divided by the step. It runs before the thread leaves its process's set (`leave`): while the thread is counted its process cannot be torn down, so no
+/// step can find the space gone, and a kill meanwhile changes nothing of it (the whole-process exit leaves the stacks to the teardown, which runs after this thread
+/// has left and finds this one already gone from the record). The thread is in the kernel, on its kernel stack, so the stack it stood on in user mode is nobody's; the shootdown
+/// of each step comes before its frames can be reused. The stack goes by its range, which holds nothing but the stack's own regions while the arena is the kernel's (OD157 (1)) (T306): a stack its program protected in part (a guard page at its foot,
+/// say, which splits the region) is freed whole, not only the region that starts at its base. A frame of its own (KT13: inlined into `leave`, it made `leave`'s frame 176 bytes larger, and
+/// the teardown's chain runs under `leave`).
+#[inline(never)]
+fn free_spawn_stack(pid: u64, tid: Tid) {
+    // (the stack stays in the process's record until its last step: a `thread_spawn` that looks for a gap meanwhile still sees its guards, and no stack lands
+    // in the part that is dying)
+    let Some(Some((st, job))) =
+        with_process(pid, |p| p.lock().stacks.get(&tid).map(|st| (*st, p.job)))
+    else {
         return;
     };
-    let mut held = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
-    let (cell, space) = held.parts();
-    let mut mem = crate::vmofam::Session::call();
-    space.unmap_vmo_regions_in(
-        &mut mem,
-        st.vmo,
-        st.region,
-        st.region.saturating_add(st.len),
-    );
-    let job = p.job;
-    let (jobs, mm) = mem.jobs_mm();
-    // other harts that ran the space may cache translations of the stack: they go before the frames can be reused (OD158 (1), T312: by the ASIDs the space
-    // ran under and the pages that went; a table released makes it a flush of each ASID whole, made before the frame operation of the release ends)
-    let freed = space.release_tables_flushed(mm, jobs, job, (st.region, st.len / 4096), |a| {
-        crate::smp::flush_space(cell, &a.take_batch(), true);
-    });
-    if freed == 0 {
-        crate::smp::flush_space(cell, &space.take_batch(), true);
+    let end = st.region.saturating_add(st.len);
+    stack_begin(pid, (st.region, end));
+    while !stack_unmap_step(pid, (st.region, end)) {
+        irq::window(); // (a preemption point: no lock, no epoch section is held between steps)
     }
-    let f = mem.fam(st.vmo);
-    let _ = f.vmos.release(f.mm, f.jobs, st.vmo);
-    drop(mem); // (the memory locks go before the space's: the order they were taken in, reversed)
+    let mut at = st.region;
+    let mut freed = 0u64;
+    while at < end {
+        let take = (end.saturating_sub(at) / 4096).min(ksys::TABLE_CHUNK_PAGES);
+        freed = freed.saturating_add(stack_tables_step(pid, job, (at, take)));
+        at = at.saturating_add(take.saturating_mul(4096));
+        irq::window();
+    }
+    stack_vmo_release(pid, (tid, st.vmo), freed);
+}
+
+/// `free_spawn_stack`'s first step: the stack's regions marked dying, so that a fault in them is an exception and no sibling maps over them. A frame of its
+/// own (KT13).
+#[inline(never)]
+fn stack_begin(pid: u64, (start, end): (u64, u64)) {
+    let _ = with_process(pid, |p| {
+        let mut held = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
+        let (_, space) = held.parts();
+        let mut mem = crate::vmofam::Session::call();
+        // (the stack's own range, whole regions: no split and no record to charge; a range that goes wrong is left to the process's teardown)
+        let r = space.unmap_begin_in(&mut mem, start, end.saturating_sub(start));
+        debug_assert!(r.is_ok(), "a stack's own range is always whole regions");
+    });
+}
+
+/// One step of the unmap of the stack's mappings: whether none is left. The harts that ran the space drop their translations before the references the
+/// step gives back (a VMO's last frees its frames: TLB2). A frame of its own (KT13).
+#[inline(never)]
+fn stack_unmap_step(pid: u64, (start, end): (u64, u64)) -> bool {
+    with_process(pid, |p| {
+        let mut held = klock::aslock::AsCell::hold(&p.aspace);
+        let (cell, space) = held.parts();
+        let mut mem = crate::vmofam::Session::call();
+        let mut gone = kcore::aspace::Gone::new();
+        let (done, _) = space.unmap_step_in(
+            &mut mem,
+            start,
+            end,
+            ksys::UNMAP_STEP_PTES,
+            ksys::UNMAP_STEP_PTES.saturating_mul(kcore::aspace::SCAN_PER_PTE),
+            &mut gone,
+        );
+        crate::smp::flush_space(cell, &space.take_batch(), true);
+        gone.release(&mut mem);
+        if done {
+            space.settle_regions(mem.ledger());
+        }
+        done
+    })
+    .unwrap_or(true)
+}
+
+/// One slice of the stack's page tables: `pages` pages from `at` freed and credited (the tables no region needs), the translations through them flushed
+/// inside the frame operation (OD158 (1), T312, TLB2). Returns how many tables went. A frame of its own (KT13).
+#[inline(never)]
+fn stack_tables_step(pid: u64, job: kcore::job::JobId, (at, pages): (u64, u64)) -> u64 {
+    with_process(pid, |p| {
+        let mut held = klock::aslock::AsCell::hold(&p.aspace);
+        let (cell, space) = held.parts();
+        let mut mem = crate::vmofam::Session::call();
+        let (jobs, mm) = mem.jobs_mm();
+        space.release_tables_flushed(mm, jobs, job, (at, pages), |a| {
+            crate::smp::flush_space(cell, &a.take_batch(), true);
+        })
+    })
+    .unwrap_or(0)
+}
+
+/// The end of `free_spawn_stack`: the thread's own reference on the stack's VMO goes, and a flush of what no table slice flushed. A frame of its own (KT13).
+#[inline(never)]
+fn stack_vmo_release(pid: u64, (tid, vmo): (Tid, u64), freed: u64) {
+    let _ = with_process(pid, |p| {
+        let _ = p.lock().stacks.remove(&tid);
+        let mut held = klock::aslock::AsCell::hold(&p.aspace);
+        let (cell, space) = held.parts();
+        let mut mem = crate::vmofam::Session::call();
+        if freed == 0 {
+            crate::smp::flush_space(cell, &space.take_batch(), true);
+        }
+        let f = mem.fam(vmo);
+        let _ = f.vmos.release(f.mm, f.jobs, vmo);
+    });
 }
 
 pub(super) fn exit_process(code: i32) -> ! {
@@ -844,7 +940,21 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     // (T335 slice E, OD285: a thread that ends, killed or not, syncs the copies it logged on its way out, so that no other space keeps a translation
     // of what it replaced: nobody else can take its entries. COW1's second clause)
     super::calls::cow_sync();
+    // (a thread's own stack goes first, in steps with a switch point between, while the thread is still one of its process's: the record below runs in an epoch
+    // read section, where none may come; a whole-process exit leaves the stacks to the teardown)
+    if !whole {
+        if let Some(pid) = own_pid() {
+            free_spawn_stack(pid, thread::current());
+        }
+    }
     let me = super::call::with_section(|s| leave_record(s, code, whole));
+    if me.is_some() {
+        // (the rest of this thread's CPU timers, past the first batch of `leave_record`, with a preemption point between batches: KW1)
+        let tid = thread::current();
+        super::call::with_section(|s| {
+            cpu_subject_gone(&mut s.objs(), kcore::timer::Subject::Thread(tid))
+        });
+    }
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {
             // (the siblings first: this leave is now the only one that will wake them; the mark is set before the wakes, which go 16 at a time with a
@@ -919,14 +1029,14 @@ fn account_leave(
     let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
     let objs = &mut s.objs();
     ipc::thread_cpu_final(objs, tobj, p.obj(), cpu);
-    cpu_subject_gone(objs, kcore::timer::Subject::Thread(tid)); // (OF2: see `teardown_take`)
+    // (OF2: see `teardown_take`; one batch only: this is inside the epoch pin of `leave_record`, where no switch point may come, and the rest are fired by
+    // the thread's exit once the pin is released)
+    ipc::cpu_subject_gone_with(objs, kcore::timer::Subject::Thread(tid), &mut || false);
     shared.clocks.thread_ended(p.clock);
     credit_thread(&mut kmem::lazy_jobs(), p.job);
     if whole {
         // (a whole-process exit leaves the stacks to the teardown)
         set_exit_code(p, code);
-    } else {
-        free_spawn_stack(p, tid);
     }
     Some((p.detached, first, code))
 }
@@ -950,7 +1060,7 @@ fn mark_whole_exit(p: &ksys::Process, pid: u64, code: i32) {
         || {
             // (the mark is the cell's word, the first code wins: before the bump)
             cell.set_killed(code);
-            dying::note(pid, dying::Stage::Ending);
+            dying::note(p.aspace.index(), pid, dying::Stage::Ending);
         },
     );
 }

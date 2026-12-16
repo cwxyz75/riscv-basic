@@ -18,6 +18,11 @@ use ksys::{proc_call, Machine, PCtx, Process, Reply, SchedReading};
 mod common;
 use common::FakeMem;
 
+/// The test machine's figures (KLIM9): RAM, the commit limit and the room under it, in pages.
+const MACHINE_RAM: u64 = 1 << 20;
+const MACHINE_COMMIT: u64 = 1 << 19;
+const MACHINE_ROOM: u64 = 1 << 18;
+
 /// The calling thread's id in these tests.
 const ME: Tid = 77;
 
@@ -80,7 +85,16 @@ impl Machine for Sched {
     fn harts_online(&self) -> u64 {
         3
     }
-    fn job_cpu_ns(&self, job: JobId) -> u64 {
+    fn ram_pages(&self) -> u64 {
+        MACHINE_RAM
+    }
+    fn commit_limit(&self) -> u64 {
+        MACHINE_COMMIT
+    }
+    fn commit_room(&self) -> u64 {
+        MACHINE_ROOM
+    }
+    fn job_subtree_cpu_ns(&self, job: JobId) -> u64 {
         u64::from(job.index()) * 1_000_000 + 1
     }
     fn job_rt_used(&self, job: JobId) -> u64 {
@@ -338,12 +352,13 @@ fn objects(w: &mut W) -> Objects {
 }
 
 /// The topic each object answers besides HANDLE_BASIC, with the size of its record.
-fn table(o: &Objects) -> [(u64, u64, usize); 4] {
+fn table(o: &Objects) -> [(u64, u64, usize); 5] {
     [
         (o.vmo, info::VMO, VmoInfo::BYTES),
         (o.process, info::PROCESS, ProcessInfo::BYTES),
         (o.thread, info::THREAD, ThreadInfo::BYTES),
         (o.job, info::JOB, JobInfo::BYTES),
+        (o.channel, info::CHANNEL, abi::info::ChannelInfo::BYTES),
     ]
 }
 
@@ -798,8 +813,8 @@ fn the_job_topic_is_every_reading_of_the_job_in_one_record() {
     assert_eq!(r.rt_used, u64::from(child.index()) * 7);
     assert_eq!(
         r.cpu_ns,
-        u64::from(child.index()) * 1_000_000 + 1 + u64::from(grandchild.index()) * 1_000_000 + 1,
-        "the job and the jobs below it"
+        u64::from(child.index()) * 1_000_000 + 1,
+        "the machine's reading of the job's subtree (KLIM12: one load; the charging table adds the jobs below)"
     );
     assert_eq!(r.regions_limit, 50);
     assert_eq!((r.io_pages_used, r.io_pages_limit), (2, 6));
@@ -823,6 +838,91 @@ fn the_job_topic_is_every_reading_of_the_job_in_one_record() {
     let root = w.job_handle(JobId::ROOT);
     let r = JobInfo::from_bytes(&w.record(root, info::JOB));
     assert_eq!(r.regions_limit, abi::limits::MAX_REGIONS as u64);
+}
+
+/// KLIM9: the page limit in force, the room under it and the depth follow the chain of ancestors, and no limit anywhere reads the machine's.
+#[test]
+fn the_job_topic_reads_the_page_limit_in_force_the_room_and_the_depth() {
+    let mut w = world();
+    let mut limits = Limits::UNLIMITED;
+    limits.pages = 1000;
+    let a = w.jobs.create(JobId::ROOT, limits).unwrap();
+    let b = w.jobs.create(a, Limits::UNLIMITED).unwrap();
+    w.jobs.charge(b, Resource::Pages, 12).unwrap();
+    let read = |w: &mut W, id: JobId| {
+        let h = w.job_handle(id);
+        JobInfo::from_bytes(&w.record(h, info::JOB))
+    };
+    let r = read(&mut w, b);
+    assert_eq!(r.pages_limit, u64::MAX, "B has no limit of its own");
+    assert_eq!(r.pages_in_force, 1000, "A's");
+    assert_eq!(r.pages_room, 1000 - w.jobs.usage(a).unwrap().pages);
+    assert_eq!(r.pages_room, 988);
+    let r = read(&mut w, a);
+    assert_eq!((r.pages_in_force, r.pages_room), (1000, 988));
+    // no limit on the chain: the machine's commit limit and room
+    let r = read(&mut w, JobId::ROOT);
+    assert_eq!(
+        (r.pages_in_force, r.pages_room),
+        (MACHINE_COMMIT, MACHINE_ROOM)
+    );
+    // a limit above the machine's is the machine's
+    let mut big = Limits::UNLIMITED;
+    big.pages = MACHINE_COMMIT * 2;
+    let c = w.jobs.create(JobId::ROOT, big).unwrap();
+    let r = read(&mut w, c);
+    assert_eq!(
+        (r.pages_in_force, r.pages_room),
+        (MACHINE_COMMIT, MACHINE_ROOM)
+    );
+    // the depth: the root is 1
+    let depths: Vec<u64> = [JobId::ROOT, a, b]
+        .into_iter()
+        .map(|id| read(&mut w, id).depth)
+        .collect();
+    assert_eq!(depths, [1, 2, 3]);
+    // a limit set lower down and used up: the room is the smallest along the chain
+    let mut tight = Limits::UNLIMITED;
+    tight.pages = 5;
+    let d = w.jobs.create(b, tight).unwrap();
+    w.jobs.charge(d, Resource::Pages, 5).unwrap();
+    let r = read(&mut w, d);
+    assert_eq!((r.pages_in_force, r.pages_room, r.depth), (5, 0, 4));
+}
+
+/// KLIM9: the MACHINE topic is handle 0 only, needs no right, and reads the machine's four figures.
+#[test]
+fn the_machine_topic_is_handle_zero_and_the_machines_four_figures() {
+    let mut w = world();
+    let r = abi::info::MachineInfo::from_bytes(&w.record(0, info::MACHINE));
+    assert_eq!(
+        r,
+        abi::info::MachineInfo {
+            ram_pages: MACHINE_RAM,
+            commit_limit: MACHINE_COMMIT,
+            commit_room: MACHINE_ROOM,
+            harts_online: 3,
+        }
+    );
+    assert_eq!(
+        w.record(0, info::MACHINE).len(),
+        abi::info::MachineInfo::BYTES
+    );
+    // any other handle is INVALID_ARGS, whatever it names (or does not)
+    let o = objects(&mut w);
+    for h in [o.vmo, o.process, o.thread, o.job, o.channel, o.event, 0x999] {
+        assert_eq!(
+            w.info(h, info::MACHINE, 4096).unwrap_err(),
+            Status::InvalidArgs,
+            "handle {h}"
+        );
+    }
+    // a handle with no right at all still reads topics of the others as before (the MACHINE check is on the handle, not its rights)
+    let bare = w.narrowed(o.job, Rights::NONE);
+    assert_eq!(
+        w.info(bare, info::MACHINE, 4096).unwrap_err(),
+        Status::InvalidArgs
+    );
 }
 
 /// J1: reading charges nothing, and a reading settles the credits owed first (the objects closed before it are not counted).
@@ -1186,4 +1286,40 @@ fn naming_changes_no_other_record_and_charges_nothing() {
         used,
         "a name is in the record: nothing is charged"
     );
+}
+
+/// KLIM6: the CHANNEL topic reads the end's inbound queue: nothing queued and the default capacity to begin with, the capacity as `channel_set_capacity` set it
+/// (what `getsockopt(SO_RCVBUF)` reads), the cost and the messages after a write to the peer. It needs INSPECT, and only a channel end answers it.
+#[test]
+fn the_channel_topic_reads_the_queue_and_the_capacity() {
+    let mut w = world();
+    let o = objects(&mut w);
+    let r = abi::info::ChannelInfo::from_bytes(&w.record(o.channel, info::CHANNEL));
+    assert_eq!(
+        r,
+        abi::info::ChannelInfo {
+            queued_cost: 0,
+            queued_messages: 0,
+            capacity: abi::limits::CHANNEL_CAPACITY_DEFAULT as u64,
+        }
+    );
+    {
+        let p = w.procs.get(&1).unwrap();
+        ipc::channel_set_capacity(
+            &mut w.objs.cx(),
+            p.handles.held_ref(),
+            abi::Handle(o.channel),
+            1 << 20,
+        )
+        .unwrap();
+    }
+    let r = abi::info::ChannelInfo::from_bytes(&w.record(o.channel, info::CHANNEL));
+    assert_eq!(r.capacity, 1 << 20);
+    for h in [o.vmo, o.process, o.thread, o.job, o.event] {
+        assert_eq!(
+            w.info(h, info::CHANNEL, 4096).unwrap_err(),
+            Status::WrongType,
+            "handle {h}"
+        );
+    }
 }
