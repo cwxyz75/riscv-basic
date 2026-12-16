@@ -3562,7 +3562,7 @@ impl Vmos {
     }
 
     /// A swap area takes VMO `id` as its window (T324): a reference on it, and it may not be shrunk while any area holds it. `false` when the VMO is gone.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most `AREAS_MAX` areas hold one VMO
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most `AREAS_MAX` (32) areas hold one VMO, and the count is a `u32`
     pub fn hold_swap_window(&mut self, id: u64) -> bool {
         if self.retain(id).is_err() {
             return false;

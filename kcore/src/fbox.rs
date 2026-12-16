@@ -61,6 +61,11 @@ impl<T> FBox<T> {
     pub fn into_box(self) -> Box<[T; 1]> {
         self.0
     }
+
+    /// The box as `into_box` gave it (KLIM7: the swap store takes a map back from the pointer it kept).
+    pub fn from_box(b: Box<[T; 1]>) -> FBox<T> {
+        FBox(b)
+    }
 }
 
 /// The room for one `FBox<T>` (`FBox::room`): an empty vector with room for exactly one element.

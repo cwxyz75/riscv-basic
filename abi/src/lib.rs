@@ -1523,10 +1523,12 @@ pub mod swap {
     pub const READ: u64 = 2;
     /// The most pages a window holds (and the most requests in flight on an area).
     pub const WINDOW_MAX: u64 = 64;
-    /// The most slots an area offers.
-    pub const SLOTS_MAX: u64 = 1 << 22;
-    /// The most areas at once.
-    pub const AREAS_MAX: u64 = 8;
+    /// The most slots an area offers: 2^34, 64 TiB of 4 KiB pages (a slot's local number is below 2^40; the area's state word counts up to 2^35 uses). The
+    /// area's map is charged to the job that attaches it as kernel bytes (about `slots / 8` bytes and a 64th more for its summary), so a quota bounds what a
+    /// caller can ask for in practice (KLIM7, OD407 (7)).
+    pub const SLOTS_MAX: u64 = 1 << 34;
+    /// The most areas at once (Linux's `MAX_SWAPFILES`).
+    pub const AREAS_MAX: u64 = 32;
 }
 
 pub mod pager {

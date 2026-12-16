@@ -1210,69 +1210,71 @@ impl kcore::commit::Harts for KernelHarts {
     }
 }
 
-/// The swap areas' bitmaps (`kcore::swapmap::SwapStore`): a block of words on the heap for each place, its address and length kept in
-/// atomics. `kcore::swapmap` makes a place's block at an attach (serialised with deaths by the swap table, `ksys::UserState::swap`), reads it only while it
-/// holds a use of the area there, and frees it only from the holder of the area's last use, so a block is never freed while it is read.
+/// The swap areas' maps (`kcore::swapmap::SwapStore`): for each place the box of its map (`kcore::swapmap::Blocks`, made outside the ledger's gate by
+/// `swap_prepare` and charged to the job that attaches the area), its address kept in an atomic. `kcore::swapmap` puts a place's box at an attach (the place is
+/// the attach's by a compare-and-swap of its state word), reads it only while it holds a use of the area there, and takes it out only for the reaper, after the
+/// area's last use is gone, so a box is never freed while it is read.
 struct KernelStore {
-    blocks: [core::sync::atomic::AtomicPtr<AtomicU64>; kcore::swapmap::SWAP_AREAS_MAX],
-    lens: [AtomicUsize; kcore::swapmap::SWAP_AREAS_MAX],
+    maps: [core::sync::atomic::AtomicPtr<kcore::swapmap::Blocks>; kcore::swapmap::SWAP_AREAS_MAX],
 }
 
 impl KernelStore {
     const fn new() -> KernelStore {
         KernelStore {
-            blocks: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
+            maps: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
                 kcore::swapmap::SWAP_AREAS_MAX],
-            lens: [const { AtomicUsize::new(0) }; kcore::swapmap::SWAP_AREAS_MAX],
         }
     }
 }
 
 impl kcore::swapmap::SwapStore for KernelStore {
-    fn make(&self, i: usize, words: usize) -> bool {
-        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
-            return false;
+    fn put(
+        &self,
+        i: usize,
+        map: kcore::fbox::FBox<kcore::swapmap::Blocks>,
+    ) -> Result<(), kcore::fbox::FBox<kcore::swapmap::Blocks>> {
+        let Some(slot) = self.maps.get(i) else {
+            return Err(map);
         };
-        let mut v: alloc::vec::Vec<AtomicU64> = alloc::vec::Vec::new();
-        // (an area's map is as large as its slots ask: a refusal is the attach's NO_MEMORY)
-        if v.try_reserve_exact(words).is_err() {
-            return false;
+        let raw = alloc::boxed::Box::into_raw(map.into_box()).cast::<kcore::swapmap::Blocks>();
+        // (the box before the pointer: a reader that sees the pointer sees the map; the swap map publishes the area after both)
+        match slot.compare_exchange(
+            core::ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // SAFETY: `raw` is the box just leaked above, taken back unchanged; the place's box is another's.
+                Err(kcore::fbox::FBox::from_box(unsafe {
+                    alloc::boxed::Box::from_raw(raw.cast::<[kcore::swapmap::Blocks; 1]>())
+                }))
+            }
         }
-        v.extend((0..words).map(|_| AtomicU64::new(0)));
-        let block = alloc::boxed::Box::into_raw(v.into_boxed_slice());
-        // (the length before the pointer: a reader that sees the block sees its length; the swap map publishes the area after both)
-        l.store(words, Ordering::Release);
-        let old = b.swap(block.cast::<AtomicU64>(), Ordering::AcqRel);
-        debug_assert!(old.is_null(), "a swap place made twice");
-        true
     }
 
-    fn words(&self, i: usize) -> &[AtomicU64] {
-        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
-            return &[];
-        };
-        let p = b.load(Ordering::Acquire);
-        if p.is_null() {
-            return &[];
-        }
-        // SAFETY: `p` is the block `make` leaked for place `i`, of `lens[i]` words (stored before the swap map published the area, which the
-        // caller's use of the area was taken from), and the caller holds a use of the area, so `free` has not run and cannot run until the use is
-        // dropped: the words are live for the borrow, and are only reached through `&` (atomics).
-        unsafe { core::slice::from_raw_parts(p, l.load(Ordering::Acquire)) }
+    fn word(&self, i: usize, w: u64) -> Option<&AtomicU64> {
+        let p = self.maps.get(i)?.load(Ordering::Acquire);
+        // SAFETY: `p` is the box `put` leaked for place `i`, and the caller holds a use of the area there, so the reaper has not taken it out (it takes it
+        // only after the area's last use is gone) and cannot until the use is dropped: the map is live for the borrow, and is only reached through `&`
+        // (its words are atomics).
+        unsafe { p.as_ref() }?.get(w)
     }
 
-    fn free(&self, i: usize) {
-        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
-            return;
-        };
-        let p = b.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    fn take(&self, i: usize) -> Option<kcore::fbox::FBox<kcore::swapmap::Blocks>> {
+        let p = self
+            .maps
+            .get(i)?
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if p.is_null() {
-            return;
+            return None;
         }
-        let len = l.swap(0, Ordering::AcqRel);
-        // SAFETY: `p` and `len` are the block `make` leaked as a boxed slice of `len` words; the swap above took it out of the store, and the
-        // caller took the area's last use (or found none at its death), so no reference into it is live.
-        drop(unsafe { alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, len)) });
+        // SAFETY: `p` is the box `put` leaked (a one-element box of the map); the swap above took it out of the store, and the caller took the area's last use (or
+        // found none at its death), so no reference into it is live.
+        Some(kcore::fbox::FBox::from_box(unsafe {
+            alloc::boxed::Box::from_raw(p.cast::<[kcore::swapmap::Blocks; 1]>())
+        }))
     }
 }
 

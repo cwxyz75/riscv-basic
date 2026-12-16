@@ -1695,9 +1695,36 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
 /// sweep afterwards (the pages it already has are candidates now).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn swap_attach_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    // (KLIM7: three steps. The arguments are checked in a section of the caller's handles, in the order of SYSCALLS.md; then the area's map is charged to the
+    // caller's job and made, **outside any section and gate**, with a preemption point between its blocks (it is up to 33,289 of them); then the section is
+    // entered again, the check made again (what it names may have changed meanwhile, and then the call's answer is the one for what is there now) and the area
+    // made with the map)
+    let job = cx.job;
+    let slots = call_section(cx, (true, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        ksys::swap::swap_attach_check(caller, &mut **mem, a).map(|at| at.slots())
+    })
+    .map_err(|e| (e, None, None))?;
+    swap_attach_made(cx, a, job, slots).map_err(|e| (e, None, None))?;
+    crate::vmofam::swap_mark_all_due();
+    Ok((None, None))
+}
+
+/// The map made, then the area made with it (the second and third steps of `swap_attach_call`); a map the attach did not take is dropped.
+#[inline(never)] // (a frame of its own: KT13)
+fn swap_attach_made(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+    job: kcore::job::JobId,
+    slots: u64,
+) -> Result<(), abi::status::Status> {
+    let mut held = Some(super::pagers::swap_attach_map(job, slots)?);
     // (the caller's `HT` held from the handles' lookup to the area's making (OMM3): no thread of the caller closes the scope job's handle or the window's
     // meanwhile, so the job the area is scoped to and the window VMO are the ones the handles named, not a later job in the same slot)
-    call_section(cx, (true, Sp::None), |c| {
+    let r = call_section(cx, (true, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
         } = c;
@@ -1705,11 +1732,11 @@ pub(super) fn swap_attach_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Rep
         let at = ksys::swap::swap_attach_check(caller, &mut **mem, a)?;
         mem.end();
         // (OMM1: the area is made in its pager's body under its `OBJ` (after `HT` in the order))
-        super::pagers::swap_attach_finish(at)
-    })
-    .map_err(|e| (e, None, None))?;
-    crate::vmofam::swap_mark_all_due();
-    Ok((None, None))
+        super::pagers::swap_attach_finish(at, &mut held)
+    });
+    // (a map the attach did not take is dropped here, a few blocks at a time, and its bytes given back)
+    super::pagers::swap_attach_unmade(held);
+    r
 }
 
 /// `swap_done(pager, index, status)` (T324, OD254): the swap pager's answer to a request. The threads it ends the waits of are woken. The handle is looked up with

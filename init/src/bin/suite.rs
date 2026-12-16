@@ -15675,6 +15675,54 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
     })
 }
 
+/// KLIM7 (OD407 (7)): the machine may have 32 swap areas, as Linux has `MAX_SWAPFILES`: 32 pagers attach with small areas, the 33rd is refused (BAD_STATE, as a
+/// pager that is an area already), and once the areas' channels are closed (each takes its area out, and the collector reaps its map) the 33rd attaches.
+fn thirty_two_swap_areas_attach() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let mut areas: Vec<(u64, u64, u64)> = Vec::new();
+    for n in 0..33 {
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let win = vmo(2)?;
+        ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
+        areas.push((r.a1 as u64, r.a2 as u64, win));
+        if n < 32 {
+            ok(
+                sys::swap_attach(swap, r.a1 as u64, win, 2, 4, 0),
+                "swap_attach, one of 32",
+            )?;
+        }
+    }
+    let last = areas[32];
+    ensure_eq!(
+        st(sys::swap_attach(swap, last.0, last.2, 2, 4, 0)),
+        Some(S::BadState),
+        "the 33rd area"
+    );
+    for a in &areas[..32] {
+        sys::handle_close(a.1);
+    }
+    let mut taken = false;
+    for _ in 0..500 {
+        if st(sys::swap_attach(swap, last.0, last.2, 2, 4, 0)) == Some(S::Ok) {
+            taken = true;
+            break;
+        }
+        rt::io::nap(2);
+    }
+    ensure!(
+        taken,
+        "an area's place is free again once its pager is gone"
+    );
+    sys::handle_close(last.1);
+    for a in &areas {
+        sys::handle_close(a.0);
+        sys::handle_close(a.2);
+    }
+    sys::handle_close(swap);
+    Ok(())
+}
+
 /// T324 (OD254): `swap_attach` and `swap_done` check their arguments, in the order SYSCALLS.md lists, and a refused call changes nothing. `swap_attach`: no handle
 /// (BAD_HANDLE), an event for the swap resource (WRONG_TYPE), a swap resource without MANAGE, a window without WRITE (ACCESS_DENIED), a window or slot count out of
 /// its range (INVALID_ARGS), a window whose pages are not committed or a pager that is an area already (BAD_STATE), a pager whose channel is closed (PEER_CLOSED); an
@@ -15711,7 +15759,8 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
         Some(S::AccessDenied),
         "a window without WRITE"
     );
-    for (pages, slots) in [(0, 4), (65, 4), (1, 0), (1, 1 << 23)] {
+    // (KLIM7: an area is up to 2^34 slots, 64 TiB of pages; one slot more is out of range)
+    for (pages, slots) in [(0, 4), (65, 4), (1, 0), (1, (1 << 34) + 1), (1, u64::MAX)] {
         ensure_eq!(
             st(sys::swap_attach(swap, pg, win, pages, slots, 0)),
             Some(S::InvalidArgs),
@@ -15750,9 +15799,11 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
     );
     sys::handle_close(pager_vmo);
     ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
+    // (KLIM7: 2^30 slots, 4 TiB of pages, is an area: the commit limit rises by them, and the area's map, 128 MiB charged to this job's kernel bytes, is made in
+    // blocks of 64 KiB outside the call's sections)
     ok(
-        sys::swap_attach(swap, pg, win, 2, 4, scope),
-        "swap_attach, all right",
+        sys::swap_attach(swap, pg, win, 2, 1 << 30, scope),
+        "swap_attach, all right (2^30 slots)",
     )?;
     ensure_eq!(
         st(sys::swap_attach(swap, pg, win, 2, 4, scope)),
@@ -56027,6 +56078,10 @@ pub fn app_main() -> i32 {
         (
             "swap_attach_and_done_check_their_arguments",
             swap_attach_and_done_check_their_arguments,
+        ),
+        (
+            "thirty_two_swap_areas_attach",
+            thirty_two_swap_areas_attach,
         ),
         (
             "memd_ends_only_a_marked_hog",
