@@ -547,7 +547,7 @@ pub(crate) fn my_process() -> Option<u64> {
 pub(crate) fn pieces_for_fork() -> alloc::vec::Vec<mapcore::Piece> {
     let mut t = MAPS.lock();
     t.keep_shared = true;
-    t.pieces.clone()
+    t.to_vec()
 }
 
 /// In a `fork` child: the handle to its parent's process this table cached is closed (it names the parent), and every anonymous private VMO the
@@ -559,10 +559,14 @@ pub(crate) fn fork_child_fix(remap: &[(u64, u64)]) {
         rt::sys::handle_close(me);
     }
     let mut t = MAPS.lock();
-    for p in t.pieces.iter_mut() {
+    for p in t.iter_mut() {
         if let Some(&(_, new)) = remap.iter().find(|&&(old, _)| old == p.vmo && p.vmo != 0) {
             p.vmo = new;
         }
+    }
+    // (the count of pieces holding each handle follows the rename)
+    for &(old, new) in remap {
+        t.rename(old, new);
     }
     drop(t);
     for &(old, _) in remap {
@@ -1188,26 +1192,14 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
 /// the earlier pieces done.
 fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), c_int> {
     // (a range that is not all mapped is refused before any child is charged: ENOMEM, as for the rest of `mprotect`)
-    let has = |p: &Piece| {
-        p.end() > lo && p.base < hi && p.src != 0 && p.kind == (Kind::File { shared: false })
-    };
-    if maps.pieces.iter().any(has) && !maps.covered(lo, hi) {
+    let has = |p: &Piece| p.src != 0 && p.kind == (Kind::File { shared: false });
+    if maps.next_from(lo, hi, has).is_some() && !maps.covered(lo, hi) {
         return Err(12);
     }
     let mut at = lo;
     loop {
         // (the table changes under the loop: look again from where we are)
-        let Some(p) = maps
-            .pieces
-            .iter()
-            .find(|p| {
-                p.end() > at
-                    && p.base < hi
-                    && p.src != 0
-                    && p.kind == (Kind::File { shared: false })
-            })
-            .copied()
-        else {
+        let Some(p) = maps.next_from(at, hi, has) else {
             return Ok(());
         };
         let (a, b) = (p.base.max(lo), p.end().min(hi));
@@ -1287,49 +1279,44 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
         }
     }
     // access to a guard range: its pages are committed first (a touch of a page that is not ends the program), the pieces split where the
-    // range cuts them so that each knows whether it is committed
+    // range cuts them so that each knows whether it is committed (a piece that is committed is left whole)
     let mut fresh: alloc::vec::Vec<Piece> = alloc::vec::Vec::new();
     if pf != 0 {
-        let mut i = 0;
-        while i < maps.pieces.len() {
-            let p = maps.pieces[i];
-            let (s, e) = (p.base, p.end());
-            if p.committed || e <= lo || s >= hi {
-                i += 1;
-                continue;
+        if !maps.reserve(2) {
+            crate::errno::set(12);
+            return -1;
+        }
+        for edge in [lo, hi] {
+            if maps.piece_at(edge).is_some_and(|p| !p.committed) {
+                maps.split_at(edge);
             }
-            let (a, b) = (s.max(lo), e.min(hi));
-            if !maps.reserve(2) || fresh.try_reserve(1).is_err() {
-                undo_commits(&mut maps.pieces, &fresh);
-                crate::errno::set(12);
-                return -1;
+        }
+        let mut failed: Option<c_int> = None;
+        maps.range_mut(lo, hi, |p| {
+            if p.committed || failed.is_some() {
+                return;
             }
-            let mid = Piece {
-                committed: true,
-                ..p.slice(a, b)
-            };
-            let st = commit(p.vmo, mid.off, mid.len as u64);
+            if fresh.try_reserve(1).is_err() {
+                failed = Some(12);
+                return;
+            }
+            let st = commit(p.vmo, p.off, p.len as u64);
             if st != 0 {
-                undo_commits(&mut maps.pieces, &fresh);
-                crate::errno::set(mem_errno(st));
-                return -1;
+                failed = Some(mem_errno(st));
+                return;
             }
-            fresh.push(mid);
-            maps.pieces.remove(i);
-            if b < e {
-                maps.pieces.insert(i, p.slice(b, e));
-            }
-            maps.pieces.insert(i, mid);
-            if a > s {
-                maps.pieces.insert(i, p.slice(s, a));
-                i += 1;
-            }
-            i += 1;
+            p.committed = true;
+            fresh.push(*p);
+        });
+        if let Some(e) = failed {
+            undo_commits(&mut maps, &fresh);
+            crate::errno::set(e);
+            return -1;
         }
     }
     let r = again(|| rt::sys::process_protect(me, addr as u64, size as u64, pf));
     if r.status != 0 {
-        undo_commits(&mut maps.pieces, &fresh);
+        undo_commits(&mut maps, &fresh);
         // (the range is not all mapped: POSIX says ENOMEM; the other refusals are the kernel's own codes)
         crate::errno::set(if r.status == -4 {
             12
@@ -1343,10 +1330,10 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
 
 /// An `mprotect` that was refused gives back what it committed: those pieces are guard pieces again (the split pieces stay split; each is
 /// still a piece of its VMO).
-fn undo_commits(maps: &mut [Piece], fresh: &[Piece]) {
+fn undo_commits(maps: &mut Table, fresh: &[Piece]) {
     for f in fresh {
         again(|| rt::sys::vmo_decommit(f.vmo, f.off, f.len as u64));
-        if let Some(p) = maps.iter_mut().find(|p| p.base == f.base) {
+        if let Some(p) = maps.get_mut(&f.base) {
             p.committed = false;
         }
     }
@@ -1390,13 +1377,8 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
         // one `Sync` for each connection the shared writable file pieces of the range keep (the table is held across the calls: a `munmap` in
         // another thread could close one meanwhile)
         let mut done: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-        for p in maps.pieces.iter() {
-            if p.end() <= lo
-                || p.base >= hi
-                || p.src == 0
-                || p.kind != (Kind::File { shared: true })
-                || done.contains(&p.src)
-            {
+        for p in maps.iter_touching(lo, hi) {
+            if p.src == 0 || p.kind != (Kind::File { shared: true }) {
                 continue;
             }
             if done.try_reserve(1).is_err() {
@@ -1404,7 +1386,12 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
                 return -1;
             }
             done.push(p.src);
-            if let Err(status) = crate::fd::dir_view(p.src).sync() {
+        }
+        // (each connection once: sorted and deduplicated, not searched for each piece)
+        done.sort_unstable();
+        done.dedup();
+        for &src in &done {
+            if let Err(status) = crate::fd::dir_view(src).sync() {
                 crate::errno::set(crate::fd::errno_of(status));
                 return -1;
             }

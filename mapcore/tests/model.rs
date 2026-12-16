@@ -21,7 +21,7 @@ type Cell = (u64, u64, Kind, u64);
 
 fn expand(t: &Table) -> BTreeMap<usize, Cell> {
     let mut m = BTreeMap::new();
-    for p in &t.pieces {
+    for p in t.iter() {
         assert!(p.len > 0 && p.base % PAGE == 0 && p.len % PAGE == 0);
         for i in 0..p.len / PAGE {
             let at = p.base / PAGE + i;
@@ -82,6 +82,80 @@ fn random_maps_and_cuts_agree_with_a_page_reference() {
                 do_cut(&mut t, &mut want, first * PAGE, (first + n) * PAGE);
             }
             assert_eq!(expand(&t), want, "seed {seed}");
+            t.check();
+            // the maintenance calls the library makes: a split, a walk over the pieces inside a range, a handle renamed
+            match rng.below(3) {
+                0 => {
+                    assert!(t.reserve(2));
+                    let before = t.len();
+                    let at = rng.below(64) as usize * PAGE;
+                    let inside = t.piece_at(at).is_some_and(|p| p.base < at);
+                    assert_eq!(t.split_at(at), inside, "split_at {at:#x}");
+                    assert_eq!(t.len(), before + usize::from(inside));
+                    if inside {
+                        assert_eq!(t.piece_at(at).unwrap().base, at);
+                        assert_eq!(t.piece_at(at - 1).unwrap().end(), at);
+                    }
+                }
+                1 => {
+                    let a = rng.below(60 * PAGE as u64) as usize / PAGE * PAGE;
+                    let b = a + (1 + rng.below(12) as usize) * PAGE;
+                    let all = t.to_vec();
+                    let want_visit: Vec<usize> = all
+                        .iter()
+                        .filter(|p| p.base >= a && p.end() <= b)
+                        .map(|p| p.base)
+                        .collect();
+                    let mut seen = Vec::new();
+                    t.range_mut(a, b, |p| {
+                        seen.push(p.base);
+                        p.committed = !p.committed;
+                    });
+                    assert_eq!(seen, want_visit, "range_mut [{a:#x}, {b:#x})");
+                    for q in t.iter() {
+                        let was = all.iter().find(|x| x.base == q.base).unwrap();
+                        assert_eq!(q.committed, was.committed ^ seen.contains(&q.base));
+                    }
+                    // none touching [a, b) is out of step with `iter_touching`
+                    let touching: Vec<usize> = all
+                        .iter()
+                        .filter(|p| p.base < b && p.end() > a)
+                        .map(|p| p.base)
+                        .collect();
+                    assert_eq!(
+                        t.iter_touching(a, b).map(|p| p.base).collect::<Vec<_>>(),
+                        touching
+                    );
+                    assert_eq!(t.touching(a, b), touching.len());
+                    assert_eq!(
+                        t.next_from(a, b, |p| p.vmo != 0).map(|p| p.base),
+                        all.iter()
+                            .find(|p| p.base < b && p.end() > a && p.vmo != 0)
+                            .map(|p| p.base)
+                    );
+                }
+                _ => {
+                    let found = t.iter().map(|p| p.vmo).find(|v| *v != 0);
+                    if let Some(old) = found {
+                        let new = next_h;
+                        next_h += 1;
+                        for p in t.iter_mut() {
+                            if p.vmo == old {
+                                p.vmo = new;
+                            }
+                        }
+                        t.rename(old, new);
+                        for c in want.values_mut() {
+                            if c.0 == old {
+                                c.0 = new;
+                            }
+                        }
+                        assert!(!t.holds(old) && t.holds(new));
+                    }
+                }
+            }
+            assert_eq!(expand(&t), want, "seed {seed} after maintenance");
+            t.check();
         }
     }
 }
@@ -153,6 +227,7 @@ fn do_cut(t: &mut Table, want: &mut BTreeMap<usize, Cell>, lo: usize, hi: usize)
 #[test]
 fn covered_needs_every_page() {
     let mut t = Table::new();
+    assert!(t.reserve(3));
     let mk = |base, pages: usize| Piece {
         base,
         len: pages * PAGE,
@@ -176,6 +251,7 @@ fn covered_needs_every_page() {
 #[test]
 fn a_cut_in_the_middle_of_an_anonymous_piece_decommits_and_keeps_the_handle() {
     let mut t = Table::new();
+    assert!(t.reserve(2));
     t.insert(Piece {
         base: 0x10000,
         len: 8 * PAGE,
@@ -196,8 +272,8 @@ fn a_cut_in_the_middle_of_an_anonymous_piece_decommits_and_keeps_the_handle() {
             len: 2 * PAGE as u64
         }]
     );
-    assert_eq!(t.pieces.len(), 2);
-    assert_eq!(t.pieces[1].off, 4 * PAGE as u64);
+    assert_eq!(t.len(), 2);
+    assert_eq!(t.to_vec()[1].off, 4 * PAGE as u64);
     // the rest goes: the handle is closed, once
     assert!(t.reserve(2));
     let (mut g, mut r) = t.cut_room(0, usize::MAX / 2).unwrap();
@@ -208,6 +284,7 @@ fn a_cut_in_the_middle_of_an_anonymous_piece_decommits_and_keeps_the_handle() {
 #[test]
 fn a_files_pieces_are_never_decommitted() {
     let mut t = Table::new();
+    assert!(t.reserve(2));
     t.insert(Piece {
         base: 0x10000,
         len: 8 * PAGE,
