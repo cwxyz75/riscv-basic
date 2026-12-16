@@ -6,6 +6,12 @@
 /// Can the server's heap take `bytes` more? Asked **before** anything is changed, so a refusal changes nothing.
 pub trait Room {
     fn room(&mut self, bytes: usize) -> bool;
+
+    /// Can the heap take `count` blocks of `size` bytes at once? What a tree insert allocates is nodes of one size, each cut from a span
+    /// of its class (`heapcore::span_pages`), so the runtime probes the real layouts (D20). The default is the bytes.
+    fn room_blocks(&mut self, size: usize, count: usize) -> bool {
+        self.room(size.saturating_mul(count))
+    }
 }
 
 /// A heap that can always grow (the host tests that do not exercise memory).

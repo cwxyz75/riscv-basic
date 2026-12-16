@@ -222,7 +222,7 @@ struct Asked(usize);
 
 impl Room for Asked {
     fn room(&mut self, bytes: usize) -> bool {
-        self.0 = bytes;
+        self.0 += bytes;
         true
     }
 }
@@ -233,6 +233,7 @@ fn an_admissions_allocation_is_within_what_it_asked_for() {
     let mut t: ConnTable<[u64; 12]> = ConnTable::new();
     let mut room = Asked(0);
     for i in 0..100_000u64 {
+        room.0 = 0;
         let (_, b) = allocated(|| t.insert(&mut acc, &mut room, ROOT, [0; 12]).unwrap());
         assert!(b <= room.0, "insert {i}: {b} allocated, {} asked", room.0);
     }
@@ -243,6 +244,7 @@ fn an_admissions_allocation_is_within_what_it_asked_for() {
     let mut acc = Accounts::new(Limits::NONE);
     let mut room = Asked(0);
     for i in 0..50_000u64 {
+        room.0 = 0;
         let (r, b) = allocated(|| acc.open(&mut room, ROOT, Limits::NONE));
         r.unwrap();
         assert!(b <= room.0, "account {i}: {b} allocated, {} asked", room.0);

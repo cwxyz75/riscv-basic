@@ -39,43 +39,40 @@ const PROBE_PIECES: usize = 32;
 
 impl Room for HeapRoom {
     fn room(&mut self, bytes: usize) -> bool {
+        // (whole pages: a tail of a few hundred bytes would be a block of a class whose span may be several pages)
+        let pieces = bytes.div_ceil(PROBE_PIECE);
+        if pieces > PROBE_PIECES {
+            // a large ask: the held pieces, and the rest in one block
+            let rest = bytes - PROBE_PIECES * PROBE_PIECE;
+            return self.room_blocks(PROBE_PIECE, PROBE_PIECES) && self.room_blocks(rest, 1);
+        }
+        self.room_blocks(PROBE_PIECE, pieces)
+    }
+
+    fn room_blocks(&mut self, size: usize, count: usize) -> bool {
         use alloc::alloc::{alloc, dealloc, Layout};
-        let pieces = (bytes / PROBE_PIECE).min(PROBE_PIECES);
-        let rest = bytes - pieces * PROBE_PIECE;
-        let (Ok(piece), Ok(tail)) = (
-            Layout::from_size_align(PROBE_PIECE, 16),
-            Layout::from_size_align(rest.max(1), 16),
-        ) else {
+        let Ok(layout) = Layout::from_size_align(size.max(1), 16) else {
             return false;
         };
+        let count = count.min(PROBE_PIECES);
         let mut held = [core::ptr::null_mut::<u8>(); PROBE_PIECES];
         let mut got = 0;
-        let mut ok = true;
-        // SAFETY: every layout has a non-zero size; each block is freed with the layout it was allocated with, once, and none is read or
-        // written. (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing.)
+        // SAFETY: the layout has a non-zero size; each block is freed with that layout, once, and none is read or written.
+        // (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing.)
         unsafe {
-            while got < pieces {
-                let p = core::hint::black_box(alloc(piece));
+            while got < count {
+                let p = core::hint::black_box(alloc(layout));
                 if p.is_null() {
-                    ok = false;
                     break;
                 }
                 held[got] = p;
                 got += 1;
             }
-            if ok && rest > 0 {
-                let p = core::hint::black_box(alloc(tail));
-                if p.is_null() {
-                    ok = false;
-                } else {
-                    dealloc(p, tail);
-                }
-            }
             for &p in &held[..got] {
-                dealloc(p, piece);
+                dealloc(p, layout);
             }
         }
-        ok
+        got == count
     }
 }
 
@@ -411,10 +408,7 @@ impl<C> Core<C> {
         if !self.accounts.would_admit_conn(account) {
             return Err(svc::Refuse::Quota);
         }
-        if !HeapRoom.room(svc::split_bytes(
-            self.conns.len(),
-            svc::conn_bytes::<Slot<C>>(),
-        )) {
+        if !svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len()) {
             return Err(svc::Refuse::NoMemory);
         }
         Ok(())

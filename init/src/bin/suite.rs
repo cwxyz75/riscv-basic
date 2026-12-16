@@ -30484,7 +30484,7 @@ fn memfsd_takes_more_than_200_connections_from_one_client() -> Outcome {
     Ok(())
 }
 
-/// QDEF2 (INVARIANTS SV1): `memfsd` in a job that has 128 pages beyond what it started with. A client with no limit of its own opens connections and
+/// QDEF2 (INVARIANTS SV1): `memfsd` in a job that has four chunks of pages beyond what it started with. A client with no limit of its own opens connections and
 /// accounts side by side until a reply is `NO_MEMORY` (not `QUOTA`: no account is full); the server refuses and lives (the requests that
 /// keep nothing are served), and when the client has closed everything it admits as many again.
 fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
@@ -30493,7 +30493,9 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
     let (p, mut root, _bi) = start_memfsd_in(Some(mj))?;
     ensure!(root.stat(b"home").is_ok(), "memfsd is up");
     let (base, _) = job_use(mj, R::Pages)?;
-    let budget = base + 128;
+    // (four chunks of growth: the pages-after-close bound below is under the limit, so it can fail)
+    let growth: u64 = 4 * rt::heap::CHUNK_PAGES as u64;
+    let budget = base + growth;
     // (the kernel bytes of the job are not the limit under test: only its pages)
     ensure_eq!(
         st(sys::job_set_limits(
@@ -30510,7 +30512,7 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
             ]
         )),
         Some(S::Ok),
-        "the job's pages are the baseline and 128 more"
+        "the job's pages are the baseline and four chunks more"
     );
     let fill = |root: &mut Fs| -> Result<(Vec<Fs>, i32), Detail> {
         let mut a = root
@@ -30585,24 +30587,21 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         pages.push((round, used, base));
     }
     println!("a_server_out_of_memory_refuses_and_lives: connections and accounts admitted per round {counts:?}; pages (round, used, baseline) just after each close {pages:?}");
-    // What the heap can pin (D20, `heapcore/tests/model.rs`): after the closes the job holds the one empty chunk the heap keeps and the chunk
-    // that the blocks of the thread's cache pin (a shortage gives both back), so at most two chunks beyond the baseline, and the same after every round
-    // (nothing ratchets). A round can lose to the one before only what that one left pinned, one chunk, out of what it fills (the job's 128 pages and that chunk).
-    let chunk = rt::heap::CHUNK_PAGES as u64;
-    for &(round, used, base) in &pages {
-        ensure!(
-            used <= base + 2 * chunk,
-            "round {round}: pages did not come back: {used} against a baseline of {base} and two chunks"
-        );
+    // The pages after a close are not bounded from outside (D20, `heapcore/tests/model.rs`): the thread's cache pins the span of every block
+    // it holds, in every chunk the round grew, until a shortage gives them back (`reclaim`); retired, it leaves the one spare chunk (the host
+    // test asserts that). What is asserted here is that nothing ratchets: the pages after a close are what they were after the first.
+    for &(round, used, _) in &pages {
         ensure!(
             used <= pages[0].1,
             "round {round}: pages after the close grew: {used} against {} after the first",
             pages[0].1
         );
     }
+    // A round can lose to the one before only what that one left pinned, one chunk, out of what it fills (the job's growth and that chunk).
+    let chunk = rt::heap::CHUNK_PAGES as u64;
     for (round, &n) in counts.iter().enumerate() {
         ensure!(
-            n * (128 + chunk as usize) >= counts[0] * 128,
+            n as u64 * (growth + chunk) >= counts[0] as u64 * growth,
             "round {}: {n} admitted against {} in the first (the most one chunk pinned can cost)",
             round + 1,
             counts[0]

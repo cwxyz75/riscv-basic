@@ -365,14 +365,19 @@ impl Procd {
             a,
             payload,
         })
-        .encode()
+        .try_encode()
         {
-            Ok(b) => {
+            // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
+            None if !payload.is_empty() => {
+                self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+            }
+            None => self.core.close_conn(key),
+            Some(Ok(b)) => {
                 if self.core.send(key, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
-            Err(_) => self.core.close_conn(key),
+            Some(Err(_)) => self.core.close_conn(key),
         }
     }
 

@@ -25,7 +25,7 @@ pub mod waitq;
 pub use accounts::{
     AccountId, Accounts, Limits, Subtree, ACCOUNT_BYTES, DEFAULT_LIMITS, MAX_ACCOUNT_DEPTH, ROOT,
 };
-pub use conns::{conn_bytes, split_bytes, ConnTable, Held};
+pub use conns::{ask_conn, chain_count, conn_bytes, split_bytes, ConnTable, Held};
 pub use cookies::{CookieBegin, CookieTable};
 pub use directory::{Directory, Gone, Lookup, View};
 pub use ids::{Begin, IdTable, Standalone};
