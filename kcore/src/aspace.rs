@@ -6301,7 +6301,10 @@ impl Vmos {
     ) -> Result<(), VmoError> {
         let (end, mut done, paid) = self.commit_plan(mm, jobs, id, first, pages)?;
         for page in first..end {
-            if self.vmo(id).is_some_and(|v| v.committed.contains(page)) {
+            // (a page out on swap is committed, and charged: a stack's batch can hold one, and a commit that asked the pager for it would end the process)
+            if self.vmo(id).is_some_and(|v| {
+                v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
+            }) {
                 continue;
             }
             // (an inherited frame no other node sees is taken over, as a touch does: the hidden node must not keep a frame nobody sees, or a page

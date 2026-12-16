@@ -533,6 +533,8 @@ fn check_relocations<S: Source + ?Sized>(
         if !in_file || addend > span {
             return Err(ElfError::Relocation);
         }
+        // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
+        out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
         out.push(Reloc {
             offset: r_off,
             addend,
@@ -621,6 +623,9 @@ pub fn abi_note_source<S: Source + ?Sized>(src: &S) -> Result<(u32, u32), NoteEr
     let mut r = Reader::new(src);
     let (_, _, phoff, phnum) = parse_header(&mut r).map_err(|_| NoteError::BadElf)?;
     let mut found: Option<(u32, u32)> = None;
+    // (the notes' bytes all together are at most the file's: with a header table of 1,170 entries, each one naming the whole file, the work would be
+    // 1,170 times the image: a segment that overlaps another's notes is malformed)
+    let mut note_bytes = 0u64;
     for i in 0..phnum {
         let at = phoff.saturating_add((i as u64).saturating_mul(PHDR as u64));
         let mut ph = [0u8; PHDR];
@@ -636,6 +641,10 @@ pub fn abi_note_source<S: Source + ?Sized>(src: &S) -> Result<(u32, u32), NoteEr
             let end = offset.checked_add(filesz).ok_or(NoteError::BadSegment)?;
             if end > src.len() {
                 return Err(NoteError::BadSegment);
+            }
+            note_bytes = note_bytes.saturating_add(filesz);
+            if note_bytes > src.len() {
+                return Err(NoteError::Malformed);
             }
             scan_notes(&mut r, (offset, end), &mut found)?;
         }

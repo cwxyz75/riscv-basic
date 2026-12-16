@@ -1187,11 +1187,7 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     if total.status != 0 {
         return 4;
     }
-    let mut head = alloc::vec![0u8; total.a1.min(64 * 1024)];
-    if sys::vmo_read(image_vmo, 0, head.as_mut_ptr(), head.len()).status != 0 {
-        return 4;
-    }
-    let Ok(entries) = proto::bootimg::parse_prefix(&head, total.a1) else {
+    let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
         return 5;
     };
     let Some(e) = entries.iter().find(|e| e.name == b"bin/sessiond") else {

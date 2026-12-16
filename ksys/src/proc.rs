@@ -3429,7 +3429,7 @@ fn clone_grown<M: PhysMem, X: Machine>(
     })();
     if rest.is_err() {
         // (nothing of the call is left: the lower part goes again; no page of it was ever mapped)
-        clone_unmap_low(c, cl, fresh);
+        clone_unmap_low(c, cl, (fresh, gap));
     }
     rest
 }
@@ -3471,14 +3471,19 @@ fn clone_mark_grows<M: PhysMem, X: Machine>(
     }
 }
 
-/// `clone_grown`'s lower region taken away again after the rest failed. A frame of its own (KT13).
+/// `clone_grown`'s lower region taken away again after the rest failed, and the page tables it had built given back to the target's job (nothing of the
+/// target ever ran, so no walk of them is cached: no flush is owed). A frame of its own (KT13).
 #[inline(never)]
-fn clone_unmap_low<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, cl: &CloneCall, fresh: u64) {
+fn clone_unmap_low<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    cl: &CloneCall,
+    (fresh, gap): (u64, u64),
+) {
     let CallCtx { mem, spaces, .. } = c;
     let f = mem.fam(fresh);
-    let _ = spaces
-        .get_mut(cl.tpid)
-        .unmap_region(f.mm, f.vmos, f.jobs, cl.vaddr);
+    let target = spaces.get_mut(cl.tpid);
+    let _ = target.unmap_region(f.mm, f.vmos, f.jobs, cl.vaddr);
+    target.release_tables(f.mm, f.jobs, cl.target_job, cl.vaddr, gap);
 }
 
 /// A SNAPSHOT clone's child joins the family only now (nothing could fail since `child_prepare`); the region holds its own reference, and the

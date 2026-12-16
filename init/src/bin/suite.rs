@@ -14966,19 +14966,24 @@ fn stack_growth_past_the_quota_ends_the_process() -> Outcome {
     Ok(())
 }
 
-/// KLIM4 (OD407 (4)): a program image has no size cap (it was 4 MiB, and 128 MiB of mapped bytes): a hand-built ELF whose data segment is 64 MiB of bss is
-/// loaded and run. Its code stores to the first and the last byte of the segment, then executes an illegal instruction: the exit code -1002 says both
-/// stores landed (a page fault would be -1001).
+/// KLIM4 (OD407 (4)): a program image has no size cap (it was 4 MiB, and 128 MiB of mapped bytes): a hand-built ELF of 6 MiB in a VMO, whose data segment has
+/// 6 MiB of file bytes and 64 MiB in memory, is spawned from the VMO by `rt::spawn` (the image is parsed and copied in pieces, never held whole). Its code
+/// loads the byte the test put 5 MiB into the segment, and stores to the segment's last byte; the exit code -1002 (an illegal instruction after both) says the
+/// bytes arrived and the segment is all there (a wrong byte, or a missing page, would end it with -1001).
 fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
     const DATA: u64 = 0x400_0000;
-    let code: [u32; 7] = [
+    const FILE_BYTES: u64 = 6 << 20;
+    let code: [u32; 10] = [
         0x0400_02b7, // lui t0, 0x4000      (t0 = DATA)
-        0x0410_0313, // addi t1, x0, 0x41
-        0x0062_8023, // sb t1, 0(t0)
+        0x0050_0e37, // lui t3, 0x500       (5 MiB)
+        0x01c2_82b3, // add t0, t0, t3
+        0x0002_c303, // lbu t1, 0(t0)
+        0x0a50_0393, // addi t2, x0, 0xa5
+        0x0073_1863, // bne t1, t2, +16 (the store that faults)
         0x0800_03b7, // lui t2, 0x8000      (t2 = DATA + 64 MiB)
         0xfe63_8fa3, // sb t1, -1(t2)
-        0x0000_0013, // nop
         0x0000_0000, // an illegal instruction
+        0x0000_3023, // sd x0, 0(x0)
     ];
     let mut b = vec![0u8; 64];
     b[..4].copy_from_slice(b"\x7fELF");
@@ -15006,7 +15011,7 @@ fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
         h
     };
     b.extend(ph(5, 0x1000, 0x1_0000, 28, 28));
-    b.extend(ph(6, 0x2000, DATA, 0, 64 << 20));
+    b.extend(ph(6, 0x2000, DATA, FILE_BYTES, 64 << 20));
     // (the ABI note, in a segment of its own: `rt::spawn` refuses a program without the pair it was built for)
     let mut note_ph = ph(4, 0x1100, 0, 28, 28);
     note_ph[0..4].copy_from_slice(&4u32.to_le_bytes());
@@ -15021,22 +15026,37 @@ fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
         rt::abi::version::MINOR,
     ));
     b.resize(0x2000, 0);
-    let v = vmo(b.len().div_ceil(4096) as u64)?;
+    let total = 0x2000 + FILE_BYTES;
+    let v = vmo(total.div_ceil(4096))?;
     ensure_eq!(
         st(sys::vmo_write(v, 0, b.as_ptr(), b.len())),
         Some(S::Ok),
         "write the image"
     );
+    // (the byte the program looks for, 5 MiB into the segment's file bytes; the rest of the image reads zero)
+    ensure_eq!(
+        st(sys::vmo_write(v, 0x2000 + (5 << 20), [0xa5u8].as_ptr(), 1)),
+        Some(S::Ok),
+        "write the byte"
+    );
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let (p, _m) = launch_image_in(v, 0, j)?;
+    let image = rt::spawn::ImageRef {
+        vmo: v,
+        offset: 0,
+        len: total,
+    };
+    let startup = Startup::default().encode().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(&startup, &[], j)
+        .map_err(|e| detail(&alloc::format!("spawn: {e:?}")))?;
     wait_ended(p, 20_000)?;
     ensure_eq!(
         sys::process_exit_code(p).a1 as i64,
         i64::from(rt::abi::arch::fault::exit_code(
             rt::abi::arch::fault::ILLEGAL
         )),
-        "both stores into the 64 MiB segment landed, then the illegal instruction"
+        "the byte arrived, the last byte of the 64 MiB segment was stored, then the illegal instruction"
     );
     sys::handle_close(p);
     job_settled(j, R::Pages, 0)?;

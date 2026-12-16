@@ -346,3 +346,17 @@ fn abi_fits_is_the_rule_over_the_note() {
     assert!(!abi_fits(&with_notes(&note(12, 0)[..20]), run));
     assert!(!abi_fits(b"not an elf", run));
 }
+
+/// KLIM4: the notes of all the `PT_NOTE` headers together are at most the file's size: a table of headers that each name the whole file is refused at the
+/// second, instead of being read 1,170 times over.
+#[test]
+fn note_segments_that_overlap_are_refused() {
+    let notes = raw_note(5, 4000, 9, b"OTHER", &[0; 4000]);
+    let n = 3usize;
+    let body_at = body_at(n);
+    let phs: Vec<Ph> = (0..n)
+        .map(|_| Ph(4, 4, body_at, notes.len() as u64))
+        .collect();
+    let b = image(&phs, &notes);
+    assert!(matches!(abi_note(&b), Err(NoteError::Malformed)));
+}

@@ -3268,7 +3268,7 @@ fn growsdown_needs_a_reserve_vmo_and_refuses_replace() {
 fn a_snapshot_of_a_growing_stack_copies_only_what_the_stack_holds() {
     const PAGES: u64 = 2048;
     const TOP: u64 = 64;
-    let (mut w, ph) = world_with(3000);
+    let (mut w, ph, ph3) = world_of_four(3000);
     let ph1 = w.handle_to(1);
     let (v, id) = w.vmo_and_id_with(PAGES, JobId::ROOT, true);
     w.vmos
@@ -3329,6 +3329,23 @@ fn a_snapshot_of_a_growing_stack_copies_only_what_the_stack_holds() {
     assert_eq!(pages(&w) - before, 16, "a batch");
     // and the parent's own stack is as it was
     assert_eq!(byte(&mut w, 1, VA + (PAGES - 1) * 4096), 7);
+    // a second fork of the same parent: its stack VMO now hangs under a hidden node and holds no entry of its own, so what the stack holds is behind it
+    // (found through the ancestor), and the copy has the bytes
+    let before = pages(&w);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph3, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert!(
+        pages(&w) - before <= 2 * TOP + 8,
+        "the second fork paid {}",
+        pages(&w) - before
+    );
+    assert_eq!(
+        byte(&mut w, 3, VA + (PAGES - 1) * 4096),
+        7,
+        "the second child's copy"
+    );
 }
 
 #[test]

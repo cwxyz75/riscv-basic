@@ -217,9 +217,10 @@ pub(crate) fn retire_entry_thread() {
     let probe = 0u8;
     let sp = core::ptr::addr_of!(probe) as usize;
     let tp = crate::thread_pointer();
-    // (KLIM4: a thread has no stack maximum of its own but the arena's, so the block on its stack is within that of the stack pointer)
-    let arena = (abi::user::STACK_ARENA_END - abi::user::STACK_ARENA_BASE) as usize;
-    if tp > sp && tp - sp < arena {
+    // (KLIM4: a thread has no stack maximum of its own but the arena's, so the block `rt_start` made is above the stack pointer and inside the stack arena, as
+    // the stack is: a value outside the arena is a creator's or a C library's)
+    let arena = abi::user::STACK_ARENA_BASE as usize..abi::user::STACK_ARENA_END as usize;
+    if tp > sp && arena.contains(&sp) && arena.contains(&tp) {
         retire_thread();
     }
 }
