@@ -573,6 +573,16 @@ impl Sim {
 
 #[test]
 fn two_connections_move_data_over_a_hostile_link_and_close_cleanly() {
+    hostile_link(false);
+}
+
+/// The same with window scaling negotiated (shift 7 offered, windows rounded up to 128 bytes).
+#[test]
+fn the_hostile_link_also_closes_cleanly_with_window_scaling_on() {
+    hostile_link(true);
+}
+
+fn hostile_link(scaled: bool) {
     for seed in 1..=60u64 {
         let mut r = netsim::Rng::new(seed);
         let faults = Faults {
@@ -587,6 +597,7 @@ fn two_connections_move_data_over_a_hostile_link_and_close_cleanly() {
         let cfg = Config {
             snd_buf: 4096,
             rcv_buf: 8192,
+            rcv_buf_max: if scaled { 6 << 20 } else { 8192 },
             ..Config::default()
         };
         let mut sim = Sim {

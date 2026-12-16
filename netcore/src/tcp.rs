@@ -262,6 +262,8 @@ pub struct ConnInfo {
     pub ssthresh: u32,
     pub rto_ns: u64,
     pub unacked: usize,
+    /// Bytes sent and not yet acknowledged (`SND.NXT - SND.UNA`).
+    pub in_flight: u32,
     pub readable: usize,
     /// The window scale shifts in force (0 and 0 unless both sides offered the option).
     pub snd_wscale: u8,
@@ -422,6 +424,7 @@ impl Core {
             ssthresh: e.conn.ssthresh(),
             rto_ns: e.conn.rto().rto(),
             unacked: e.conn.unacked(),
+            in_flight: nettcp::seq::dist(e.conn.snd_una(), e.conn.snd_nxt()),
             readable: e.conn.readable(),
             snd_wscale: e.conn.snd_wscale(),
             rcv_wscale: e.conn.rcv_wscale(),

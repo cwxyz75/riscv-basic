@@ -10,3 +10,7 @@ nettcp = { path = "../nettcp" }
 
 [dev-dependencies]
 netsim = { path = "../netsim" }
+rngcore = { path = "../rngcore" }
+# The independent TCP peer of NET-SPEC H5 and OD411: a test-only dependency, never built for the target. Window scaling
+# (RFC 7323) is negotiated by smoltcp's own code, which slirp cannot give us (S9-SPEC 3.2).
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }

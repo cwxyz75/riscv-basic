@@ -18,6 +18,8 @@ pub type Instant = u64;
 pub const MSS: u16 = 1460;
 /// The largest window scale shift (RFC 7323 2.3): a larger one received is used as this.
 pub const MAX_WSCALE: u8 = 14;
+/// RFC 3742's `max_ssthresh`, in segments.
+const LIMITED_SLOW_START: u32 = 100;
 /// The window field is 16 bits.
 const MAX_FIELD: u32 = 65535;
 pub const DEFAULT_PEER_MSS: u16 = 536;
@@ -231,6 +233,9 @@ pub struct Conn {
     syn_pending: bool,
     synack_pending: bool,
     rtx_pending: bool,
+    /// After a retransmission timeout: the next sequence number to send again, go-back-N under slow start (RFC 5681 3.1 and
+    /// RFC 6298 5.5: the segments after the first are sent again as the window allows, not one a timeout each).
+    gbn_next: Option<u32>,
     probe_pending: bool,
     rst_pending: Option<(u32, u32, bool)>,
     ack_now: bool,
@@ -307,6 +312,7 @@ impl Conn {
             syn_pending: false,
             synack_pending: false,
             rtx_pending: false,
+            gbn_next: None,
             probe_pending: false,
             rst_pending: None,
             ack_now: false,
@@ -619,6 +625,7 @@ impl Conn {
         self.syn_pending = false;
         self.synack_pending = false;
         self.rtx_pending = false;
+        self.gbn_next = None;
         self.events.push(Event::Reset(Reason::Aborted));
         if self.rst_pending.is_none() {
             self.state = State::Closed;
@@ -973,6 +980,11 @@ impl Conn {
             if self.rtx_pending && seq::ge(self.snd_una, self.snd_nxt) {
                 self.rtx_pending = false;
             }
+            match self.gbn_next {
+                Some(_) if seq::ge(self.snd_una, self.snd_nxt) => self.gbn_next = None,
+                Some(p) if seq::lt(p, self.snd_una) => self.gbn_next = Some(self.snd_una),
+                _ => {}
+            }
             self.last_activity = now;
             if fin_acked {
                 match self.state {
@@ -1043,7 +1055,17 @@ impl Conn {
             return;
         }
         if self.cwnd < self.ssthresh {
-            self.cwnd = self.cwnd.saturating_add(newly.min(mss));
+            // limited slow start (RFC 3742): above `max_ssthresh` the window grows by a fraction of a segment per ACK, so it
+            // adds at most `max_ssthresh / 2` segments a round trip and does not overshoot a large pipe by a whole window
+            // (without selective acknowledgements the loss of a whole window is repaired one segment a round trip)
+            let max_ssthresh = LIMITED_SLOW_START * mss;
+            let grow = if self.cwnd <= max_ssthresh {
+                newly.min(mss)
+            } else {
+                let k = self.cwnd / (max_ssthresh / 2).max(1);
+                newly.min(mss) / k.max(1)
+            };
+            self.cwnd = self.cwnd.saturating_add(grow.max(1));
         } else {
             let grow = (mss.saturating_mul(mss) / self.cwnd.max(1)).max(1);
             self.cwnd = self.cwnd.saturating_add(grow);
@@ -1229,6 +1251,7 @@ impl Conn {
                 self.recover = self.snd_nxt;
                 self.rtx_count += 1;
                 self.rtx_pending = true;
+                self.gbn_next = Some(self.snd_una);
                 self.timed = None; // Karn: a retransmitted segment is never timed
                 self.rtx_deadline = Some(now + self.rto.backed_off(self.rtx_count));
             }
@@ -1395,7 +1418,40 @@ impl Conn {
             });
             if len > 0 || fin_here {
                 let flags = if fin_here { tcp::FIN } else { 0 };
+                if self.gbn_next == Some(self.snd_una) {
+                    self.gbn_next =
+                        Some(self.snd_una.wrapping_add(len as u32 + u32::from(fin_here)));
+                }
                 return self.build(flags, self.snd_una, len, &[], out);
+            }
+        }
+        // after a timeout: the segments behind the first are sent again as the window allows
+        if can_send {
+            if let Some(p) = self.gbn_next {
+                if seq::ge(p, self.snd_nxt) {
+                    self.gbn_next = None;
+                } else if seq::dist(self.snd_una, p) < self.cwnd {
+                    let sent_data = if seq::gt(self.snd_nxt, data_end) {
+                        data_end
+                    } else {
+                        self.snd_nxt
+                    };
+                    let left = if seq::gt(sent_data, p) {
+                        seq::dist(p, sent_data) as usize
+                    } else {
+                        0
+                    };
+                    let len = left.min(self.send_mss());
+                    let fin_here = self.fin_seq.is_some_and(|f| {
+                        p.wrapping_add(len as u32) == f && seq::gt(self.snd_nxt, f)
+                    });
+                    if len > 0 || fin_here {
+                        self.gbn_next = Some(p.wrapping_add(len as u32 + u32::from(fin_here)));
+                        let flags = if fin_here { tcp::FIN } else { 0 };
+                        return self.build(flags, p, len, &[], out);
+                    }
+                    self.gbn_next = None;
+                }
             }
         }
         if self.probe_pending && can_send {

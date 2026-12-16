@@ -778,6 +778,29 @@ fn a_syn_with_a_higher_sequence_number_reuses_a_port_in_time_wait() {
 
 #[test]
 fn many_connections_over_a_lossy_reordering_link_all_deliver_their_bytes() {
+    many_connections_over_a_lossy_link(false);
+}
+
+/// The same with window scaling negotiated and every buffer growth granted.
+#[test]
+fn many_connections_over_a_lossy_link_deliver_their_bytes_with_scaling_and_autotuning_on() {
+    many_connections_over_a_lossy_link(true);
+}
+
+fn many_connections_over_a_lossy_link(scaled: bool) {
+    let cfg = || {
+        if scaled {
+            TcpConfig {
+                snd_buf: 16 * 1024,
+                rcv_buf: 16 * 1024,
+                snd_buf_max: 4 << 20,
+                rcv_buf_max: 6 << 20,
+                ..TcpConfig::default()
+            }
+        } else {
+            TcpConfig::default()
+        }
+    };
     for seed in 1..=15u64 {
         let faults = Faults {
             loss_pct: seed % 6,
@@ -848,6 +871,11 @@ fn many_connections_over_a_lossy_reordering_link_all_deliver_their_bytes() {
                         .is_some_and(|i| i.state != nettcp::conn::State::LastAck)
                 {
                     n.b.core.tcp_shutdown_write(s);
+                }
+            }
+            for h in [&mut n.a, &mut n.b] {
+                for (id, snd, rcv) in h.core.take_tcp_buffer_wants() {
+                    h.core.tcp_grow(id, snd, rcv);
                 }
             }
             finished = got.values().filter(|v| v.len() == 40_000).count();
