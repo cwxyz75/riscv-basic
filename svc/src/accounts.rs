@@ -293,10 +293,7 @@ impl Accounts {
             return Err(Refuse::Quota);
         }
         if !(room.room(ACCOUNT_BYTES as usize)
-            && room.room_blocks(
-                crate::conns::node_bytes(4 + core::mem::size_of::<Acct>()),
-                crate::conns::chain_count(self.v.len()),
-            ))
+            && crate::tree_ask(&mut *room, 4 + core::mem::size_of::<Acct>(), self.v.len()))
         {
             return Err(Refuse::NoMemory);
         }

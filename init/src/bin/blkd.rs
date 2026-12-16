@@ -28,7 +28,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use proto::blk::{self, ring::Entry, Op, Status};
 use proto::devmgr::{self, PciClaim};
@@ -207,24 +206,34 @@ impl Dev {
         let pages = self.data_pages;
         dma_write(HDR, &virtio::blk::header(kind, sector), pages);
         dma_write(STATUS_BYTE, &[0xff], pages);
-        let mut chain = vec![virtio::Buf {
+        // (a fixed array: a request allocates nothing)
+        let mut chain = [virtio::Buf {
+            addr: 0,
+            len: 0,
+            device_writes: false,
+        }; 3];
+        let mut n = 0;
+        chain[n] = virtio::Buf {
             addr: self.data_io + HDR,
             len: virtio::blk::HEADER_BYTES,
             device_writes: false,
-        }];
+        };
+        n += 1;
         if data_len > 0 {
-            chain.push(virtio::Buf {
+            chain[n] = virtio::Buf {
                 addr: self.data_io + DATA,
                 len: data_len as u32,
                 device_writes: kind == virtio::blk::T_IN,
-            });
+            };
+            n += 1;
         }
-        chain.push(virtio::Buf {
+        chain[n] = virtio::Buf {
             addr: self.data_io + STATUS_BYTE,
             len: 1,
             device_writes: true,
-        });
-        let head = self.q.add(&mut Rings, &chain, true).map_err(|_| ())?;
+        };
+        n += 1;
+        let head = self.q.add(&mut Rings, &chain[..n], true).map_err(|_| ())?;
         self.t.notify(0);
         // the used ring is read only once the queue's interrupt fired (a spurious one, or a stale one, finds nothing and waits on)
         let deadline = sys::clock_get() + TIMEOUT;
@@ -317,7 +326,12 @@ impl Dev {
                 if st != Status::Ok {
                     return Ok((st, Vec::new()));
                 }
-                let mut data = vec![0u8; len as usize];
+                // (the heap's refusal is a plain NO_MEMORY: the device read is not repeated wrongly by a retry, QDEF0)
+                let mut data = Vec::new();
+                if data.try_reserve_exact(len as usize).is_err() {
+                    return Ok((Status::NoMemory, Vec::new()));
+                }
+                data.resize(len as usize, 0);
                 dma_read(DATA, &mut data, self.data_pages);
                 Ok((Status::Ok, data))
             }
@@ -741,6 +755,11 @@ impl BlkServer {
     }
 }
 
+/// A reply built without an abort (`proto::blk::try_encode_reply`): the reply, or the header with NO_MEMORY, or nothing.
+fn reply_bytes(txid: u32, st: Status, body: &[u8]) -> Option<Vec<u8>> {
+    blk::try_encode_reply(txid, st, body, &mut proto::reserve_exact)
+}
+
 impl Service for BlkServer {
     type Conn = Conn;
 
@@ -767,15 +786,34 @@ impl Service for BlkServer {
             op: Op::Attach { data_bytes },
         }) = blk::decode_request(msg)
         {
-            let (st, body, vmo) = match self.attach(key, data_bytes, hs) {
-                Ok(vmo) => (
-                    Status::Ok,
-                    blk::MAX_IO_SECTORS.to_le_bytes().to_vec(),
-                    Some(vmo),
-                ),
-                Err(st) => (st, Vec::new(), None),
+            let (st, vmo) = match self.attach(key, data_bytes, hs) {
+                Ok(vmo) => (Status::Ok, Some(vmo)),
+                Err(st) => (st, None),
             };
-            let _ = self.core.send(key, blk::encode_reply(txid, st, &body), vmo);
+            let max = blk::MAX_IO_SECTORS.to_le_bytes();
+            let body: &[u8] = if vmo.is_some() { &max } else { &[] };
+            match reply_bytes(txid, st, body) {
+                // (the full reply, or the header alone with NO_MEMORY: a refusal that carries a VMO would hand over what the client did not get an
+                // answer for, so the attach is undone: the handle is closed and the connection ends)
+                Some(b) if b.len() == blk::REPLY_HEADER + body.len() => {
+                    let _ = self.core.send(key, b, vmo);
+                }
+                Some(_) | None if vmo.is_some() => {
+                    if let Some(v) = vmo {
+                        sys::handle_close(v);
+                    }
+                    self.core.close_conn(key);
+                }
+                Some(b) => {
+                    let _ = self.core.send(key, b, None);
+                }
+                None => {
+                    if let Some(v) = vmo {
+                        sys::handle_close(v);
+                    }
+                    self.core.close_conn(key);
+                }
+            }
             return;
         }
         // no other request carries handles: close whatever came (authority we did not ask for)
@@ -793,24 +831,28 @@ impl Service for BlkServer {
         };
         let reply = match decoded {
             Ok(req) => match self.dev.serve(&req) {
-                Ok((st, body)) => blk::encode_reply(req.txid, st, &body),
+                Ok((st, body)) => reply_bytes(req.txid, st, &body),
                 Err(()) => {
-                    let _ = self.core.send(
-                        key,
-                        blk::encode_reply(req.txid, Status::Timeout, &[]),
-                        None,
-                    );
+                    if let Some(b) = reply_bytes(req.txid, Status::Timeout, &[]) {
+                        let _ = self.core.send(key, b, None);
+                    }
                     // the device is not answering: end, so the supervisor tears the claim down and restarts us
                     self.core.exit_with(10);
                     return;
                 }
             },
             Err(m) => match m.txid {
-                Some(t) => blk::encode_reply(t, Status::BadRequest, &[]),
+                Some(t) => reply_bytes(t, Status::BadRequest, &[]),
                 None => return,
             },
         };
-        let _ = self.core.send(key, reply, None);
+        // (out of memory even for the header: the connection ends, the server does not)
+        match reply {
+            Some(b) => {
+                let _ = self.core.send(key, b, None);
+            }
+            None => self.core.close_conn(key),
+        }
     }
 
     fn closed(&mut self, _conn: Conn) {}

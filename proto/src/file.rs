@@ -608,15 +608,23 @@ pub struct StatInfo {
 /// The value of a `StatInfo` field the node has no attribute for.
 pub const ABSENT: u32 = u32::MAX;
 pub const STAT_PAYLOAD: usize = 21;
+/// What a listing of a handful of short names takes of a heap (the entries, a page of them, the reply), generously: a server that lists a
+/// fixed directory asks its heap for this much before it builds one.
+pub const DIR_PAGE_BOUND: usize = 2048;
 
 impl StatInfo {
     pub fn encode_payload(&self) -> Vec<u8> {
-        let mut p = Vec::with_capacity(STAT_PAYLOAD);
-        p.push(self.kind);
-        p.extend_from_slice(&self.mtime.to_le_bytes());
-        p.extend_from_slice(&self.mode.to_le_bytes());
-        p.extend_from_slice(&self.uid.to_le_bytes());
-        p.extend_from_slice(&self.gid.to_le_bytes());
+        self.to_bytes().to_vec()
+    }
+
+    /// The same bytes as [`StatInfo::encode_payload`], with no allocation (a server builds its reply from them without an abort).
+    pub fn to_bytes(&self) -> [u8; STAT_PAYLOAD] {
+        let mut p = [0u8; STAT_PAYLOAD];
+        p[0] = self.kind;
+        p[1..9].copy_from_slice(&self.mtime.to_le_bytes());
+        p[9..13].copy_from_slice(&self.mode.to_le_bytes());
+        p[13..17].copy_from_slice(&self.uid.to_le_bytes());
+        p[17..21].copy_from_slice(&self.gid.to_le_bytes());
         p
     }
 

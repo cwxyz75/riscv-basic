@@ -23,6 +23,7 @@ use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::waitq::WaitQueue;
+use svc::Room;
 use svc::{AccountId, Limits};
 
 /// None of its own in any field (QDEF2): the waiting reads and the connections are charged to their accounts and admitted by the heap.
@@ -198,16 +199,29 @@ impl Devd {
                     self.answer_read(fill.key, fill.txid, fill.charge, 0, &fill.bytes);
                 }
             }
+            Some((_, proto::random::status::NO_MEMORY, _)) => self.answer_read(
+                fill.key,
+                fill.txid,
+                fill.charge,
+                rt::abi::status::Status::NoMemory.code(),
+                &[],
+            ),
             _ => self.answer_read(fill.key, fill.txid, fill.charge, status::IO_ERROR, &[]),
         }
     }
 
-    fn names(&self) -> Vec<(&'static [u8], Node)> {
-        let mut v = alloc::vec![(&b"null"[..], Node::Null), (&b"zero"[..], Node::Zero)];
+    /// The names in the directory (no allocation).
+    fn names(&self) -> &'static [(&'static [u8], Node)] {
+        const WITH: [(&[u8], Node); 3] = [
+            (b"null", Node::Null),
+            (b"zero", Node::Zero),
+            (b"urandom", Node::Urandom),
+        ];
         if self.random.is_some() {
-            v.push((b"urandom", Node::Urandom));
+            &WITH
+        } else {
+            &WITH[..2]
         }
-        v
     }
 
     fn send(&mut self, key: u64, txid: u32, st: i32, a: u64, payload: &[u8]) {
@@ -306,9 +320,9 @@ impl Service for Devd {
                 } else {
                     let found = self
                         .names()
-                        .into_iter()
+                        .iter()
                         .find(|(n, _)| *n == path)
-                        .map(|(_, n)| n);
+                        .map(|&(_, n)| n);
                     match found {
                         None if file::split_path(path).is_err() => {
                             sys::handle_close(ep);
@@ -356,10 +370,15 @@ impl Service for Devd {
                 if !need(pr::ENUMERATE) {
                     return self.send(key, txid, denied, 0, &[]);
                 }
+                // (at most three names of at most seven bytes: the listing, its page and the reply are well under a page in a few small blocks,
+                // and the heap is asked for a page's worth of them before any is made)
+                if !service::HeapRoom.room(file::DIR_PAGE_BOUND) {
+                    return self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]);
+                }
                 let entries: Vec<file::DirEntry> = self
                     .names()
-                    .into_iter()
-                    .map(|(n, _)| file::DirEntry {
+                    .iter()
+                    .map(|&(n, _)| file::DirEntry {
                         is_dir: false,
                         is_link: false,
                         name: n.to_vec(),
@@ -377,9 +396,9 @@ impl Service for Devd {
                     Some(node)
                 } else {
                     self.names()
-                        .into_iter()
+                        .iter()
                         .find(|(n, _)| *n == req.payload)
-                        .map(|(_, n)| n)
+                        .map(|&(_, n)| n)
                 };
                 let Some(t) = target else {
                     return self.send(key, txid, status::NOT_FOUND, 0, &[]);
@@ -392,7 +411,7 @@ impl Service for Devd {
                     uid: file::ABSENT,
                     gid: file::ABSENT,
                 };
-                self.send(key, txid, 0, 0, &info.encode_payload());
+                self.send(key, txid, 0, 0, &info.to_bytes());
             }
             op::GETSIZE => self.send(key, txid, 0, 0, &[]),
             op::SETSIZE => {

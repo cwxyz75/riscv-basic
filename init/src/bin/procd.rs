@@ -96,9 +96,6 @@ struct Entry {
     ended: bool,
 }
 
-/// What an entry costs the heap besides its arguments: the map's node share and the record.
-const ENTRY_BYTES: usize = core::mem::size_of::<(u32, Entry)>() + 64;
-
 struct Conn {
     node: Node,
     rights: u32,
@@ -384,7 +381,14 @@ impl Procd {
     /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
     /// watch for TERMINATED (it needs WAIT) are refused, and the handle stays the caller's.
     fn add_entry(&mut self, pid: u32, args: &[u8], h: u64) -> bool {
-        if self.entries.contains_key(&pid) || !service::HeapRoom.room(ENTRY_BYTES + args.len()) {
+        if self.entries.contains_key(&pid)
+            || !(service::HeapRoom.room(args.len())
+                && svc::tree_ask(
+                    &mut service::HeapRoom,
+                    core::mem::size_of::<(u32, Entry)>(),
+                    self.entries.len(),
+                ))
+        {
             return false;
         }
         let Some(a) = service::try_copy(args) else {
@@ -488,11 +492,24 @@ impl Service for Procd {
         // take what the shell has told us first: a program may ask before the port reported the shell's message
         self.control();
         // (these requests carry no handle: one that does is refused at once)
-        if handles.is_empty() && self.reads_meminfo(key, msg) && self.ask_memd() {
-            self.core.park(key);
-            // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
-            self.memd_waiters.insert(key, msg.to_vec());
-            return;
+        if handles.is_empty() && self.reads_meminfo(key, msg) {
+            // (the copy of the request and a node of the map are asked for before the request is parked; a heap without them answers it now,
+            // as it does when memd is not there)
+            let copy = service::try_copy(msg).filter(|_| {
+                svc::tree_ask(
+                    &mut service::HeapRoom,
+                    8 + core::mem::size_of::<Vec<u8>>(),
+                    self.memd_waiters.len(),
+                )
+            });
+            if let Some(copy) = copy {
+                if self.ask_memd() {
+                    self.core.park(key);
+                    // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
+                    self.memd_waiters.insert(key, copy);
+                    return;
+                }
+            }
         }
         self.answer(key, msg, handles.first().copied());
     }
