@@ -734,7 +734,12 @@ impl Core {
     /// Run the timers due at `now` (ARP retries; after the third unanswered request the queue is dropped and each
     /// cookie-tagged send gets a `NoRoute` notice).
     pub fn poll(&mut self, now: Instant) -> Vec<Event> {
-        let mut events = self.tcp_poll(now);
+        self.poll_with(now, &mut Unlimited)
+    }
+
+    /// `poll` with the owner's admission of passive connections (loopback segments are delivered here).
+    pub fn poll_with(&mut self, now: Instant, adm: &mut dyn Admission) -> Vec<Event> {
+        let mut events = self.tcp_poll(now, adm);
         let mut i = 0;
         while i < self.resolving.len() {
             if self.resolving[i].next > now {
@@ -769,7 +774,18 @@ impl Core {
         now: Instant,
         max: usize,
     ) -> (usize, Vec<Event>) {
-        let events = self.poll(now);
+        self.egress_with(dev, now, max, &mut Unlimited)
+    }
+
+    /// `egress` with the owner's admission of passive connections (loopback segments are delivered by its timers pass).
+    pub fn egress_with(
+        &mut self,
+        dev: &mut impl Device,
+        now: Instant,
+        max: usize,
+        adm: &mut dyn Admission,
+    ) -> (usize, Vec<Event>) {
+        let events = self.poll_with(now, adm);
         let mut sent = 0;
         while sent < max {
             let Some(f) = self.outq.front() else { break };
@@ -787,6 +803,16 @@ impl Core {
 
     /// Process one received frame. The first failing check drops it and counts exactly one counter (6.3).
     pub fn ingress(&mut self, frame: &[u8], now: Instant) -> Vec<Event> {
+        self.ingress_with(frame, now, &mut Unlimited)
+    }
+
+    /// `ingress` with the owner's admission of passive connections (a SYN, and the last ACK of a handshake, ask it for their bytes).
+    pub fn ingress_with(
+        &mut self,
+        frame: &[u8],
+        now: Instant,
+        adm: &mut dyn Admission,
+    ) -> Vec<Event> {
         self.counters.rx_frames += 1;
         if !self.link || frame.len() < eth::HEADER {
             self.counters.rx_runt += 1;
@@ -802,7 +828,7 @@ impl Core {
         }
         match e.ethertype {
             eth::ETHERTYPE_ARP => self.rx_arp(e.payload, now),
-            eth::ETHERTYPE_IPV4 => self.rx_ipv4(e.src, e.dst == BROADCAST_MAC, e.payload, now),
+            eth::ETHERTYPE_IPV4 => self.rx_ipv4(e.src, e.dst == BROADCAST_MAC, e.payload, now, adm),
             _ => {
                 self.counters.rx_unknown_ethertype += 1;
                 Vec::new()
@@ -837,7 +863,14 @@ impl Core {
         Vec::new()
     }
 
-    fn rx_ipv4(&mut self, src_mac: Mac, l2_broadcast: bool, p: &[u8], now: Instant) -> Vec<Event> {
+    fn rx_ipv4(
+        &mut self,
+        src_mac: Mac,
+        l2_broadcast: bool,
+        p: &[u8],
+        now: Instant,
+        adm: &mut dyn Admission,
+    ) -> Vec<Event> {
         let ip = match ipv4::parse(p) {
             Ok(ip) => ip,
             Err(WireError::BadChecksum) => {
@@ -882,7 +915,7 @@ impl Core {
             ),
             // the dispatch point for TCP (S9). Until a TCP layer exists a segment is, honestly, an unknown protocol.
             ipv4::PROTO_TCP => {
-                self.rx_tcp_segment(&h, ip.payload, now);
+                self.rx_tcp_segment(&h, ip.payload, now, adm);
                 Vec::new()
             }
             _ => {

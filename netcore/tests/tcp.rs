@@ -2,6 +2,7 @@
 //! loopback, restarts and a hostile link with many connections at once.
 use netcore::*;
 use netsim::{Faults, Link};
+use nettcp::conn::State;
 use std::collections::BTreeMap;
 
 const MS: Instant = 1_000_000;
@@ -21,10 +22,52 @@ impl Device for Dev {
     }
 }
 
+/// The owner's admission, as a test sees it: a budget of bytes (`None`: no bound) that `admit` takes from and a `Released` event gives
+/// back to, and a record of every ask.
+#[derive(Default)]
+struct Gate {
+    budget: Option<usize>,
+    asked: Vec<(ListenerId, usize, Admit)>,
+    refunds: Vec<usize>,
+}
+
+impl Admission for Gate {
+    fn admit(&mut self, l: ListenerId, bytes: usize, what: Admit) -> bool {
+        self.asked.push((l, bytes, what));
+        match &mut self.budget {
+            Some(b) if *b < bytes => false,
+            Some(b) => {
+                *b -= bytes;
+                true
+            }
+            None => true,
+        }
+    }
+    fn refund(&mut self, _: ListenerId, bytes: usize) {
+        self.refunds.push(bytes);
+        if let Some(b) = &mut self.budget {
+            *b += bytes;
+        }
+    }
+}
+
 struct Host {
     core: Core,
     dev: Dev,
     events: Vec<TcpEvent>,
+    gate: Gate,
+}
+
+impl Host {
+    /// Take what the core reports: a connection that is released gives back what was admitted for it.
+    fn absorb(&mut self) {
+        for e in self.core.take_tcp_events() {
+            if let (TcpEvent::Released { admitted, .. }, Some(b)) = (&e, &mut self.gate.budget) {
+                *b += *admitted;
+            }
+            self.events.push(e);
+        }
+    }
 }
 
 impl Host {
@@ -45,6 +88,7 @@ impl Host {
             core,
             dev: Dev::default(),
             events: vec![],
+            gate: Gate::default(),
         }
     }
 }
@@ -95,16 +139,16 @@ impl Net {
     }
     fn step_once(&mut self) {
         for (i, h) in [&mut self.a, &mut self.b].into_iter().enumerate() {
-            h.core.egress(&mut h.dev, self.now, 64);
+            h.core.egress_with(&mut h.dev, self.now, 64, &mut h.gate);
             for f in h.dev.out.drain(..) {
                 self.link.send(i, self.now, &f);
             }
-            h.events.extend(h.core.take_tcp_events());
+            h.absorb();
         }
         for (to, f) in self.link.due(self.now) {
             let h = if to == 0 { &mut self.a } else { &mut self.b };
-            h.core.ingress(&f, self.now);
-            h.events.extend(h.core.take_tcp_events());
+            h.core.ingress_with(&f, self.now, &mut h.gate);
+            h.absorb();
         }
     }
     /// Advance time to the next thing that can happen and run it; `false` when nothing is scheduled.
@@ -269,69 +313,6 @@ fn resets_are_limited_to_a_hundred_a_second_and_never_answer_a_reset() {
     assert_eq!(k.tcp_rst_rate_limited, 51);
     // a's own resets never draw resets back
     assert_eq!(n.a.core.counters().tcp_rst_sent, 0);
-}
-
-#[test]
-fn without_a_posted_accept_a_syn_is_dropped_silently_and_the_listener_is_told_once_a_second() {
-    let mut n = Net::clean();
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    let a = n.a.core.tcp_connect(IP_B, 80, None, cfg(), 0).unwrap();
-    n.run_for(3500 * MS);
-    assert_eq!(n.b.core.tcp_conn_count(), 0);
-    assert!(
-        n.b.core.counters().tcp_listen_overflow >= 2,
-        "SYNs retried at 1 and 3 s were dropped too"
-    );
-    assert_eq!(
-        n.b.events
-            .iter()
-            .filter(|e| matches!(e, TcpEvent::AcceptStarved { .. }))
-            .count(),
-        2,
-        "told at 0 s and 1 s, not for every SYN"
-    );
-    assert_eq!(
-        n.b.core.counters().tcp_rst_sent,
-        0,
-        "no reset: the peer keeps trying"
-    );
-    // post an accept: the next SYN retransmission gets through
-    n.b.core.tcp_post_accept(l, 5, cfg()).unwrap();
-    n.run_until("established after the post", |n| {
-        has_event(&n.a, |e| matches!(e, TcpEvent::Connected { .. }))
-    });
-    n.run_for(5 * MS);
-    let _ = a;
-    assert!(has_event(&n.b, |e| matches!(
-        e,
-        TcpEvent::Accepted { cookie: 5, .. }
-    )));
-}
-
-#[test]
-fn a_listener_holds_at_most_sixteen_posted_accepts_and_closing_it_drops_the_half_open() {
-    let mut n = Net::clean();
-    let l = n.b.core.tcp_listen(Some(IP_B), 80).unwrap();
-    assert_eq!(n.b.core.tcp_listen(None, 80), Err(ListenError::AddrInUse));
-    for i in 0..16 {
-        n.b.core.tcp_post_accept(l, i, cfg()).unwrap();
-    }
-    assert_eq!(
-        n.b.core.tcp_post_accept(l, 99, cfg()),
-        Err(AcceptError::TooMany)
-    );
-    assert_eq!(n.b.core.tcp_posted_accepts(l), 16);
-    // a half-open connection (the final ACK never arrives): drop the SYN-ACK's ACK by closing the listener first
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), 0).unwrap();
-    n.run_until("the SYN reached b", |n| n.b.core.tcp_conn_count() == 1); // its SYN-ACK is in flight
-    assert!(!has_event(&n.b, |e| matches!(e, TcpEvent::Accepted { .. })));
-    n.b.core.tcp_close_listener(l);
-    assert_eq!(
-        n.b.core.tcp_conn_count(),
-        0,
-        "the half-open connection went with the listener"
-    );
-    assert_eq!(n.b.core.tcp_listener_count(), 0);
 }
 
 #[test]
@@ -876,56 +857,6 @@ fn time_wait_blocks_only_its_own_four_tuple() {
 }
 
 #[test]
-fn a_syn_takes_a_posted_accept_only_if_its_buffers_fit_the_room_and_takes_exactly_what_they_hold() {
-    let mut n = Net::clean();
-    let big = TcpConfig {
-        snd_buf: 16 * 1024,
-        rcv_buf: 16 * 1024,
-        snd_buf_max: 1 << 20,
-        rcv_buf_max: 1 << 20,
-        ..TcpConfig::default()
-    };
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    n.b.core.tcp_post_accept(l, 1, big).unwrap();
-    n.b.core.tcp_post_accept(l, 2, big).unwrap();
-    // room for one connection of 32 KiB and its slack (shift 5: 31 bytes) less one byte: a SYN is dropped, and the accept stays
-    let need = netcore::tcp_charge_bound(&big);
-    n.b.core.tcp_set_accept_room(need as u64 - 1);
-    n.a.core.tcp_connect(IP_B, 80, None, big, n.now).unwrap();
-    n.run_for(500 * MS);
-    assert_eq!(n.b.core.tcp_conn_count(), 0, "no room: nothing was made");
-    assert_eq!(
-        n.b.core.tcp_posted_accepts(l),
-        2,
-        "both accepts still posted"
-    );
-    assert!(n.b.core.counters().tcp_listen_overflow >= 1);
-    // exactly enough: the SYN's retransmission takes one, and only one fits twice
-    n.b.core.tcp_set_accept_room(need as u64);
-    n.run_for(3_000 * MS);
-    let taken: Vec<usize> =
-        n.b.events
-            .iter()
-            .filter_map(|e| match e {
-                TcpEvent::AcceptTaken { bytes, .. } => Some(*bytes),
-                _ => None,
-            })
-            .collect();
-    assert_eq!(
-        taken,
-        vec![need],
-        "charged what the buffers hold, slack included"
-    );
-    n.a.core.tcp_connect(IP_B, 80, None, big, n.now).unwrap();
-    n.run_for(500 * MS);
-    assert_eq!(
-        n.b.core.tcp_conn_count(),
-        1,
-        "the room was spent by the first: the second SYN is dropped"
-    );
-}
-
-#[test]
 fn a_grant_costs_what_it_adds_and_is_counted_and_a_want_can_be_asked_again() {
     let mut n = Net::clean();
     let big = TcpConfig {
@@ -1300,60 +1231,6 @@ fn a_connection_whose_owner_has_unread_data_stays_in_the_table_until_it_has_read
 }
 
 #[test]
-fn a_half_open_connection_that_dies_gives_its_posted_accept_back() {
-    let mut n = Net::clean();
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), 0).unwrap();
-    n.run_until("the SYN took the accept", |n| {
-        n.b.core.tcp_conn_count() == 1
-    });
-    assert_eq!(n.b.core.tcp_posted_accepts(l), 0);
-    // the initiator vanishes (a restart): its fresh stack resets the SYN-ACK
-    n.a = Host::new(MAC_A, IP_A);
-    n.run_until("the accept is back", |n| {
-        n.b.core.tcp_posted_accepts(l) == 1
-    });
-    assert_eq!(n.b.core.tcp_conn_count(), 0);
-    // and it still works for a real connection
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.run_until("accepted", |n| {
-        has_event(&n.b, |e| matches!(e, TcpEvent::Accepted { .. }))
-    });
-}
-
-#[test]
-fn a_syn_ack_that_times_out_gives_its_posted_accept_back() {
-    let mut n = Net::clean();
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), 0).unwrap();
-    n.run_until("took", |n| n.b.core.tcp_conn_count() == 1);
-    // a is silenced: it never answers the SYN-ACK
-    n.a = Host::new(MAC_A, IP_A);
-    n.a.core.link(false); // (its link is down: the SYN-ACK is never answered, not even with a reset)
-    n.run_for(8_000 * MS);
-    assert_eq!(
-        n.b.core.tcp_posted_accepts(l),
-        1,
-        "the accept came back after the SYN-ACK gave up"
-    );
-    assert_eq!(n.b.core.tcp_conn_count(), 0);
-}
-
-#[test]
-fn cancelling_an_accept_a_syn_already_took_drops_the_half_open_connection() {
-    let mut n = Net::clean();
-    let l = n.b.core.tcp_listen(None, 80).unwrap();
-    n.b.core.tcp_post_accept(l, 7, cfg()).unwrap();
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), 0).unwrap();
-    n.run_until("took", |n| n.b.core.tcp_conn_count() == 1);
-    assert!(n.b.core.tcp_cancel_accept(l, 7));
-    assert_eq!(n.b.core.tcp_conn_count(), 0);
-    assert_eq!(n.b.core.tcp_posted_accepts(l), 0, "and it was not put back");
-}
-
-#[test]
 fn a_datagram_to_our_own_address_or_127_is_delivered_without_touching_the_device() {
     let mut n = Net::clean();
     n.run_for(5 * MS); // (the gratuitous ARP and anything else the interface says first)
@@ -1578,59 +1455,18 @@ fn buffer_wants_are_reported_once_until_they_rise_and_a_removed_connection_leave
     assert!(n.a.core.take_tcp_buffer_wants().iter().all(|w| w.0 != a));
 }
 
-/// `count` half-open connections on listener `l` (cookies from `first`): each SYN reaches b and takes a posted accept, and b's SYN-ACK is
-/// never delivered. The two sides must have met once before, so that no ARP is left to ask.
-fn half_open(n: &mut Net, l: ListenerId, first: u32, count: usize) {
-    for k in 0..count {
-        n.b.core
-            .tcp_post_accept(l, first + k as u32, cfg())
+/// `count` half-open connections on b's port `port`: each SYN reaches b, and b's SYN-ACK is never delivered. The two sides must have met
+/// once before, so that no ARP is left to ask.
+fn half_open(n: &mut Net, port: u16, count: usize) {
+    for _ in 0..count {
+        n.a.core
+            .tcp_connect(IP_B, port, None, cfg(), n.now)
             .unwrap();
-        n.a.core.tcp_connect(IP_B, 82, None, cfg(), n.now).unwrap();
         let out = frames(&mut n.a, n.now);
         deliver(&mut n.b, &out, n.now);
         let _ = frames(&mut n.b, n.now); // (the SYN-ACK is lost)
         n.now += MS;
     }
-}
-
-#[test]
-fn a_listener_close_and_an_accept_cancel_read_only_their_own_half_open_connections() {
-    let mut visits = vec![];
-    for size in [50usize, 500] {
-        let mut n = Net::clean();
-        // the sides meet once (ARP), on another port
-        let l0 = n.b.core.tcp_listen(None, 80).unwrap();
-        n.b.core.tcp_post_accept(l0, 1, cfg()).unwrap();
-        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-        n.run_for(3 * MS);
-        let l = n.b.core.tcp_listen(None, 82).unwrap();
-        let other = n.b.core.tcp_listen(None, 83).unwrap();
-        half_open(&mut n, l, 1000, size);
-        // (one more on a listener of its own: its tuple goes to port 82, so take it from there and file it by its own accept)
-        n.b.core.tcp_check_indices().unwrap();
-        let before = n.b.core.tcp_half_open_visits();
-        assert!(n.b.core.tcp_cancel_accept(l, 1000));
-        let one = n.b.core.tcp_half_open_visits() - before;
-        n.b.core.tcp_check_indices().unwrap();
-        // cancelling an accept nothing took reads nothing
-        let before = n.b.core.tcp_half_open_visits();
-        assert!(!n.b.core.tcp_cancel_accept(other, 7));
-        assert_eq!(n.b.core.tcp_half_open_visits(), before);
-        // closing the listener drops each of its half-open connections, and only those
-        let before = n.b.core.tcp_half_open_visits();
-        n.b.core.tcp_close_listener(l);
-        let all = n.b.core.tcp_half_open_visits() - before;
-        assert_eq!(
-            all,
-            size as u64 - 1,
-            "one row for each half-open connection"
-        );
-        n.b.core.tcp_check_indices().unwrap();
-        // the established connection on the other listener is untouched
-        assert_eq!(n.b.core.tcp_conn_count(), 1);
-        visits.push(one);
-    }
-    assert_eq!(visits, [1, 1], "a cancel reads one row at either size");
 }
 
 mod alloc_count {
@@ -1661,54 +1497,10 @@ mod alloc_count {
             System.realloc(p, l, n)
         }
     }
-
-    pub fn bytes() -> usize {
-        BYTES.with(|b| b.get())
-    }
 }
 
 #[global_allocator]
 static COUNTING: alloc_count::Counting = alloc_count::Counting;
-
-#[test]
-fn a_syn_the_room_refuses_allocates_no_buffers() {
-    let mut n = Net::clean();
-    let big = TcpConfig {
-        snd_buf: 64 * 1024,
-        rcv_buf: 64 * 1024,
-        snd_buf_max: 1 << 20,
-        rcv_buf_max: 1 << 20,
-        ..TcpConfig::default()
-    };
-    // the sides meet once (ARP)
-    let l0 = n.b.core.tcp_listen(None, 80).unwrap();
-    n.b.core.tcp_post_accept(l0, 1, cfg()).unwrap();
-    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-    n.run_for(3 * MS);
-    let l = n.b.core.tcp_listen(None, 82).unwrap();
-    n.b.core.tcp_post_accept(l, 2, big).unwrap();
-    n.a.core.tcp_connect(IP_B, 82, None, big, n.now).unwrap();
-    let syn = frames(&mut n.a, n.now);
-    assert_eq!(syn.len(), 1);
-    // no room: the SYN costs the heap far less than the 128 KiB of buffers it asks for
-    n.b.core.tcp_set_accept_room(0);
-    let b0 = alloc_count::bytes();
-    deliver(&mut n.b, &syn, n.now);
-    let refused = alloc_count::bytes() - b0;
-    assert!(
-        refused < 8 * 1024,
-        "a refused SYN allocated {refused} bytes"
-    );
-    assert_eq!(n.b.core.tcp_conn_count(), 1);
-    assert!(n.b.core.counters().tcp_listen_overflow >= 1);
-    // the room is there: the same SYN again (a retransmission) builds the connection and its buffers
-    n.b.core.tcp_set_accept_room(u64::MAX);
-    let b0 = alloc_count::bytes();
-    deliver(&mut n.b, &syn, n.now);
-    let taken = alloc_count::bytes() - b0;
-    assert!(taken >= 128 * 1024, "the control: {taken} bytes");
-    assert_eq!(n.b.core.tcp_conn_count(), 2);
-}
 
 #[test]
 fn the_out_of_order_ranges_are_inside_the_charge() {
@@ -1722,4 +1514,660 @@ fn the_out_of_order_ranges_are_inside_the_charge() {
             nettcp::reasm::max_ranges(cap) * nettcp::reasm::RANGE_SLOT_BYTES
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------- NLIM3: the accept queue
+
+/// The sides have met once (ARP is answered), so that a SYN is not held back for a resolution.
+fn met(n: &mut Net) {
+    let l = n.b.core.tcp_listen(None, 79).unwrap();
+    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 79, None, cfg(), n.now).unwrap();
+    n.run_for(3 * MS);
+    n.b.core.tcp_close_listener(l);
+    n.run_for(3 * MS);
+    // (nothing of the meeting is left: its connection is reset on both sides and its records are gone)
+    for c in 1..=2 {
+        n.a.core.tcp_abort(c);
+        n.b.core.tcp_abort(c);
+    }
+    n.run_for(30_000 * MS);
+    assert_eq!(
+        (n.a.core.tcp_conn_count(), n.b.core.tcp_conn_count()),
+        (0, 0)
+    );
+    n.a.events.clear();
+    n.b.events.clear();
+    n.b.gate.asked.clear();
+    n.a.gate.asked.clear();
+}
+
+fn accepted(h: &Host) -> Vec<(u32, ConnId, u16)> {
+    h.events
+        .iter()
+        .filter_map(|e| match e {
+            TcpEvent::Accepted {
+                cookie,
+                conn,
+                remote,
+                ..
+            } => Some((*cookie, *conn, remote.1)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_listener_queues_its_backlog_of_connections_before_any_accept() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 3, cfg()).unwrap();
+    let mut clients = vec![];
+    for _ in 0..5 {
+        let c = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+        clients.push(c);
+        n.run_for(MS);
+    }
+    n.run_for(100 * MS);
+    assert_eq!(n.b.core.tcp_queued(l), 3, "three handshakes completed");
+    assert_eq!(n.b.core.tcp_half_open(l), 0);
+    assert_eq!(n.b.core.tcp_conn_count(), 3);
+    assert_eq!(
+        n.b.core.counters().tcp_listen_overflow,
+        2,
+        "two SYNs were dropped"
+    );
+    assert_eq!(
+        n.b.events
+            .iter()
+            .filter(|e| matches!(e, TcpEvent::AcceptStarved { .. }))
+            .count(),
+        1,
+        "the listener was told once"
+    );
+    assert!(accepted(&n.b).is_empty(), "nothing is accepted yet");
+    // the three that got through are connected on the client side; the others still try
+    let up: Vec<ConnId> = clients
+        .iter()
+        .copied()
+        .filter(|&c| {
+            n.a.core
+                .tcp_info(c)
+                .is_some_and(|i| i.state == State::Established)
+        })
+        .collect();
+    assert_eq!(up, clients[..3].to_vec());
+    // data from a queued peer is acknowledged and held
+    n.a.core.tcp_write(clients[1], b"queued bytes");
+    n.run_for(100 * MS);
+    assert_eq!(
+        n.a.core.tcp_info(clients[1]).unwrap().unacked,
+        0,
+        "acknowledged by a connection nobody has accepted"
+    );
+    // three posts give three accepts in the order the SYNs came, with the data readable
+    for k in 0..3 {
+        n.b.core.tcp_post_accept(l, 10 + k, cfg()).unwrap();
+    }
+    n.b.absorb();
+    let got = accepted(&n.b);
+    assert_eq!(got.len(), 3);
+    assert_eq!(
+        got.iter().map(|g| g.0).collect::<Vec<_>>(),
+        [10, 11, 12],
+        "each post took the oldest"
+    );
+    let ports: Vec<u16> = clients[..3]
+        .iter()
+        .map(|&c| n.a.core.tcp_info(c).unwrap().tuple.lport)
+        .collect();
+    assert_eq!(
+        got.iter().map(|g| g.2).collect::<Vec<_>>(),
+        ports,
+        "in SYN order"
+    );
+    assert_eq!(n.b.core.tcp_readable(got[1].1), 12);
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    n.b.core.tcp_check_indices().unwrap();
+    // the room is back: the SYN's retransmission gets in now
+    n.run_for(3_000 * MS);
+    assert_eq!(
+        n.b.core.tcp_queued(l),
+        2,
+        "the two that were dropped are queued by their retransmissions"
+    );
+}
+
+#[test]
+fn a_backlog_of_one_queues_one_connection_and_drops_the_next_until_it_is_accepted() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 1, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(5 * MS);
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(100 * MS);
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+    assert_eq!(n.b.core.counters().tcp_listen_overflow, 1);
+    assert_eq!(
+        n.b.core.counters().tcp_rst_sent,
+        0,
+        "dropped silently: the peer keeps trying"
+    );
+    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
+    n.run_for(1_500 * MS);
+    n.b.absorb();
+    assert_eq!(
+        n.b.core.tcp_queued(l),
+        1,
+        "the second one got in when room came"
+    );
+    assert_eq!(accepted(&n.b).len(), 1);
+}
+
+#[test]
+fn a_post_takes_the_oldest_queued_connection_at_once_and_the_fin_comes_after_the_accept() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    let c = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(5 * MS);
+    n.a.core.tcp_write(c, b"bye");
+    n.a.core.tcp_shutdown_write(c);
+    n.run_for(50 * MS);
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+    assert!(
+        !has_event(&n.b, |e| matches!(e, TcpEvent::PeerFin { .. })),
+        "a connection nobody has accepted tells nobody of its FIN"
+    );
+    n.b.core.tcp_post_accept(l, 4, cfg()).unwrap();
+    n.b.absorb();
+    let order: Vec<&str> =
+        n.b.events
+            .iter()
+            .filter_map(|e| match e {
+                TcpEvent::Accepted { .. } => Some("accepted"),
+                TcpEvent::PeerFin { .. } => Some("fin"),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(order, ["accepted", "fin"]);
+    let (_, b, _) = accepted(&n.b)[0];
+    assert_eq!(n.b.core.tcp_readable(b), 3);
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+#[test]
+fn admission_is_asked_at_the_syn_and_at_establishment() {
+    let mut n = Net::clean();
+    met(&mut n);
+    n.b.core.set_conn_bytes(1000);
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    // the budget has the record and not the buffers
+    n.b.gate.budget = Some(1000);
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(50 * MS);
+    let conn =
+        n.b.events
+            .iter()
+            .find_map(|e| match e {
+                TcpEvent::Admitted {
+                    conn, bytes: 1000, ..
+                } => Some(*conn),
+                _ => None,
+            })
+            .expect("the SYN's record was admitted");
+    assert_eq!(n.b.core.tcp_info(conn).unwrap().state, State::SynReceived);
+    let asked = n.b.gate.asked.clone();
+    assert_eq!(asked[0], (l, 1000, Admit::Record), "the record, at the SYN");
+    assert!(
+        asked.len() >= 2 && asked[1].1 > 1000 && asked[1].2 == Admit::Buffers,
+        "the buffers, at the last ACK: {asked:?}"
+    );
+    assert_eq!(
+        n.b.core.tcp_half_open(l),
+        1,
+        "a refusal at establishment leaves SYN-RECEIVED"
+    );
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    assert!(n.b.core.counters().tcp_listen_overflow >= 1);
+    // the peer's ACK is ignored; the SYN-ACK gives up, and the record goes back with one Released
+    n.run_for(9_000 * MS);
+    assert_eq!(n.b.core.tcp_conn_count(), 0);
+    let released: Vec<usize> =
+        n.b.events
+            .iter()
+            .filter_map(|e| match e {
+                TcpEvent::Released { conn: c, admitted } if *c == conn => Some(*admitted),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        released,
+        [1000],
+        "one Released, carrying the record's bytes"
+    );
+    assert_eq!(n.b.gate.budget, Some(1000), "and the budget has it back");
+    // with room for both, the same listener takes a connection and `Released` carries the sum
+    n.b.gate.budget = Some(1_000_000);
+    n.a.events.clear();
+    n.b.events.clear();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(50 * MS);
+    let bytes: Vec<usize> =
+        n.b.events
+            .iter()
+            .filter_map(|e| match e {
+                TcpEvent::Admitted { bytes, .. } => Some(*bytes),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(bytes.len(), 2);
+    assert_eq!(bytes[0], 1000);
+    let c = n.b.core.tcp_charged_bytes(
+        n.b.events
+            .iter()
+            .find_map(|e| match e {
+                TcpEvent::Admitted { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .unwrap(),
+    );
+    assert_eq!(bytes[1], c, "the buffers are charged at what they hold");
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+}
+
+#[test]
+fn a_connection_the_heap_cannot_buffer_hands_back_what_was_admitted() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    let _ = l;
+    n.b.gate.budget = Some(1 << 30);
+    let before = n.b.gate.budget;
+    // a SYN whose record the heap cannot take (the probe says no) is dropped with nothing admitted
+    ROOM_REFUSES.with(|r| r.set(true));
+    n.b.core.set_node_room(Some(probe));
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(100 * MS);
+    assert_eq!(n.b.core.tcp_conn_count(), 0);
+    assert!(n.b.core.counters().tcp_no_memory >= 1);
+    assert!(n.b.gate.asked.is_empty(), "the owner was not even asked");
+    assert_eq!(n.b.gate.budget, before);
+    // the heap is back: the SYN's retransmission is taken
+    ROOM_REFUSES.with(|r| r.set(false));
+    n.run_for(1_500 * MS);
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+}
+
+thread_local! {
+    static ROOM_REFUSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn probe(_size: usize, _count: usize) -> bool {
+    !ROOM_REFUSES.with(|r| r.get())
+}
+
+#[test]
+fn closing_a_listener_resets_its_queue_and_half_open() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    let up: Vec<ConnId> = (0..2)
+        .map(|_| {
+            let c = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+            n.run_for(5 * MS);
+            c
+        })
+        .collect();
+    half_open(&mut n, 80, 1);
+    assert_eq!((n.b.core.tcp_queued(l), n.b.core.tcp_half_open(l)), (2, 1));
+    // (a connection an accept took is the owner's, and is left alone)
+    let other = n.b.core.tcp_listen(None, 81).unwrap();
+    let keep = n.a.core.tcp_connect(IP_B, 81, None, cfg(), n.now).unwrap();
+    n.b.core.tcp_post_accept(other, 1, cfg()).unwrap();
+    n.run_for(5 * MS);
+    n.b.core.tcp_close_listener(l);
+    // (the half-open connection's RST is not heard by a peer still in SYN-SENT: it learns at its next SYN)
+    n.run_for(1_500 * MS);
+    assert_eq!(
+        n.b.core.tcp_conn_count(),
+        1,
+        "only the accepted connection is left"
+    );
+    assert_eq!(n.b.core.tcp_listener_count(), 1);
+    for c in up {
+        assert!(
+            n.a.events.iter().any(|e| matches!(
+                e,
+                TcpEvent::Reset { conn, reason: ResetReason::PeerReset } if *conn == c
+            )),
+            "an established peer was reset"
+        );
+    }
+    assert!(
+        has_event(&n.a, |e| matches!(
+            e,
+            TcpEvent::ConnectFailed {
+                reason: FailReason::Refused,
+                ..
+            }
+        )),
+        "the peer of the half-open connection was refused"
+    );
+    assert_eq!(n.a.core.tcp_info(keep).unwrap().state, State::Established);
+    assert_eq!(
+        n.b.events
+            .iter()
+            .filter(|e| matches!(e, TcpEvent::Released { .. }))
+            .count(),
+        3
+    );
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+/// Visits a call makes, for `unrelated` connections elsewhere: closing a listener that holds 3 half-open and 2 queued connections, and
+/// cancelling one of 1,000 posted accepts of another.
+fn own_visits(unrelated: usize) -> (u64, u64, u64) {
+    let mut n = Net::clean();
+    // the unrelated connections: established, on port 80 (accepted)
+    let _ = many_connected(&mut n, unrelated);
+    let l = n.b.core.tcp_listen(None, 82).unwrap();
+    let posts = n.b.core.tcp_listen(None, 83).unwrap();
+    for k in 0..2 {
+        let _ = k;
+        n.a.core.tcp_connect(IP_B, 82, None, cfg(), n.now).unwrap();
+        n.run_for(5 * MS);
+    }
+    half_open(&mut n, 82, 3);
+    assert_eq!((n.b.core.tcp_queued(l), n.b.core.tcp_half_open(l)), (2, 3));
+    for k in 0..1000 {
+        n.b.core.tcp_post_accept(posts, k, cfg()).unwrap();
+    }
+    n.b.core.tcp_check_indices().unwrap();
+    let v0 = n.b.core.tcp_visits();
+    assert!(n.b.core.tcp_cancel_accept(posts, 500));
+    let cancel = n.b.core.tcp_visits() - v0;
+    assert_eq!(n.b.core.tcp_posted_accepts(posts), 999);
+    // what is posted stays in order: the next connection takes cookie 0
+    n.a.core.tcp_connect(IP_B, 83, None, cfg(), n.now).unwrap();
+    n.run_for(10 * MS);
+    n.b.absorb();
+    assert_eq!(accepted(&n.b).last().map(|a| a.0), Some(0));
+    let v0 = n.b.core.tcp_visits();
+    n.b.core.tcp_close_listener(l);
+    let close = n.b.core.tcp_visits() - v0;
+    let v0 = n.b.core.tcp_visits();
+    n.b.core.tcp_close_listener(posts);
+    let close_posts = n.b.core.tcp_visits() - v0;
+    n.b.core.tcp_check_indices().unwrap();
+    (cancel, close, close_posts)
+}
+
+#[test]
+fn closing_a_listener_and_cancelling_an_accept_read_only_their_own() {
+    // Fails if either filters every connection: both sizes would add the unrelated ones.
+    let small = own_visits(100);
+    let big = own_visits(2_000);
+    assert_eq!(small.0, 0, "a cancel reads no connection");
+    assert_eq!(big.0, 0);
+    assert_eq!(small.1, 5, "a close reads the five of its own");
+    assert_eq!(big.1, 5);
+    assert_eq!(
+        (small.2, big.2),
+        (0, 0),
+        "a listener with posts only reads none"
+    );
+}
+
+/// The connections a host admitted since its events were last cleared, in order (each SYN's half-open record is the first admission).
+fn admitted_ids(h: &Host) -> Vec<u32> {
+    let mut v = vec![];
+    for e in &h.events {
+        if let TcpEvent::Admitted { conn, bytes, .. } = e {
+            if *bytes == netcore::tcp_record_bytes() {
+                v.push(*conn);
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn the_ids_of_connections_never_wrap_into_a_live_one() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    // one connection exists, then the counter is brought to the end of its range
+    let first = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(5 * MS);
+    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
+    n.b.absorb();
+    let (_, held, _) = accepted(&n.b)[0];
+    // (the connection `held` is live with a small id: the counter is put at the end of its range, and then onto `held` itself)
+    n.b.core.tcp_set_next_id(u32::MAX);
+    n.b.events.clear();
+    for _ in 0..4 {
+        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+        n.run_for(5 * MS);
+    }
+    let mut ids = admitted_ids(&n.b);
+    n.b.events.clear();
+    n.b.core.tcp_set_next_id(held);
+    for _ in 0..3 {
+        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+        n.run_for(5 * MS);
+    }
+    ids.extend(admitted_ids(&n.b));
+    assert_eq!(ids.len(), 7, "every connection was admitted: {ids:?}");
+    assert!(
+        ids.contains(&u32::MAX),
+        "the counter reached the end of its range: {ids:?}"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &ids {
+        assert!(seen.insert(*id), "an id was given twice: {ids:?}");
+        assert_ne!(
+            *id, held,
+            "the live id {held} was given to another connection: {ids:?}"
+        );
+    }
+    assert!(
+        ids.iter().any(|&i| i < u32::MAX / 2),
+        "the counter went past the end: {ids:?}"
+    );
+    let _ = first;
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+#[test]
+fn a_heap_with_no_room_refuses_what_would_grow_a_table_and_never_aborts() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen(None, 80).unwrap();
+    n.b.core.set_node_room(Some(probe));
+    n.a.core.set_node_room(Some(probe));
+    ROOM_REFUSES.with(|r| r.set(true));
+    // an active open
+    assert_eq!(
+        n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now),
+        Err(ConnectError::NoMemory)
+    );
+    // a listener, an accept
+    assert_eq!(n.b.core.tcp_listen(None, 90), Err(ListenError::NoMemory));
+    assert_eq!(
+        n.b.core.tcp_post_accept(l, 1, cfg()),
+        Err(AcceptError::NoMemory)
+    );
+    assert_eq!(n.b.core.tcp_posted_accepts(l), 0);
+    ROOM_REFUSES.with(|r| r.set(false));
+    // everything works again, and a TIME-WAIT record the heap cannot take is not kept
+    let c = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
+    n.run_for(20 * MS);
+    n.b.absorb();
+    let (_, b, _) = accepted(&n.b)[0];
+    n.a.core.tcp_shutdown_write(c);
+    n.run_for(20 * MS);
+    ROOM_REFUSES.with(|r| r.set(true));
+    n.b.core.tcp_shutdown_write(b);
+    n.run_for(100 * MS);
+    ROOM_REFUSES.with(|r| r.set(false));
+    n.run_for(100 * MS);
+    // (a closed first, so its record is the one the heap refused: none was kept, the refusal counted, and a close with room keeps it)
+    assert_eq!(n.a.core.tcp_time_wait_count(), 0, "no record was kept");
+    assert!(
+        n.a.core.counters().tcp_no_memory >= 1,
+        "the refusal was counted"
+    );
+    n.b.core.tcp_post_accept(l, 2, cfg()).unwrap();
+    let c2 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(20 * MS);
+    n.b.absorb();
+    let b2 = accepted(&n.b).last().unwrap().1;
+    n.a.core.tcp_shutdown_write(c2);
+    n.run_for(20 * MS);
+    n.b.core.tcp_shutdown_write(b2);
+    n.run_for(100 * MS);
+    assert_eq!(
+        n.a.core.tcp_time_wait_count(),
+        1,
+        "with room the record is kept"
+    );
+    // an orphan is a row of its own: with no room the release is a reset, a plain end, not an abort
+    n.b.core.tcp_post_accept(l, 3, cfg()).unwrap();
+    let c3 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.run_for(20 * MS);
+    n.b.absorb();
+    ROOM_REFUSES.with(|r| r.set(true));
+    n.a.core.tcp_release(c3, n.now);
+    assert_eq!(n.a.core.tcp_orphan_count(), 0, "no orphan row without room");
+    ROOM_REFUSES.with(|r| r.set(false));
+    let c4 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.b.core.tcp_post_accept(l, 4, cfg()).unwrap();
+    n.run_for(20 * MS);
+    n.a.core.tcp_release(c4, n.now);
+    assert_eq!(n.a.core.tcp_orphan_count(), 1, "with room it is an orphan");
+    n.run_for(100 * MS);
+    // a row of the set of timers: a write starts the retransmission timer; with no room for its row the connection is reset instead
+    let c5 = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    n.b.core.tcp_post_accept(l, 5, cfg()).unwrap();
+    n.run_for(20 * MS);
+    let no_memory = n.a.core.counters().tcp_no_memory;
+    ROOM_REFUSES.with(|r| r.set(true));
+    assert_eq!(n.a.core.tcp_write(c5, b"data"), 4);
+    n.run_for(20 * MS);
+    ROOM_REFUSES.with(|r| r.set(false));
+    n.run_for(100 * MS);
+    assert!(
+        n.a.core.counters().tcp_no_memory > no_memory,
+        "the refused timer row was counted"
+    );
+    n.a.core.tcp_check_indices().unwrap();
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+/// A SYN|ACK repeating the opening SYN's sequence number, with the right ACK, is taken as the peer's retransmission while the connection has
+/// no rings: it does not finish the handshake, so the buffers are never skipped past the owner's admission (and a debug build never
+/// panics on a connection with no rings that is established).
+#[test]
+fn a_forged_syn_ack_does_not_establish_a_connection_that_has_no_buffers() {
+    use netwire::tcp::{ACK, SYN};
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now)
+        .pop()
+        .expect("the handshake's last ACK");
+    let e = netwire::eth::parse(&ack).unwrap();
+    let ip = netwire::ipv4::parse(e.payload).unwrap();
+    let t = netwire::tcp::parse(ip.payload, ip.header.src, ip.header.dst).unwrap();
+    let forged = forged(&ack, t.seq.wrapping_sub(1), SYN | ACK);
+    n.b.gate.asked.clear();
+    n.b.core.ingress_with(&forged, n.now, &mut n.b.gate);
+    assert_eq!(n.b.core.tcp_half_open(l), 1, "still half-open");
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    assert!(
+        n.b.gate.asked.iter().all(|a| a.2 != Admit::Buffers),
+        "no buffers were admitted for it"
+    );
+    // the real last ACK establishes it, with its buffers asked and admitted
+    n.b.core.ingress_with(&ack, n.now, &mut n.b.gate);
+    n.b.events.extend(n.b.core.take_tcp_events());
+    assert_eq!(n.b.core.tcp_queued(l), 1);
+    assert!(n.b.gate.asked.iter().any(|a| a.2 == Admit::Buffers));
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+#[test]
+fn a_queued_connection_the_peer_resets_leaves_the_queue_and_the_rest_keep_their_order() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 8, cfg()).unwrap();
+    let mut clients = vec![];
+    for _ in 0..3 {
+        clients.push(n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap());
+        n.run_for(5 * MS);
+    }
+    assert_eq!(n.b.core.tcp_queued(l), 3);
+    n.b.events.clear();
+    n.a.core.tcp_abort(clients[1]);
+    n.run_for(50 * MS);
+    assert_eq!(
+        n.b.core.tcp_queued(l),
+        2,
+        "the reset connection left the queue"
+    );
+    let released: Vec<usize> =
+        n.b.events
+            .iter()
+            .filter_map(|e| match e {
+                TcpEvent::Released { admitted, .. } => Some(*admitted),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        released.len(),
+        1,
+        "one Released, carrying what was admitted"
+    );
+    assert!(released[0] > 0);
+    n.b.core.tcp_post_accept(l, 1, cfg()).unwrap();
+    n.b.core.tcp_post_accept(l, 2, cfg()).unwrap();
+    n.b.absorb();
+    let got = accepted(&n.b);
+    assert_eq!(got.len(), 2);
+    n.b.core.tcp_check_indices().unwrap();
+}
+
+#[test]
+fn a_heap_with_no_room_for_a_queue_row_resets_the_connection_that_would_have_waited() {
+    let mut n = Net::clean();
+    met(&mut n);
+    let l = n.b.core.tcp_listen_with(None, 80, 4, cfg()).unwrap();
+    n.b.core.set_node_room(Some(probe));
+    n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
+    let syn = frames(&mut n.a, n.now);
+    deliver(&mut n.b, &syn, n.now);
+    let synack = frames(&mut n.b, n.now);
+    deliver(&mut n.a, &synack, n.now);
+    let ack = frames(&mut n.a, n.now);
+    let before = n.b.core.counters().tcp_no_memory;
+    ROOM_REFUSES.with(|r| r.set(true));
+    n.b.core.ingress_with(&ack[0], n.now, &mut n.b.gate);
+    ROOM_REFUSES.with(|r| r.set(false));
+    n.run_for(100 * MS);
+    assert!(
+        n.b.core.counters().tcp_no_memory > before,
+        "the refusal was counted"
+    );
+    assert_eq!(n.b.core.tcp_queued(l), 0);
+    assert_eq!(n.b.core.tcp_half_open(l), 0);
+    assert_eq!(n.b.core.tcp_conn_count(), 0, "the connection ended");
+    n.b.core.tcp_check_indices().unwrap();
 }

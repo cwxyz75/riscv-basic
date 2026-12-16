@@ -281,6 +281,11 @@ pub struct Conn {
     want_snd: usize,
     want_rcv: usize,
     notes: Notes,
+    /// A passive connection made from a SYN with no buffers yet (`try_accept_unbuffered`): its rings are provided when the handshake's
+    /// last ACK comes, so that a half-open connection costs a record and no more.
+    unbuffered: bool,
+    /// The probe of the heap asked before a new out-of-order range is kept.
+    room: Option<crate::room::NodeRoom>,
 }
 
 impl Conn {
@@ -357,6 +362,8 @@ impl Conn {
             want_snd: 0,
             want_rcv: 0,
             notes: Notes::default(),
+            unbuffered: false,
+            room: None,
         })
     }
 
@@ -478,6 +485,103 @@ impl Conn {
         Some(c)
     }
 
+    /// A passive open from a SYN that holds no buffers (a half-open record, as Linux's request sock): the SYN-ACK advertises
+    /// `min(rcv_buf, 65535)` unscaled and, when the SYN offered scaling, the shift that covers `rcv_buf_max`. The rings come with
+    /// [`Conn::provide_buffers`], which the owner calls when [`Conn::establishes_on`] says a segment would finish the handshake; until
+    /// then no segment can establish the connection or put a byte in it. `None` when the heap has no room even for the record.
+    pub fn try_accept_unbuffered(
+        tuple: Tuple,
+        syn: &Tcp<'_>,
+        iss: u32,
+        cfg: Config,
+        now: Instant,
+    ) -> Option<Conn> {
+        let ws_offer = syn.options.window_scale.map(|_| wscale_for(cfg.rcv_max()));
+        let empty = Config {
+            snd_buf: 0,
+            rcv_buf: 0,
+            ..cfg
+        };
+        let mut c = Conn::base(tuple, empty, iss, now, None)?;
+        // (the real sizes are kept: the slack and the rings are made from them later)
+        c.cfg = cfg;
+        c.space = cfg.rcv_buf.min(10 * usize::from(cfg.mss));
+        c.ws_offer = ws_offer;
+        c.unbuffered = true;
+        c.state = State::SynReceived;
+        c.irs = syn.seq;
+        c.rcv_nxt = syn.seq.wrapping_add(1);
+        c.rcv_adv = c.rcv_nxt.wrapping_add(cfg.rcv_buf.min(65535) as u32);
+        c.rcv_nom = c.rcv_adv;
+        c.snd_wnd = u32::from(syn.window);
+        c.snd_wl1 = syn.seq;
+        c.max_wnd = c.snd_wnd;
+        c.peer_syn_options(&syn.options);
+        c.synack_pending = true;
+        Some(c)
+    }
+
+    /// Is this a connection with no rings yet?
+    pub fn is_unbuffered(&self) -> bool {
+        self.unbuffered
+    }
+
+    /// What [`Conn::provide_buffers`] will have the connection hold (what its owner is asked to admit at the handshake's last ACK).
+    pub fn provide_bytes(&self) -> usize {
+        Conn::charge_for(&self.cfg, self.ws_offer.is_some())
+    }
+
+    /// Would `s` finish the handshake of a connection with no rings: an acceptable segment whose ACK covers our SYN-ACK, without SYN or RST?
+    /// The owner provides the rings (after admitting their bytes) before it gives the segment to `on_segment`; a segment for which this is
+    /// false cannot establish the connection.
+    pub fn establishes_on(&self, s: &Tcp<'_>) -> bool {
+        self.state == State::SynReceived
+            && self.unbuffered
+            && s.has(tcp::ACK)
+            && !s.has(tcp::RST)
+            && !s.has(tcp::SYN)
+            && seq::lt(self.snd_una, s.ack)
+            && seq::le(s.ack, self.snd_nxt)
+            && self.acceptable(s)
+    }
+
+    /// Make the rings of a connection that has none, from its configuration: all or nothing. `false`, with the connection as it was, when the
+    /// heap has no room.
+    pub fn provide_buffers(&mut self) -> bool {
+        if !self.unbuffered {
+            return true;
+        }
+        let slack = self.ws_offer.map_or(0, |s| (1usize << s) - 1);
+        let Some(sbuf) = SendBuf::try_new(self.cfg.snd_buf) else {
+            return false;
+        };
+        let Some(mut rbuf) = Reasm::try_with_slack(self.cfg.rcv_buf, slack) else {
+            return false;
+        };
+        rbuf.set_room(self.room);
+        self.sbuf = sbuf;
+        self.rbuf = rbuf;
+        self.unbuffered = false;
+        true
+    }
+
+    /// Ask this probe before the connection keeps a new out-of-order range.
+    pub fn set_room(&mut self, room: Option<crate::room::NodeRoom>) {
+        self.room = room;
+        self.rbuf.set_room(room);
+    }
+
+    /// A passive connection is handed to an accept that asked for these limits: the buffers may grow to them (the autotuning ceilings are
+    /// those of the accept when lower, never above what the offered window scale covers) and the sizes it asked for are wanted at once (the
+    /// owner grants them if it can). `nodelay` is the accept's.
+    pub fn adopt(&mut self, accept: &Config) {
+        self.cfg.snd_buf_max = accept.snd_buf_max;
+        self.cfg.rcv_buf_max = accept.rcv_buf_max.min(self.cfg.rcv_max());
+        self.cfg.nodelay = accept.nodelay;
+        self.want_snd = self.want_snd.max(accept.snd_buf.min(self.cfg.snd_max()));
+        self.want_rcv = self.want_rcv.max(accept.rcv_buf.min(self.cfg.rcv_max()));
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
@@ -567,6 +671,10 @@ impl Conn {
     }
 
     fn established(&mut self, now: Instant) {
+        debug_assert!(
+            !self.unbuffered,
+            "a connection with no rings never establishes"
+        );
         self.state = if self.pending_close {
             State::FinWait1
         } else {
@@ -935,7 +1043,9 @@ impl Conn {
         // a SYN in SYN-RECEIVED that repeats the one that opened it: the peer retransmitting (answer with the SYN-ACK again),
         // or the SYN-ACK of a simultaneous open (take its ACK)
         let reopen = self.state == State::SynReceived && s.has(tcp::SYN) && s.seq == self.irs;
-        if reopen && !s.has(tcp::ACK) {
+        // (a connection with no rings cannot be finished by a SYN-ACK either: only a segment `establishes_on` allows, after its owner admitted
+        // the rings, does that; this one is taken for the peer's retransmission)
+        if reopen && (!s.has(tcp::ACK) || self.unbuffered) {
             self.synack_pending = true;
             return;
         }

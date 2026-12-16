@@ -1092,7 +1092,8 @@ mod streams {
         assert_eq!(pn::limits::BUF_SET_MAX, 212_992);
         assert_eq!(pn::limits::SND_BUF_AUTO_MAX, 4_194_304);
         assert_eq!(pn::limits::RCV_BUF_AUTO_MAX, 6_291_456);
-        assert_eq!(pn::limits::POSTED_ACCEPTS_MAX, 16);
+        // NLIM3: Linux's `net.core.somaxconn`; a listener's backlog is clamped to it
+        assert_eq!(pn::limits::SOMAXCONN, 4096);
         // a memory refusal is its own status (the stack's heap), neither the pool being full nor an account's limit
         assert_eq!(pn::status::NO_MEMORY, 17);
         assert_eq!(

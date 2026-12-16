@@ -37,7 +37,7 @@ typedef unsigned short sa_family_t;
 #define MSG_DONTWAIT 0x40
 #define MSG_WAITALL 0x100
 #define MSG_NOSIGNAL 0x4000
-#define SOMAXCONN 16
+#define SOMAXCONN 4096
 struct sockaddr { sa_family_t sa_family; char sa_data[14]; };
 struct linger { int l_onoff; int l_linger; };
 int socket(int domain, int type, int protocol);

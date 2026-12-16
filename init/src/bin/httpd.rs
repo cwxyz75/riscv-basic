@@ -1,8 +1,13 @@
 //! `httpd [-p PORT]` (S9-SPEC 10.1): the demo web server. It serves the directory of its `/www` namespace entry on `PORT`
-//! (default 8080) through the network service (`/svc/net`), one thread, one listener and up to eight connections as small
-//! state machines. HTTP/1.0 semantics (one request per connection, `Connection: close`), `GET` and `HEAD` only, every failure a
+//! (default 8080) through the network service (`/svc/net`), one thread, one listener and as many connections as its job has room for, each a
+//! small state machine. HTTP/1.0 semantics (one request per connection, `Connection: close`), `GET` and `HEAD` only, every failure a
 //! status and a close, a file that cannot be finished after its head was sent is **aborted** (a reset), never left looking
 //! complete. The parser and the path sanitising are the pure `http1` crate.
+//!
+//! **Port-driven** (NLIM3): it listens with the largest backlog and waits on one port for the listener's channel (a connection waits), each
+//! connection's socket (bytes to read, or room to write, only while it has output) and the next deadline, which `http1::Deadlines` indexes. It
+//! serves the keys that fired and the connections whose deadline has come, never a scan of every connection and never a nap. A refusal to post or take
+//! an accept (its job is full) stops it accepting until a connection ends.
 #![no_std]
 #![no_main]
 
@@ -11,14 +16,16 @@ extern crate alloc;
 #[path = "../prog.rs"]
 mod prog;
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use http1::{content_type, parse_request, path_segments, response_head, Method};
+use http1::{content_type, parse_request, path_segments, response_head, Deadlines, Method};
 use proto::file::rights;
+use rt::abi::{port_flags, signals};
 use rt::fs::Fs;
-use rt::net::{Net, NetError, Stream};
+use rt::net::{Listener, Net, NetError, Stream};
+use rt::service::HeapRoom;
 use rt::sys;
 
-const MAX_CONNS: usize = 8;
 /// How long a connection may take to send a complete request head, from its accept. The peer's own retransmission decides how late a head can
 /// be on a link that loses frames: a sender's retransmission timer starts at a second or more and doubles (the emulated network's, which the
 /// host's clients go through, at six seconds when its handshake itself was repeated), so a head lost once or twice arrives after several
@@ -28,6 +35,8 @@ const HEAD_TIMEOUT: u64 = 15_000;
 const EXCHANGE_TIMEOUT: u64 = 30_000;
 const DRAIN: u64 = 1000;
 const PIECE: usize = 16 * 1024;
+/// The listener's key on the port; a connection's keys are `id << 1` (its socket readable) and `id << 1 | 1` (room to write).
+const KEY_LISTENER: u64 = 0;
 
 enum Phase {
     /// Reading the request head.
@@ -48,6 +57,11 @@ struct Conn {
     started: u64,
     buf: Vec<u8>,
     phase: Phase,
+    /// The two one-shot bindings of the socket on the port: made once, armed again when the connection waits for what they say.
+    rd_bound: bool,
+    rd_armed: bool,
+    wr_bound: bool,
+    wr_armed: bool,
 }
 
 fn status_response(status: u16) -> Vec<u8> {
@@ -102,6 +116,304 @@ fn respond(www: &mut Fs, method: Method, target: &[u8]) -> (Vec<u8>, Option<(Fs,
     }
 }
 
+/// What a connection's run ends in.
+enum Step {
+    /// Waiting for an event or its deadline (filed).
+    Waits,
+    Done,
+}
+
+/// Arm a one-shot binding on `c`'s socket on `port` for connection `id` (bind it the first time). `false`: it cannot be watched.
+fn arm(port: u64, id: u64, c: &mut Conn, write: bool) -> bool {
+    let key = (id << 1) | u64::from(write);
+    let (bound, armed, mask) = if write {
+        (
+            &mut c.wr_bound,
+            &mut c.wr_armed,
+            signals::WRITABLE | signals::PEER_CLOSED,
+        )
+    } else {
+        (
+            &mut c.rd_bound,
+            &mut c.rd_armed,
+            signals::READABLE | signals::PEER_CLOSED | signals::WRITE_CLOSED,
+        )
+    };
+    if *armed {
+        return true;
+    }
+    let r = if *bound {
+        sys::port_rearm(port, key)
+    } else {
+        sys::port_bind_flags(port, c.s.socket(), mask, key, port_flags::ONESHOT)
+    };
+    if r.status == 0 {
+        *bound = true;
+        *armed = true;
+    }
+    r.status == 0
+}
+
+/// What a connection's run needs besides the connection: the port, the files and the deadline index (apart from the table of
+/// connections, so that a connection is run in place, with no removal and reinsertion of its row).
+struct Tables {
+    port: u64,
+    www: Fs,
+    deadlines: Deadlines,
+}
+
+impl Tables {
+    /// File `id`'s deadline. `false`: the heap has no room for the two rows of the index, and the connection ends (a plain end).
+    fn file(&mut self, id: u64, deadline: u64) -> bool {
+        let len = self.deadlines.len();
+        if !(svc::tree_ask(&mut HeapRoom, 16, len) && svc::tree_ask(&mut HeapRoom, 16, len)) {
+            self.deadlines.remove(id);
+            return false;
+        }
+        self.deadlines.set(id, deadline);
+        true
+    }
+}
+
+struct Server {
+    t: Tables,
+    conns: BTreeMap<u64, Conn>,
+    next_id: u64,
+    finished: u64,
+    /// The job refused an accept: no more are asked for until a connection ends.
+    paused: bool,
+    /// The listener's one-shot binding is armed.
+    listener_armed: bool,
+}
+
+impl Server {
+    /// Is there room in the heap for one more connection's rows: its entry and its two rows of the deadline index?
+    fn room(&self) -> bool {
+        let len = self.conns.len();
+        svc::tree_ask(&mut HeapRoom, 8 + core::mem::size_of::<Conn>(), len)
+            && svc::tree_ask(&mut HeapRoom, 16, len)
+            && svc::tree_ask(&mut HeapRoom, 16, len)
+    }
+
+    /// Run connection `id` as far as it can go (it does what it can do now, never waits) and leave it waiting for an event, with its
+    /// deadline filed; or finished (`true`), and gone.
+    fn serve(&mut self, id: u64, now: u64) -> bool {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return false;
+        };
+        match Server::run(&mut self.t, id, c, now) {
+            Step::Waits => false,
+            Step::Done => {
+                self.t.deadlines.remove(id);
+                self.finished += 1;
+                // (the connection's socket and channel close with it, and its bindings with them)
+                self.conns.remove(&id);
+                self.paused = false;
+                true
+            }
+        }
+    }
+
+    fn run(t: &mut Tables, id: u64, c: &mut Conn, now: u64) -> Step {
+        let exchange_end = c.started + EXCHANGE_TIMEOUT;
+        loop {
+            if now >= exchange_end {
+                return Step::Done;
+            }
+            match &mut c.phase {
+                Phase::Head => {
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match c.s.read(&mut tmp, now) {
+                            Ok(0) => return Step::Done,
+                            Ok(n) => {
+                                c.buf.extend_from_slice(&tmp[..n]);
+                                if http1::head_end(&c.buf).is_some()
+                                    || c.buf.len() > http1::MAX_HEAD
+                                {
+                                    break;
+                                }
+                            }
+                            Err(NetError::TimedOut) => break,
+                            Err(_) => return Step::Done,
+                        }
+                    }
+                    let have_head =
+                        http1::head_end(&c.buf).is_some() || c.buf.len() > http1::MAX_HEAD;
+                    if have_head {
+                        let (head, file) = match parse_request(&c.buf) {
+                            Ok(r) => respond(&mut t.www, r.method, &r.target),
+                            Err(r) => (status_response(r.status()), None),
+                        };
+                        let (f, left) = match file {
+                            Some((f, size)) => (Some(f), size),
+                            None => (None, 0),
+                        };
+                        c.phase = Phase::Send {
+                            out: head,
+                            file: f,
+                            off: 0,
+                            left,
+                        };
+                        continue;
+                    }
+                    let head_end = c.started + HEAD_TIMEOUT;
+                    if now >= head_end {
+                        rt::println!(
+                            "httpd: no complete head after {} ms ({} bytes so far): 408",
+                            now.saturating_sub(c.started),
+                            c.buf.len()
+                        );
+                        c.phase = Phase::Send {
+                            out: status_response(408),
+                            file: None,
+                            off: 0,
+                            left: 0,
+                        };
+                        continue;
+                    }
+                    // waiting for the rest of the head: its bytes, or the head's deadline
+                    if !arm(t.port, id, c, false) {
+                        return Step::Done;
+                    }
+                    if !t.file(id, head_end.min(exchange_end)) {
+                        return Step::Done;
+                    }
+                    return Step::Waits;
+                }
+                Phase::Send {
+                    out,
+                    file,
+                    off,
+                    left,
+                } => {
+                    // refill from the file when the piece is gone
+                    if out.is_empty() && *left > 0 {
+                        if let Some(f) = file.as_mut() {
+                            match f.read(*off, PIECE.min(*left as usize)) {
+                                Ok(d) if !d.is_empty() => {
+                                    *off += d.len() as u64;
+                                    *left -= d.len() as u64;
+                                    *out = d;
+                                }
+                                _ => {
+                                    // the file cannot be finished: a reset, so the body is never taken for complete
+                                    c.s.abort();
+                                    return Step::Done;
+                                }
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        match c.s.try_write(out) {
+                            Ok(n) => {
+                                out.drain(..n);
+                                continue;
+                            }
+                            // no room: wait for the socket to say there is, or for the exchange's end
+                            Err(NetError::TimedOut) => {
+                                if !arm(t.port, id, c, true) {
+                                    return Step::Done;
+                                }
+                                if !t.file(id, exchange_end) {
+                                    return Step::Done;
+                                }
+                                return Step::Waits;
+                            }
+                            Err(_) => return Step::Done,
+                        }
+                    }
+                    if *left == 0 {
+                        c.s.shutdown_write();
+                        c.phase = Phase::Drain { until: now + DRAIN };
+                    }
+                }
+                Phase::Drain { until } => {
+                    let until = *until;
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        match c.s.read(&mut tmp, now) {
+                            Ok(0) | Err(NetError::Stack(_)) => return Step::Done,
+                            Ok(_) => {}
+                            Err(NetError::TimedOut) => break,
+                            Err(_) => return Step::Done,
+                        }
+                    }
+                    if now >= until {
+                        return Step::Done;
+                    }
+                    if !arm(t.port, id, c, false) {
+                        return Step::Done;
+                    }
+                    if !t.file(id, until.min(exchange_end)) {
+                        return Step::Done;
+                    }
+                    return Step::Waits;
+                }
+            }
+        }
+    }
+
+    /// Take every connection that is waiting (until the job has no room for one more, or the stack has none), serving each as it comes.
+    /// `Err(code)`: the stack is gone, or nothing can be accepted and nothing is running to end and make room.
+    fn accept_all(&mut self, listener: &Listener, now: u64) -> Result<(), i32> {
+        while !self.paused {
+            if !self.room() {
+                self.paused = true;
+                break;
+            }
+            match listener.accept(now) {
+                Ok(s) => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.conns.insert(
+                        id,
+                        Conn {
+                            s,
+                            started: now,
+                            buf: Vec::new(),
+                            phase: Phase::Head,
+                            rd_bound: false,
+                            rd_armed: false,
+                            wr_bound: false,
+                            wr_armed: false,
+                        },
+                    );
+                    self.serve(id, now);
+                }
+                Err(NetError::TimedOut) => break,
+                Err(NetError::Closed) => return Err(6), // the stack died: the supervisor restarts us
+                // a refused post or accept (its job is full, or the stack has no room): stop until a connection ends
+                Err(NetError::Stack(_)) | Err(NetError::Sys(_)) => {
+                    self.paused = true;
+                }
+                Err(_) => break,
+            }
+        }
+        if self.paused && self.conns.is_empty() {
+            // nothing runs that could end and make room: a refusal now is a failure now
+            return Err(7);
+        }
+        if !self.paused && !self.listener_armed {
+            let r = sys::port_bind_flags(
+                self.t.port,
+                listener.channel(),
+                signals::READABLE | signals::PEER_CLOSED,
+                KEY_LISTENER,
+                port_flags::ONESHOT,
+            );
+            if r.status == 0 {
+                self.listener_armed = true;
+            } else {
+                // (already bound: arm it again)
+                let r = sys::port_rearm(self.t.port, KEY_LISTENER);
+                self.listener_armed = r.status == 0;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let p = match prog::start() {
@@ -111,7 +423,6 @@ pub fn app_main() -> i32 {
     let mut port = 8080u16;
     // `--quit-after N` (the tests): exit 0 once N connections have finished
     let mut quit_after = u64::MAX;
-    let mut finished = 0u64;
     let mut args = p.args().iter();
     while let Some(a) = args.next() {
         if a == b"-p" {
@@ -132,12 +443,18 @@ pub fn app_main() -> i32 {
         let _ = p.complain(b"", "needs /svc and /www in its view");
         return 3;
     };
-    let mut www = Fs::new_at(www_h, 1 << 16);
+    let www = Fs::new_at(www_h, 1 << 16);
     let net = match Net::connect(&mut Fs::new(svc), b"net", sys::clock_get() + 10_000) {
         Ok(n) => n,
         Err(_) => return 4,
     };
-    let listener = match net.listen_stream(port, MAX_CONNS, 0, sys::clock_get() + 5000) {
+    // the largest backlog: the stack queues the connections, one accept is posted at a time
+    let listener = match net.listen_stream(
+        port,
+        proto::net::limits::SOMAXCONN as usize,
+        0,
+        sys::clock_get() + 5000,
+    ) {
         Ok(l) => l,
         Err(e) => {
             let _ = p.out(alloc::format!("httpd: cannot listen on {port}: {e:?}\n").as_bytes());
@@ -145,142 +462,63 @@ pub fn app_main() -> i32 {
         }
     };
     rt::println!("httpd: listening on {}", listener.port);
-    let mut conns: Vec<Conn> = Vec::new();
+    let port_h = sys::port_create();
+    if port_h.status != 0 {
+        return 8;
+    }
+    let mut srv = Server {
+        t: Tables {
+            port: port_h.a1 as u64,
+            www,
+            deadlines: Deadlines::new(),
+        },
+        conns: BTreeMap::new(),
+        next_id: 1,
+        finished: 0,
+        paused: false,
+        listener_armed: false,
+    };
+    // (connections that came before the binding existed are taken first)
+    if let Err(code) = srv.accept_all(&listener, sys::clock_get()) {
+        return code;
+    }
+    let mut packets = [rt::PortPacket::default(); 32];
     loop {
-        let now = sys::clock_get();
-        let mut busy = false;
-        // new connections
-        while conns.len() < MAX_CONNS {
-            match listener.accept(now) {
-                Ok(s) => {
-                    conns.push(Conn {
-                        s,
-                        started: now,
-                        buf: Vec::new(),
-                        phase: Phase::Head,
-                    });
-                    busy = true;
-                }
-                Err(NetError::TimedOut) => break,
-                Err(NetError::Closed) => return 6, // the stack died: the supervisor restarts us
-                Err(_) => break,
-            }
-        }
-        let mut i = 0;
-        while i < conns.len() {
-            let c = &mut conns[i];
-            let mut done = false;
-            match &mut c.phase {
-                Phase::Head => {
-                    let mut tmp = [0u8; 1024];
-                    match c.s.read(&mut tmp, now) {
-                        Ok(0) => done = true,
-                        Ok(n) => {
-                            busy = true;
-                            c.buf.extend_from_slice(&tmp[..n]);
-                        }
-                        Err(NetError::TimedOut) => {}
-                        Err(_) => done = true,
-                    }
-                    if !done {
-                        let have_head = http1::head_end(&c.buf).is_some();
-                        if have_head || c.buf.len() > http1::MAX_HEAD {
-                            let (head, file) = match parse_request(&c.buf) {
-                                Ok(r) => respond(&mut www, r.method, &r.target),
-                                Err(r) => (status_response(r.status()), None),
-                            };
-                            let (f, left) = match file {
-                                Some((f, size)) => (Some(f), size),
-                                None => (None, 0),
-                            };
-                            c.phase = Phase::Send {
-                                out: head,
-                                file: f,
-                                off: 0,
-                                left,
-                            };
-                            busy = true;
-                        } else if now.saturating_sub(c.started) > HEAD_TIMEOUT {
-                            rt::println!(
-                                "httpd: no complete head after {} ms ({} bytes so far): 408",
-                                now.saturating_sub(c.started),
-                                c.buf.len()
-                            );
-                            c.phase = Phase::Send {
-                                out: status_response(408),
-                                file: None,
-                                off: 0,
-                                left: 0,
-                            };
-                        }
-                    }
-                }
-                Phase::Send {
-                    out,
-                    file,
-                    off,
-                    left,
-                } => {
-                    // refill from the file when the piece is gone
-                    if out.is_empty() && *left > 0 {
-                        if let Some(f) = file.as_mut() {
-                            match f.read(*off, PIECE.min(*left as usize)) {
-                                Ok(d) if !d.is_empty() => {
-                                    *off += d.len() as u64;
-                                    *left -= d.len() as u64;
-                                    *out = d;
-                                }
-                                _ => {
-                                    // the file cannot be finished: a reset, so the body is never taken for complete
-                                    c.s.abort();
-                                    done = true;
-                                }
-                            }
-                        }
-                    }
-                    if !done && !out.is_empty() {
-                        match c.s.write(out, now) {
-                            Ok(n) => {
-                                out.drain(..n);
-                                busy = true;
-                            }
-                            Err(NetError::TimedOut) => {}
-                            Err(_) => done = true,
-                        }
-                    }
-                    if !done && out.is_empty() && *left == 0 {
-                        c.s.shutdown_write();
-                        c.phase = Phase::Drain { until: now + DRAIN };
-                    }
-                }
-                Phase::Drain { until } => {
-                    let mut tmp = [0u8; 512];
-                    match c.s.read(&mut tmp, now) {
-                        Ok(0) | Err(NetError::Stack(_)) => done = true,
-                        Ok(_) => {}
-                        Err(_) => {}
-                    }
-                    if now >= *until {
-                        done = true;
-                    }
-                }
-            }
-            if now.saturating_sub(c.started) > EXCHANGE_TIMEOUT {
-                done = true;
-            }
-            if done {
-                conns.swap_remove(i);
-                finished += 1;
-            } else {
-                i += 1;
-            }
-        }
-        if finished >= quit_after && conns.is_empty() {
-            rt::println!("httpd: served {finished} connections, quitting");
+        if srv.finished >= quit_after && srv.conns.is_empty() {
+            rt::println!("httpd: served {} connections, quitting", srv.finished);
             return 0;
         }
-        if !busy {
-            rt::io::nap(2);
+        // wait for an event, or until the first deadline (none: for ever)
+        let until = srv.t.deadlines.next().unwrap_or(u64::MAX);
+        let w = sys::port_wait_many(srv.t.port, &mut packets, until);
+        let now = sys::clock_get();
+        let n = if w.status == 0 { w.a1 } else { 0 };
+        let mut listener_fired = false;
+        for pk in &packets[..n.min(packets.len())] {
+            if pk.key == KEY_LISTENER {
+                srv.listener_armed = false;
+                listener_fired = true;
+                continue;
+            }
+            let (id, write) = (pk.key >> 1, pk.key & 1 == 1);
+            if let Some(c) = srv.conns.get_mut(&id) {
+                if write {
+                    c.wr_armed = false;
+                } else {
+                    c.rd_armed = false;
+                }
+                srv.serve(id, now);
+            }
+        }
+        // the connections whose deadline has come
+        for id in srv.t.deadlines.pop_due(now) {
+            srv.serve(id, now);
+        }
+        // (a connection that ended makes room; the listener's event, or an unpaused server, takes what waits)
+        if listener_fired || !srv.listener_armed {
+            if let Err(code) = srv.accept_all(&listener, now) {
+                return code;
+            }
         }
     }
 }

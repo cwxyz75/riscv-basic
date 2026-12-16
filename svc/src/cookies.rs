@@ -6,13 +6,13 @@
 //! the first notice is sent again if it has been sent, and if it is still to come its one notice answers both.
 //!
 //! The bound is [`MAX_ANSWERED`] answered cookies (the most recent) and **every pending one** (the caller bounds those: a stream
-//! channel acts on one `Connect`, a listener has at most `POSTED_ACCEPTS_MAX` accepts posted). The charge is T296's: an entry costs
+//! channel acts on one `Connect`, a listener's posted accepts have no count of their own: each is one entry, charged to the account). The charge is T296's: an entry costs
 //! [`ENTRY_BYTES`] and a reserve of [`RESERVE`] bytes for its notice, held bytes of the connection's account, taken when the cookie
 //! arrives (before anything is done) and given back when the entry goes. Pure: no I/O.
 
 use crate::ids::{ENTRY_BYTES, MAX_IDS, RESERVE};
 use crate::{AccountId, Accounts};
-use alloc::collections::VecDeque;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// The answered cookies a table keeps (the same bound as the request-id table).
@@ -28,7 +28,8 @@ enum State {
 
 #[derive(Debug)]
 struct Entry {
-    cookie: u32,
+    /// When the cookie began: the order in which the answered ones are dropped (the oldest first).
+    seq: u64,
     state: State,
 }
 
@@ -48,7 +49,11 @@ pub enum CookieBegin {
 /// One channel's remembered cookies.
 #[derive(Debug, Default)]
 pub struct CookieTable {
-    entries: VecDeque<Entry>,
+    /// Each cookie's entry: a lookup, however many are pending.
+    entries: BTreeMap<u32, Entry>,
+    /// The answered cookies by the order they began: the oldest is the first row.
+    answered: BTreeMap<u64, u32>,
+    next_seq: u64,
 }
 
 impl CookieTable {
@@ -70,25 +75,10 @@ impl CookieTable {
         self.entries.len() as u32 * (ENTRY_BYTES + RESERVE)
     }
 
-    fn position(&self, cookie: u32) -> Option<usize> {
-        self.entries.iter().position(|e| e.cookie == cookie)
-    }
-
-    fn answered(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| matches!(e.state, State::Done(_)))
-            .count()
-    }
-
     fn drop_oldest_answered(&mut self, accounts: &mut Accounts, account: AccountId) -> bool {
-        match self
-            .entries
-            .iter()
-            .position(|e| matches!(e.state, State::Done(_)))
-        {
-            Some(i) => {
-                self.entries.remove(i);
+        match self.answered.pop_first() {
+            Some((_, cookie)) => {
+                self.entries.remove(&cookie);
                 accounts.release_held(account, ENTRY_BYTES + RESERVE);
                 true
             }
@@ -103,13 +93,13 @@ impl CookieTable {
         account: AccountId,
         cookie: u32,
     ) -> CookieBegin {
-        if let Some(i) = self.position(cookie) {
-            return match &self.entries[i].state {
+        if let Some(e) = self.entries.get(&cookie) {
+            return match &e.state {
                 State::Done(bytes) => CookieBegin::Replay(bytes.clone()),
                 State::Pending => CookieBegin::InFlight,
             };
         }
-        while self.answered() >= MAX_ANSWERED {
+        while self.answered.len() >= MAX_ANSWERED {
             self.drop_oldest_answered(accounts, account);
         }
         while accounts
@@ -120,10 +110,15 @@ impl CookieTable {
                 return CookieBegin::Quota;
             }
         }
-        self.entries.push_back(Entry {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
             cookie,
-            state: State::Pending,
-        });
+            Entry {
+                seq,
+                state: State::Pending,
+            },
+        );
         CookieBegin::New
     }
 
@@ -136,30 +131,32 @@ impl CookieTable {
         cookie: u32,
         notice: &[u8],
     ) {
-        let Some(i) = self.position(cookie) else {
+        let Some(e) = self.entries.get_mut(&cookie) else {
             return;
         };
-        if !matches!(self.entries[i].state, State::Pending) {
+        if !matches!(e.state, State::Pending) {
             return;
         }
         let mut bytes = Vec::new();
         if notice.len() > RESERVE as usize || bytes.try_reserve_exact(notice.len()).is_err() {
-            self.entries.remove(i);
+            self.entries.remove(&cookie);
             accounts.release_held(account, ENTRY_BYTES + RESERVE);
             return;
         }
         bytes.extend_from_slice(notice);
-        self.entries[i].state = State::Done(bytes);
+        e.state = State::Done(bytes);
+        self.answered.insert(e.seq, cookie);
     }
 
     /// Forget a **pending** `cookie` (its request ended without a notice: a posted accept whose channel the client closed). An
     /// answered cookie stays: its notice may be asked for again.
     pub fn forget(&mut self, accounts: &mut Accounts, account: AccountId, cookie: u32) {
-        if let Some(i) = self
-            .position(cookie)
-            .filter(|&i| matches!(self.entries[i].state, State::Pending))
+        if self
+            .entries
+            .get(&cookie)
+            .is_some_and(|e| matches!(e.state, State::Pending))
         {
-            self.entries.remove(i);
+            self.entries.remove(&cookie);
             accounts.release_held(account, ENTRY_BYTES + RESERVE);
         }
     }
@@ -171,5 +168,6 @@ impl CookieTable {
             accounts.release_held(account, charged);
         }
         self.entries.clear();
+        self.answered.clear();
     }
 }

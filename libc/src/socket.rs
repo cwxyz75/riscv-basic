@@ -502,22 +502,21 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     let Some((host, port)) = bound else {
         return fail(EDESTADDRREQ);
     };
-    let n = (backlog.max(1) as usize).min(proto::net::limits::POSTED_ACCEPTS_MAX);
+    // Linux: a backlog of 0 or less is 1, and a larger one than `net.core.somaxconn` is clamped to it. The connections wait in the
+    // stack's accept queue; one accept is posted, and each `accept` posts the next.
+    let n = (backlog.max(1) as usize).min(proto::net::limits::SOMAXCONN as usize);
     let made = with_net(|net| {
-        let l = net.listen_stream(
+        net.listen_stream_with(
             port,
-            0,
+            n,
             if nodelay {
                 proto::net::oflags::NODELAY
             } else {
                 0
             },
+            (snd, rcv),
             now() + 5000,
-        )?;
-        for _ in 0..n {
-            l.post(snd, rcv)?;
-        }
-        Ok(l)
+        )
     });
     match made {
         Ok(l) => {

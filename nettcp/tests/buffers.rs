@@ -615,3 +615,39 @@ fn the_footprint_never_falls_as_a_ring_grows() {
         last = f;
     }
 }
+
+thread_local! {
+    static NO_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn heap(_size: usize, _count: usize) -> bool {
+    !NO_ROOM.with(|r| r.get())
+}
+
+/// NLIM3: a new out-of-order range is a row a map may have to allocate a node for; with no room in the heap the segment is dropped
+/// (counted, as a range past the bound is), nothing changes, and nothing aborts. In-order data is not a row.
+#[test]
+fn a_heap_with_no_room_drops_a_segment_that_needs_a_new_range() {
+    let mut r = Reasm::new(1 << 20);
+    r.set_room(Some(heap));
+    assert!(
+        !r.insert(100, &[1u8; 4]).dropped_ooo,
+        "with room it is kept"
+    );
+    NO_ROOM.with(|n| n.set(true));
+    let x = r.insert(500, &[2u8; 4]);
+    assert!(x.dropped_ooo, "a new range with no room is dropped");
+    assert_eq!(r.ooo_ranges().len(), 1, "and nothing changed");
+    // (a segment that merges ranges puts the merged row back, which may need a node too: it is asked as well)
+    assert!(r.insert(104, &[3u8; 4]).dropped_ooo);
+    assert_eq!(r.ooo_ranges().len(), 1);
+    assert!(
+        !r.insert(0, &[4u8; 100]).dropped_ooo,
+        "in-order data is not a row"
+    );
+    NO_ROOM.with(|n| n.set(false));
+    assert!(
+        !r.insert(600, &[5u8; 4]).dropped_ooo,
+        "with room again it is kept"
+    );
+}

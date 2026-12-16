@@ -623,7 +623,7 @@ def run_profiled(cmd, kernel):
         for raw in proc.stdout:
             stamped.append((time.monotonic(), raw))
             stop_at_verdict(proc, raw)
-            if b"httpd: listening on" in raw and not http_client:
+            if b"s9: httpd idle checked" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
                 th = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
                 http_client.append(th)
@@ -721,9 +721,10 @@ def host_tcp_client(tcp_port, emit):
 
 
 def host_httpd_client(tcp_port, emit):
-    """S9 step 7b: the host's own HTTP client against the guest's `httpd` through hostfwd=tcp: 16 connections (a download whose
-    digest is checked, the index, 404, HEAD, 405, three kinds of 400, 414, 431, 505, a hang-up in mid-head, and four downloads
-    at once). Every answer is checked; the server must then quit on its own after the 16th."""
+    """S9 step 7b, NLIM3: the host's own HTTP client against the guest's `httpd` through hostfwd=tcp: 44 connections (a download whose
+    digest is checked, the index, 404, HEAD, 405, three kinds of 400, 414, 431, 505, a hang-up in mid-head, and 32 downloads
+    at once, all with the right digest within the exchange time). Every answer is checked; the server must then quit on its own after
+    the 44th. The client starts once the guest has checked that `httpd` is idle when it has nothing to do."""
     import hashlib, socket, threading, time
     want_sha = hashlib.sha256(tcp_pattern(13, 200_000)).hexdigest()
     bad = []
@@ -804,12 +805,12 @@ def host_httpd_client(tcp_port, emit):
         l, b = get(b"/file.bin")
         results.append(status(l) == 200 and hashlib.sha256(b.partition(b"\r\n\r\n")[2]).hexdigest() == want_sha)
 
-    ts = [threading.Thread(target=dl) for _ in range(4)]
+    ts = [threading.Thread(target=dl) for _ in range(32)]
     for t in ts:
         t.start()
     for t in ts:
-        t.join(timeout=60)
-    check("four downloads at once", len(results) == 4 and all(results))
+        t.join(timeout=100)
+    check("32 downloads at once", len(results) == 32 and all(results))
     emit("##HOSTNET httpd " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
 
 
@@ -894,7 +895,7 @@ def run_streaming(cmd):
             chunks.append(raw)
             last_out[0] = time.monotonic()
             stop_at_verdict(proc, raw)
-            if b"httpd: listening on" in raw and not http_client:
+            if b"s9: httpd idle checked" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
                 t = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
                 http_client.append(t)

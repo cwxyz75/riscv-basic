@@ -1537,6 +1537,9 @@ pub fn net_clients_are_confined() -> Outcome {
                 local_port: 0,
                 local_addr: [0; 4],
                 oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
             };
             let r = net.call_with(&req, &theirs, t(3000));
             // the stack closed what it was sent: our ends see the peer gone
@@ -2215,7 +2218,16 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             match client.connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(3000)) {
                 Ok(c) => {
                     cs.push(c);
-                    ss.push(l.accept(t(3000)).map_err(|_| msg_at(line!()))?);
+                    // (the pool is full at the server's end: its SYN was dropped, or the handshake's last ACK was refused, and the
+                    // connection stayed half-open: the client's end may be up, and no accept ever comes)
+                    match l.accept(t(1500)) {
+                        Ok(s) => ss.push(s),
+                        Err(rt::net::NetError::TimedOut) => {
+                            cs.pop();
+                            break;
+                        }
+                        Err(_) => return Err(msg_at(line!())),
+                    }
                     if cs.len() == 1 {
                         pair_cost = netd_counter(&mut cfg, POOL_USED)? - before;
                         ensure!(pair_cost > 0, "a pair of streams costs bytes");
@@ -2224,7 +2236,7 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
                 Err(e) => {
                     ensure!(
                         e == no_buffers || e == rt::net::NetError::TimedOut,
-                        "the pair beyond the pool is NoBuffers (or its SYN is dropped at the accept gate): {e:?}"
+                        "the pair beyond the pool is NoBuffers (or its SYN is dropped by the listener's admission): {e:?}"
                     );
                     break;
                 }
@@ -2273,20 +2285,24 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
         let (c, s, _l) = pair(&mut client, 7101)?;
         drop((c, s));
         // ---- accepts are charged at the SYN, exactly: a posted accept with explicit buffers is taken only when they fit
+        // (NLIM3: the buffers are the listener's, 128 KiB each, charged at the handshake's last ACK; a connection the pool cannot hold stays
+        // half-open and is never accepted)
         let big = server
-            .listen_stream(7103, 0, 0, t(3000))
+            .listen_stream_with(7103, 8, 0, (131_072, 131_072), t(3000))
             .map_err(|_| msg_at(line!()))?;
-        for _ in 0..8 {
-            big.post(131_072, 131_072).map_err(|_| msg_at(line!()))?;
-        }
         let mut taken = 0;
         let mut keep = Vec::new();
+        let mut kept_servers = Vec::new();
         loop {
             match client.connect_stream([10, 0, 2, 15], 7103, 0, 4096, 4096, t(2500)) {
-                Ok(c) => {
-                    keep.push(c);
-                    taken += 1;
-                }
+                Ok(c) => match big.accept(t(1500)) {
+                    Ok(s) => {
+                        keep.push(c);
+                        kept_servers.push(s);
+                        taken += 1;
+                    }
+                    Err(_) => break,
+                },
                 Err(_) => break,
             }
             ensure!(taken <= 8, "no limit was enforced");
@@ -2295,7 +2311,7 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             taken < 8,
             "the pool took fewer big accepts than were posted: {taken}"
         );
-        drop(keep);
+        drop((keep, kept_servers));
         drop(big);
         // ---- bad handles: a channel where a socket belongs, one socket used twice, both ends of one pair
         let _lb = server
@@ -2310,6 +2326,9 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
                 local_port: 0,
                 local_addr: [0; 4],
                 oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
             };
             let (st, _) = net
                 .call_with(&req, &[theirs], t(3000))
@@ -3231,6 +3250,17 @@ fn run_with_svc(
     extra_ns: Vec<(Vec<u8>, u64)>,
     limit: u64,
 ) -> Result<(i64, Vec<u8>), Detail> {
+    let (p, out_mine) = spawn_with_svc(f, name, args, extra_ns)?;
+    finish_with_svc(p, out_mine, limit)
+}
+
+/// Start `name` with `/svc` (the stack's `net` view) and `extra_ns`; its process handle and the read end of its stdout.
+fn spawn_with_svc(
+    f: &mut Full,
+    name: &[u8],
+    args: &[&[u8]],
+    extra_ns: Vec<(Vec<u8>, u64)>,
+) -> Result<(u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, name)?;
     let image = rt::spawn::ImageRef {
@@ -3258,6 +3288,11 @@ fn run_with_svc(
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
         d
     })?;
+    Ok((p, out_mine))
+}
+
+/// Read what a program spawned by `spawn_with_svc` writes until it ends (killed at `limit` ms), and its exit code (-9999 when killed).
+fn finish_with_svc(p: u64, out_mine: u64, limit: u64) -> Result<(i64, Vec<u8>), Detail> {
     let mut got = Vec::new();
     let mut buf = [0u8; 2048];
     let until = sys::clock_get() + limit;
@@ -3418,7 +3453,8 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
 
 /// `httpd` serving a directory of the memory filesystem for the host's own HTTP client (through `hostfwd=tcp`): the harness
 /// downloads a 200,000-byte file, reads the index, gets 404, 405, 400 (`..`, an encoded `..`, a body), 414, 431 and 505, sends
-/// HEAD, hangs up mid-head, and downloads four files at once; then `httpd` quits after its 16 connections.
+/// HEAD, hangs up mid-head, and downloads 32 files at once; then `httpd` quits after its 44 connections. Before the client starts, `httpd` idles for three seconds and
+/// its CPU time is read (NLIM3: the 2 ms nap it had cost about 1,500 wakes).
 pub fn net_httpd_for_the_host() -> Outcome {
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
@@ -3449,18 +3485,31 @@ pub fn net_httpd_for_the_host() -> Outcome {
             .map_err(|e| msg_e(e, line!()))?;
         let www = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
         sys::debug_write(b"s9: httpd ready\n");
-        let (code, _) = run_with_svc(
+        let (p, out) = spawn_with_svc(
             &mut f,
             b"bin/httpd",
-            &[b"httpd", b"-p", b"7778", b"--quit-after", b"16"],
+            &[b"httpd", b"-p", b"7778", b"--quit-after", b"44"],
             vec![(b"/www".to_vec(), www.ch)],
-            60_000,
         )?;
+        // NLIM3: with nothing to serve it sleeps on its port, with no deadline: the 2 ms nap it had cost about 1,500 wakes in these three
+        // seconds. It is given a moment to start and settle first.
+        nap(500)?;
+        let c0 = sys::process_cpu_ns(p).a1 as u64;
+        nap(3000)?;
+        let c1 = sys::process_cpu_ns(p).a1 as u64;
+        ensure!(
+            c1.saturating_sub(c0) < 3_000_000,
+            "an idle httpd used {} ns of CPU in 3 s",
+            c1.saturating_sub(c0)
+        );
+        // (the host's client starts on this line: with the server idle-checked and waiting)
+        sys::debug_write(b"s9: httpd idle checked\n");
+        let (code, _) = finish_with_svc(p, out, 120_000)?;
         // (httpd quits once it has written its last answer and closed; the stack still owes the host the unacknowledged tail of those
         // answers and their FINs. Behind the lossy relay that takes retransmissions, and stopping the stack at once left one of the four
         // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
         nap(drain_ms(300))?;
-        ensure_eq!(code, 0, "httpd served its 16 connections and quit");
+        ensure_eq!(code, 0, "httpd served its 44 connections and quit");
         Ok(())
     })();
     f.close();
@@ -3505,6 +3554,9 @@ pub fn net_request_ids() -> Outcome {
                     local_port: 5555,
                     local_addr: [0; 4],
                     oflags: 0,
+                    backlog: 0,
+                    snd_buf: 0,
+                    rcv_buf: 0,
                 },
             )
         };
@@ -3830,11 +3882,10 @@ impl Idle {
             let port = 7100 + (self.pairs.len() / PER_ACCOUNT) as u16;
             if self.pairs.len().is_multiple_of(PER_ACCOUNT) {
                 let net = f.connect(b"net")?;
+                // (small buffers, which the listener's connections have; one accept posted, and each `accept` posts the next)
                 let l = net
-                    .listen_stream(port, 0, 0, t(3000))
+                    .listen_stream_with(port, PER_ACCOUNT, 0, (4096, 4096), t(3000))
                     .map_err(|_| msg_at(line!()))?;
-                // (one accept posted: each `accept` posts another with the same buffers)
-                l.post(4096, 4096).map_err(|_| msg_at(line!()))?;
                 self.nets.push((net, l));
             }
             let (net, l) = self.nets.last().ok_or_else(|| msg_at(line!()))?;
@@ -3958,12 +4009,10 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
         let n =
             (netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)? / 560_000).max(1) as usize;
         for round in 0..6u16 {
+            // (the listener's backlog holds the connections: 128 KiB buffers each, none accepted)
             let l = server
-                .listen_stream(7300 + round, 0, 0, t(3000))
+                .listen_stream_with(7300 + round, n, 0, (131_072, 131_072), t(3000))
                 .map_err(|_| msg_at(line!()))?;
-            for _ in 0..n {
-                l.post(131_072, 131_072).map_err(|_| msg_at(line!()))?;
-            }
             let mut held = Vec::new();
             for i in 0..n {
                 let c = client
