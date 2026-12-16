@@ -539,11 +539,7 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // (OLF1: the body comes back by value after a grace period: a call that found the record before it left the table has ended with it, so the record is
     // this thread's alone. The process stays in its box: only the end takes its cell out, KT13)
     let mut process = reclaim(pid, removed);
-    let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
-    {
-        let ran = process.aspace.ran_on().after_change();
-        teardown_mappings(process.aspace.index(), aspace, &ran, &asids);
-    }
+    teardown_space(&mut process, &asids);
     // (OMM4: a big VMO's pages go back in batches on the memory worker, whose `DRAIN_WORK` each release's section end queued: the teardown does not drain on
     // its own path, so its pages come back when the worker has drained them, as a close's do)
     teardown_vmos(&process);
@@ -632,6 +628,15 @@ fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
             );
         }
     }
+}
+
+/// `teardown_memory`'s space: taken out of its cell (vacated) and its mappings taken down. A frame of its own (KT13: the space is held here, by value,
+/// and is larger since it remembers the frees of its tables, T372).
+#[inline(never)]
+fn teardown_space(process: &mut ksys::Process, asids: &kcore::asid::AsidSnapshot) {
+    let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
+    let ran = process.aspace.ran_on().after_change();
+    teardown_mappings(process.aspace.index(), aspace, &ran, asids);
 }
 
 /// `teardown_memory`, part 1.

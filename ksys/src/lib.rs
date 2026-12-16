@@ -72,10 +72,11 @@ pub use proc::{
     put_process, tables_current, tables_prepare, tables_step, tables_undo_step, visit_in,
     visit_owner, vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take,
     vmo_range_unmap_in, vmo_range_unmap_owner, AsCall, CallCtx, CloneRun, LibRange, LibSeg,
-    Machine, MapInfoCall, NoMap, PCtx, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom,
-    ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc,
-    ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
-    PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
+    Machine, MapInfoCall, NoMap, PCtx, PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec,
+    ProcRoom, ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
+    RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,
+    MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    UNMAP_STEP_PTES,
 };
 pub use state::{
     hart, host_cells, host_kobjs, AsProcCx, Left, ProcCx, Shared, ThreadStart, Unit, UserState,

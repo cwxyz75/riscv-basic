@@ -910,7 +910,8 @@ impl<F: PageTableFormat> PageTable<F> {
     }
 
     /// Free the tables on the walks of the pages `[va, va + pages)` that hold nothing and that `keep` does not want (`keep(lo, hi)`: does anything need
-    /// the span `[lo, hi)` the table covers?), the lowest level first. Returns how many it freed. The leaves must be unmapped already.
+    /// the span `[lo, hi)` the table covers?), the lowest level first. Returns how many it freed, and whether one of them was above the lowest level (its span is
+    /// `table_span(1)`, so the tables gone cover more than the pages asked: T372). The leaves must be unmapped already.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `unmap`
     pub fn prune_tables<M: PhysMem>(
         &mut self,
@@ -918,10 +919,11 @@ impl<F: PageTableFormat> PageTable<F> {
         va: u64,
         pages: u64,
         keep: &dyn Fn(u64, u64) -> bool,
-    ) -> u64 {
+    ) -> (u64, bool) {
         let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
         let top = F::LEVELS - 1;
         let mut freed = 0u64;
+        let mut high = false;
         let mut block = va & !(Self::table_span(0) - 1);
         while block < end {
             let at = block.max(va);
@@ -954,13 +956,14 @@ impl<F: PageTableFormat> PageTable<F> {
                 mm.mem.write_u64(slots[level as usize], 0);
                 let _ = mm.db.dec(table);
                 freed += 1;
+                high |= level > 0;
             }
             block = block.saturating_add(Self::table_span(0));
             if block == 0 {
                 break;
             }
         }
-        freed
+        (freed, high)
     }
 
     /// Change the permissions of the 4 KiB leaf at `va` in place (the frame stays): returns the old permissions, or `None` if nothing is

@@ -1254,6 +1254,88 @@ fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
     drop(s2);
 }
 
+/// T372: the section that maps a stack finds the caller's tables stale only when a table of the stack's own range was freed since (the space's ring of frees,
+/// `pruned_in`), says RETRY then to the kernel's caller, which builds what went and asks again with the new generation: ten stale rounds in a row, and the
+/// eleventh spawns. A table freed elsewhere does not matter (up to the ring's eight; the ninth anywhere is stale).
+#[test]
+fn a_stack_whose_tables_a_sibling_frees_again_and_again_is_spawned_in_the_end() {
+    let mut w = world();
+    let big = (ksys::TABLE_CHUNK_PAGES + 512) * 4096;
+    w.record([CODE, 7, 0x1234, big, 0, 0, 0]);
+    let a = [w.ph, REC, 56, 0, 0, 0];
+    let rec = {
+        let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+        ksys::thread_spawn_record(
+            &w.us,
+            &mut own,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            a,
+        )
+        .expect("the record")
+    };
+    macro_rules! mem {
+        () => {
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs)
+        };
+    }
+    let plan = {
+        let mut t = ksys::Spaces::one(&w.us.shared.procs, 2);
+        ksys::thread_spawn_planned(&mut w.us, &mut t, mem!(), (1, 10), a, &rec)
+            .expect("a large stack is planned")
+    };
+    let (start, pages) = (plan.start, plan.pages);
+    // the caller's slices: every table of the stack's range built
+    macro_rules! build {
+        () => {{
+            let sp = w.us.shared.procs[&2].aspace.held_mut();
+            sp.reserve_tables(&mut w.mm, &mut w.jobs, JobId::ROOT, start, pages)
+                .expect("tables");
+            sp.prune_gen()
+        }};
+    }
+    // another thread frees a table: `at` is a page of a range of its own that holds a table and no region
+    macro_rules! free_at {
+        ($at:expr) => {{
+            let sp = w.us.shared.procs[&2].aspace.held_mut();
+            sp.reserve_tables(&mut w.mm, &mut w.jobs, JobId::ROOT, $at, 1)
+                .expect("a table to free");
+            let g = sp.prune_gen();
+            assert!(sp.release_tables(&mut w.mm, &mut w.jobs, JobId::ROOT, $at, 1) > 0);
+            assert_eq!(sp.prune_gen(), g.wrapping_add(1));
+        }};
+    }
+    macro_rules! spawn {
+        ($pre:expr) => {{
+            let mut t = ksys::Spaces::one(&w.us.shared.procs, 2);
+            ksys::thread_spawn_pre(&mut w.us, &mut t, mem!(), (1, 10), (a, $pre), &rec)
+        }};
+    }
+    let mut gen = build!();
+    for round in 0..10u64 {
+        // (a table inside the stack's range goes: the tables are stale, and the call says RETRY to the kernel, changing nothing)
+        free_at!(start + (round * 3 + 1) * 512 * 4096);
+        let r = spawn!(ksys::spawn_pre(start, pages, gen));
+        assert_eq!(r.err(), Some(Status::Retry), "round {round}: stale");
+        gen = build!();
+    }
+    // (frees elsewhere, as many as the ring holds: the tables are whole)
+    for i in 0..8u64 {
+        free_at!(start + pages * 4096 + (i + 4) * (2 << 20));
+    }
+    let r = spawn!(ksys::spawn_pre(start, pages, gen));
+    let mut s = r.expect("the stack is mapped: a free elsewhere is no reason to refuse");
+    w.register(&mut s);
+    assert_eq!(s.stack.unwrap().region, start);
+    // (one more free anywhere than the ring holds: stale again, a conservative answer that other threads' progress makes)
+    let gen = build!();
+    for i in 0..9u64 {
+        free_at!(start + pages * 4096 + (i + 40) * (2 << 20));
+    }
+    let r = spawn!(ksys::spawn_pre(start, pages, gen));
+    assert_eq!(r.err(), Some(Status::Retry), "nine frees since: stale");
+}
+
 /// A `thread_spawn` that is refused gives the thread backstop's unit back exactly once, whichever step refused it: the checks of the record (a bad flag, a stack
 /// the arena cannot hold, both of which release it themselves) and the steps after them (the job's pages: QUOTA at the stack's VMO). A unit given back twice
 /// lets one thread too many in (the backstop test of the suite saw 4097 where 4096 is the limit).
