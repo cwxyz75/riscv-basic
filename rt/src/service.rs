@@ -22,39 +22,60 @@ use svc::{AccountId, Accounts, Begin, ConnTable, CookieBegin, Limits, Room};
 /// system's memory has room again, so these are the only held replies on a timer; a reply held for room waits on the client's WRITABLE (OF3).
 pub const REFUSED_RETRY_TICKS: u64 = 10;
 
-/// What a server keeps free beyond the state it admits: room for the request being served and its reply (`2 * MAX_MESSAGE`).
-pub const ADMISSION_SLACK: usize = 2 * proto::file::MAX_MESSAGE;
-
-/// Fallible admission against the real heap (QDEF2, INVARIANTS SV1): can the heap grow by `bytes` and still leave
-/// [`ADMISSION_SLACK`]? It allocates that much and frees it at once (the heap keeps the one empty chunk, so the growth that follows
-/// takes it); a null result is no. A request that needs more than a medium block would be a mapping of its own, which proves nothing
-/// about the chunks the server's small records are cut from, so then a medium block of the slack alone is probed too: the records
-/// admitted are small, and what the probe leaves free is a chunk's worth.
+/// Fallible admission against the real heap (QDEF2, D20, INVARIANTS SV1): can the heap grow by `bytes`? The caller asks for what its
+/// admission allocates (a record and the nodes a tree insert may split, `svc::split_bytes`), and a reply that may be large is built
+/// where it is, with `try_reserve` and a `NO_MEMORY` reply, so no slack is asked beyond it. The probe allocates `bytes` as blocks of
+/// at most a page and holds them all at once, then frees them: what the admission allocates is small blocks, cut from spans of single
+/// pages, and the heap shows that it can serve that many of them without a run of pages in one piece (D20: a contiguous probe was
+/// refused after a burst, with most of the heap's pages free in fragments). A null result is no.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HeapRoom;
 
-fn probe(bytes: usize) -> bool {
-    let Ok(layout) = alloc::alloc::Layout::from_size_align(bytes, 16) else {
-        return false;
-    };
-    // SAFETY: the layout has a non-zero size (the slack is added); the block is freed with the same layout at once and never read.
-    unsafe {
-        // (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing)
-        let p = core::hint::black_box(alloc::alloc::alloc(layout));
-        if p.is_null() {
-            return false;
-        }
-        alloc::alloc::dealloc(p, layout);
-    }
-    true
-}
+/// The size of the blocks the probe holds at once.
+const PROBE_PIECE: usize = PAGE_BYTES;
+const PAGE_BYTES: usize = 4096;
+/// The most blocks held at once (the rest of a larger ask is one block).
+const PROBE_PIECES: usize = 32;
 
 impl Room for HeapRoom {
     fn room(&mut self, bytes: usize) -> bool {
-        let Some(total) = bytes.checked_add(ADMISSION_SLACK) else {
+        use alloc::alloc::{alloc, dealloc, Layout};
+        let pieces = (bytes / PROBE_PIECE).min(PROBE_PIECES);
+        let rest = bytes - pieces * PROBE_PIECE;
+        let (Ok(piece), Ok(tail)) = (
+            Layout::from_size_align(PROBE_PIECE, 16),
+            Layout::from_size_align(rest.max(1), 16),
+        ) else {
             return false;
         };
-        probe(total) && (total <= heapcore::MEDIUM_MAX || probe(ADMISSION_SLACK))
+        let mut held = [core::ptr::null_mut::<u8>(); PROBE_PIECES];
+        let mut got = 0;
+        let mut ok = true;
+        // SAFETY: every layout has a non-zero size; each block is freed with the layout it was allocated with, once, and none is read or
+        // written. (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing.)
+        unsafe {
+            while got < pieces {
+                let p = core::hint::black_box(alloc(piece));
+                if p.is_null() {
+                    ok = false;
+                    break;
+                }
+                held[got] = p;
+                got += 1;
+            }
+            if ok && rest > 0 {
+                let p = core::hint::black_box(alloc(tail));
+                if p.is_null() {
+                    ok = false;
+                } else {
+                    dealloc(p, tail);
+                }
+            }
+            for &p in &held[..got] {
+                dealloc(p, piece);
+            }
+        }
+        ok
     }
 }
 
@@ -390,7 +411,10 @@ impl<C> Core<C> {
         if !self.accounts.would_admit_conn(account) {
             return Err(svc::Refuse::Quota);
         }
-        if !HeapRoom.room(svc::conn_bytes::<Slot<C>>()) {
+        if !HeapRoom.room(svc::split_bytes(
+            self.conns.len(),
+            svc::conn_bytes::<Slot<C>>(),
+        )) {
             return Err(svc::Refuse::NoMemory);
         }
         Ok(())

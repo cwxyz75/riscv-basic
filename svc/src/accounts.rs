@@ -292,9 +292,13 @@ impl Accounts {
         if self.v.len() >= u32::MAX as usize {
             return Err(Refuse::Quota);
         }
-        if !room
-            .room(ACCOUNT_BYTES as usize + crate::conns::node_bytes(core::mem::size_of::<Acct>()))
-        {
+        if !room.room(
+            ACCOUNT_BYTES as usize
+                + crate::conns::split_bytes(
+                    self.v.len(),
+                    crate::conns::node_bytes(core::mem::size_of::<Acct>()),
+                ),
+        ) {
             return Err(Refuse::NoMemory);
         }
         // The nearest limiting ancestor: the parent if it limits (the root always does), else the parent's own `up`.

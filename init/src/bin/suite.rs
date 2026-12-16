@@ -30566,9 +30566,12 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         "a program image is read after the client has closed everything"
     );
     f.close();
-    // Three more rounds, each filling to the refusal and closing everything (the counts and the pages after each close are printed: D20).
+    // (the server reads the closes as they come: give it a moment before looking)
+    rt::io::nap(200);
+    let (used, _) = job_use(mj, R::Pages)?;
+    // Three more rounds, each filling to the refusal and closing everything (D20).
     let mut counts = vec![first];
-    let mut pages = Vec::new();
+    let mut pages = vec![(1, used, base)];
     for round in 2..=4 {
         let (more, refused) = fill(&mut root)?;
         ensure_eq!(refused, S::NoMemory.code(), "the same refusal again");
@@ -30582,9 +30585,29 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         pages.push((round, used, base));
     }
     println!("a_server_out_of_memory_refuses_and_lives: connections and accounts admitted per round {counts:?}; pages (round, used, baseline) just after each close {pages:?}");
-    // What a round admits is printed and not asserted: on the target the counts were 1022, 851, 319 and 511 and the pages stayed at the limit after every
-    // close. It is not the accounts (freed at their close, `svc/tests/conns.rs`); the probable cause and the options are work item D20, which says what
-    // to assert once it is settled. What holds, and is checked above: a refusal is NO_MEMORY, the server stays up and serves a program image again.
+    // What the heap can pin (D20, `heapcore/tests/model.rs`): after the closes the job holds the one empty chunk the heap keeps and the chunk
+    // that the blocks of the thread's cache pin (a shortage gives both back), so at most two chunks beyond the baseline, and the same after every round
+    // (nothing ratchets). A round can lose to the one before only what that one left pinned, one chunk, out of what it fills (the job's 128 pages and that chunk).
+    let chunk = rt::heap::CHUNK_PAGES as u64;
+    for &(round, used, base) in &pages {
+        ensure!(
+            used <= base + 2 * chunk,
+            "round {round}: pages did not come back: {used} against a baseline of {base} and two chunks"
+        );
+        ensure!(
+            used <= pages[0].1,
+            "round {round}: pages after the close grew: {used} against {} after the first",
+            pages[0].1
+        );
+    }
+    for (round, &n) in counts.iter().enumerate() {
+        ensure!(
+            n * (128 + chunk as usize) >= counts[0] * 128,
+            "round {}: {n} admitted against {} in the first (the most one chunk pinned can cost)",
+            round + 1,
+            counts[0]
+        );
+    }
     sys::handle_close(rootj);
     Ok(())
 }

@@ -34,6 +34,21 @@ pub const fn conn_bytes<C>() -> usize {
     node_bytes(8 + core::mem::size_of::<Conn<C>>()) + node_bytes(16) + node_bytes(8)
 }
 
+/// What one insert into a B-tree of `len` entries may allocate, when one entry costs `one` bytes (the figure of [`conn_bytes`] or
+/// [`node_bytes`]): a tree of `n` entries is at least half full below the root (a node has 5 to 11 entries, so 6 to 12 edges), so its
+/// height is at most `ceil(log6 n) + 1`, and one insert splits at most one node per level and adds a root, so at most `height + 1` new
+/// nodes (QDEF2 review, finding 6; D20). The runtime asks its heap for this much before an insert, because `BTreeMap` cannot report a
+/// refused allocation: a server needs no slack beyond it.
+pub const fn split_bytes(len: usize, one: usize) -> usize {
+    let n = len as u64 + 1;
+    let (mut h, mut reach) = (1usize, 6u64);
+    while reach < n {
+        reach = reach.saturating_mul(6);
+        h += 1;
+    }
+    one.saturating_mul(h + 2)
+}
+
 struct Conn<C> {
     state: C,
     account: AccountId,
@@ -91,7 +106,7 @@ impl<C> ConnTable<C> {
         state: C,
     ) -> Result<u64, Refuse> {
         accounts.can_charge_conn(account)?;
-        if !room.room(conn_bytes::<C>()) {
+        if !room.room(split_bytes(self.map.len(), conn_bytes::<C>())) {
             return Err(Refuse::NoMemory);
         }
         accounts.charge_conn(account)?;

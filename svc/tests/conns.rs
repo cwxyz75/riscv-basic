@@ -1,7 +1,10 @@
 //! The connection table against QDEF2's rules: reaping asks for one account's subtree (never every connection), the child links of the
 //! accounts survive any order of closes, and what admitting a connection or an account costs the heap is within the figure the server
 //! asks its heap for first (`conn_bytes`, `ACCOUNT_BYTES`).
-use svc::{conn_bytes, AccountId, Accounts, Always, ConnTable, Limits, ACCOUNT_BYTES, ROOT};
+use svc::{
+    conn_bytes, split_bytes, AccountId, Accounts, Always, ConnTable, Limits, Room, ACCOUNT_BYTES,
+    ROOT,
+};
 
 #[test]
 fn reap_walks_only_the_full_accounts_subtree() {
@@ -210,47 +213,38 @@ fn closed_accounts_give_their_records_back_to_the_heap() {
     }
 }
 
-/// The page-count bound of an admission (QDEF2 review, finding 6). The runtime asks its heap for one block of `conn_bytes + SLACK` before
-/// it admits (`rt::service::HeapRoom`, `SLACK = 2 * proto::file::MAX_MESSAGE`); a success leaves a free run of that many bytes in a chunk,
-/// from which every span the insert needs is cut. What the insert needs, at most: a B-tree of `n` entries is at least half full below the
-/// root (a node has 5 to 11 entries, so 6 to 12 edges), so its height is at most `ceil(log6 n) + 1`, and one insert splits at most one node per
-/// level and adds a root: `height + 1` new nodes in each of the three structures of `conn_bytes`, each no larger than the node it counts.
-/// The test holds that product within the slack, for the connection counts a heap can hold (a connection costs more than 64 bytes, so a 4 GiB
-/// heap holds under 2^26), and holds the measured worst insert within it.
-const SLACK: usize = 2 * 33 * 1024;
+/// What an insert allocates is within what it asked its heap for (QDEF2 review, finding 6; D20). The runtime probes the heap for
+/// `split_bytes(len, conn_bytes)` before it admits, with no slack beyond it, and `BTreeMap` cannot report a refused allocation, so the
+/// ask must cover the worst insert: a tree of `n` entries is at least half full below the root, its height is at most `ceil(log6 n) + 1`,
+/// and one insert splits at most one node per level and adds a root. The test records the ask of every insert and holds what the
+/// allocator saw within it, over a hundred thousand inserts.
+struct Asked(usize);
 
-fn height_bound(n: u64) -> usize {
-    let mut h = 1;
-    let mut reach = 6u64;
-    while reach < n {
-        reach *= 6;
-        h += 1;
+impl Room for Asked {
+    fn room(&mut self, bytes: usize) -> bool {
+        self.0 = bytes;
+        true
     }
-    h + 1
 }
 
 #[test]
-fn an_admissions_split_chain_is_within_the_probes_slack() {
-    for n in [1u64, 100, 10_000, 1 << 20, 1 << 26] {
-        let chain = (height_bound(n) + 1) * conn_bytes::<[u64; 12]>();
-        assert!(
-            chain <= SLACK + conn_bytes::<[u64; 12]>(),
-            "n = {n}: {chain}"
-        );
-        let big = (height_bound(n) + 1) * conn_bytes::<[u64; 40]>();
-        assert!(
-            big <= SLACK + conn_bytes::<[u64; 40]>(),
-            "n = {n}: {big} (a 320-byte state)"
-        );
-    }
-    // and what the allocator saw, over a hundred thousand inserts, never exceeded the chain's bound for that count
+fn an_admissions_allocation_is_within_what_it_asked_for() {
     let mut acc = Accounts::new(Limits::NONE);
     let mut t: ConnTable<[u64; 12]> = ConnTable::new();
+    let mut room = Asked(0);
     for i in 0..100_000u64 {
-        let (_, b) = allocated(|| t.insert(&mut acc, &mut Always, ROOT, [0; 12]).unwrap());
-        assert!(
-            b <= (height_bound(i + 1) + 1) * conn_bytes::<[u64; 12]>(),
-            "insert {i}: {b}"
-        );
+        let (_, b) = allocated(|| t.insert(&mut acc, &mut room, ROOT, [0; 12]).unwrap());
+        assert!(b <= room.0, "insert {i}: {b} allocated, {} asked", room.0);
+    }
+    // (and the ask is the record and the chain: it grows with the count, by the height, and is a few nodes for a small table)
+    assert_eq!(room.0, split_bytes(100_000 - 1, conn_bytes::<[u64; 12]>()));
+    assert!(split_bytes(0, conn_bytes::<[u64; 12]>()) <= 3 * conn_bytes::<[u64; 12]>());
+    // the same for an account's record
+    let mut acc = Accounts::new(Limits::NONE);
+    let mut room = Asked(0);
+    for i in 0..50_000u64 {
+        let (r, b) = allocated(|| acc.open(&mut room, ROOT, Limits::NONE));
+        r.unwrap();
+        assert!(b <= room.0, "account {i}: {b} allocated, {} asked", room.0);
     }
 }

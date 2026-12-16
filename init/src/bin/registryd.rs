@@ -52,7 +52,7 @@ fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<Vec<u8
         a,
         payload,
     }
-    .encode()
+    .try_encode()?
     .ok()
 }
 

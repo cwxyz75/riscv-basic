@@ -217,14 +217,19 @@ impl Devd {
             a,
             payload,
         }
-        .encode();
+        .try_encode();
         match bytes {
-            Ok(b) => {
+            // (the heap is out of memory for a reply: a short NO_MEMORY, which is a header alone, and the connection lives)
+            None if !payload.is_empty() => {
+                self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+            }
+            None => self.core.close_conn(key),
+            Some(Ok(b)) => {
                 if self.core.send(key, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
-            Err(_) => self.core.close_conn(key),
+            Some(Err(_)) => self.core.close_conn(key),
         }
     }
 }
@@ -407,7 +412,17 @@ impl Service for Devd {
                 match node {
                     Node::Null => self.send(key, txid, 0, 0, &[]),
                     Node::Zero => {
-                        let z = alloc::vec![0u8; len];
+                        let mut z = Vec::new();
+                        if z.try_reserve_exact(len).is_err() {
+                            return self.send(
+                                key,
+                                txid,
+                                rt::abi::status::Status::NoMemory.code(),
+                                0,
+                                &[],
+                            );
+                        }
+                        z.resize(len, 0);
                         self.send(key, txid, 0, len as u64, &z);
                     }
                     Node::Urandom if len == 0 => self.send(key, txid, 0, 0, &[]),
