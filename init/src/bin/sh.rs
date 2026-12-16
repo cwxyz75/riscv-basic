@@ -1139,10 +1139,20 @@ impl Os {
                         }
                         return true;
                     }
-                    svc::Begin::InFlight
-                    | svc::Begin::Quota
-                    | svc::Begin::NoMemory
-                    | svc::Begin::Lost => {
+                    svc::Begin::Quota | svc::Begin::NoMemory => {
+                        // (no room to remember the request: it is refused, and not recorded, so that the program is told ENOMEM now and not by a timeout)
+                        close_all(hs);
+                        if let Some(b) = self.chains.broker(pid) {
+                            let m = proto::spawn::encode_reply(
+                                proto::file::peek_txid(msg).unwrap_or(0),
+                                Status::NoMemory.code(),
+                                0,
+                            );
+                            sys::channel_write(b.ch, m.as_ptr(), m.len(), core::ptr::null(), 0);
+                        }
+                        return true;
+                    }
+                    svc::Begin::InFlight | svc::Begin::Lost => {
                         close_all(hs);
                         return true;
                     }
@@ -1533,7 +1543,8 @@ impl Os {
                     None => {
                         sys::process_kill(ph, -1);
                         self.forget_desc(id);
-                        reply(proto::file::status::UNAVAILABLE, 0, None)
+                        // (no room to watch it or to give its handle: no memory, the program's ENOMEM, as the interactive start says)
+                        reply(Status::NoMemory.code(), 0, None)
                     }
                 }
             }
@@ -1957,15 +1968,26 @@ impl Os {
             return Err(HostError::Other(String::from("bad command name")));
         }
         let path: Vec<u8> = [&b"bin/"[..], name].concat();
-        let mut file = self.root.open(&path, 0, rights::READ).map_err(|_| {
+        // (a file server with no memory to answer is no memory, not a missing program: ENOMEM and not ENOENT)
+        let no_image = |e: i32| {
+            if e == Status::NoMemory.code()
+                || e == Status::Quota.code()
+                || e == proto::file::status::QUOTA
+            {
+                HostError::Other(shell_core::launcher_refusal(e))
+            } else {
+                HostError::NotFound
+            }
+        };
+        let mut file = self.root.open(&path, 0, rights::READ).map_err(|e| {
             drop_stdio(stdio);
-            HostError::NotFound
+            no_image(e)
         })?;
         let image = file.get_vmo();
         file.close();
-        let (vmo, offset, len) = image.map_err(|_| {
+        let (vmo, offset, len) = image.map_err(|e| {
             drop_stdio(stdio);
-            HostError::NotFound
+            no_image(e)
         })?;
         let want = rights::READ | rights::ENUMERATE;
         let trust = self.trusted.iter().position(|t| t.name == name);

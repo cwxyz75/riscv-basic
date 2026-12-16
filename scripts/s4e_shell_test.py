@@ -871,8 +871,10 @@ def main():
             fail(s, f"the descendants did not start: {live} live `busybox sleep 30` (want 100, steady)")
         time.sleep(0.2)
     print(f"spawnmany: {live} live descendants of one program", flush=True)
-    # (what a live `busybox sleep` costs the machine: each program has its own copy of the image's pages, its stack and a first heap chunk, QDEF1 follow-up)
+    # (what a live `busybox sleep` costs the machine, all in: its own copy of the image's pages, its stack and first heap chunk, and what the shell, the file servers and the kernel keep for it; QDEF1 follow-up)
     free_after = meminfo()
+    if "MemFree" not in free_before or "MemFree" not in free_after:
+        fail(s, "cat /proc/meminfo gave no MemFree")
     spent = free_before["MemFree"] - free_after["MemFree"]
     print(f"spawnmany: MemFree {free_before['MemFree']} kB before, {free_after['MemFree']} kB after: {spent / max(live, 1):.0f} kB per live descendant "
           f"(Committed_AS {free_before.get('Committed_AS')} -> {free_after.get('Committed_AS')} kB)", flush=True)

@@ -86,6 +86,9 @@ pub enum SpawnError {
     AbiMismatch,
     /// A syscall failed (the kernel status).
     Sys(i32),
+    /// The job holds as many processes as it may (`process_create_in` was refused `QUOTA`): a limit, the `EAGAIN` of `posix_spawn` and not an
+    /// `ENOMEM` (QDEF1 follow-up; a page or kernel-bytes limit is `Sys(QUOTA)`, which C reads as `ENOMEM`, OD188).
+    ProcessLimit,
 }
 
 const PF_R: u64 = 1;
@@ -293,7 +296,12 @@ fn spawn_src_exact<S: Source + ?Sized>(
     }
     let p = sys::process_create_in(job);
     if p.status != 0 {
-        return early(handles, sys_err(p.status));
+        let e = if p.status == abi::status::Status::Quota.code() {
+            SpawnError::ProcessLimit
+        } else {
+            sys_err(p.status)
+        };
+        return early(handles, e);
     }
     let proc = p.a1 as u64;
     label_process(proc, startup, handles);
@@ -392,14 +400,10 @@ pub fn map_image_src<S: Source + ?Sized>(
     let mut stack_top = STACK_TOP;
     if parsed.pie {
         // (both reservations stay until both are made, so that the stack cannot be given the image's place; then both go)
-        let Ok(b) = reserve(proc, parsed.span, job) else {
-            return Err(SpawnError::TooBig);
-        };
+        let b = reserve(proc, parsed.span, job).map_err(sys_err)?;
         let st = reserve(proc, (STACK_RESERVE_PAGES + 2) * 4096, job);
         let given = sys::process_unmap_range(proc, b, parsed.span).status;
-        let Ok(st) = st else {
-            return Err(SpawnError::TooBig);
-        };
+        let st = st.map_err(sys_err)?;
         if given != 0
             || sys::process_unmap_range(proc, st, (STACK_RESERVE_PAGES + 2) * 4096).status != 0
         {
@@ -577,16 +581,16 @@ fn build_and_start<S: Source + ?Sized>(
 /// stands until then). A RESERVE VMO is charged nothing until it is committed and this one never is (OD192: an ordinary VMO would be charged its whole size
 /// to `job` for as long as the reservation stands). Only for a process that has not started (nobody else maps into it between this and the mappings that
 /// follow).
-fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, ()> {
+fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
     let v = sys::vmo_create_flags(bytes / 4096, job, abi::vmo_flags::RESERVE);
     if v.status != 0 {
-        return Err(());
+        return Err(v.status);
     }
     let vmo = v.a1 as u64;
     let m = sys::process_map_anywhere(proc, vmo, 0, bytes, PF_R);
     sys::handle_close(vmo);
     if m.status != 0 {
-        return Err(());
+        return Err(m.status);
     }
     Ok(m.a1 as u64)
 }

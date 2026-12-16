@@ -174,10 +174,13 @@ pub fn may_pass_on(held: Option<&[Held]>, name: &[u8], source: &[u8], writable: 
 /// and not the `EIO` of an unavailable server (QDEF1).
 pub fn launcher_refusal(status: i32) -> alloc::string::String {
     use alloc::format;
-    if status == abi::status::Status::NoMemory.code() {
+    // (a job's page or kernel-bytes limit is the kernel's `Quota` and `ENOMEM` to C, the same as a machine with no memory: OD188. A limit on
+    // processes comes as the file `QUOTA`, which is `EAGAIN`)
+    if status == abi::status::Status::NoMemory.code() || status == abi::status::Status::Quota.code()
+    {
         format!("{NO_MEMORY_MSG} ({status})")
-    } else if status == abi::status::Status::Quota.code() || status == proto::file::status::QUOTA {
-        format!("quota (the program's job is at a limit: {status})")
+    } else if status == proto::file::status::QUOTA {
+        format!("quota (a limit on the program's processes or its file server account: {status})")
     } else {
         format!("could not start ({status})")
     }

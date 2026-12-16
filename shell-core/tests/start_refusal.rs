@@ -11,8 +11,16 @@ fn a_start_without_memory_is_answered_no_memory() {
 }
 
 #[test]
-fn a_start_over_a_limit_is_answered_quota() {
+fn a_jobs_memory_limit_is_enomem_like_a_machine_without_memory() {
+    // (OD188: the kernel's Quota is ENOMEM to C; libc maps -5 and -15 alike)
     let m = launcher_refusal(Status::Quota.code());
+    assert_eq!(start_refusal_status(&m), Status::NoMemory.code());
+}
+
+#[test]
+fn a_limit_on_processes_is_answered_quota() {
+    // (the launcher answers `file::status::QUOTA` for it: EAGAIN)
+    let m = launcher_refusal(proto::file::status::QUOTA);
     assert_eq!(start_refusal_status(&m), proto::file::status::QUOTA);
 }
 

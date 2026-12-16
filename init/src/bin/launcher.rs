@@ -322,6 +322,8 @@ fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64], tok: &rt::offload::Token) -> (i3
                 SpawnError::AbiMismatch => status::ABI_MISMATCH,
                 SpawnError::TooBig => abi::status::Status::TooBig.code(),
                 SpawnError::Sys(s) => s,
+                // (a limit on processes: the program's `EAGAIN`; the kernel's QUOTA of memory passes as it is and is `ENOMEM`, OD188)
+                SpawnError::ProcessLimit => status::QUOTA,
             };
             (st, None)
         }

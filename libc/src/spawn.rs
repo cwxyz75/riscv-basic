@@ -468,7 +468,15 @@ fn shell_call(
     }
     if r.status != 0 {
         let sent = r.status == timed_out || r.status == rt::abi::status::Status::PeerClosed.code();
-        return Err((if r.status == timed_out { 110 } else { 5 }, sent));
+        // (no memory for the request is ENOMEM, as `posix_spawn` says on Linux; only what has no errno of its own is EIO)
+        return Err((
+            if r.status == timed_out {
+                110
+            } else {
+                status_errno(r.status)
+            },
+            sent,
+        ));
     }
     Ok((buf[..r.a1.min(16)].to_vec(), (r.a2 == 1).then_some(got[0])))
 }
