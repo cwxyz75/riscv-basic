@@ -909,9 +909,54 @@ impl<F: PageTableFormat> PageTable<F> {
         Ok(built)
     }
 
+    /// `prune_tables` for the walk of `at`: the tables on it that go, and the widest span among them. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `unmap`
+    #[inline(never)]
+    fn prune_walk<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        at: u64,
+        keep: &dyn Fn(u64, u64) -> bool,
+    ) -> (u64, u64) {
+        let top = F::LEVELS - 1;
+        let (mut freed, mut widest) = (0u64, 0u64);
+        // frames[l] is the table of level l on the walk of `at` and slots[l] the slot above it that leads to it; `lowest` is the lowest level that has one
+        let mut frames = [0 as Pfn; MAX_LEVELS];
+        let mut slots = [0u64; MAX_LEVELS];
+        frames[top as usize] = self.root;
+        let mut lowest = top;
+        for level in (1..=top).rev() {
+            let slot = (frames[level as usize] << 12) + index(at, level) * 8;
+            let pte = mm.mem.read_u64(slot);
+            if !F::is_valid(pte) || F::is_leaf(pte, level) {
+                break;
+            }
+            frames[(level - 1) as usize] = F::pfn_of(pte);
+            slots[(level - 1) as usize] = slot;
+            lowest = level - 1;
+        }
+        // (the root is never freed)
+        for level in lowest..top {
+            let table = frames[level as usize];
+            let base = at & !(Self::table_span(level) - 1);
+            if keep(base, base.saturating_add(Self::table_span(level))) {
+                break;
+            }
+            let empty = (0..512).all(|i| !F::is_valid(mm.mem.read_u64((table << 12) + i * 8)));
+            if !empty {
+                break;
+            }
+            mm.mem.write_u64(slots[level as usize], 0);
+            let _ = mm.db.dec(table);
+            freed += 1;
+            widest = widest.max(Self::table_span(level));
+        }
+        (freed, widest)
+    }
+
     /// Free the tables on the walks of the pages `[va, va + pages)` that hold nothing and that `keep` does not want (`keep(lo, hi)`: does anything need
-    /// the span `[lo, hi)` the table covers?), the lowest level first. Returns how many it freed, and whether one of them was above the lowest level (its span is
-    /// `table_span(1)`, so the tables gone cover more than the pages asked: T372). The leaves must be unmapped already.
+    /// the span `[lo, hi)` the table covers?), the lowest level first. Returns how many it freed, and the widest span of the tables it freed (0 if none: `table_span` of the highest level that went, so the
+    /// tables gone cover more than the pages asked, T372). The leaves must be unmapped already.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `unmap`
     pub fn prune_tables<M: PhysMem>(
         &mut self,
@@ -919,51 +964,21 @@ impl<F: PageTableFormat> PageTable<F> {
         va: u64,
         pages: u64,
         keep: &dyn Fn(u64, u64) -> bool,
-    ) -> (u64, bool) {
+    ) -> (u64, u64) {
         let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
-        let top = F::LEVELS - 1;
         let mut freed = 0u64;
-        let mut high = false;
+        let mut widest = 0u64;
         let mut block = va & !(Self::table_span(0) - 1);
         while block < end {
-            let at = block.max(va);
-            // frames[l] is the table of level l on the walk of `at` and slots[l] the slot above it that leads to it; `lowest` is the lowest level that has one
-            let mut frames = [0 as Pfn; MAX_LEVELS];
-            let mut slots = [0u64; MAX_LEVELS];
-            frames[top as usize] = self.root;
-            let mut lowest = top;
-            for level in (1..=top).rev() {
-                let slot = (frames[level as usize] << 12) + index(at, level) * 8;
-                let pte = mm.mem.read_u64(slot);
-                if !F::is_valid(pte) || F::is_leaf(pte, level) {
-                    break;
-                }
-                frames[(level - 1) as usize] = F::pfn_of(pte);
-                slots[(level - 1) as usize] = slot;
-                lowest = level - 1;
-            }
-            // (the root is never freed)
-            for level in lowest..top {
-                let table = frames[level as usize];
-                let base = at & !(Self::table_span(level) - 1);
-                if keep(base, base.saturating_add(Self::table_span(level))) {
-                    break;
-                }
-                let empty = (0..512).all(|i| !F::is_valid(mm.mem.read_u64((table << 12) + i * 8)));
-                if !empty {
-                    break;
-                }
-                mm.mem.write_u64(slots[level as usize], 0);
-                let _ = mm.db.dec(table);
-                freed += 1;
-                high |= level > 0;
-            }
+            let (n, span) = self.prune_walk(mm, block.max(va), keep);
+            freed += n;
+            widest = widest.max(span);
             block = block.saturating_add(Self::table_span(0));
             if block == 0 {
                 break;
             }
         }
-        (freed, high)
+        (freed, widest)
     }
 
     /// Change the permissions of the 4 KiB leaf at `va` in place (the frame stays): returns the old permissions, or `None` if nothing is

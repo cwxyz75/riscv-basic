@@ -164,3 +164,32 @@ fn a_free_covers_the_whole_span_of_the_table_that_went() {
         "the next table did not"
     );
 }
+
+/// A level-1 table that goes covers its whole gigabyte, whatever pages were asked (T372 review).
+#[test]
+fn a_higher_table_that_goes_widens_the_record_to_its_span() {
+    let mut mm = Mm {
+        db: FrameDb::new(300, 600),
+        mem: FakeMem::default(),
+    };
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut a = AddressSpace::new(PageTable::<Sv39>::create(&mut mm).unwrap());
+    a.reserve_tables(&mut mm, &mut jobs, job, BASE, 4).unwrap();
+    let since = a.prune_gen();
+    assert_eq!(
+        a.release_tables(&mut mm, &mut jobs, job, BASE, 4),
+        2,
+        "both tables went"
+    );
+    let last = BASE + SPAN_1G - 4096;
+    assert_eq!(
+        a.pruned_in(since, last, last + 4096),
+        Some(true),
+        "the gigabyte's last page"
+    );
+    assert_eq!(
+        a.pruned_in(since, BASE + SPAN_1G, BASE + SPAN_1G + 4096),
+        Some(false)
+    );
+}

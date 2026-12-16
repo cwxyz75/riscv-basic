@@ -8268,7 +8268,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let _ = jobs.ledger();
         let regions = &self.regions;
         let held = mm.db.frames_hold();
-        let (n, high) = self.table.prune_tables(mm, start, pages, &|lo, hi| {
+        let (n, widest) = self.table.prune_tables(mm, start, pages, &|lo, hi| {
             Self::regions_in(regions, lo, hi)
         });
         // (saturating: a miscount must not wrap into the audit)
@@ -8282,7 +8282,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mm.db.frames_release(held);
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
-            self.note_prune(start, pages, high);
+            self.note_prune(start, pages, widest);
             jobs.ledger().credit_frames(job, n);
         }
         n
@@ -8309,13 +8309,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.prune_gen
     }
 
-    /// Remember that the free just counted (`prune_gen`) may have freed tables anywhere in `[start, start + pages)` pages' worth of address space, widened to
-    /// the span of the largest table that went (`high`: one above the lowest level). A frame of its own (KT13).
+    /// Remember that the free just counted (`prune_gen`) may have freed tables anywhere in the `pages` pages from `start`, widened to the span of the
+    /// largest table that went (`widest` bytes: a table covers more than the pages asked). A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     // INVARIANT: the spans are powers of two; an index modulo PRUNE_RING is in the ring; user addresses are far below 2^64
     #[inline(never)]
-    fn note_prune(&mut self, start: u64, pages: u64, high: bool) {
-        let span = if high { 1u64 << 30 } else { 1u64 << 21 };
+    fn note_prune(&mut self, start: u64, pages: u64, span: u64) {
+        debug_assert!(span.is_power_of_two(), "a table's span");
         let lo = start & !(span - 1);
         let hi = start.saturating_add(pages.saturating_mul(PAGE_SIZE));
         let hi = hi.saturating_add(span - 1) & !(span - 1);

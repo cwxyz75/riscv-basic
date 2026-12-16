@@ -1716,6 +1716,13 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     Ok(plan.done >= plan.pages)
 }
 
+/// Whether the tables a call's earlier sections built (`prebuilt`: the plan's `gen`) may have lost one in `[lo, hi)` since, checked in the section that
+/// makes the mapping (the spaces were let go between `tables_current` and it, T372). A frame of its own (KT13).
+#[inline(never)]
+fn tables_gone(space: &AddressSpace, prebuilt: Option<u32>, (lo, hi): (u64, u64)) -> bool {
+    prebuilt.is_some_and(|g| space.pruned_in(g, lo, hi) != Some(false))
+}
+
 /// The next slice of what the frees since `plan.redo` have to be built again (a frame of its own, KT13): the frees of the ring that touched nothing built
 /// are answered at once, and the first that did gets one slice, or what is left of its range, built.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `tables_step`
@@ -1851,7 +1858,7 @@ fn map_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, n: usize, a: [u64;
     let mut a = a;
     match tables_prepare(c, n, &mut a) {
         Err(x) => Err(e(x)),
-        Ok(None) => mem_call_in(n, &a, c, false).unwrap_or(Err(e(Status::BadSyscall))),
+        Ok(None) => mem_call_in(n, &a, c, None).unwrap_or(Err(e(Status::BadSyscall))),
         Ok(Some(plan)) => map_planned(c, n, &a, plan),
     }
 }
@@ -1865,7 +1872,7 @@ fn map_planned<M: PhysMem, X: Machine>(
     mut plan: TablePlan,
 ) -> Reply {
     build_all(c, &mut plan).map_err(e)?;
-    match mem_call_in(n, a, c, true).unwrap_or(Err(e(Status::BadSyscall))) {
+    match mem_call_in(n, a, c, Some(plan.gen)).unwrap_or(Err(e(Status::BadSyscall))) {
         Ok((first, second)) => Ok((plan.placed.or(first), second)),
         Err(x) => {
             undo_all(c, &mut plan);
@@ -2613,7 +2620,7 @@ pub fn mem_call<M: PhysMem, X: Machine>(
         // (the steps the kernel runs with a switch point between them, run here one after another)
         return Some(vmo_range_all(c, n, a));
     }
-    mem_call_in(n, &a, c, false)
+    mem_call_in(n, &a, c, None)
 }
 
 /// `proc_call` for `PROCESS_MAP` and `PROCESS_CLONE_REGION` whose page tables `tables_step` has already built (the kernel runs the slices with a
@@ -2621,10 +2628,11 @@ pub fn mem_call<M: PhysMem, X: Machine>(
 pub fn proc_call_prebuilt<M: PhysMem, X: Machine>(
     n: usize,
     a: [u64; 6],
+    gen: u32,
     c: &mut impl AsCall<M, X>,
 ) -> Option<Reply> {
     if n == nr::PROCESS_MAP || n == nr::PROCESS_CLONE_REGION {
-        mem_call_in(n, &a, &mut c.call(), true)
+        mem_call_in(n, &a, &mut c.call(), Some(gen))
     } else {
         None
     }
@@ -2636,7 +2644,7 @@ fn mem_call_in<M: PhysMem, X: Machine>(
     n: usize,
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Option<Reply> {
     // (a section of its own: what an earlier section of the call left open is let go, as the kernel's new session has nothing open; OSP4 part 2)
     c.end();
@@ -2685,7 +2693,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
 fn process_map<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
@@ -2695,7 +2703,8 @@ fn process_map<M: PhysMem, X: Machine>(
         c,
         (tpid, caller_job),
         (vid, koid, vaddr),
-        (a, perms, max_perms, prebuilt),
+        (a, perms, max_perms),
+        prebuilt,
     )?;
     Ok((anywhere.then_some(vaddr), None))
 }
@@ -2706,15 +2715,25 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     (tpid, caller_job): (u64, JobId),
     at: (u64, u64, u64),
-    how: (&[u64; 6], Perms, Perms, bool),
+    how: (&[u64; 6], Perms, Perms),
+    prebuilt: Option<u32>,
 ) -> Result<(), Status> {
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
+    // (the tables built before this section are the ones it needs only if no free of tables touched the range since: the spaces were let go between the
+    // check (`tables_current`) and here, T372; nothing is changed, and the caller builds what went and asks again)
+    if tables_gone(
+        c.spaces.get(tpid),
+        prebuilt,
+        (at.2, at.2.saturating_add(how.0[4])),
+    ) {
+        return Err(Status::Retry);
+    }
     map_commit(
         (tjob, c.spaces.get_mut(tpid)),
         &mut *c.mem,
         caller_job,
         at,
-        how,
+        (how.0, how.1, how.2, prebuilt.is_some()),
     )
 }
 
@@ -3188,7 +3207,7 @@ fn child_source<M: PhysMem>(
 fn process_clone_region<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (vaddr, mode) = (a[2], a[3]);
     if (mode != abi::clone_mode::SHARE && mode != abi::clone_mode::SNAPSHOT)
@@ -3406,8 +3425,17 @@ struct CloneCall {
 fn clone_do<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     cl: &CloneCall,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Result<(), Status> {
+    // (the tables built before this section are the ones it needs only if no free of tables touched the range since: T372, as `map_commit_target`)
+    if tables_gone(
+        c.spaces.get(cl.tpid),
+        prebuilt,
+        (cl.vaddr, cl.vaddr + cl.region.pages * 4096),
+    ) {
+        return Err(Status::Retry);
+    }
+    let prebuilt = prebuilt.is_some();
     // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
     // grows by the fault as the parent's did, and costs nothing to make: a fork does not pay for 8 MiB of stack, only for the pages the parent has)
     if cl.snapshot && cl.region.grows {

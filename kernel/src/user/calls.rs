@@ -1040,8 +1040,9 @@ fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
     // (no bound, and no RETRY for the caller, T372, CONCURRENCY rule 1: a round goes on only because another thread of the process did something since the
     // last one, a table freed in the range or the call's handle or region changed, so each round is another thread's progress and the call's own work
     // in it is a slice and a check of at most `PRUNE_RING` records; a lock-free argument, with no lock, flag or wait added)
+    let mut taken = None;
     loop {
-        match map_attempt(cx, n, a) {
+        match map_attempt(cx, n, a, &mut taken) {
             Attempt::Done(r) => return r,
             Attempt::Small => return mem_table_call(cx, n, a),
             Attempt::Again => irq::window(),
@@ -1138,9 +1139,14 @@ enum Attempt {
 
 /// One try of `process_map_call`: the plan, its slices (a section each), and the mapping.
 #[inline(never)]
-fn map_attempt(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Attempt {
+fn map_attempt(
+    cx: &mut super::call::CallCx,
+    n: usize,
+    a: [u64; 6],
+    taken: &mut Option<u64>,
+) -> Attempt {
     match map_plan(cx, n, a) {
-        Ok(Some((mut plan, a2))) => map_planned(cx, n, &mut plan, a2),
+        Ok(Some((mut plan, a2))) => map_planned(cx, n, (&mut plan, taken), a2),
         Ok(None) => Attempt::Small,
         Err(e) => Attempt::Done(bad(e)),
     }
@@ -1151,7 +1157,7 @@ fn map_attempt(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Attempt {
 fn map_planned(
     cx: &mut super::call::CallCx,
     n: usize,
-    plan: &mut ksys::TablePlan,
+    (plan, taken): (&mut ksys::TablePlan, &mut Option<u64>),
     a2: [u64; 6],
 ) -> Attempt {
     loop {
@@ -1173,7 +1179,7 @@ fn map_planned(
                 if let Some(sc) = walk {
                     snapshot_run(sc);
                 }
-                return map_finish(cx, plan, r);
+                return map_finish(cx, (plan, taken), r);
             }
         }
     }
@@ -1206,11 +1212,17 @@ pub(super) fn map_build(
 
 /// What the final section said, and the slices given back when the call failed or went stale. A frame of its own (KT13).
 #[inline(never)]
-fn map_finish(cx: &mut super::call::CallCx, plan: &mut ksys::TablePlan, made: Reply) -> Attempt {
+fn map_finish(
+    cx: &mut super::call::CallCx,
+    (plan, taken): (&mut ksys::TablePlan, &mut Option<u64>),
+    made: Reply,
+) -> Attempt {
     match made {
         Ok((first, second)) => Attempt::Done(Ok((plan.placed.or(first), second))),
-        Err(x) if plan.placed.is_some() && x.0 == Status::InvalidArgs => {
-            // (the place is taken by a sibling since: place again)
+        // (the place is taken by a sibling since: place again. The same place refused again is not a sibling's doing: INVALID_ARGS is the call's answer, so
+        // that no refusal that does not depend on the place can go round for ever, T372)
+        Err(x) if plan.placed.is_some() && x.0 == Status::InvalidArgs && *taken != plan.placed => {
+            *taken = plan.placed;
             map_undo(cx, plan);
             Attempt::Again
         }
@@ -1267,7 +1279,18 @@ fn map_final(
             ksys::PlanCheck::Redo => return Final::Redo,
             ksys::PlanCheck::Replan => return Final::Replan,
         }
-        let r = ksys::proc_call_prebuilt(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
+        let r =
+            ksys::proc_call_prebuilt(n, a, plan.gen, c).unwrap_or_else(|| bad(Status::BadSyscall));
+        // (the call refuses with RETRY when a table in the range was freed between the check above and its own section, which let the spaces go; the tables
+        // are then built again and nothing was changed. A RETRY that is the call's own, a decommit under way, is looked at again the same way and, with the tables
+        // whole, goes to the caller as before)
+        if matches!(&r, Err(x) if x.0 == Status::Retry) {
+            match ksys::tables_current(c, n, &a, plan) {
+                ksys::PlanCheck::Whole => {}
+                ksys::PlanCheck::Redo => return Final::Redo,
+                ksys::PlanCheck::Replan => return Final::Replan,
+            }
+        }
         // (the walker, this thread, was set in the hold that put the fence up: `Vmos::snapshot_fence`, OMM2)
         *walk = c.machine.take_snapshot();
         Final::Made(r)

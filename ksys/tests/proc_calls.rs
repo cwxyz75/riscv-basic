@@ -2918,7 +2918,7 @@ fn a_large_mapping_builds_its_tables_in_bounded_slices_and_is_charged_exactly() 
     );
     assert_eq!(mid.4, before.4, "no region yet: the mapping is made after");
     // the final call finds the tables built, and builds none
-    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, &mut pctx!(w))
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w))
         .expect("handled")
         .expect("the mapping is made");
     let after = w.held(JobId::ROOT);
@@ -3063,7 +3063,7 @@ fn a_large_mapping_whose_tables_were_pruned_between_slices_is_found_stale_and_re
         ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
         ksys::PlanCheck::Whole
     );
-    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, &mut pctx!(w))
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w))
         .expect("handled")
         .expect("mapped");
     let end = w.held(JobId::ROOT);
@@ -5340,7 +5340,7 @@ fn a_large_mapping_holds_the_targets_space_alone_in_every_section() {
             ksys::tables_current(c, nr::PROCESS_MAP, &a, &plan),
             ksys::PlanCheck::Whole
         );
-        ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, c).expect("handled")
+        ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, c).expect("handled")
     });
     assert_eq!((held, r), (vec![2], Ok((None, None))), "the final section");
 }
@@ -5954,7 +5954,7 @@ fn a_large_mapping_made_stale_many_times_running_by_frees_inside_is_made_in_the_
         "twelve stale rounds in a row, then the call can be made"
     );
     assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), whole);
-    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, &mut pctx!(w))
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w))
         .expect("handled")
         .expect("the mapping is made, not refused");
 }
@@ -6007,7 +6007,7 @@ fn more_frees_than_the_ring_holds_start_the_plan_again_and_the_call_still_succee
         ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
         ksys::PlanCheck::Whole
     );
-    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, &mut pctx!(w))
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w))
         .expect("handled")
         .expect("made");
 }
@@ -6046,4 +6046,26 @@ fn a_free_inside_costs_at_most_two_slices_whatever_the_size() {
         costs.push(cost);
     }
     assert_eq!(costs[0], costs[1], "the same at both sizes: {costs:?}");
+}
+
+/// T372 review: the check in `tables_current` and the mapping are two sections (the spaces are let go between them), so the mapping checks again under its own
+/// hold: a table freed in the gap makes it answer RETRY with nothing changed, and the plan then builds what went and succeeds.
+#[test]
+fn a_table_freed_between_the_check_and_the_mapping_is_not_mapped_over() {
+    let (mut w, ph) = world_with(4000);
+    let (a, mut plan) = built_plan(&mut w, ph, ksys::TABLE_CHUNK_PAGES * 3);
+    assert_eq!(
+        ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        ksys::PlanCheck::Whole
+    );
+    w.free_table_at(ph, VA + 700 * 4096);
+    let before = w.held(JobId::ROOT);
+    let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w)).expect("handled");
+    assert_eq!(r.unwrap_err().0, Status::Retry);
+    assert_eq!(w.held(JobId::ROOT), before, "nothing was changed");
+    let (steps, built) = rebuild(&mut w, &mut plan);
+    assert_eq!((steps, built), (2, 1));
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w))
+        .expect("handled")
+        .expect("made");
 }
