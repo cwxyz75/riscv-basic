@@ -33,7 +33,7 @@
 //! * **death** (`kill`): `alive` is cleared; with no use held, `present` too in the same compare-and-swap, and the place is **retired** at once.
 //! * **retiring and reaping**: the last use of a dead area (or its death with none held) leaves the place retired: the state word no longer present, the id
 //!   still set (so no attach takes the place and its number stays refused), a token in `retired` and the count `pending` raised. It frees nothing, so the
-//!   frees of a last slot, which run under the memory locks, do no walk. The **reaper** (the collector's thread, and an attach that needs a place) takes the
+//!   frees of a last slot, which run under the memory locks, do no walk. The **reaper** (the collector's thread in the kernel; the host tests' attach reaps too) takes the
 //!   token with one `swap` ([`SwapMap::claim_retired`]), takes the map out of the store, drops its blocks a few at a time with a preemption point between
 //!   ([`Held::release`]), credits the payer, and gives the place back at the next generation ([`SwapMap::vacate`]). The token is the claim of the one
 //!   reaper, a `swap` nobody waits for: no lock, no flag that is spun on; a place nobody reaps stays out of an attach's reach until someone does.
@@ -829,8 +829,10 @@ impl SwapMap {
             let bit = 1u64 << (idx % 64);
             let old = word.fetch_and(!bit, Ordering::AcqRel);
             if self.has_free(i, lay, lvl - 1, idx) {
-                // (a free reached the child after it was seen full: its path may have been set before our clear)
+                // (a free reached the child after it was seen full: its path may have been set before our clear; so the bits above are set again as the free
+                // would have, for another claimer may have cleared them on seeing this word empty meanwhile)
                 word.fetch_or(bit, Ordering::AcqRel);
+                self.set_path(i, lay, wi);
                 return;
             }
             if old & !bit != 0 {

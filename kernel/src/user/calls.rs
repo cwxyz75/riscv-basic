@@ -1696,7 +1696,7 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn swap_attach_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // (KLIM7: three steps. The arguments are checked in a section of the caller's handles, in the order of SYSCALLS.md; then the area's map is charged to the
-    // caller's job and made, **outside any section and gate**, with a preemption point between its blocks (it is up to 33,288 of them); then the section is
+    // caller's job and made, **outside any section and gate**, with a preemption point between its blocks (it is up to 33,289 of them); then the section is
     // entered again, the check made again (what it names may have changed meanwhile, and then the call's answer is the one for what is there now) and the area
     // made with the map)
     let job = cx.job;

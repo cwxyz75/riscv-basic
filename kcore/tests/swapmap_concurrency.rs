@@ -170,6 +170,36 @@ fn a_claim_against_a_free_of_a_words_last_bit() {
     m.audit().unwrap();
 }
 
+/// KLIM7 review (H1): 4097 slots, three levels. Slots 0 and 64 (leaf words 0 and 1, under one word of the level above) are free and slot 1 is used. Two claims take
+/// slots 0 and 64 (each fills its word and clears its path) while a free of slot 1 sets the path again: whatever the order, the slot left free is found.
+fn two_claims_against_a_free_in_a_three_level_area() {
+    let m = Arc::new(SwapMap::new(Box::new(HostStore::default())));
+    assert_eq!(m.attach(1, 4097, None), Attached::Ok);
+    for _ in 0..4097 {
+        m.alloc(1).unwrap();
+    }
+    assert!(m.free(slot(0)) && m.free(slot(64)));
+    let claims: Vec<_> = (0..2)
+        .map(|_| {
+            let m = m.clone();
+            thread::spawn(move || m.alloc(1))
+        })
+        .collect();
+    let f = {
+        let m = m.clone();
+        thread::spawn(move || m.free(slot(1)))
+    };
+    assert!(f.join().unwrap());
+    for c in claims {
+        assert!(c.join().unwrap().is_some());
+    }
+    assert!(
+        m.alloc(1).is_some(),
+        "a slot is free and a claim answers None: a summary bit above was lost"
+    );
+    assert_eq!(m.alloc(1), None);
+}
+
 fn slot(local: u64) -> u64 {
     1 << kcore::job::SWAP_AREA_SHIFT | local
 }
@@ -183,4 +213,12 @@ fn shuttle_a_claim_against_a_free_of_a_words_last_bit() {
     );
     shuttle::check_random(a_claim_against_a_free_of_a_words_last_bit, 50000);
     shuttle::check_pct(a_claim_against_a_free_of_a_words_last_bit, 20000, 3);
+}
+
+#[test]
+fn shuttle_two_claims_against_a_free_in_a_three_level_area() {
+    shuttle::check_random(two_claims_against_a_free_in_a_three_level_area, 3000);
+    for d in [4, 6, 8] {
+        shuttle::check_pct(two_claims_against_a_free_in_a_three_level_area, 3000, d);
+    }
 }

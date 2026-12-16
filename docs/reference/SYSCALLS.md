@@ -1465,7 +1465,7 @@ until then. Up to 32 areas are attached at once (Linux's `MAX_SWAPFILES`). Error
 ACCESS_DENIED (the swap resource without MANAGE, the pager without MANAGE, the window without READ and WRITE, the scope job without SET_LIMITS);
 INVALID_ARGS (a window or slot count out of its range, the pager's number 0 or 2^20 or more); QUOTA (the map's bytes would pass the caller's job's kernel-bytes
 limit or an ancestor's) or NO_MEMORY (the machine has no memory for the map); PEER_CLOSED (the pager is gone: its channel closed); BAD_STATE
-(the pager is an area already, or 32 areas are attached: dead ones count until their pages are gone and the collector has reaped their maps); then the window: WRONG_TYPE (a pager's VMO), INVALID_ARGS
+(the pager is an area already, or 32 live areas are attached; a dead area's place still counts until its pages are gone and the collector has reaped its map, and then the call answers BAD_STATE only after the map was made and the window looked at, with the map given back); then the window: WRONG_TYPE (a pager's VMO), INVALID_ARGS
 (smaller than `window_pages`), BAD_STATE (a page that is not committed or cannot be pinned, or the VMO is gone); NO_MEMORY. A refused call changes nothing.
 The area holds the window VMO while it lives: a shrink of it (`vmo_set_size`) is BAD_STATE, a decommit of a pinned page keeps it (BAD_STATE). A pager that is an
 area makes no VMO (`pager_create_vmo` is BAD_STATE for it).

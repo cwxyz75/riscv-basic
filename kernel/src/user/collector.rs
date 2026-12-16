@@ -570,7 +570,7 @@ const UNLINK_STEP: usize = 16;
 
 /// Reap the swap places whose area is gone (KLIM7, OD407 (7)): the map taken out of the store and dropped 16 blocks at a time with a preemption point between
 /// (`irq::window`, nothing held), the payer credited and its use released in the ledger's gate, the place given back. At most 32 places at once, each at most
-/// 33,288 blocks; one retired meanwhile is found by the next round (the thread looks at `ready` before it sleeps).
+/// 33,289 blocks; one retired meanwhile is found by the next round (the thread looks at `ready` before it sleeps).
 fn reap_swap() {
     if !kmem::ledger_if_made().is_some_and(|j| j.machine().swap().reaps_pending()) {
         return;

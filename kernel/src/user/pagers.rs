@@ -329,7 +329,11 @@ pub(super) fn swap_attach_unmade(held: Option<kcore::swapmap::Held>) {
     if held.is_none() {
         return;
     }
-    if let Some(mut env) = KernelEnv::new() {
-        ksys::swap::swap_attach_unmade(&mut env, held);
-    }
+    // (the registry exists once a call that made a map ran: `swap_attach_map` took it)
+    let Some(mut env) = KernelEnv::new() else {
+        // (unreachable: the registry exists; a debug kernel stops here rather than leak the map's charge)
+        debug_assert!(false, "swap_attach_unmade: no job registry");
+        return;
+    };
+    ksys::swap::swap_attach_unmade(&mut env, held);
 }

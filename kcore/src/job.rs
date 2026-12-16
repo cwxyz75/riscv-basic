@@ -760,7 +760,7 @@ impl JobsAt for &Jobs {
 impl dyn JobsAt + '_ {
     /// Make a swap area's map for `slots` slots and charge it to `payer` (KLIM7): the bytes first, in the ledger's gate (QUOTA or NO_MEMORY with nothing made), then
     /// the blocks, **outside it** with no lock held and a preemption point ([`JobsAt::step_point`]) after each [`crate::swapmap::BLOCKS_PER_STEP`] blocks. **What
-    /// bounds the work**: the blocks the area's slots need, which the payer's quota and the commit limit have admitted, and 2^34 slots are 33,288 blocks. The
+    /// bounds the work**: the blocks the area's slots need, which the payer's quota and the commit limit have admitted, and 2^34 slots are 33,289 blocks. The
     /// caller attaches the map ([`Jobs::swap_attach_with`]) or gives it up ([`dyn JobsAt::swap_discard`]).
     pub fn swap_prepare(
         &mut self,
