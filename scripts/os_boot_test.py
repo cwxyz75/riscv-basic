@@ -1079,13 +1079,16 @@ def is_shard_b_test(name):
 
 
 # Shard c (red smoke 47630980214 on the wake-observers epic: smoke a was cancelled at its 10 minutes with 577 of 607 tests done): the slowest tests of what was shard a,
-# 126 of its 265 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). The tests carry `fetch_the_program_image` with them like shard b does.
+# 126 of its 265 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). The last five are the kernel-limits epic's (its gate, runs 49751941313 and 49787943122: smoke a at 9 m 08 s,
+# then cancelled at its 10 minutes): the five slowest of what was left, 59 s of the CI runner's 356 s. The tests carry `fetch_the_program_image` with them like shard b does.
 SHARD_C_TESTS = [
     "map_fixed_replace_is_atomic", "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes", "cost_does_not_grow_with_the_number_of_objects",
     "queued_handles_are_charged_to_the_budget", "symlinks_are_followed_by_the_client_not_the_server", "basic_golden_corpus_on_the_target",
     "launcher_gives_each_program_its_own_account_on_fsd", "a_kill_storm_on_a_stream_loses_no_range", "two_thousand_threads_live",
     "a_store_through_a_shared_mapping_reaches_the_disk", "benchmarks_run_and_report", "memfsd_survives_memory_pressure_from_quota_legal_clients",
-    "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "the_object_cap_is_reached_without_a_kernel_panic", "kernel_records_are_charged_for_what_they_hold"]
+    "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "the_object_cap_is_reached_without_a_kernel_panic", "kernel_records_are_charged_for_what_they_hold",
+    "a_c_program_uses_eventfd_timerfd_and_signalfd", "mappings_per_process_are_bounded", "a_c_program_waits_for_200_children_by_events",
+    "process_clone_handles_takes_windows_in_slices", "a_fork_with_100000_handles_works"]
 SHARD_C_PREREQ = "fetch_the_program_image"
 
 
