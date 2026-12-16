@@ -14626,8 +14626,8 @@ fn child_with_threads(j: u64, n: u64, prio: u8) -> Result<(u64, u64, Vec<u64>), 
         .a1 as u64;
         ths.push(th);
     }
-    // (the threads have started when their priority is set: a thread's start gives it the default, and the priority set before it would be lost)
-    nap(20)?;
+    // (every thread is made first and the priorities set after, each read back at once: a priority set on a thread that has not run yet is kept, which the
+    // read-back checks, so the test needs no wait for the threads to start)
     for &th in &ths {
         ensure_eq!(
             st(sys::thread_set_sched(th, prio, 0)),
