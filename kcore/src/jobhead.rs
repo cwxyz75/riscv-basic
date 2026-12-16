@@ -9,6 +9,7 @@
 //! | `direct` | [`JobHeads::up`] and [`JobHeads::down`] | with no lock |
 //! | `exc_state` (JBO2) | under the job object's `OBJ`, in the take that changes its exception channel end (`ipc::JobObj::exc`), or by the object's destroyer, which owns the dead body | with no lock |
 //! | `closed_link` (KLIM10) | by [`JobHeads::note_closed`] (0 to 1 by a compare-and-swap, then the next job's word, then the stack's head by a compare-and-swap) and by [`JobHeads::next_closed`] (back to 0, after the next job's word was read) | by the same, `Acquire` |
+//! | `listed` (KLIM11) | under the job's own lock, in the take that makes a list of the job's (its memory-pressure objects, its pagers) not empty or empty: [`JobHeads::note_listed`] and [`JobHeads::note_unlisted`] | with no lock, `Acquire`, by [`JobHeads::seek_listed`] |
 //! | `np_shown` (LGS3) | under the job object's `OBJ`, in the take that sets the object's NO_PROCESSES to the same value (`ipc::sync_job_signals`), `SeqCst` | with no lock, `SeqCst` |
 //!
 //! A head is reset when its record is freed (`Jobs::release`, by the holder of its last use). **The reader rule:** a lock-free reader of `obj` holds the object
@@ -28,7 +29,7 @@
 
 use crate::job::{JobDir, JobId};
 use crate::object::ObjId;
-use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// One job's head (see the module comment).
 pub(crate) struct JobHead {
@@ -46,6 +47,9 @@ pub(crate) struct JobHead {
     /// being walked), 1 on it and last, `n + 2` on it with job slot `n` next. Never reset with the head: a job that goes while queued stays queued for the reap
     /// to look at (it finds nothing, or what a new job in the slot has).
     closed_link: AtomicU32,
+    /// KLIM11: bit 0, the job's list of memory-pressure objects is not empty; bit 1, its list of pagers is not (the index the walks of those lists go through,
+    /// [`JobHeads::seek_listed`]). Written under the job's own lock, in the take that makes the list not empty or empty. A byte in the head's padding.
+    listed: AtomicU8,
     /// LGS3: the value of NO_PROCESSES the job's object shows (true at creation: a new job has no process), stored in the take of the object's `OBJ`
     /// that sets the signal, so `ipc::sync_job_signals` skips a level whose flag would not change with no lock at all.
     np_shown: AtomicBool,
@@ -62,6 +66,21 @@ const EXC_UNDOING: u64 = 2;
 /// The install's number starts at this bit.
 const EXC_SERIAL: u32 = 2;
 
+/// The two lists of a job the walks go through an index of (KLIM11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// The job's memory-pressure objects (`Jobs::pressure_next`).
+    Pressure = 0,
+    /// The job's pagers (`Jobs::pager_next`).
+    Pagers = 1,
+}
+
+impl Listed {
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
 impl JobHead {
     pub(crate) fn new() -> JobHead {
         JobHead {
@@ -71,6 +90,7 @@ impl JobHead {
             direct: AtomicU64::new(0),
             exc_state: AtomicU64::new(0),
             closed_link: AtomicU32::new(0),
+            listed: AtomicU8::new(0),
             np_shown: AtomicBool::new(true),
             killed_at: AtomicU64::new(0),
             kill_code: AtomicU64::new(0),
@@ -99,6 +119,15 @@ pub struct JobHeads {
     installing: AtomicUsize,
     /// OLF1: how many `job_kill`s there have been.
     kills: AtomicU64,
+    /// KLIM11: the index over the `listed` bytes, per kind of list (the pressure objects' first, then the pagers'): for each chunk of [`crate::job::JOB_CHUNK`] slots the
+    /// number of its jobs whose byte is set (`chunk_counts`, at most 64), and for each word of 64 chunks the sum of those (`word_counts`). **Exact counts, not bits:**
+    /// a job adds one at its byte's 0 to 1 and takes one at its 1 to 0, both under its own lock, so there is no stale state to clear and no clear-and-look-again
+    /// that a second walker could meet half done. A count is never below the number of bytes set whose lister has returned. Sized for the directory's capacity when
+    /// the heads are made (a byte per 64 slots and a word per 4,096, for each kind), so a job costs nothing of its own.
+    chunk_counts: alloc::boxed::Box<[AtomicU8]>,
+    word_counts: alloc::boxed::Box<[AtomicU32]>,
+    chunks: usize,
+    words: usize,
     /// KLIM10: the first job on the stack of closed exception channels (its slot plus one; 0: none), linked through `JobHead::closed_link`.
     closed: AtomicU32,
     /// (the negative control `fault-closed-clear-late`: the job whose link is cleared at the next take)
@@ -130,7 +159,17 @@ impl JobHeads {
 
     /// The heads of the slots of `dir` (the ledger's own, and the kernel's).
     pub fn on(dir: alloc::sync::Arc<dyn JobDir>) -> JobHeads {
+        let chunks = (dir.capacity() as usize).div_ceil(crate::job::JOB_CHUNK as usize);
+        let words = chunks.div_ceil(64);
         JobHeads {
+            chunk_counts: (0..chunks.saturating_mul(2))
+                .map(|_| AtomicU8::new(0))
+                .collect(),
+            word_counts: (0..words.saturating_mul(2))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            chunks,
+            words,
             dir,
             with_channel: AtomicUsize::new(0),
             installing: AtomicUsize::new(0),
@@ -248,6 +287,11 @@ impl JobHeads {
             if h.exc_state.swap(0, Ordering::AcqRel) >> EXC_SERIAL != 0 {
                 self.installing.fetch_sub(1, Ordering::AcqRel);
             }
+            debug_assert_eq!(
+                h.listed.load(Ordering::Acquire),
+                0,
+                "a freed job still lists pressure objects or pagers"
+            );
             h.np_shown.store(true, Ordering::SeqCst);
             h.killed_at.store(0, Ordering::SeqCst);
         }
@@ -508,6 +552,109 @@ impl JobHeads {
             }
         }
         Some(id)
+    }
+
+    /// The counts of chunk `chunk` for `kind`: its own and its word's.
+    fn counts_of(&self, kind: Listed, chunk: u32) -> Option<(&AtomicU8, &AtomicU32)> {
+        let c = chunk as usize;
+        if c >= self.chunks {
+            return None;
+        }
+        let at = (kind as usize).checked_mul(self.chunks)?.checked_add(c)?;
+        let w = (kind as usize)
+            .checked_mul(self.words)?
+            .checked_add(c / 64)?;
+        Some((self.chunk_counts.get(at)?, self.word_counts.get(w)?))
+    }
+
+    /// KLIM11: the job's list of `kind` is not empty now. **Under the job's own lock, after the insert** (so the writers of one head are serialised, and a walker
+    /// that locks the job finds the entry): the head's byte, then the chunk's count and its word's. A job already listed does nothing.
+    pub(crate) fn note_listed(&self, id: JobId, kind: Listed) {
+        let Some(h) = self.head(id) else { return };
+        if h.listed.load(Ordering::Relaxed) & kind.bit() != 0 {
+            return;
+        }
+        h.listed.fetch_or(kind.bit(), Ordering::Release);
+        if let Some((c, w)) = self.counts_of(kind, id.index() / crate::job::JOB_CHUNK) {
+            c.fetch_add(1, Ordering::AcqRel);
+            w.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// KLIM11: the job's list of `kind` is empty now. **Under the job's own lock, after the removal that emptied it**: the byte goes, then the counts come down.
+    pub(crate) fn note_unlisted(&self, id: JobId, kind: Listed) {
+        if cfg!(feature = "fault-listed-stays") {
+            return;
+        }
+        let Some(h) = self.head(id) else { return };
+        if h.listed.fetch_and(!kind.bit(), Ordering::AcqRel) & kind.bit() == 0 {
+            return;
+        }
+        if let Some((c, w)) = self.counts_of(kind, id.index() / crate::job::JOB_CHUNK) {
+            c.fetch_sub(1, Ordering::AcqRel);
+            w.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// KLIM11: the first slot of chunk `chunk`, from `from` in it, whose job's list of `kind` is not empty.
+    fn first_listed(&self, kind: Listed, chunk: u32, from: u32) -> Option<u32> {
+        (from..crate::job::JOB_CHUNK).find(|&k| {
+            let slot = chunk
+                .saturating_mul(crate::job::JOB_CHUNK)
+                .saturating_add(k);
+            self.head(JobId::from_index(slot))
+                .is_some_and(|h| h.listed.load(Ordering::Acquire) & kind.bit() != 0)
+        })
+    }
+
+    /// KLIM11: move `*at` to the first slot at or after it whose job's list of `kind` is not empty, by the counts: a word with a count of 0 is skipped (4,096
+    /// slots at a look), a chunk with a count of 0 is not read, and a chunk with a count is read (`JOB_CHUNK` bytes). True with `*at` on that slot. False with
+    /// `*at` where the next call goes on: the budget is spent (it counts a look at a word of the index, at its chunks' counts and at a chunk's bytes), or the slots are
+    /// over (`*at` at or past the high-water mark: the caller says the walk ended).
+    ///
+    /// **What bounds the work**, for a whole pass: `published / 4096` word counts, the 64 chunk counts under each word that has a listed job, and `JOB_CHUNK` bytes
+    /// for each chunk that has one: it follows the jobs that hold entries (at most `64 + 64 x 64` loads for a job, shared with the others in its chunk and word),
+    /// not the jobs. No clearing, no second look: a walk writes nothing, so any number of walks may run at once and none can hide a job from another. A job
+    /// listed while the pass runs is seen or not; one listed before the pass began (its lister returned and told the walker, as every caller does through
+    /// the registry) is seen.
+    pub(crate) fn seek_listed(&self, kind: Listed, at: &mut u32, budget: &mut usize) -> bool {
+        loop {
+            if *budget == 0 || *at >= self.dir.published() {
+                return false;
+            }
+            let chunk = *at / crate::job::JOB_CHUNK;
+            let word = chunk / 64;
+            let word_end = word.saturating_add(1).saturating_mul(64);
+            *budget = budget.saturating_sub(1);
+            let held = self
+                .counts_of(kind, chunk)
+                .is_some_and(|(_, w)| w.load(Ordering::Acquire) != 0);
+            let next = if held {
+                (chunk..word_end).find(|&c| {
+                    self.counts_of(kind, c)
+                        .is_some_and(|(n, _)| n.load(Ordering::Acquire) != 0)
+                })
+            } else {
+                None
+            };
+            let Some(c) = next else {
+                *at = word_end.saturating_mul(crate::job::JOB_CHUNK);
+                continue;
+            };
+            if c != chunk {
+                *at = c.saturating_mul(crate::job::JOB_CHUNK);
+            }
+            if *budget == 0 {
+                return false;
+            }
+            *budget = budget.saturating_sub(1);
+            let from = *at % crate::job::JOB_CHUNK;
+            if let Some(k) = self.first_listed(kind, c, from) {
+                *at = c.saturating_mul(crate::job::JOB_CHUNK).saturating_add(k);
+                return true;
+            }
+            *at = c.saturating_add(1).saturating_mul(crate::job::JOB_CHUNK);
+        }
     }
 
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a

@@ -237,6 +237,9 @@ fault-unlink-shared-consume = []
 # a job's link only after the caller's look at it (a close refused meanwhile is looked at by nobody).
 fault-closed-relaxed = []
 fault-closed-clear-late = []
+# KLIM11's negative control (`kcore/tests/job_listed_index.rs` must fail, under loom and on the host): `fault-listed-stays` leaves a job's byte and its counts when
+# its list empties (a walk retains a job with an empty list).
+fault-listed-stays = []
 # LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
 # per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
 # in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then

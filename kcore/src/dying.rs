@@ -246,6 +246,9 @@ impl Dying {
         if port {
             shared.obs_counters().port_gone();
         }
+        // (KLIM11: the object leaves its job's lists **before** the credit, which gives back the use that keeps the job's record: a record freed with a list
+        // still naming this object would meet a late removal on a free slot)
+        env.untrack(&obj, id, job);
         if let Some(job) = job {
             (env.credit)(
                 job,
@@ -255,7 +258,6 @@ impl Dying {
         }
         shared.meter_sub(obj.meter().saturating_add(T::q_meter(&q)));
         obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
-        env.untrack(&obj, id, job);
         drop(q);
         let holds = obj.held_count() > 0 || obj.shell_units() > 0;
         if !holds && !obj.needs_cleanup() {
