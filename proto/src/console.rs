@@ -185,10 +185,15 @@ pub fn decode(b: &[u8], nhandles: usize) -> Result<(u32, Control), ControlError>
 
 /// The server's reply to a control message: `txid:u32, status:i32` (0 = done).
 pub fn encode_reply(txid: u32, status: i32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&status.to_le_bytes());
-    out
+    reply_bytes(txid, status).to_vec()
+}
+
+/// The bytes of [`encode_reply`], with no allocation.
+pub fn reply_bytes(txid: u32, status: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0..4].copy_from_slice(&txid.to_le_bytes());
+    b[4..8].copy_from_slice(&status.to_le_bytes());
+    b
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32)> {
@@ -200,9 +205,15 @@ pub fn decode_reply(b: &[u8]) -> Option<(u32, i32)> {
 
 /// The reply to `GetMode` and `GetSize`: `txid:u32, status:i32, value:u32`.
 pub fn encode_reply_value(txid: u32, status: i32, value: u32) -> Vec<u8> {
-    let mut out = encode_reply(txid, status);
-    out.extend_from_slice(&value.to_le_bytes());
-    out
+    reply_value_bytes(txid, status, value).to_vec()
+}
+
+/// The bytes of [`encode_reply_value`], with no allocation.
+pub fn reply_value_bytes(txid: u32, status: i32, value: u32) -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[0..8].copy_from_slice(&reply_bytes(txid, status));
+    b[8..12].copy_from_slice(&value.to_le_bytes());
+    b
 }
 
 pub fn decode_reply_value(b: &[u8]) -> Option<(u32, i32, u32)> {

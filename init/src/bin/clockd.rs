@@ -117,22 +117,22 @@ impl Service for Clockd {
         let txid = match pc::decode_request(msg) {
             Ok(t) => t,
             Err(Some(t)) => {
-                let _ = self.core.send(
+                let _ = self.core.send_copy(
                     key,
-                    pc::encode_reply(t, pc::status::BAD_REQUEST, 0, 0),
+                    &pc::reply_bytes(t, pc::status::BAD_REQUEST, 0, 0),
                     None,
                 );
                 return;
             }
             Err(None) => return self.core.violation(key),
         };
-        let reply = pc::encode_reply(
+        let reply = pc::reply_bytes(
             txid,
             pc::status::OK,
             self.model.now(mono_ns()),
             quality_code(self.model.quality()),
         );
-        let _ = self.core.send(key, reply, None);
+        let _ = self.core.send_copy(key, &reply, None);
     }
 
     fn closed(&mut self, _conn: Conn) {}

@@ -304,31 +304,52 @@ impl<L: Ord + Copy> Directory<L> {
     /// from the start when `after` is empty), in order. Reads the page and no more: the full view is a range of the entries, and a restricted
     /// view a range of its own set.
     pub fn list_after(&self, view: &View, after: &[u8], n: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.visit_after(view, after, n, &mut |k| {
+            out.push(k.to_vec());
+            true
+        });
+        out
+    }
+
+    /// [`Directory::list_after`] without a vector: `f` is called for each name (the same ones, in the same order) until it answers `false`; a server
+    /// builds its reply from them one at a time, so a heap that cannot hold it is a refusal and not an abort.
+    pub fn visit_after(
+        &self,
+        view: &View,
+        after: &[u8],
+        n: usize,
+        f: &mut dyn FnMut(&[u8]) -> bool,
+    ) {
         let from = if after.is_empty() {
             Unbounded
         } else {
             Excluded(after)
         };
-        let mut out = Vec::new();
+        let mut given = 0usize;
         match &view.names {
             None => {
                 for (k, _) in self.entries.range::<[u8], _>((from, Unbounded)).take(n) {
                     self.visit(1);
-                    out.push(k.clone());
+                    if !f(k) {
+                        return;
+                    }
                 }
             }
             Some(set) => {
                 for k in set.range::<[u8], _>((from, Unbounded)) {
-                    if out.len() >= n {
+                    if given >= n {
                         break;
                     }
                     self.visit(1);
                     if self.entries.contains_key(k) {
-                        out.push(k.clone());
+                        given += 1;
+                        if !f(k) {
+                            return;
+                        }
                     }
                 }
             }
         }
-        out
     }
 }

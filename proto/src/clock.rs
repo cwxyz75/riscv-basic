@@ -43,12 +43,16 @@ pub fn decode_request(b: &[u8]) -> Result<u32, Option<u32>> {
 }
 
 pub fn encode_reply(txid: u32, status: i32, nanos: u64, quality: u8) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REPLY_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&status.to_le_bytes());
-    b.extend_from_slice(&nanos.to_le_bytes());
-    b.push(quality);
-    b.extend_from_slice(&[0; 7]);
+    reply_bytes(txid, status, nanos, quality).to_vec()
+}
+
+/// The bytes of [`encode_reply`], with no allocation.
+pub fn reply_bytes(txid: u32, status: i32, nanos: u64, quality: u8) -> [u8; REPLY_LEN] {
+    let mut b = [0u8; REPLY_LEN];
+    b[0..4].copy_from_slice(&txid.to_le_bytes());
+    b[4..8].copy_from_slice(&status.to_le_bytes());
+    b[8..16].copy_from_slice(&nanos.to_le_bytes());
+    b[16] = quality;
     b
 }
 

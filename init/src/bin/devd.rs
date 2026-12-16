@@ -23,7 +23,6 @@ use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::waitq::WaitQueue;
-use svc::Room;
 use svc::{AccountId, Limits};
 
 /// None of its own in any field (QDEF2): the waiting reads and the connections are charged to their accounts and admitted by the heap.
@@ -370,23 +369,28 @@ impl Service for Devd {
                 if !need(pr::ENUMERATE) {
                     return self.send(key, txid, denied, 0, &[]);
                 }
-                // (at most three names of at most seven bytes: the listing, its page and the reply are well under a page in a few small blocks,
-                // and the heap is asked for a page's worth of them before any is made)
-                if !service::HeapRoom.room(file::DIR_PAGE_BOUND) {
-                    return self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]);
+                // (at most three names, so the page is 24 bytes: built on the stack, with no allocation)
+                let names = self.names();
+                let mut list: [&[u8]; 3] = [b""; 3];
+                for (slot, (n, _)) in list.iter_mut().zip(names) {
+                    *slot = n;
                 }
-                let entries: Vec<file::DirEntry> = self
-                    .names()
-                    .iter()
-                    .map(|&(n, _)| file::DirEntry {
-                        is_dir: false,
-                        is_link: false,
-                        name: n.to_vec(),
-                    })
-                    .collect();
-                let entries = file::entries_after(entries, req.payload);
-                let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
-                self.send(key, txid, 0, n as u64, &bytes);
+                let page = file::dir_page(req.b);
+                let (mut buf, mut len, mut count) = ([0u8; 32], 0usize, 0u64);
+                if let Some(from) = proto::procfs::static_from(&list[..names.len()], req.payload) {
+                    for name in &list[from..names.len()] {
+                        let need = 3 + name.len();
+                        if len + need > page {
+                            break;
+                        }
+                        buf[len] = 1;
+                        buf[len + 1..len + 3].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                        buf[len + 3..len + need].copy_from_slice(name);
+                        len += need;
+                        count += 1;
+                    }
+                }
+                self.send(key, txid, 0, count, &buf[..len]);
             }
             op::STAT | op::FSTAT => {
                 if !need(pr::READ) {

@@ -603,9 +603,14 @@ pub fn decode_reclaim_net(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
 }
 
 pub fn encode_reply(txid: u32, status: Status) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REPLY_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&(status as i32).to_le_bytes());
+    reply_bytes(txid, status).to_vec()
+}
+
+/// The bytes of [`encode_reply`], with no allocation.
+pub fn reply_bytes(txid: u32, status: Status) -> [u8; REPLY_LEN] {
+    let mut b = [0u8; REPLY_LEN];
+    b[0..4].copy_from_slice(&txid.to_le_bytes());
+    b[4..8].copy_from_slice(&(status as i32).to_le_bytes());
     b
 }
 
