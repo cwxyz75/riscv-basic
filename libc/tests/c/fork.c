@@ -293,18 +293,21 @@ int spawnmany_test(int argc, char **argv) {
     const char *secs = argc > 3 ? argv[3] : "30";
     static pid_t pids[4096];
     if (n < 1 || n > 4096) return 1;
-    int k = 0;
+    int k = 0, r = 0;
     for (; k < n; k++) {
         char *av[] = {"busybox", "sleep", (char *)secs, NULL};
-        if (posix_spawn(&pids[k], "busybox", NULL, NULL, av, environ)) break;
+        r = posix_spawn(&pids[k], "busybox", NULL, NULL, av, environ);
+        if (r) break;
     }
+    /* (a refusal says which spawn and why on standard error, which the shell test does not discard, and in the exit status: the errno) */
+    if (r) fprintf(stderr, "spawnmany: spawn %d of %d refused: errno %d\n", k, n, r);
     printf("spawned %d\n", k);
     fflush(stdout);
     for (int i = 0; i < k; i++) {
         int st;
         waitpid(pids[i], &st, 0);
     }
-    return k == n ? 0 : 3;
+    return k == n ? 0 : (r > 0 && r < 256 ? r : 3);
 }
 
 int fork_test(const char *which) {
