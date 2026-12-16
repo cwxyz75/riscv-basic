@@ -46,7 +46,7 @@ pub const O_APPEND: c_int = 0x400;
 
 /// The soft limit of RLIMIT_NOFILE a program starts with, and the hard one (OD373). The table itself has no size: it grows.
 const DEFAULT_SOFT: u32 = 1024;
-const HARD_LIMIT: u32 = 65536;
+const HARD_LIMIT: u32 = 1_048_576; // Linux's `nr_open` default (OD408; OD373 had 65,536)
 /// The hard limit in the upper half and the soft one in the lower, changed together.
 static LIMITS: AtomicU64 = AtomicU64::new((HARD_LIMIT as u64) << 32 | DEFAULT_SOFT as u64);
 const CHUNK: usize = 16 * 1024;
@@ -353,7 +353,7 @@ impl Drop for File {
     fn drop(&mut self) {
         let shared = self.pos.lock().shared;
         if shared != OWN {
-            shared_slot(shared).refs.fetch_sub(1, Ordering::SeqCst);
+            drop_hold(shared, true);
         }
         let d = *self.direct.get_mut();
         if d != UNASKED && d != NONE {
@@ -687,9 +687,12 @@ fn fail(status: i32) -> c_int {
 
 // ---- open file descriptions shared by a `fork` (S11-FORK) ----
 
-/// Slots in one chunk of shared descriptions, and chunks (together: as many as the hard limit on descriptors).
+/// Slots in one chunk of shared descriptions, chunk pointers in a page of the directory, and pages in the directory: 64 x 512 x 256 = 8,388,608
+/// slots, eight times the hard limit on descriptors (OD408).
 const PER_CHUNK: usize = 256;
-const CHUNKS: usize = HARD_LIMIT as usize / PER_CHUNK;
+const DIR_PTRS: usize = 4096 / core::mem::size_of::<usize>();
+const DIR_PAGES: usize = 64;
+const CHUNKS: usize = DIR_PAGES * DIR_PTRS;
 
 /// One open file description's state that a `fork` parent and child share: its offset and the lock that makes a use of it
 /// atomic, and how many processes hold it (0: the slot is free).
@@ -706,11 +709,31 @@ struct Slot {
 // SAFETY: `lock` is reached only through the `pthread_mutex_*` calls, which are made for concurrent use; the rest is atomic.
 unsafe impl Sync for Slot {}
 
-const CHUNK_BYTES: usize = (PER_CHUNK * core::mem::size_of::<Slot>()).next_multiple_of(4096);
+/// The start of a chunk, in its own shared mapping: how many of its slots are taken (a hint for the search: the bits are the truth) and which.
+/// A fresh zeroed chunk is all free. A slot's bit is set before its `refs` is 1 and cleared after its `refs` went to 0.
+#[repr(C, align(8))]
+struct Header {
+    used: AtomicU32,
+    taken: [AtomicU64; PER_CHUNK / 64],
+}
 
-/// The chunks of slots: anonymous mappings that `fork` maps into the child shared, not copied; 0 for one not made. A child has
-/// every chunk its parent had, and what either makes later is its own (and its children's).
-static DESC: [AtomicUsize; CHUNKS] = [const { AtomicUsize::new(0) }; CHUNKS];
+const HEADER_BYTES: usize = 64;
+const _: () = assert!(core::mem::size_of::<Header>() <= HEADER_BYTES);
+const CHUNK_BYTES: usize =
+    (HEADER_BYTES + PER_CHUNK * core::mem::size_of::<Slot>()).next_multiple_of(4096);
+
+/// The directory of chunks: each entry a page (an anonymous private mapping of `DIR_PTRS` chunk pointers) made on demand, 0 for one not made.
+/// A chunk is an anonymous mapping that `fork` maps into the child shared, not copied; 0 for one not made. A child has a copy of the directory
+/// (its pages are private memory) that names the same chunks its parent had, and what either makes later is its own (and its children's).
+static DIR: [AtomicUsize; DIR_PAGES] = [const { AtomicUsize::new(0) }; DIR_PAGES];
+
+/// The slots given back by this process (taken after a `File`'s `pos` lock at most, never under `FDS` or a slot's lock, and only ever tried:
+/// `claim_slot`, `drop_hold`), newest last: each is tried first by the next claim (another process of the family may have taken it,
+/// which the slot's bit says). A refused `try_reserve` forgets the slot, which the wrap of the search finds again.
+static FREED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The chunk of the last claim (the search starts there).
+static HINT: AtomicUsize = AtomicUsize::new(0);
 
 impl Slot {
     fn lock(&self) {
@@ -736,53 +759,141 @@ impl Slot {
     }
 }
 
-fn chunk(c: usize) -> Option<&'static [Slot]> {
-    match DESC[c].load(Ordering::Acquire) {
-        0 => None,
-        // SAFETY: a chunk is a mapping of `CHUNK_BYTES` zeroed bytes (a valid `Slot` array) that is never unmapped.
-        b => Some(unsafe { core::slice::from_raw_parts(b as *const Slot, PER_CHUNK) }),
+/// Chunk `c`'s header and slots, if it is made.
+fn chunk(c: usize) -> Option<(&'static Header, &'static [Slot])> {
+    let page = DIR[c / DIR_PTRS].load(Ordering::Acquire);
+    if page == 0 {
+        return None;
+    }
+    // SAFETY: a directory page is a mapping of `DIR_PTRS` zeroed words (valid `AtomicUsize`s) that is never unmapped.
+    let base =
+        unsafe { &*(page as *const [AtomicUsize; DIR_PTRS]) }[c % DIR_PTRS].load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: a chunk is a mapping of `CHUNK_BYTES` zeroed bytes (a valid `Header` and `Slot` array after it) that is never unmapped.
+    unsafe {
+        Some((
+            &*(base as *const Header),
+            core::slice::from_raw_parts((base + HEADER_BYTES) as *const Slot, PER_CHUNK),
+        ))
     }
 }
 
 fn shared_slot(i: u32) -> &'static Slot {
     let i = i as usize;
-    let chunk = chunk(i / PER_CHUNK).expect("a slot is in a chunk that was made");
-    &chunk[i % PER_CHUNK]
+    let (_, slots) = chunk(i / PER_CHUNK).expect("a slot is in a chunk that was made");
+    &slots[i % PER_CHUNK]
 }
 
-/// Chunk `c`, made if it is not there.
-fn make_chunk(c: usize) -> Option<&'static [Slot]> {
-    if let Some(s) = chunk(c) {
-        return Some(s);
-    }
+/// An anonymous mapping of `bytes` zeroed bytes (made shared with a child by `fork` or not: that is `fork`'s say).
+fn map_zeroed(bytes: usize) -> Option<usize> {
     let me = crate::compat::my_process()?;
-    let v = rt::sys::vmo_create((CHUNK_BYTES / 4096) as u64);
+    let v = rt::sys::vmo_create((bytes / 4096) as u64);
     if v.status != 0 {
         return None;
     }
-    let m = rt::sys::process_map_anywhere(me, v.a1 as u64, 0, CHUNK_BYTES as u64, 3);
+    let m = rt::sys::process_map_anywhere(me, v.a1 as u64, 0, bytes as u64, 3);
     rt::sys::handle_close(v.a1 as u64);
-    if m.status != 0 {
-        return None;
+    (m.status == 0).then_some(m.a1 as usize)
+}
+
+/// Publish the mapping `new` as the word `at` if it is still 0: the word's value, with `new` unmapped if another thread was first.
+fn publish(at: &AtomicUsize, new: usize, bytes: usize) -> usize {
+    match at.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => new,
+        Err(winner) => {
+            // (another thread made it meanwhile: theirs is the chunk)
+            if let Some(me) = crate::compat::my_process() {
+                rt::sys::process_unmap_range(me, new as u64, bytes as u64);
+            }
+            winner
+        }
     }
-    if DESC[c]
-        .compare_exchange(0, m.a1, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        // (another thread made it meanwhile: theirs is the chunk)
-        rt::sys::process_unmap_range(me, m.a1 as u64, CHUNK_BYTES as u64);
+}
+
+/// Chunk `c`, made if it is not there (and the directory page that holds it): `false` when memory is refused.
+fn make_chunk(c: usize) -> bool {
+    if chunk(c).is_some() {
+        return true;
     }
-    chunk(c)
+    let dir = &DIR[c / DIR_PTRS];
+    let mut page = dir.load(Ordering::Acquire);
+    if page == 0 {
+        let Some(new) = map_zeroed(4096) else {
+            return false;
+        };
+        page = publish(dir, new, 4096);
+    }
+    // SAFETY: as in `chunk`.
+    let entry = &unsafe { &*(page as *const [AtomicUsize; DIR_PTRS]) }[c % DIR_PTRS];
+    let Some(new) = map_zeroed(CHUNK_BYTES) else {
+        return false;
+    };
+    publish(entry, new, CHUNK_BYTES);
+    true
+}
+
+/// The pool of shared descriptions as `fdtable::claim` searches it.
+struct Pool;
+
+impl fdtable::Chunks for Pool {
+    fn per_chunk(&self) -> usize {
+        PER_CHUNK
+    }
+    fn chunks(&self) -> usize {
+        CHUNKS
+    }
+    fn made(&self, c: usize) -> bool {
+        chunk(c).is_some()
+    }
+    fn used(&self, c: usize) -> usize {
+        chunk(c).map_or(PER_CHUNK, |(h, _)| h.used.load(Ordering::Relaxed) as usize)
+    }
+    fn try_in(&self, c: usize) -> Option<usize> {
+        let (h, _) = chunk(c)?;
+        for (w, word) in h.taken.iter().enumerate() {
+            let mut cur = word.load(Ordering::Relaxed);
+            while cur != !0 {
+                let bit = (!cur).trailing_zeros();
+                let was = word.fetch_or(1 << bit, Ordering::SeqCst);
+                if was & (1 << bit) == 0 {
+                    h.used.fetch_add(1, Ordering::SeqCst);
+                    return Some(w * 64 + bit as usize);
+                }
+                // (another process took that bit first: the next clear one)
+                cur = was | (1 << bit);
+            }
+        }
+        None
+    }
+    fn try_slot(&self, i: usize) -> bool {
+        let Some((h, _)) = chunk(i / PER_CHUNK) else {
+            return false;
+        };
+        let k = i % PER_CHUNK;
+        let was = h.taken[k / 64].fetch_or(1 << (k % 64), Ordering::SeqCst);
+        if was & (1 << (k % 64)) != 0 {
+            return false;
+        }
+        h.used.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn make(&self, c: usize) -> bool {
+        make_chunk(c)
+    }
 }
 
 /// A free slot, taken (one hold: the caller's), its offset `off` and its lock new.
 fn claim_slot(off: u64) -> Option<u32> {
-    let i = fdtable::claim(CHUNKS, PER_CHUNK, make_chunk, |s: &Slot| {
-        s.refs
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    let i = fdtable::claim(&Pool, &HINT, || {
+        FREED
+            .try_lock()
+            .and_then(|mut f| f.pop())
+            .map(|i| i as usize)
     })? as u32;
     let s = shared_slot(i);
+    s.refs.store(1, Ordering::SeqCst);
     s.off.store(off, Ordering::SeqCst);
     s.append.store(0, Ordering::SeqCst);
     // SAFETY: the slot was free and is ours; nobody else knows its index before the `fork` this is for. The attribute is a
@@ -797,12 +908,51 @@ fn claim_slot(off: u64) -> Option<u32> {
     Some(i)
 }
 
-/// Is the mapping at `base` a chunk of shared descriptions? (`fork` maps those into the child as the same memory.)
-pub fn is_descriptions(base: u64) -> bool {
-    base != 0
-        && DESC
-            .iter()
-            .any(|c| c.load(Ordering::Acquire) as u64 == base)
+/// A holder gives up its hold on slot `i`: at the last, the slot is free (its bit goes, after its count is 0) and is remembered for the next
+/// claim of this process.
+fn drop_hold(i: u32, remember: bool) {
+    let s = shared_slot(i);
+    if s.refs.fetch_sub(1, Ordering::SeqCst) != 1 {
+        return;
+    }
+    let (h, _) = chunk(i as usize / PER_CHUNK).expect("a slot is in a chunk that was made");
+    let k = i as usize % PER_CHUNK;
+    h.taken[k / 64].fetch_and(!(1 << (k % 64)), Ordering::SeqCst);
+    // (saturating: a count a killed process left short never wraps and hides the chunk)
+    let _ = h
+        .used
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_sub(1));
+    // (only tried: `_exit` and a signal handler reach here, which must not wait on a lock the interrupted thread may hold; a slot not
+    // remembered is found again by the search's wrap)
+    if remember {
+        if let Some(mut freed) = FREED.try_lock() {
+            if freed.try_reserve(1).is_ok() {
+                freed.push(i);
+            }
+        }
+    }
+}
+
+/// The bases of the chunks of shared descriptions this process has, sorted (`fork` maps those into the child as the same memory). `None`:
+/// memory is refused.
+pub fn description_chunks() -> Option<Vec<u64>> {
+    let mut all: Vec<u64> = Vec::new();
+    for page in DIR.iter() {
+        let page = page.load(Ordering::Acquire);
+        if page == 0 {
+            continue;
+        }
+        // SAFETY: as in `chunk`.
+        for e in unsafe { &*(page as *const [AtomicUsize; DIR_PTRS]) } {
+            let base = e.load(Ordering::Acquire);
+            if base != 0 {
+                all.try_reserve(1).ok()?;
+                all.push(base as u64);
+            }
+        }
+    }
+    all.sort_unstable();
+    Some(all)
 }
 
 /// Every open file description, each once however many descriptors share it.
@@ -844,7 +994,7 @@ pub fn fork_abort() {
     for f in files() {
         let shared = f.pos.lock().shared;
         if shared != OWN {
-            shared_slot(shared).refs.fetch_sub(1, Ordering::SeqCst);
+            drop_hold(shared, true);
         }
     }
 }
@@ -855,13 +1005,14 @@ pub fn release_all() {
     for f in files() {
         if let Some(mut p) = f.pos.try_lock() {
             if p.shared != OWN {
-                let slot = shared_slot(p.shared);
+                let held = p.shared;
+                let slot = shared_slot(held);
                 p.off = slot.off.load(Ordering::SeqCst);
                 if slot.append.load(Ordering::SeqCst) != 0 {
                     f.append.store(true, Ordering::Relaxed);
                 }
                 p.shared = OWN;
-                slot.refs.fetch_sub(1, Ordering::SeqCst);
+                drop_hold(held, false); // (ending: nothing to remember the slot for)
             }
         }
     }

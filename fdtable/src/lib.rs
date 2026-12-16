@@ -13,6 +13,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug)]
 enum Slot<T> {
@@ -36,15 +37,22 @@ pub enum Error {
 
 pub struct Table<T> {
     slots: Vec<Slot<T>>,
-    /// Every number below this one is in use (open or reserved).
-    first_free: usize,
+    /// Bit `fd` is set while number `fd` is open or reserved (Linux's `open_fds`). Always `slots.len().div_ceil(64)` words; the bits
+    /// at and above `slots.len()` are clear.
+    used: Vec<u64>,
+    /// Bit `w` is set while `used[w]` is all ones (Linux's `full_fds_bits`). Always `used.len().div_ceil(64)` words.
+    full: Vec<u64>,
+    /// Words of `used` and `full` the searches for a free number have read (a step-count test's meter).
+    steps: u64,
 }
 
 impl<T> Table<T> {
     pub const fn new() -> Table<T> {
         Table {
             slots: Vec::new(),
-            first_free: 0,
+            used: Vec::new(),
+            full: Vec::new(),
+            steps: 0,
         }
     }
 
@@ -55,6 +63,11 @@ impl<T> Table<T> {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// The words of the bitmaps read by every search for a free number so far (a step-count test's meter).
+    pub fn steps(&self) -> u64 {
+        self.steps
     }
 
     /// The entry open as `fd`.
@@ -73,28 +86,79 @@ impl<T> Table<T> {
         })
     }
 
+    /// Whether both bitmaps say what the slots say (a test's check; the bitmaps are recomputed from the slots).
+    pub fn bits_agree(&self) -> bool {
+        let n = self.slots.len();
+        if self.used.len() != n.div_ceil(64) || self.full.len() != self.used.len().div_ceil(64) {
+            return false;
+        }
+        let mut used = alloc::vec![0u64; self.used.len()];
+        for (i, s) in self.slots.iter().enumerate() {
+            if !matches!(s, Slot::Free) {
+                used[i / 64] |= 1 << (i % 64);
+            }
+        }
+        let mut full = alloc::vec![0u64; self.full.len()];
+        for (w, &u) in used.iter().enumerate() {
+            if u == !0 {
+                full[w / 64] |= 1 << (w % 64);
+            }
+        }
+        used == self.used && full == self.full
+    }
+
+    /// The table grown to `len` numbers: the three vectors reserved first (a refusal changes nothing), then extended.
     fn grow(&mut self, len: usize) -> Result<(), Error> {
         if len > self.slots.len() {
+            let words = len.div_ceil(64);
+            let fulls = words.div_ceil(64);
             self.slots
                 .try_reserve(len - self.slots.len())
                 .map_err(|_| Error::NoMemory)?;
+            self.used
+                .try_reserve(words.saturating_sub(self.used.len()))
+                .map_err(|_| Error::NoMemory)?;
+            self.full
+                .try_reserve(fulls.saturating_sub(self.full.len()))
+                .map_err(|_| Error::NoMemory)?;
             self.slots.resize_with(len, || Slot::Free);
+            self.used.resize(words, 0);
+            self.full.resize(fulls, 0);
         }
         Ok(())
     }
 
-    /// The lowest free number from `from` on, below `limit` (the table grown to hold it).
+    fn set_bit(&mut self, fd: usize) {
+        let w = fd / 64;
+        self.used[w] |= 1 << (fd % 64);
+        if self.used[w] == !0 {
+            self.full[w / 64] |= 1 << (w % 64);
+        }
+    }
+
+    fn clear_bit(&mut self, fd: usize) {
+        let w = fd / 64;
+        self.used[w] &= !(1 << (fd % 64));
+        self.full[w / 64] &= !(1 << (w % 64));
+    }
+
+    /// The lowest free number from `from` on, below `limit` (the table grown to hold it): the first clear bit of `from`'s word at or
+    /// after it; failing that, the first clear bit of `full` after that word, and the first clear bit of the `used` word it names; failing
+    /// that, the end of the table.
     fn lowest(&mut self, from: usize, limit: usize) -> Result<usize, Error> {
-        let start = from.max(self.first_free);
-        let mut fd = start;
-        while matches!(self.slots.get(fd), Some(Slot::Open(_) | Slot::Reserved)) {
-            fd += 1;
-        }
-        // (a scan from the hint found everything below `fd` in use: the next one starts there, so that a low number reused does not
-        // make every later insert walk the table again)
-        if start == self.first_free {
-            self.first_free = fd;
-        }
+        let n = self.slots.len();
+        let fd = if from >= n {
+            from
+        } else {
+            let w = from / 64;
+            self.steps += 1;
+            let word = self.used[w] | ((1u64 << (from % 64)) - 1);
+            if word != !0 {
+                w * 64 + (!word).trailing_zeros() as usize
+            } else {
+                self.first_not_full(w + 1)
+            }
+        };
         if fd >= limit {
             return Err(Error::Full);
         }
@@ -102,11 +166,31 @@ impl<T> Table<T> {
         Ok(fd)
     }
 
+    /// The lowest free number in a `used` word from `w` on (the end of the table if there is none).
+    fn first_not_full(&mut self, w: usize) -> usize {
+        let mut f = w / 64;
+        let mut mask = !((1u64 << (w % 64)) - 1);
+        while f < self.full.len() {
+            self.steps += 1;
+            let clear = !self.full[f] & mask;
+            if clear != 0 {
+                let w = f * 64 + clear.trailing_zeros() as usize;
+                if w >= self.used.len() {
+                    // (the unused bits of the last word of `full`: every word of `used` is full)
+                    break;
+                }
+                self.steps += 1;
+                return w * 64 + (!self.used[w]).trailing_zeros() as usize;
+            }
+            mask = !0;
+            f += 1;
+        }
+        self.used.len() * 64
+    }
+
     fn occupy(&mut self, fd: usize, s: Slot<T>) {
         self.slots[fd] = s;
-        if fd == self.first_free {
-            self.first_free += 1;
-        }
+        self.set_bit(fd);
     }
 
     /// Put `t` in the lowest free number from `from` on, below `limit`. A refusal gives `t` back, so that the caller drops it
@@ -138,7 +222,7 @@ impl<T> Table<T> {
     pub fn cancel(&mut self, fd: usize) {
         if matches!(self.slots.get(fd), Some(Slot::Reserved)) {
             self.slots[fd] = Slot::Free;
-            self.first_free = self.first_free.min(fd);
+            self.clear_bit(fd);
         }
     }
 
@@ -168,7 +252,7 @@ impl<T> Table<T> {
                 let Slot::Open(t) = core::mem::replace(s, Slot::Free) else {
                     return None;
                 };
-                self.first_free = self.first_free.min(fd);
+                self.clear_bit(fd);
                 Some(t)
             }
             _ => None,
@@ -181,16 +265,36 @@ impl<T> Table<T> {
         T: Clone,
     {
         let mut slots = Vec::new();
+        let mut used = Vec::new();
+        let mut full = Vec::new();
         slots
             .try_reserve_exact(self.slots.len())
             .map_err(|_| Error::NoMemory)?;
-        slots.extend(self.slots.iter().map(|s| match s {
-            Slot::Open(t) => Slot::Open(t.clone()),
-            _ => Slot::Free,
-        }));
+        used.try_reserve_exact(self.used.len())
+            .map_err(|_| Error::NoMemory)?;
+        full.try_reserve_exact(self.full.len())
+            .map_err(|_| Error::NoMemory)?;
+        used.resize(self.used.len(), 0u64);
+        full.resize(self.full.len(), 0u64);
+        for (i, s) in self.slots.iter().enumerate() {
+            match s {
+                Slot::Open(t) => {
+                    slots.push(Slot::Open(t.clone()));
+                    used[i / 64] |= 1 << (i % 64);
+                }
+                _ => slots.push(Slot::Free),
+            }
+        }
+        for (w, &u) in used.iter().enumerate() {
+            if u == !0 {
+                full[w / 64] |= 1 << (w % 64);
+            }
+        }
         Ok(Table {
             slots,
-            first_free: 0,
+            used,
+            full,
+            steps: 0,
         })
     }
 }
@@ -201,19 +305,75 @@ impl<T> Default for Table<T> {
     }
 }
 
-/// Claim a free slot in a pool of up to `chunks` chunks of `per_chunk` slots, lowest index first: `chunk(c)` gives chunk `c`
-/// (made if it is not there yet; `None` ends the search), `claim` takes a slot if it is free (atomically: other processes claim
-/// from the same chunks). The slot's index, or `None` if every one is taken or a chunk could not be made.
-pub fn claim<S: 'static>(
-    chunks: usize,
-    per_chunk: usize,
-    mut chunk: impl FnMut(usize) -> Option<&'static [S]>,
-    mut claim: impl FnMut(&S) -> bool,
+/// A pool of slots in chunks of [`Chunks::per_chunk`], shared with other processes, that [`claim`] takes a slot from (LLIM4, OD408).
+/// The chunks made are a prefix of the pool (a process makes them in order).
+pub trait Chunks {
+    /// Slots in a chunk.
+    fn per_chunk(&self) -> usize;
+    /// Chunks the pool can have.
+    fn chunks(&self) -> usize;
+    /// Is chunk `c` made?
+    fn made(&self, c: usize) -> bool;
+    /// Slots taken in made chunk `c`: one load (a hint: a slot freed or taken at this moment is counted a little late).
+    fn used(&self, c: usize) -> usize;
+    /// Take a free slot of made chunk `c` (atomically: other processes take from it too): its index in the chunk.
+    fn try_in(&self, c: usize) -> Option<usize>;
+    /// Take slot `i` of the pool if it is free (atomically).
+    fn try_slot(&self, i: usize) -> bool;
+    /// Make chunk `c`; `false` if it cannot be made.
+    fn make(&self, c: usize) -> bool;
+}
+
+/// Take a free slot of the pool: its index, or `None` when every slot is taken (the pool is full, whatever memory is free for a chunk).
+/// `freed` gives the slots this process has given back, newest first (`None` when there are none): each is tried by itself, as another
+/// process of the family may have taken it since. After them the search starts at `hint`, the chunk of the last claim (stored back):
+/// the chunk is tried by its bitmap; a later made chunk costs one load of its count and is tried only if it has room; the first chunk
+/// not made is made, in preference to a wrap, and claimed from; and only when every made chunk from the hint on is full (or a chunk
+/// cannot be made) does the search wrap to chunk 0 and read one count a chunk, for the slots other processes freed. So a stream of
+/// claims costs one try each, and a claim never probes a slot of a full chunk.
+pub fn claim<P: Chunks>(
+    pool: &P,
+    hint: &AtomicUsize,
+    mut freed: impl FnMut() -> Option<usize>,
 ) -> Option<usize> {
-    for c in 0..chunks {
-        let slots = chunk(c)?;
-        if let Some(i) = slots.iter().take(per_chunk).position(&mut claim) {
-            return Some(c * per_chunk + i);
+    while let Some(i) = freed() {
+        if pool.try_slot(i) {
+            return Some(i);
+        }
+    }
+    let (per, chunks) = (pool.per_chunk(), pool.chunks());
+    let start = hint.load(Ordering::Relaxed).min(chunks.saturating_sub(1));
+    let got = |c: usize, k: usize| {
+        hint.store(c, Ordering::Relaxed);
+        Some(c * per + k)
+    };
+    let mut c = start;
+    // (the hint's chunk first, with no count read: it is the one with room in the common case)
+    if pool.made(c) {
+        if let Some(k) = pool.try_in(c) {
+            return got(c, k);
+        }
+        c += 1;
+    }
+    while c < chunks {
+        if !pool.made(c) {
+            if !pool.make(c) {
+                break;
+            }
+        } else if pool.used(c) >= per {
+            c += 1;
+            continue;
+        }
+        if let Some(k) = pool.try_in(c) {
+            return got(c, k);
+        }
+        c += 1;
+    }
+    for c in 0..start.min(chunks) {
+        if pool.made(c) && pool.used(c) < per {
+            if let Some(k) = pool.try_in(c) {
+                return got(c, k);
+            }
         }
     }
     None
@@ -335,24 +495,5 @@ impl Ids {
 impl Default for Ids {
     fn default() -> Ids {
         Ids::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Table;
-
-    #[test]
-    fn the_scan_is_not_made_twice() {
-        let mut t: Table<u32> = Table::new();
-        for i in 0..100 {
-            assert!(t.insert(0, 1000, i).is_ok());
-        }
-        t.take(5);
-        assert_eq!(t.first_free, 5);
-        assert_eq!(t.insert(0, 1000, 0).ok(), Some(5));
-        // one insert more walks up to the end, once
-        assert_eq!(t.insert(0, 1000, 0).ok(), Some(100));
-        assert_eq!(t.first_free, 101);
     }
 }

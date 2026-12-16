@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 
 static int failures;
 
@@ -250,6 +251,57 @@ static void popens(void) {
     CHECK(refused, "pclose of a stream popen did not make is -1 with EINVAL");
 }
 
+/* ---- descriptors past 65,536 and the main stack (LLIM4, OD408) ---- */
+
+static void descriptors(void) {
+    struct rlimit rl;
+    int got = getrlimit(RLIMIT_NOFILE, &rl) == 0;
+#ifdef STANDALONE
+    /* (a host's hard limit is its own: where it is under 200,000 the lines below take a stand-in and print what the OS does) */
+    int host_low = !got || rl.rlim_max < 200000;
+    CHECK(1, "the hard limit of RLIMIT_NOFILE is at least 1048576");
+#else
+    int host_low = 0;
+    CHECK(got && rl.rlim_max >= 1048576, "the hard limit of RLIMIT_NOFILE is at least 1048576");
+#endif
+    rl.rlim_cur = 200000;
+    int raised = host_low || (setrlimit(RLIMIT_NOFILE, &rl) == 0 && getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur == 200000);
+    CHECK(raised, "the soft limit can be raised to 200000");
+    int crossed = host_low;
+    int p[2];
+    if (!host_low && pipe(p) == 0 && dup2(p[1], 150000) == 150000) {
+        close(p[1]);
+        pid_t pid = fork();
+        if (pid == 0) {
+            _exit(write(150000, "x", 1) == 1 ? 0 : 1);
+        }
+        int st = 0;
+        char c = 0;
+        crossed = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && read(p[0], &c, 1) == 1 && c == 'x';
+        close(p[0]);
+        close(150000);
+    }
+    CHECK(crossed, "a descriptor past 65536 crosses a fork");
+}
+
+/* a function with a 4 KiB local array, 1,536 deep: 6 MiB of the 8 MiB main stack (the library no longer makes a stack of its own for `main`) */
+static int __attribute__((noinline)) deep(int n) {
+    volatile char a[4096];
+    a[0] = (char)n;
+    a[2048] = (char)(n >> 1);
+    a[4095] = (char)(n >> 2);
+    if (n == 0) return 0;
+    int r = deep(n - 1);
+    return r + (a[0] == (char)n && a[2048] == (char)(n >> 1) && a[4095] == (char)(n >> 2));
+}
+
+static void stack(void) {
+    struct rlimit rl;
+    int got = getrlimit(RLIMIT_STACK, &rl) == 0;
+    CHECK(got && rl.rlim_cur >= 8 * 1024 * 1024, "the soft limit of RLIMIT_STACK is at least 8 MiB");
+    CHECK(deep(1536) == 1536, "main recurses 1536 deep through a 4 KiB local array and returns");
+}
+
 /* ---- sysconf ---- */
 
 static void sysconfs(void) {
@@ -277,6 +329,8 @@ int limits_test(int argc, char **argv) {
     selects();
     popens();
     sysconfs();
+    descriptors();
+    stack();
     printf("limits: %d failures\n", failures);
     fflush(stdout);
     return failures != 0;

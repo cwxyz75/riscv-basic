@@ -24,6 +24,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+pub mod fork;
 pub mod tree;
 use tree::{Tree, NIL};
 

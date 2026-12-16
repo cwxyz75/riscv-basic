@@ -1,8 +1,8 @@
 //! The table against a reference (a map from number to state), and the lifetime of the objects its entries share.
 
-use fdtable::{claim, Error, Table};
+use fdtable::{Error, Table};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// An object that counts its drops.
@@ -172,34 +172,110 @@ fn agrees_with_a_reference() {
     }
 }
 
+/// 100,000 random steps against a plain `Vec<bool>` reference (in use or not) and a vector of what is reserved; after every step the
+/// bitmaps are recomputed from the slots and compared.
 #[test]
-fn claim_takes_the_lowest_free_slot_and_makes_chunks_on_demand() {
-    static POOL: [[AtomicU32; 4]; 3] = [const { [const { AtomicU32::new(0) }; 4] }; 3];
-    let mut made = 0;
-    let take = |made: &mut usize| {
-        claim(
-            3,
-            4,
-            |c| {
-                *made = (*made).max(c + 1);
-                Some(&POOL[c][..])
-            },
-            |s: &AtomicU32| {
-                s.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            },
-        )
-    };
-    for i in 0..12 {
-        assert_eq!(take(&mut made), Some(i));
-        assert_eq!(made, i / 4 + 1);
+fn the_bitmaps_follow_a_long_random_run() {
+    for (base, spread, limit) in [(0usize, 300u64, 700usize), (4096 - 70, 140, 9000)] {
+        random_run(base, spread, limit);
     }
-    assert_eq!(take(&mut made), None);
-    POOL[1][2].store(0, Ordering::SeqCst);
-    assert_eq!(take(&mut made), Some(6));
-    // a chunk that cannot be made ends the search
-    assert_eq!(
-        claim(3, 4, |_| None::<&'static [AtomicU32]>, |_| true),
-        None
-    );
+}
+
+fn random_run(base: usize, spread: u64, limit: usize) {
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    let mut t: Table<u64> = Table::new();
+    let mut used: Vec<bool> = Vec::new();
+    let mut reserved: Vec<bool> = Vec::new();
+    let at = |v: &mut Vec<bool>, i: usize| {
+        if v.len() <= i {
+            v.resize(i + 1, false);
+        }
+    };
+    // (the second run starts with everything below its base open, so that it works across the 4,096 boundary of one `full` word)
+    for i in 0..base {
+        assert_eq!(t.insert(0, limit, 0).ok(), Some(i));
+        at(&mut used, i);
+        used[i] = true;
+    }
+    for step in 0..100_000u64 {
+        // numbers cluster near the bottom, with a long tail over 300 (several words)
+        let fd = base
+            + if rnd(&mut s, 8) == 0 {
+                rnd(&mut s, spread) as usize
+            } else {
+                rnd(&mut s, 70) as usize
+            };
+        match rnd(&mut s, 8) {
+            0 | 1 => {
+                let want = (fd..)
+                    .find(|&i| !used.get(i).copied().unwrap_or(false))
+                    .unwrap();
+                if want >= limit {
+                    assert_eq!(t.insert(fd, limit, step).unwrap_err().0, Error::Full);
+                } else {
+                    assert_eq!(t.insert(fd, limit, step).ok(), Some(want), "step {step}");
+                    at(&mut used, want);
+                    used[want] = true;
+                }
+            }
+            2 => {
+                let want = (0..)
+                    .find(|&i| !used.get(i).copied().unwrap_or(false))
+                    .unwrap();
+                if want >= limit {
+                    assert_eq!(t.reserve(limit), Err(Error::Full));
+                } else {
+                    assert_eq!(t.reserve(limit), Ok(want), "step {step}");
+                    at(&mut used, want);
+                    at(&mut reserved, want);
+                    used[want] = true;
+                    reserved[want] = true;
+                }
+            }
+            3 => {
+                if reserved.get(fd).copied().unwrap_or(false) {
+                    if step % 2 == 0 {
+                        t.fill(fd, step);
+                    } else {
+                        t.cancel(fd);
+                        used[fd] = false;
+                    }
+                    reserved[fd] = false;
+                }
+            }
+            4 => {
+                let busy = reserved.get(fd).copied().unwrap_or(false);
+                let got = t.replace(fd, limit, step);
+                if busy {
+                    assert_eq!(got.unwrap_err().0, Error::Busy);
+                } else {
+                    let was = used.get(fd).copied().unwrap_or(false);
+                    assert_eq!(got.unwrap().is_some(), was);
+                    at(&mut used, fd);
+                    used[fd] = true;
+                }
+            }
+            5 => {
+                if step % 997 == 0 {
+                    let d = t.duplicate().unwrap();
+                    assert!(d.bits_agree());
+                    // the copy has no reservation
+                    for (i, r) in reserved.iter().enumerate() {
+                        if *r {
+                            assert!(d.get(i).is_none());
+                        }
+                    }
+                }
+            }
+            _ => {
+                let open = used.get(fd).copied().unwrap_or(false)
+                    && !reserved.get(fd).copied().unwrap_or(false);
+                assert_eq!(t.take(fd).is_some(), open, "step {step}");
+                if open {
+                    used[fd] = false;
+                }
+            }
+        }
+        assert!(t.bits_agree(), "step {step}");
+    }
 }
