@@ -269,8 +269,8 @@ static void descriptors(void) {
     CHECK(raised, "the soft limit can be raised to 200000");
     /* a file (one shared description, the sort a fork shares by offset: a pipe has none) at descriptor 150,000 */
     int crossed = host_low;
-    int fd = open("/tmp/limits-fd", O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (!host_low && fd >= 0 && dup2(fd, 150000) == 150000) {
+    int fd = host_low ? -1 : open("/tmp/limits-fd", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0 && dup2(fd, 150000) == 150000) {
         close(fd);
         pid_t pid = fork();
         if (pid == 0) {
@@ -300,6 +300,11 @@ static void descriptions(void) {
     CHECK(1, "a slot this process freed is claimed first, in a forked child too");
     CHECK(1, "and the parent then gets another: a slot taken by one process is taken for both");
 #else
+    /* (the first `fork` of a process claims a slot for the shared data count, from the freed list: fork once first, so that the slot freed
+     * below is the one the child is to find) */
+    pid_t warm = fork();
+    if (warm == 0) _exit(0);
+    if (warm > 0) waitpid(warm, NULL, 0);
     static long got[SLOTS];
     int ok = 1;
     long lo = 1L << 40, hi = -1;
@@ -327,7 +332,9 @@ static void descriptions(void) {
     CHECK(waited && child == freed, "a slot this process freed is claimed first, in a forked child too");
     again = __os_desc_claim();
     CHECK(again >= 0 && again != freed, "and the parent then gets another: a slot taken by one process is taken for both");
-    for (int i = 0; i < SLOTS; i++) __os_desc_release(got[i]);
+    /* (got[300] was taken by the child, which leaked its hold: the parent's release is the last one) */
+    for (int i = 0; i < SLOTS; i++)
+        if (i != 300 || child == freed) __os_desc_release(got[i]);
     __os_desc_release(again);
 #endif
 }

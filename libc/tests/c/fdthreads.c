@@ -7,6 +7,9 @@
  * "Inside a read" is shown by a handshake, not by time: on the OS the library calls a probe from inside `read`, while it holds
  * whatever a read holds, and the probe waits there for the other thread to finish its operations. The host has no probe: the
  * handshake is made after the first read returns. */
+#ifdef __APPLE__
+#define _DARWIN_UNLIMITED_SELECT 1 /* (a macOS host's select refuses n over FD_SETSIZE otherwise) */
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -566,9 +569,7 @@ static void selects(void) {
     raised.rlim_cur = 2048;
     raise_ok = raise_ok && setrlimit(RLIMIT_NOFILE, &raised) == 0;
     int ready = raise_ok ? select(FD_SETSIZE + 1, (fd_set *)wide, NULL, NULL, &now) : -1;
-    int why = errno;
     if (raise_ok) setrlimit(RLIMIT_NOFILE, &saved);
-    if (ready != 0) printf("diagnostic: raise_ok %d ready %d errno %d\n", raise_ok, ready, why);
     check(ready == 0, "and accepts more than a set holds, up to the soft limit");
     close(a);
     close(high);
