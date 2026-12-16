@@ -303,6 +303,7 @@ impl AsCell {
     /// shared, which a pool never lets happen.
     // (the space is handed back whole on a path a pool never takes; boxing it would put an allocation on every arm: T306 grew it past 128 bytes)
     #[allow(clippy::result_large_err)]
+    #[inline(never)] // (KT13: a frame of its own, for the space moved into the cell)
     pub fn arm(this: &mut Arc<AsCell>, pid: u64, aspace: AddressSpace) -> Result<(), AddressSpace> {
         match Arc::get_mut(this) {
             Some(cell) => {

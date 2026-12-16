@@ -7501,6 +7501,18 @@ pub const FAULT_AROUND_WINDOW_PAGES: u64 = 16;
 /// How many of the latest faults into a range being replaced an address space remembers the place of (`AddressSpace::refaulted_since`, OD322).
 pub const REFAULT_RING: usize = 8;
 
+/// How many of the latest table frees a space remembers the range of (`prune_ring`, T372).
+pub const PRUNE_RING: usize = 8;
+
+/// One free of page tables (`release_tables_flushed`): its number (the space's `prune_gen` after it) and the pages `[lo, hi)` the tables it freed may
+/// have covered, as page numbers (a user page number fits 32 bits, as `refault_at` uses).
+#[derive(Clone, Copy, Debug, Default)]
+struct PruneRec {
+    gen: u32,
+    lo: u32,
+    hi: u32,
+}
+
 /// What one region holds in the two maps that list it (`job::REGION_RECORD_BYTES`): its entry in its space's map of regions and its entry in
 /// its VMO's list of mappings, each at most `fmap::entry_bytes` of its type.
 pub const REGION_ENTRIES_BYTES: u64 =
@@ -7644,6 +7656,11 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Counts the times `release_tables` freed a table: a large mapping that builds its tables in slices with the lock let go between them (`ksys::tables_step`)
     /// finds out that some may be gone again.
     prune_gen: u32,
+    /// The ranges of the latest `PRUNE_RING` of those frees (T372): free number `g` (the `prune_gen` after it) at `g % PRUNE_RING`. A plan whose tables were
+    /// built in slices asks `pruned_in` whether a free since its last look touched the range it needs, in place of whether any table of the space went:
+    /// at most `PRUNE_RING` records are read. Written and read only under the space's `AS` lock, as `prune_gen` is. Charged with the record
+    /// (`PROCESS_RECORD_BYTES`).
+    prune_ring: [PruneRec; PRUNE_RING],
     /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
     /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
     refaults: u64,
@@ -7705,6 +7722,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             meter: None,
             region_paid: 0,
             prune_gen: 0,
+            prune_ring: [PruneRec {
+                gen: 0,
+                lo: 0,
+                hi: 0,
+            }; PRUNE_RING],
             refaults: 0,
             refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
@@ -7765,6 +7787,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             meter: None,
             region_paid: 0,
             prune_gen: 0,
+            prune_ring: [PruneRec {
+                gen: 0,
+                lo: 0,
+                hi: 0,
+            }; PRUNE_RING],
             refaults: 0,
             refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
@@ -8241,7 +8268,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let _ = jobs.ledger();
         let regions = &self.regions;
         let held = mm.db.frames_hold();
-        let n = self.table.prune_tables(mm, start, pages, &|lo, hi| {
+        let (n, widest) = self.table.prune_tables(mm, start, pages, &|lo, hi| {
             Self::regions_in(regions, lo, hi)
         });
         // (saturating: a miscount must not wrap into the audit)
@@ -8255,6 +8282,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mm.db.frames_release(held);
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
+            self.note_prune(start, pages, widest);
             jobs.ledger().credit_frames(job, n);
         }
         n
@@ -8279,6 +8307,52 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// How many times a table was freed by `release_tables` (see `prune_gen`).
     pub fn prune_gen(&self) -> u32 {
         self.prune_gen
+    }
+
+    /// Remember that the free just counted (`prune_gen`) may have freed tables anywhere in the `pages` pages from `start`, widened to the span of the
+    /// largest table that went (`widest` bytes: a table covers more than the pages asked). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: the spans are powers of two; an index modulo PRUNE_RING is in the ring; user addresses are far below 2^64
+    #[inline(never)]
+    fn note_prune(&mut self, start: u64, pages: u64, span: u64) {
+        debug_assert!(span.is_power_of_two(), "a table's span");
+        let lo = start & !(span - 1);
+        let hi = start.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let hi = hi.saturating_add(span - 1) & !(span - 1);
+        // (page numbers; the user half is 2^27 pages, a clamp keeps a wild range inside 32 bits)
+        let page = |a: u64| (a / PAGE_SIZE).min(u64::from(u32::MAX)) as u32;
+        self.prune_ring[self.prune_gen as usize % PRUNE_RING] = PruneRec {
+            gen: self.prune_gen,
+            lo: page(lo),
+            hi: page(hi),
+        };
+    }
+
+    /// The range `[lo, hi)` (addresses) the `gen`-th free of tables may have freed tables in, for a `gen` that `pruned_in` found in the ring (`since < gen <=
+    /// prune_gen`, and `prune_gen - since <= PRUNE_RING`).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: an index modulo PRUNE_RING is in the ring; page numbers are below 2^32
+    pub fn pruned_range(&self, gen: u32) -> (u64, u64) {
+        let r = self.prune_ring[gen as usize % PRUNE_RING];
+        debug_assert_eq!(r.gen, gen, "a free that the ring no longer holds");
+        (u64::from(r.lo) * PAGE_SIZE, u64::from(r.hi) * PAGE_SIZE)
+    }
+
+    /// Whether a table may have been freed in `[lo, hi)` (addresses) since the space's `prune_gen` was `since`: `Some(true)` if a free of the ring since
+    /// then covers any of it, `Some(false)` if none does (a free elsewhere does not matter), `None` if more than `PRUNE_RING` frees came (the ring no
+    /// longer holds them all: the caller treats the plan as stale, which means that other threads freed at least that many tables meanwhile). At most
+    /// `PRUNE_RING` records are read (T372).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: the distance is at most PRUNE_RING; the generations wrap
+    pub fn pruned_in(&self, since: u32, lo: u64, hi: u64) -> Option<bool> {
+        let n = self.prune_gen.wrapping_sub(since);
+        if n as usize > PRUNE_RING {
+            return None;
+        }
+        Some((1..=n).any(|k| {
+            let (a, b) = self.pruned_range(since.wrapping_add(k));
+            a < hi && lo < b
+        }))
     }
 
     /// Room, before anything changes, for `extra` more regions than there are: their records are charged to the space's job (all or nothing). `Quota`:
