@@ -25,8 +25,8 @@
 //!   after it cleared the leaf bit, so one of the two sees the other). A stale set bit over a full word is cleared the same way and the descent starts again
 //!   from the root, at most 3 times; then the answer is `None`, as for a full area. **What bounds the work**: a descent is at most `levels` (6) words, a leaf
 //!   takes at most [`CAS_TRIES`] compare-and-swaps (each failure is another claim's or free's progress on that word, which has 64 bits), and the clearing of a
-//!   path is at most `levels` words and as many looks back. So a claim touches 6 + 1 words uncontended (plus the path's 12 when the word fills) and at most
-//!   4 x (6 + 64 + 12) in continuous contention. No term depends on the area's size beyond its depth, `log64(slots)`.
+//!   path is at most `levels` words and as many looks back, and a look back that finds a free sets the path again (at most `levels` looks and sets more). So a claim
+//!   touches 6 + 1 words uncontended (plus the path's 12 when the word fills, 24 more when a free raced in) and at most 4 x (6 + 64 + 24) in continuous contention. No term depends on the area's size beyond its depth, `log64(slots)`.
 //! * **free**: a use is taken, the leaf bit cleared (`fetch_and`); if it was set, the slot's use goes with this one's and the summary bits on the path are set
 //!   (a look first, a `fetch_or` only when clear), from the leaf up, **after** the leaf bit. At most `levels` words. A bit set and stale costs only a look;
 //!   a bit clear with a slot free under it cannot persist once the free that made the slot free has returned.
@@ -807,7 +807,8 @@ impl SwapMap {
         match self.word(i, lay, lvl, idx) {
             None => false,
             Some(w) => {
-                let v = w.load(Ordering::Acquire);
+                // (SeqCst: the look-back of a clear against a free's look at the bit, a store-buffering pair: one of the two must see the other)
+                let v = w.load(Ordering::SeqCst);
                 if lvl == 0 {
                     !v & lay.valid(idx) != 0
                 } else {
@@ -818,8 +819,8 @@ impl SwapMap {
     }
 
     /// Clear the summary bits above leaf word `wi`, which is full (or found full): from the bottom up, each level's bit cleared (`fetch_and`) and the child
-    /// looked at again, the bit set again if a free got in between (and the climb ends); the climb ends at the first level whose word still has a bit
-    /// set. At most `levels` clears and as many looks.
+    /// looked at again, the bit set again if a free got in between (and the bits above it with `set_path`, and the climb ends); the climb ends at the first level whose word still has a bit
+    /// set. At most `levels` clears and as many looks, and after a restore at most `levels` looks and sets.
     fn clear_path(&self, i: usize, lay: &Layout, wi: u64) {
         let (mut lvl, mut idx) = (1usize, wi);
         while lvl < lay.levels {
@@ -827,11 +828,11 @@ impl SwapMap {
                 return;
             };
             let bit = 1u64 << (idx % 64);
-            let old = word.fetch_and(!bit, Ordering::AcqRel);
+            let old = word.fetch_and(!bit, Ordering::SeqCst);
             if self.has_free(i, lay, lvl - 1, idx) {
                 // (a free reached the child after it was seen full: its path may have been set before our clear; so the bits above are set again as the free
                 // would have, for another claimer may have cleared them on seeing this word empty meanwhile)
-                word.fetch_or(bit, Ordering::AcqRel);
+                word.fetch_or(bit, Ordering::SeqCst);
                 self.set_path(i, lay, wi);
                 return;
             }
@@ -852,8 +853,8 @@ impl SwapMap {
                 return;
             };
             let bit = 1u64 << (idx % 64);
-            if word.load(Ordering::Acquire) & bit == 0 {
-                word.fetch_or(bit, Ordering::AcqRel);
+            if word.load(Ordering::SeqCst) & bit == 0 {
+                word.fetch_or(bit, Ordering::SeqCst);
             }
             idx /= 64;
             lvl += 1;
@@ -952,7 +953,7 @@ impl SwapMap {
         let was = (local < total)
             .then(|| self.word(i, &lay, 0, local / 64))
             .flatten()
-            .map(|word| word.fetch_and(!bit, Ordering::AcqRel) & bit != 0)
+            .map(|word| word.fetch_and(!bit, Ordering::SeqCst) & bit != 0)
             .unwrap_or(false);
         if was {
             p.used.fetch_sub(1, Ordering::Relaxed);
