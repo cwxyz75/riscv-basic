@@ -30223,21 +30223,29 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         S::NoMemory.code(),
         "and the limit is the same again"
     );
-    // (the accounts' records of the first fill stay in the server's heap, which does not give them back: the second fill has what is left, and no
-    // less than half the first)
+    // nothing outlives the client (SV1): the second fill admits what the first did, to within a tenth
     ensure!(
-        held2.len() * 2 >= first,
+        held2.len() * 10 >= first * 9 && first * 10 >= held2.len() * 9,
         "the second fill admitted {} of the first's {first}",
         held2.len()
     );
     for c in held2 {
         c.close();
     }
-    let (used, _) = job_use(mj, R::Pages)?;
-    ensure!(
-        used <= budget,
-        "the job stayed within its pages ({used} of {budget})"
-    );
+    // and the server's pages come back to where they were (the heap keeps one empty chunk of its own: a few pages); the server sees the closes
+    // as it reads them, so give it a moment
+    let deadline = sys::clock_get() + 20_000;
+    loop {
+        let (used, _) = job_use(mj, R::Pages)?;
+        if used <= base + 16 {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < deadline,
+            "the server's pages did not come back: {used} against a baseline of {base}"
+        );
+        rt::io::nap(10);
+    }
     sys::handle_close(rootj);
     Ok(())
 }
