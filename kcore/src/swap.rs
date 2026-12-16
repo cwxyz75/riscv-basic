@@ -335,7 +335,7 @@ static AREA_GEN: [AtomicU64; AREAS] = [const { AtomicU64::new(0) }; AREAS];
 static AREA_NO: [AtomicU64; AREAS] = [const { AtomicU64::new(0) }; AREAS];
 
 /// Slots of the areas' table (`abi::swap::AREAS_MAX`).
-pub const AREAS: usize = 8;
+pub const AREAS: usize = 32;
 
 const _: () = assert!(AREAS as u64 == abi::swap::AREAS_MAX);
 

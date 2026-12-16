@@ -254,6 +254,9 @@ fault-commit-merge-unmarked = []
 fault-commit-flush-outside-move = []
 fault-machine-note-gives-up = []
 fault-swapmap-sub-then-empty = []
+# KLIM7: `swapmap_concurrency` (shuttle) must fail with `fault-swap-summary-before-leaf` (a free that sets the summary's bits before it clears the leaf bit: a claim that
+# fills the word between the two clears the summary bit, and the slot the free then makes free is under a clear bit: a claim answers `None` while a slot is free).
+fault-swap-summary-before-leaf = []
 fault-commit-drain-unmarked = []
 # TTB2's negative controls (OD352). `donate_concurrency` (loom and shuttle) must fail with each: a chain walk that does not look at the generation of the edge it
 # followed (a walk that outlives an edge's end adds a contribution that no edge owns), the check of a new edge made before it is published (three makers of A to

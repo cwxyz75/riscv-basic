@@ -532,9 +532,11 @@ fn ready() -> bool {
         || unlinks_pending()
 }
 
-/// Do dead jobs wait for the unlink (KLIM1)? One atomic load of the ledger's unlink stack.
+/// Do dead jobs wait for the unlink (KLIM1), or retired swap places for their reaping (KLIM7)? Two atomic loads: the ledger's unlink stack and the swap map's
+/// count of retired places. (The name is the trigger the calls' ends already look at: a call that freed the last slot of a dead area wakes the thread here.)
 pub(super) fn unlinks_pending() -> bool {
-    kmem::ledger_if_made().is_some_and(kcore::job::Jobs::unlinks_pending)
+    kmem::ledger_if_made()
+        .is_some_and(|j| j.unlinks_pending() || j.machine().swap().reaps_pending())
 }
 
 /// The jobs unlinked at a time by one step of the thread: a slice's budget (KW1), with a preemption point after it.
@@ -566,6 +568,18 @@ fn unlink_jobs() {
 /// The slots one hold of the ledger's gate unlinks.
 const UNLINK_STEP: usize = 16;
 
+/// Reap the swap places whose area is gone (KLIM7, OD407 (7)): the map taken out of the store and dropped 16 blocks at a time with a preemption point between
+/// (`irq::window`, nothing held), the payer credited and its use released in the ledger's gate, the place given back. At most 32 places at once, each at most
+/// 33,288 blocks; one retired meanwhile is found by the next round (the thread looks at `ready` before it sleeps).
+fn reap_swap() {
+    if !kmem::ledger_if_made().is_some_and(|j| j.machine().swap().reaps_pending()) {
+        return;
+    }
+    let mut lazy = kmem::lazy_jobs();
+    let jobs: &mut dyn kcore::job::JobsAt = &mut lazy;
+    jobs.swap_reap();
+}
+
 /// The thread: sleep until a pass runs or is asked for or the level moved, then do one unit, clean up what it destroyed and pass a preemption point.
 fn main(_: usize) {
     loop {
@@ -587,6 +601,7 @@ fn main(_: usize) {
         UNITS_UNCOUNTED.fetch_sub(1, Ordering::SeqCst);
         // (KLIM1: the jobs that died since the last round leave their parents' lists, a slice of them, before the unit's own preemption point)
         unlink_jobs();
+        reap_swap();
         if !synced || u == ksys::Unit::Idle && ready() && !unlinks_pending() {
             // (no memory for an answer: sleep a while, not a busy loop, and try again; the wait ends early at once for nothing: `ready` is not asked)
             let _ = thread::wait_prepared(

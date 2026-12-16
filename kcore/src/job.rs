@@ -656,8 +656,9 @@ pub use crate::swapmap::SWAP_AREAS_MAX;
 /// A swap slot's number is `area << SWAP_AREA_SHIFT | local`, where `area` is the number the swap pager's pager has (never 0): the page index holds one word
 /// (`pagemap::SWAP_SLOT_MAX`), and a fault on a page whose slot names an area that is gone is a pager's death.
 pub const SWAP_AREA_SHIFT: u32 = 40;
-/// The most slots one swap area has.
-pub const SWAP_SLOTS_MAX: u64 = 1 << 22;
+/// The most slots one swap area has: 2^34, 64 TiB of 4 KiB pages (KLIM7, OD407 (7)). An encoding figure: a slot's local number is below `1 << SWAP_AREA_SHIFT`, and the
+/// area's state word counts up to 2^35 uses (the slots in use and the operations in flight).
+pub const SWAP_SLOTS_MAX: u64 = 1 << 34;
 
 /// What a swap area's slot map answers (`Jobs::swap_attach`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,6 +669,8 @@ pub enum SwapAttach {
     /// An area of that number was attached already (alive or dead), or `SWAP_AREAS_MAX` areas are.
     Exists,
     NoMemory,
+    /// The map's bytes would take the paying job or an ancestor past its kernel-bytes limit (QUOTA, KLIM7).
+    Quota,
 }
 
 /// The job ledger as code that charges reaches it (T311, OD231; LGS3): the ledger itself (a `Jobs`, the host tests), or the kernel's way to it, which
@@ -755,6 +758,62 @@ impl JobsAt for &Jobs {
 }
 
 impl dyn JobsAt + '_ {
+    /// Make a swap area's map for `slots` slots and charge it to `payer` (KLIM7): the bytes first, in the ledger's gate (QUOTA or NO_MEMORY with nothing made), then
+    /// the blocks, **outside it** with no lock held and a preemption point ([`JobsAt::step_point`]) after each [`crate::swapmap::BLOCKS_PER_STEP`] blocks. **What
+    /// bounds the work**: the blocks the area's slots need, which the payer's quota and the commit limit have admitted, and 2^34 slots are 33,288 blocks. The
+    /// caller attaches the map ([`Jobs::swap_attach_with`]) or gives it up ([`dyn JobsAt::swap_discard`]).
+    pub fn swap_prepare(
+        &mut self,
+        payer: JobId,
+        slots: u64,
+    ) -> Result<crate::swapmap::Held, SwapAttach> {
+        use crate::swapmap::{Blocks, Held, Layout, BLOCKS_PER_STEP};
+        let bytes = self.at(|j| j.swap_charge_map(payer, slots))?;
+        let lay = Layout::new(slots);
+        let made = Blocks::try_new(&lay, &mut || self.step_point());
+        let made = match made {
+            Ok(b) => crate::fbox::FBox::try_new(b),
+            Err(b) => Err(b),
+        };
+        match made {
+            Ok(map) => Ok(Held::prepared(map, bytes, payer)),
+            Err(mut partial) => {
+                while !partial.release(BLOCKS_PER_STEP) {
+                    self.step_point();
+                }
+                self.at(|j| j.swap_given_back(Some(payer), bytes, false));
+                Err(SwapAttach::NoMemory)
+            }
+        }
+    }
+
+    /// Give up a map (a prepared one an attach refused, or a retired place's): its blocks dropped a few at a time with a preemption point between, then the bytes
+    /// credited to the payer in the ledger's gate and, for a map that was an area's, the use its place held of the payer's job released.
+    pub fn swap_discard(&mut self, mut held: crate::swapmap::Held) {
+        while !held.release(crate::swapmap::BLOCKS_PER_STEP) {
+            self.step_point();
+        }
+        self.at(|j| j.swap_given_back(held.payer(), held.bytes(), held.was_attached()));
+    }
+
+    /// Reap every retired swap place (KLIM7; the collector's step, and an attach's before it makes a map): the map taken out and dropped a few blocks at a time
+    /// with a preemption point between, the payer credited, the place given back. Holds no lock and no gate between steps. **What bounds the work**: the places
+    /// retired (at most 32 at a time; one that retires meanwhile is found by the next call) and each one's blocks. Returns the places given back.
+    pub fn swap_reap(&mut self) -> usize {
+        let mut n = 0usize;
+        while let Some(mut held) = self.machine().swap().claim_retired() {
+            while !held.release(crate::swapmap::BLOCKS_PER_STEP) {
+                self.step_point();
+            }
+            self.at(|j| {
+                j.swap_given_back(held.payer(), held.bytes(), true);
+                j.machine().swap().vacate(&held);
+            });
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
     /// `with`, returning what `f` gives.
     #[allow(clippy::expect_used)] // INVARIANT: `with` runs its closure once
     pub fn at<R>(&mut self, f: impl FnOnce(&Jobs) -> R) -> R {
@@ -994,18 +1053,75 @@ impl Jobs {
         self.locked(id, |_| heads.obj(id)).flatten()
     }
 
-    /// Attach swap area `area` with `slots` slots (T324): its slot map is made (all free) and the commit limit rises by `slots`. The map's memory is
-    /// made first, so nothing changes on a refusal. Attaches and deaths may run at once (OMM1: an attach reserves its place by a compare-and-swap,
-    /// `crate::swapmap`); claims and frees of slots take no lock.
-    pub fn swap_attach(&self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
+    /// Charge the map of an area of `slots` slots to `payer` (KLIM7): its bytes ([`crate::swapmap::SwapMap::map_bytes`]) as kernel bytes to the job and every
+    /// ancestor, all or nothing. The counters and the hart's stock, no lock. Returns the bytes. `Quota` when a job would pass its kernel-bytes limit, `NoMemory`
+    /// for any other refusal; nothing changes on `Err`. The caller makes the map afterwards ([`dyn JobsAt::swap_prepare`]).
+    pub fn swap_charge_map(&self, payer: JobId, slots: u64) -> Result<u64, SwapAttach> {
+        if slots == 0 || slots > SWAP_SLOTS_MAX {
+            return Err(SwapAttach::Invalid);
+        }
+        let bytes = crate::swapmap::SwapMap::map_bytes(slots);
+        match self.charge(payer, Resource::KernelBytes, bytes) {
+            Ok(()) => Ok(bytes),
+            Err(JobError::Exceeded) => Err(SwapAttach::Quota),
+            Err(_) => Err(SwapAttach::NoMemory),
+        }
+    }
+
+    /// Give back what [`Jobs::swap_charge_map`] took (the map was dropped, or its place was reaped): the bytes credited to the payer, and the use the area held of
+    /// the payer's job released if `held_use` (an attached area's map). The credit and the release take no lock; a release may free the payer's record.
+    pub fn swap_given_back(&self, payer: Option<JobId>, bytes: u64, held_use: bool) {
+        if let Some(j) = payer {
+            self.credit(j, Resource::KernelBytes, bytes);
+            if held_use {
+                self.release(j);
+            }
+        }
+    }
+
+    /// Attach swap area `area` with `slots` slots (T324), its map (`held`, from [`dyn JobsAt::swap_prepare`]: made, and charged to its payer, outside this
+    /// call) put in the area's place, the area's scope retained and the commit limit raised by `slots`. The payer's job is retained until the map is reaped
+    /// (the area's death does not end it: its slots in use stay until their pages go). On a refusal `held` is left in place (the caller drops it, a few
+    /// blocks at a time, [`dyn JobsAt::swap_discard`]) and nothing has changed. Attaches and deaths may run at once (OMM1: an attach reserves its place by a
+    /// compare-and-swap, `crate::swapmap`); claims and frees of slots take no lock.
+    pub fn swap_attach_with(
+        &self,
+        area: u64,
+        slots: u64,
+        scope: Option<JobId>,
+        held: &mut Option<crate::swapmap::Held>,
+    ) -> SwapAttach {
         if area == 0 || area >= 1 << 20 || slots == 0 || slots > SWAP_SLOTS_MAX {
             return SwapAttach::Invalid;
         }
         let m = &self.0.machine;
-        match m.swap().attach(area, slots, scope) {
-            crate::swapmap::Attached::Ok => {}
-            crate::swapmap::Attached::Exists => return SwapAttach::Exists,
-            crate::swapmap::Attached::NoMemory => return SwapAttach::NoMemory,
+        let Some(mut h) = held.take() else {
+            return SwapAttach::NoMemory;
+        };
+        let (payer, bytes) = (h.payer(), h.bytes());
+        let Some(map) = h.take_map() else {
+            *held = Some(h);
+            return SwapAttach::NoMemory;
+        };
+        if let Some(j) = payer {
+            self.retain(j);
+        }
+        match m
+            .swap()
+            .attach_map((area, slots), scope, (payer, bytes), map)
+        {
+            Ok(()) => {}
+            Err((why, map)) => {
+                if let Some(j) = payer {
+                    self.release(j);
+                }
+                h.restore_map(map);
+                *held = Some(h);
+                return match why {
+                    crate::swapmap::Attached::Exists => SwapAttach::Exists,
+                    _ => SwapAttach::NoMemory,
+                };
+            }
         }
         if let Some(j) = scope {
             self.retain(j);
@@ -1014,6 +1130,23 @@ impl Jobs {
         crate::swap::set_on();
         m.note();
         SwapAttach::Ok
+    }
+
+    /// The host tests' attach: a map made here, charged to the root (no limit), the retired places reaped first.
+    #[cfg(feature = "std-cells")]
+    pub fn swap_attach(&self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
+        let mut jobs: &Jobs = self;
+        let at: &mut dyn JobsAt = &mut jobs;
+        at.swap_reap();
+        let mut held = match at.swap_prepare(JobId::ROOT, slots) {
+            Ok(h) => Some(h),
+            Err(e) => return e,
+        };
+        let r = self.swap_attach_with(area, slots, scope, &mut held);
+        if let Some(h) = held {
+            at.swap_discard(h);
+        }
+        r
     }
 
     /// Swap area `area` died (its swap pager did, T324; KERNEL-V1-SPEC 4.7 as amended 2026-12-01): no slot is handed out from it any more and the commit
@@ -1107,7 +1240,8 @@ impl Jobs {
         self.0.machine.swap().any_alive()
     }
 
-    /// The bits of an area's map agree with its count (the audit).
+    /// The bits of an area's map agree with its count (the audit: the host tests', it reads every word).
+    #[cfg(feature = "std-cells")]
     pub fn swap_audit(&self) -> Result<(), alloc::string::String> {
         self.0.machine.swap().audit()
     }

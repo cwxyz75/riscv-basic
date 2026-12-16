@@ -295,14 +295,41 @@ pub(super) fn pager_destroyed(o: ipc::KObj) {
     }
 }
 
-/// `swap_attach`'s last part with no `OBJ0` (`ksys::swap::swap_attach_finish`). A frame of its own (KT13).
+/// `swap_attach`'s last part with no `OBJ0` (`ksys::swap::swap_attach_finish`), the area's map `held` put in its place on success. A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn swap_attach_finish(at: ksys::swap::Attach) -> Result<(), Status> {
+pub(super) fn swap_attach_finish(
+    at: ksys::swap::Attach,
+    held: &mut Option<kcore::swapmap::Held>,
+) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };
     let mut mem = crate::vmofam::Session::call();
-    let r = ksys::swap::swap_attach_finish(&mut env, &mut mem, at);
+    let r = ksys::swap::swap_attach_finish(&mut env, &mut mem, at, held);
     mem.end();
     r
+}
+
+/// `swap_attach`'s map, made and charged to `job` with no section, no lock and no gate held between blocks (`ksys::swap::swap_attach_map`). A frame of its own
+/// (KT13).
+#[inline(never)]
+pub(super) fn swap_attach_map(
+    job: kcore::job::JobId,
+    slots: u64,
+) -> Result<kcore::swapmap::Held, Status> {
+    let Some(mut env) = KernelEnv::new() else {
+        return Err(Status::BadState);
+    };
+    ksys::swap::swap_attach_map(&mut env, job, slots)
+}
+
+/// A map the attach did not take, dropped (`ksys::swap::swap_attach_unmade`). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn swap_attach_unmade(held: Option<kcore::swapmap::Held>) {
+    if held.is_none() {
+        return;
+    }
+    if let Some(mut env) = KernelEnv::new() {
+        ksys::swap::swap_attach_unmade(&mut env, held);
+    }
 }

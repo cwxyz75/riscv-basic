@@ -45,11 +45,20 @@ pub struct Attach {
     scope: Option<kcore::job::JobId>,
 }
 
+impl Attach {
+    /// The area's size in slots, checked (1 to `abi::swap::SLOTS_MAX`): what the map is made for.
+    pub fn slots(&self) -> u64 {
+        self.slots
+    }
+}
+
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)`: register `pager` as a swap area. `swap` is the swap resource (MANAGE), `pager` a pager handle
 /// (MANAGE) of the caller's, `window` a VMO handle (READ, WRITE) whose first `window_pages` pages (1 to `abi::swap::WINDOW_MAX`), all committed, are the
 /// area's window (the kernel pins them for as long as the area lives), `slots` the area's size in pages (1 to `abi::swap::SLOTS_MAX`; they add to the commit
 /// limit), `scope` a job handle (SET_LIMITS) whose pages, and those of the jobs below it, are the only ones the area takes, or 0 for every job's. Nothing
-/// changes on an error. The checks come in the order of the arguments. The one-go form (the host tests): the check, then the area made.
+/// changes on an error. The checks come in the order of the arguments; then the area's map is made and charged to the caller's job (KLIM7: QUOTA or NO_MEMORY,
+/// outside any section, with a preemption point between blocks), then the pager's state and the window are looked at. The one-go form (the host tests): the
+/// check, the map, the area made.
 pub fn swap_attach<M: PhysMem, E: Env + ?Sized>(
     us: &mut UserState,
     env: &mut E,
@@ -59,7 +68,43 @@ pub fn swap_attach<M: PhysMem, E: Env + ?Sized>(
 ) -> Result<(), Status> {
     let at = swap_attach_check(Caller::of(us, me)?, mem, a)?;
     mem.end();
-    swap_attach_finish(env, mem, at)
+    let payer = us.procs.get(&me).ok_or(Status::BadState)?.job;
+    swap_attach_made(env, mem, payer, at)
+}
+
+/// The rest of the one-go form: the map, the area, a map left over dropped.
+#[inline(never)]
+fn swap_attach_made<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    payer: kcore::job::JobId,
+    at: Attach,
+) -> Result<(), Status> {
+    let mut held = Some(swap_attach_map(env, payer, at.slots())?);
+    let r = swap_attach_finish(env, mem, at, &mut held);
+    swap_attach_unmade(env, held);
+    r
+}
+
+/// The area's map made and charged to `payer` (the job of the caller): outside any section, the ledger's gate held for the charge alone. QUOTA when the job's
+/// kernel bytes would pass a limit, NO_MEMORY for a refusal of the machine's memory; nothing changes then.
+pub fn swap_attach_map<E: Env + ?Sized>(
+    env: &mut E,
+    payer: kcore::job::JobId,
+    slots: u64,
+) -> Result<kcore::swapmap::Held, Status> {
+    env.jobs().swap_prepare(payer, slots).map_err(|e| match e {
+        SwapAttach::Quota => Status::Quota,
+        SwapAttach::Invalid => Status::InvalidArgs,
+        _ => Status::NoMemory,
+    })
+}
+
+/// A map the attach did not take (a refusal after it was made): dropped a few blocks at a time and its bytes given back.
+pub fn swap_attach_unmade<E: Env + ?Sized>(env: &mut E, held: Option<kcore::swapmap::Held>) {
+    if let Some(h) = held {
+        env.jobs().swap_discard(h);
+    }
 }
 
 /// `swap_attach`'s handles and arguments (the call's section of handles; the pager's state, the areas' table and the window are looked at with no section
@@ -88,6 +133,7 @@ pub fn swap_attach_finish<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
     at: Attach,
+    held: &mut Option<kcore::swapmap::Held>,
 ) -> Result<(), Status> {
     let Attach {
         pager,
@@ -96,7 +142,7 @@ pub fn swap_attach_finish<M: PhysMem, E: Env + ?Sized>(
         slots,
         scope,
     } = at;
-    let r = attach_area(env, mem, (pager, vmo), pages, (slots, scope));
+    let r = attach_area(env, mem, (pager, vmo), pages, (slots, scope), held);
     mem.end();
     r
 }
@@ -109,6 +155,7 @@ fn attach_area<M: PhysMem, E: Env + ?Sized>(
     (pager, vmo): (PagerRef, u64),
     pages: u64,
     (slots, scope): (u64, Option<kcore::job::JobId>),
+    held: &mut Option<kcore::swapmap::Held>,
 ) -> Result<(), Status> {
     attach_state(env, pager.obj)?;
     let Some(slot) = ks::area_claim(pager.obj) else {
@@ -129,7 +176,7 @@ fn attach_area<M: PhysMem, E: Env + ?Sized>(
             return Err(e);
         }
     };
-    if let Err(e) = attach_ledger(mem, pager.id, (slots, scope)) {
+    if let Err(e) = attach_ledger(mem, pager.id, (slots, scope), held) {
         ks::area_clear(slot);
         attach_undo(mem, *area);
         return Err(e);
@@ -184,10 +231,15 @@ fn attach_ledger<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     no: u64,
     (slots, scope): (u64, Option<kcore::job::JobId>),
+    held: &mut Option<kcore::swapmap::Held>,
 ) -> Result<(), Status> {
-    match mem.ledger().at(|j| j.swap_attach(no, slots, scope)) {
+    match mem
+        .ledger()
+        .at(|j| j.swap_attach_with(no, slots, scope, held))
+    {
         SwapAttach::Ok => Ok(()),
         SwapAttach::NoMemory => Err(Status::NoMemory),
+        SwapAttach::Quota => Err(Status::Quota),
         SwapAttach::Invalid => Err(Status::InvalidArgs),
         _ => Err(Status::BadState),
     }

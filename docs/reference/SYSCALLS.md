@@ -1453,13 +1453,19 @@ Register a pager as a **swap area** (T324, OD254; KERNEL-V1-SPEC 4.4's swap page
 on a fault. `swap` is a swap resource handle with MANAGE (`resource_swap`); `pager` a pager handle with MANAGE (`pager_create`: the area's number is the pager's,
 and a slot is `area << 40 | local`); `window` a VMO handle with READ and WRITE whose first `window_pages` (1 to 64) pages are committed: the kernel **pins**
 them (PIN4) and uses them as the bounce pages of every request, so a frame that is being written out never leaves the kernel's hands and is never mapped by
-the service; `slots` (1 to 2^22) the area's size in pages; `scope` a job handle (SET_LIMITS) or 0: with a job, the area takes only pages of VMOs charged to that
+the service; `slots` (1 to 2^34, 64 TiB of 4 KiB pages) the area's size in pages; `scope` a job handle (SET_LIMITS) or 0: with a job, the area takes only pages of VMOs charged to that
 job or below it, with 0 every job's (a service running the area would never put the pages of the jobs that are not NONPAGED out of reach of themselves: it
 and everything it waits on are marked NONPAGED, `job_set_nonpaged`). The area's slots are added to the **commit limit** (a commit the machine's RAM cannot
-back is accepted up to the limit plus the slots of the areas that are alive) and are taken off it when the area dies. Errors, in order: BAD_HANDLE; WRONG_TYPE;
+back is accepted up to the limit plus the slots of the areas that are alive) and are taken off it when the area dies. **The area's map** (KLIM7, OD407 (7): one bit a slot and a summary tree over it, so a claim of a slot takes a bounded
+number of steps, at most 6 levels, whatever the area's size) is **charged to the caller's job as kernel bytes**, about `slots / 8` bytes and a 64th more
+for the summary, in blocks of 64 KiB: 2 GiB at 2^34 slots, so a quota refuses what it cannot hold. It is made after the arguments and the handles are
+checked and before the pager's state and the window are looked at, outside any lock, with a preemption point between blocks; the charge is credited when the
+area is gone **and** its last slot is back (a dead area's map stays while pages still lie on it, and the collector reaps it then), and the caller's job is held
+until then. Up to 32 areas are attached at once (Linux's `MAX_SWAPFILES`). Errors, in order: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED (the swap resource without MANAGE, the pager without MANAGE, the window without READ and WRITE, the scope job without SET_LIMITS);
-INVALID_ARGS (a window or slot count out of its range, the pager's number 0 or 2^20 or more); PEER_CLOSED (the pager is gone: its channel closed); BAD_STATE
-(the pager is an area already, or 8 areas are attached: dead ones count until their pages are gone); then the window: WRONG_TYPE (a pager's VMO), INVALID_ARGS
+INVALID_ARGS (a window or slot count out of its range, the pager's number 0 or 2^20 or more); QUOTA (the map's bytes would pass the caller's job's kernel-bytes
+limit or an ancestor's) or NO_MEMORY (the machine has no memory for the map); PEER_CLOSED (the pager is gone: its channel closed); BAD_STATE
+(the pager is an area already, or 32 areas are attached: dead ones count until their pages are gone and the collector has reaped their maps); then the window: WRONG_TYPE (a pager's VMO), INVALID_ARGS
 (smaller than `window_pages`), BAD_STATE (a page that is not committed or cannot be pinned, or the VMO is gone); NO_MEMORY. A refused call changes nothing.
 The area holds the window VMO while it lives: a shrink of it (`vmo_set_size`) is BAD_STATE, a decommit of a pinned page keeps it (BAD_STATE). A pager that is an
 area makes no VMO (`pager_create_vmo` is BAD_STATE for it).
@@ -1477,7 +1483,8 @@ commit (`vmo_create`, `vmo_commit`, `vmo_create_child`, `vmo_set_size`, `vmo_rea
 interrupted caller stops waiting), and with no swap attached a refused commit is tried once more after one reclaim pass and no more, and
 every other kernel copy that finds the machine out of frames answers NO_MEMORY as before. When the area dies (the pager's last handle closes, or the service
 is killed) the pages on it fail as above, writes in flight are given up, its slots are dropped and the commit limit falls; pages still in memory are kept.
-Tests: `committed_memory_beyond_ram_survives_on_swap`, `swapd_death_fails_only_the_pages_on_swap`, `a_fork_child_on_swap_sees_its_snapshot` (`init`),
+Tests: `committed_memory_beyond_ram_survives_on_swap`, `swapd_death_fails_only_the_pages_on_swap`, `a_fork_child_on_swap_sees_its_snapshot`, `thirty_two_swap_areas_attach` (`init`),
+`kcore/tests/swapmap_blocks.rs` (32 areas, 2^30 slots in bounded steps, the map's bytes against the allocator's, the charge and its credit), `kcore/tests/swapmap_concurrency.rs` (shuttle: a claim against a free of a word's last bit),
 `kcore/tests/swap_model.rs` (a model against a reference, its mutation: the frame freed before the acknowledgement), `kcore/tests/swap_concurrency.rs`
 (shuttle: a write-out against a store and a snapshot). Two `swap_attach` calls of one pager that race may both answer BAD_STATE (OMM1: each finds the other's reservation of the area's number), and nothing is attached.
 
