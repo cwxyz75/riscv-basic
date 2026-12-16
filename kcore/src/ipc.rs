@@ -216,7 +216,7 @@ impl Channel {
     /// the messages are charged for (T254).
     fn lower_maps(&mut self, lent: usize) {
         // (one block more than the entries need, `LOWER_SLACK` entries' worth: a queue that moves across a boundary of `blocks_for` does not free a chunk and make
-        // it again with each message; the block is part of `CHANNEL_RECORD_BYTES`)
+        // it again with each message; the block is part of `CHANNEL_FLOOR_BYTES`)
         let n = self.entries_for(lent).saturating_add(LOWER_SLACK);
         self.queue.lower_for(n);
         self.by_txid.lower_for(n);
@@ -245,7 +245,11 @@ impl Channel {
             .saturating_add(lent);
         if !self.floored {
             // (KLIM15: an end with no floor holds no block, so it holds no message, place or lent message either)
-            if n != 0 || self.queue.chunk_count() != 0 || self.by_txid.chunk_count() != 0 {
+            if n != 0
+                || self.reserved != 0
+                || self.queue.largest_block() != 0
+                || self.by_txid.largest_block() != 0
+            {
                 return Err("a channel's end with no floor holds a message or a block".into());
             }
             return Ok(());
@@ -1940,12 +1944,16 @@ pub fn channel_reserve_queue(
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
     let job = reg.job_of(me);
-    if with_channel(reg, me, |c| c.reserved != 0).unwrap_or(true) {
+    // (the end's state at the first look: reserved already, and whether it has its floor)
+    let (done, floored) =
+        with_channel(reg, me, |c| (c.reserved != 0, c.floored)).unwrap_or((true, true));
+    if done {
         return Ok(());
     }
     let bytes = queue_room_bytes(EXC_QUEUE_MSGS);
     // (and the floor's, if the end has none yet: the room kept makes it, KLIM15; given back below if a write made it meanwhile)
-    let charge = bytes.saturating_add(CHANNEL_FLOOR_BYTES);
+    let floor = if floored { 0 } else { CHANNEL_FLOOR_BYTES };
+    let charge = bytes.saturating_add(floor);
     if let Some(job) = job {
         jobs.at(|jl| jl.charge(job, Resource::KernelBytes, charge))
             .map_err(|e| e.status())?;
@@ -1971,7 +1979,7 @@ pub fn channel_reserve_queue(
             return None;
         }
         c.floored = true;
-        Some(if had_floor { CHANNEL_FLOOR_BYTES } else { 0 })
+        Some(if had_floor { floor } else { 0 })
     })
     .flatten();
     if let Some(job) = job {

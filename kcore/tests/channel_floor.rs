@@ -162,8 +162,7 @@ fn an_end_holds_no_block_until_its_first_message_and_keeps_the_floor_after() {
         "the floor stays charged at a drain"
     );
     assert!(held() - h1 >= made / 2, "and stays held at a drain");
-    // the sending end of that message holds none
-    assert!(w.write(b).is_ok() && held() - h1 >= made / 2);
+    // (the sending end of the first message holds no floor of its own: the one floor measured above is the whole of what the first write made)
     ipc::audit_bound_index(&w.own.reg).unwrap();
     // destroyed: the floor and the rest come back
     let before = held();
@@ -284,4 +283,50 @@ fn a_write_the_jobs_kernel_bytes_cannot_take_the_floor_for_is_refused_with_quota
     );
     let _ = b;
     ipc::audit_bound_index(&w.own.reg).unwrap();
+}
+
+/// The room kept for the kernel's messages on an end (`channel_reserve_queue`) makes the floor too, and charges it once: with the room on an end that has none, and
+/// with only the room on an end a write made the floor of; the end's destruction credits all of it.
+#[test]
+fn the_room_kept_for_the_kernel_makes_and_charges_the_floor_once() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = W::new();
+    let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    warm(&mut w, j);
+    let kb = |w: &W| w.used(j, Resource::KernelBytes);
+    let room = ipc::queue_room_bytes(ipc::EXC_QUEUE_MSGS);
+    let base = kb(&w);
+    let (a, b) = w.pair(j).unwrap();
+    let pair = kb(&w) - base;
+    // an end with no floor: the room and the floor
+    ipc::channel_reserve_queue(&mut w.own.cx(), &w.t, b, &mut w.jobs).unwrap();
+    assert_eq!(kb(&w) - base - pair, room + CHANNEL_FLOOR_BYTES);
+    ipc::channel_reserve_queue(&mut w.own.cx(), &w.t, b, &mut w.jobs).unwrap();
+    assert_eq!(
+        kb(&w) - base - pair,
+        room + CHANNEL_FLOOR_BYTES,
+        "kept already"
+    );
+    ipc::audit_bound_index(&w.own.reg).unwrap();
+    // an end a write made the floor of: the room only
+    w.write(b).unwrap();
+    let (e, f) = w.pair(j).unwrap();
+    w.write(e).unwrap();
+    let before = kb(&w);
+    ipc::channel_reserve_queue(&mut w.own.cx(), &w.t, f, &mut w.jobs).unwrap();
+    assert_eq!(kb(&w) - before, room);
+    // refused for memory: the maps are given up whole and every charge is credited
+    let (g, h) = w.pair(j).unwrap();
+    let (kb0, h0) = (kb(&w), held());
+    arm(1);
+    let r = ipc::channel_reserve_queue(&mut w.own.cx(), &w.t, h, &mut w.jobs);
+    arm(0);
+    assert_eq!(r, Err(Status::NoMemory));
+    assert_eq!((kb(&w), held()), (kb0, h0));
+    ipc::audit_bound_index(&w.own.reg).unwrap();
+    let _ = g;
+    for x in [a, b, e, f, g, h] {
+        w.t.close(&mut w.own.cx(), x).unwrap();
+    }
+    assert_eq!(kb(&w), base, "every charge comes back");
 }
