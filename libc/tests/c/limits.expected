@@ -15,6 +15,11 @@ ok: _SC_STREAM_MAX is at least 8
 ok: _SC_THREAD_KEYS_MAX is no limit or at least 1024
 ok: there is a processor
 ok: FD_SETSIZE is 1024
+ok: the hard limit of RLIMIT_NOFILE is at least 1048576
+ok: the soft limit can be raised to 200000
+ok: a descriptor past 65536 crosses a fork
+ok: the soft limit of RLIMIT_STACK is at least 8 MiB
+ok: main recurses 1536 deep through a 4 KiB local array and returns
 limits: 0 failures
 atexit: the last registered runs first
 atexit: the one registered by a handler runs next

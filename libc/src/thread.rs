@@ -8,7 +8,7 @@
 
 use crate::errno::ERANGE;
 use alloc::boxed::Box;
-use core::arch::{asm, global_asm};
+use core::arch::asm;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
@@ -27,10 +27,6 @@ pub const ETIMEDOUT: c_int = 110;
 const KEYS: usize = 32;
 /// The default thread stack: 256 KiB (the kernel maps it in the stack arena, committed lazily, with a guard below).
 const STACK_BYTES: u64 = 256 * 1024;
-/// The main thread's stack: 1 MiB, mapped lazily where the kernel chooses (ANYWHERE: a fixed address in the mapping arena may hold the
-/// program's image or the system library, which are placed at random, T272).
-const MAIN_STACK_BYTES: u64 = 1024 * 1024;
-
 /// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
 static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
 
@@ -136,57 +132,6 @@ pub fn init_main_thread() {
     // (the entry's block is left behind: what it cached goes back)
     rt::heap::retire_thread();
     set_tcb(t);
-}
-
-// ---- the big main stack ----
-
-global_asm!(
-    r#"
-    .section .text.os_call_on_stack,"ax",@progbits
-    .globl os_call_on_stack
-os_call_on_stack:
-    addi sp, sp, -32
-    sd ra, 24(sp)
-    sd s0, 16(sp)
-    mv s0, sp
-    mv sp, a0
-    mv t1, a1
-    mv a0, a2
-    jalr t1
-    mv sp, s0
-    ld ra, 24(sp)
-    ld s0, 16(sp)
-    addi sp, sp, 32
-    ret
-"#
-);
-
-extern "C" {
-    fn os_call_on_stack(sp: usize, f: extern "C" fn(usize) -> c_int, arg: usize) -> c_int;
-}
-
-/// Run `f(arg)` on a fresh 1 MiB stack (the loader gives a program 256 KiB, too tight for Lua's
-/// nested C calls); on any failure to map one, on the current stack.
-pub fn on_big_stack(f: extern "C" fn(usize) -> c_int, arg: usize) -> c_int {
-    // (a page more than the stack, and that page unmapped again: a guard below it, so an overflow faults instead of running into a neighbour)
-    let vmo = rt::sys::vmo_create(MAIN_STACK_BYTES / 4096 + 1);
-    if vmo.status == 0 {
-        let me = rt::sys::process_self().a1 as u64;
-        let m = rt::sys::process_map_anywhere(me, vmo.a1 as u64, 0, MAIN_STACK_BYTES + 4096, 3);
-        let guarded =
-            m.status == 0 && rt::sys::process_unmap_range(me, m.a1 as u64, 4096).status == 0;
-        if m.status == 0 && !guarded {
-            rt::sys::process_unmap_range(me, m.a1 as u64, MAIN_STACK_BYTES + 4096);
-        }
-        rt::sys::handle_close(vmo.a1 as u64);
-        rt::sys::handle_close(me);
-        if guarded {
-            let top = m.a1 as u64 + 4096 + MAIN_STACK_BYTES;
-            // SAFETY: the stack `[top - MAIN_STACK_BYTES, top)` was just mapped read-write; `f` is a plain function.
-            return unsafe { os_call_on_stack(top as usize, f, arg) };
-        }
-    }
-    f(arg)
 }
 
 // ---- thread creation ----

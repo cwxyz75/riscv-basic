@@ -561,7 +561,7 @@ pub(crate) fn fork_child_fix(remap: &[(u64, u64)]) {
     }
     let mut t = MAPS.lock();
     for p in t.iter_mut() {
-        if let Some(&(_, new)) = remap.iter().find(|&&(old, _)| old == p.vmo && p.vmo != 0) {
+        if let Some(new) = mapcore::fork::remapped(remap, p.vmo, &mut ()) {
             p.vmo = new;
         }
     }
@@ -2200,8 +2200,8 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_in
             *rlim = [soft, hard];
             return 0;
         }
-        3 => 1024 * 1024,          // RLIMIT_STACK (the main thread's stack)
-        0 | 1 | 2 | 9 => u64::MAX, // CPU, FSIZE, DATA, AS
+        3 => abi::user::STACK_RESERVE_PAGES * 4096, // RLIMIT_STACK: the main stack the spawner made (KLIM4; LLIM4)
+        0 | 1 | 2 | 9 => u64::MAX,                  // CPU, FSIZE, DATA, AS
         _ => {
             crate::errno::set(22);
             return -1;
