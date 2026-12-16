@@ -1510,7 +1510,7 @@ pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, call
 }
 
 /// A mapping whose page tables are built in slices before the mapping is made (`tables_prepare`, `tables_step`, `tables_undo_step`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct TablePlan {
     pub tpid: u64,
     pub job: JobId,
@@ -1525,6 +1525,23 @@ pub struct TablePlan {
     pub gen: u32,
     /// For a mapping of a LARGE VMO (T318): where block leaves go, so that the slices build no level-0 table under them.
     pub geo: Option<kcore::aspace::LargeGeo>,
+    /// The latest free of tables (`AddressSpace::prune_gen`) whose range the slices have been built again for (T372): the frees since, up to `gen`, are the
+    /// ones still to be answered, each from the space's ring (`pruned_range`), so the plan holds no list of its own. Equal to `gen` when nothing is pending.
+    pub redo: u32,
+    /// The page number the build again of the free `redo + 1` has reached (0: it has not begun).
+    pub redo_at: u32,
+}
+
+/// What `tables_current` found of a plan's tables in the section that makes the mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanCheck {
+    /// Whole, and the ones the call needs: make the mapping.
+    Whole,
+    /// A table in the plan's range may have been freed since the last slice: `tables_step` again builds what is missing (only the slices the frees name,
+    /// or all of them if more frees came than the space remembers), then the check is made again. Nothing is given back.
+    Redo,
+    /// The call's handles or the region it maps are no longer what the plan was made for: the slices go back (`tables_undo_step`) and the call starts again.
+    Replan,
 }
 
 /// `tables_prepare` for `process_clone_region`: the plan if the region is large and the call will get as far as mapping it. A frame of its own (KT13).
@@ -1543,6 +1560,8 @@ fn clone_plan<M: PhysMem, X: Machine>(
             done: 0,
             placed: None,
             gen: 0,
+            redo: 0,
+            redo_at: 0,
             geo: fam_large_geo(
                 &mut *c.mem,
                 cl.region.vmo,
@@ -1624,6 +1643,8 @@ fn map_plan<M: PhysMem, X: Machine>(
         done: 0,
         placed: anywhere.then_some(start),
         gen: 0,
+        redo: 0,
+        redo_at: 0,
         geo: large.then_some(kcore::aspace::LargeGeo::new(start, pages, a[3] / 4096)),
     }))
 }
@@ -1659,42 +1680,95 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     target_live(*procs, spaces, &mut **mem, plan.tpid)?;
     let space = spaces.get_mut(plan.tpid);
     let (jobs, mm) = mem.jobs_mm();
-    // (a table freed since the last slice, by an unmap or another plan's undo while the lock was let go, may be one built here: begin again, which builds
-    // the missing ones and finds the rest there)
+    // (a table freed since the last slice, by an unmap or another plan's undo while the lock was let go, may be one built here: the space's ring of frees
+    // says which ranges, and those are built again, one slice a step, before the slices go on, T372. The plan keeps no list: the frees it has still to answer
+    // are the ones since `plan.redo`, which the ring holds while there are no more than `PRUNE_RING` of them; if more came (other threads freed that many
+    // tables meanwhile, which is progress), or nothing was built yet, the plan begins again from 0)
     let now = space.prune_gen();
-    if plan.done == 0 || now != plan.gen {
-        plan.done = 0;
+    if now != plan.gen {
+        if plan.done == 0 || now.wrapping_sub(plan.redo) as usize > kcore::aspace::PRUNE_RING {
+            plan.done = 0;
+            plan.redo = now;
+            plan.redo_at = 0;
+        }
         plan.gen = now;
     }
+    if plan.redo != plan.gen {
+        redo_step(space, (mm, jobs), plan)?;
+        if plan.redo != plan.gen {
+            return Ok(false);
+        }
+    }
     let take = (plan.pages - plan.done).min(TABLE_CHUNK_PAGES);
-    space
-        .reserve_tables_geo(
-            mm,
-            jobs,
-            plan.job,
-            plan.start + plan.done * 4096,
-            take,
-            plan.geo,
-        )
-        .map_err(region_status)?;
-    plan.done += take;
+    if take > 0 {
+        space
+            .reserve_tables_geo(
+                mm,
+                jobs,
+                plan.job,
+                plan.start + plan.done * 4096,
+                take,
+                plan.geo,
+            )
+            .map_err(region_status)?;
+        plan.done += take;
+    }
     Ok(plan.done >= plan.pages)
 }
 
+/// Whether the tables a call's earlier sections built (`prebuilt`: the plan's `gen`) may have lost one in `[lo, hi)` since, checked in the section that
+/// makes the mapping (the spaces were let go between `tables_current` and it, T372). A frame of its own (KT13).
+#[inline(never)]
+fn tables_gone(space: &AddressSpace, prebuilt: Option<u32>, (lo, hi): (u64, u64)) -> bool {
+    prebuilt.is_some_and(|g| space.pruned_in(g, lo, hi) != Some(false))
+}
+
+/// The next slice of what the frees since `plan.redo` have to be built again (a frame of its own, KT13): the frees of the ring that touched nothing built
+/// are answered at once, and the first that did gets one slice, or what is left of its range, built.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `tables_step`
+#[inline(never)]
+fn redo_step<M: PhysMem>(
+    space: &mut kcore::aspace::AddressSpace,
+    (mm, jobs): (&mut kcore::Mm<M>, &mut dyn JobsAt),
+    plan: &mut TablePlan,
+) -> Result<(), Status> {
+    while plan.redo != plan.gen {
+        let (a, b) = space.pruned_range(plan.redo.wrapping_add(1));
+        // (only what is built matters: the rest is built after the free, and from `redo_at` on if the free was begun)
+        let lo = a.max(plan.start).max(u64::from(plan.redo_at) * 4096);
+        let hi = b.min(plan.start + plan.done * 4096);
+        if lo >= hi {
+            plan.redo = plan.redo.wrapping_add(1);
+            plan.redo_at = 0;
+            continue;
+        }
+        let take = ((hi - lo) / 4096).min(TABLE_CHUNK_PAGES);
+        space
+            .reserve_tables_geo(mm, jobs, plan.job, lo, take, plan.geo)
+            .map_err(region_status)?;
+        // (a user page number fits 32 bits)
+        plan.redo_at = (lo / 4096 + take) as u32;
+        return Ok(());
+    }
+    Ok(())
+}
+
 /// Whether the tables `plan` built are all still there and are the ones the final section needs, checked in the section that makes the mapping (`n` and `a`
-/// are the call's, as `tables_prepare` was given them): `false` if a table may have been freed since, the region a clone maps is not the one planned, or the
-/// call's handle no longer names the process the plan built for (closed or replaced while the locks were let go: the section holds the spaces the handles name
-/// now, `call_spaces`, and the next plan answers the handle's error). The caller then gives the slices back (`tables_undo_step`) and starts the call again.
+/// are the call's, as `tables_prepare` was given them). `Redo`: a table in the plan's range may have been freed since (the space's ring of frees says so,
+/// `AddressSpace::pruned_in`; a free elsewhere does not count): the caller builds the missing slices (`tables_step`) and asks again. `Replan`: the region a
+/// clone maps is not the one planned, or the call's handle no longer names the process the plan built for (closed or replaced while the locks were let go:
+/// the section holds the spaces the handles name now, `call_spaces`, and the next plan answers the handle's error): the caller gives the slices back
+/// (`tables_undo_step`) and starts the call again. No answer is final: each is another thread's doing, and the caller goes round again (T372).
 pub fn tables_current<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
     n: usize,
     a: &[u64; 6],
     plan: &TablePlan,
-) -> bool {
+) -> PlanCheck {
     let c = &mut c.call();
     // (P2, OMM3: the target's presence from the index and its end from its cell, with no lock; the handles resolved again with the caller's lookup)
     if !c.procs.present(plan.tpid) || c.spaces.ending(plan.tpid).is_some_and(|e| e != 0) {
-        return true; // (the final section says BadState)
+        return PlanCheck::Whole; // (the final section says BadState)
     }
     let now = if n == nr::PROCESS_CLONE_REGION {
         clone_procs(&c.objs, (c.handles, c.job), a).map(|(_, t, _)| t)
@@ -1702,10 +1776,16 @@ pub fn tables_current<M: PhysMem, X: Machine>(
         map_target(&c.objs, c.handles, a[0])
     };
     if now != Ok(plan.tpid) || !c.spaces.holds(plan.tpid) {
-        return false;
+        return PlanCheck::Replan;
     }
-    if c.spaces.get(plan.tpid).prune_gen() != plan.gen {
-        return false;
+    // (a free of tables inside the range since the plan was last whole: at most `PRUNE_RING` records are read)
+    if c.spaces.get(plan.tpid).pruned_in(
+        plan.gen,
+        plan.start,
+        plan.start.saturating_add(plan.pages.saturating_mul(4096)),
+    ) != Some(false)
+    {
+        return PlanCheck::Redo;
     }
     // (the space is let go before the checks below take their objects again: OSP4 part 2)
     c.end();
@@ -1715,12 +1795,17 @@ pub fn tables_current<M: PhysMem, X: Machine>(
         if let Ok(cl) = clone_check(c, a, snapshot) {
             // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
             let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
-            return cl.region.pages == plan.pages
+            let same = cl.region.pages == plan.pages
                 && cl.vaddr == plan.start
                 && fam_large_geo(&mut *c.mem, vmo, cl.vaddr, cl.region.pages, page) == plan.geo;
+            return if same {
+                PlanCheck::Whole
+            } else {
+                PlanCheck::Replan
+            };
         }
     }
-    true
+    PlanCheck::Whole
 }
 
 /// Undo the last built slice of `plan` (the tables no region needs are freed and credited; the pages of what a concurrent mapping adopted stay with it):
@@ -1773,7 +1858,7 @@ fn map_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, n: usize, a: [u64;
     let mut a = a;
     match tables_prepare(c, n, &mut a) {
         Err(x) => Err(e(x)),
-        Ok(None) => mem_call_in(n, &a, c, false).unwrap_or(Err(e(Status::BadSyscall))),
+        Ok(None) => mem_call_in(n, &a, c, None).unwrap_or(Err(e(Status::BadSyscall))),
         Ok(Some(plan)) => map_planned(c, n, &a, plan),
     }
 }
@@ -1787,7 +1872,7 @@ fn map_planned<M: PhysMem, X: Machine>(
     mut plan: TablePlan,
 ) -> Reply {
     build_all(c, &mut plan).map_err(e)?;
-    match mem_call_in(n, a, c, true).unwrap_or(Err(e(Status::BadSyscall))) {
+    match mem_call_in(n, a, c, Some(plan.gen)).unwrap_or(Err(e(Status::BadSyscall))) {
         Ok((first, second)) => Ok((plan.placed.or(first), second)),
         Err(x) => {
             undo_all(c, &mut plan);
@@ -2535,7 +2620,7 @@ pub fn mem_call<M: PhysMem, X: Machine>(
         // (the steps the kernel runs with a switch point between them, run here one after another)
         return Some(vmo_range_all(c, n, a));
     }
-    mem_call_in(n, &a, c, false)
+    mem_call_in(n, &a, c, None)
 }
 
 /// `proc_call` for `PROCESS_MAP` and `PROCESS_CLONE_REGION` whose page tables `tables_step` has already built (the kernel runs the slices with a
@@ -2543,10 +2628,11 @@ pub fn mem_call<M: PhysMem, X: Machine>(
 pub fn proc_call_prebuilt<M: PhysMem, X: Machine>(
     n: usize,
     a: [u64; 6],
+    gen: u32,
     c: &mut impl AsCall<M, X>,
 ) -> Option<Reply> {
     if n == nr::PROCESS_MAP || n == nr::PROCESS_CLONE_REGION {
-        mem_call_in(n, &a, &mut c.call(), true)
+        mem_call_in(n, &a, &mut c.call(), Some(gen))
     } else {
         None
     }
@@ -2558,7 +2644,7 @@ fn mem_call_in<M: PhysMem, X: Machine>(
     n: usize,
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Option<Reply> {
     // (a section of its own: what an earlier section of the call left open is let go, as the kernel's new session has nothing open; OSP4 part 2)
     c.end();
@@ -2607,7 +2693,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
 fn process_map<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
@@ -2617,7 +2703,8 @@ fn process_map<M: PhysMem, X: Machine>(
         c,
         (tpid, caller_job),
         (vid, koid, vaddr),
-        (a, perms, max_perms, prebuilt),
+        (a, perms, max_perms),
+        prebuilt,
     )?;
     Ok((anywhere.then_some(vaddr), None))
 }
@@ -2628,15 +2715,25 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     (tpid, caller_job): (u64, JobId),
     at: (u64, u64, u64),
-    how: (&[u64; 6], Perms, Perms, bool),
+    how: (&[u64; 6], Perms, Perms),
+    prebuilt: Option<u32>,
 ) -> Result<(), Status> {
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
+    // (the tables built before this section are the ones it needs only if no free of tables touched the range since: the spaces were let go between the
+    // check (`tables_current`) and here, T372; nothing is changed, and the caller builds what went and asks again)
+    if tables_gone(
+        c.spaces.get(tpid),
+        prebuilt,
+        (at.2, at.2.saturating_add(how.0[4])),
+    ) {
+        return Err(Status::Retry);
+    }
     map_commit(
         (tjob, c.spaces.get_mut(tpid)),
         &mut *c.mem,
         caller_job,
         at,
-        how,
+        (how.0, how.1, how.2, prebuilt.is_some()),
     )
 }
 
@@ -3110,7 +3207,7 @@ fn child_source<M: PhysMem>(
 fn process_clone_region<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (vaddr, mode) = (a[2], a[3]);
     if (mode != abi::clone_mode::SHARE && mode != abi::clone_mode::SNAPSHOT)
@@ -3328,8 +3425,17 @@ struct CloneCall {
 fn clone_do<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     cl: &CloneCall,
-    prebuilt: bool,
+    prebuilt: Option<u32>,
 ) -> Result<(), Status> {
+    // (the tables built before this section are the ones it needs only if no free of tables touched the range since: T372, as `map_commit_target`)
+    if tables_gone(
+        c.spaces.get(cl.tpid),
+        prebuilt,
+        (cl.vaddr, cl.vaddr + cl.region.pages * 4096),
+    ) {
+        return Err(Status::Retry);
+    }
+    let prebuilt = prebuilt.is_some();
     // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
     // grows by the fault as the parent's did, and costs nothing to make: a fork does not pay for 8 MiB of stack, only for the pages the parent has)
     if cl.snapshot && cl.region.grows {

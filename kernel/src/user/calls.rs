@@ -1037,14 +1037,17 @@ fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
     if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
         return process_replace_call(cx, a);
     }
-    for _ in 0..MAP_ATTEMPTS {
-        match map_attempt(cx, n, a) {
+    // (no bound, and no RETRY for the caller, T372, CONCURRENCY rule 1: a round goes on only because another thread of the process did something since the
+    // last one, a table freed in the range or the call's handle or region changed, so each round is another thread's progress and the call's own work
+    // in it is a slice and a check of at most `PRUNE_RING` records; a lock-free argument, with no lock, flag or wait added)
+    let mut taken = None;
+    loop {
+        match map_attempt(cx, n, a, &mut taken) {
             Attempt::Done(r) => return r,
             Attempt::Small => return mem_table_call(cx, n, a),
-            Attempt::Again => {}
+            Attempt::Again => irq::window(),
         }
     }
-    bad(Status::Retry)
 }
 
 /// One section of a replacement (T306) under the locks it needs, with no `OBJ0` (OMM3): `resolve` (the begin and the end, whose handles name the target)
@@ -1130,15 +1133,20 @@ enum Attempt {
     Done(Reply),
     /// Not a mapping that needs slices: the ordinary call.
     Small,
-    /// What was built went stale: it is given back, and the call starts again.
+    /// What was built is for another call than this one (the handle or the region changed, or the place was taken): it is given back, and the call starts again.
     Again,
 }
 
 /// One try of `process_map_call`: the plan, its slices (a section each), and the mapping.
 #[inline(never)]
-fn map_attempt(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Attempt {
+fn map_attempt(
+    cx: &mut super::call::CallCx,
+    n: usize,
+    a: [u64; 6],
+    taken: &mut Option<u64>,
+) -> Attempt {
     match map_plan(cx, n, a) {
-        Ok(Some((mut plan, a2))) => map_planned(cx, n, &mut plan, a2),
+        Ok(Some((mut plan, a2))) => map_planned(cx, n, (&mut plan, taken), a2),
         Ok(None) => Attempt::Small,
         Err(e) => Attempt::Done(bad(e)),
     }
@@ -1149,20 +1157,42 @@ fn map_attempt(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Attempt {
 fn map_planned(
     cx: &mut super::call::CallCx,
     n: usize,
-    plan: &mut ksys::TablePlan,
+    (plan, taken): (&mut ksys::TablePlan, &mut Option<u64>),
     a2: [u64; 6],
 ) -> Attempt {
-    if let Err(e) = map_build(cx, plan) {
-        map_undo(cx, plan);
-        return Attempt::Done(bad(e));
+    loop {
+        if let Err(e) = map_build(cx, plan) {
+            map_undo(cx, plan);
+            return Attempt::Done(bad(e));
+        }
+        let mut walk = None;
+        match map_final(cx, (n, a2), plan, &mut walk) {
+            // (a table in the range was freed since the last slice: `map_build` builds the ones the frees name, and the mapping is asked again; nothing is given
+            // back, T372)
+            Final::Redo => irq::window(),
+            Final::Replan => {
+                map_undo(cx, plan);
+                return Attempt::Again;
+            }
+            Final::Made(r) => {
+                // (a SNAPSHOT clone's write-protect of its source's mappings, a space at a time, before the call answers: COW1, T335 C)
+                if let Some(sc) = walk {
+                    snapshot_run(sc);
+                }
+                return map_finish(cx, (plan, taken), r);
+            }
+        }
     }
-    let mut walk = None;
-    let made = map_final(cx, (n, a2), plan, &mut walk);
-    // (a SNAPSHOT clone's write-protect of its source's mappings, a space at a time, before the call answers: COW1, T335 C)
-    if let Some(sc) = walk {
-        snapshot_run(sc);
-    }
-    map_finish(cx, plan, made)
+}
+
+/// What the final section of a large mapping found.
+enum Final {
+    /// The mapping was tried, and this is the call's answer.
+    Made(Reply),
+    /// A table in the plan's range may have been freed since: build what is missing and try again.
+    Redo,
+    /// The plan is for another call than this one: give it back and plan again.
+    Replan,
 }
 
 /// Every slice of `plan`'s tables, each a section of its own (the target's space alone) with the switch point between. A frame of its own (KT13).
@@ -1184,29 +1214,24 @@ pub(super) fn map_build(
 #[inline(never)]
 fn map_finish(
     cx: &mut super::call::CallCx,
-    plan: &mut ksys::TablePlan,
-    made: Option<Reply>,
+    (plan, taken): (&mut ksys::TablePlan, &mut Option<u64>),
+    made: Reply,
 ) -> Attempt {
     match made {
-        Some(Ok((first, second))) => Attempt::Done(Ok((plan.placed.or(first), second))),
-        Some(Err(x)) if plan.placed.is_some() && x.0 == Status::InvalidArgs => {
-            // (the place is taken by a sibling since: place again)
+        Ok((first, second)) => Attempt::Done(Ok((plan.placed.or(first), second))),
+        // (the place is taken by a sibling since: place again. The same place refused again is not a sibling's doing: INVALID_ARGS is the call's answer, so
+        // that no refusal that does not depend on the place can go round for ever, T372)
+        Err(x) if plan.placed.is_some() && x.0 == Status::InvalidArgs && *taken != plan.placed => {
+            *taken = plan.placed;
             map_undo(cx, plan);
             Attempt::Again
         }
-        Some(Err(x)) => {
+        Err(x) => {
             map_undo(cx, plan);
             Attempt::Done(Err(x))
         }
-        None => {
-            map_undo(cx, plan);
-            Attempt::Again
-        }
     }
 }
-
-/// How many times a large mapping is started again after what it built went stale (see `process_map_call`).
-const MAP_ATTEMPTS: u32 = 8;
 
 /// `process_map_call`'s first part: the plan, and the arguments the final call is made with (an ANYWHERE mapping names its place). The handles resolved first
 /// (the target's space, or a clone's source and target, T335), with no lock (OMM3).
@@ -1240,22 +1265,35 @@ pub(super) fn map_undo(cx: &mut super::call::CallCx, plan: &mut ksys::TablePlan)
 }
 
 /// The mapping itself, its tables built, in one section that resolves the handles again and holds the spaces they name (P2: `tables_current`'s generation check,
-/// with the target's presence from the index and its end from its cell, no lock); `None` when the tables are no longer the ones it needs.
+/// with the target's presence from the index and its end from its cell, no lock); `Redo` or `Replan` when the tables are no longer the ones it needs.
 #[inline(never)]
 fn map_final(
     cx: &mut super::call::CallCx,
     (n, a): (usize, [u64; 6]),
     plan: &ksys::TablePlan,
     walk: &mut Option<(u64, u64)>,
-) -> Option<Reply> {
+) -> Final {
     call_section(cx, (false, Sp::Call(n, &a)), |c| {
-        if !ksys::tables_current(c, n, &a, plan) {
-            return None;
+        match ksys::tables_current(c, n, &a, plan) {
+            ksys::PlanCheck::Whole => {}
+            ksys::PlanCheck::Redo => return Final::Redo,
+            ksys::PlanCheck::Replan => return Final::Replan,
         }
-        let r = ksys::proc_call_prebuilt(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
+        let r =
+            ksys::proc_call_prebuilt(n, a, plan.gen, c).unwrap_or_else(|| bad(Status::BadSyscall));
+        // (the call refuses with RETRY when a table in the range was freed between the check above and its own section, which let the spaces go; the tables
+        // are then built again and nothing was changed. A RETRY that is the call's own, a decommit under way, is looked at again the same way and, with the tables
+        // whole, goes to the caller as before)
+        if matches!(&r, Err(x) if x.0 == Status::Retry) {
+            match ksys::tables_current(c, n, &a, plan) {
+                ksys::PlanCheck::Whole => {}
+                ksys::PlanCheck::Redo => return Final::Redo,
+                ksys::PlanCheck::Replan => return Final::Replan,
+            }
+        }
         // (the walker, this thread, was set in the hold that put the fence up: `Vmos::snapshot_fence`, OMM2)
         *walk = c.machine.take_snapshot();
-        Some(r)
+        Final::Made(r)
     })
 }
 

@@ -229,7 +229,7 @@ pub fn thread_spawn_pre<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     (me, creator_prio): (u64, u8),
-    (a, pre): ([u64; 6], u64),
+    (a, pre): ([u64; 6], u128),
     rec: &SpawnRecord,
 ) -> Result<Spawn, Status> {
     let us = &mut us.proc_cx();
@@ -254,7 +254,7 @@ pub fn thread_spawn_locked<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     (me, creator_prio): (u64, u8),
-    (a, pre): (&[u64; 6], u64),
+    (a, pre): (&[u64; 6], u128),
     rec: &SpawnRecord,
     target: Option<(&Process, &mut ProcInner)>,
 ) -> Result<Spawn, Status> {
@@ -267,7 +267,7 @@ fn spawn_checked<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, creator_prio, pre): (u64, u8, u64),
+    (me, creator_prio, pre): (u64, u8, u128),
     (a, rec): (&[u64; 6], &SpawnRecord),
     mut target: Option<(&Process, &mut ProcInner)>,
 ) -> Result<Spawn, Status> {
@@ -292,7 +292,7 @@ fn spawn_rest<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, pre): (u64, u64),
+    (me, pre): (u64, u128),
     args: &SpawnArgs,
     (target, inner): (&Process, &mut ProcInner),
 ) -> Result<Spawn, Status> {
@@ -350,7 +350,7 @@ fn spawn_tail<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, args, pre): (u64, &SpawnArgs, u64),
+    (me, args, pre): (u64, &SpawnArgs, u128),
     made: Option<(Handle, ObjId)>,
     image: NewImage,
     (target, inner): (&Process, &mut ProcInner),
@@ -371,7 +371,7 @@ fn spawn_stack_or_back<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, args, pre): (u64, &SpawnArgs, u64),
+    (me, args, pre): (u64, &SpawnArgs, u128),
     made: Option<(Handle, ObjId)>,
     target: (&Process, &mut ProcInner),
 ) -> Result<
@@ -402,7 +402,7 @@ fn no_stack(
     us: &mut ProcCx<'_>,
     jobs: &mut dyn JobsAt,
     room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
-    pre: u64,
+    pre: u128,
 ) -> Result<
     (
         Option<crate::SpawnStack>,
@@ -610,16 +610,17 @@ fn spawn_record<M: PhysMem>(
 
 /// `thread_spawn_locked`'s `pre` for a caller that slices the tables of a large stack itself (the kernel): a stack of more than `TABLE_CHUNK_PAGES` pages is
 /// never built here, the call says RETRY and the caller plans it. With 0 (the host tests) the call builds any stack in its one section.
-pub const SPAWN_SLICED: u64 = u64::MAX;
+pub const SPAWN_SLICED: u128 = u128::MAX;
 
-/// What the section that maps a stack compares to know that the tables built for it are the ones it needs: the place of the stack in the arena (in pages, plus
-/// one, so that no place is 0) above the `prune_gen` of the space the tables were last known whole at; 0 means no tables were built before the section.
-/// One word: the call's frames are close to their limit (KT13).
+/// What the section that maps a stack compares to know that the tables built for it are the ones it needs, one value that the caller made from its plan:
+/// the stack's length in pages (bits 64 and up), its place in the arena (in pages, plus one, so that no place is 0: bits 32 to 63) and the `prune_gen` of the
+/// space the tables were last known whole at (the low 32 bits); 0 means no tables were built before the section. The section needs the place and length to be the
+/// same and no free of tables to have touched the stack's range since that generation (`AddressSpace::pruned_in`, T372).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a stack lies in the arena (`stack_place`), so the place is below 2^23 pages
-pub fn spawn_pre(start: u64, pages: u64, gen: u32) -> u64 {
-    // (the length is folded into the low word by an odd multiplier, so two lengths below 2^32 pages never agree: a record rewritten meanwhile is stale)
-    let fold = (pages as u32).wrapping_mul(0x9e37_79b1);
-    (((start.wrapping_sub(abi::user::STACK_ARENA_BASE)) / 4096 + 1) << 32) | u64::from(gen ^ fold)
+pub fn spawn_pre(start: u64, pages: u64, gen: u32) -> u128 {
+    (u128::from(pages) << 64)
+        | (u128::from((start.wrapping_sub(abi::user::STACK_ARENA_BASE)) / 4096 + 1) << 32)
+        | u128::from(gen)
 }
 
 /// The plan for building the page tables of a new thread's stack before the call's own sections (KLIM4 follow-up): `Some` when the stack the record asks for
@@ -672,6 +673,8 @@ fn plan_of<M: PhysMem>(mem: &mut dyn MemAccess<M>, args: &SpawnArgs) -> Option<c
         done: 0,
         placed: None,
         gen: 0,
+        redo: 0,
+        redo_at: 0,
         geo: None,
     })
 }
@@ -922,7 +925,7 @@ fn spawn_stack<M: PhysMem>(
     us: &mut ProcCx<'_>,
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    (me, args, pre): (u64, &SpawnArgs, u64),
+    (me, args, pre): (u64, &SpawnArgs, u128),
     region: u64,
     made: Option<(Handle, ObjId)>,
     (target, inner): (&Process, &mut ProcInner),
@@ -975,7 +978,7 @@ fn undo_spawn(
 fn stack_map<M: PhysMem>(
     t: ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     mem: &mut dyn MemAccess<M>,
-    (region, stack_len, pre): (u64, u64, u64),
+    (region, stack_len, pre): (u64, u64, u128),
 ) -> Result<u64, Status> {
     // (a VMO of its own, so a family of its own, T305 B)
     let f = mem.fresh()?;
@@ -991,6 +994,14 @@ fn stack_map<M: PhysMem>(
     stack_map_made(t, f, vmo, (region, stack_len, pre))
 }
 
+/// Whether the tables the caller built (`pre`, from `spawn_pre`) are not the ones the stack of `pages` pages at `region` needs: the place or the length
+/// is not what was planned, or a free of tables touched the range since the plan was whole (a free elsewhere in the space does not count, T372).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack lies in the arena
+fn spawn_stale(pre: u128, space: &kcore::aspace::AddressSpace, region: u64, pages: u64) -> bool {
+    (pre >> 32) != (spawn_pre(region, pages, 0) >> 32)
+        || space.pruned_in(pre as u32, region, region + pages * 4096) != Some(false)
+}
+
 /// `stack_map`'s VMO `vmo`, made, mapped at `region` with its region record and page tables charged; on `Err` the VMO goes again. A frame of its
 /// own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most the arena's size
@@ -999,7 +1010,7 @@ fn stack_map_made<M: PhysMem>(
     ((job, t), space): ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     f: kcore::vmofam::Sec<'_, M>,
     vmo: u64,
-    (region, stack_len, pre): (u64, u64, u64),
+    (region, stack_len, pre): (u64, u64, u128),
 ) -> Result<u64, Status> {
     let perms = Perms {
         read: true,
@@ -1017,7 +1028,7 @@ fn stack_map_made<M: PhysMem>(
     let stale = match pre {
         0 => false,
         SPAWN_SLICED => pages > crate::TABLE_CHUNK_PAGES,
-        _ => pre != spawn_pre(region, pages, space.prune_gen()),
+        _ => spawn_stale(pre, space, region, pages),
     };
     if stale {
         let _ = f.vmos.release(f.mm, f.jobs, vmo);
