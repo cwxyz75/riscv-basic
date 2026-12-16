@@ -409,7 +409,7 @@ impl Ledger {
         dir: alloc::sync::Arc<dyn JobDir>,
         config: Config,
     ) -> Ledger {
-        // (every slot must fit a cell's job field, below `NO_JOB`: the one boot check that replaced the build-time assert on `MAX_JOBS`)
+        // (every slot must fit a cell's job field, below `NO_JOB`: the one boot check that replaced the old fixed job count's build-time assert)
         assert!(
             dir.capacity() <= JOB_SLOTS_MAX,
             "the job directory's capacity is above what a stock cell names"

@@ -151,7 +151,7 @@ const LIVE: u64 = 1;
 const MAKING: u64 = 2;
 /// The process is gone but a thread of it still has a scheduler record carrying the tag (it can still be charged): the slot is held until the last record is
 /// reaped, so that a slot handed out again never receives the charge of a dead process's thread.
-const DYING: u64 = 3;
+const CLOCK_DYING: u64 = 3;
 /// In `Rec::refs`: `free` was called (the slot is released when the count of scheduler records reaches 0).
 const FREED: u64 = 1 << 32;
 
@@ -304,7 +304,7 @@ impl ClockTable {
     fn rec_charged(&self, tag: ClockTag) -> Option<&Rec> {
         let r = self.recs.get((tag & SLOT_MASK) as usize)?;
         let s = r.state.load(Ordering::Acquire);
-        (tag != 0 && s >> 2 == u64::from(tag >> SLOT_BITS) && matches!(s & 3, LIVE | DYING))
+        (tag != 0 && s >> 2 == u64::from(tag >> SLOT_BITS) && matches!(s & 3, LIVE | CLOCK_DYING))
             .then_some(r)
     }
 
@@ -334,7 +334,7 @@ impl ClockTable {
             self.armed.fetch_sub(1, Ordering::SeqCst);
         }
         let s = r.state.load(Ordering::Relaxed);
-        r.state.store(s & !3 | DYING, Ordering::Release);
+        r.state.store(s & !3 | CLOCK_DYING, Ordering::Release);
         if r.refs.fetch_or(FREED, Ordering::AcqRel) & (FREED - 1) == 0 {
             r.state.store(s & !3 | FREE, Ordering::Release);
             self.push_free(tag & SLOT_MASK);

@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: libc-limits
-blocked_by: [KLIM4, KLIM5]
+blocked_by: []
 refs: [LLIM0, OD406, OD408, OD373, OD374, OD393, KLIM4, KLIM5, S9-SPEC]
 ---
 

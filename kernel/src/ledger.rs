@@ -176,7 +176,7 @@ impl DyingRec {
 /// filled with interrupts off, in the region that takes the process out of the table, or written under the memory locks (the other fields); the audit
 /// reads them with the other harts stopped where they take interrupts and the memory locks held, so no reading falls between a process leaving the table
 /// and its charges and frames leaving the books (T294).
-static DYING: core::sync::atomic::AtomicPtr<kcore::chunkvec::ChunkVec<DyingRec>> =
+static DYING_TABLE: core::sync::atomic::AtomicPtr<kcore::chunkvec::ChunkVec<DyingRec>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// The table of dying processes, `n` slots (one for each address-space cell: `fill_as_pool`'s `n`). Boot, once, before any process is made.
@@ -189,7 +189,7 @@ pub fn init_dying(n: usize) {
     for _ in 0..n {
         table.push(DyingRec::new());
     }
-    let old = DYING.swap(
+    let old = DYING_TABLE.swap(
         alloc::boxed::Box::into_raw(alloc::boxed::Box::new(table)),
         Ordering::Release,
     );
@@ -200,7 +200,7 @@ pub fn init_dying(n: usize) {
 fn dying_table() -> Option<&'static kcore::chunkvec::ChunkVec<DyingRec>> {
     // SAFETY: the pointer is null or the box `init_dying` leaked, which is never freed or changed after it is stored; it is read only through `&`
     // (its fields are atomics).
-    unsafe { DYING.load(Ordering::Acquire).as_ref() }
+    unsafe { DYING_TABLE.load(Ordering::Acquire).as_ref() }
 }
 
 /// Slot `index` of the table.
