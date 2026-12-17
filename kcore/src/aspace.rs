@@ -6318,7 +6318,8 @@ impl Vmos {
     /// the attach with the family's section ended (an object lock comes before `VMO` and the ledger's gate), and the source may gain frames meanwhile (a fault,
     /// `vmo_write`, `vmo_commit` on another hart, which take no object lock). The frames a SNAPSHOT's hidden node will take over beyond what the prepare
     /// paid are charged here, in the same hold of the family as the attach, before anything changes: QUOTA when the job's limit refuses them (nothing
-    /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below), GONE for a source that
+    /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below) or a walk over the source's mappings began in it (the
+    /// fence's need is posted: the call is made again after the walk's end; the child may hold staged frames, which its release gives back), GONE for a source that
     /// went. Then the attach cannot fail.
     #[allow(clippy::too_many_arguments)]
     pub fn child_attach_paid(
@@ -6339,7 +6340,7 @@ impl Vmos {
         if self.vmo(source).is_none() {
             return Err(VmoError::Gone);
         }
-        // (a walk over the source's mappings began in the window, another SNAPSHOT's fence or a supply's: `child_check` refused one at the prepare. The shallow plan relies on
+        // (a walk over the source's mappings began in the window, another SNAPSHOT's fence, a supply's or a writeback's: `child_check` refused one at the prepare. The shallow plan relies on
         // there being one SNAPSHOT's fence on a source and on the source's pages staying where the prepare saw them, and a hidden node made now would take them away from
         // the copy the walk owes: nothing is attached, the need is posted and the call is made again once the walk has ended, VID5 review)
         if self.vmo(source).is_some_and(Self::walking) {

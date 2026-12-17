@@ -3211,7 +3211,7 @@ fn child_publish<M: PhysMem, X: Machine>(
 
 /// `child_publish`'s attach of the prepared child, in a hold of the family (a frame of its own: KT13). The section was ended for the object: the
 /// source may have gained frames since the prepare, and a SNAPSHOT's node pays for them here, before the attach; refused, the unpublished object goes,
-/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY when the window changed the prepare's choice of node). A SNAPSHOT's fence goes up in the hold that attached the child: no write
+/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY when the window changed the prepare's choice of node or a walk over the source began in it (the fence's need is posted, so the trap path waits for the walk)). A SNAPSHOT's fence goes up in the hold that attached the child: no write
 /// anywhere copies a page of either until the walk has taken the write permission off every mapping of the source (T335 C).
 #[inline(never)]
 fn child_attach_in<M: PhysMem>(
