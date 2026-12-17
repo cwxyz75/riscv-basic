@@ -89,11 +89,7 @@ fn a_copy_walks_end_counts_the_walk_down_when_its_node_went() {
     vmos.write(&mut mm, &mut jobs, src.id, 0, &[2]).unwrap();
     assert!(vmos.copies_pending(), "the write was logged");
     let mut w = VmoWalk::EMPTY;
-    let mut cursor = usize::MAX;
-    assert_eq!(
-        w.begin_copy(&mut vmos, 0, &mut cursor),
-        ksys::walks::CopyNext::Begun
-    );
+    assert_eq!(w.begin_copy(&mut vmos, 0), ksys::walks::CopyNext::Begun);
     let node = w.vmo();
     // (the walked node goes while the walk is under way: its last handle closed; the child below it keeps the family alive)
     other

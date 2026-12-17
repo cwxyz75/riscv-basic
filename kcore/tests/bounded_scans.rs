@@ -1,8 +1,8 @@
 //! ASF1 follow-up (as-scale-2, OD291, KW1): the two scans of a family's holds that were over the whole log or the whole subtree are bounded: the copy
-//! log's look for a thread's own entry (`Vmos::take_copy_within`) and the stranger check (`Vmos::strangers_step`).
+//! log's look for a thread's own entry (`Vmos::take_copy`: by thread since VID3) and the stranger check (`Vmos::strangers_step`).
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, ChildMode, CopyTake, Vmos, COPY_SCAN_BUDGET};
+use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits};
 use kcore::pagetable::{PageTable, Perms};
@@ -64,39 +64,29 @@ fn logged(n: u64) -> Vmos {
 }
 
 #[test]
-fn a_threads_entries_are_found_in_steps_of_the_budget_and_none_is_missed() {
+fn a_threads_entries_are_taken_by_thread_and_none_is_missed() {
     let n = 1200;
     let mut vmos = logged(n);
     let total = vmos.copy_log_len();
-    assert!(total as u64 > 4 * COPY_SCAN_BUDGET as u64, "log of {total}");
-    let (mut cursor, mut got, mut steps) = (usize::MAX, 0usize, 0usize);
-    loop {
-        let before = vmos.copy_log_len();
-        match vmos.take_copy_within(1, &mut cursor, COPY_SCAN_BUDGET) {
-            CopyTake::Entry(..) => got += 1,
-            CopyTake::More => steps += 1,
-            CopyTake::None => break,
-        }
-        assert!(vmos.copy_log_len() <= before);
+    assert!(total > 500, "log of {total}");
+    assert_eq!(vmos.copy_log_threads(), 2);
+    let mut got = 0usize;
+    while vmos.take_copy(1).is_some() {
+        got += 1;
     }
     assert_eq!(got, total / 2, "every entry of thread 1");
-    assert!(
-        steps >= total / 2 / COPY_SCAN_BUDGET,
-        "{steps} budget-sized steps for a log of {total}"
-    );
     assert!(!vmos.has_copies_of(1));
     assert!(vmos.has_copies_of(2), "thread 2's entries stay");
+    assert_eq!(vmos.copy_log_len(), total - got);
 }
 
 #[test]
-fn a_look_for_a_thread_with_no_entry_costs_the_budget_a_step() {
+fn a_look_for_a_thread_with_no_entry_finds_none() {
     let mut vmos = logged(600);
-    let mut cursor = usize::MAX;
-    assert_eq!(
-        vmos.take_copy_within(9, &mut cursor, COPY_SCAN_BUDGET),
-        CopyTake::More
-    );
-    assert_eq!(cursor, vmos.copy_log_len() - COPY_SCAN_BUDGET);
+    let total = vmos.copy_log_len();
+    assert_eq!(vmos.take_copy(9), None);
+    assert!(!vmos.has_copies_of(9));
+    assert_eq!(vmos.copy_log_len(), total, "nothing was taken");
 }
 
 // ---- the stranger check ----
@@ -231,6 +221,47 @@ fn the_stranger_check_of_a_large_family_is_kept_between_calls_and_each_call_is_b
     assert_ne!(
         vmos.strangers_step(&key, &mut cur, 1, &job_of),
         Strangers::NoRoom
+    );
+}
+
+/// KW1: a call of the stranger check does at most `budget + 2` units (a unit spent is checked before it is spent; the entry of a node can overshoot by one), at
+/// both sizes of the family, and the whole look costs about its nodes: 3 units a node at most (entered or moved to, the entry, the link climbed).
+#[test]
+fn a_stranger_look_costs_units_a_node_and_no_call_more_than_its_budget_at_two_sizes() {
+    let mut totals = Vec::new();
+    for k in [10u64, 1000] {
+        let (vmos, root, ja, owners) = strangers_family(k, 3);
+        let all_a = |o: u64| owners.iter().find(|(w, _)| *w == o).map(|_| ja);
+        let key = StrangerKey {
+            id: vmos.vr(root),
+            first: 0,
+            pages: 16,
+            job: ja,
+        };
+        let mut cur = StrangerCursor::default();
+        let (mut worst, mut last) = (0u64, 0u64);
+        loop {
+            let r = vmos.strangers_step(&key, &mut cur, STRANGER_BUDGET, &all_a);
+            worst = worst.max(cur.work() - last);
+            last = cur.work();
+            match r {
+                Strangers::More => {}
+                Strangers::Clear => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        eprintln!("stranger look over {k} children: worst call {worst}, total {last}");
+        assert!(
+            worst <= STRANGER_BUDGET as u64 + 2,
+            "{k}: a call did {worst}"
+        );
+        assert!(last <= 3 * k + 8, "{k}: {last} units");
+        assert!(last >= k, "{k}: {last} units is too few");
+        totals.push(last);
+    }
+    assert!(
+        totals[1] >= totals[0] * 50,
+        "the big look is the whole family: {totals:?}"
     );
 }
 
@@ -419,13 +450,11 @@ fn a_merge_behind_the_cursor_that_grows_over_an_unreached_entry_is_found() {
         job: ja,
     };
     let mut cur = StrangerCursor::default();
-    // (the first call of a budget of 1 only finds the subtree too big for the direct look; the second passes the first entry and stops)
-    for _ in 0..2 {
-        assert_eq!(
-            vmos.strangers_step(&key, &mut cur, 1, &job_of),
-            Strangers::More
-        );
-    }
+    // (the first call of a budget of 1 enters the node and passes its first entry, which does not show the window, and stops)
+    assert_eq!(
+        vmos.strangers_step(&key, &mut cur, 1, &job_of),
+        Strangers::More
+    );
     // (the gap is mapped and joined: the first entry now covers pages 0..6)
     a.map_region(&mut vmos, BASE + 2 * PAGE, 2, v, 2, Perms::R)
         .unwrap();

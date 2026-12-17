@@ -31,7 +31,7 @@ fault-collect-live-trigger = ["kcore/fault-collect-live-trigger"]
 [dev-dependencies]
 ksys = { path = ".", features = ["host"] }
 # OSP4: the tests' own registries (`Kobjs::new()`) over `kcore::stdcells`.
-kcore = { path = "../kcore", features = ["std-cells"] }
+kcore = { path = "../kcore", features = ["std-cells", "count-visits"] }
 kfuzz-gen = { path = "../kfuzz-gen" }
 iommucore = { path = "../iommucore", features = ["sim"] }
 

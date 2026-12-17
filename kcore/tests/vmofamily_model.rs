@@ -174,14 +174,14 @@ impl World {
     /// Unmap `first .. first + n` of the member's VMO and of everything below it, in every space (`ksys` does this before a decommit).
     fn unmap_below(&mut self, id: u64, first: u64, n: u64) {
         let (spaces, mm) = (&mut self.spaces, &mut self.mm);
-        self.vmos.for_each_below(id, 0, &mut |d, base| {
+        for (d, base) in self.vmos.subtree_nodes(id) {
             if let Some(f) = first.checked_sub(base).or((first + n > base).then_some(0)) {
                 let k = (first + n).saturating_sub(base).saturating_sub(f);
                 for s in spaces.iter_mut() {
                     s.unmap_vmo_pages(mm, self.vmos.vr(d), f, k);
                 }
             }
-        });
+        }
     }
 
     fn check(&mut self, ctx: &str) {

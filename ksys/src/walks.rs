@@ -48,8 +48,6 @@ pub enum WalkEnd {
 pub enum CopyNext {
     /// An entry was taken and its walk begun in the `VmoWalk`.
     Begun,
-    /// The look's budget ended: let go, pass a point, ask again.
-    More,
     /// The thread has nothing left to sync in this family.
     None,
 }
@@ -88,20 +86,14 @@ impl VmoWalk {
     /// Begin, in place, the walk of the next copy-log entry thread `tid` logged in this family (`Vmos::copy_sync_begin`: the entry is taken and the
     /// bound read in this hold of the family's lock). `false`: the thread has nothing left to sync here. A frame of its own (KT13).
     #[inline(never)]
-    pub fn begin_copy(
-        &mut self,
-        vmos: &mut kcore::aspace::Vmos,
-        tid: u64,
-        cursor: &mut usize,
-    ) -> CopyNext {
-        match vmos.copy_sync_begin_within(tid, cursor, kcore::aspace::COPY_SCAN_BUDGET) {
-            kcore::aspace::CopyBegin::Walk(w) => {
+    pub fn begin_copy(&mut self, vmos: &mut kcore::aspace::Vmos, tid: u64) -> CopyNext {
+        match vmos.copy_sync_begin(tid) {
+            Some(w) => {
                 self.end = WalkEnd::Copy;
                 self.walk = w;
                 CopyNext::Begun
             }
-            kcore::aspace::CopyBegin::More => CopyNext::More,
-            kcore::aspace::CopyBegin::None => CopyNext::None,
+            None => CopyNext::None,
         }
     }
 
@@ -288,32 +280,30 @@ pub fn walk_end_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &VmoWalk) -> bool {
 }
 
 /// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
-/// entry thread `tid` logged there and begin its walk in `w`, looking at no more than `kcore::aspace::COPY_SCAN_BUDGET` entries of the family's log (KW1:
-/// `cursor`, started at `usize::MAX` for the family and kept, is where the look has got to). `None`: the thread has no entry left in that family; `More`:
-/// the look's budget ended, and the caller lets go, passes its point and asks again. The kernel then visits each owner as
+/// entry thread `tid` logged there and begin its walk in `w` (the log is kept by thread, so the section looks at no entry of another thread, VID3, KW1).
+/// `None`: the thread has no entry left in that family. The kernel then visits each owner as
 /// `walk_visit` does (its `AS` alone, then the family's), with a switch point between, ends the walk in a section of the family's lock alone
 /// (`walk_end`, which every begun walk reaches), and takes the next entry, until this answers `None`; the thread runs on only after that, for every
 /// family it logged into (`kcore::cowsync::Owed`).
 pub fn copy_next<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     fam: u64,
-    (tid, cursor): (u64, &mut usize),
+    tid: u64,
     w: &mut VmoWalk,
 ) -> CopyNext {
     // (the family by its tag: no VMO is meant, and the entries are found by the thread `tid`, which is never reused, so a tag that names another family now finds
     // no entry of it: `MemAccess::family_of`)
     let f = mem.family_of(kcore::aspace::VmoRef { id: fam, uid: 0 });
-    w.begin_copy(f.vmos, tid, cursor)
+    w.begin_copy(f.vmos, tid)
 }
 
 /// `copy_next` in a call's context (a section that holds no `AS`).
 pub fn copy_next_in<M: PhysMem>(
     c: &mut impl WithMem<M>,
     (fam, tid): (u64, u64),
-    cursor: &mut usize,
     w: &mut VmoWalk,
 ) -> CopyNext {
-    copy_next(c.mem_mut(), fam, (tid, cursor), w)
+    copy_next(c.mem_mut(), fam, tid, w)
 }
 
 /// Thread `tid`'s whole copy sync of the family of `fam` in one section that holds every space it may visit (the host tests' one-go form of what the
@@ -326,13 +316,7 @@ pub fn copy_sync_all<M: PhysMem, X: Machine>(
 ) -> u64 {
     let mut w = VmoWalk::EMPTY;
     let mut cleared = 0u64;
-    let mut cursor = usize::MAX;
-    loop {
-        match copy_next(mem, fam, (tid, &mut cursor), &mut w) {
-            CopyNext::Begun => {}
-            CopyNext::More => continue,
-            CopyNext::None => break,
-        }
+    while let CopyNext::Begun = copy_next(mem, fam, tid, &mut w) {
         while let Some(v) = walk_next_visit(mem, &mut w) {
             cleared =
                 cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));
