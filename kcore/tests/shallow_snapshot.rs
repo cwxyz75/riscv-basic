@@ -1000,3 +1000,96 @@ fn a_decommit_under_way_in_the_source_at_the_attach_takes_the_hidden_node() {
     );
     assert_eq!(w.vmos.committed_pages(child.id), Some(0));
 }
+
+/// Opus review of VID5b, finding 1: another SNAPSHOT that takes the source's pages over into a hidden node between this one's prepare and attach, and a later write to a
+/// different page, leave the same count and kinds of own entries as were staged, at other pages. The staged set is compared with the source's entries page for page: the
+/// hidden node, not copies of pages that are no longer there.
+#[test]
+fn a_take_over_and_a_write_to_another_page_since_the_prepare_take_the_hidden_node() {
+    let mut w = W::new();
+    let (src, _first) = w.source(64, 0);
+    w.put(src, 3, 0x13);
+    for p in 20..40 {
+        w.put(src, p, 0x30 + p as u8);
+    }
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            16,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_stage(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 16));
+    assert_eq!(w.vmos.committed_pages(child.id), Some(1));
+    // (another thread: a whole SNAPSHOT of 21 own pages takes the hidden node, which takes them over; then a write to page 7)
+    w.snapshot(src, 0, 40);
+    w.put(src, 7, 0x77);
+    w.vmos
+        .child_settle(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 16));
+    w.vmos
+        .child_attach_paid(&mut w.jobs, child.id, src.id, 0, 16, ChildMode::Snapshot)
+        .unwrap();
+    w.vmos.snapshot_fence(src.id, child.id);
+    w.vmos.snapshot_unfence(&mut w.mm, &mut w.jobs, src, child);
+    assert_eq!(w.get(child, 3), 0x13);
+    assert_eq!(w.get(child, 7), 0x77);
+    w.vmos.audit_families(true).unwrap();
+}
+
+/// Opus review of VID5b, finding 2: a SNAPSHOT (shallow, or one that makes a hidden node) whose attach finds another SNAPSHOT's fence up on the source is refused BUSY with
+/// the fence's need posted, and nothing is attached; after the walk's end the attach goes through and the child sees the source as it was at its own attach.
+#[test]
+fn an_attach_that_finds_another_snapshots_fence_on_the_source_waits_for_it() {
+    for second_shallow in [true, false] {
+        let mut w = W::new();
+        let (src, _first) = w.source(64, if second_shallow { 3 } else { 20 });
+        let (pages, first_window) = if second_shallow { (8, 8) } else { (40, 8) };
+        w.vmos.reserve_n(2).unwrap();
+        let child = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                src.id,
+                0,
+                pages,
+                w.job,
+                ChildMode::Snapshot,
+                w.vmos.host_uids(2),
+            )
+            .unwrap();
+        w.vmos
+            .child_stage(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, pages));
+        // (another thread's SNAPSHOT of the first pages gets as far as its fence)
+        let s = w.begin(src, 0, first_window);
+        w.vmos
+            .child_settle(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, pages));
+        let free = w.mm.db.free_count();
+        let nodes = w.vmos.count();
+        assert_eq!(
+            w.vmos
+                .child_attach_paid(&mut w.jobs, child.id, src.id, 0, pages, ChildMode::Snapshot),
+            Err(VmoError::Busy),
+            "shallow: {second_shallow}"
+        );
+        assert!(w.vmos.take_need().is_some(), "the fence's need is posted");
+        assert_eq!((w.mm.db.free_count(), w.vmos.count()), (free, nodes));
+        w.end(&s, &mut []);
+        w.vmos
+            .child_settle(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, pages));
+        w.vmos
+            .child_attach_paid(&mut w.jobs, child.id, src.id, 0, pages, ChildMode::Snapshot)
+            .unwrap();
+        w.vmos.snapshot_fence(src.id, child.id);
+        w.vmos.snapshot_unfence(&mut w.mm, &mut w.jobs, src, child);
+        assert_eq!(w.get(child, 1), 0x11, "shallow: {second_shallow}");
+        assert_eq!(w.get(s.child, 1), 0x11);
+        w.vmos.audit_families(true).unwrap();
+    }
+}
