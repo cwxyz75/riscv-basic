@@ -73,6 +73,7 @@ impl Step {
 
 /// What `reclaim_pick` found.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::large_enum_variant)] // (the step is the answer that matters, and a box would be an allocation in a section)
 pub enum Picked {
     /// No family is due: nothing to reclaim.
     Nothing,
@@ -346,21 +347,23 @@ pub fn reclaim_all<M: PhysMem, X: Machine>(
     kcore::reclaim::note_pass();
     while dropped < want && steps < max_steps {
         steps = steps.saturating_add(1);
-        let mut step = match reclaim_pick(c) {
+        // (the step is used where `reclaim_pick` left it: a copy of it would be a frame of its own, KT13)
+        let mut picked = reclaim_pick(c);
+        let step = match &mut picked {
             Picked::Nothing => break,
             Picked::Drained => continue,
             Picked::Step(s) => s,
         };
         // (the host's one-go form: nothing runs between two steps, so a `NotYet` is asked again at once)
         loop {
-            match reclaim_age_next(c, &mut step) {
-                WalkStep::Visit(v) => reclaim_age_owner(c, &mut step, v),
+            match reclaim_age_next(c, step) {
+                WalkStep::Visit(v) => reclaim_age_owner(c, step, v),
                 WalkStep::NotYet => {}
                 WalkStep::Done => break,
             }
         }
-        if reclaim_settle(c, &step) {
-            dropped = dropped.saturating_add(reclaim_drop_all(c, &step));
+        if reclaim_settle(c, step) {
+            dropped = dropped.saturating_add(reclaim_drop_all(c, step));
         }
     }
     dropped

@@ -171,10 +171,10 @@ fn a_child_merged_into_its_hidden_nodes_place_leaves_the_siblings_after_it_to_vi
     assert_eq!(walk.restarts(), 0);
 }
 
-/// A cursor whose node has gone (freed, or its id naming another VMO now) starts the walk again from the VMO: every owner is visited, the restart is counted, and
-/// the walk ends. (A cursor that took the id for the node it stood on would go on from another VMO's seat.)
+/// A cursor whose node has gone (freed, or its id naming another VMO now) goes on from the node's parent, to the siblings after its seat: nothing is visited
+/// again, nothing is missed, and no restart is counted. (A cursor that took the id for the node it stood on would go on from another VMO's seat.)
 #[test]
-fn a_cursor_whose_node_went_starts_the_walk_again() {
+fn a_cursor_whose_node_went_goes_on_from_its_parent() {
     for reissue in [false, true] {
         let (mut w, root) = W::new();
         let p: Vec<VmoRef> = (0..4).map(|_| w.child(root, ChildMode::Private)).collect();
@@ -184,26 +184,106 @@ fn a_cursor_whose_node_went_starts_the_walk_again() {
         let mut walk = MapperWalk::new(&w.vmos, root.id, 0, PAGES).with_budget(1);
         let before = w.until(&mut walk, 51);
         assert_eq!(before, set(&[50, 51]));
-        // (p1, the node the cursor stands on, goes: its space unmaps it first, the last holder is its creator's handle)
         if reissue {
             // (a node made in its place once places are made again: the same id, another uid)
             w.vmos.reissue_uid(p[1].id, u64::MAX - 5);
         } else {
+            // (p1, the node the cursor stands on, goes: its space unmaps it first, the last holder is its creator's handle)
             let (_, sp) = &mut w.spaces[1];
             sp.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
                 .unwrap();
             w.vmos.release(&mut w.mm, &mut w.jobs, p[1].id).unwrap();
         }
         let after = w.rest(&mut walk);
-        let want = if reissue {
-            set(&[50, 51, 52, 53])
-        } else {
-            set(&[50, 52, 53])
-        };
-        assert_eq!(after, want, "reissue {reissue}");
-        assert_eq!(walk.restarts(), 1, "reissue {reissue}");
+        assert_eq!(after, set(&[52, 53]), "reissue {reissue}");
+        assert_eq!(walk.restarts(), 0, "reissue {reissue}: no restart");
         assert!(walk.is_done());
     }
+}
+
+/// The cursor is on the child of a hidden node, and that child goes: the hidden node merges into the other child (which takes its seat), so the parent has gone
+/// too. The walk goes on from the grandparent at the parent's seat, which finds the merged child (looked at again) and the siblings after it. No restart.
+#[test]
+fn a_cursor_whose_node_and_parent_went_goes_on_from_the_grandparent() {
+    let (mut w, root) = W::new();
+    let q = w.child(root, ChildMode::Private);
+    let w1 = w.child(root, ChildMode::Private);
+    let w2 = w.child(root, ChildMode::Private);
+    let c = w.child(q, ChildMode::Snapshot);
+    w.map(43, q);
+    w.map(40, c);
+    w.map(41, w1);
+    w.map(42, w2);
+    // (pre-order: root, h, q, c, w1, w2; paused on c)
+    let mut walk = MapperWalk::new(&w.vmos, root.id, 0, PAGES).with_budget(1);
+    let before = w.until(&mut walk, 40);
+    assert_eq!(before, set(&[43, 40]));
+    // (c goes: h has one child left and merges into q)
+    let (_, sp) = &mut w.spaces[1];
+    sp.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+        .unwrap();
+    w.vmos.release(&mut w.mm, &mut w.jobs, c.id).unwrap();
+    assert_eq!(w.vmos.parent_of(q.id), Some(root.id), "the merge happened");
+    assert_eq!(w.vmos.audit_families(true), Ok(()));
+    let after = w.rest(&mut walk);
+    assert_eq!(after, set(&[43, 41, 42]), "q again, then the siblings");
+    assert_eq!(walk.restarts(), 0);
+}
+
+/// Only when the node and its anchor have both gone does the walk begin again from the VMO (counted), and it then visits what is left.
+#[test]
+fn a_cursor_with_no_ancestor_left_begins_again() {
+    let (mut w, root) = W::new();
+    let a = w.child(root, ChildMode::Private);
+    let b = w.child(a, ChildMode::Private);
+    let c = w.child(b, ChildMode::Private);
+    let side = w.child(root, ChildMode::Private);
+    w.map(71, a);
+    w.map(72, b);
+    w.map(73, c);
+    w.map(70, side);
+    let mut walk = MapperWalk::new(&w.vmos, root.id, 0, PAGES).with_budget(1);
+    let before = w.until(&mut walk, 73);
+    assert_eq!(before, set(&[71, 72, 73]));
+    for (i, n) in [(2usize, c), (1, b), (0, a)] {
+        let (_, sp) = &mut w.spaces[i];
+        sp.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+            .unwrap();
+        w.vmos.release(&mut w.mm, &mut w.jobs, n.id).unwrap();
+    }
+    assert_eq!(w.vmos.audit_families(true), Ok(()));
+    let after = w.rest(&mut walk);
+    assert_eq!(after, set(&[70]));
+    assert_eq!(walk.restarts(), 1);
+}
+
+/// A node the cursor stands on dies after every visit (the fork-and-exit churn): the walk still ends, visits every owner once, and counts no restart.
+#[test]
+fn a_walk_whose_cursor_node_dies_after_every_visit_ends_without_a_restart() {
+    let (mut w, root) = W::new();
+    let n = 24u64;
+    let kids: Vec<VmoRef> = (0..n).map(|_| w.child(root, ChildMode::Private)).collect();
+    for (i, k) in kids.iter().enumerate() {
+        w.map(100 + i as u64, *k);
+    }
+    let mut walk = MapperWalk::new(&w.vmos, root.id, 0, PAGES).with_budget(1);
+    let mut seen = Vec::new();
+    for _ in 0..10_000 {
+        match walk.next(&w.vmos) {
+            WalkStep::Visit(v) => {
+                seen.push(v.owner);
+                let i = (v.owner - 100) as usize;
+                let (_, sp) = &mut w.spaces[i];
+                sp.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+                    .unwrap();
+                w.vmos.release(&mut w.mm, &mut w.jobs, kids[i].id).unwrap();
+            }
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
+    }
+    assert_eq!(seen, (100..100 + n).collect::<Vec<_>>());
+    assert_eq!(walk.restarts(), 0);
 }
 
 /// OD285 (5): a copy-log entry names a node a fault or a write was made in, and **a logged node is never hidden**: a SNAPSHOT puts a new hidden node above its

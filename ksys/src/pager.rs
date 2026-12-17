@@ -447,7 +447,16 @@ pub fn pager_supply<M: PhysMem>(
     if let Err(e) = supply_begin_walk(us, spaces, mem, machine, (me, a), &mut call) {
         return (None, Err(e));
     }
-    let (ending, r) = pager_supply_finish(mem, &call);
+    supply_finish_end(mem, &call)
+}
+
+/// `pager_supply`'s last section and the end of its hold. A frame of its own (KT13).
+#[inline(never)]
+fn supply_finish_end<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    call: &SupplyCall,
+) -> (Option<Ending>, Result<(), Status>) {
+    let (ending, r) = pager_supply_finish(mem, call);
     mem.end();
     (Some(ending), r)
 }

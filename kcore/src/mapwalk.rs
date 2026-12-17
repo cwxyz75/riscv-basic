@@ -25,7 +25,9 @@
 //!   parent's place keeping the child's id, its base relative to the VMO **and the parent's seat among its siblings** (`Vmo::place`), and a SNAPSHOT puts a new
 //!   hidden node over the source **in the source's seat** (the source keeps its own seat among the node's children), so a node the cursor has not reached is after it
 //!   whichever of these happens under a paused walk, and one it has passed was visited; a node that dies had no mapping left. A node *the cursor stands on* that
-//!   dies starts the walk again from the VMO (`Pre::restarts`): it re-visits nodes, which every apply tolerates, and skips none;
+//!   dies had no mapping and no child left: the cursor goes on from its parent (the next sibling after its seat) or, the parent being a hidden node that merges into its
+//!   other child, from its grandparent at the parent's seat (`Vmos::pre_recover`: the merged child is looked at again, which every apply tolerates), and
+//!   begins again from the VMO (`Pre::restarts`) only when that ancestor has gone too, which takes two node deaths each time; it skips none;
 //! * `S`'s entries on `n` that hold the page still meet the walk's pages however its regions are split, merged or rekeyed, and an unmap of them
 //!   removes the translation with its own shootdown;
 //! * a node made after `t0` (visited or not), an owner below the cursor that maps `n` afresh, an owner above `bound`: all are mappings
@@ -126,15 +128,17 @@ pub struct MapperWalk {
     /// The node of `pre` is being walked: its list of mappings is looked at from `after`.
     active: bool,
     /// The last entry of the node looked at, `(owner, base)`; an owner visited has its whole run passed (`None`: none yet).
-    after: Option<(u64, u64)>,
+    after: (u64, u64),
+    /// `after` holds an entry (`false`: none yet).
+    has_after: bool,
     /// The walked VMO's own node is the only one (`own`): the walk ends with it.
     alone: bool,
     done: bool,
     /// The work one `next` does (`WALK_BUDGET`; the model tests run tiny ones) and what the current call has done.
-    budget: u64,
-    spent: u64,
+    budget: u32,
+    spent: u32,
     /// What the walk has looked at so far: diagnostic only (the cost check of `cow_rmap_model.rs`); nothing decides by it.
-    work: u64,
+    work: u32,
 }
 
 /// By hand: the derived one's frame is over KT13's bound.
@@ -143,7 +147,13 @@ impl core::fmt::Debug for MapperWalk {
         write!(
             f,
             "MapperWalk {{ vmo: {:#x}, pages: {}+{}, bound: {}, at: ({:?}, {:?}), done: {} }}",
-            self.vmo, self.first, self.pages, self.bound, self.pre, self.after, self.done
+            self.vmo,
+            self.first,
+            self.pages,
+            self.bound,
+            self.pre,
+            self.after_key(),
+            self.done
         )
     }
 }
@@ -159,10 +169,11 @@ impl MapperWalk {
         bound: 0,
         pre: crate::aspace::Pre::START,
         active: false,
-        after: None,
+        after: (0, 0),
+        has_after: false,
         alone: false,
         done: true,
-        budget: WALK_BUDGET,
+        budget: WALK_BUDGET as u32,
         spent: 0,
         work: 0,
     };
@@ -205,7 +216,8 @@ impl MapperWalk {
         MapperWalk {
             pre: crate::aspace::Pre::at(vmo, w.uid),
             active: true,
-            after: None,
+            after: (0, 0),
+            has_after: false,
             alone: true,
             ..w
         }
@@ -222,14 +234,14 @@ impl MapperWalk {
     /// **For the model tests only**: the same walk with a step budget of `n` units (at least 1).
     #[doc(hidden)]
     pub fn with_budget(mut self, n: u64) -> MapperWalk {
-        self.budget = n.max(1);
+        self.budget = u32::try_from(n.max(1)).unwrap_or(u32::MAX);
         self
     }
 
     /// **For the model tests only** (a negative control): the same walk that ignores its budget, as `next` did before the budget.
     #[doc(hidden)]
     pub fn ignoring_budget(mut self) -> MapperWalk {
-        self.budget = u64::MAX;
+        self.budget = u32::MAX;
         self
     }
 
@@ -240,7 +252,16 @@ impl MapperWalk {
 
     /// What the walk has looked at so far: moves of the subtree cursor and entries (the cost check).
     pub fn work(&self) -> u64 {
-        self.work
+        u64::from(self.work)
+    }
+
+    fn after_key(&self) -> Option<(u64, u64)> {
+        self.has_after.then_some(self.after)
+    }
+
+    fn set_after(&mut self, k: (u64, u64)) {
+        self.after = k;
+        self.has_after = true;
     }
 
     /// The walked pages of the VMO: `(first, count)`.
@@ -253,7 +274,7 @@ impl MapperWalk {
         self.done
     }
 
-    /// How many times the walk started again from the VMO because the node it stood on had gone (`Pre::restarts`).
+    /// How many times the walk started again from the VMO because the node it stood on, its parent and its grandparent had all gone (`Pre::restarts`).
     pub fn restarts(&self) -> u8 {
         self.pre.restarts()
     }
@@ -318,7 +339,7 @@ impl MapperWalk {
         (lo, hi): (u64, u64),
     ) -> InNode {
         use core::ops::Bound::{Excluded, Unbounded};
-        let from = match self.after {
+        let from = match self.after_key() {
             Some(k) => Excluded(k),
             None => Unbounded,
         };
@@ -330,16 +351,16 @@ impl MapperWalk {
             }
             if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
                 // (the owner's other entries in this node are passed: one visit of an owner for each node)
-                self.after = Some((o, u64::MAX));
+                self.set_after((o, u64::MAX));
                 return InNode::Found(self.visit(o));
             }
-            self.after = Some((o, b));
+            self.set_after((o, b));
             if self.spent >= self.budget {
                 // (the budget ends in the middle of an owner's run. A merge of the owner's regions (`merge_pair` keeps the lower key) can grow an entry the
                 // cursor has passed over a later one that meets the pages, which a resume past the entry would never see: so the owner is visited now,
                 // whether or not an entry passed met the pages: a visit covers all the owner's regions of the node, and is idempotent. The run's rest is
                 // passed)
-                self.after = Some((o, u64::MAX));
+                self.set_after((o, u64::MAX));
                 return InNode::Found(self.visit(o));
             }
         }
@@ -366,13 +387,14 @@ impl MapperWalk {
     #[inline(never)]
     fn next_node(&mut self, vmos: &Vmos) {
         let end = self.first.saturating_add(self.pages);
-        let mut left = self.budget.saturating_sub(self.spent);
+        let mut left = u64::from(self.budget.saturating_sub(self.spent));
         loop {
             let before = left;
             let step = vmos.pre_next(self.vmo(), end, &mut self.pre, &mut left);
             let used = before.saturating_sub(left);
-            self.work = self.work.saturating_add(used);
-            self.spent = self.spent.saturating_add(used);
+            let used32 = u32::try_from(used).unwrap_or(u32::MAX);
+            self.work = self.work.saturating_add(used32);
+            self.spent = self.spent.saturating_add(used32);
             match step {
                 PreStep::Node(id, uid, base) => {
                     // (a hidden node is never mapped; a node with an empty list has nothing to visit; one that starts past the pages shows none of them)
@@ -381,7 +403,7 @@ impl MapperWalk {
                         .is_some_and(|m| !m.is_empty() && vmos.uid(id) == Some(uid));
                     if mapped && base < end {
                         self.active = true;
-                        self.after = None;
+                        self.has_after = false;
                         return;
                     }
                 }

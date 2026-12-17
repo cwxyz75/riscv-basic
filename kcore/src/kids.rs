@@ -11,7 +11,9 @@
 //! behind a box. `reserve` is where room is made (a child's attach cannot fail, KT9); a set that has left the inline form stays in the map, so a promise made
 //! before another child's removal still holds. The inline form is left alone **only while a free seat would stay after the promised insert**: a promise
 //! is for the next insert, and two preparers that both counted on one free seat must not make the second insert allocate, so `reserve` leaves the inline form
-//! whenever it could not take a second child as well.
+//! whenever it could not take a second child as well. **The limit**: a promise is not counted, so three preparers of a childless node that all reserve before any
+//! attaches make the third attach allocate (infallibly: the set moves to the map), as `FMap`'s one spare chunk is shared by the preparers that reserve before an insert;
+//! the same weakness the `ChunkVec` before it had.
 //!
 //! Every operation is a few words of work or one `FMap` search; none walks the children.
 

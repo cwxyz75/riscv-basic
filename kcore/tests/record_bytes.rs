@@ -203,6 +203,43 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
     );
 }
 
+/// VID3: a parent's set of children (`kids::Kids`: two inline, then a map) and a hidden node's are paid for by the VMOs' records. Families of one parent with `c`
+/// PRIVATE children (c = 1, 2, 3, 10, 100), and of a source with `c` SNAPSHOTs (a hidden node for each), built and counted as the VMOs above: the heap they hold
+/// is at most what their records are charged, the parent and each child at `VMO_RECORD_BYTES`.
+#[test]
+fn a_set_of_children_pays_for_what_it_holds() {
+    use kcore::aspace::ChildMode;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in [ChildMode::Private, ChildMode::Snapshot] {
+        for c in [1u64, 2, 3, 10, 100] {
+            let mut jobs = Jobs::new();
+            let mut vmos = Vmos::new();
+            let warm = vmos.create(&mut jobs, 1).id;
+            let _ = warm;
+            let (h0, k0) = (held(), kernel_bytes(&jobs));
+            vmos.reserve_one().unwrap();
+            let src = vmos.create(&mut jobs, 4).id;
+            let mut made = 1u64;
+            for _ in 0..c {
+                vmos.reserve_n(2).unwrap();
+                let ch = vmos
+                    .child_prepare(&mut jobs, src, 0, 4, JobId::ROOT, mode, vmos.host_uids(2))
+                    .unwrap();
+                vmos.child_attach(&mut jobs, ch.id, src, 0, 4, mode);
+                // (a SNAPSHOT makes a hidden node as well: a record the child's charge pays for, which the count holds with the rest)
+                made += 1;
+            }
+            let heap = held() - h0;
+            let paid = kernel_bytes(&jobs) - k0 + (made * VMO_RECORD_BYTES) as i64;
+            println!("{mode:?} source with {c} children: heap {heap}, charged {paid}");
+            assert!(
+                heap <= paid,
+                "{mode:?} with {c} children hold {heap} heap bytes and are charged {paid} (VMO_RECORD_BYTES {VMO_RECORD_BYTES})"
+            );
+        }
+    }
+}
+
 /// T305 B: a VMO made is a family made (`vmo_create`'s `fresh`), so its record pays for the family too: its store's first chunk of slots and
 /// the kernel's cell (`vmofam::FAMILY_CELL_BYTES`, added for each family: the host keeps the stores in a vector, which the count holds as
 /// well, so the bound is the looser). VMOs each in a family of their own, committed and mapped twice, as above.

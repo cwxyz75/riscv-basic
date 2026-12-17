@@ -1442,7 +1442,7 @@ pub struct Vmos {
     max_owner: u64,
 }
 
-/// How many times a walk over a subtree starts again, a node it was standing on having gone, before a walk that can finish in one hold of the family's lock does
+/// How many times a stranger look starts again (a cursor whose node, parent and grandparent have all gone, or a climb it cannot decide) before a walk that can finish in one hold of the family's lock does
 /// (OD418 (3)).
 pub const RESTARTS_BEFORE_ONE_HOLD: u8 = 2;
 
@@ -1490,17 +1490,43 @@ impl StrangerCursor {
 /// node's own subtree is done. `Vmos::pre_next` moves it, a unit of its budget a move and a unit a link climbed: to the first child, else to the next
 /// sibling after the node's seat (`Vmo::place`), else up a link and to its next sibling, and so on, never above the root. It keeps no stack, so it is
 /// three words and a flag whatever the depth, and it survives what happens to the family between two steps (a node put over another, a merge: the seat moves
-/// with the position, `kids`). A node freed while the cursor stands on it starts the walk again (`restarts`, counted so a caller can finish in one hold).
+/// with the position, `kids`). A node freed while the cursor stands on it costs no restart: the cursor remembers an ancestor (its parent, or for a hidden
+/// parent the grandparent) and goes on from it (`Vmos::pre_recover`); it begins again only when the node and that ancestor have both gone (`restarts`, counted so a
+/// caller can finish in one hold).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pre {
     /// The node (0: the walk has not begun).
     node: u64,
     uid: u64,
     base: u64,
+    /// Where the walk goes on if the node goes: an ancestor as it was when the cursor came to the node (id 0: none), and the seat in its set the walk
+    /// goes on from (`Vmos::pre_recover`): the node's parent at the node's own seat, strictly after it, or, the parent being a hidden node (which merges away
+    /// when a child goes), the grandparent at the parent's seat, from it on.
+    anchor: Anc,
     /// The node's children are done: the next move is to a sibling or up.
     up: bool,
-    /// How many times the cursor's node went and the walk began again.
+    /// The anchor's search is strictly after its seat (the node's own seat), not from it (a hidden parent's, which a merge hands to its surviving child).
+    after_seat: bool,
+    /// How many times the walk began again from the root: the cursor's node and its anchor had both gone.
     restarts: u8,
+}
+
+/// The ancestor the cursor goes on from: its id, uid, base under the walk's root and the seat in its set the search starts at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Anc {
+    id: u64,
+    uid: u64,
+    base: u64,
+    seat: u64,
+}
+
+impl Anc {
+    const NONE: Anc = Anc {
+        id: 0,
+        uid: 0,
+        base: 0,
+        seat: 0,
+    };
 }
 
 impl Pre {
@@ -1509,7 +1535,9 @@ impl Pre {
         node: 0,
         uid: 0,
         base: 0,
+        anchor: Anc::NONE,
         up: false,
+        after_seat: false,
         restarts: 0,
     };
 
@@ -1519,7 +1547,9 @@ impl Pre {
             node,
             uid,
             base: 0,
+            anchor: Anc::NONE,
             up: false,
+            after_seat: false,
             restarts: 0,
         }
     }
@@ -1539,6 +1569,16 @@ impl Pre {
     pub fn restarts(&self) -> u8 {
         self.restarts
     }
+}
+
+/// What `Vmos::pre_recover` did about a cursor whose node has gone.
+enum Recovered {
+    /// The move it made is the step's answer.
+    Step(PreStep),
+    /// The cursor stands on a live ancestor with its subtree done: go on.
+    Moved,
+    /// Nothing is left to go on from: begin again.
+    Restart,
 }
 
 /// What one move of `Vmos::pre_next` found.
@@ -2724,8 +2764,8 @@ impl Vmos {
     /// siblings. The order is the node, then its children by seat (`Vmo::place`), each the same: the first child, else the next sibling after the node's seat
     /// (`kids::Kids::from`: one search), else the parent's next sibling, and so on up, never above `root`. A node is below the root because the cursor came to it
     /// from there, so its base is the sum of the links crossed and nothing climbs per node. **A node whose base is at or past `end`** (the walk's pages end
-    /// before it starts) has no descendant that shows any, so its children are passed over. The root gone (uid) ends it; a cursor whose node has gone starts the
-    /// walk again (`Pre::restarts`). Allocates nothing.
+    /// before it starts) has no descendant that shows any, so its children are passed over. The root gone (uid) ends it; a cursor whose node has gone goes on from an
+    /// ancestor it remembered (`pre_recover`) and begins again (`Pre::restarts`) only if that has gone too. Allocates nothing.
     #[inline(never)]
     pub(crate) fn pre_next(
         &self,
@@ -2738,27 +2778,28 @@ impl Vmos {
             return PreStep::End;
         }
         if cur.node != 0 && self.uid(cur.node) != Some(cur.uid) {
-            let n = cur.restarts.saturating_add(1);
-            *cur = Pre::default();
-            cur.restarts = n;
+            match self.pre_recover(root, end, cur, left) {
+                Recovered::Step(step) => return step,
+                Recovered::Moved => {}
+                Recovered::Restart => {
+                    let n = cur.restarts.saturating_add(1);
+                    *cur = Pre::START;
+                    cur.restarts = n;
+                }
+            }
         }
         if cur.node == 0 {
             if *left == 0 {
                 return PreStep::More;
             }
             *left = left.saturating_sub(1);
-            *cur = Pre {
-                node: root.id,
-                uid: root.uid,
-                base: 0,
-                up: false,
-                restarts: cur.restarts,
-            };
+            self.stand(root, cur, root.id, 0, false);
             return PreStep::Node(root.id, root.uid, 0);
         }
         loop {
             let Some(v) = self.vmo(cur.node) else {
-                return PreStep::End; // (not reached: the uid was checked above, and nothing changes in between)
+                debug_assert!(false, "the cursor's node was found live a moment ago");
+                return PreStep::End;
             };
             if !cur.up {
                 cur.up = true;
@@ -2769,7 +2810,7 @@ impl Vmos {
                             return PreStep::More;
                         }
                         *left = left.saturating_sub(1);
-                        return self.pre_enter(cur, c, cur.base);
+                        return self.pre_enter(root, cur, c, cur.base);
                     }
                 }
             }
@@ -2777,41 +2818,120 @@ impl Vmos {
                 return PreStep::End;
             }
             let Some(l) = v.parent else {
-                return PreStep::End; // (a node below the root has a parent)
+                debug_assert!(false, "a node below the root has a parent");
+                return PreStep::End;
             };
             if *left == 0 {
                 return PreStep::More;
             }
             *left = left.saturating_sub(1);
-            let at = self.vmo(l.id);
+            let seat = v.place;
             let parent_base = cur.base.saturating_sub(l.offset);
-            if let Some((_, s)) = at.and_then(|p| p.children.from(v.place, true)) {
-                return self.pre_enter(cur, s, parent_base);
+            let next = self
+                .vmo(l.id)
+                .and_then(|p| p.children.from(seat, true))
+                .map(|(_, s)| s);
+            if let Some(s) = next {
+                return self.pre_enter(root, cur, s, parent_base);
             }
-            *cur = Pre {
-                node: l.id,
-                uid: at.map_or(0, |p| p.uid),
-                base: parent_base,
-                up: true,
-                restarts: cur.restarts,
-            };
+            self.stand(root, cur, l.id, parent_base, true);
+        }
+    }
+
+    /// The cursor's node has gone (a node with a mapping or a child cannot, so nothing is left below it): go on from the anchor the cursor remembered: its
+    /// parent, to the next sibling after the node's seat; or, the parent being a hidden node (merged into its other child, which took its seat), the grandparent
+    /// from the parent's seat, which finds the merged child (nodes already looked at are looked at again: every use of a walk tolerates it). Only when the
+    /// anchor has gone too does the walk begin again, which takes the deaths of two nodes each time (finite: the limits on VMOs). A unit of `left` for the move, as any other. A frame of its own (KT13).
+    #[inline(never)]
+    fn pre_recover(&self, root: VmoRef, end: u64, cur: &mut Pre, left: &mut u64) -> Recovered {
+        let (id, uid, base, at) = (
+            cur.anchor.id,
+            cur.anchor.uid,
+            cur.anchor.base,
+            cur.anchor.seat,
+        );
+        if id == 0 {
+            return Recovered::Restart;
+        }
+        let Some(next) = self.child_from(id, uid, at, cur.after_seat) else {
+            return Recovered::Restart;
+        };
+        if *left == 0 {
+            return Recovered::Step(PreStep::More);
+        }
+        *left = left.saturating_sub(1);
+        match next.filter(|_| base < end) {
+            Some(c) => Recovered::Step(self.pre_enter(root, cur, c, base)),
+            None => {
+                self.stand(root, cur, id, base, true);
+                Recovered::Moved
+            }
+        }
+    }
+
+    /// Node `id` (if it is live with `uid`: else `None`) and its first child whose seat is at least `at` (after it, if `strict`). A frame of its own (KT13).
+    #[inline(never)]
+    fn child_from(&self, id: u64, uid: u64, at: u64, strict: bool) -> Option<Option<u64>> {
+        let v = self.vmo(id).filter(|v| v.uid == uid)?;
+        Some(v.children.from(at, strict).map(|(_, c)| c))
+    }
+
+    /// The cursor `cur` put on node `id` at `base` (live), with the anchor it will go on from if the node goes; its restarts stay. A frame of its own (KT13).
+    #[inline(never)]
+    fn stand(&self, root: VmoRef, cur: &mut Pre, id: u64, base: u64, up: bool) {
+        cur.node = id;
+        cur.uid = 0;
+        cur.base = base;
+        cur.anchor = Anc::NONE;
+        cur.after_seat = true;
+        cur.up = up;
+        let Some(v) = self.vmo(id) else {
+            return;
+        };
+        cur.uid = v.uid;
+        if id == root.id {
+            return;
+        }
+        let Some(pl) = v.parent else {
+            return;
+        };
+        let Some(pv) = self.vmo(pl.id) else {
+            return;
+        };
+        let par_base = base.saturating_sub(pl.offset);
+        cur.anchor = Anc {
+            id: pl.id,
+            uid: pv.uid,
+            base: par_base,
+            seat: v.place,
+        };
+        if pl.id == root.id || !pv.hidden {
+            return;
+        }
+        // (a hidden parent merges into its other child when this one goes, and the child takes its seat: go on from the grandparent at the parent's seat)
+        cur.anchor = Anc::NONE;
+        cur.after_seat = false;
+        if let Some(gl) = pv.parent {
+            if let Some(gv) = self.vmo(gl.id) {
+                cur.anchor = Anc {
+                    id: gl.id,
+                    uid: gv.uid,
+                    base: par_base.saturating_sub(gl.offset),
+                    seat: pv.place,
+                };
+            }
         }
     }
 
     /// `pre_next` enters child `c` of a node at base `parent_base`: the cursor stands on it, before its own children.
     #[inline(never)]
-    fn pre_enter(&self, cur: &mut Pre, c: u64, parent_base: u64) -> PreStep {
+    fn pre_enter(&self, root: VmoRef, cur: &mut Pre, c: u64, parent_base: u64) -> PreStep {
         let Some(cv) = self.vmo(c) else {
-            return PreStep::End; // (not reached: a set lists live nodes)
+            debug_assert!(false, "a set of children lists a live node");
+            return PreStep::End;
         };
         let base = parent_base.saturating_add(cv.parent.map_or(0, |l| l.offset));
-        *cur = Pre {
-            node: c,
-            uid: cv.uid,
-            base,
-            up: false,
-            restarts: cur.restarts,
-        };
+        self.stand(root, cur, c, base, false);
         PreStep::Node(c, cv.uid, base)
     }
 
@@ -2985,7 +3105,7 @@ impl Vmos {
                 *out = *k;
             }
         }
-        l.looks.remove(i);
+        drop(l.looks.drain(i..=i));
         found
     }
 
