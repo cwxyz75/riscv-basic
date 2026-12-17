@@ -11,7 +11,9 @@
 mod common;
 
 use common::Rng;
-use iommucore::iova::{AllocError, Iova, IovaError, PageState, Spare, CHUNK_PAGES};
+use iommucore::iova::{
+    AllocError, Iova, IovaError, PageState, Spare, CHUNK_BYTES, CHUNK_PAGES, GROUP_BYTES,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -314,16 +316,18 @@ fn chunks_are_freed_in_slices() {
         a.alloc_growing(CHUNK_PAGES).unwrap();
     }
     let before = live();
-    let mut calls = 0;
-    let mut last = before;
+    let expect = |k: u64| -> i64 {
+        // k chunks freed: their bitmaps, and each group whose last chunk is among them
+        let groups = k / 64 + u64::from(k == chunks && !chunks.is_multiple_of(64));
+        (k * CHUNK_BYTES as u64 + groups * GROUP_BYTES as u64) as i64
+    };
+    let mut k = 0;
     while !a.free_chunks(5) {
-        let now = live();
-        assert_eq!(last - now, 5 * 8192, "a slice of 5 chunks frees exactly 5");
-        last = now;
-        calls += 1;
+        k += 5;
+        assert_eq!(before - live(), expect(k), "after {k} chunks");
     }
-    assert_eq!(calls, (chunks - 1) / 5, "{chunks} chunks in slices of 5");
-    assert_eq!(last - live(), (chunks as i64 - 5 * calls as i64) * 8192);
+    assert_eq!(k, (chunks - 1) / 5 * 5, "{chunks} chunks in slices of 5");
+    assert_eq!(before - live(), expect(chunks), "the last slice");
     assert!(a.free_chunks(5), "nothing is left");
 }
 

@@ -20,7 +20,7 @@
 //! bitmap words of only the chunk the run is in (and of the chunks it crosses, which are told apart by their summaries alone).
 //! `release` touches only the words of its range; `complete` those of its range and of the free runs next to it (none, when a neighbour is
 //! live or is the chunk's first or last run, which `lead` and `tail` give at once). One call looks at the words of at most one chunk besides
-//! the range's own (at most 2 x 512 for the neighbours of a `complete`, 512 for an alloc's recompute). Everything works a word at a time.
+//! the range's own (at most 2 x 512 for the neighbours of a `complete` and for an alloc's recompute when its run crosses chunks). Everything works a word at a time.
 //! `steps` counts the words and summaries looked at, for the tests.
 //!
 //! Lowest fit and determinism (IOMMU-SPEC 4.6) are those of a page-by-page scan: the tests compare every answer with one.
@@ -283,7 +283,7 @@ impl Iova {
         (self.t[0].made, self.t[0].groups_made)
     }
     /// Free the bitmaps of up to `max` more chunks (the teardown of a domain, a slice at a time: the caller holds no lock, and a hold of a few dozen frees
-    /// is what a slice is). The allocator is not to be used after the first call. `true` when none is left (the groups and the table go with the value).
+    /// is what a slice is). The allocator is not to be used after the first call. `true` when none is left (the groups go with their last chunk, so only the table and the state go with the value).
     pub fn free_chunks(&mut self, max: u32) -> bool {
         let mut left = max;
         while self.t[0].freed_to < self.t[0].made && left > 0 {
@@ -292,6 +292,10 @@ impl Iova {
                 ch.bits = None;
             }
             self.t[0].freed_to = c + 1;
+            // (a group goes with its last chunk: its records hold no bitmap any more)
+            if (c as usize + 1).is_multiple_of(GROUP_CHUNKS) || c + 1 == self.t[0].made {
+                self.t[0].top[c as usize / GROUP_CHUNKS] = None;
+            }
             left -= 1;
         }
         self.t[0].freed_to >= self.t[0].made
