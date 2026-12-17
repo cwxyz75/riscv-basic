@@ -1438,6 +1438,134 @@ fn fill_queue(w: &mut World, d: DomainId, v: u64) -> (Vec<Mapped>, Mapped) {
     panic!("the queue never filled");
 }
 
+/// A vector whose fence was abandoned (leaked, IO8) is in the leaked bitmap and out of the granted one: the bitmaps and counts are what a scan of the slots says.
+#[test]
+fn an_abandoned_vector_is_in_the_leaked_bitmap_and_out_of_the_granted_one() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    for k in [3u16, 70, 2047] {
+        assert!(grant_in_store(&mut w, d, k).is_ok());
+    }
+    assert_eq!(w.store.audit_vectors(d), Ok(true));
+    assert!(w.store.vector_abandon(d, 70));
+    assert_eq!(w.store.vector_state(d, 70), Some(VectorState::Leaked));
+    assert_eq!(w.store.audit_vectors(d), Ok(true), "the bitmaps and counts");
+    destroy_ok(&mut w, d);
+}
+
+/// The `quarantined` mark of a destruction in its holds (IOL5): until the last hold has quarantined the device the worker is offered nothing and an unmap goes on
+/// (its record the destruction's to release); the quarantine is made once; and the holds that walk the vectors take nothing after it.
+#[test]
+fn a_destruction_in_its_holds_is_the_workers_and_takes_unmaps_only_once_quarantined() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
+        .unwrap();
+    let iova = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
+    let u = w.store.unmap_begin(d, iova, 1).unwrap();
+    assert!(w.store.destroy_begin(&mut w.sim, d, false));
+    assert!(
+        w.store.next_detaching().is_none(),
+        "the worker is offered nothing before the quarantine"
+    );
+    let step = w.store.unmap_step(w.mem, &mut w.sim, u);
+    assert!(
+        !matches!(step, UnmapStep::Taken),
+        "an unmap goes on while the destruction is in its holds"
+    );
+    let mut cursor = 0;
+    assert!(
+        !w.store.disable_step(w.mem, &mut w.sim, d, &mut cursor),
+        "no granted vector is left"
+    );
+    let x = w.store.destroy_quarantine(w.mem, &mut w.sim, d).unwrap();
+    assert!(
+        w.store.destroy_quarantine(w.mem, &mut w.sim, d).is_none(),
+        "the quarantine is made once"
+    );
+    let mut again = 0;
+    assert!(!w.store.disable_step(w.mem, &mut w.sim, d, &mut again));
+    assert_eq!(
+        again, 0,
+        "the holds that walk the vectors take nothing after it"
+    );
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+    let mut det = w.store.destroy_complete(w.mem, &x).unwrap().unwrap();
+    while let Some(rel) = det.next_record() {
+        w.settle(rel);
+    }
+    w.finish(det);
+    w.store.destroy_released();
+    // (the slot's mark for the worker is left set by the destruction that was finished by its caller: a destruction of the next domain of the slot, still in its holds, is not offered by it)
+    let d2 = ready(&mut w, 2, job);
+    assert_eq!(
+        d2.raw() & 0xffff_ffff,
+        d.raw() & 0xffff_ffff,
+        "the slot is reused"
+    );
+    // (another domain, in a slot after it, is quarantined, so that something is detaching and the set is looked at)
+    let e = ready(&mut w, 3, job);
+    assert!(w.store.destroy_begin(&mut w.sim, e, false));
+    let xe = w.store.destroy_quarantine(w.mem, &mut w.sim, e).unwrap();
+    assert!(w.store.destroy_begin(&mut w.sim, d2, false));
+    let offered = w
+        .store
+        .next_detaching()
+        .expect("the other domain is offered");
+    assert_eq!(
+        offered.domain(),
+        e,
+        "the mark the slot's earlier domain left offers no destruction that has not quarantined"
+    );
+    assert!(w.store.next_detaching().is_none());
+    let x2 = w.store.destroy_quarantine(w.mem, &mut w.sim, d2).unwrap();
+    assert_eq!(w.store.next_detaching().unwrap().domain(), d2);
+    w.sim.process_commands();
+    for x in [&xe, &x2] {
+        assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+        let det = w.store.destroy_complete(w.mem, x).unwrap().unwrap();
+        w.finish(det);
+    }
+    w.store.destroy_released();
+}
+
+/// A map whose commands were never queued (a full queue) while its domain's destruction has begun: `requeue_map` owes nothing (`Done`). The destruction's own
+/// fence, queued after the map's leaves were written (a map writes them in one hold, and a domain that is not attached takes no map), is a whole-domain invalidation
+/// (`iotinval.gvma` of the domain's GSCID): it covers the leaves, whether the quarantine is queued before or after the map's retry.
+#[test]
+fn a_map_not_queued_when_its_domain_is_destroyed_is_covered_by_the_destruction_fence() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
+        .unwrap();
+    let (queued, mut m) = fill_queue(&mut w, d, v.id);
+    assert!(w.store.destroy_begin(&mut w.sim, d, true));
+    assert_eq!(
+        w.store.requeue_map(w.mem, &mut w.sim, d, &mut m),
+        Fence::Done,
+        "the destruction's fence is the map's"
+    );
+    // (the queue drains, then the destruction queues its whole-domain invalidation, and its fence completes)
+    w.sim.process_commands();
+    let x = w.store.destroy_quarantine(w.mem, &mut w.sim, d).unwrap();
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+    for q in &queued {
+        assert_eq!(w.store.poll(&mut w.sim, q.ticket), Fence::Done);
+    }
+}
+
 #[test]
 fn a_full_queue_is_queued_again_not_failed() {
     let mem = IoMem::new();

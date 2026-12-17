@@ -31,6 +31,21 @@ impl Harts for H {
     }
 }
 
+/// A memory that holds nothing: the leaks of routes read no file.
+struct M;
+impl iommucore::PhysMem64 for M {
+    fn read(&self, _: u64) -> u64 {
+        0
+    }
+    fn write(&self, _: u64, _: u64) {}
+    fn fetch_or(&self, _: u64, _: u64) -> u64 {
+        0
+    }
+    fn fetch_and(&self, _: u64, _: u64) -> u64 {
+        0
+    }
+}
+
 /// The visits of both tables so far.
 fn visits() -> u64 {
     kcore::iovec::steps() + kcore::msiid::steps()
@@ -184,19 +199,6 @@ fn a_sliced_walk_survives_its_cursor_route_leaving_and_is_bounded() {
     }
     // (leaks, the same walk)
     let mut c = kcore::iovec::DomainCursor::default();
-    struct M;
-    impl iommucore::PhysMem64 for M {
-        fn read(&self, _: u64) -> u64 {
-            0
-        }
-        fn write(&self, _: u64, _: u64) {}
-        fn fetch_or(&self, _: u64, _: u64) -> u64 {
-            0
-        }
-        fn fetch_and(&self, _: u64, _: u64) -> u64 {
-            0
-        }
-    }
     let mut steps = 0;
     while vecs.domain_leaked_step(&M, e, &mut c) {
         steps += 1;
@@ -307,13 +309,139 @@ fn a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits() {
     ids.audit().unwrap();
 }
 
+/// The route a sliced walk of the ending stopped at leaks (a walk of the leaks, a hold, took it off the domain's list, its domain still named): the next hold of the
+/// ending starts again at the head, and ends the routes after it (a cursor on a leaked route would read its cleared link, and end the walk with them granting).
+fn a_sliced_walk_survives_its_cursor_route_leaking() {
+    let (mut ids, mut vecs) = table(8, 255);
+    let mut h = H { harts: 8 };
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let mine: Vec<_> = (0..200u16)
+        .map(|k| {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap()
+        })
+        .collect();
+    let mut c = kcore::iovec::DomainCursor::default();
+    assert!(vecs.domain_gone_step(&mut ids, &mut h, d, &mut c));
+    // (the list is last grant first: the 64 last are ended; the next hold of the leaks leaks the 64 before them, the cursor's route among them)
+    let mut l = kcore::iovec::DomainCursor::default();
+    assert!(vecs.domain_leaked_step(&M, d, &mut l));
+    assert_eq!(vecs.state(mine[135]), Some(RState::Leaked));
+    assert_eq!(vecs.state(mine[71]), Some(RState::Granting));
+    while vecs.domain_gone_step(&mut ids, &mut h, d, &mut c) {}
+    for (k, v) in mine.iter().enumerate().take(72) {
+        assert_eq!(
+            vecs.state(*v),
+            Some(RState::Dead),
+            "route {k}, after the cursor's leaked, ended"
+        );
+    }
+    vecs.audit().unwrap();
+    ids.audit().unwrap();
+}
+
+/// The settle of the moves a hart's evacuation owes (`next_to_settle`) pops the routes the evacuation named, and reads no table: on a table of 1,000 routes and on one
+/// of 100,000 (the same eight granted), the visits are the entries pushed, and an idle call visits none.
+fn the_settle_of_moves_visits_what_was_pushed_not_the_table() {
+    let mut per_size = Vec::new();
+    for routes in [1_000usize, 100_000] {
+        let mut ids = MsiIds::with_routes(4, 2047, routes).unwrap();
+        let mut vecs = Vectors::new(routes).unwrap();
+        let mut h = H { harts: 4 };
+        let d = DomainId::from_raw(1 << 32 | 1);
+        // (eight routes are granted, all placed on hart 0, the calling one: the rest of the table is free)
+        for k in 0..8u16 {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap();
+        }
+        let before = visits();
+        assert_eq!(vecs.next_to_settle(&ids), None);
+        assert_eq!(
+            visits() - before,
+            0,
+            "an idle settle visits nothing ({routes} routes)"
+        );
+        // hart 0 goes offline: every route on it is moved or placed again, and named to the settle
+        let mut named = 0;
+        ids.evacuate(
+            0,
+            |g| g != 0,
+            |c| {
+                vecs.note_evacuated(&c);
+                named += 1;
+            },
+        )
+        .unwrap();
+        let before = visits();
+        // (the routes are Granting, not Live: each entry is popped and dropped)
+        assert_eq!(vecs.next_to_settle(&ids), None);
+        let popped = visits() - before;
+        assert!(popped <= named, "{popped} visits for {named} changes");
+        let before = visits();
+        assert_eq!(vecs.next_to_settle(&ids), None);
+        assert_eq!(visits() - before, 0, "the stack is empty after it");
+        vecs.audit().unwrap();
+        per_size.push((named, popped));
+    }
+    assert!(
+        per_size[0].0 > 0 && per_size[0].0 == per_size[0].1,
+        "each change is named and popped once: {per_size:?}"
+    );
+    assert_eq!(
+        per_size[0], per_size[1],
+        "the same work on a table of 100x the routes"
+    );
+}
+
+/// A route that is freed while it is on the settle stack keeps its place on it: the routes pushed before it are still found (the stack's links run through it).
+fn a_freed_route_keeps_its_place_on_the_settle_stack() {
+    let (mut ids, mut vecs) = table(4, 255);
+    let mut h = H { harts: 4 };
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let v: Vec<_> = (0..3u16)
+        .map(|k| {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap()
+        })
+        .collect();
+    // (an evacuation names all three: the stack is the last first)
+    let at = Place { hart: 0, id: 2 };
+    for x in &v {
+        vecs.note_evacuated(&kcore::msiid::Evacuated::Cancelled {
+            route: Route::Vector(x.n),
+            at,
+        });
+    }
+    // (the middle one is cancelled, its identities opened, retired, and the route given back, before any settle)
+    let mid = v[1];
+    vecs.grant_cancel(&mut ids, &mut h, mid);
+    for (p, s) in ids.places_of(Route::Vector(mid.n)).collect::<Vec<_>>() {
+        if matches!(s, Slot::Opening { .. }) {
+            ids.opened(p).unwrap();
+        }
+    }
+    for (p, _) in ids.places_of(Route::Vector(mid.n)).collect::<Vec<_>>() {
+        ids.retired(p).unwrap();
+        vecs.retired(&ids, mid.n);
+    }
+    assert!(vecs.take_spent_term().is_some());
+    vecs.credited();
+    assert_eq!(vecs.state(mid), None, "the route is free");
+    vecs.audit().unwrap();
+    assert_eq!(vecs.next_to_settle(&ids), None);
+    vecs.audit().unwrap();
+}
+
 /// The counters are the process's (a static, as `kcore::fmap::visits`'s is), so the three checks run one after the other in one test, not in the test harness's
 /// parallel threads.
 #[test]
 fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
     a_scan_of_the_table_is_counted();
     a_sliced_walk_survives_its_cursor_route_leaving_and_is_bounded();
+    a_sliced_walk_survives_its_cursor_route_leaking();
     a_domains_teardown_visits_its_own_routes_whatever_the_table();
     an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
     a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();
+    the_settle_of_moves_visits_what_was_pushed_not_the_table();
+    a_freed_route_keeps_its_place_on_the_settle_stack();
 }

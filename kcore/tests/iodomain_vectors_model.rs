@@ -534,20 +534,24 @@ impl<'m> M<'m> {
             .map(|g| g != f && !self.harts.offline[usize::from(g)])
             .collect();
         let asked = &mut self.harts.asked;
+        let vecs = &mut self.vecs;
         let ok = self.ids.evacuate(
             f,
             |g| usable[usize::from(g)],
-            |c| match c {
-                kcore::msiid::Evacuated::Cancelled { at, .. } => {
-                    asked.insert(at.hart);
-                }
-                kcore::msiid::Evacuated::Moved { from, to, .. } => {
-                    asked.insert(from.hart);
-                    asked.insert(to.hart);
-                }
-                kcore::msiid::Evacuated::Replaced { from, to, .. } => {
-                    asked.insert(from.hart);
-                    asked.insert(to.hart);
+            |c| {
+                vecs.note_evacuated(&c);
+                match c {
+                    kcore::msiid::Evacuated::Cancelled { at, .. } => {
+                        asked.insert(at.hart);
+                    }
+                    kcore::msiid::Evacuated::Moved { from, to, .. } => {
+                        asked.insert(from.hart);
+                        asked.insert(to.hart);
+                    }
+                    kcore::msiid::Evacuated::Replaced { from, to, .. } => {
+                        asked.insert(from.hart);
+                        asked.insert(to.hart);
+                    }
                 }
             },
         );

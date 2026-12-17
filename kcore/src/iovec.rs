@@ -117,6 +117,10 @@ struct VecRoute {
     dprev: u32,
     snext: u32,
     sprev: u32,
+    /// The route is on the settle stack (a move may be owed) and the next one on it. Not touched by a grant or a free: an entry the stack holds for a route that is
+    /// free or no longer stale is dropped when it is popped.
+    queued: bool,
+    qnext: u32,
 }
 
 /// The routes of one domain (IOL5): the head of their list and how many (every state but free and leaked), and, once the domain's destruction is over
@@ -212,6 +216,8 @@ const FREE: VecRoute = VecRoute {
     dprev: NONE,
     snext: NONE,
     sprev: NONE,
+    queued: false,
+    qnext: NONE,
 };
 
 /// A step that cannot go on: try again later (`Busy`: another move is in flight; `NotReady`: an identity is not open yet).
@@ -797,6 +803,9 @@ pub struct Vectors {
     rev_tail: u32,
     /// The spent routes, a stack through `snext`.
     spent_head: u32,
+    /// The routes that may owe a move (the settle stack, through `qnext`; one entry a route): what a hart's evacuation, a fence that named a moved-away identity and
+    /// a given-up move push. `next_to_settle` pops it, so a settle never reads the table.
+    settle_head: u32,
     /// The routes in each state (`state_ix`): the counts the gauges read.
     in_state: [u64; STATES],
     /// The routes of each domain that has any (`DomRoutes`): the pool of entries, the first of the free ones, and the hash table that finds an entry by its domain's id.
@@ -930,6 +939,7 @@ impl Vectors {
             rev_head: NONE,
             rev_tail: NONE,
             spent_head: NONE,
+            settle_head: NONE,
             in_state,
             doms,
             dom_free: if n == 0 { NONE } else { 0 },
@@ -1230,6 +1240,23 @@ impl Vectors {
                 seen.len(),
                 free.len(),
                 self.free_tail
+            ));
+        }
+        // the settle stack: one entry a queued route, and every queued route on it
+        let mut seen = BTreeSet::new();
+        let mut cur = self.settle_head;
+        while cur != NONE {
+            let r = &self.routes[cur as usize];
+            if !seen.insert(cur) || !r.queued {
+                return Err(format!("settle stack: route {cur} twice or not queued"));
+            }
+            cur = r.qnext;
+        }
+        let flagged = self.routes.iter().filter(|r| r.queued).count();
+        if flagged != seen.len() {
+            return Err(format!(
+                "settle stack {} routes, {flagged} flagged",
+                seen.len()
             ));
         }
         // the spent stack
@@ -1560,6 +1587,7 @@ impl Vectors {
         self.set_state(usize::try_from(v.n).unwrap_or(usize::MAX), RState::Live);
         if current(ids, v.n).is_some_and(|(p, ready)| !ready || Some(p) != named) {
             self.resettle = true;
+            self.queue_settle(v.n);
         }
         // (the identities the route moved away from: no entry names them any more, cached or not: retired by their harts now)
         loop {
@@ -1740,21 +1768,53 @@ impl Vectors {
     /// A move whose identity a hart's evacuation chose (`IoDomains` is not involved yet): a live vector that is not busy and whose
     /// entry does not name its current identity, marked busy for the retarget that follows. One at a time.
     pub fn next_to_settle(&mut self, ids: &MsiIds) -> Option<VectorRef> {
-        let n = (0..self.routes.len()).find(|&k| {
-            let Some(r) = self.routes.get(k) else {
-                return false;
-            };
+        // (each pop ends an entry that a push made: the walk is the entries, never the table; an entry for a route that is not stale any more is dropped, and a route
+        // that is busy will push itself again when its move ends: `fenced`, `unbusy`)
+        while self.settle_head != NONE {
+            step();
+            let n = self.settle_head;
+            let k = usize::try_from(n).ok()?;
+            let r = self.routes.get_mut(k)?;
+            self.settle_head = r.qnext;
+            r.qnext = NONE;
+            r.queued = false;
             if r.state != RState::Live || r.busy {
-                return false;
+                continue;
             }
-            let Ok(nn) = u32::try_from(k) else {
-                return false;
-            };
-            current(ids, nn).is_some_and(|(p, ready)| !ready || Some(p) != r.named)
-        })?;
-        let v = self.by_n(u32::try_from(n).ok()?)?;
-        self.mark_busy(v);
-        Some(v)
+            let named = r.named;
+            if current(ids, n).is_some_and(|(p, ready)| !ready || Some(p) != named) {
+                let v = self.by_n(n)?;
+                self.mark_busy(v);
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Route `n` may owe a move: it is put on the settle stack (once).
+    fn queue_settle(&mut self, n: u32) {
+        let head = self.settle_head;
+        let Some(r) = usize::try_from(n).ok().and_then(|k| self.routes.get_mut(k)) else {
+            return;
+        };
+        if r.queued {
+            return;
+        }
+        r.queued = true;
+        r.qnext = head;
+        self.settle_head = n;
+    }
+
+    /// What a hart's evacuation changed (`MsiIds::evacuate`'s report): the route of a vector may owe a move now. Called for each change, under the same lock as the
+    /// evacuation.
+    pub fn note_evacuated(&mut self, c: &crate::msiid::Evacuated) {
+        use crate::msiid::Evacuated;
+        let (Evacuated::Cancelled { route, .. }
+        | Evacuated::Moved { route, .. }
+        | Evacuated::Replaced { route, .. }) = *c;
+        if let Route::Vector(n) = route {
+            self.queue_settle(n);
+        }
     }
 
     /// A move, the second step, under `OBJ` then `IOMMU`: rewrite the entry's notice target to the route's open identity with one
@@ -1812,6 +1872,8 @@ impl Vectors {
         if let Some(r) = self.at_mut(v) {
             r.busy = false;
             self.words.set_aim(v, None, false);
+            // (the move it gave up is still owed)
+            self.queue_settle(v.n);
         }
     }
 
@@ -2025,6 +2087,9 @@ impl Vectors {
         let r = self.routes.get_mut(k)?;
         *r = VecRoute {
             gen: r.gen.wrapping_add(1),
+            // (a route on the settle stack stays on it: the entry is dropped when popped)
+            queued: r.queued,
+            qnext: r.qnext,
             ..FREE
         };
         if let Some(c) = self.in_state.get_mut(state_ix(RState::Spent)) {

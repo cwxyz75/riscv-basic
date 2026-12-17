@@ -2855,6 +2855,8 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             return Fence::Waiting;
         }
         self.with(d, m, |dom, cx, m| {
+            // (a domain that is being destroyed owes this map nothing, even before its quarantine is queued: the map's leaves were written in an earlier hold, and the
+            // destruction's invalidation, a whole-domain one queued after them, is the fence that covers them: `a_map_not_queued_when_its_domain_is_destroyed_…`)
             if dom.state != State::Attached {
                 return Fence::Done;
             }
