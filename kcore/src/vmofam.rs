@@ -720,7 +720,7 @@ impl Families {
         self.fams.iter_mut().flatten().find_map(|f| f.take_need())
     }
 
-    /// Let every empty family go (its tag is never valid again).
+    /// Let every empty family go (its tag names no family until its slot's generation wraps round, VID2).
     #[allow(clippy::indexing_slicing)] // INVARIANT: i < fams.len()
     fn sweep(&mut self) {
         for i in 0..self.fams.len() {

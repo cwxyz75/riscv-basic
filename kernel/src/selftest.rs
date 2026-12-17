@@ -224,6 +224,59 @@ fn a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone() -> Outcome {
     })
 }
 
+/// VID2: a session holding a **dead** family's cell open (a fence sleeper's pin, `fam_pinned`, after the family went) does not take it for the later family that
+/// has its tag when it opens that family's VMO: `fam` and `family_of` ignore the "same family" shortcut for a dead cell.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag() -> Outcome {
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        for _ in 0..16 {
+            let a = family_vmo(&mut m)?;
+            let Some(pin) = crate::vmofam::FamPin::of(a) else {
+                return Err(String::from("no pin on a live family"));
+            };
+            let f = m.fam(a);
+            f.vmos
+                .release(f.mm, f.jobs, a.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end(); // (the family goes; the pin keeps its cell)
+            crate::vmofam::bring_tag_round(u32::try_from(a.id >> 32).unwrap_or(0));
+            let b = family_vmo(&mut m)?;
+            if b.id >> 32 != a.id >> 32 {
+                let f = m.fam(b);
+                f.vmos
+                    .release(f.mm, f.jobs, b.id)
+                    .map_err(|e| format!("release: {e:?}"))?;
+                m.end();
+                drop(pin);
+                continue;
+            }
+            let _ = m.fam_pinned(&pin); // (the dead cell of A is open)
+            ensure_eq(
+                m.fam(b).vmos.pages(b.id),
+                Some(2),
+                "fam of the later ref, from a section on the dead cell",
+            )?;
+            let _ = m.fam_pinned(&pin);
+            ensure_eq(
+                m.family_of(b).vmos.pages(b.id),
+                Some(2),
+                "family_of by the tag, from a section on the dead cell",
+            )?;
+            m.end();
+            drop(pin);
+            let f = m.fam(b);
+            f.vmos
+                .release(f.mm, f.jobs, b.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            return Ok(());
+        }
+        Err(String::from("the tag did not come round in 16 tries"))
+    })
+}
+
 const PAGE: u64 = 4096;
 const MIB2: u64 = 2 * 1024 * 1024;
 
@@ -1438,5 +1491,9 @@ pub const TESTS: &[Test] = &[
     (
         "a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone",
         a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone,
+    ),
+    (
+        "a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag",
+        a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag,
     ),
 ];

@@ -3,7 +3,7 @@
 //! of the table of 26/6 bits (64 generations, so a tag comes round in 64 families) over `kcore::vmofam::Families`, whose tags are the kernel's `FamSlots`.
 //!
 //! Two things make them right, and each test pins the one that applies:
-//! * the work the tag stands for **keeps the family from going** (a walk's fence, a copy walk's count, a logged copy), so the tag is not given again
+//! * the work the tag stands for **keeps the family from going** (a copy walk's count, a logged copy, a DMA build's pages, a fence sleeper's list; not a snapshot walk's fence), so the tag is not given again
 //!   while it is owed (`..._is_not_given_again_while_...`);
 //! * the work that is done by ref or by thread compares what it finds (the uid of a VMO; a thread's id, which is never reused) and so does nothing to a
 //!   later family that has the tag (`..._leaves_the_later_family_alone`).
@@ -97,11 +97,11 @@ fn until_tag(acc: &mut dyn MemAccess<FakeMem>, want: u64) -> VmoRef {
     panic!("the tag {want:#x} did not come round in 200 families");
 }
 
-/// A SNAPSHOT walk is under way (the fence up on both VMOs): the family is **not given the tag again** while it is, whatever is made and ended around it, and the walk's end
-/// (opened by the tag) takes the fence down. The source and the child are released first (the child's last holder: the walk holds no reference): the fence is a VMO's
-/// state, and a VMO with a walk under way is not released while it is, so here the source is released and the child, which the walk's fence holds, stays.
+/// A SNAPSHOT walk is under way (the fence up on both VMOs) and its source is released (the walk holds no reference on it): the family stays while the child
+/// lives (a live VMO keeps it, as it would without any walk), so its tag is not given again around it, and the walk's end (opened by the tag) takes the fence down.
+/// The walk itself holds the family by nothing: if the child went too, the end would be a stale one, which `a_stale_snapshot_end_leaves_the_later_family_alone` pins.
 #[test]
-fn a_snapshot_walks_family_tag_is_not_given_again_while_the_walk_lives() {
+fn a_snapshot_walks_end_by_the_tag_finds_the_family_its_child_keeps() {
     let (mut mm, mut jobs) = (mm(), Jobs::new());
     let mut fams = Families::with_index_bits(MAX_INDEX_BITS);
     let mut acc = fams.access(&mut mm, &mut jobs);
@@ -132,8 +132,8 @@ fn a_snapshot_walks_family_tag_is_not_given_again_while_the_walk_lives() {
     acc.end();
 }
 
-/// A walk's end that comes after its family went and the tag came round (a stale end: not reachable while the fence keeps the family, so it is the
-/// worst the table could do) finds the later family by the tag and leaves it alone: `snapshot_unfence` compares the uid of each ref, and the later family's VMOs
+/// A walk's end that comes after its family went and the tag came round (a stale end: the walk holds no reference, so the source and the child may
+/// both be released while it is under way) finds the later family by the tag and leaves it alone: `snapshot_unfence` compares the uid of each ref, and the later family's VMOs
 /// have the same ids and other uids. The later family has a walk of its own under way, and its fence stays up.
 #[test]
 fn a_stale_snapshot_end_leaves_the_later_family_alone() {

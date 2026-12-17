@@ -166,7 +166,7 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 /// `true` (a copy's only): not done, call again in a section of its own (`Vmos::copy_sync_end`, KW1).
 pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
     // (a snapshot's and a copy's end is family-level work, and the walk holds no reference on its node: it may have been released meanwhile. The family is
-    // found by its tag, which no other family has: `MemAccess::family_of`; a stale `fam` would open the void and leave the mark up for good)
+    // found by its tag, which no other live family has while the walk is owed (and a later one's uids differ): `MemAccess::family_of`; a stale `fam` would open the void and leave the mark up for good)
     let f = match w.end {
         WalkEnd::Snapshot { .. } | WalkEnd::Copy => mem.family_of(w.vmo()),
         _ => mem.fam(w.vmo()),

@@ -1143,7 +1143,12 @@ impl MemAccess<DirectMap> for Session {
             } else {
                 o.cell != CellPtr::NONE
                     // SAFETY: the open section's cell is alive (see `end`).
-                    && unsafe { o.cell.cell() }.tag() == Vmos::tag_of(id)
+                    && {
+                        // SAFETY: the open section's cell is alive (see `end`).
+                        let c = unsafe { o.cell.cell() };
+                        // (VID2: a dead cell's tag may name a later family now, so a section held open on a dead cell is not that family's)
+                        c.tag() == Vmos::tag_of(id) && !c.hdr.is_dead()
+                    }
             }
         });
         if !same {
@@ -1172,7 +1177,12 @@ impl MemAccess<DirectMap> for Session {
         let same = self.open.as_ref().is_some_and(|o| {
             o.cell != CellPtr::NONE
                 // SAFETY: the open section's cell is alive (see `end`).
-                && unsafe { o.cell.cell() }.tag() == Vmos::tag_of(r.id)
+                && {
+                    // SAFETY: the open section's cell is alive (see `end`).
+                    let c = unsafe { o.cell.cell() };
+                    // (VID2: as in `fam_keyed`, a dead cell's tag may name a later family)
+                    c.tag() == Vmos::tag_of(r.id) && !c.hdr.is_dead()
+                }
         });
         if !same {
             self.end();

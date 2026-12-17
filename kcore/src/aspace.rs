@@ -1365,7 +1365,7 @@ pub(crate) static HOST_UIDS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 /// All memory objects, by id.
 #[derive(Default)]
 pub struct Vmos {
-    /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is never valid again. A slab, not a `BTreeMap`,
+    /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is not valid again until its generation wraps (a store of every VMO: 2^32 reuses of one slot; a family's: VID2), and no holder takes it for another VMO (the uid). A slab, not a `BTreeMap`,
     /// because creating a VMO must be able to report that it has no memory (KT9): `reserve_one` makes the room, and `create` then cannot fail.
     slots: SlotTable,
     /// The first free slot (index + 1, 0 for none); each free slot names the next (`VmoSlot::free_next`). Threaded through the slots, not a `Vec` of
@@ -1962,7 +1962,9 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slots.len() <= FAMILY_MAX_VMOS in a family; n is 1 or 2
     pub fn reserve_n(&mut self, n: usize) -> Result<(), abi::status::Status> {
         // (a family's ids have 24 bits for the slot: a family that would need a slot past them is refused, unless a free slot is there)
-        if self.is_family() && self.free_head == 0 && self.slots.len() + n > FAMILY_MAX_VMOS {
+        // (the free slots count: `place` takes one before it grows the table, so a table at the bound with one free slot still has no room for two)
+        let free = usize::from(self.free_head != 0);
+        if self.is_family() && self.slots.len() + n > FAMILY_MAX_VMOS + free {
             return Err(abi::status::Status::NoMemory);
         }
         self.slots.try_reserve(n)
@@ -6772,8 +6774,8 @@ impl Vmos {
 
     /// The pages of VMO `id`'s own index that have a frame in `first .. end`, from at most `max_leaves` leaves, and the page to go on from (`end` when the range
     /// is done): one slice of a count a caller makes with the locks let go between slices (T208, `process_map_info`'s committed pages; KW1). The VMO's own
-    /// pages, as the VMO topic's `committed_pages` counts them: a page a child sees through an ancestor is the ancestor's. `None`: the VMO is gone (its id is
-    /// never valid again: CNT1), so a count that began while it was mapped ends with what it had.
+    /// pages, as the VMO topic's `committed_pages` counts them: a page a child sees through an ancestor is the ancestor's. `None`: the VMO is gone (its id names no
+    /// VMO of this uid again: CNT1, VID2), so a count that began while it was mapped ends with what it had.
     pub fn committed_slice(
         &self,
         id: u64,
