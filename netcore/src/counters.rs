@@ -79,4 +79,8 @@ counters!(
     tcp_sndbuf_grown,
     tcp_tw_overflow,
     tcp_no_memory,
+    // net-limits 4: the neighbour table and the frame queues
+    arp_table_full,
+    arp_no_memory,
+    frame_budget_drops,
 );

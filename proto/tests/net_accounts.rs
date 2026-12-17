@@ -58,6 +58,11 @@ fn the_budget_is_linuxs_figures_from_ram_and_the_job() {
     assert_eq!((b.ehash, b.max_orphans, b.max_tw), (2048, 1024, 1024));
     // a job with less room than that bounds the pool
     assert_eq!(Budget::compute(ram, 5 << 20).pool, 5 << 20);
+    assert_eq!(
+        Budget::compute(ram, 5 << 20).frames,
+        (5 << 20) / 8,
+        "frames: an eighth of the pool (NLIM4)"
+    );
     // the room of a job is three quarters of its pages
     assert_eq!(Budget::room_of_pages(1024), 3 * 1024 * 1024);
     assert_eq!(Budget::room_of_pages(u64::MAX), u64::MAX);

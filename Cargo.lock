@@ -701,6 +701,7 @@ dependencies = [
  "abi",
  "console",
  "names",
+ "netcore",
  "svc",
 ]
 

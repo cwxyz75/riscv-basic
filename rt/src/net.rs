@@ -25,8 +25,18 @@ const UNAVAILABLE: i32 = -109;
 /// The shortest half of a wait (ticks) worth a retry; a deadline closer than twice this is waited for once.
 const MIN_HALF: u64 = 50;
 
-/// The largest reply of the stack's service channel.
-const REPLY_MAX: usize = 4096;
+/// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
+/// be more than 341 pairs, which `const _` below holds to).
+const REPLY_MAX: usize = 4 + 16 * pn::limits::ARP_MAX;
+const _: () = assert!(REPLY_MAX >= 4 + 16 * pn::limits::ARP_MAX && REPLY_MAX >= 4 + 12 * 341);
+
+/// A zeroed buffer for a reply, or `None` when the heap cannot give 16 KiB (the call then fails with the system's `NoMemory`, it does not abort).
+fn reply_buffer() -> Option<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(REPLY_MAX).ok()?;
+    v.resize(REPLY_MAX, 0);
+    Some(v)
+}
 
 /// How many requests with replies that may still come (given up, or sent twice) are remembered, to drop those replies.
 const LATE: usize = 16;
@@ -163,7 +173,12 @@ impl Net {
         } else {
             deadline
         };
-        let mut rep = alloc::vec![0u8; REPLY_MAX];
+        let Some(mut rep) = reply_buffer() else {
+            for &h in send {
+                sys::handle_close(h);
+            }
+            return Err(NetError::Sys(Status::NoMemory.code()));
+        };
         let mut got = rpc::call(self.ch, &req, send, &mut rep, &mut [], first);
         let mut twice = false;
         // (not sent: the call gives up at the middle of its wait; a wait with no send does not exist)
@@ -235,7 +250,10 @@ impl Net {
                 continue;
             }
             let expired = sys::clock_get() >> 10 > entry >> 32;
-            let mut buf = alloc::vec![0u8; REPLY_MAX];
+            // (no room for the buffer: the late reply stays in the channel until the next call)
+            let Some(mut buf) = reply_buffer() else {
+                return;
+            };
             loop {
                 let r = sys::channel_read_txid(
                     self.ch,

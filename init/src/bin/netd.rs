@@ -923,6 +923,13 @@ impl Netd {
                 if class != Class::Config {
                     return self.reply(key, txid, pn::status::REFUSED, &[]);
                 }
+                // (the table's rows and the reply are built here: a heap with no room for them is a plain refusal, not an abort)
+                if !svc::Room::room(
+                    &mut rt::service::HeapRoom,
+                    2 * (4 + 24 * pn::limits::ARP_MAX),
+                ) {
+                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                }
                 let t = self.net.arp_table(now_ns());
                 self.reply(key, txid, pn::status::OK, &pn::encode_arp(&t));
             }
@@ -2728,6 +2735,22 @@ pub fn app_main() -> i32 {
         max_orphans: usize::try_from(budget.max_orphans).unwrap_or(usize::MAX),
         max_tw: usize::try_from(budget.max_tw).unwrap_or(usize::MAX),
     });
+    // The frames the core may hold (queued packets, the transmit queue, the loopback queues) are bounded by an eighth of the pool, charged to the
+    // pool now: its arithmetic stays exact, and a datagram storm to neighbours that do not answer cannot grow the stack past its budget.
+    if d.core
+        .accounts()
+        .charge_stream(svc::ROOT, budget.frames)
+        .is_err()
+    {
+        return EXIT_NO_BUDGET;
+    }
+    d.net
+        .set_frame_budget(usize::try_from(budget.frames).unwrap_or(usize::MAX));
+    d.note_pool();
+    rt::println!(
+        "netd: frame budget {} bytes (an eighth of the pool)",
+        budget.frames
+    );
     d.net.set_conn_bytes(CONN_BYTES as usize);
     d.net.set_node_room(Some(heap_room));
     rt::println!(

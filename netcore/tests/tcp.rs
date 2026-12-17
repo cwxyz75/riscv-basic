@@ -144,6 +144,8 @@ impl Net {
                 self.link.send(i, self.now, &f);
             }
             h.absorb();
+            // (NLIM4: the running counts of frames held say what the queues hold, after every round of every test)
+            h.core.check_frame_bytes().unwrap();
         }
         for (to, f) in self.link.due(self.now) {
             let h = if to == 0 { &mut self.a } else { &mut self.b };
@@ -1318,6 +1320,109 @@ fn the_work_of_a_packet_does_not_grow_with_idle_connections() {
     let (few, many) = (visits_of_an_exchange(16), visits_of_an_exchange(256));
     assert!(few > 0, "the exchange visits its connections");
     assert_eq!(many, few, "with 256 idle connections as with 16");
+}
+
+// ---- NLIM4: the work loop looks for room before it takes a connection ----
+
+/// `conns` connections a -> b with 16 KiB written on each of a's, and no room for a frame: what a's passes visit while nothing can be sent,
+/// and what the first pass after room comes back visits. `by_budget`: the room runs out in the frame byte budget, not the transmit queue.
+fn visits_with_no_room(conns: usize, by_budget: bool) -> (u64, u64) {
+    let mut n = Net::clean();
+    let pairs = many_connected(&mut n, conns);
+    // (the neighbour is still known: no ARP is needed for what follows)
+    assert_eq!(n.a.core.arp_len(), 1);
+    let now = n.now;
+    let (ep, _) = n.a.core.open_udp(0, None, false).unwrap();
+    if by_budget {
+        let held = n.a.core.frame_bytes();
+        n.a.core.set_frame_budget(held + 1000); // (less than a frame of room)
+    } else {
+        for i in 0..TX_QUEUE_MAX as u32 {
+            n.a.core.send_udp(ep, IP_B, 9, &[0; 10], i, now).unwrap();
+        }
+        assert_eq!(n.a.core.tx_queue_len(), TX_QUEUE_MAX);
+    }
+    for &(a, _) in &pairs {
+        assert_eq!(n.a.core.tcp_write(a, &[7; 16 * 1024]), 16 * 1024);
+    }
+    let v0 = n.a.core.tcp_visits();
+    n.a.core.poll(now);
+    n.a.core.poll(now);
+    let blocked = n.a.core.tcp_visits() - v0;
+    assert!(
+        n.a.core.next_deadline().is_none_or(|d| d > 0),
+        "with no room the core does not ask for a pass at once (it would spin)"
+    );
+    // room for a few frames
+    if by_budget {
+        let held = n.a.core.frame_bytes();
+        n.a.core.set_frame_budget(held + 8 * 1514);
+    } else {
+        let mut dev = Dev::default();
+        n.a.core.egress_with(&mut dev, now, 8, &mut n.a.gate);
+        assert_eq!(dev.out.len(), 8, "eight frames left the queue");
+    }
+    let v0 = n.a.core.tcp_visits();
+    n.a.core.poll(now);
+    let after = n.a.core.tcp_visits() - v0;
+    n.a.core.check_frame_bytes().unwrap();
+    (blocked, after)
+}
+
+#[test]
+fn a_full_transmit_queue_costs_no_visits() {
+    let mut seen = Vec::new();
+    for (conns, by_budget) in [(100, false), (2000, false), (100, true), (2000, true)] {
+        let (blocked, after) = visits_with_no_room(conns, by_budget);
+        assert_eq!(
+            blocked, 0,
+            "{conns} connections, budget {by_budget}: a pass with no room visited some"
+        );
+        // (a new connection's initial window is three segments, RFC 5681: eight frames of room are filled by the first three of them)
+        assert!(
+            (1..=3).contains(&after),
+            "{conns} connections, budget {by_budget}: the pass after room came back visited {after} (the ones that fill it, in order)"
+        );
+        seen.push(after);
+    }
+    assert_eq!(
+        seen[0], seen[1],
+        "2,000 queued connections cost what 100 do"
+    );
+    assert_eq!(seen[2], seen[3], "(and under the budget)");
+}
+
+#[test]
+fn the_room_looked_for_is_what_an_unresolved_neighbour_would_cost() {
+    // the neighbour has been forgotten (sixty seconds without an answer): a segment is queued for ARP, which costs its packet and the
+    // overhead of its rows, more than a frame. Room for a frame and no more is not room.
+    let mut n = Net::clean();
+    let pairs = many_connected(&mut n, 1);
+    let a = pairs[0].0;
+    let now = n.now + 120_000 * MS;
+    n.a.core.poll(now);
+    assert_eq!(n.a.core.frame_bytes(), 0);
+    n.a.core.set_frame_budget(1514 + 100);
+    assert_eq!(n.a.core.tcp_write(a, &[7; 4096]), 4096);
+    let v0 = n.a.core.tcp_visits();
+    n.a.core.poll(now);
+    assert_eq!(
+        n.a.core.tcp_visits() - v0,
+        0,
+        "no room for a queued packet: no visit"
+    );
+    assert_eq!(
+        n.a.core.counters().frame_budget_drops,
+        0,
+        "and nothing was sent into a drop"
+    );
+    n.a.core.set_frame_budget(10_000);
+    n.a.core.poll(now);
+    assert!(
+        n.a.core.pending_len() > 0,
+        "with room, the segments wait for ARP"
+    );
+    n.a.core.check_frame_bytes().unwrap();
 }
 
 /// The timer index, the orphan set and the work queue against the scans they replace: random application calls on many
