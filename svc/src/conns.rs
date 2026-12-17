@@ -85,6 +85,8 @@ struct Conn<C> {
     ids: IdTable,
     /// The cookies of the connection's `Connect` and `Accept` requests (OD207).
     cookies: CookieTable,
+    /// The server asked to hear when the held reply is delivered (`watch_unheld`).
+    watch_unheld: bool,
 }
 
 /// The connections of one server, keyed by the number the port binding reports.
@@ -149,6 +151,7 @@ impl<C> ConnTable<C> {
                 held: None,
                 ids: IdTable::new(),
                 cookies: CookieTable::new(),
+                watch_unheld: false,
             },
         );
         Ok(key)
@@ -241,6 +244,30 @@ impl<C> ConnTable<C> {
 
     pub fn account(&self, key: u64) -> Option<AccountId> {
         self.map.get(&key).map(|c| c.account)
+    }
+
+    /// Ask to be told when the reply held for `key` is delivered: `true` if one is held and no ask was made (a flag in the connection, no
+    /// allocation); the delivery then takes the ask back with `take_watch`.
+    pub fn watch_unheld(&mut self, key: u64) -> bool {
+        match self.map.get_mut(&key) {
+            Some(c) if c.held.is_some() && !c.watch_unheld => {
+                c.watch_unheld = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Has the ask been made and not answered (`watch_unheld`)?
+    pub fn watching(&self, key: u64) -> bool {
+        self.map.get(&key).is_some_and(|c| c.watch_unheld)
+    }
+
+    /// Take back the ask made with `watch_unheld`: `true` if there was one.
+    pub fn take_watch(&mut self, key: u64) -> bool {
+        self.map
+            .get_mut(&key)
+            .is_some_and(|c| core::mem::take(&mut c.watch_unheld))
     }
 
     /// Is a reply being held for this connection (so it must not be read again)?

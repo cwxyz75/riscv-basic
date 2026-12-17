@@ -22,6 +22,7 @@ pub mod pipeline;
 pub mod posted;
 pub mod room;
 pub mod waitq;
+pub mod watch;
 
 pub use accounts::{
     AccountId, Accounts, Limits, Subtree, ACCOUNT_BYTES, DEFAULT_LIMITS, MAX_ACCOUNT_DEPTH, ROOT,
@@ -34,6 +35,7 @@ pub use directory::{Directory, Gone, Lookup, View};
 pub use ids::{Begin, IdTable, Standalone};
 pub use posted::PostedSet;
 pub use room::{Always, Budget, Room};
+pub use watch::DeliveryWatch;
 
 /// Why the runtime refused something. Never a client's fault to retry blindly: it is a policy answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

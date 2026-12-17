@@ -41,13 +41,37 @@ const PIECE: usize = 16 * 1024;
 /// The listener's key on the port; a connection's keys are `id << 1` (its socket readable) and `id << 1 | 1` (room to write).
 const KEY_LISTENER: u64 = 0;
 
+/// A file being sent. `Fs` is a bare handle and closes nothing when it is dropped: this closes the file's channel, whichever way the
+/// connection ends (a finished one, a reset, a timeout). A file left open for each connection used up the file server's connections
+/// and the process's handles.
+struct OpenFile(Fs);
+
+impl core::ops::Deref for OpenFile {
+    type Target = Fs;
+    fn deref(&self) -> &Fs {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for OpenFile {
+    fn deref_mut(&mut self) -> &mut Fs {
+        &mut self.0
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        sys::handle_close(self.0.ch);
+    }
+}
+
 enum Phase {
     /// Reading the request head.
     Head,
     /// Sending: `out` holds what remains of the head and the current piece; `file` the source, `off` the next file offset.
     Send {
         out: Vec<u8>,
-        file: Option<Fs>,
+        file: Option<OpenFile>,
         off: u64,
         left: u64,
     },
@@ -75,7 +99,7 @@ fn status_response(status: u16) -> Vec<u8> {
 }
 
 /// Work out the response for a parsed request: the head (and for a file, its handle and size).
-fn respond(www: &mut Fs, method: Method, target: &[u8]) -> (Vec<u8>, Option<(Fs, u64)>) {
+fn respond(www: &mut Fs, method: Method, target: &[u8]) -> (Vec<u8>, Option<(OpenFile, u64)>) {
     let segs = match path_segments(target) {
         Ok(s) => s,
         Err(r) => return (status_response(r.status()), None),
@@ -114,7 +138,7 @@ fn respond(www: &mut Fs, method: Method, target: &[u8]) -> (Vec<u8>, Option<(Fs,
         return (head, None);
     }
     match www.open(&rel, 0, rights::READ) {
-        Ok(f) => (head, Some((f, stat.size))),
+        Ok(f) => (head, Some((OpenFile(f), stat.size))),
         Err(_) => (status_response(500), None),
     }
 }
@@ -361,8 +385,11 @@ impl Server {
     /// `Err(code)`: the stack is gone, or nothing can be accepted and nothing is running to end and make room.
     fn accept_all(&mut self, listener: &Listener, now: u64) -> Result<(), i32> {
         let mut verdict = Verdict::Wait;
+        let mut why = "";
+        let mut status = 0;
         while self.pause.may_accept() {
             if !self.room() {
+                why = "no heap room for one more connection's rows";
                 verdict = self.pause.refused(Refusal::Local, self.conns.len());
                 break;
             }
@@ -398,16 +425,24 @@ impl Server {
                     } else {
                         Refusal::Local
                     };
+                    if who == Refusal::Local {
+                        why = "the stack refused the accept for the account's own limit or a bad request";
+                        status = d;
+                    }
                     verdict = self.pause.refused(who, self.conns.len());
                 }
-                Err(NetError::Sys(_)) => {
+                Err(NetError::Sys(e)) => {
+                    why = "a channel or socket could not be made for the accept (job limit)";
+                    status = e;
                     verdict = self.pause.refused(Refusal::Local, self.conns.len());
                 }
                 Err(_) => break,
             }
         }
         if verdict == Verdict::Fail {
-            // nothing runs that could end and make room, and no notice will come: a refusal now is a failure now
+            // nothing runs that could end and make room, and no notice will come (our handles and heap are given back by nothing but
+            // our own connections ending, and no connection runs): a refusal now is a failure now, and the log says which
+            rt::println!("httpd: refused with no connection running, and nothing can clear it: {why} (status {status})");
             return Err(7);
         }
         // (armed while paused for the stack's refusal too: its notice that memory is back arrives on it; not for our own, which a message

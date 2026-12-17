@@ -315,3 +315,20 @@ fn the_events_are_linuxs() {
     assert_eq!(of(Kind::Duplex, s::WRITE_CLOSED, shut), all | POLLHUP);
     assert_eq!(reported(events(Kind::Udp, 0, l), POLLWRNORM), POLLWRNORM);
 }
+
+/// A listener with no accept posted is readable whatever its channel says (a connection may wait in the stack's queue with nothing to
+/// take it, and Linux's listener is readable while its queue is not empty), and one with an accept posted is readable as its channel is.
+#[test]
+fn a_listener_with_no_accept_posted_is_readable() {
+    use abi::signals as s;
+    let none = Local {
+        pending: true,
+        ..Local::default()
+    };
+    assert_eq!(events(Kind::Listener, 0, none) & POLLIN, POLLIN);
+    assert_eq!(events(Kind::Listener, 0, Local::default()) & POLLIN, 0);
+    assert_eq!(
+        events(Kind::Listener, s::READABLE, Local::default()) & POLLIN,
+        POLLIN
+    );
+}

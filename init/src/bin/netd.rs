@@ -94,7 +94,12 @@ enum Conn {
     /// A TCP stream's endpoint channel (S9): control and notices; the bytes travel on the socket it names.
     Stream(Box<StreamState>),
     /// A TCP listener's endpoint channel: posted accepts arrive here, `Accepted` notices leave. It charged `CONN_BYTES` to `account`.
-    TcpListener { lid: ListenerId, account: AccountId },
+    /// `starved`: the listener is in the stack's queue of those to tell `ROOM` (once at a time).
+    TcpListener {
+        lid: ListenerId,
+        account: AccountId,
+        starved: bool,
+    },
 }
 
 /// What the stack keeps for a stream, in bytes charged to its account when it is made and given back exactly when it goes (NET7, NET13): its
@@ -256,6 +261,24 @@ impl Admission for Gate<'_> {
     }
 }
 
+/// `Box::new` that reports a refused allocation: the value comes back.
+fn try_box<T>(v: T) -> Result<Box<T>, T> {
+    let layout = core::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(v));
+    }
+    // SAFETY: the layout has a non-zero size; on success the block is written once with `v` and handed to `Box::from_raw`, which owns it and
+    // frees it with the same layout (the global allocator's, as `Box::new` uses).
+    unsafe {
+        let p = alloc::alloc::alloc(layout) as *mut T;
+        if p.is_null() {
+            return Err(v);
+        }
+        p.write(v);
+        Ok(Box::from_raw(p))
+    }
+}
+
 /// The core's probe of the heap before a table grows (netd's own `HeapRoom`).
 fn heap_room(size: usize, count: usize) -> bool {
     svc::Room::room_blocks(&mut service::HeapRoom, size, count)
@@ -302,8 +325,8 @@ struct Netd {
     charged: Ledger,
     /// Listeners whose posted accept was refused for want of memory: told (`ROOM`) when it is back.
     starved: Starved,
-    /// A post was refused by the heap since memory last came back (any refund, any connection released).
-    post_heap_refused: bool,
+    /// What the largest refusal waiting for `ROOM` needs of the pool (a connection's buffers, which a record's worth does not show).
+    starved_need: u64,
     /// The memory the stack's streams may use (read once at start), and whether the pool is under pressure.
     budget: Budget,
     pressure: Pressure,
@@ -1186,8 +1209,6 @@ impl Netd {
 
     /// Give back exactly what was charged. An account that nothing holds any more is closed.
     fn refund(&mut self, account: AccountId, bytes: u64) {
-        // (memory came back: a post the heap refused may be tried again)
-        self.post_heap_refused = false;
         self.core.accounts().release_stream(account, bytes);
         // (the account may have been waiting only for this: close it if nothing else holds it)
         let _ = self.core.accounts().close(account);
@@ -1221,10 +1242,13 @@ impl Netd {
                     sys::handle_close(ch);
                     return self.reply(key, txid, status, &[]);
                 }
-                match self
-                    .core
-                    .try_add_conn(ch, account, Conn::Stream(Box::new(st)))
-                {
+                let Ok(boxed) = try_box(st) else {
+                    // (the stream's state is a block of the heap, asked for before anything is charged to stay: a plain refusal)
+                    self.refund(account, CONN_BYTES);
+                    sys::handle_close(ch);
+                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                };
+                match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
                     Ok(k) => {
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
@@ -1268,10 +1292,30 @@ impl Netd {
                     sys::handle_close(ch);
                     return self.reply(key, txid, status, &[]);
                 }
-                match self
-                    .core
-                    .try_add_conn(ch, account, Conn::TcpListener { lid, account })
-                {
+                // (the room for this listener's place in the queue of those to tell `ROOM` is kept now, so that a refusal for want of memory
+                // can be recorded when the heap has none)
+                let kept = self.starved.reserve() && {
+                    let ok = self.core.reserve_delivery_slot();
+                    if !ok {
+                        self.starved.release();
+                    }
+                    ok
+                };
+                if !kept {
+                    self.refund(account, CONN_BYTES);
+                    self.net.tcp_close_listener(lid);
+                    sys::handle_close(ch);
+                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                }
+                match self.core.try_add_conn(
+                    ch,
+                    account,
+                    Conn::TcpListener {
+                        lid,
+                        account,
+                        starved: false,
+                    },
+                ) {
                     Ok(k) => {
                         self.listeners.insert(lid, k);
                         self.reply(
@@ -1282,6 +1326,8 @@ impl Netd {
                         );
                     }
                     Err(e) => {
+                        self.starved.release();
+                        self.core.release_delivery_slot();
                         self.refund(account, CONN_BYTES);
                         self.net.tcp_close_listener(lid);
                         sys::handle_close(ch);
@@ -1438,14 +1484,15 @@ impl Netd {
         let refuse = |d: &mut Netd, status: i32| {
             close_all(&[ch, sock]);
             // (a refusal for want of memory is told again when it is back: the client has no other event to wait for)
-            if status == pn::status::NO_BUFFERS || status == pn::status::NO_MEMORY {
-                d.starved.starve(key);
-                if status == pn::status::NO_MEMORY {
-                    d.post_heap_refused = true;
-                }
-            }
             let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-            d.cookie_notice(key, cookie, n);
+            if status == pn::status::NO_BUFFERS || status == pn::status::NO_MEMORY {
+                if status == pn::status::NO_MEMORY {
+                    d.give_back_a_queued_connection(lid);
+                }
+                d.refusal_then_starve(key, cookie, n);
+            } else {
+                d.cookie_notice(key, cookie, n);
+            }
         };
         if !self.admit_socket(sock) {
             return refuse(self, pn::status::BAD_HANDLE);
@@ -1471,7 +1518,11 @@ impl Netd {
         // accept takes one and its record becomes the stream's own, so a full queue never keeps its own accepts out)
         let mut charged_own = true;
         if let Err(status) = self.charge(account, CONN_BYTES) {
-            if status == pn::status::NO_BUFFERS && self.net.tcp_queued(lid) > 0 {
+            if ledger::queue_prepays(
+                status == pn::status::NO_BUFFERS,
+                status == pn::status::QUOTA,
+                self.net.tcp_queued(lid),
+            ) {
                 charged_own = false;
                 st.prepaid = true;
             } else {
@@ -1479,10 +1530,20 @@ impl Netd {
                 return refuse(self, status);
             }
         }
-        let skey = match self
-            .core
-            .try_add_conn(ch, account, Conn::Stream(Box::new(st)))
-        {
+        // (the stream's state and its row in the table of accepts are asked of the heap before either is made: a refusal, not an abort)
+        let boxed = if svc::tree_ask(&mut service::HeapRoom, 16, self.accepts.len()) {
+            try_box(st).ok()
+        } else {
+            None
+        };
+        let Some(boxed) = boxed else {
+            if charged_own {
+                self.refund(account, CONN_BYTES);
+            }
+            self.forget_socket(sock);
+            return refuse(self, pn::status::NO_MEMORY);
+        };
+        let skey = match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
             Ok(k) => k,
             Err(e) => {
                 if charged_own {
@@ -1494,6 +1555,18 @@ impl Netd {
         };
         if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
             st.key = skey;
+        }
+        // (the room for the row is asked again here, after the stream's own rows were made, which used some: the insert allocates then)
+        if !svc::tree_ask(&mut service::HeapRoom, 16, self.accepts.len()) {
+            // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
+            self.core.close_conn(skey);
+            let n = pn::encode_notice(
+                pn::notice::CONNECT_FAILED,
+                cookie,
+                pn::status::NO_MEMORY as u32,
+            );
+            self.refusal_then_starve(key, cookie, n);
+            return;
         }
         // (the stream is known by its accept's cookie before the post: a connection waiting in the queue is handed over inside it)
         self.accepts.insert(acc, skey);
@@ -1512,12 +1585,12 @@ impl Netd {
                     netcore::AcceptError::NoMemory => pn::status::NO_MEMORY,
                     _ => pn::status::BAD_REQUEST,
                 };
-                if status == pn::status::NO_MEMORY {
-                    self.starved.starve(key);
-                    self.post_heap_refused = true;
-                }
                 let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                self.cookie_notice(key, cookie, n);
+                if status == pn::status::NO_MEMORY {
+                    self.refusal_then_starve(key, cookie, n);
+                } else {
+                    self.cookie_notice(key, cookie, n);
+                }
             }
         }
     }
@@ -1590,10 +1663,12 @@ impl Netd {
     }
 
     /// A listener's endpoint channel closed: its posted accepts go with it.
-    fn listener_closed(&mut self, lid: ListenerId, account: AccountId) {
-        if let Some(&key) = self.listeners.get(&lid) {
-            self.starved.forget(key);
+    fn listener_closed(&mut self, lid: ListenerId, account: AccountId, starved: bool) {
+        // (a listener in the queue of those to tell leaves its entry, and the room of it, until it is popped)
+        if !starved {
+            self.starved.release();
         }
+        self.core.release_delivery_slot();
         // (what the core has admitted for this listener's connections is charged to it while it is known: the events say so)
         self.drain_tcp();
         self.net.tcp_close_listener(lid);
@@ -1673,16 +1748,88 @@ impl Netd {
     /// refused since something last went.
     fn starved_ready(&mut self) -> bool {
         let left = self.core.accounts().stream_left(svc::ROOT);
-        self.starved.ready(left, CONN_BYTES, self.post_heap_refused)
+        // (the heap is asked, not remembered: whatever freed memory, in this process or by a limit that rose, it is room now)
+        !self.starved.is_empty()
+            && self.starved.ready(
+                left,
+                CONN_BYTES.max(self.starved_need),
+                // (what `try_add_conn` asks for the accept's stream, and what its record needs: the refusal this ends)
+                self.core.room_for_conn()
+                    && svc::Room::room(&mut service::HeapRoom, CONN_BYTES as usize),
+            )
+    }
+
+    /// The post was refused for want of memory and the listener's own queued connections may be what holds it: reset the newest, so that the
+    /// memory comes back (its `Released` frees it) and the post made again can succeed. Without this a listener whose queue fills the heap would
+    /// wait for memory that only its own accepts could free.
+    fn give_back_a_queued_connection(&mut self, lid: ListenerId) {
+        self.net.tcp_drop_newest_queued(lid);
+    }
+
+    /// Send the refusal of a post that memory will cure, and have the listener told (`ROOM`) once memory is back. A refusal that is held for a
+    /// client with no room reaches it after any message sent now, so the listener is starved when the hold is delivered (`wake_unheld`), not
+    /// before: a `ROOM` read ahead of the refusal it answers would be ignored and the client would wait for another.
+    fn refusal_then_starve(&mut self, key: u64, cookie: u32, n: Vec<u8>) {
+        self.cookie_notice(key, cookie, n);
+        // (the reply a request produces is kept back until the loop waits: it is written now, so that it is either sent or held, and
+        // the `ROOM` that follows cannot be written ahead of it)
+        self.core.flush();
+        // (`NoRoom`: the heap cannot promise to say when it is delivered, and the listener is starved now: a `ROOM` could then reach a
+        // client with no room ahead of its refusal, which needs the heap empty and the channel full at once)
+        if self.core.notify_unheld(key) != service::Unheld::Watching {
+            self.starve_key(key);
+        }
+    }
+
+    /// Put the listener `key` in the queue of those to be told `ROOM` (once; a flag in its row, and the room was kept when it was made).
+    fn starve_key(&mut self, key: u64) {
+        if let Some(Conn::TcpListener { starved, .. }) = self.core.conn_mut(key) {
+            if !*starved {
+                *starved = true;
+                self.starved.push(key);
+            }
+        }
+    }
+
+    /// The refusals that were held have reached their clients: their listeners wait for memory now.
+    fn wake_unheld(&mut self) {
+        while let Some(key) = self.core.pop_unheld() {
+            // (a listener that ended since is not there to tell)
+            self.starve_key(key);
+        }
     }
 
     /// Tell the listeners waiting for memory that it is back (at most `GRANTS_PER_PASS` a pass; `more` asks for the rest).
     fn wake_starved(&mut self) {
+        self.wake_unheld();
         if !self.starved_ready() {
             return;
         }
-        for key in self.starved.take(GRANTS_PER_PASS) {
-            self.notice(key, pn::notice::ROOM, 0, 0);
+        for _ in 0..GRANTS_PER_PASS {
+            let Some(key) = self.starved.pop() else {
+                break;
+            };
+            if self.starved.is_empty() {
+                self.starved_need = 0;
+            }
+            match self.core.conn_mut(key) {
+                Some(Conn::TcpListener { starved, .. }) => {
+                    *starved = false;
+                    let room = pn::encode_notice(pn::notice::ROOM, 0, 0);
+                    // A reply held for the client reaches it before anything sent now (it waits for room that a notice does not need), so
+                    // while one is held the notice waits for its delivery, which puts the listener back (`wake_unheld`). With none held the
+                    // notice is held itself when the channel is full, and so is not lost to a client that has read the last of the channel.
+                    if self.core.is_held(key) {
+                        if self.core.notify_unheld(key) != service::Unheld::Watching {
+                            let _ = self.core.send_datagram(key, &room);
+                        }
+                    } else {
+                        let _ = self.core.send(key, room, None);
+                    }
+                }
+                // (the listener closed while it waited: its place goes)
+                _ => self.starved.release(),
+            }
         }
     }
 
@@ -1796,7 +1943,8 @@ impl Netd {
                 };
                 // The stream's own record was charged when the accept was posted, so the connection's (charged to the listener at its SYN)
                 // goes back; its buffers are the stream's now (the same account in practice: both are the listener's client's).
-                if !self.charged.accepted(
+                let buffers = self.charged.get(conn).map_or(0, |c| c.buffers);
+                if let Err(why) = self.charged.accepted(
                     self.core.accounts(),
                     &mut self.pressure,
                     conn,
@@ -1809,13 +1957,25 @@ impl Netd {
                             Some(Conn::Stream(st)) => st.cookie,
                             _ => 0,
                         };
-                        let n = pn::encode_notice(
-                            pn::notice::CONNECT_FAILED,
-                            cookie,
-                            pn::status::NO_BUFFERS as u32,
-                        );
-                        self.cookie_notice(lkey, cookie, n);
-                        self.starved.starve(lkey);
+                        // (the pool's: told ROOM when it has room for these buffers, not before. The stream's own account at its limit is a
+                        // refusal that room in the pool does not cure, so the listener is not told ROOM, which would send its client
+                        // round again to abort the next queued connection)
+                        let pool = why == ledger::Refused::Pool;
+                        if pool {
+                            self.starved_need = self.starved_need.max(buffers);
+                        }
+                        let status = if pool {
+                            pn::status::NO_BUFFERS
+                        } else {
+                            pn::status::QUOTA
+                        };
+                        let n =
+                            pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
+                        if pool {
+                            self.refusal_then_starve(lkey, cookie, n);
+                        } else {
+                            self.cookie_notice(lkey, cookie, n);
+                        }
                     }
                     self.net.tcp_abort(conn);
                     return;
@@ -1893,7 +2053,10 @@ impl Netd {
             }
             TcpEvent::AcceptStarved { listener } => {
                 if let Some(&lkey) = self.listeners.get(&listener) {
-                    self.notice(lkey, pn::notice::ACCEPT_STARVED, 0, 0);
+                    // (a datagram, like QUEUED: a hint nothing waits for, never held)
+                    let _ = self
+                        .core
+                        .send_datagram(lkey, &pn::encode_notice(pn::notice::ACCEPT_STARVED, 0, 0));
                 }
             }
             TcpEvent::Admitted {
@@ -1923,7 +2086,6 @@ impl Netd {
                 self.end_drain(conn);
                 self.unpark(conn);
                 self.heap_refused = false;
-                self.post_heap_refused = false;
                 // the connection left the table: if its peer's FIN was delivered but the socket not yet shut down, do it now
                 // (a FIN that arrives with nothing before it ends the connection in one step: the pump never sees it)
                 if let Some(&key) = self.streams.get(&conn) {
@@ -2402,7 +2564,11 @@ impl Service for Netd {
                 self.refund(account, ENDPOINT_BYTES);
             }
             Conn::Stream(st) => self.stream_closed(*st),
-            Conn::TcpListener { lid, account } => self.listener_closed(lid, account),
+            Conn::TcpListener {
+                lid,
+                account,
+                starved,
+            } => self.listener_closed(lid, account, starved),
             _ => {}
         }
     }
@@ -2434,7 +2600,7 @@ impl Service for Netd {
 
     /// Now if there is work, else the first timer; with neither, only an event wakes the stack.
     fn next_deadline(&mut self) -> Option<u64> {
-        if self.more || !self.ready.is_empty() {
+        if self.more || !self.ready.is_empty() || self.core.has_unheld() {
             return Some(sys::clock_get());
         }
         // (the core also says when something of its own waits for a pass)
@@ -2544,7 +2710,7 @@ pub fn app_main() -> i32 {
         held: HeldSocks::new(),
         charged: Ledger::new(),
         starved: Starved::new(),
-        post_heap_refused: false,
+        starved_need: 0,
         budget,
         pressure: budget.pressure(),
         parked: pn::Parked::default(),

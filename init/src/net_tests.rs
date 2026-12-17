@@ -4051,3 +4051,205 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
     f.close();
     r
 }
+
+/// The notices a test skips on a listener's channel: what the stack says about the queue, not about an accept.
+fn queue_notice(m: &[u8]) -> bool {
+    use proto::net::{self as pn, EpEvent};
+    matches!(
+        pn::decode_ep_event(m),
+        Some(EpEvent::Notice {
+            code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
+            ..
+        })
+    )
+}
+
+/// The next message on `ch` that is not a queue notice (it waits for one, with the test's own deadline as the only backstop).
+fn next_answer(ch: u64) -> Result<Vec<u8>, Detail> {
+    use super::request_ids_tests::message as raw_message;
+    loop {
+        let m = raw_message(ch)?;
+        if !queue_notice(&m) {
+            return Ok(m);
+        }
+    }
+}
+
+/// NLIM3: the `ROOM` flow. With the pool full a posted accept is refused NO_BUFFERS and nothing more is said while it is full; when room
+/// comes back the listener is told once (`ROOM`), by an event the waiting client is woken for (no tick, no poll); a post made then is
+/// served and the connection is accepted.
+pub fn net_listener_is_told_when_room_returns() -> Outcome {
+    use proto::net::{self as pn, EpEvent};
+    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let filler = f.connect(b"net")?;
+        // a listener with no accept posted by the library
+        let l = net
+            .listen_stream(8110, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        // the pool is filled with endpoints until a client is refused
+        let mut held = Vec::new();
+        loop {
+            match filler.open_udp(0, 0, t(3000)) {
+                Ok(u) => held.push(u),
+                Err(e) => {
+                    ensure_eq!(e, Stack(pn::status::NO_BUFFERS), "the pool is full");
+                    break;
+                }
+            }
+            ensure!(held.len() <= 6000, "no limit was enforced");
+        }
+        // an accept is refused for want of memory, and the refusal is the answer to its cookie
+        let (c1, s1) = post_accept_by_hand(lch, 51)?;
+        match pn::decode_ep_event(&next_answer(lch)?) {
+            Some(EpEvent::Notice {
+                code: pn::notice::CONNECT_FAILED,
+                cookie: 51,
+                detail,
+            }) => ensure_eq!(
+                detail,
+                pn::status::NO_BUFFERS as u32,
+                "refused for the pool"
+            ),
+            _ => return Err(detail("a refused post is answered CONNECT_FAILED")),
+        }
+        for h in [c1, s1] {
+            sys::handle_close(h);
+        }
+        // while the pool is full nothing is said (no ROOM): the channel stays empty after the refusal was read
+        ensure!(
+            sys::object_signals(lch).a1 as u32 & sig::READABLE == 0,
+            "no ROOM while the pool is full"
+        );
+        // room returns: the clients' endpoints close, and the waiter is woken by the one event
+        held.clear();
+        let w = sys::object_wait(lch, sig::READABLE, t(10_000));
+        ensure_eq!(w.status, 0, "ROOM wakes the waiting listener");
+        match pn::decode_ep_event(&super::request_ids_tests::message(lch)?) {
+            Some(EpEvent::Notice {
+                code: pn::notice::ROOM,
+                ..
+            }) => {}
+            _ => return Err(detail("the wake is the ROOM notice")),
+        }
+        // (told once: nothing else follows)
+        ensure!(
+            sys::object_wait(lch, sig::READABLE, t(300)).status != 0,
+            "told exactly once"
+        );
+        // the post made now is served: a peer's connection is accepted for its cookie
+        let (c2, s2) = post_accept_by_hand(lch, 52)?;
+        let peer = net
+            .begin_connect([10, 0, 2, 15], 8110, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        peer.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
+        match pn::decode_ep_event(&next_answer(lch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 52,
+                ..
+            }) => {}
+            _ => return Err(detail("the post after ROOM is accepted")),
+        }
+        for h in [c2, s2] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// NLIM3: more connections queue than the listener's channel has room for notices (`QUEUED` is a datagram: dropped when the channel is
+/// full, and a full channel is readable already). The channel is given the least capacity a channel may have, and `N` connections are
+/// queued with the least buffers; every one of them is then accepted, in turn, each answer arriving although the channel was full of
+/// notices when its post was made, and the listener is still open at the end.
+pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
+    use proto::net::{self as pn, EpEvent};
+    // (the capacity floor holds on the order of a hundred of these notices: well over it is queued)
+    const N: usize = 300;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8111, N, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        // the channel the notices go to is made as small as it may be: the first capacity the kernel takes, going up from one message
+        let mut cap = rt::abi::limits::MAX_MSG_BYTES as u64;
+        while sys::channel_set_capacity(lch, cap).status != 0 {
+            cap += 256;
+            ensure!(cap <= 212_992, "the channel takes a capacity");
+        }
+        let mut peers = Vec::new();
+        for i in 0..N {
+            let p = net
+                .begin_connect([10, 0, 2, 15], 8111, 0, 4096, 4096, t(10_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
+            peers.push(p);
+        }
+        for (i, p) in peers.iter().enumerate() {
+            p.finish_connect(t(30_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
+        }
+        // every queued connection is accepted: the first by the post the library made when it listened, the others by the posts made now
+        let mut seen = alloc::collections::BTreeSet::new();
+        for k in 0..N as u32 {
+            let cookie = 1000 + k;
+            let hs = if k == 0 {
+                None
+            } else {
+                let (cmine, ctheirs) = channel()?;
+                let pair = ok(sys::socket_create(), "socket_create")?;
+                let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
+                raw_request(
+                    lch,
+                    &pn::encode_accept(cookie, 4096, 4096),
+                    &[ctheirs, stheirs],
+                )?;
+                Some((cmine, smine))
+            };
+            match pn::decode_ep_event(&next_answer(lch)?) {
+                Some(EpEvent::ConnInfo {
+                    code: pn::notice::ACCEPTED,
+                    cookie: got,
+                    ..
+                }) => {
+                    ensure!(
+                        k == 0 || got == cookie,
+                        "the answer is for the post just made"
+                    );
+                    seen.insert(got);
+                }
+                _ => return Err(detail("every post is answered ACCEPTED")),
+            }
+            if let Some((c, s)) = hs {
+                for h in [c, s] {
+                    sys::handle_close(h);
+                }
+            }
+        }
+        ensure_eq!(seen.len(), N, "every queued connection was accepted");
+        ensure!(
+            sys::object_signals(lch).a1 as u32 & sig::PEER_CLOSED == 0,
+            "the listener was not closed by a held answer"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}

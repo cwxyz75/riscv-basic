@@ -1095,7 +1095,11 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 }
             }
         }
-        Some(Ep::Listener(l)) => out = of(Kind::Listener, l.channel(), local),
+        Some(Ep::Listener(l)) => {
+            // (with no accept posted a queued connection says nothing: the listener is readable, and `accept` posts or says why it cannot)
+            local.pending = l.needs_post();
+            out = of(Kind::Listener, l.channel(), local);
+        }
         Some(Ep::Udp(u)) => {
             out = of(Kind::Udp, u.channel(), local);
             // (always writable, so a level needs no signal; an edge after a send found the queue full is the queue's room rising)
