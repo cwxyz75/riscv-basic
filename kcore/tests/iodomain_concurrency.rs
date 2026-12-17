@@ -88,7 +88,7 @@ fn setup() -> Setup {
     let d = ready(&mut w, DID, job);
     let vmo = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 4, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 4, job, w.vmos.host_uids(1))
         .unwrap();
     let iova = map_ok(&mut w, d, vmo, 0, 2, Access::ReadWrite);
     let World {

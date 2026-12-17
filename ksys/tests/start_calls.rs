@@ -65,32 +65,35 @@ fn world() -> W {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let code = vmos.create(&mut jobs, 1);
+    let vr_2348 = vmos.vr(code);
     us.shared
         .procs
         .get(&2)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+        .map_region(&mut vmos, CODE, 1, vr_2348, 0, Perms::RX.user())
         .unwrap();
     let data = vmos.create(&mut jobs, 1);
+    let vr_2596 = vmos.vr(data);
     us.shared
         .procs
         .get(&2)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, CODE + 0x10_000, 1, data, 0, Perms::RW.user())
+        .map_region(&mut vmos, CODE + 0x10_000, 1, vr_2596, 0, Perms::RW.user())
         .unwrap();
     // the caller's page for the record, committed now so that no test's measurements see it
     let recv = vmos.create(&mut jobs, 1);
+    let vr_2925 = vmos.vr(recv);
     us.shared
         .procs
         .get(&1)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, REC, 1, recv, 0, Perms::RW.user())
+        .map_region(&mut vmos, REC, 1, vr_2925, 0, Perms::RW.user())
         .unwrap();
     kcore::usercopy::copy_to_user_in(
         us.shared.procs.get(&1).unwrap().aspace.held_mut(),
@@ -723,15 +726,19 @@ const LIB_BASE: u64 = 0x4_0000_0000;
 const LIB_SPAN: u64 = (0x4_0000 + 1) * 4096;
 
 fn lib_segs(vmos: &mut Vmos, jobs: &mut kcore::job::Jobs) -> Vec<ksys::LibSeg> {
+    let v3 = vmos.create(jobs, 3);
+    let vr3 = vmos.vr(v3);
+    let v1 = vmos.create(jobs, 1);
+    let vr1 = vmos.vr(v1);
     vec![
         ksys::LibSeg {
-            vmo: vmos.create(jobs, 3),
+            vmo: vr3,
             first: 0,
             pages: 3,
             perms: Perms::RX.user(),
         },
         ksys::LibSeg {
-            vmo: vmos.create(jobs, 1),
+            vmo: vr1,
             first: 0x4_0000,
             pages: 1,
             perms: Perms::R.user(),
@@ -979,10 +986,18 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
     let bh = w.channel();
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let squat = w.vmos.create(&mut w.jobs, 1);
+    let vr_squat = w.vmos.vr(squat);
     let aspace = w.us.shared.procs.get(&2).unwrap().aspace.held_mut();
     aspace.reserve_regions(&mut w.jobs, 1).unwrap();
     aspace
-        .map_region(&mut w.vmos, LIB_BASE + 4096, 1, squat, 0, Perms::R.user())
+        .map_region(
+            &mut w.vmos,
+            LIB_BASE + 4096,
+            1,
+            vr_squat,
+            0,
+            Perms::R.user(),
+        )
         .unwrap();
     let before = w.held(JobId::ROOT);
     let mut lib = fake_lib!(w, segs, None);
@@ -1012,13 +1027,14 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
     fn world2() -> W {
         let mut w = world();
         let more = w.vmos.create(&mut w.jobs, 1);
+        let vr_more = w.vmos.vr(more);
         w.us.shared
             .procs
             .get(&1)
             .unwrap()
             .aspace
             .held_mut()
-            .map_region(&mut w.vmos, REC + 4096, 1, more, 0, Perms::RW.user())
+            .map_region(&mut w.vmos, REC + 4096, 1, vr_more, 0, Perms::RW.user())
             .unwrap();
         w
     }

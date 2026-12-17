@@ -32,7 +32,7 @@ use crate::kmem::{DirectMap, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use kcore::aspace::{AddressSpace, PagerNeed, VmoTotals, Vmos};
+use kcore::aspace::{AddressSpace, PagerNeed, VmoRef, VmoTotals, Vmos};
 use kcore::frame::Pfn;
 use kcore::job::{Jobs, JobsAt};
 use kcore::vmofam::{MemAccess, Sec};
@@ -93,12 +93,18 @@ const TABLE_SLOT_BYTES: usize = 16;
 /// backstop, `kcore::vmofam::index_bits_for`).
 const TABLE_CHUNK: usize = 256;
 
+/// The lock and the empty store of a family's cell. A frame of its own (KT13: the store's record and the lock round it are both on the stack here).
+#[inline(never)]
+fn empty_store(tag: u32) -> Lock<Option<Vmos>> {
+    klock::Spin::new(klock::Class::Vmo, tag, None)
+}
+
 impl FamCell {
     fn new(tag: u32) -> FamCell {
         FamCell {
             // (one pin: the creator's)
             hdr: Hdr::new(tag, 1),
-            store: klock::Spin::new(klock::Class::Vmo, tag, None),
+            store: empty_store(tag),
             spins: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             charged: AtomicU64::new(0),
@@ -430,9 +436,10 @@ pub struct FamPin {
 }
 
 impl FamPin {
-    /// Pin the family of VMO `id`; `None` if no family has its tag now (the VMO went with its family).
-    pub fn of(id: u64) -> Option<FamPin> {
-        lookup(id).map(|cell| FamPin {
+    /// Pin the family of VMO `r`; `None` if no family has its tag now (the VMO went with its family). **No uid check**: the pin is of the family, and
+    /// a caller that reads a VMO through it must compare the uid itself (the fence's `join` reads by id, which VID2's reuse of places will have to stamp).
+    pub fn of(r: VmoRef) -> Option<FamPin> {
+        lookup(r.id).map(|cell| FamPin {
             cell,
             _not_send: core::marker::PhantomData,
         })
@@ -1098,8 +1105,22 @@ impl Drop for Session {
     }
 }
 
+/// The next VMO uid (CNT1, OD415): never 0, never reused. A hart takes a block of `kcore::vmofam::UID_BLOCK` from this counter at a time.
+static VMO_UIDS: AtomicU64 = AtomicU64::new(1);
+
+impl Session {
+    /// Does the open section's family hold a VMO `r.id` whose uid is `r.uid` (CNT1)? The void holds none.
+    fn holds(&self, r: VmoRef) -> bool {
+        self.open
+            .as_ref()
+            .and_then(|o| o.guard.as_ref())
+            .is_some_and(|v| v.uid(r.id) == Some(r.uid))
+    }
+}
+
 impl MemAccess<DirectMap> for Session {
-    fn fam_keyed(&mut self, id: u64, key: u64) -> Sec<'_, DirectMap> {
+    fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, DirectMap> {
+        let id = r.id;
         let same = self.open.as_ref().is_some_and(|o| {
             if key != 0 {
                 o.cell.0 as u64 == key
@@ -1121,7 +1142,34 @@ impl MemAccess<DirectMap> for Session {
                 }
             }
         }
+        // (CNT1: the id names this VMO only if the uid is the one it was made with; a slot reused by another VMO, or a VMO gone, answers as the void does.
+        // The same open section is checked too: a call that held the family open across a release and a new VMO in its slot sees the new one's uid)
+        if !self.open.as_ref().is_some_and(|o| o.cell == CellPtr::NONE) && !self.holds(r) {
+            self.end();
+            self.open_cell(CellPtr::NONE, false);
+        }
         self.sec()
+    }
+
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, DirectMap> {
+        // (no uid check: the id is a family's tag, a thread's, or a VMO's being built, `MemAccess::family_of`)
+        let same = self.open.as_ref().is_some_and(|o| {
+            o.cell != CellPtr::NONE
+                // SAFETY: the open section's cell is alive (see `end`).
+                && unsafe { o.cell.cell() }.tag() == Vmos::tag_of(r.id)
+        });
+        if !same {
+            self.end();
+            match lookup(r.id) {
+                Some(c) => self.open_cell(c, true),
+                None => self.open_cell(CellPtr::NONE, false),
+            }
+        }
+        self.sec()
+    }
+
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        crate::percpu::take_uids(&VMO_UIDS, n)
     }
 
     fn fresh(&mut self) -> Result<Sec<'_, DirectMap>, Status> {
@@ -1474,9 +1522,9 @@ pub fn family_spins() -> u64 {
     FAMILY_SPINS.load(Ordering::Relaxed)
 }
 
-/// Waits for the lock of the family of VMO `id` since it was made (`None`: no family has its tag).
-pub fn spins_of(id: u64) -> Option<u64> {
-    let c = lookup(id)?;
+/// Waits for the lock of the family of VMO `r` since it was made (`None`: no family has its tag). A statistic: no uid check.
+pub fn spins_of(r: VmoRef) -> Option<u64> {
+    let c = lookup(r.id)?;
     // SAFETY: pinned by `lookup`.
     let n = unsafe { c.cell() }.spins.load(Ordering::Relaxed);
     unpin(c);
@@ -1518,12 +1566,12 @@ pub fn swap_mark_all_due() {
 #[inline(never)]
 fn write_in_pieces(
     k: &mut Sec<'_, DirectMap>,
-    id: u64,
+    id: VmoRef,
     bytes: &[u8],
 ) -> Result<(), kcore::aspace::VmoError> {
     let mut at = 0u64;
     for piece in bytes.chunks(256 << 10) {
-        k.vmos.write(k.mm, k.jobs, id, at, piece)?;
+        k.vmos.write(k.mm, k.jobs, id.id, at, piece)?;
         at = at.saturating_add(piece.len() as u64);
     }
     Ok(())
@@ -1532,20 +1580,21 @@ fn write_in_pieces(
 /// A new VMO of a family of its own holding `bytes`, charged to `job` whole (the kernel's images and tables it hands to programs). QUOTA: the
 /// job is at a limit; NO_MEMORY: no memory. A frame of its own (KT13).
 #[inline(never)]
-pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<u64, Status> {
+pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, Status> {
     let status = |e: kcore::aspace::VmoError| match e {
         kcore::aspace::VmoError::Quota => Status::Quota,
         _ => Status::NoMemory,
     };
     let mut mem = Session::call();
+    let uid = mem.uids(1)?;
     let mut k = mem.fresh()?;
     k.vmos.reserve_one()?; // (KT9: the slot's room before anything changes)
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
-    let id = k.vmos.create_in(k.jobs, pages, job).map_err(status)?;
+    let id = k.vmos.create_in(k.jobs, pages, job, uid).map_err(status)?;
     // (in pieces of 256 KiB: a write lists the pages it makes, one entry a page, and the boot image of a debug build is over 4096 pages, a run past the
     // stated order (OD227 point 7); the VMO is reachable by nobody yet)
     if let Err(e) = write_in_pieces(&mut k, id, bytes) {
-        let _ = k.vmos.release(k.mm, k.jobs, id);
+        let _ = k.vmos.release(k.mm, k.jobs, id.id);
         return Err(status(e));
     }
     Ok(id)
@@ -1553,8 +1602,8 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<u64, Statu
 
 /// Let a reference on VMO `id` go (an object's, when its last handle went; a VMO made for a call that failed after). A frame of its own (KT13).
 #[inline(never)]
-pub fn release_vmo(id: u64) {
+pub fn release_vmo(id: VmoRef) {
     let mut mem = Session::call();
     let f = mem.fam(id);
-    let _ = f.vmos.release(f.mm, f.jobs, id);
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
 }

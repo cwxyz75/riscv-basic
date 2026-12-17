@@ -206,11 +206,12 @@ impl W {
 
     /// A VMO handle in process 1 for store id `id`.
     fn vmo_handle(&mut self, id: u64, rights: Rights) -> u64 {
+        let vr_id = self.vmos.vr(id);
         let p = self.us.shared.procs.get(&1).unwrap();
         ipc::vmo_object_create_with(
             &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
-            id,
+            vr_id,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -224,8 +225,9 @@ impl W {
             JobId::ROOT,
             (self.pid, Some(self.pobj)),
             key,
+            self.vmos.host_uids(1),
         );
-        (id, self.vmo_handle(id, Rights::PAGER_VMO))
+        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
     }
     /// An anonymous VMO of `pages` committed pages that hold `fill`.
     fn source(&mut self, pages: u64, fill: u8) -> (u64, u64) {
@@ -250,12 +252,13 @@ impl W {
     fn begin(&mut self, tid: u64, vmo: u64, page: u64) -> Result<(), Status> {
         let need = PagerNeed {
             pager: self.pid,
-            vmo,
+            vmo: self.vmos.vr(vmo),
             page,
         };
+        let vr_vmo = need.vmo;
         let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
         let obj = need_object(&mut mem, &need).ok_or(Status::PeerClosed)?;
-        let node = Box::new(WaitNode::new(tid, vmo, page));
+        let node = Box::new(WaitNode::new(tid, vr_vmo, page));
         match pager_wait_begin(&self.env, &mut mem, &node, need, obj) {
             Begin::Linked => {}
             Begin::Present => return Ok(()),
@@ -647,6 +650,7 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
         ..Perms::RW
     };
     // process 1 and 2 map the source and touch it; process 3 does not. Each ran on its own harts.
+    let vr_src = w.vmos.vr(src);
     for (pid, harts) in [(1u64, [1usize, 2]), (2, [3, 4]), (3, [5, 6])] {
         let p = w.us.shared.procs.get(&pid).unwrap();
         for h in harts {
@@ -654,7 +658,7 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
         }
         if pid != 3 {
             let a = p.aspace.held_mut();
-            a.map_region(&mut w.vmos, 0x40_0000, 2, src, 0, user_rw)
+            a.map_region(&mut w.vmos, 0x40_0000, 2, vr_src, 0, user_rw)
                 .unwrap();
             a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, 0x40_0000, Access::Read)
                 .unwrap();
@@ -698,13 +702,14 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         ..Perms::RW
     };
     // process 1 maps the pager's VMO and stores to pages 1 and 2; process 2 maps it and only reads, after (a read of a dirty page maps it writable)
+    let vr_pv = w.vmos.vr(pv);
     for (pid, harts) in [(1u64, [1usize, 2]), (2, [3, 4])] {
         let p = w.us.shared.procs.get(&pid).unwrap();
         for h in harts {
             p.aspace.ran_on().note(h);
         }
         let a = p.aspace.held_mut();
-        a.map_region(&mut w.vmos, 0x50_0000, 4, pv, 0, user_rw)
+        a.map_region(&mut w.vmos, 0x50_0000, 4, vr_pv, 0, user_rw)
             .unwrap();
         for page in 0..4u64 {
             let write = pid == 1 && (page == 1 || page == 2);
@@ -721,9 +726,10 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     }
     // the caller's buffer for the query: a page of its own
     let buf = w.vmos.create(&mut w.jobs, 1);
+    let vr_buf = w.vmos.vr(buf);
     {
         let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
-        a.map_region(&mut w.vmos, 0x40_0000, 1, buf, 0, user_rw)
+        a.map_region(&mut w.vmos, 0x40_0000, 1, vr_buf, 0, user_rw)
             .unwrap();
         a.handle_fault(
             &mut w.mm,
@@ -812,13 +818,18 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     );
     // a shrink to two pages: the thread waiting for page 3 (a pager's page that cannot be supplied now) ends with a status
     let (_, vh2) = w.pager_vmo(6, 4);
-    let id2 = w
-        .vmos
-        .create_pager_in(&mut w.jobs, 4, JobId::ROOT, (w.pid, Some(w.pobj)), 6);
-    w.vmos.set_resizable(id2);
-    w.begin(9, id2, 3).unwrap();
+    let id2 = w.vmos.create_pager_in(
+        &mut w.jobs,
+        4,
+        JobId::ROOT,
+        (w.pid, Some(w.pobj)),
+        6,
+        w.vmos.host_uids(1),
+    );
+    w.vmos.set_resizable(id2.id);
+    w.begin(9, id2.id, 3).unwrap();
     assert_eq!(w.requests().len(), 1);
-    w.vmos.set_size(&mut w.mm, &mut w.jobs, id2, 2).unwrap();
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, id2.id, 2).unwrap();
     let e = pager_shrunk(mem!(w), id2).expect("a pager's VMO");
     end_waits(&mut w.env, &e);
     assert_eq!(w.woken(), vec![9]);
@@ -961,7 +972,8 @@ fn mappers(w: &mut W, vmo: u64, pages: u64, write: bool) {
     };
     for pid in [1u64, 2, 3] {
         let a = w.us.shared.procs.get(&pid).unwrap().aspace.held_mut();
-        a.map_region(&mut w.vmos, 0x40_0000, pages, vmo, 0, user_rw)
+        let vr_34807 = w.vmos.vr(vmo);
+        a.map_region(&mut w.vmos, 0x40_0000, pages, vr_34807, 0, user_rw)
             .unwrap();
         let access = if write { Access::Write } else { Access::Read };
         a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, 0x40_0000, access)
@@ -993,7 +1005,8 @@ fn a_supply_holds_no_space_and_clears_the_sources_mappers_one_at_a_time() {
         user: true,
         ..kcore::pagetable::Perms::R
     };
-    a.map_region(&mut w.vmos, 0x60_0000, 2, src, 0, user_r)
+    let vr_36234 = w.vmos.vr(src);
+    a.map_region(&mut w.vmos, 0x60_0000, 2, vr_36234, 0, user_r)
         .unwrap();
     let r = a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, 0x60_0000, Access::Read);
     assert_eq!(r, Err(FaultError::Fenced));
@@ -1169,13 +1182,13 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     let end = ipc::pager_end(&w.us.shared.reg, w.pobj).unwrap();
     let need = PagerNeed {
         pager: w.pid,
-        vmo,
+        vmo: w.vmos.vr(vmo),
         page: 0,
     };
     {
         // (the control: a section that reached the family and the ledger, left open, makes the close of the kernel's end panic)
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let _ = mem.fam(vmo).vmos.still_needed(need);
+        let _ = mem.fam(need.vmo).vmos.still_needed(need);
         mem.jobs();
         let ksys::UserState { shared, sec, .. } = &mut w.us;
         let ksys::Shared { reg, ktable, .. } = &**shared;
@@ -1206,7 +1219,7 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
             .unwrap();
     // (the same section left open by an earlier step: the destruction ends it before the channel goes)
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-    let _ = mem.fam(vmo).vmos.still_needed(need);
+    let _ = mem.fam(need.vmo).vmos.still_needed(need);
     mem.jobs();
     pager_destroyed(&mut w.env, &mut mem, body);
     drop(mem);

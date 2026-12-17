@@ -953,8 +953,8 @@ impl PortObj {
 pub enum KObj {
     Channel(Channel),
     Event(Event),
-    /// A memory object, by id in the VMO store.
-    Vmo(u64),
+    /// A memory object, by `VmoRef` (the id in the VMO store and the VMO's uid: OD415).
+    Vmo(crate::aspace::VmoRef),
     Process(ProcessObj),
     Thread(ThreadObj),
     /// A thread's fault, offered to a handler (EX2).
@@ -5338,7 +5338,7 @@ pub fn resource_of(reg: &Registry<KObj>, table: &dyn Lookup, h: Handle) -> Resul
 pub fn vmo_object_create_in(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    id: u64,
+    id: crate::aspace::VmoRef,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     vmo_object_create_with(reg, table, id, Rights::VMO, q)
@@ -5351,7 +5351,7 @@ pub fn vmo_object_create_in(
 pub fn vmo_object_make(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    id: u64,
+    id: crate::aspace::VmoRef,
     q: &mut Quota,
 ) -> Result<ObjId, Status> {
     create_room(reg, table, 1)?;
@@ -5374,7 +5374,7 @@ pub fn object_publish(
 pub fn vmo_object_create_with(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    id: u64,
+    id: crate::aspace::VmoRef,
     rights: Rights,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
@@ -6576,7 +6576,7 @@ pub fn vmo_of(
     table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Vmo>>,
-) -> Result<u64, Status> {
+) -> Result<crate::aspace::VmoRef, Status> {
     resolve_map(
         reg,
         table,
@@ -7074,7 +7074,7 @@ pub fn port_create(reg: &mut Kobjs, table: &mut HandleTable) -> Result<Handle, S
 pub fn vmo_object_create(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    id: u64,
+    id: crate::aspace::VmoRef,
 ) -> Result<Handle, Status> {
     vmo_object_create_in(reg, table, id, &mut Quota::uncharged(&mut Jobs::new()))
 }

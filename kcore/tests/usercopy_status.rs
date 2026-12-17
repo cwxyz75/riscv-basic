@@ -20,7 +20,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
         FaultError::MapFailed(MapError::AlreadyMapped),
         FaultError::NeedPager(PagerNeed {
             pager: 1,
-            vmo: 2,
+            vmo: kcore::aspace::VmoRef { id: 2, uid: 2 },
             page: 3,
         }),
         FaultError::Uncommitted,

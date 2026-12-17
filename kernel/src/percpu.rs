@@ -191,6 +191,28 @@ pub fn owed<R>(f: impl FnOnce(u64, &mut kcore::cowsync::Owed) -> R) -> R {
     })
 }
 
+/// This hart's block of VMO uids (CNT1, OD415 (1): `kcore::vmofam::UidCursor`). Touched only by its own hart with interrupts off.
+pub struct UidCell(core::cell::UnsafeCell<kcore::vmofam::UidCursor>);
+
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
+unsafe impl Sync for UidCell {}
+
+impl UidCell {
+    const fn new() -> UidCell {
+        UidCell(core::cell::UnsafeCell::new(kcore::vmofam::UidCursor::new()))
+    }
+}
+
+/// The first of `n` (1 or 2) consecutive VMO uids from this hart's block, refilled from `shared` a block at a time (`NoMemory` past the counter's limit,
+/// nothing changed). No lock: the cursor is this hart's, with interrupts off, and the refill is one `Relaxed` `fetch_add`.
+pub fn take_uids(shared: &AtomicU64, n: u64) -> Result<u64, abi::status::Status> {
+    crate::arch::irq::off(|| {
+        let me = this();
+        // SAFETY: see `UidCell`'s `Sync` impl: this hart's own record, interrupts off, no re-entry (the closure takes no locks).
+        unsafe { &mut *me.uids.0.get() }.take(shared, n)
+    })
+}
+
 /// The states of a hart (PM1, KERNEL-V1-SPEC 5.3; the numbers are what `hart_info` returns).
 pub const HART_OFFLINE: u8 = 0;
 pub const HART_STARTING: u8 = 1;
@@ -367,6 +389,8 @@ pub struct PerHart {
     pub last_call_windows: AtomicU64,
     /// What the running thread owes before it runs on (`OwedCell`).
     pub owed: OwedCell,
+    /// This hart's block of VMO uids (CNT1).
+    pub uids: UidCell,
     /// Whether the wakes a call of this hart is about to make are a direct hand-off to this hart (a `channel_call` that queued its request and blocks next,
     /// L24): set by the call that decided it, read and cleared where its wakes are made (`user::call::wake_answer`).
     pub wake_sync: AtomicBool,
@@ -585,6 +609,7 @@ impl PerHart {
             call_windows: AtomicU64::new(0),
             last_call_windows: AtomicU64::new(0),
             owed: OwedCell::new(),
+            uids: UidCell::new(),
             wake_sync: AtomicBool::new(false),
             slices_paid: AtomicU64::new(0),
             slices_off_path: AtomicU64::new(0),

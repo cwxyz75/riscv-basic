@@ -447,10 +447,14 @@ fn frame_database_is_sane() -> Outcome {
 }
 
 /// Create a VMO of `pages` pages and one region over all of it at `va`.
-fn region(va: u64, pages: u64, perms: Perms) -> u64 {
+fn region(va: u64, pages: u64, perms: Perms) -> kcore::aspace::VmoRef {
     let mut k_g = crate::vmofam::Session::kernel_as();
+    let uid = kcore::vmofam::MemAccess::uids(&mut k_g, 1).expect("a uid");
     let k = k_g.parts_as();
-    let id = k.vmos.create(k.jobs, pages);
+    let id = k
+        .vmos
+        .create_in(k.jobs, pages, kcore::job::JobId::ROOT, uid)
+        .expect("the root job can commit");
     // (the region's page tables are built and charged to the root job when it is mapped, as `process_map` does it: T297)
     k.aspace
         .reserve_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, va, pages)
@@ -464,7 +468,7 @@ fn region(va: u64, pages: u64, perms: Perms) -> u64 {
 /// The most pages any region of these tests has: `teardown` gives back the tables of that many pages from each start.
 const REGION_PAGES_MAX: u64 = 8;
 
-fn teardown(vmo: u64, starts: &[u64]) {
+fn teardown(vmo: kcore::aspace::VmoRef, starts: &[u64]) {
     let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     for &s in starts {
@@ -475,7 +479,7 @@ fn teardown(vmo: u64, starts: &[u64]) {
             .release_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, s, REGION_PAGES_MAX);
     }
     trap::flush_tlb();
-    k.vmos.release(k.mm, k.jobs, vmo).expect("destroy vmo");
+    k.vmos.release(k.mm, k.jobs, vmo.id).expect("destroy vmo");
 }
 
 fn free() -> usize {
@@ -601,6 +605,7 @@ fn unmapped_region_is_gone() -> Outcome {
     })
 }
 
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn fault_outside_region_is_refused() -> Outcome {
     balanced(|| {
         let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
@@ -616,6 +621,7 @@ fn fault_outside_region_is_refused() -> Outcome {
     })
 }
 
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn write_to_read_only_region_is_refused() -> Outcome {
     balanced(|| {
         let vmo = region(LAZY_TEST_BASE, 2, Perms::R);

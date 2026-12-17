@@ -68,7 +68,13 @@ fn order(head: &mut WaitHead) -> Vec<u64> {
 fn the_list_is_a_fifo_and_unlinks_anywhere() {
     let mut head = WaitHead::new();
     let nodes: Vec<Box<WaitNode>> = (1..=4)
-        .map(|t| Box::new(WaitNode::new(t, 7, t % 2)))
+        .map(|t| {
+            Box::new(WaitNode::new(
+                t,
+                kcore::aspace::VmoRef { id: 7, uid: 7 },
+                t % 2,
+            ))
+        })
         .collect();
     {
         // SAFETY: the nodes are boxed here and outlive the list's use; each is unlinked before it is dropped.
@@ -109,15 +115,18 @@ fn the_list_is_a_fifo_and_unlinks_anywhere() {
 #[test]
 fn the_first_waiter_of_a_page_carries_its_request() {
     let mut head = WaitHead::new();
-    let a = Box::new(WaitNode::new(1, 7, 0));
-    let b = Box::new(WaitNode::new(2, 7, 0));
-    let c = Box::new(WaitNode::new(3, 7, 1));
+    let a = Box::new(WaitNode::new(1, kcore::aspace::VmoRef { id: 7, uid: 7 }, 0));
+    let b = Box::new(WaitNode::new(2, kcore::aspace::VmoRef { id: 7, uid: 7 }, 0));
+    let c = Box::new(WaitNode::new(3, kcore::aspace::VmoRef { id: 7, uid: 7 }, 1));
     // SAFETY: the nodes outlive the list's use and are unlinked before they are dropped.
     let mut l = unsafe { WaitList::new(&mut head) };
     assert!(pager::link(&mut l, WaitList::id_of(&a)));
     assert!(!pager::link(&mut l, WaitList::id_of(&b)));
     assert!(pager::link(&mut l, WaitList::id_of(&c)));
-    assert_eq!(pager::claim(&mut l), Some((7, 0)));
+    assert_eq!(
+        pager::claim(&mut l),
+        Some((kcore::aspace::VmoRef { id: 7, uid: 7 }, 0))
+    );
     assert_eq!(pager::claim(&mut l), None, "one claim at a time");
     assert!(
         l.remove_own(&a),
@@ -128,7 +137,7 @@ fn the_first_waiter_of_a_page_carries_its_request() {
         pager::REQ_SENDING,
         "the next waiter of the page holds it"
     );
-    pager::claim_done(&mut l, (7, 0), false);
+    pager::claim_done(&mut l, (kcore::aspace::VmoRef { id: 7, uid: 7 }, 0), false);
     assert_eq!(b.req(), pager::REQ_UNSENT, "not written: unsent again");
     assert_eq!(pager::pending_pages(&l), 2);
     let mut out = [0u64; BATCH];
@@ -147,7 +156,11 @@ fn model() {
     for tid in 1..=2u64 {
         let (head, parks, linked) = (head.clone(), parks.clone(), linked.clone());
         ws.push(thread::spawn(move || {
-            let node = Box::new(WaitNode::new(tid, 7, 0));
+            let node = Box::new(WaitNode::new(
+                tid,
+                kcore::aspace::VmoRef { id: 7, uid: 7 },
+                0,
+            ));
             {
                 let mut h = head.lock().unwrap();
                 // SAFETY: the head is under its mutex; the node is freed only after its result is seen, or after it was taken off below.
@@ -261,7 +274,12 @@ fn fence_sleepers_join_and_an_end_collects_its_vmos_only() {
     let mut head = WaitHead::new();
     let nodes: Vec<Box<FenceSleeper>> = [(1, 7), (2, 8), (3, 7), (4, 7)]
         .iter()
-        .map(|&(t, v)| Box::new(FenceSleeper::new(t, v)))
+        .map(|&(t, v)| {
+            Box::new(FenceSleeper::new(
+                t,
+                kcore::aspace::VmoRef { id: v, uid: v },
+            ))
+        })
         .collect();
     // SAFETY: the nodes outlive the list's use and are unlinked before they are dropped.
     let mut l: WaitList<'_, FenceSleeper> = unsafe { WaitList::new(&mut head) };
@@ -281,10 +299,16 @@ fn fence_sleepers_join_and_an_end_collects_its_vmos_only() {
     assert!(!nodes[2].is_linked() && !nodes[2].is_woken());
     // (linked at the front: the newest first)
     let mut out = [0u64; 1];
-    assert_eq!(fence::collect(&mut l, &[7], &mut out), 1);
+    assert_eq!(
+        fence::collect(&mut l, &[kcore::aspace::VmoRef { id: 7, uid: 7 }], &mut out),
+        1
+    );
     assert_eq!(out, [4]);
     let mut out = [0u64; fence::BATCH];
-    assert_eq!(fence::collect(&mut l, &[7], &mut out), 1);
+    assert_eq!(
+        fence::collect(&mut l, &[kcore::aspace::VmoRef { id: 7, uid: 7 }], &mut out),
+        1
+    );
     assert_eq!(out[0], 1);
     assert!(nodes[0].is_woken() && nodes[3].is_woken() && !nodes[1].is_woken());
     assert!(l.contains(&nodes[1]), "the other VMO's sleeper stays");

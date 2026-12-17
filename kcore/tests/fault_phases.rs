@@ -24,11 +24,13 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace) {
 fn lookup_finds_the_page_to_fetch_and_a_mapped_page_is_a_spurious_fault() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let id = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, BASE, 4, id, 0, Perms::RW).unwrap();
+    let vr_id = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 4, vr_id, 0, Perms::RW)
+        .unwrap();
     let Lookup::Plan(plan) = a.fault_lookup(&mm, BASE + 4096 + 8, Access::Write).unwrap() else {
         panic!("an unmapped page needs a fetch")
     };
-    assert_eq!(plan.vmo_page(), (id, 1));
+    assert_eq!(plan.vmo_page(), (vr_id, 1));
     vmos.commit(&mut mm, &mut jobs, id, 1, 1).unwrap();
     let pfn = vmos.frame(id, 1).unwrap();
     let m = a.fault_map(&mut mm, &mut vmos, &plan, pfn, true).unwrap();
@@ -47,7 +49,9 @@ fn lookup_finds_the_page_to_fetch_and_a_mapped_page_is_a_spurious_fault() {
 fn a_region_unmapped_between_the_lookup_and_the_map_is_not_mapped_into() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let id = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, BASE, 4, id, 0, Perms::RW).unwrap();
+    let vr_1956 = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 4, vr_1956, 0, Perms::RW)
+        .unwrap();
     let Lookup::Plan(plan) = a.fault_lookup(&mm, BASE, Access::Write).unwrap() else {
         panic!()
     };
@@ -76,14 +80,18 @@ fn a_region_replaced_at_the_same_address_is_not_the_one_the_fault_looked_up() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let one = vmos.create(&mut jobs, 4);
     let two = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, BASE, 4, one, 0, Perms::RW).unwrap();
+    let vr_3058 = vmos.vr(one);
+    a.map_region(&mut vmos, BASE, 4, vr_3058, 0, Perms::RW)
+        .unwrap();
     let Lookup::Plan(plan) = a.fault_lookup(&mm, BASE, Access::Write).unwrap() else {
         panic!()
     };
     vmos.commit(&mut mm, &mut jobs, one, 0, 1).unwrap();
     let pfn = vmos.frame(one, 0).unwrap();
     a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
-    a.map_region(&mut vmos, BASE, 4, two, 0, Perms::RW).unwrap(); // same start, another VMO
+    let vr_3409 = vmos.vr(two);
+    a.map_region(&mut vmos, BASE, 4, vr_3409, 0, Perms::RW)
+        .unwrap(); // same start, another VMO
     assert_eq!(
         a.fault_map(&mut mm, &mut vmos, &plan, pfn, true),
         Err(FaultMapError::Stale),

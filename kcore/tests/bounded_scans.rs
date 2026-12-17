@@ -21,11 +21,21 @@ fn logged(n: u64) -> Vmos {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_n(2).unwrap();
-    let root = vmos.create_in(&mut jobs, n, job).unwrap();
-    let child = vmos
-        .child_prepare(&mut jobs, root, 0, n, job, ChildMode::Private)
+    let root = vmos
+        .create_in(&mut jobs, n, job, vmos.host_uids(1))
         .unwrap();
-    vmos.child_attach(&mut jobs, child, root, 0, n, ChildMode::Private);
+    let child = vmos
+        .child_prepare(
+            &mut jobs,
+            root.id,
+            0,
+            n,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, child.id, root.id, 0, n, ChildMode::Private);
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     a.set_owner_fresh(1);
     a.map_region(&mut vmos, BASE, n, root, 0, Perms::RW)
@@ -106,15 +116,25 @@ fn strangers_family(k: u64, seed: u64) -> (Vmos, u64, JobId, Vec<(u64, JobId)>) 
     let ja = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let jb = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_one().unwrap();
-    let root = vmos.create_in(&mut jobs, 16, ja).unwrap();
+    let root = vmos
+        .create_in(&mut jobs, 16, ja, vmos.host_uids(1))
+        .unwrap();
     let mut rng = Rng::new(seed);
     let mut owners = Vec::new();
     for i in 0..k {
         vmos.reserve_n(2).unwrap();
         let c = vmos
-            .child_prepare(&mut jobs, root, 0, 16, ja, ChildMode::Private)
+            .child_prepare(
+                &mut jobs,
+                root.id,
+                0,
+                16,
+                ja,
+                ChildMode::Private,
+                vmos.host_uids(2),
+            )
             .unwrap();
-        vmos.child_attach(&mut jobs, c, root, 0, 16, ChildMode::Private);
+        vmos.child_attach(&mut jobs, c.id, root.id, 0, 16, ChildMode::Private);
         // (most children are mapped by nobody; the owners that map are of job B rarely)
         if rng.chance(15) {
             let owner = 10 + i;
@@ -128,7 +148,7 @@ fn strangers_family(k: u64, seed: u64) -> (Vmos, u64, JobId, Vec<(u64, JobId)>) 
             std::mem::forget(a);
         }
     }
-    (vmos, root, ja, owners)
+    (vmos, root.id, ja, owners)
 }
 
 #[test]
@@ -142,7 +162,7 @@ fn the_stranger_check_in_steps_of_any_budget_answers_as_the_whole_one() {
             let pages = 1 + rng.below(16 - first);
             let want = vmos.maps_other_job(root, first, pages, ja, &job_of);
             let key = StrangerKey {
-                id: root,
+                id: vmos.vr(root),
                 first,
                 pages,
                 job: ja,
@@ -174,7 +194,7 @@ fn the_stranger_check_of_a_large_family_is_kept_between_calls_and_each_call_is_b
     let job_of = |o: u64| owners.iter().find(|(w, _)| *w == o).map(|(_, j)| *j);
     let want = vmos.maps_other_job(root, 0, 16, ja, &job_of);
     let key = StrangerKey {
-        id: root,
+        id: vmos.vr(root),
         first: 0,
         pages: 16,
         job: ja,
@@ -194,7 +214,10 @@ fn the_stranger_check_of_a_large_family_is_kept_between_calls_and_each_call_is_b
     // (a family with no stranger is looked at to its end: budget-sized calls)
     let (mut vmos, root, ja, owners) = strangers_family(3000, 9);
     let all_a = |o: u64| owners.iter().find(|(w, _)| *w == o).map(|_| ja);
-    let key = StrangerKey { id: root, ..key };
+    let key = StrangerKey {
+        id: vmos.vr(root),
+        ..key
+    };
     let mut calls = 0usize;
     while vmos.strangers_check(&key, &all_a) == Strangers::More {
         calls += 1;
@@ -220,18 +243,28 @@ fn bare_family(k: u64) -> (Vmos, Jobs, u64, JobId, JobId) {
     let ja = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let jb = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_one().unwrap();
-    let root = vmos.create_in(&mut jobs, 16, ja).unwrap();
+    let root = vmos
+        .create_in(&mut jobs, 16, ja, vmos.host_uids(1))
+        .unwrap();
     for _ in 0..k {
         vmos.reserve_n(2).unwrap();
         let c = vmos
-            .child_prepare(&mut jobs, root, 0, 16, ja, ChildMode::Private)
+            .child_prepare(
+                &mut jobs,
+                root.id,
+                0,
+                16,
+                ja,
+                ChildMode::Private,
+                vmos.host_uids(2),
+            )
             .unwrap();
-        vmos.child_attach(&mut jobs, c, root, 0, 16, ChildMode::Private);
+        vmos.child_attach(&mut jobs, c.id, root.id, 0, 16, ChildMode::Private);
     }
-    (vmos, jobs, root, ja, jb)
+    (vmos, jobs, root.id, ja, jb)
 }
 
-fn key_of(root: u64, ja: JobId, first: u64) -> StrangerKey {
+fn key_of(root: kcore::aspace::VmoRef, ja: JobId, first: u64) -> StrangerKey {
     StrangerKey {
         id: root,
         first,
@@ -252,7 +285,8 @@ fn mapper(
     a.set_owner_fresh(owner);
     a.set_meter(job);
     a.reserve_regions(jobs, 1).unwrap();
-    a.map_region(vmos, BASE, 1, vmo, page, Perms::R).unwrap();
+    a.map_region(vmos, BASE, 1, vmos.vr(vmo), page, Perms::R)
+        .unwrap();
     a
 }
 
@@ -268,7 +302,7 @@ fn churned_look(restart: bool) -> Option<usize> {
     if restart {
         vmos.looks_restart_on_change(true);
     }
-    let key = key_of(root, ja, 3);
+    let key = key_of(vmos.vr(root), ja, 3);
     let bound = 300 / STRANGER_BUDGET + 2;
     let mut keep = Vec::new();
     for call in 1..=bound * 4 {
@@ -310,7 +344,7 @@ fn negative_control_a_look_that_starts_over_at_a_mapping_never_finishes_under_ch
 fn many_more_than_four_looks_under_way_all_complete() {
     let (mut vmos, _jobs, root, ja, _jb) = bare_family(300);
     let job_of = |_: u64| Some(ja);
-    let keys: Vec<StrangerKey> = (0..12).map(|i| key_of(root, ja, i)).collect();
+    let keys: Vec<StrangerKey> = (0..12).map(|i| key_of(vmos.vr(root), ja, i)).collect();
     let mut done = vec![false; keys.len()];
     for _ in 0..1000 {
         // (every look, a thread's of its own, advances a call at a time, round and round)
@@ -337,7 +371,7 @@ fn a_stranger_that_maps_behind_the_cursor_during_a_look_is_found() {
     };
     let (mut vmos, mut jobs, root, ja, jb) = bare_family(300);
     let job_of = |o: u64| Some(if o >= 700 { jb } else { ja });
-    let key = key_of(root, ja, 3);
+    let key = key_of(vmos.vr(root), ja, 3);
     assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
     assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
     let own = mapper(&mut mm, &mut vmos, &mut jobs, (600, ja), (root, 3));
@@ -366,7 +400,9 @@ fn a_merge_behind_the_cursor_that_grows_over_an_unreached_entry_is_found() {
     let ja = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let jb = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_one().unwrap();
-    let v = vmos.create_in(&mut jobs, 16, ja).unwrap();
+    let v = vmos
+        .create_in(&mut jobs, 16, ja, vmos.host_uids(1))
+        .unwrap();
     let job_of = |_: u64| Some(jb);
     // (a stranger maps pages 0..2 at BASE and 4..6 two pages beyond a gap: the window is page 5 only)
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
@@ -415,7 +451,7 @@ fn a_stranger_that_mapped_and_went_does_not_refuse_a_later_call_and_a_killed_thr
     };
     let (mut vmos, mut jobs, root, ja, jb) = bare_family(300);
     let job_of = |o: u64| Some(if o >= 700 { jb } else { ja });
-    let key = key_of(root, ja, 3);
+    let key = key_of(vmos.vr(root), ja, 3);
     vmos.set_logger(9);
     assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
     assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
@@ -466,7 +502,7 @@ fn calls_to_finish(
 fn a_look_belongs_to_its_thread() {
     let (mut vmos, _jobs, root, ja, _jb) = bare_family(300);
     let job_of = |_: u64| Some(ja);
-    let key = key_of(root, ja, 3);
+    let key = key_of(vmos.vr(root), ja, 3);
     let (full, _) = {
         vmos.set_logger(1);
         calls_to_finish(&mut vmos, &key, &job_of)
@@ -486,7 +522,7 @@ fn a_look_belongs_to_its_thread() {
     // (thread 1 asks another question: its look is replaced, and the first question starts again)
     vmos.set_logger(1);
     assert_eq!(
-        vmos.strangers_check(&key_of(root, ja, 4), &job_of),
+        vmos.strangers_check(&key_of(vmos.vr(root), ja, 4), &job_of),
         Strangers::More
     );
     assert_eq!(
@@ -516,7 +552,7 @@ fn two_strangers_behind_the_cursor_one_gone_is_still_found() {
     };
     let (mut vmos, mut jobs, root, ja, jb) = bare_family(300);
     let job_of = |o: u64| Some(if o >= 700 { jb } else { ja });
-    let key = key_of(root, ja, 3);
+    let key = key_of(vmos.vr(root), ja, 3);
     vmos.set_logger(1);
     assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
     assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);

@@ -443,7 +443,7 @@ const MARK_STEP: u64 = RANGE_STEP / 2;
 /// (T323: a device reaches these frames until its mapping's removal is fenced, so they are **pinned** for as long: reclaim never takes one, and
 /// whatever else happens to the VMO the frame stays allocated, `kcore::frame`'s pins). In debug builds the frames are also marked as named by a
 /// device mapping, which the frame database's `dec` asserts is never freed (IO3): the mark stays the check, the pin is the rule.
-fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
+fn mark<E: IoEnv>(e: &mut E, vmo: kcore::aspace::VmoRef, first: u64, pages: u64, on: bool) {
     let mut done = 0u64;
     while done < pages {
         let n = (pages.saturating_sub(done)).min(MARK_STEP);
@@ -454,7 +454,7 @@ fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
             let Some(out) = buf.get_mut(..usize::try_from(n).unwrap_or(0)) else {
                 return;
             };
-            if vmos.io_frames(vmo, first.saturating_add(done), out) {
+            if vmos.io_frames(vmo.id, first.saturating_add(done), out) {
                 for &pfn in out.iter() {
                     if on {
                         // (a pin fails only for a free frame, which a DMA VMO's never is while it is mapped, or at 2^32 references of one frame, which the
@@ -490,7 +490,7 @@ fn release<E: IoEnv>(e: &mut E, rel: Released) {
     mark(e, rel.vmo(), rel.vmo_page(), rel.pages(), false);
     e.mem(|m, p| {
         let f = m.fam(rel.vmo());
-        let released = f.vmos.release(f.mm, f.jobs, rel.vmo());
+        let released = f.vmos.release(f.mm, f.jobs, rel.vmo().id);
         debug_assert!(released.is_ok(), "a mapping holds its VMO");
         rel.settle(
             p,
@@ -970,7 +970,7 @@ fn map_resolve<M: PhysMem>(
     o: IoObj<'_, M>,
     a: &[u64; 6],
     writes: bool,
-) -> Result<(DomainId, JobId, u64, iod::MapCharge), Status> {
+) -> Result<(DomainId, JobId, kcore::aspace::VmoRef, iod::MapCharge), Status> {
     let (d, vmo) = map_targets(&o.v, &o.ht, &mut *o.mem, a, writes)?;
     let charge = map_checked(&mut *o.mem, &d, vmo, a)?;
     Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
@@ -981,11 +981,11 @@ fn map_resolve<M: PhysMem>(
 fn map_checked<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     d: &ipc::IoDomainRef,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     a: &[u64; 6],
 ) -> Result<iod::MapCharge, Status> {
     let f = mem.fam(vmo);
-    let (first, pages) = map_window(f.vmos, vmo, a)?;
+    let (first, pages) = map_window(f.vmos, vmo.id, a)?;
     if d.destroyed {
         return Err(Status::BadState);
     }
@@ -1020,10 +1020,10 @@ fn map_hold(
     jobs: &Jobs,
     vmos: &mut Vmos,
     job: JobId,
-    (vmo, first, pages): (u64, u64, u64),
+    (vmo, first, pages): (kcore::aspace::VmoRef, u64, u64),
 ) -> Result<iod::MapCharge, Status> {
     let charge = iod::charge_map(jobs, job, pages).map_err(|e| e.status())?;
-    if let Err(x) = vmos.hold_for_io(vmo, first, pages) {
+    if let Err(x) = vmos.hold_for_io(vmo.id, first, pages) {
         charge.refund(jobs);
         return Err(match x {
             IoHoldError::Gone => Status::BadHandle,
@@ -1044,7 +1044,7 @@ fn map_targets<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
     writes: bool,
-) -> Result<(ipc::IoDomainRef, u64), Status> {
+) -> Result<(ipc::IoDomainRef, kcore::aspace::VmoRef), Status> {
     let d = kcore::ipc_dev::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_MAP);
     let v = dma_vmo(objs, handles, mem, a[1], writes);
     if let Some(s) = first_error(&[d.err(), v.err()]) {
@@ -1064,9 +1064,9 @@ fn dma_vmo<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     h: u64,
     writes: bool,
-) -> Result<u64, Status> {
+) -> Result<kcore::aspace::VmoRef, Status> {
     let (r, id) = kcore::ipc_dev::vmo_of(objs, handles, Handle(h))?;
-    if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
+    if mem.fam(id).vmos.kind(id.id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }
     let mut need = VmoRights::DMA | Rights::READ;
@@ -1084,7 +1084,7 @@ fn dma_vmo<M: PhysMem>(
 fn map_in<E: IoEnv>(
     e: &mut E,
     d: DomainId,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     first: u64,
     pages: u64,
     access: u64,
@@ -1118,7 +1118,7 @@ fn map_in<E: IoEnv>(
 
 /// `map_in`'s steps, to the last (`More` is never returned).
 #[inline(never)]
-fn map_run<E: IoEnv>(e: &mut E, vmo: u64, mut cur: iod::MapCursor) -> MapStep {
+fn map_run<E: IoEnv>(e: &mut E, vmo: kcore::aspace::VmoRef, mut cur: iod::MapCursor) -> MapStep {
     loop {
         match map_one(e, vmo, cur) {
             MapStep::More(c) => {
@@ -1132,12 +1132,16 @@ fn map_run<E: IoEnv>(e: &mut E, vmo: u64, mut cur: iod::MapCursor) -> MapStep {
 
 /// The undo of `map_in`'s hold, before anything is written: the frames unmarked, the charge refunded, and the hold released.
 #[inline(never)]
-fn undo_hold<E: IoEnv>(e: &mut E, (vmo, first, pages): (u64, u64, u64), charge: iod::MapCharge) {
+fn undo_hold<E: IoEnv>(
+    e: &mut E,
+    (vmo, first, pages): (kcore::aspace::VmoRef, u64, u64),
+    charge: iod::MapCharge,
+) {
     mark(e, vmo, first, pages, false);
     e.mem(|m, _| {
         let f = m.fam(vmo);
         charge.refund(f.jobs.ledger());
-        let released = f.vmos.release(f.mm, f.jobs, vmo);
+        let released = f.vmos.release(f.mm, f.jobs, vmo.id);
         debug_assert!(released.is_ok(), "the map's hold");
     });
 }
@@ -1145,7 +1149,7 @@ fn undo_hold<E: IoEnv>(e: &mut E, (vmo, first, pages): (u64, u64, u64), charge: 
 /// One step of `map_in`: the frames the next step writes read under `VMO` (into a buffer of `RANGE_STEP`), then the step under `IOMMU`. A frame
 /// of its own (KT13).
 #[inline(never)]
-fn map_one<E: IoEnv>(e: &mut E, vmo: u64, cur: iod::MapCursor) -> MapStep {
+fn map_one<E: IoEnv>(e: &mut E, vmo: kcore::aspace::VmoRef, cur: iod::MapCursor) -> MapStep {
     let mut buf = [0 as Pfn; RANGE_STEP as usize];
     let n = next_frames(e, vmo, &cur, &mut buf);
     let frames = buf.get(..n).unwrap_or(&[]);
@@ -1156,7 +1160,7 @@ fn map_one<E: IoEnv>(e: &mut E, vmo: u64, cur: iod::MapCursor) -> MapStep {
 #[inline(never)]
 fn next_frames<E: IoEnv>(
     e: &mut E,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     cur: &iod::MapCursor,
     buf: &mut [Pfn; RANGE_STEP as usize],
 ) -> usize {
@@ -1165,7 +1169,7 @@ fn next_frames<E: IoEnv>(
     };
     let n = usize::try_from(k).unwrap_or(0).min(buf.len());
     let out = buf.get_mut(..n).unwrap_or(&mut []);
-    if !e.mem(|m, _| m.fam(vmo).vmos.io_frames(vmo, at, out)) {
+    if !e.mem(|m, _| m.fam(vmo).vmos.io_frames(vmo.id, at, out)) {
         return 0; // (not reached: the hold keeps the VMO and its frames)
     }
     n
@@ -1176,7 +1180,7 @@ fn next_frames<E: IoEnv>(
 #[inline(never)]
 fn map_end<E: IoEnv>(
     e: &mut E,
-    (d, vmo, first, pages): (DomainId, u64, u64, u64),
+    (d, vmo, first, pages): (DomainId, kcore::aspace::VmoRef, u64, u64),
     step: MapStep,
     charge: iod::MapCharge,
 ) -> Reply {
@@ -1430,8 +1434,9 @@ fn dma_start<M: PhysMem>(
     job: JobId,
     slot: &mut Option<kcore::aspace::DmaBuild>,
 ) -> Result<(), Status> {
+    let uid = mem.uids(1)?;
     let f = mem.fresh()?;
-    match f.vmos.dma_begin(f.jobs, pages, job) {
+    match f.vmos.dma_begin(f.jobs, pages, job, uid) {
         Ok(b) => *slot = Some(b),
         Err(VmoError::OutOfRange) => return Err(Status::InvalidArgs),
         Err(VmoError::Quota) => return Err(Status::Quota),
@@ -1487,7 +1492,11 @@ fn dma_publish<E: IoEnv>(
         return err(Status::BadState);
     };
     let id = e.mem(|m, _| {
-        let f = m.fam(b.family_id());
+        // (the family the build was begun in, by its tag: no VMO exists yet to check a uid against, `MemAccess::family_of`)
+        let f = m.family_of(kcore::aspace::VmoRef {
+            id: b.family_id(),
+            uid: 0,
+        });
         if fate != Fate::Publish {
             f.vmos.dma_abort(f.mm, f.jobs, b);
             return Err(if fate == Fate::NoMemory {
@@ -1508,7 +1517,7 @@ fn dma_publish<E: IoEnv>(
 
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
-fn dma_handle<E: IoEnv>(e: &mut E, id: u64, payer: Payer) -> Reply {
+fn dma_handle<E: IoEnv>(e: &mut E, id: kcore::aspace::VmoRef, payer: Payer) -> Reply {
     let rights = Rights(
         (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
             | VmoRights::DMA.bits(),
@@ -1519,7 +1528,12 @@ fn dma_handle<E: IoEnv>(e: &mut E, id: u64, payer: Payer) -> Reply {
 /// A new VMO's object and the caller's handle with `rights` (the DMA VMO's and the physical VMO's), made the hot way with no section of the VMO's held; on a
 /// refusal the VMO is released (its family's section of its own). A frame of its own (KT13).
 #[inline(never)]
-fn vmo_handle<E: IoEnv>(e: &mut E, id: u64, rights: Rights, payer: Payer) -> Reply {
+fn vmo_handle<E: IoEnv>(
+    e: &mut E,
+    id: kcore::aspace::VmoRef,
+    rights: Rights,
+    payer: Payer,
+) -> Reply {
     let made = e.create(
         payer,
         |v, t, room, jobs| hot::vmo_object_create(v, t, room, (id, rights), payer, jobs),
@@ -1530,7 +1544,7 @@ fn vmo_handle<E: IoEnv>(e: &mut E, id: u64, rights: Rights, payer: Payer) -> Rep
         Err(s) => {
             e.mem(|m, _| {
                 let f = m.fam(id);
-                let _ = f.vmos.release(f.mm, f.jobs, id);
+                let _ = f.vmos.release(f.mm, f.jobs, id.id);
             });
             err(s)
         }

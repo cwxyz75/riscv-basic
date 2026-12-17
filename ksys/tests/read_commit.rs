@@ -75,13 +75,15 @@ fn rw_vmo(w: &World) -> u64 {
         .find(|r| r.start == BASE)
         .expect("the read-write region")
         .vmo
+        .id
 }
 
 /// What a sibling thread's `vmo_decommit` does to `pages` pages of the destination from `page` (MM6), then every free frame taken away:
 /// the copy out must commit those pages again and cannot.
 fn decommit_and_starve(w: &mut World, page: u64, pages: u64) -> Vec<kcore::frame::Pfn> {
     let v = rw_vmo(w);
-    w.aspace.unmap_vmo_pages(&mut w.mm, v, page, pages);
+    let vr_v = w.vmos.vr(v);
+    w.aspace.unmap_vmo_pages(&mut w.mm, vr_v, page, pages);
     w.vmos
         .decommit(&mut w.mm, &mut w.jobs, v, page, pages)
         .unwrap();
@@ -160,12 +162,13 @@ fn an_unmapped_destination_is_a_bad_address_and_loses_nothing() {
     w.abort(d);
     // (a fresh region for the second read)
     let v = w.vmos.create(&mut w.jobs, 16);
+    let vr_v = w.vmos.vr(v);
     w.aspace
         .map_region(
             &mut w.vmos,
             BASE,
             16,
-            v,
+            vr_v,
             0,
             kcore::pagetable::Perms::RW.user(),
         )

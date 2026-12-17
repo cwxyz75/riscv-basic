@@ -397,7 +397,11 @@ fn asid_generation() -> u64 {
 /// registry's slot cells, OD276), interrupts off for its length. The call is linearised here: a close that completed before the lookup answers BAD_HANDLE, one
 /// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then).
 #[inline(never)]
-fn vmo_resolve(cx: &mut super::call::CallCx, h: u64, need: Rights) -> Result<u64, ReplyErr> {
+fn vmo_resolve(
+    cx: &mut super::call::CallCx,
+    h: u64,
+    need: Rights,
+) -> Result<kcore::aspace::VmoRef, ReplyErr> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
@@ -410,7 +414,10 @@ fn vmo_resolve(cx: &mut super::call::CallCx, h: u64, need: Rights) -> Result<u64
 
 /// `vmo_resolve` with no right required, and the handle's rights (for `vmo_commit`, whose right depends on the VMO's kind: `ksys::commit_right`).
 #[inline(never)]
-fn vmo_resolve_rights(cx: &mut super::call::CallCx, h: u64) -> Result<(u64, Rights), ReplyErr> {
+fn vmo_resolve_rights(
+    cx: &mut super::call::CallCx,
+    h: u64,
+) -> Result<(kcore::aspace::VmoRef, Rights), ReplyErr> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
@@ -573,7 +580,7 @@ fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Repl
 #[inline(never)]
 fn vmo_rw_locked(
     writing: bool,
-    id: u64,
+    id: kcore::aspace::VmoRef,
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
@@ -626,7 +633,7 @@ fn vmo_commit_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 /// The zeroing of `vmo_commit_call`, under the memory locks: its reply and the pager need it met.
 #[inline(never)]
 fn vmo_commit_locked(
-    id: u64,
+    id: kcore::aspace::VmoRef,
     rights: Rights,
     offset: u64,
     len: u64,
@@ -3291,12 +3298,19 @@ fn set_placement_call(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Rep
 
 /// The retained device tree's VMO and length, written once at boot (`retain_dtb`) and read with no lock (ODV3): the length is the flag (the tree is never empty), stored last.
 static DTB_VMO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DTB_UID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DTB_LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// The retained tree's VMO id and length, once `retain_dtb` has made it.
-fn dtb_words() -> Option<(u64, u64)> {
+/// The retained tree's VMO and length, once `retain_dtb` has made it.
+fn dtb_words() -> Option<(kcore::aspace::VmoRef, u64)> {
     let len = DTB_LEN.load(Ordering::Acquire);
-    (len != 0).then(|| (DTB_VMO.load(Ordering::Relaxed), len))
+    (len != 0).then(|| {
+        let vmo = kcore::aspace::VmoRef {
+            id: DTB_VMO.load(Ordering::Relaxed),
+            uid: DTB_UID.load(Ordering::Relaxed),
+        };
+        (vmo, len)
+    })
 }
 
 /// `resource_dtb(resource, job)`: a read-only VMO object over the kernel's one retained copy of the device tree (T342, OD305), charged as an object to the job
@@ -3340,7 +3354,7 @@ fn resource_dtb_held(objs: &mut ipc::Kobjs, p: &Caller<'_>, job: kcore::job::Job
 fn dtb_object(
     objs: &mut ipc::Kobjs,
     p: &Caller<'_>,
-    id: u64,
+    id: kcore::aspace::VmoRef,
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     // (the caller's table for the insert alone: a lookup, the family's lock and the object's are taken with `HT` let go)
@@ -3365,7 +3379,8 @@ pub(crate) fn retain_dtb() -> Result<(), Status> {
     };
     let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?;
     let id = crate::vmofam::vmo_with_bytes(&copy, JobId::ROOT)?;
-    DTB_VMO.store(id, Ordering::Relaxed);
+    DTB_VMO.store(id.id, Ordering::Relaxed);
+    DTB_UID.store(id.uid, Ordering::Relaxed);
     DTB_LEN.store(blob.len() as u64, Ordering::Release);
     Ok(())
 }

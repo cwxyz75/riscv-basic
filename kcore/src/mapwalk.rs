@@ -63,7 +63,7 @@ pub enum WalkStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Visit {
     pub owner: u64,
-    pub node: u64,
+    pub node: crate::aspace::VmoRef,
     pub base: u64,
     first: u64,
     pages: u64,
@@ -109,6 +109,8 @@ fn node_window(first: u64, pages: u64, base: u64) -> Option<(u64, u64)> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MapperWalk {
     vmo: u64,
+    /// The walked VMO's uid (OD415): the walk is kept across sections, and each opens the family through `vmo()`, which checks it.
+    uid: u64,
     first: u64,
     pages: u64,
     /// The greatest owner with a mapping of the VMO or a node below it when the walk began (in the hold that made the change).
@@ -148,6 +150,7 @@ impl MapperWalk {
     /// at run time (KT13).
     pub const EMPTY: MapperWalk = MapperWalk {
         vmo: 0,
+        uid: 0,
         first: 0,
         pages: 0,
         bound: 0,
@@ -174,6 +177,7 @@ impl MapperWalk {
         };
         MapperWalk {
             vmo,
+            uid: vmos.uid(vmo).unwrap_or(0),
             first,
             pages,
             bound,
@@ -201,8 +205,11 @@ impl MapperWalk {
     }
 
     /// The walked VMO.
-    pub fn vmo(&self) -> u64 {
-        self.vmo
+    pub fn vmo(&self) -> crate::aspace::VmoRef {
+        crate::aspace::VmoRef {
+            id: self.vmo,
+            uid: self.uid,
+        }
     }
 
     /// **For the model tests only** (`cow_rmap_model.rs`): the same walk, finding every next node by the scan of the family's slots and never by descent (the model runs the walk both ways, so that the
@@ -307,13 +314,7 @@ impl MapperWalk {
             if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
                 // (the owner's other entries in this node are passed: one visit of an owner for each node)
                 self.after = Some((o, u64::MAX));
-                return InNode::Found(Visit {
-                    owner: o,
-                    node: self.node,
-                    base: self.base,
-                    first: self.first,
-                    pages: self.pages,
-                });
+                return InNode::Found(self.visit(vmos, o));
             }
             self.after = Some((o, b));
             if self.spent >= self.budget {
@@ -322,16 +323,22 @@ impl MapperWalk {
                 // whether or not an entry passed met the pages: a visit covers all the owner's regions of the node, and is idempotent. The run's rest is
                 // passed)
                 self.after = Some((o, u64::MAX));
-                return InNode::Found(Visit {
-                    owner: o,
-                    node: self.node,
-                    base: self.base,
-                    first: self.first,
-                    pages: self.pages,
-                });
+                return InNode::Found(self.visit(vmos, o));
             }
         }
         InNode::End
+    }
+
+    /// The visit of owner `o` in the node the walk is in. A frame of its own (KT13).
+    #[inline(never)]
+    fn visit(&self, vmos: &Vmos, o: u64) -> Visit {
+        Visit {
+            owner: o,
+            node: vmos.vr(self.node),
+            base: self.base,
+            first: self.first,
+            pages: self.pages,
+        }
     }
 
     /// Move to the next node below the VMO, or end the walk, within the budget left; a step that spends it ends with the cursor where the scan

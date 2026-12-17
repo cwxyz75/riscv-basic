@@ -71,7 +71,7 @@ fn join(pin: &crate::vmofam::FamPin, node: &FenceSleeper, seen: u64) -> ksys::fe
     let mut mem = crate::vmofam::Session::local();
     let _ = mem.fam_pinned(pin);
     let entered = mem.fence_sleepers(|vmos, l| {
-        let walker = vmos.walker(node.vmo());
+        let walker = vmos.walker(node.vmo().id);
         let now = kcore::aspace::WALKS_ENDED.load(Ordering::SeqCst);
         let id = WaitList::id_of(node);
         let me = node.tid();
@@ -125,7 +125,7 @@ fn leave(pin: &crate::vmofam::FamPin, node: &FenceSleeper) {
 /// The walk the calling thread ran over the VMOs `vmos` has ended (after its last section, with no lock held): its sleepers are taken off their family's
 /// list, 16 at a time, woken, and then their lends to this thread taken back with no lock held but the graph's (so that this thread, back at its own
 /// priority, is not preempted holding the family's lock the woken threads need); then the VMOs' walker goes, where it is still this thread.
-pub(super) fn ended(vmos: &[u64]) {
+pub(super) fn ended(vmos: &[kcore::aspace::VmoRef]) {
     let walker = thread::current();
     loop {
         let mut batch = [0u64; BATCH];
@@ -146,12 +146,13 @@ pub(super) fn ended(vmos: &[u64]) {
 /// One pass of the end: up to `batch.len()` sleepers of `vmos` taken off their family's list (one section of the family). How many. A frame of its own
 /// (KT13).
 #[inline(never)]
-fn collect_pass(vmos: &[u64], batch: &mut [u64]) -> usize {
+fn collect_pass(vmos: &[kcore::aspace::VmoRef], batch: &mut [u64]) -> usize {
     let mut mem = crate::vmofam::Session::local();
     let mut n = 0usize;
     // (a SNAPSHOT's source and child are one family: the second look is the same section, and finds what the first left, if its batch filled)
     for &v in vmos {
-        let _ = mem.fam(v);
+        // (family-level: the sleepers linked under a VMO that has since gone are still on the family's list, `MemAccess::family_of`)
+        let _ = mem.family_of(v);
         let rest = batch.get_mut(n..).unwrap_or(&mut []);
         let got = mem.fence_sleepers(|_, l| {
             let got = kcore::fence::collect(l, vmos, rest);
@@ -180,10 +181,10 @@ fn wake_and_unlend(w: &[u64], walker: u64) {
 
 /// The walk's VMOs lose their walker, where it is still `walker` (a later walk's is left). A frame of its own (KT13).
 #[inline(never)]
-fn clear_walkers(vmos: &[u64], walker: u64) {
+fn clear_walkers(vmos: &[kcore::aspace::VmoRef], walker: u64) {
     let mut mem = crate::vmofam::Session::local();
     for &v in vmos {
-        mem.fam(v).vmos.clear_walker(v, walker);
+        mem.fam(v).vmos.clear_walker(v.id, walker);
     }
     mem.end();
 }

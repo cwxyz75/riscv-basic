@@ -313,7 +313,7 @@ fn range<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
-) -> Result<(PagerRef, u64, u64, u64), Status> {
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
     let (pager, vmo) = range_handles(caller, a)?;
     let (offset, length) = (a[2], a[3]);
     if !offset.is_multiple_of(4096) || !length.is_multiple_of(4096) || length == 0 {
@@ -322,7 +322,7 @@ fn range<M: PhysMem>(
     let (first, count) = pager_window(
         mem.fam(vmo).vmos,
         pager.id,
-        vmo,
+        vmo.id,
         offset / 4096,
         length / 4096,
     )?;
@@ -336,7 +336,10 @@ fn range<M: PhysMem>(
 
 /// `range`'s two handles: the pager (MANAGE) and the VMO. A frame of its own (KT13).
 #[inline(never)]
-fn range_handles(caller: Caller<'_>, a: &[u64; 6]) -> Result<(PagerRef, u64), Status> {
+fn range_handles(
+    caller: Caller<'_>,
+    a: &[u64; 6],
+) -> Result<(PagerRef, kcore::aspace::VmoRef), Status> {
     let (id, obj) = ipc::pager_ref_of(caller.reg, caller.handles, Handle(a[0]), Rights::MANAGE)?;
     let vmo = ipc::vmo_of(caller.reg, caller.handles, Handle(a[1]), Rights::NONE)?;
     Ok((PagerRef { id, obj }, vmo))
@@ -368,7 +371,7 @@ fn pager_window(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ending {
     pub obj: ObjId,
-    pub vmo: u64,
+    pub vmo: kcore::aspace::VmoRef,
     pub first: u64,
     pub end: u64,
     pub result: u32,
@@ -378,7 +381,7 @@ pub struct Ending {
 /// time, each node's result stored last; the threads woken with the lock let go; again until none is left. Never under a family's `VMO` (the order puts
 /// `OBJ` first).
 pub fn end_waits<E: Env + ?Sized>(env: &mut E, e: &Ending) {
-    let keep = |v: u64, p: u64| v == e.vmo && p >= e.first && p < e.end;
+    let keep = |v: kcore::aspace::VmoRef, p: u64| v == e.vmo && p >= e.first && p < e.end;
     end_matching(env, e.obj, &keep, e.result);
 }
 
@@ -386,7 +389,7 @@ pub fn end_waits<E: Env + ?Sized>(env: &mut E, e: &Ending) {
 fn end_matching<E: Env + ?Sized>(
     env: &mut E,
     obj: ObjId,
-    keep: &dyn Fn(u64, u64) -> bool,
+    keep: &dyn Fn(kcore::aspace::VmoRef, u64) -> bool,
     result: u32,
 ) {
     loop {
@@ -411,6 +414,22 @@ fn end_matching<E: Env + ?Sized>(
     }
 }
 
+/// `pager_supply`'s first two steps: the begin (the arguments checked, the pages to move) and the walk that takes the source's pages out of every space that
+/// maps them. A frame of its own (KT13).
+#[inline(never)]
+fn supply_begin_walk<M: PhysMem>(
+    us: &mut UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut impl Machine,
+    (me, a): (u64, [u64; 6]),
+    call: &mut SupplyCall,
+) -> Result<(), Status> {
+    Caller::of(us, me).and_then(|caller| pager_supply_begin(caller, mem, a, call))?;
+    crate::walks::walk_all((&us.procs, spaces), mem, machine, &mut call.walk);
+    Ok(())
+}
+
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)`: move the pages of `source` (an anonymous VMO of the caller's, WRITE) to
 /// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. The one-go form (the host tests): the
 /// parts the kernel runs as sections of their own with a switch point between them (`pager_supply_begin`, the walk, `pager_supply_finish`, then the waits
@@ -425,11 +444,9 @@ pub fn pager_supply<M: PhysMem>(
     a: [u64; 6],
 ) -> (Option<Ending>, Result<(), Status>) {
     let mut call = SupplyCall::EMPTY;
-    let begun = Caller::of(us, me).and_then(|caller| pager_supply_begin(caller, mem, a, &mut call));
-    if let Err(e) = begun {
+    if let Err(e) = supply_begin_walk(us, spaces, mem, machine, (me, a), &mut call) {
         return (None, Err(e));
     }
-    crate::walks::walk_all((&us.procs, spaces), mem, machine, &mut call.walk);
     let (ending, r) = pager_supply_finish(mem, &call);
     mem.end();
     (Some(ending), r)
@@ -440,10 +457,10 @@ pub fn pager_supply<M: PhysMem>(
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyCall {
     pager: ObjId,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     first: u64,
     count: u64,
-    src: u64,
+    src: kcore::aspace::VmoRef,
     sfirst: u64,
     /// The walk over the source's mappings.
     pub walk: crate::VmoWalk,
@@ -451,17 +468,17 @@ pub struct SupplyCall {
 
 impl SupplyCall {
     /// The source VMO (the one the supply's fence holds off).
-    pub fn source(&self) -> u64 {
+    pub fn source(&self) -> kcore::aspace::VmoRef {
         self.src
     }
 
     /// No supply (the place the caller keeps one in before `pager_supply_begin` fills it). A constant (KT13).
     pub const EMPTY: SupplyCall = SupplyCall {
         pager: ObjId::NONE,
-        vmo: 0,
+        vmo: kcore::aspace::VmoRef::NONE,
         first: 0,
         count: 0,
-        src: 0,
+        src: kcore::aspace::VmoRef::NONE,
         sfirst: 0,
         walk: crate::VmoWalk::EMPTY,
     };
@@ -481,10 +498,10 @@ pub fn pager_supply_begin<M: PhysMem>(
     let (src, sfirst, count) = (call.src, call.sfirst, call.count);
     let f = mem.fam(src);
     f.vmos
-        .supply_hold(src, sfirst, count)
+        .supply_hold(src.id, sfirst, count)
         .map_err(map_vmo_error)?;
     call.walk
-        .begin_own(f.vmos, (src, sfirst, count), crate::WalkEnd::Supply);
+        .begin_own(f.vmos, (src.id, sfirst, count), crate::WalkEnd::Supply);
     Ok(())
 }
 
@@ -506,7 +523,7 @@ pub fn pager_supply_finish<M: PhysMem>(
             // (refused before any page moved, by a writeback walk over the destination: nothing changed, so the call waits for that walk,
             // lending, and is made again, `walk_refused`; once pages have moved, RETRY as before)
             if n == 0 && e == kcore::aspace::VmoError::Busy {
-                let _ = mem.fam(call.vmo).vmos.busy_for_call(call.vmo);
+                let _ = mem.fam(call.vmo).vmos.busy_for_call(call.vmo.id);
             }
             (n, Some(e))
         }
@@ -543,14 +560,10 @@ fn supply_args<M: PhysMem>(
     let src = ipc::vmo_of(caller.reg, caller.handles, Handle(a[4]), Rights::WRITE);
     let (pager, vmo, first, count) = range(caller, mem, a)?;
     let src = src?;
-    let soffset = a[5];
-    if !soffset.is_multiple_of(4096) {
+    if !a[5].is_multiple_of(4096) || src == vmo {
         return Err(Status::InvalidArgs);
     }
-    let sfirst = soffset / 4096;
-    if src == vmo {
-        return Err(Status::InvalidArgs);
-    }
+    let sfirst = a[5] / 4096;
     supply_sides(caller.procs, mem, (vmo, first), count, (src, sfirst))?;
     call.pager = pager.obj;
     call.vmo = vmo;
@@ -568,14 +581,14 @@ fn supply_args<M: PhysMem>(
 fn supply_sides<M: PhysMem>(
     procs: &dyn crate::Procs,
     mem: &mut dyn MemAccess<M>,
-    (vmo, first): (u64, u64),
+    (vmo, first): (kcore::aspace::VmoRef, u64),
     count: u64,
-    (src, sfirst): (u64, u64),
+    (src, sfirst): (kcore::aspace::VmoRef, u64),
 ) -> Result<(), Status> {
-    let d = mem.fam(vmo).vmos.supply_side(vmo, first, count);
+    let d = mem.fam(vmo).vmos.supply_side(vmo.id, first, count);
     let f = mem.fam(src);
-    let s = f.vmos.supply_side(src, sfirst, count);
-    let src_job = f.vmos.job_of(src).ok_or(Status::BadHandle)?;
+    let s = f.vmos.supply_side(src.id, sfirst, count);
+    let src_job = f.vmos.job_of(src.id).ok_or(Status::BadHandle)?;
     // (the stranger check, a bounded look: RETRY when its budget ends, nothing changed, KW1)
     crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
     kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)
@@ -667,7 +680,7 @@ pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
 /// room wait name the area by number, found in the areas' table. `None`: no pager to wait on (the area is gone).
 pub fn need_object<M: PhysMem>(mem: &mut dyn MemAccess<M>, need: &PagerNeed) -> Option<ObjId> {
     if need.vmo != kcore::swap::ROOM_VMO {
-        let tag = mem.fam(need.vmo).vmos.pager_of(need.vmo);
+        let tag = mem.fam(need.vmo).vmos.pager_of(need.vmo.id);
         mem.end();
         if let Some((p, _, obj)) = tag {
             if p == need.pager {
@@ -832,13 +845,17 @@ enum FlushStep {
     Write {
         end: ObjId,
         msg: [u8; abi::pager::REQUEST_BYTES],
-        key: (u64, u64),
+        key: (kcore::aspace::VmoRef, u64),
         area_idx: Option<(usize, u64)>,
     },
     /// Go round (a request dropped, a read begun).
     Again,
     /// End the waits for page `page` of `vmo` with `result` (a page of a swap area's that is no longer out on swap), then go round.
-    EndPage { vmo: u64, page: u64, result: u32 },
+    EndPage {
+        vmo: kcore::aspace::VmoRef,
+        page: u64,
+        result: u32,
+    },
 }
 
 /// The most steps one flush takes (each writes a request, begins a read or drops a request: bounded by the waiters and the window).
@@ -874,21 +891,32 @@ fn flush_once<M: PhysMem, E: Env + ?Sized>(
     };
     mem.end();
     let Some(step) = step else { return false };
-    let (end, msg, key, area_idx) = match step {
-        FlushStep::Done => return false,
-        FlushStep::Again => return true,
+    match step {
+        FlushStep::Done => false,
+        FlushStep::Again => true,
         FlushStep::EndPage { vmo, page, result } => {
             end_matching(env, obj, &|v, pg| v == vmo && pg == page, result);
-            return true;
+            true
         }
         FlushStep::Write {
             end,
             msg,
             key,
             area_idx,
-        } => (end, msg, key, area_idx),
-    };
-    let w = env.write(end, &msg);
+        } => flush_write(env, mem, obj, (end, &msg), (key, area_idx)),
+    }
+}
+
+/// `flush_once`'s write of the request that was claimed, and the claim given back. Whether to go on. A frame of its own (KT13).
+#[inline(never)]
+fn flush_write<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    obj: ObjId,
+    (end, msg): (ObjId, &[u8]),
+    (key, area_idx): ((kcore::aspace::VmoRef, u64), Option<(usize, u64)>),
+) -> bool {
+    let w = env.write(end, msg);
     flush_claim_done(env, obj, (key, area_idx), w.is_ok());
     match w {
         Ok(()) => true,
@@ -907,7 +935,7 @@ fn flush_once<M: PhysMem, E: Env + ?Sized>(
 fn flush_claim_done<E: Env + ?Sized>(
     env: &E,
     obj: ObjId,
-    (key, area_idx): ((u64, u64), Option<(usize, u64)>),
+    (key, area_idx): ((kcore::aspace::VmoRef, u64), Option<(usize, u64)>),
     written: bool,
 ) {
     let _ = ipc::with_pager(env.reg(), obj, |p| match area_idx {
@@ -941,7 +969,7 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
     let Some((vmo, page)) = claimed else {
         return FlushStep::Done;
     };
-    let Some((_, key, _)) = mem.fam(vmo).vmos.pager_of(vmo) else {
+    let Some((_, key, _)) = mem.fam(vmo).vmos.pager_of(vmo.id) else {
         // (its VMO is gone: nobody can need the page; the request is dropped as if written)
         env.list(&mut p.waiters, &mut |w| {
             kcore::pager::claim_done(w, (vmo, page), true)
@@ -1030,7 +1058,7 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
 fn read_begin<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     p: &mut ipc::PagerObj,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     page: u64,
 ) -> (bool, Option<u32>) {
     let need = PagerNeed {
@@ -1222,7 +1250,7 @@ fn describe_copy<E: Env + ?Sized>(
             while let Some(nid) = cur {
                 if let Some(slot) = seen.get_mut(k) {
                     let (t, v, pg) = l.node(nid);
-                    *slot = (t, v, pg, l.req(nid));
+                    *slot = (t, v.id, pg, l.req(nid));
                     k = k.saturating_add(1);
                 }
                 cur = l.next(nid);
@@ -1247,9 +1275,12 @@ fn describe_text(out: &mut alloc::string::String, (id, alive): (u64, bool), seen
 /// past its size (a shrink took it: it is not there to be supplied) are to end with a status (they take the PAGER exception, a kernel copy returns it).
 /// A decommit has nothing to end (no wait is ever registered past the end), so this is a lookup for it. The caller ends the family's section, then the
 /// waits (`end_waits`: the pager's `OBJ` is never taken inside a family's `VMO`).
-pub fn pager_shrunk<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) -> Option<Ending> {
+pub fn pager_shrunk<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<Ending> {
     let vmos = &mem.fam(vmo).vmos;
-    match (vmos.pager_of(vmo), vmos.pages(vmo)) {
+    match (vmos.pager_of(vmo.id), vmos.pages(vmo.id)) {
         (Some((_, _, Some(obj))), Some(size)) => Some(Ending {
             obj,
             vmo,
@@ -1279,6 +1310,18 @@ pub fn pager_query_dirty<M: PhysMem>(
     pager_query_dirty_in(Caller::of(us, me)?, space, mem, a)
 }
 
+/// `pager_query_dirty`'s arguments and the runs as bytes: the range checked, the buffer verified, the family's answer. A frame of its own (KT13).
+#[inline(never)]
+fn dirty_fetch<M: PhysMem>(
+    caller: Caller<'_>,
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<(Vec<u8>, usize, usize), Status> {
+    let (vmo, first, count, entries) = query_args(caller, space, mem, a)?;
+    dirty_runs_bytes(mem, (vmo, first, count), entries)
+}
+
 /// `pager_query_dirty` over a call's caller (OMM3: no `OBJ0`; the caller's own space is `space`): the runs are written into a kernel buffer reserved before the
 /// family's section (at most `MAX_DIRTY_RANGES` of 16 bytes), and copied to the caller after that section has ended, under the caller's `AS` alone.
 pub fn pager_query_dirty_in<M: PhysMem>(
@@ -1287,8 +1330,7 @@ pub fn pager_query_dirty_in<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let (vmo, first, count, entries) = query_args(caller, space, mem, &a)?;
-    let (bytes, actual, avail) = dirty_runs_bytes(mem, (vmo, first, count), entries)?;
+    let (bytes, actual, avail) = dirty_fetch(caller, space, mem, &a)?;
     // (the family's section ends before the copy: M17)
     mem.end();
     if actual > 0 {
@@ -1305,7 +1347,7 @@ fn query_args<M: PhysMem>(
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
-) -> Result<(u64, u64, u64, usize), Status> {
+) -> Result<(kcore::aspace::VmoRef, u64, u64, usize), Status> {
     let (_, vmo, first, count) = range(caller, mem, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
     if entries > 0 {
@@ -1319,7 +1361,7 @@ fn query_args<M: PhysMem>(
 #[inline(never)]
 fn dirty_runs_bytes<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (vmo, first, count): (u64, u64, u64),
+    (vmo, first, count): (kcore::aspace::VmoRef, u64, u64),
     entries: usize,
 ) -> Result<(Vec<u8>, usize, usize), Status> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -1333,7 +1375,7 @@ fn dirty_runs_bytes<M: PhysMem>(
     let (actual, avail) = mem
         .fam(vmo)
         .vmos
-        .dirty_query(vmo, first, count, &mut runs)
+        .dirty_query(vmo.id, first, count, &mut runs)
         .map_err(map_vmo_error)?;
     for &(page, pages) in runs.iter().take(actual) {
         bytes.extend_from_slice(&page.saturating_mul(4096).to_le_bytes());
@@ -1379,14 +1421,14 @@ pub fn pager_writeback_start<M: PhysMem>(
     let f = mem.fam(vmo);
     let moved = f
         .vmos
-        .writeback_begin(vmo, first, count)
+        .writeback_begin(vmo.id, first, count)
         .map_err(map_vmo_error)?;
     if moved == 0 {
         return Ok(0);
     }
     // (cannot be refused: `writeback_begin` refused a VMO with a walk under way, in this same hold)
-    f.vmos.protect_begin(vmo).map_err(map_vmo_error)?;
-    walk.begin_own(f.vmos, (vmo, first, count), crate::WalkEnd::Writeback);
+    f.vmos.protect_begin(vmo.id).map_err(map_vmo_error)?;
+    walk.begin_own(f.vmos, (vmo.id, first, count), crate::WalkEnd::Writeback);
     Ok(moved)
 }
 
@@ -1410,7 +1452,7 @@ pub fn pager_writeback_done_in<M: PhysMem>(
     let (_, vmo, first, count) = range(caller, mem, &a)?;
     mem.fam(vmo)
         .vmos
-        .writeback_done(vmo, first, count)
+        .writeback_done(vmo.id, first, count)
         .map_err(map_vmo_error)
 }
 
@@ -1432,7 +1474,7 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
     let (n, obj) = match mem.notices() {
         Some(f) => {
             let n = f.vmos.take_notice();
-            let obj = n.and_then(|n| f.vmos.pager_of(n.vmo)).and_then(|t| t.2);
+            let obj = n.and_then(|n| f.vmos.pager_of(n.vmo.id)).and_then(|t| t.2);
             (n, obj)
         }
         None => return false,
@@ -1450,7 +1492,7 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
     ]);
     let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
     if !sent {
-        mem.fam(n.vmo).vmos.notice_undelivered(n.vmo);
+        mem.fam(n.vmo).vmos.notice_undelivered(n.vmo.id);
     }
     true
 }

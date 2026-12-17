@@ -15,10 +15,15 @@
 //! * [`Families`]: a store per family, as the kernel has them, without locks (the host tests of the routing, and the model checkers').
 //! * the kernel's own (`kernel/src/vmofam.rs`), with the locks.
 //!
+//! A VMO is named to this module by a [`VmoRef`] (its id and its uid, OD415): [`MemAccess::fam`] opens the family the id's tag names and **compares the
+//! uid** with the one the VMO in that place has now, and a mismatch ends the section and opens the empty one, so every operation answers as for a VMO that
+//! is gone. A holder that outlives its VMO thereby finds it gone, never another VMO in its place. Inside a section the store's own methods take the bare
+//! `id` (one check at the open holds for the whole section: nothing else can free and reuse the place while the family's lock is held).
+//!
 //! [`FamSlots`] hands out the families' tags (generations, and slots retired at the end of theirs, CNT1), for the kernel and [`Families`] alike.
 //! [`supply`] is `pager_supply` in two phases over a [`MemAccess`], one family at a time.
 
-use crate::aspace::{VmoError, VmoTotals, Vmos, RANGE_STEP};
+use crate::aspace::{VmoError, VmoRef, VmoTotals, Vmos, RANGE_STEP};
 use crate::frame::Pfn;
 use crate::job::{JobId, Jobs, JobsAt};
 use crate::pagetable::PhysMem;
@@ -36,10 +41,22 @@ pub struct Sec<'a, M: PhysMem> {
 /// How code reaches VMOs, the ledger and the frames (see the module's text). Every method may end the section held before; what a method
 /// returns borrows the accessor, so nothing of an ended section can be used.
 pub trait MemAccess<M: PhysMem> {
-    /// The section of the family of VMO `id`, its store found by `key` when that is not 0 (a region's `family_key`: the kernel then reaches the
-    /// family with no store lock, the region's reference keeping it alive) or else by the id's tag. An id of no family gets a section over an
-    /// empty store (every operation on the id then answers as for a VMO that is gone).
-    fn fam_keyed(&mut self, id: u64, key: u64) -> Sec<'_, M>;
+    /// The section of the family of VMO `r`, its store found by `key` when that is not 0 (a region's `family_key`: the kernel then reaches the
+    /// family with no store lock, the region's reference keeping it alive) or else by the id's tag. **The uid is checked** (OD415): when the VMO in
+    /// the place `r.id` names is not the one `r.uid` is, the section ends and the empty store's is opened. An id of no family likewise gets a section
+    /// over an empty store (every operation on the VMO then answers as for one that is gone).
+    ///
+    /// **The rule inside a section:** the store's own methods (`Vmos::*`) take `r.id`, a bare id. One check at the section's open holds for all of it,
+    /// because nothing else can free and reuse the place while the family's lock is held; so does a parent or child link of a VMO in the family
+    /// (`Vmo::parent`, `children`), which stay bare ids. A VMO a holder keeps across sections is kept as a `VmoRef`, never as an id.
+    fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M>;
+    /// The section of the family `r.id`'s tag names **now**, with **no uid check**. Only for an operation whose own key never repeats, so reaching
+    /// another family (the place now being another's) is a no-op there: today `look_abandon`, the end of a copy or snapshot walk, the fence sleepers' collection (the looks are removed by the thread's id, which never
+    /// repeats, CNT1). Use it nowhere else.
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, M>;
+    /// The first of `n` consecutive uids (`n` is 1 or 2) for VMOs about to be made, never given before (CNT1). Called where a creating path
+    /// reserves its room, before anything changes, so a refusal (`NoMemory`, the counter's end) changes nothing. Uids need not be dense.
+    fn uids(&mut self, n: u64) -> Result<u64, Status>;
     /// A section of a new family, for a VMO about to be made (`create`, `create_in`, `create_pager_in`, ...). The family exists from now on: a
     /// later `fam` of the id made finds it. One that is still empty when its section ends goes again. `NoMemory` when there is no room for it.
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status>;
@@ -69,16 +86,22 @@ pub trait MemAccess<M: PhysMem> {
     /// The section of the next family the swap-out sweep may find a resident anonymous page in (T324: `Vmos::has_swap`), `None` when no family is due; the
     /// same shape as `reclaimable`, with a list of its own.
     fn swappable(&mut self) -> Option<Sec<'_, M>>;
-    /// The section of the family of VMO `id`, found by its tag.
-    fn fam(&mut self, id: u64) -> Sec<'_, M> {
-        self.fam_keyed(id, 0)
+    /// The section of the family of VMO `r`, found by its tag, the uid checked (see `fam_keyed`).
+    fn fam(&mut self, r: VmoRef) -> Sec<'_, M> {
+        self.fam_keyed(r, 0)
     }
 }
 
 /// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
 impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
-    fn fam_keyed(&mut self, id: u64, key: u64) -> Sec<'_, M> {
-        (**self).fam_keyed(id, key)
+    fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M> {
+        (**self).fam_keyed(r, key)
+    }
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, M> {
+        (**self).family_of(r)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        (**self).uids(n)
     }
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
         (**self).fresh()
@@ -179,6 +202,8 @@ pub struct Single<'a, M: PhysMem> {
     vmos: &'a mut Vmos,
     jobs: SecJobs<'a>,
     transit: i64,
+    /// The empty store a section of a VMO whose uid does not match is over.
+    void: Option<alloc::boxed::Box<Vmos>>,
     _end: SectionEnd,
 }
 
@@ -199,6 +224,7 @@ impl<'a, M: PhysMem> Single<'a, M> {
             vmos,
             jobs: SecJobs::new(jobs),
             transit: 0,
+            void: None,
             _end: SectionEnd,
         }
     }
@@ -210,8 +236,26 @@ impl<'a, M: PhysMem> Single<'a, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
-    fn fam_keyed(&mut self, _id: u64, _key: u64) -> Sec<'_, M> {
+    fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         // (the host's order oracle: a section's family is held to its end, as the kernel's is)
+        crate::order::section_end();
+        crate::order::section_hold(crate::order::After::Vmo);
+        // (the uid is compared: a place that holds another VMO now, or none, is the empty store's section; id 0 names no VMO in any store, so a section
+        // opened for none, to reach the ledger and the frames, is this store's as before, and answers every VMO question as gone)
+        let vmos = if r.id == 0 || self.vmos.uid(r.id) == Some(r.uid) {
+            &mut *self.vmos
+        } else {
+            &mut **self
+                .void
+                .get_or_insert_with(|| alloc::boxed::Box::new(Vmos::default()))
+        };
+        Sec {
+            mm: &mut *self.mm,
+            vmos,
+            jobs: &mut self.jobs,
+        }
+    }
+    fn family_of(&mut self, _r: VmoRef) -> Sec<'_, M> {
         crate::order::section_end();
         crate::order::section_hold(crate::order::After::Vmo);
         Sec {
@@ -220,8 +264,11 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
             jobs: &mut self.jobs,
         }
     }
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        Ok(self.vmos.host_uids(n))
+    }
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
-        Ok(self.fam_keyed(0, 0))
+        Ok(self.family_of(VmoRef::NONE))
     }
     fn jobs(&mut self) -> &Jobs {
         self.jobs.ledger()
@@ -245,21 +292,21 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     }
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         if self.vmos.has_notices() {
-            Some(self.fam_keyed(0, 0))
+            Some(self.family_of(VmoRef::NONE))
         } else {
             None
         }
     }
     fn reclaimable(&mut self) -> Option<Sec<'_, M>> {
         if self.vmos.has_reclaim() {
-            Some(self.fam_keyed(0, 0))
+            Some(self.family_of(VmoRef::NONE))
         } else {
             None
         }
     }
     fn swappable(&mut self) -> Option<Sec<'_, M>> {
         if self.vmos.has_swap() {
-            Some(self.fam_keyed(0, 0))
+            Some(self.family_of(VmoRef::NONE))
         } else {
             None
         }
@@ -316,6 +363,78 @@ pub const fn tag_slot(index_bits: u32, tag: u32) -> Option<u32> {
 /// The generation a tag has in a table of `index_bits` bits of slot.
 pub const fn tag_gen(index_bits: u32, tag: u32) -> u32 {
     tag >> index_bits
+}
+
+/// How many uids a hart takes from the shared counter at a time (a tuning figure: one shared `fetch_add` per block, OD415 (1)).
+pub const UID_BLOCK: u64 = 1024;
+/// The counter's limit (CNT1): a refill refuses `NoMemory` once the counter is past this (about 2^20 below `u64::MAX`), never wraps. Unreachable
+/// in practice (2^64 uids at 100,000 a second is 5.8 million years), but a refusal and not a wrap.
+pub const UID_LIMIT: u64 = u64::MAX - (1 << 20);
+
+/// One hart's block of uids (OD415 (1)): `next .. end` are its own, taken with no shared write; when fewer than the `n` asked for are left it takes a
+/// new block of [`UID_BLOCK`] from the shared counter and drops the tail of the old one (uids need not be dense). The holder keeps it where only its
+/// hart reaches it with interrupts off (the kernel's per-hart record), so it takes no lock and no atomic of its own; the shared counter is the only
+/// shared write, once a block. `Relaxed`: only uniqueness matters, the counter publishes no data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UidCursor {
+    pub next: u64,
+    pub end: u64,
+}
+
+impl UidCursor {
+    pub const fn new() -> UidCursor {
+        UidCursor { next: 0, end: 0 }
+    }
+
+    /// The first of `n` consecutive uids (`n` is 1 or 2, never straddling a block). `NoMemory` when the shared counter is past [`UID_LIMIT`]:
+    /// nothing has changed then, the cursor included.
+    pub fn take(&mut self, shared: &core::sync::atomic::AtomicU64, n: u64) -> Result<u64, Status> {
+        use core::sync::atomic::Ordering::Relaxed;
+        debug_assert!(n == 1 || n == 2, "a creation takes one uid or two");
+        if self.end.saturating_sub(self.next) < n {
+            // (a load first: past the limit the counter is left alone, so no number of refused calls moves it towards a wrap)
+            if shared.load(Relaxed) > UID_LIMIT {
+                return Err(Status::NoMemory);
+            }
+            let base = shared.fetch_add(UID_BLOCK, Relaxed);
+            if base > UID_LIMIT {
+                // (harts that raced past the load overshoot by a block each, which the 2^20 gap covers for up to 1,024 of them)
+                return Err(Status::NoMemory);
+            }
+            self.next = base;
+            self.end = base.saturating_add(UID_BLOCK);
+        }
+        let first = self.next;
+        self.next = self.next.saturating_add(n);
+        Ok(first)
+    }
+}
+
+/// The host's uid counter, for [`Families`]: one cursor over one shared counter (the kernel's is a cursor in each hart's record over one static).
+pub struct UidCounter {
+    shared: core::sync::atomic::AtomicU64,
+    cursor: UidCursor,
+}
+
+impl UidCounter {
+    /// The first uid is 1 (0 is [`VmoRef::NONE`]'s).
+    pub const fn new() -> UidCounter {
+        UidCounter {
+            shared: core::sync::atomic::AtomicU64::new(1),
+            cursor: UidCursor::new(),
+        }
+    }
+
+    /// The first of `n` uids.
+    pub fn take(&mut self, n: u64) -> Result<u64, Status> {
+        self.cursor.take(&self.shared, n)
+    }
+}
+
+impl Default for UidCounter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The families' tags: a slot per family alive, a generation per slot so that a tag (and every id it is the high half of) is never valid again
@@ -475,6 +594,8 @@ pub struct Families {
     /// The family the reclaim sweep goes to next (`reclaimable`, T321).
     rc_next: usize,
     sw_next: usize,
+    /// The uids of the VMOs made (one counter over every family: CNT1).
+    uids: UidCounter,
 }
 
 impl Default for Families {
@@ -499,6 +620,7 @@ impl Families {
             dma_budget: alloc::sync::Arc::new(crate::aspace::DmaBudget::default()),
             rc_next: 0,
             sw_next: 0,
+            uids: UidCounter::new(),
         }
     }
 
@@ -635,9 +757,17 @@ fn new_family_in(
 }
 
 impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
-    fn fam_keyed(&mut self, id: u64, _key: u64) -> Sec<'_, M> {
+    fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         self.close();
-        let i = self.fams.tags.index_of(Vmos::tag_of(id));
+        let i = self.fams.tags.index_of(Vmos::tag_of(r.id));
+        // (the uid is compared: a place that holds another VMO now, or none, is the empty store's section)
+        let i = i.filter(|&i| {
+            self.fams
+                .fams
+                .get(i)
+                .and_then(|f| f.as_ref())
+                .is_some_and(|f| f.uid(r.id) == Some(r.uid))
+        });
         self.open = i;
         let vmos = match i
             .and_then(|i| self.fams.fams.get_mut(i))
@@ -655,6 +785,32 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
             vmos,
             jobs: &mut self.jobs,
         }
+    }
+
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, M> {
+        self.close();
+        let i = self.fams.tags.index_of(Vmos::tag_of(r.id));
+        self.open = i;
+        let vmos = match i
+            .and_then(|i| self.fams.fams.get_mut(i))
+            .and_then(|f| f.as_mut())
+        {
+            Some(f) => f,
+            None => {
+                self.open = None;
+                &mut self.fams.void
+            }
+        };
+        crate::order::section_hold(crate::order::After::Vmo);
+        Sec {
+            mm: &mut *self.mm,
+            vmos,
+            jobs: &mut self.jobs,
+        }
+    }
+
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        self.fams.uids.take(n)
     }
 
     #[allow(clippy::indexing_slicing)] // INVARIANT: a tag's index is below fams.len() once the slot exists (pushed below)
@@ -785,13 +941,15 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
 /// as there is nothing to walk.
 pub fn supply<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (dst, dpage): (u64, u64),
+    (dst, dpage): (VmoRef, u64),
     count: u64,
-    (src, spage): (u64, u64),
+    (src, spage): (VmoRef, u64),
 ) -> Result<u64, (u64, VmoError)> {
     {
         let s = mem.fam(src);
-        s.vmos.supply_hold(src, spage, count).map_err(|e| (0, e))?;
+        s.vmos
+            .supply_hold(src.id, spage, count)
+            .map_err(|e| (0, e))?;
     }
     supply_held(mem, (dst, dpage), count, (src, spage))
 }
@@ -801,20 +959,20 @@ pub fn supply<M: PhysMem>(
 /// whatever happens. The pages supplied, or how many moved before the error.
 pub fn supply_held<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (dst, dpage): (u64, u64),
+    (dst, dpage): (VmoRef, u64),
     count: u64,
-    (src, spage): (u64, u64),
+    (src, spage): (VmoRef, u64),
 ) -> Result<u64, (u64, VmoError)> {
     let ready = {
         let s = mem.fam(src);
-        s.vmos.supply_held_ready(s.mm, src, spage, count)
+        s.vmos.supply_held_ready(s.mm, src.id, spage, count)
     };
     let r = match ready {
         Ok(()) => supply_batches(mem, (dst, dpage), count, (src, spage)),
         Err(e) => Err((0, e)),
     };
     let s = mem.fam(src);
-    s.vmos.supply_end(src);
+    s.vmos.supply_end(src.id);
     r
 }
 
@@ -826,17 +984,19 @@ pub const SUPPLY_STEP: usize = RANGE_STEP / 2;
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count; the page numbers were checked against the sizes by supply_check
 fn supply_batches<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (dst, dpage): (u64, u64),
+    (dst, dpage): (VmoRef, u64),
     count: u64,
-    (src, spage): (u64, u64),
+    (src, spage): (VmoRef, u64),
 ) -> Result<u64, (u64, VmoError)> {
     let mut done = 0u64;
     let mut frames = [0 as Pfn; SUPPLY_STEP];
     while done < count {
         let n = (count - done).min(SUPPLY_STEP as u64) as usize;
         let batch = frames.get_mut(..n).unwrap_or(&mut []);
-        let (got, err) = supply_batch(mem, (dst, dpage + done), (src, spage + done), batch)
-            .map_err(|e| (done, e))?;
+        let (got, err) = match supply_batch(mem, (dst, dpage + done), (src, spage + done), batch) {
+            Ok(r) => r,
+            Err(e) => return Err((done, e)),
+        };
         done += got;
         if let Some(e) = err {
             return Err((done, e));
@@ -852,28 +1012,28 @@ fn supply_batches<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: taken has at most batch.len() bits set
 fn supply_batch<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (dst, dpage): (u64, u64),
-    (src, spage): (u64, u64),
+    (dst, dpage): (VmoRef, u64),
+    (src, spage): (VmoRef, u64),
     batch: &mut [Pfn],
 ) -> Result<(u64, Option<VmoError>), VmoError> {
     let n = batch.len() as i64;
     // 1: out of the source, into transit
     let sjob: JobId = {
         let s = mem.fam(src);
-        s.vmos.supply_out(s.mm, src, spage, batch)?
+        s.vmos.supply_out(s.mm, src.id, spage, batch)?
     };
     mem.transit(n);
     // 2: into the destination
     let (taken, got, err) = {
         let s = mem.fam(dst);
-        s.vmos.supply_in(s.jobs, dst, dpage, batch)
+        s.vmos.supply_in(s.jobs, dst.id, dpage, batch)
     };
     mem.transit(-i64::from(taken.count_ones()));
     // 3: the source settles; what the destination did not take goes back
     {
         let s = mem.fam(src);
         s.vmos
-            .supply_back(s.mm, s.jobs, (src, sjob), spage, batch, taken);
+            .supply_back(s.mm, s.jobs, (src.id, sjob), spage, batch, taken);
     }
     mem.transit(-(n - i64::from(taken.count_ones())));
     Ok((got, err))

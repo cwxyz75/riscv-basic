@@ -13,6 +13,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 
+use kcore::aspace::VmoRef;
 use kcore::hview::Lookup;
 use kcore::ipc::{self, KObj, Kobjs};
 use kcore::job::{IoResource, JobId, Jobs, Resource};
@@ -224,27 +225,27 @@ fn checked<M: PhysMem, X: Machine>(
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
 enum Target {
     Done,
-    Vmo(u64),
+    Vmo(VmoRef),
     Job(JobId),
 }
 
 /// The VMO topic (`abi::info::VmoInfo`): what the store keeps of VMO `id` (each a field of its record: no walk).
 #[inline(never)]
 fn vmo<M: PhysMem, X: Machine>(
-    id: u64,
+    id: VmoRef,
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     let vmos = c.mem.fam(id).vmos;
-    let pages = vmos.pages(id).ok_or(Status::BadHandle)?;
+    let pages = vmos.pages(id.id).ok_or(Status::BadHandle)?;
     let flag = |on: bool, bit: u64| if on { bit } else { 0 };
     w.push(pages.saturating_mul(4096));
     w.push(
-        flag(vmos.is_resizable(id), abi::vmo_flags::RESIZABLE)
-            | flag(vmos.is_reserve(id), abi::vmo_flags::RESERVE)
-            | flag(vmos.is_large(id), abi::vmo_flags::LARGE),
+        flag(vmos.is_resizable(id.id), abi::vmo_flags::RESIZABLE)
+            | flag(vmos.is_reserve(id.id), abi::vmo_flags::RESERVE)
+            | flag(vmos.is_large(id.id), abi::vmo_flags::LARGE),
     );
-    w.push(vmos.committed_pages(id).unwrap_or(0));
+    w.push(vmos.committed_pages(id.id).unwrap_or(0));
     Ok(())
 }
 
@@ -457,7 +458,7 @@ enum Named {
     /// In the record of the object `ObjId` (for a process, its own object: one name for the process, whichever of its objects the handle names).
     Obj(ObjId),
     /// In the VMO store, under the VMO's id.
-    Vmo(u64),
+    Vmo(VmoRef),
     /// In the scheduler's record of a live thread (`Machine::thread_name`); `None`: the thread has ended or is not registered, so it has no name.
     Thread(Option<kcore::sched::Tid>),
 }
@@ -478,7 +479,7 @@ fn name_target<X: Machine>(
     }
     /// What the object says, read under its lock.
     enum Seen {
-        Vmo(u64),
+        Vmo(VmoRef),
         Thread(Option<u64>),
         Process(u64),
         Other,
@@ -525,7 +526,7 @@ fn name_topic<M: PhysMem, X: Machine>(
     let target = name_target(c.handles, &c.objs, c.procs, c.machine, h, Rights::INSPECT)?;
     let name = match target {
         Named::Obj(o) => ipc::display_name_of(&c.objs, o),
-        Named::Vmo(id) => c.mem.fam(id).vmos.name(id),
+        Named::Vmo(id) => c.mem.fam(id).vmos.name(id.id),
         Named::Thread(t) => t.and_then(|t| c.machine.thread_name(t)),
     }
     .unwrap_or_default();
@@ -613,7 +614,7 @@ fn store_name<M: PhysMem, X: Machine>(
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let done = match target {
         Named::Obj(o) => ipc::set_display_name(&mut c.objs, o, name),
-        Named::Vmo(id) => c.mem.fam(id).vmos.set_name(id, name)?,
+        Named::Vmo(id) => c.mem.fam(id).vmos.set_name(id.id, name)?,
         Named::Thread(t) => t.is_some_and(|t| c.machine.set_thread_name(t, name)),
     };
     if done {

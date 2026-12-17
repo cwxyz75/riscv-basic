@@ -260,7 +260,7 @@ pub fn sync_every_copy<'a, F: kcore::pagetable::PageTableFormat + 'a, M: PhysMem
                 let lo = first.saturating_sub(base);
                 if end > base {
                     let n = end.saturating_sub(base).saturating_sub(lo);
-                    cleared = cleared.saturating_add(space.unmap_vmo_pages(mm, d, lo, n));
+                    cleared = cleared.saturating_add(space.unmap_vmo_pages(mm, vmos.vr(d), lo, n));
                 }
             });
         }

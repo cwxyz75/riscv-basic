@@ -97,12 +97,14 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
     // (the heads made now, in setup: the ledger makes them at the first reach, and no call under test may be the one that allocates them)
     let _ = jobs.heads_shared();
     let rw = vmos.create(&mut jobs, 16);
+    let vr_rw = vmos.vr(rw);
     aspace
-        .map_region(&mut vmos, BASE, 16, rw, 0, Perms::RW.user())
+        .map_region(&mut vmos, BASE, 16, vr_rw, 0, Perms::RW.user())
         .unwrap();
     let ro = vmos.create(&mut jobs, 1);
+    let vr_ro = vmos.vr(ro);
     aspace
-        .map_region(&mut vmos, RO, 1, ro, 0, Perms::R.user())
+        .map_region(&mut vmos, RO, 1, vr_ro, 0, Perms::R.user())
         .unwrap();
     // (KLIM12: the CPU accounting records are the ledger's slots', as the kernel's are: a charge counts in the jobs above)
     let job_sched = kcore::jobsched::JobSchedTable::over(&jobs);
@@ -438,7 +440,7 @@ pub fn cleanup_keep(w: &mut World) {
             any = true;
             match o {
                 KObj::Vmo(id) => {
-                    let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+                    let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
                 }
                 KObj::Job(j) => {
                     assert!(
@@ -673,7 +675,7 @@ pub fn job_handle_in(
 /// `vmo_write`: the user copy is a section of its own; `vmo_create_child`: the child's object is made with the section ended).
 pub struct Releasing<'a> {
     pub inner: kcore::vmofam::Single<'a, FakeMem>,
-    pub id: u64,
+    pub id: kcore::aspace::VmoRef,
     pub armed: bool,
     /// Section ends to let go by before the release.
     pub skip: u32,
@@ -684,7 +686,7 @@ impl<'a> Releasing<'a> {
         mm: &'a mut Mm<FakeMem>,
         vmos: &'a mut Vmos,
         jobs: &'a mut kcore::job::Jobs,
-        id: u64,
+        id: kcore::aspace::VmoRef,
     ) -> Releasing<'a> {
         Releasing {
             inner: kcore::vmofam::Single::new(mm, vmos, jobs),
@@ -696,8 +698,18 @@ impl<'a> Releasing<'a> {
 }
 
 impl kcore::vmofam::MemAccess<FakeMem> for Releasing<'_> {
-    fn fam_keyed(&mut self, id: u64, key: u64) -> kcore::vmofam::Sec<'_, FakeMem> {
+    fn fam_keyed(
+        &mut self,
+        id: kcore::aspace::VmoRef,
+        key: u64,
+    ) -> kcore::vmofam::Sec<'_, FakeMem> {
         self.inner.fam_keyed(id, key)
+    }
+    fn family_of(&mut self, id: kcore::aspace::VmoRef) -> kcore::vmofam::Sec<'_, FakeMem> {
+        self.inner.family_of(id)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        self.inner.uids(n)
     }
     fn fresh(&mut self) -> Result<kcore::vmofam::Sec<'_, FakeMem>, Status> {
         self.inner.fresh()
@@ -715,7 +727,9 @@ impl kcore::vmofam::MemAccess<FakeMem> for Releasing<'_> {
         } else if self.armed {
             self.armed = false;
             let f = self.inner.fam(self.id);
-            f.vmos.release(f.mm, f.jobs, self.id).expect("it was live");
+            f.vmos
+                .release(f.mm, f.jobs, self.id.id)
+                .expect("it was live");
             self.inner.end();
         }
     }
@@ -737,4 +751,17 @@ impl kcore::vmofam::MemAccess<FakeMem> for Releasing<'_> {
     fn swappable(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
         self.inner.swappable()
     }
+}
+
+/// The section of the family of the VMO `id` of a family store, found by its tag and checked against the uid it holds now (a host test that made the VMO
+/// through the store's own `create` knows its id, not its `VmoRef`).
+pub fn fam_by_id<M: kcore::pagetable::PhysMem>(
+    acc: &mut dyn kcore::vmofam::MemAccess<M>,
+    id: u64,
+) -> kcore::vmofam::Sec<'_, M> {
+    let r = {
+        let f = acc.family_of(kcore::aspace::VmoRef { id, uid: 0 });
+        f.vmos.vr(id)
+    };
+    acc.fam(r)
 }

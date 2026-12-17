@@ -888,15 +888,24 @@ pub fn revoke_begin<G: Graph>(
             Some(None) => continue, // (the edge changed between the looks: look again)
             None => {
                 // (the receiver's record is gone: the donor's own side is all there is to correct)
-                let mut f = fs.node.lock();
-                if fs.side.gen.load(Ordering::Acquire) == gen {
-                    f.out = None;
-                    fs.side.bump();
+                if unlink_donor_only(fs, gen) {
                     return (Some(out), Walk::none());
                 }
             }
         }
     }
+}
+
+/// The receiver of `fs`'s edge (generation `gen`) is gone: the donor's side ends it, if the edge is still the one looked at (`true`). A frame of its own (KT13).
+#[inline(never)]
+fn unlink_donor_only<M: NodeMutex>(fs: &Slot<M>, gen: u64) -> bool {
+    let mut f = fs.node.lock();
+    if fs.side.gen.load(Ordering::Acquire) == gen {
+        f.out = None;
+        fs.side.bump();
+        return true;
+    }
+    false
 }
 
 /// The out-edge of a node and its generation, if `want` says it is the one to end (a look under the node's own lock alone).

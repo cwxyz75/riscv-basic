@@ -42,7 +42,8 @@ fn the_frames_of_a_table_are_the_ones_that_are_not_pages() {
     ];
     for (i, base) in bases.iter().enumerate() {
         let id = vmos.create(&mut jobs, 4);
-        a.map_region(&mut vmos, *base, 4, id, 0, rw()).unwrap();
+        let vr_1743 = vmos.vr(id);
+        a.map_region(&mut vmos, *base, 4, vr_1743, 0, rw()).unwrap();
         a.handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, *base, Access::Write)
             .unwrap();
         a.handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, base + 4096, Access::Write)
@@ -62,7 +63,8 @@ fn the_frames_of_a_table_are_the_ones_that_are_not_pages() {
     // a region of the lower half is the process's own
     let low = 0x1_0000_0000u64;
     let id = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, low, 4, id, 0, rw()).unwrap();
+    let vr_2569 = vmos.vr(id);
+    a.map_region(&mut vmos, low, 4, vr_2569, 0, rw()).unwrap();
     a.handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, low, Access::Write)
         .unwrap();
     assert!(user(&mm, &a) >= 3, "the root and two tables below it");

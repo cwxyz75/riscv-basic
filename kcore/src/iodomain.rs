@@ -43,6 +43,7 @@
 //! threaded onto a chain through its own first word (a page-aligned link, whose valid bit is clear, so a stale walk through it faults)
 //! and freed only by the caller after the fence ([`Released::settle`], [`Detached::finish`]).
 
+use crate::aspace::VmoRef;
 use crate::fbox::FBox;
 use crate::frame::Pfn;
 use crate::job::{charged_bytes, IoResource, JobError, JobId, Jobs, Resource};
@@ -245,7 +246,7 @@ pub struct Mapping {
     /// Leaves an unmap (or a roll-back) has cleared so far: a record in the pending list with fewer than `pages` cleared is being
     /// unmapped in steps (OD168, OD170), and has no fence yet.
     cleared: u64,
-    vmo: u64,
+    vmo: VmoRef,
     vmo_page: u64,
     access: Access,
     ticket: u64,
@@ -298,7 +299,7 @@ pub struct Record(FBox<Mapping>);
 impl Record {
     /// A record for `pages` pages of `vmo` from its page `vmo_page`, with `access`; `None` when the allocation fails (the map's
     /// NO_MEMORY, with nothing else changed).
-    pub fn new(vmo: u64, vmo_page: u64, pages: u64, access: Access) -> Option<Record> {
+    pub fn new(vmo: VmoRef, vmo_page: u64, pages: u64, access: Access) -> Option<Record> {
         FBox::try_new(Mapping {
             page: 0,
             pages,
@@ -316,7 +317,7 @@ impl Record {
         .ok()
         .map(Record)
     }
-    pub fn vmo(&self) -> u64 {
+    pub fn vmo(&self) -> VmoRef {
         self.0.vmo
     }
     pub fn pages(&self) -> u64 {
@@ -868,7 +869,7 @@ impl MapCursor {
     pub fn domain(&self) -> DomainId {
         self.domain
     }
-    pub fn vmo(&self) -> u64 {
+    pub fn vmo(&self) -> VmoRef {
         self.rec.vmo
     }
     pub fn pages(&self) -> u64 {
@@ -954,7 +955,7 @@ pub struct Released {
 
 impl Released {
     /// The VMO whose hold the record owns.
-    pub fn vmo(&self) -> u64 {
+    pub fn vmo(&self) -> VmoRef {
         self.rec.vmo
     }
     pub fn pages(&self) -> u64 {
@@ -2358,7 +2359,11 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
     }
 
     /// The live mapping at `io_address`: (pages, VMO, VMO page, access).
-    pub fn mapping_at(&mut self, d: DomainId, io_address: u64) -> Option<(u64, u64, u64, Access)> {
+    pub fn mapping_at(
+        &mut self,
+        d: DomainId,
+        io_address: u64,
+    ) -> Option<(u64, VmoRef, u64, Access)> {
         self.read(d, |dom| mapping_of(dom, io_address)).flatten()
     }
 
@@ -3314,7 +3319,7 @@ fn counts_of(dom: &Domain) -> (u64, u64, u64) {
 }
 
 /// The live mapping of `dom` at `io_address`: (pages, VMO, VMO page, access).
-fn mapping_of(dom: &Domain, io_address: u64) -> Option<(u64, u64, u64, Access)> {
+fn mapping_of(dom: &Domain, io_address: u64) -> Option<(u64, VmoRef, u64, Access)> {
     find(&dom.live, io_address >> PAGE_SHIFT).map(|m| (m.pages, m.vmo, m.vmo_page, m.access))
 }
 
@@ -3857,7 +3862,7 @@ impl IoDomains {
     }
 
     /// The live mapping at `io_address`: (pages, VMO, VMO page, access).
-    pub fn mapping_at(&self, d: DomainId, io_address: u64) -> Option<(u64, u64, u64, Access)> {
+    pub fn mapping_at(&self, d: DomainId, io_address: u64) -> Option<(u64, VmoRef, u64, Access)> {
         self.peek(d, |dom| mapping_of(dom, io_address)).flatten()
     }
 

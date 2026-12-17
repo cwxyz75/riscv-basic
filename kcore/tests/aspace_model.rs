@@ -124,8 +124,15 @@ fn random_model<F: PageTableFormat>() {
                             .reserve_tables(&mut mm, &mut jobs, tjob, slot_va(slot), pages)
                             .unwrap();
                     }
-                    let result =
-                        aspace.map_region(&mut vmos, slot_va(slot), pages, vmo, vmo_page, perms);
+                    let vr_5258 = vmos.vr(vmo);
+                    let result = aspace.map_region(
+                        &mut vmos,
+                        slot_va(slot),
+                        pages,
+                        vr_5258,
+                        vmo_page,
+                        perms,
+                    );
                     if model_regions.contains_key(&slot) || !fits {
                         assert!(result.is_err(), "{ctx}: bad map_region accepted");
                         if !slot_taken {
@@ -343,8 +350,9 @@ fn a_lazy_page_is_zero_and_faults_in_exactly_once() {
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let id = vmos.create(&mut jobs, 4);
+    let vr_16075 = vmos.vr(id);
     aspace
-        .map_region(&mut vmos, BASE, 4, id, 0, Perms::RW)
+        .map_region(&mut vmos, BASE, 4, vr_16075, 0, Perms::RW)
         .unwrap();
     let before = mm.db.free_count();
     assert_eq!(
@@ -387,8 +395,9 @@ fn a_mapping_keeps_its_vmo_and_frames_alive_after_the_creator_goes() {
     let mut aspace = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let id = vmos.create(&mut jobs, 1);
     assert_eq!(vmos.refs(id), Some(1), "the creator's reference");
+    let vr_17512 = vmos.vr(id);
     aspace
-        .map_region(&mut vmos, BASE, 1, id, 0, Perms::R)
+        .map_region(&mut vmos, BASE, 1, vr_17512, 0, Perms::R)
         .unwrap();
     assert_eq!(vmos.refs(id), Some(2), "and the region's");
     aspace
@@ -424,8 +433,9 @@ fn a_vmo_closed_before_a_region_of_it_faults_still_serves_the_fault() {
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let id = vmos.create(&mut jobs, 2);
+    let vr_18948 = vmos.vr(id);
     aspace
-        .map_region(&mut vmos, BASE, 2, id, 0, Perms::RW)
+        .map_region(&mut vmos, BASE, 2, vr_18948, 0, Perms::RW)
         .unwrap();
     vmos.release(&mut mm, &mut jobs, id).unwrap(); // the handle is closed with nothing faulted in yet
     aspace
@@ -452,32 +462,33 @@ fn region_arguments_are_checked_with_specific_errors() {
     let (mut mm, mut vmos, mut a) = setup(40);
     let mut jobs = kcore::job::Jobs::new();
     let id = vmos.create(&mut jobs, 8);
+    let rid = vmos.vr(id);
     let mut r = |a: &mut AddressSpace, start, pages, vmo, off, p| {
         a.map_region(&mut vmos, start, pages, vmo, off, p)
     };
     assert_eq!(
-        r(&mut a, BASE + 1, 1, id, 0, Perms::R),
+        r(&mut a, BASE + 1, 1, rid, 0, Perms::R),
         Err(RegionError::Misaligned)
     );
     assert_eq!(
-        r(&mut a, 0x0000_0040_0000_0000, 1, id, 0, Perms::R),
+        r(&mut a, 0x0000_0040_0000_0000, 1, rid, 0, Perms::R),
         Err(RegionError::NonCanonical)
     );
     assert_eq!(
-        r(&mut a, BASE, 0, id, 0, Perms::R),
+        r(&mut a, BASE, 0, rid, 0, Perms::R),
         Err(RegionError::BadRange)
     );
     assert_eq!(
-        r(&mut a, BASE, 1 << 40, id, 0, Perms::R),
+        r(&mut a, BASE, 1 << 40, rid, 0, Perms::R),
         Err(RegionError::BadRange)
     );
     assert_eq!(
-        r(&mut a, u64::MAX - 4095, 2, id, 0, Perms::R),
+        r(&mut a, u64::MAX - 4095, 2, rid, 0, Perms::R),
         Err(RegionError::BadRange),
         "wraps"
     );
     assert_eq!(
-        r(&mut a, 0x3f_ffff_f000, 2, id, 0, Perms::R),
+        r(&mut a, 0x3f_ffff_f000, 2, rid, 0, Perms::R),
         Err(RegionError::BadRange),
         "crosses the Sv39 hole"
     );
@@ -488,54 +499,61 @@ fn region_arguments_are_checked_with_specific_errors() {
         user: false,
     };
     assert!(matches!(
-        r(&mut a, BASE, 1, id, 0, rwx),
+        r(&mut a, BASE, 1, rid, 0, rwx),
         Err(RegionError::BadPerms(_))
     ));
     assert_eq!(
-        r(&mut a, BASE, 1, 999, 0, Perms::R),
+        r(
+            &mut a,
+            BASE,
+            1,
+            kcore::aspace::VmoRef { id: 999, uid: 999 },
+            0,
+            Perms::R
+        ),
         Err(RegionError::NoSuchVmo)
     );
     assert_eq!(
-        r(&mut a, BASE, 9, id, 0, Perms::R),
+        r(&mut a, BASE, 9, rid, 0, Perms::R),
         Err(RegionError::OutsideVmo)
     );
     assert_eq!(
-        r(&mut a, BASE, 2, id, 7, Perms::R),
+        r(&mut a, BASE, 2, rid, 7, Perms::R),
         Err(RegionError::OutsideVmo)
     );
     assert_eq!(
-        r(&mut a, BASE, 2, id, u64::MAX, Perms::R),
+        r(&mut a, BASE, 2, rid, u64::MAX, Perms::R),
         Err(RegionError::OutsideVmo),
         "offset overflow"
     );
     // Overlap in every direction.
-    assert_eq!(r(&mut a, BASE + 4 * 4096, 4, id, 0, Perms::R), Ok(()));
+    assert_eq!(r(&mut a, BASE + 4 * 4096, 4, rid, 0, Perms::R), Ok(()));
     assert_eq!(
-        r(&mut a, BASE + 6 * 4096, 4, id, 0, Perms::R),
+        r(&mut a, BASE + 6 * 4096, 4, rid, 0, Perms::R),
         Err(RegionError::Overlap),
         "starts inside"
     );
     assert_eq!(
-        r(&mut a, BASE + 2 * 4096, 3, id, 0, Perms::R),
+        r(&mut a, BASE + 2 * 4096, 3, rid, 0, Perms::R),
         Err(RegionError::Overlap),
         "ends inside"
     );
     assert_eq!(
-        r(&mut a, BASE + 3 * 4096, 7, id, 0, Perms::R),
+        r(&mut a, BASE + 3 * 4096, 7, rid, 0, Perms::R),
         Err(RegionError::Overlap),
         "swallows it"
     );
     assert_eq!(
-        r(&mut a, BASE + 5 * 4096, 1, id, 0, Perms::R),
+        r(&mut a, BASE + 5 * 4096, 1, rid, 0, Perms::R),
         Err(RegionError::Overlap),
         "inside it"
     );
     assert_eq!(
-        r(&mut a, BASE, 4, id, 0, Perms::R),
+        r(&mut a, BASE, 4, rid, 0, Perms::R),
         Ok(()),
         "touching is not overlapping"
     );
-    assert_eq!(r(&mut a, BASE + 8 * 4096, 1, id, 0, Perms::R), Ok(()));
+    assert_eq!(r(&mut a, BASE + 8 * 4096, 1, rid, 0, Perms::R), Ok(()));
     a.destroy(&mut mm, &mut vmos, &mut jobs);
 }
 
@@ -550,7 +568,8 @@ fn a_fault_the_translation_cannot_satisfy_but_the_region_allows_maps_the_page_af
         exec: true,
         ..Perms::R
     };
-    a.map_region(&mut vmos, BASE, 2, id, 0, rx).unwrap();
+    let vr_23005 = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 2, vr_23005, 0, rx).unwrap();
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
         .unwrap();
     let mut pt2 = PageTable::from_root(a.table().root());
@@ -564,7 +583,8 @@ fn a_fault_the_translation_cannot_satisfy_but_the_region_allows_maps_the_page_af
     // an access the region itself refuses stays refused
     let ro = Perms::R;
     let id2 = vmos.create(&mut jobs, 1);
-    a.map_region(&mut vmos, BASE + 0x10_0000, 1, id2, 0, ro)
+    let vr_23660 = vmos.vr(id2);
+    a.map_region(&mut vmos, BASE + 0x10_0000, 1, vr_23660, 0, ro)
         .unwrap();
     assert_eq!(
         a.handle_fault(
@@ -586,7 +606,9 @@ fn running_out_of_frames_changes_nothing_and_leaks_nothing() {
     let (mut mm, mut vmos, mut a) = setup(3);
     let mut jobs = kcore::job::Jobs::new();
     let id = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, BASE, 4, id, 0, Perms::RW).unwrap();
+    let vr_24361 = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 4, vr_24361, 0, Perms::RW)
+        .unwrap();
     let free = mm.db.free_count();
     for _ in 0..3 {
         let result = a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Write);
@@ -632,14 +654,21 @@ fn a_vmo_is_charged_whole_when_made_and_credited_back_when_it_goes() {
         )
         .unwrap();
     // five pages fit: the charge is made by the call that makes the VMO, and the root sees the same total
-    let id = vmos.create_in(&mut jobs, 5, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 5, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(jobs.usage(job).unwrap().pages, 5);
     assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 5);
     // a second one that would pass the limit is refused with QUOTA and changes nothing
-    assert_eq!(vmos.create_in(&mut jobs, 4, job), Err(VmoError::Quota));
+    assert_eq!(
+        vmos.create_in(&mut jobs, 4, job, vmos.host_uids(1)),
+        Err(VmoError::Quota)
+    );
     assert_eq!(jobs.usage(job).unwrap().pages, 5);
     // another that fits, in the same job: the allowance is shared; one in the root job is not held to the limit
-    let other = vmos.create_in(&mut jobs, 3, job).unwrap();
+    let other = vmos
+        .create_in(&mut jobs, 3, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(jobs.usage(job).unwrap().pages, 8);
     let free_root = vmos.create(&mut jobs, 1);
     assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 9);
@@ -677,7 +706,7 @@ fn a_vmo_is_charged_whole_when_made_and_credited_back_when_it_goes() {
     assert!(mm.db.free_count() < free_before, "the touches took frames");
     // a VMO is freed, crediting what it was charged and letting go of the job, when its last holder goes: the creator, and (L15) the region that
     // maps it
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(
         jobs.usage(job).unwrap().pages,
         8,
@@ -688,21 +717,23 @@ fn a_vmo_is_charged_whole_when_made_and_credited_back_when_it_goes() {
         .unwrap();
     assert_eq!(jobs.usage(job).unwrap().pages, 3);
     assert_eq!(
-        vmos.create_in(&mut jobs, 6, job),
+        vmos.create_in(&mut jobs, 6, job, vmos.host_uids(1)),
         Err(VmoError::Quota),
         "still not room for six"
     );
-    let again = vmos.create_in(&mut jobs, 5, job).unwrap();
+    let again = vmos
+        .create_in(&mut jobs, 5, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(
         jobs.usage(job).unwrap().pages,
         8,
         "room again after the first VMO went"
     );
-    vmos.release(&mut mm, &mut jobs, again).unwrap();
+    vmos.release(&mut mm, &mut jobs, again.id).unwrap();
     aspace
         .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE + 16 * 4096)
         .unwrap();
-    vmos.release(&mut mm, &mut jobs, other).unwrap();
+    vmos.release(&mut mm, &mut jobs, other.id).unwrap();
     vmos.release(&mut mm, &mut jobs, free_root).unwrap();
     assert_eq!(jobs.usage(job).unwrap().pages, 0);
     jobs.release(job);
@@ -727,19 +758,32 @@ fn the_machines_commit_limit_refuses_with_no_memory_and_a_job_limit_with_quota()
         )
         .unwrap();
     // the job's limit is QUOTA whatever the machine has
-    assert_eq!(vmos.create_in(&mut jobs, 7, job), Err(VmoError::Quota));
-    let a = vmos.create_in(&mut jobs, 6, job).unwrap();
+    assert_eq!(
+        vmos.create_in(&mut jobs, 7, job, vmos.host_uids(1)),
+        Err(VmoError::Quota)
+    );
+    let a = vmos
+        .create_in(&mut jobs, 6, job, vmos.host_uids(1))
+        .unwrap();
     // 4 pages are left in the machine: 5 is the machine's refusal, NO_MEMORY, from a job with no limit of its own
     let free = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    assert_eq!(vmos.create_in(&mut jobs, 5, free), Err(VmoError::NoMemory));
+    assert_eq!(
+        vmos.create_in(&mut jobs, 5, free, vmos.host_uids(1)),
+        Err(VmoError::NoMemory)
+    );
     assert_eq!(
         jobs.usage(JobId::ROOT).unwrap().pages,
         6,
         "a refusal changes nothing"
     );
-    let b = vmos.create_in(&mut jobs, 4, free).unwrap();
+    let b = vmos
+        .create_in(&mut jobs, 4, free, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 10);
-    assert_eq!(vmos.create_in(&mut jobs, 1, free), Err(VmoError::NoMemory));
+    assert_eq!(
+        vmos.create_in(&mut jobs, 1, free, vmos.host_uids(1)),
+        Err(VmoError::NoMemory)
+    );
     let _ = UNLIMITED;
     let (mut mm, mut vmos2) = (
         Mm {
@@ -748,8 +792,8 @@ fn the_machines_commit_limit_refuses_with_no_memory_and_a_job_limit_with_quota()
         },
         vmos,
     );
-    vmos2.release(&mut mm, &mut jobs, a).unwrap();
-    vmos2.release(&mut mm, &mut jobs, b).unwrap();
+    vmos2.release(&mut mm, &mut jobs, a.id).unwrap();
+    vmos2.release(&mut mm, &mut jobs, b.id).unwrap();
     // (the heap's safe point: the grants it did not need are credited)
     let g = jobs.take_heap_grant();
     jobs.credit_own(kcore::job::Own::Heap, g);
@@ -773,9 +817,11 @@ fn running_out_of_frames_cannot_happen_to_committed_memory() {
     // (what the table of a 3-page mapping takes is not committed here: the commit limit is the frames the pages can have)
     jobs.set_commit_limit(3 + small_vmo_grant());
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 3, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 3, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(
-        vmos.create_in(&mut jobs, 1, job),
+        vmos.create_in(&mut jobs, 1, job, vmos.host_uids(1)),
         Err(kcore::aspace::VmoError::NoMemory),
         "the machine's commit is spent"
     );
@@ -805,8 +851,9 @@ fn touch_in_order(committed_first: bool) -> usize {
     if committed_first {
         vmos.commit(&mut mm, &mut jobs, id, 0, 64).unwrap();
     }
+    let vr_33365 = vmos.vr(id);
     aspace
-        .map_region(&mut vmos, BASE, 64, id, 0, Perms::RW)
+        .map_region(&mut vmos, BASE, 64, vr_33365, 0, Perms::RW)
         .unwrap();
     let mut faults = 0;
     for page in 0..64u64 {
@@ -841,9 +888,10 @@ fn fault_around_stays_inside_the_region_and_the_window() {
     let mut jobs = kcore::job::Jobs::new();
     let id = vmos.create(&mut jobs, 64);
     vmos.commit(&mut mm, &mut jobs, id, 0, 64).unwrap();
+    let vr_34523 = vmos.vr(id);
     // a region of 5 pages that starts 3 pages into a 64 KiB window and runs to the window's end: BASE is 64 KiB aligned
     aspace
-        .map_region(&mut vmos, BASE + 3 * 4096, 5, id, 10, Perms::RW)
+        .map_region(&mut vmos, BASE + 3 * 4096, 5, vr_34523, 10, Perms::RW)
         .unwrap();
     aspace
         .handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 5 * 4096, Access::Read)

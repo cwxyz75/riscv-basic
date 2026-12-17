@@ -187,7 +187,13 @@ impl W {
     fn vmo(&mut self, pages: u64, reserve: bool) -> u64 {
         let id = self
             .vmos
-            .create_with(&mut self.jobs, pages, JobId::ROOT, reserve)
+            .create_with(
+                &mut self.jobs,
+                pages,
+                JobId::ROOT,
+                reserve,
+                self.vmos.host_uids(1),
+            )
             .unwrap();
         let p = self.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -610,19 +616,19 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
             &mut W::q(&mut w.jobs),
         )
         .unwrap();
-        w.vmos.retain(id).unwrap();
+        w.vmos.retain(id.id).unwrap();
         (h.0, id)
     };
     w.clear();
     let r = VmoInfo::from_bytes(&w.record(bufvmo, info::VMO));
-    assert_eq!(r.committed_pages, w.vmos.committed_pages(id).unwrap());
+    assert_eq!(r.committed_pages, w.vmos.committed_pages(id.id).unwrap());
     assert_eq!(r.committed_pages, 1);
     // RESIZABLE
     let id = w
         .vmos
-        .create_with(&mut w.jobs, 2, JobId::ROOT, false)
+        .create_with(&mut w.jobs, 2, JobId::ROOT, false, w.vmos.host_uids(1))
         .unwrap();
-    w.vmos.set_resizable(id);
+    w.vmos.set_resizable(id.id);
     let h = {
         let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(

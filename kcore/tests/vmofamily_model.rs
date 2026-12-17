@@ -100,12 +100,13 @@ impl World {
         let id = node.id.unwrap();
         self.m.nodes.push(node);
         let n = self.m.nodes.len() - 1;
+        let vr_idx = self.vmos.vr(id);
         for s in self.spaces.iter_mut() {
             s.map_region(
                 &mut self.vmos,
                 BASE + n as u64 * 0x10_0000,
                 pages,
-                id,
+                vr_idx,
                 0,
                 Perms::RW,
             )
@@ -123,18 +124,24 @@ impl World {
         mode: ChildMode,
     ) -> Result<u64, VmoError> {
         self.vmos.reserve_n(2).unwrap();
-        let c =
-            self.vmos
-                .child_prepare(&mut self.jobs, source, off, len, self.job_ids[job], mode)?;
+        let c = self.vmos.child_prepare(
+            &mut self.jobs,
+            source,
+            off,
+            len,
+            self.job_ids[job],
+            mode,
+            self.vmos.host_uids(2),
+        )?;
         self.vmos
-            .child_attach(&mut self.jobs, c, source, off, len, mode);
+            .child_attach(&mut self.jobs, c.id, source, off, len, mode);
         // (the kernel write-protects the source's mappings after a SNAPSHOT, a space at a time: `ksys::walks`)
         if mode == ChildMode::Snapshot {
             for s in self.spaces.iter_mut() {
-                s.write_protect_vmo(&mut self.mm, source);
+                s.write_protect_vmo(&mut self.mm, self.vmos.vr(source));
             }
         }
-        Ok(c)
+        Ok(c.id)
     }
 
     /// What the kernel does after every call and fault (each logger's sync, `ksys::copy_sync`; here every entry at once).
@@ -171,7 +178,7 @@ impl World {
             if let Some(f) = first.checked_sub(base).or((first + n > base).then_some(0)) {
                 let k = (first + n).saturating_sub(base).saturating_sub(f);
                 for s in spaces.iter_mut() {
-                    s.unmap_vmo_pages(mm, d, f, k);
+                    s.unmap_vmo_pages(mm, self.vmos.vr(d), f, k);
                 }
             }
         });
@@ -274,14 +281,17 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
         };
         for j in 0..2 {
             let pages = 2 + rng.below(6);
-            let id = w.vmos.create_in(&mut w.jobs, pages, w.job_ids[j]).unwrap();
-            w.vmos.set_resizable(id);
+            let id = w
+                .vmos
+                .create_in(&mut w.jobs, pages, w.job_ids[j], w.vmos.host_uids(1))
+                .unwrap();
+            w.vmos.set_resizable(id.id);
             w.add_member(Node {
                 own: vec![None; pages as usize],
                 parent: None,
                 inherit: 0,
                 job: j,
-                id: Some(id),
+                id: Some(id.id),
                 alive: true,
                 open: true,
                 resizable: true,
@@ -581,8 +591,9 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                             .unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, base)
                             .unwrap();
                         let pages = w.m.nodes[i].own.len() as u64;
+                        let vr_id = w.vmos.vr(id);
                         w.spaces[si]
-                            .map_region(&mut w.vmos, base, pages, id, 0, Perms::RW)
+                            .map_region(&mut w.vmos, base, pages, vr_id, 0, Perms::RW)
                             .unwrap();
                     }
                     w.sync();
@@ -619,7 +630,8 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                             0,
                             1,
                             w.job_ids[1 - job],
-                            ChildMode::Snapshot
+                            ChildMode::Snapshot,
+                            w.vmos.host_uids(2)
                         ),
                         Err(VmoError::JobMismatch),
                         "{ctx}: a SNAPSHOT child is charged to the source's job"
@@ -631,7 +643,8 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                             pages,
                             1,
                             w.job_ids[job],
-                            ChildMode::Private
+                            ChildMode::Private,
+                            w.vmos.host_uids(2)
                         ),
                         Err(VmoError::OutOfRange)
                     );
@@ -639,10 +652,18 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     let before = w.vmos.count();
                     let c = w
                         .vmos
-                        .child_prepare(&mut w.jobs, id, 0, 1, w.job_ids[job], ChildMode::Snapshot)
+                        .child_prepare(
+                            &mut w.jobs,
+                            id,
+                            0,
+                            1,
+                            w.job_ids[job],
+                            ChildMode::Snapshot,
+                            w.vmos.host_uids(2),
+                        )
                         .unwrap();
-                    assert!(!w.vmos.has_parent(c));
-                    w.vmos.release(&mut w.mm, &mut w.jobs, c).unwrap();
+                    assert!(!w.vmos.has_parent(c.id));
+                    w.vmos.release(&mut w.mm, &mut w.jobs, c.id).unwrap();
                     assert_eq!(w.vmos.count(), before, "{ctx}: nothing was made");
                 }
                 12 => {
@@ -696,10 +717,11 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                             w.job_ids[job],
                             ChildMode::Private,
                             false,
+                            w.vmos.host_uids(2),
                         )
                         .unwrap();
                     w.vmos
-                        .child_attach(&mut w.jobs, r, id, off, len, ChildMode::Private);
+                        .child_attach(&mut w.jobs, r.id, id, off, len, ChildMode::Private);
                     assert_eq!(
                         [w.usage(0), w.usage(1)],
                         before,
@@ -710,16 +732,17 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                         .vmos
                         .child_prepare_as(
                             &mut w.jobs,
-                            r,
+                            r.id,
                             0,
                             len,
                             w.job_ids[job],
                             ChildMode::Private,
                             true,
+                            w.vmos.host_uids(2),
                         )
                         .unwrap();
                     w.vmos
-                        .child_attach(&mut w.jobs, x, r, 0, len, ChildMode::Private);
+                        .child_attach(&mut w.jobs, x.id, r.id, 0, len, ChildMode::Private);
                     let mut gone = before;
                     gone[job] += len;
                     assert_eq!(
@@ -728,14 +751,14 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                         "{ctx}: the writable child is charged its whole size"
                     );
                     // (the read-only child lives on through its child, as an image file's VMO does once its handle is closed)
-                    w.vmos.release(&mut w.mm, &mut w.jobs, r).unwrap();
+                    w.vmos.release(&mut w.mm, &mut w.jobs, r.id).unwrap();
                     let rn = w.m.nodes.len();
                     w.m.nodes.push(Node {
                         own: vec![None; len as usize],
                         parent: Some((i, off)),
                         inherit: len,
                         job,
-                        id: Some(r),
+                        id: Some(r.id),
                         alive: false,
                         open: false,
                         resizable: false,
@@ -745,7 +768,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                         parent: Some((rn, 0)),
                         inherit: len,
                         job,
-                        id: Some(x),
+                        id: Some(x.id),
                         alive: true,
                         open: true,
                         resizable: false,
@@ -832,16 +855,26 @@ fn a_chain_of_children_is_at_most_64_deep_and_a_refusal_changes_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let mut cur = vmos.create_in(&mut jobs, 2, job).unwrap();
-    vmos.write(&mut mm, &mut jobs, cur, 0, &[7]).unwrap();
+    let mut cur = vmos
+        .create_in(&mut jobs, 2, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, cur.id, 0, &[7]).unwrap();
     let mut made = vec![cur];
     let mut refused = false;
     for _ in 0..(MAX_FAMILY_DEPTH + 4) {
         vmos.reserve_n(2).unwrap();
         let before = vmos.count();
-        match vmos.child_prepare(&mut jobs, cur, 0, 2, job, ChildMode::Private) {
+        match vmos.child_prepare(
+            &mut jobs,
+            cur.id,
+            0,
+            2,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        ) {
             Ok(c) => {
-                vmos.child_attach(&mut jobs, c, cur, 0, 2, ChildMode::Private);
+                vmos.child_attach(&mut jobs, c.id, cur.id, 0, 2, ChildMode::Private);
                 cur = c;
                 made.push(c);
             }
@@ -855,19 +888,27 @@ fn a_chain_of_children_is_at_most_64_deep_and_a_refusal_changes_nothing() {
     }
     assert!(refused, "the 65th link is refused");
     let mut b = [0u8; 1];
-    vmos.read(&mut mm, cur, 0, &mut b).unwrap();
+    vmos.read(&mut mm, cur.id, 0, &mut b).unwrap();
     assert_eq!(b[0], 7);
     // a SNAPSHOT of the root now would push every leaf one level down: refused, and the leaf still reads 7 (the limit covers descendants)
     vmos.reserve_n(2).unwrap();
     assert_eq!(
-        vmos.child_prepare(&mut jobs, made[0], 0, 2, job, ChildMode::Snapshot),
+        vmos.child_prepare(
+            &mut jobs,
+            made[0].id,
+            0,
+            2,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2)
+        ),
         Err(VmoError::TooDeep),
         "the descendants count"
     );
-    vmos.read(&mut mm, cur, 0, &mut b).unwrap();
+    vmos.read(&mut mm, cur.id, 0, &mut b).unwrap();
     assert_eq!(b[0], 7);
     for id in made.into_iter().rev() {
-        vmos.release(&mut mm, &mut jobs, id).unwrap();
+        vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     }
     assert_eq!(vmos.count(), 0);
     assert_eq!(
@@ -887,36 +928,46 @@ fn a_write_takes_over_the_frame_when_no_other_leaf_can_see_it_and_copies_otherwi
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 2, job).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[7]).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 4096, &[8]).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, 2, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[7]).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 4096, &[8]).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 2, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            2,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 2, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 2, ChildMode::Snapshot);
     assert_eq!(vmos.frames_held(), 2, "the hidden node holds the two pages");
     // the source writes page 0: the child still sees it, so it is copied
-    vmos.write(&mut mm, &mut jobs, src, 0, &[70]).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[70]).unwrap();
     assert_eq!(vmos.frames_held(), 3, "a copy");
     // the child writes page 0: the source holds its own, nothing else sees the old frame, so the child takes it over
     let used = mm.db.free_count();
-    vmos.write(&mut mm, &mut jobs, c, 0, &[71]).unwrap();
+    vmos.write(&mut mm, &mut jobs, c.id, 0, &[71]).unwrap();
     assert_eq!(vmos.frames_held(), 3, "taken over, not copied");
     assert_eq!(mm.db.free_count(), used, "no frame was taken");
     // page 1 is still seen by both: the first writer copies, the second takes over
-    vmos.write(&mut mm, &mut jobs, c, 4096, &[81]).unwrap();
+    vmos.write(&mut mm, &mut jobs, c.id, 4096, &[81]).unwrap();
     assert_eq!(vmos.frames_held(), 4, "a copy");
-    vmos.write(&mut mm, &mut jobs, src, 4096, &[80]).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 4096, &[80]).unwrap();
     assert_eq!(vmos.frames_held(), 4, "taken over");
     let mut b = [0u8; 1];
     for (id, page, want) in [(src, 0, 70), (c, 0, 71), (src, 1, 80), (c, 1, 81)] {
-        vmos.read(&mut mm, id, page * 4096, &mut b).unwrap();
-        assert_eq!(b[0], want, "vmo {id} page {page}");
+        vmos.read(&mut mm, id.id, page * 4096, &mut b).unwrap();
+        assert_eq!(b[0], want, "vmo {} page {page}", id.id);
     }
     vmos.audit_families(true).unwrap();
     for id in [src, c] {
-        vmos.release(&mut mm, &mut jobs, id).unwrap();
+        vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     }
     assert_eq!(vmos.count(), 0);
     assert_eq!(mm.db.free_count(), free0);
@@ -933,13 +984,23 @@ fn two_buffers_that_alias_one_inherited_page_both_verify_and_copy() {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let src = vmos.create_in(&mut jobs, 1, job).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[5]).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[5]).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 1, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            1,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 1, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 1, ChildMode::Snapshot);
     let user_rw = Perms {
         user: true,
         ..Perms::RW
@@ -959,8 +1020,8 @@ fn two_buffers_that_alias_one_inherited_page_both_verify_and_copy() {
     copy_to_user_verified(&mut space, &mut mm, a2 + 8, &[2; 8]).expect("the second buffer");
     common::sync_every_copy(std::iter::once(&mut space), &mut mm, &mut vmos);
     space.destroy(&mut mm, &mut vmos, &mut jobs);
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
-    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
 }
 
 /// T305 B: a family's running totals (`Vmos::totals`, what a section's end publishes without walking the family) agree with a walk of every slot
@@ -988,8 +1049,10 @@ fn the_running_totals_agree_with_a_recount() {
                     1 + rng.below(8)
                 };
                 vmos.reserve_one().unwrap();
-                let id = vmos.create_in(&mut jobs, pages, job).unwrap();
-                live.push((id, pages));
+                let id = vmos
+                    .create_in(&mut jobs, pages, job, vmos.host_uids(1))
+                    .unwrap();
+                live.push((id.id, pages));
             }
             2 if !live.is_empty() => {
                 let (id, pages) = live[rng.below(live.len() as u64) as usize];
@@ -1010,11 +1073,17 @@ fn the_running_totals_agree_with_a_recount() {
             5 if !live.is_empty() && live.len() < 40 => {
                 let (id, pages) = live[rng.below(live.len() as u64) as usize];
                 if vmos.reserve_n(2).is_ok() {
-                    if let Ok(c) =
-                        vmos.child_prepare(&mut jobs, id, 0, pages, job, ChildMode::Snapshot)
-                    {
-                        vmos.child_attach(&mut jobs, c, id, 0, pages, ChildMode::Snapshot);
-                        live.push((c, pages));
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        id,
+                        0,
+                        pages,
+                        job,
+                        ChildMode::Snapshot,
+                        vmos.host_uids(2),
+                    ) {
+                        vmos.child_attach(&mut jobs, c.id, id, 0, pages, ChildMode::Snapshot);
+                        live.push((c.id, pages));
                     }
                 }
             }
@@ -1064,11 +1133,13 @@ fn a_dying_dma_vmo_is_counted_once() {
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.set_dma_total_cap(1000);
     let free0 = mm.db.free_count() as u64;
-    let id = vmos.create_dma_in(&mut mm, &mut jobs, 300, job).unwrap();
+    let id = vmos
+        .create_dma_in(&mut mm, &mut jobs, 300, job, vmos.host_uids(1))
+        .unwrap();
     let held = |mm: &Mm<FakeMem>| free0 - mm.db.free_count() as u64;
     let t = vmos.totals();
     assert_eq!(t.frames + t.dma, held(&mm), "a live DMA VMO");
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     loop {
         let t = vmos.totals();
         assert_eq!(t, vmos.recount());
@@ -1103,13 +1174,23 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     ];
     spaces[0].set_owner_fresh(1);
     spaces[1].set_owner_fresh(2);
-    let src = vmos.create_in(&mut jobs, 1, job).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[5]).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[5]).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 1, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            1,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 1, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 1, ChildMode::Snapshot);
     let user_rw = Perms {
         user: true,
         ..Perms::RW
@@ -1123,7 +1204,7 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
         .unwrap();
     // the child's page is written by thread 7: the inherited frame it shared is replaced by a copy, and thread 7 owes the spaces that mapped it a clear
     vmos.set_logger(7);
-    vmos.write(&mut mm, &mut jobs, c, 0, &[9]).unwrap();
+    vmos.write(&mut mm, &mut jobs, c.id, 0, &[9]).unwrap();
     assert!(vmos.has_copies_of(7) && !vmos.has_copies_of(0));
     let (mut named, mut visited, mut cleared) = (Vec::new(), Vec::new(), 0);
     while let Some(mut w) = vmos.copy_sync_begin(7) {
@@ -1150,6 +1231,6 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     for s in spaces {
         s.destroy(&mut mm, &mut vmos, &mut jobs);
     }
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
-    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
 }

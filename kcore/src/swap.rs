@@ -18,7 +18,7 @@
 //! amendment 2026-12-08 (l)). The areas' table (`AREA_OBJ`, `AREA_NO`) is read and written with no lock; the slot map is the machine's (`kcore::swapmap`,
 //! LGS2: a slot is claimed and freed by a compare-and-swap, with no lock). Nothing here waits.
 
-use crate::aspace::PagerNeed;
+use crate::aspace::{PagerNeed, VmoRef};
 use crate::frame::Pfn;
 use crate::job::SWAP_AREA_SHIFT;
 use crate::object::ObjId;
@@ -75,8 +75,11 @@ pub fn counts() -> (u64, u64, u64, u64) {
 pub const WINDOW_MAX: usize = 64;
 
 /// The wait of a thread that found the machine out of frames and a write-out under way: its `vmo` in the area's list of waiters (no VMO has this id: a family's tag is below
-/// 2^32 in the high half), ended by the next write that is acknowledged.
-pub const ROOM_VMO: u64 = u64::MAX;
+/// 2^32 in the high half; nor this uid: uids stop at `vmofam::UID_LIMIT`), ended by the next write that is acknowledged.
+pub const ROOM_VMO: VmoRef = VmoRef {
+    id: u64::MAX,
+    uid: u64::MAX,
+};
 
 /// What an I/O in flight is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +101,8 @@ pub const IO_SENT: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Io {
     pub kind: Kind,
-    pub vmo: u64,
+    /// The VMO whose page this is: a `VmoRef`, so an answer that comes after the VMO went (and its place was made again) finds it gone (OD415).
+    pub vmo: VmoRef,
     pub page: u64,
     /// The slot, a global number (`Jobs::swap_alloc`).
     pub slot: u64,
@@ -147,7 +151,7 @@ pub struct Area {
     /// Its slot in the areas' table (`area_claim`), freed with it.
     pub slot: usize,
     /// The VMO the window is (held by the area: `Vmos::hold_swap_window`).
-    window_vmo: u64,
+    window_vmo: VmoRef,
     /// The pinned frames of the window.
     window: Vec<Pfn>,
     /// One entry per window page: the I/O that has it, if one.
@@ -168,7 +172,7 @@ impl Area {
     #[allow(clippy::result_large_err)]
     pub fn new(
         pager: u64,
-        window_vmo: u64,
+        window_vmo: VmoRef,
         window: Vec<Pfn>,
     ) -> Result<Area, (AttachError, Vec<Pfn>)> {
         let mut io: Vec<Option<Io>> = Vec::new();
@@ -192,7 +196,7 @@ impl Area {
     }
 
     /// The window's VMO.
-    pub fn window_vmo(&self) -> u64 {
+    pub fn window_vmo(&self) -> VmoRef {
         self.window_vmo
     }
 
@@ -236,7 +240,7 @@ impl Area {
     }
 
     /// The index of the read in flight for page `page` of `vmo`, if one (a second reader of the page joins it).
-    pub fn find_read(&self, vmo: u64, page: u64) -> Option<usize> {
+    pub fn find_read(&self, vmo: VmoRef, page: u64) -> Option<usize> {
         self.io
             .iter()
             .position(|s| s.is_some_and(|i| i.kind == Kind::Read && i.vmo == vmo && i.page == page))
@@ -279,7 +283,7 @@ impl Area {
 
     /// Is an I/O in flight on this area for page `page` of VMO `vmo` (a read or a write)? A page is never put out again while one is (on any area: the
     /// stage asks each area in turn): the answer of the first could be taken for the second's, when the page was dropped and made again meanwhile.
-    pub fn busy(&self, vmo: u64, page: u64) -> bool {
+    pub fn busy(&self, vmo: VmoRef, page: u64) -> bool {
         self.io
             .iter()
             .any(|s| s.is_some_and(|i| i.vmo == vmo && i.page == page))
@@ -407,14 +411,14 @@ pub enum Stage {
 /// Begin the write-out of page `page` of VMO `id` (T324): the page is put in transit and its frame is pinned, in one section of the family (so the
 /// page and its pin cannot part). `None`, and nothing changed, when the page is not one the sweep may take (see `Vmos::swap_begin`) or the pin cannot be
 /// had. The caller now takes every mapping of the page away and has every hart drop its translations (TLB2), then `out_stage`s it.
-pub fn out_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64, page: u64) -> Option<Pfn> {
+pub fn out_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: VmoRef, page: u64) -> Option<Pfn> {
     let s = mem.fam(id);
     let pfn = {
         let db = &s.mm.db;
-        s.vmos.swap_begin(id, page, &|f| db.is_pinned(f))?
+        s.vmos.swap_begin(id.id, page, &|f| db.is_pinned(f))?
     };
     if s.mm.db.pin(pfn).is_err() {
-        s.vmos.swap_cancel(id, page, pfn);
+        s.vmos.swap_cancel(id.id, page, pfn);
         return None;
     }
     STAGING.fetch_add(1, Ordering::AcqRel);
@@ -423,8 +427,8 @@ pub fn out_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64, page: u64) -> 
 
 /// Give up a write-out that began (`out_begin`) and was not staged: the page is clean again if it is still in transit, and the pin is given back (the frame
 /// is freed if the page went and the pin was all that held it).
-pub fn out_abandon<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64, page: u64, pfn: Pfn) {
-    mem.fam(id).vmos.swap_cancel(id, page, pfn);
+pub fn out_abandon<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: VmoRef, page: u64, pfn: Pfn) {
+    mem.fam(id).vmos.swap_cancel(id.id, page, pfn);
     unpin_staging(mem, pfn);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
 }
@@ -444,12 +448,12 @@ fn unpin_staging<M: PhysMem>(mem: &mut dyn MemAccess<M>, pfn: Pfn) {
 fn stage_claim<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     area: u64,
-    id: u64,
+    id: VmoRef,
     page: u64,
     pfn: Pfn,
 ) -> Result<u64, Stage> {
     let s = mem.fam(id);
-    let held = s.vmos.swap_transit_frame(id, page) == Some(pfn)
+    let held = s.vmos.swap_transit_frame(id.id, page) == Some(pfn)
         && s.mm.db.refs(pfn) == Some(2)
         && s.mm.db.pins(pfn) == Some(1);
     if !held {
@@ -471,7 +475,7 @@ fn stage_claim<M: PhysMem>(
 pub fn out_stage<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     swap: &mut Area,
-    id: u64,
+    id: VmoRef,
     page: u64,
     pfn: Pfn,
 ) -> Stage {
@@ -543,13 +547,13 @@ pub fn out_done<M: PhysMem>(
     // (the index's reference is the frame's only holder: a mapping made since (a fault-around, a takeover's copy) or a pin means a store may be in the frame that the copy
     // lacks, or the frame is another page's now)
     let alone = s.mm.db.refs(io.pfn) == Some(1) && s.mm.db.pins(io.pfn) == Some(0);
-    if ok && alone && s.vmos.swap_commit(io.vmo, io.page, io.pfn, io.slot) {
+    if ok && alone && s.vmos.swap_commit(io.vmo.id, io.page, io.pfn, io.slot) {
         // (the page is the slot's now; the index's reference was all that held the frame)
         let _ = s.mm.db.dec(io.pfn);
         WRITTEN.fetch_add(1, Ordering::Relaxed);
         return Outcome::Swapped;
     }
-    s.vmos.swap_cancel(io.vmo, io.page, io.pfn);
+    s.vmos.swap_cancel(io.vmo.id, io.page, io.pfn);
     s.jobs.machine().swap().free(io.slot);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
     Outcome::Kept
@@ -613,20 +617,36 @@ pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Area, need: P
 pub enum Read {
     /// The page is in a frame again, in its place; the waiters are owed a wake (`ksys::pager::end_waits`).
     Brought {
-        vmo: u64,
+        vmo: VmoRef,
         page: u64,
     },
     /// The read failed: the page is still out on swap (its slot kept), its frame is freed; the waiters fail.
     Failed {
-        vmo: u64,
+        vmo: VmoRef,
         page: u64,
     },
     /// The page went (its VMO was destroyed or decommitted) while the read was in flight: the frame is freed; the waiters are woken to look again.
     Gone {
-        vmo: u64,
+        vmo: VmoRef,
         page: u64,
     },
     Stray,
+}
+
+/// The read of `io` is done and its frame holds the page: if the page still waits for this very slot the frame becomes the page's and the slot goes back
+/// (`true`); else nothing changes. A frame of its own (KT13).
+#[inline(never)]
+fn read_lands<M: PhysMem>(mem: &mut dyn MemAccess<M>, io: &Io) -> bool {
+    let (vmo, page) = (io.vmo, io.page);
+    let s = mem.fam(vmo);
+    if s.vmos.swap_slot_at(vmo.id, page) == Some(io.slot)
+        && s.vmos.swap_in_page(vmo.id, page, io.pfn) == Some(io.slot)
+    {
+        s.jobs.machine().swap().free(io.slot);
+        READ.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// The swap pager says the read on window page `idx` of `area` is done.
@@ -648,16 +668,8 @@ pub fn in_done<M: PhysMem>(
     match wpfn {
         Some(w) if ok => {
             crate::aspace::copy_frame(mem.mm(), w, io.pfn);
-            // (the page still waits for this very slot: the frame becomes the page's, and the slot goes back)
-            {
-                let s = mem.fam(vmo);
-                if s.vmos.swap_slot_at(vmo, page) == Some(io.slot)
-                    && s.vmos.swap_in_page(vmo, page, io.pfn) == Some(io.slot)
-                {
-                    s.jobs.machine().swap().free(io.slot);
-                    READ.fetch_add(1, Ordering::Relaxed);
-                    return Read::Brought { vmo, page };
-                }
+            if read_lands(mem, &io) {
+                return Read::Brought { vmo, page };
             }
             // (a frame of no family's: its VMO may be gone with its family, so it goes back under the frame lock alone)
             let _ = mem.mm().db.dec(io.pfn);
@@ -671,24 +683,30 @@ pub fn in_done<M: PhysMem>(
     }
 }
 
+/// One I/O of a dead area is undone (a write: the page keeps its frame and the slot goes back; a read: its frame is freed). A frame of its own (KT13).
+#[inline(never)]
+fn undo_io<M: PhysMem>(mem: &mut dyn MemAccess<M>, io: &Io) {
+    let s = mem.fam(io.vmo);
+    match io.kind {
+        Kind::Write => {
+            s.vmos.swap_cancel(io.vmo.id, io.page, io.pfn);
+            s.jobs.machine().swap().free(io.slot);
+            GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+        }
+        Kind::Read => {
+            let _ = mem.mm().db.dec(io.pfn);
+            FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Area `area`'s swap pager died (T324; KERNEL-V1-SPEC 4.4 and 4.7 as amended 2026-12-01): every I/O in flight is undone (a write: the page keeps its frame,
 /// its slot goes back, its pin is given up; a read: its frame is freed and the page stays out on swap, where a touch is a PAGER exception from now on), the
 /// window is unpinned, and the commit limit falls by the area's slots. Nothing committed is taken away. The area is the caller's (taken out of its pager's
 /// body under its lock, with `alive` cleared in the same hold), so this runs once per area. Returns the slots the area had.
 pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, mut swap: Area) -> u64 {
     while let Some(io) = swap.take_any() {
-        let s = mem.fam(io.vmo);
-        match io.kind {
-            Kind::Write => {
-                s.vmos.swap_cancel(io.vmo, io.page, io.pfn);
-                s.jobs.machine().swap().free(io.slot);
-                GIVEN_UP.fetch_add(1, Ordering::Relaxed);
-            }
-            Kind::Read => {
-                let _ = mem.mm().db.dec(io.pfn);
-                FAILED.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        undo_io(mem, &io);
     }
     // (the window frames were pinned at attach: the pins go now, and the area's hold on the window VMO)
     let (area, wv) = (swap.pager, swap.window_vmo);
@@ -700,7 +718,7 @@ pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, mut swap: Area) -> u64 {
         }
     }
     let f = mem.fam(wv);
-    f.vmos.release_swap_window(f.mm, f.jobs, wv);
+    f.vmos.release_swap_window(f.mm, f.jobs, wv.id);
     // (a dead area has no I/O and no window: what was on it fails as a page of a dead pager does)
     mem.jobs().swap_kill(area)
 }
@@ -717,7 +735,7 @@ mod tests {
     fn io(kind: Kind, page: u64) -> Io {
         Io {
             kind,
-            vmo: 1,
+            vmo: crate::aspace::VmoRef { id: 1, uid: 1 },
             page,
             slot: 5,
             pfn: 7,
@@ -730,7 +748,12 @@ mod tests {
     /// pager answered the first before the flusher gave its claim back, and a second was put on the page and claimed by another flusher).
     #[test]
     fn a_stale_claim_end_leaves_a_later_io_alone() {
-        let mut a = Area::new(1, 0, alloc::vec![1, 2]).unwrap();
+        let mut a = Area::new(
+            1,
+            crate::aspace::VmoRef { id: 0, uid: 0 },
+            alloc::vec![1, 2],
+        )
+        .unwrap();
         assert!(a.put(0, io(Kind::Write, 3)));
         let (idx, first) = a.claim().unwrap();
         assert_eq!(idx, 0);
@@ -746,5 +769,22 @@ mod tests {
         a.claim_done(0, second.seq, false);
         assert_eq!(a.io(0).unwrap().sent, IO_UNSENT);
         assert!(a.take(0).is_some());
+    }
+
+    /// VID1 (OD415): a read in flight is found by VMO **and** uid: the same id with another uid is another VMO's page.
+    #[test]
+    fn a_read_in_flight_is_found_by_the_uid_as_well_as_the_id() {
+        use crate::aspace::VmoRef;
+        let mut a = Area::new(1, VmoRef { id: 0, uid: 0 }, alloc::vec![1, 2]).unwrap();
+        let mut r = io(Kind::Read, 2);
+        r.vmo = VmoRef { id: 4, uid: 40 };
+        assert!(a.put(0, r));
+        assert_eq!(a.find_read(VmoRef { id: 4, uid: 40 }, 2), Some(0));
+        assert_eq!(
+            a.find_read(VmoRef { id: 4, uid: 41 }, 2),
+            None,
+            "another uid at the same id"
+        );
+        assert_eq!(a.find_read(VmoRef { id: 5, uid: 40 }, 2), None);
     }
 }

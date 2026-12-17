@@ -106,7 +106,7 @@ enum After {
     /// A thread's display name: the one read for the NAME topic, or the one `object_set_name` gave (written to the scheduler after the section).
     Label(kcore::sched::Tid, kcore::name::DisplayName),
     /// The SNAPSHOT `(source, child)` whose walk is owed.
-    Snapshot(u64, u64),
+    Snapshot(kcore::aspace::VmoRef, kcore::aspace::VmoRef),
 }
 
 impl KernelMachine {
@@ -138,7 +138,7 @@ impl KernelMachine {
     }
 
     /// The SNAPSHOT whose walk the call's section left (taken).
-    fn take_snapshot(&mut self) -> Option<(u64, u64)> {
+    fn take_snapshot(&mut self) -> Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)> {
         match self.after {
             After::Snapshot(s, c) => {
                 self.after = After::Nothing;
@@ -348,7 +348,10 @@ impl ksys::Machine for KernelMachine {
         self.after = After::Label(tid, name);
         true
     }
-    fn defer_snapshot(&mut self, (source, child): (u64, u64)) -> bool {
+    fn defer_snapshot(
+        &mut self,
+        (source, child): (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
+    ) -> bool {
         self.after = After::Snapshot(source, child);
         true
     }
@@ -609,7 +612,7 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
 fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     let (kept, ending) = mem_section(false, |m| {
         let f = m.mem.fam(call.id);
-        let kept = f.vmos.range_end(f.mm, f.jobs, call.id, ok);
+        let kept = f.vmos.range_end(f.mm, f.jobs, call.id.id, ok);
         let ending = if ok {
             ksys::pager::pager_shrunk(&mut *m.mem, call.id)
         } else {
@@ -663,7 +666,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
 /// The walk of a SNAPSHOT a call's section made (`(source, child)`, its fence up): begun in a memory-only section of its own, then `walk_run`. A frame of its own
 /// (KT13).
 #[inline(never)]
-fn snapshot_run(sc: (u64, u64)) {
+fn snapshot_run(sc: (kcore::aspace::VmoRef, kcore::aspace::VmoRef)) {
     let mut w = ksys::VmoWalk::EMPTY;
     mem_section(false, |m| ksys::walks::snapshot_walk_begin(m, sc, &mut w));
     walk_run(w);
@@ -873,7 +876,7 @@ fn swap_step(between: Between) -> Option<u64> {
 /// The write-out of one page (T324): begin (the page is in transit, its frame pinned), take every mapping of it away one address space at a time with the
 /// harts that ran it shot down (TLB2), and stage the write if nothing touched the page meanwhile. A frame of its own (KT13).
 #[inline(never)]
-fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
+fn swap_out_page(vmo: kcore::aspace::VmoRef, page: u64, between: Between) -> kcore::swap::Stage {
     let Some((pfn, mut walk)) = pass_section(|c| ksys::swap::swap_out_begin(c, vmo, page)) else {
         return kcore::swap::Stage::GivenUp;
     };
@@ -1186,7 +1189,7 @@ struct KMap<'a> {
     cx: &'a mut super::call::CallCx,
     n: usize,
     a2: [u64; 6],
-    walk: Option<(u64, u64)>,
+    walk: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
 }
 
 impl ksys::MapOps<Reply> for KMap<'_> {
@@ -1294,7 +1297,7 @@ fn map_final(
     cx: &mut super::call::CallCx,
     (n, a): (usize, [u64; 6]),
     plan: &ksys::TablePlan,
-    walk: &mut Option<(u64, u64)>,
+    walk: &mut Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
 ) -> Final {
     call_section(cx, (false, Sp::Call(n, &a)), |c| {
         let r = match ksys::map_section(c, n, &a, plan) {
@@ -1563,8 +1566,10 @@ fn copy_sync(between: Between) {
 /// The stranger look (`kcore::aspace::Vmos::strangers_check`) a killed thread's call kept in the family of VMO `vmo` is not going to be asked for again:
 /// it goes (ASF1, OD292), in a memory-only section (OMM3: no `OBJ0`). A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn look_abandon(vmo: u64, look: u64) {
-    mem_section(true, |m| m.mem.fam(vmo).vmos.strangers_abandon(look));
+pub(super) fn look_abandon(vmo: kcore::aspace::VmoRef, look: u64) {
+    // (no uid check, `MemAccess::family_of`: the look is removed by its key, a thread's id, which never repeats (CNT1); a family that took the place since has no look
+    // of that key, and one that is gone has none to remove)
+    mem_section(true, |m| m.mem.family_of(vmo).vmos.strangers_abandon(look));
 }
 
 /// The point between two sections of the copy sync (KW1, ASF1, OD290), its caller's (M37, M40, OMM3): in a call's tail a preemption point (`irq::window`); on a

@@ -28,7 +28,9 @@ fn resolve<M: PhysMem>(
     let cow = access == Access::Write && t.is_some_and(|t| !t.perms.write);
     if t.is_none() || cow {
         // (the fault runs under the family of the region's VMO, T305 B)
-        let (vmo, key) = aspace.family_at(page).unwrap_or((0, 0));
+        let (vmo, key) = aspace
+            .family_at(page)
+            .unwrap_or((crate::aspace::VmoRef::NONE, 0));
         let s = mem.fam_keyed(vmo, key);
         aspace
             .handle_fault(s.mm, s.vmos, s.jobs, page, access)

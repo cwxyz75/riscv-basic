@@ -738,7 +738,15 @@ fn run(mutant: u8) {
             f.vmos.reserve_n(2).unwrap();
             let c = f
                 .vmos
-                .child_prepare(f.jobs, b_vmo, 0, PAGES, job, ChildMode::Snapshot)
+                .child_prepare(
+                    f.jobs,
+                    b_vmo,
+                    0,
+                    PAGES,
+                    job,
+                    ChildMode::Snapshot,
+                    f.vmos.host_uids(2),
+                )
                 .unwrap();
             f.vmos
                 .child_attach(f.jobs, c, b_vmo, 0, PAGES, ChildMode::Snapshot);

@@ -65,31 +65,34 @@ fn world() -> W {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let code = vmos.create(&mut jobs, 1);
+    let vr_2338 = vmos.vr(code);
     us.shared
         .procs
         .get(&2)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+        .map_region(&mut vmos, CODE, 1, vr_2338, 0, Perms::RX.user())
         .unwrap();
     let data = vmos.create(&mut jobs, 1);
+    let vr_2586 = vmos.vr(data);
     us.shared
         .procs
         .get(&2)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, CODE + 0x10_000, 1, data, 0, Perms::RW.user())
+        .map_region(&mut vmos, CODE + 0x10_000, 1, vr_2586, 0, Perms::RW.user())
         .unwrap();
     let rec = vmos.create(&mut jobs, 1);
+    let vr_2821 = vmos.vr(rec);
     us.shared
         .procs
         .get(&1)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
+        .map_region(&mut vmos, REC, 1, vr_2821, 0, Perms::RW.user())
         .unwrap();
     let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
@@ -1005,13 +1008,14 @@ fn the_spawn_record_is_a_versioned_ptr_size_record() {
     let mut w = world();
     // a second page after the record's, so that a record can cross the boundary
     let more = w.vmos.create(&mut w.jobs, 1);
+    let vr_more = w.vmos.vr(more);
     w.us.shared
         .procs
         .get(&1)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut w.vmos, REC + 4096, 1, more, 0, Perms::RW.user())
+        .map_region(&mut w.vmos, REC + 4096, 1, vr_more, 0, Perms::RW.user())
         .unwrap();
     let bytes = |w: &W, n: usize| -> Vec<u8> {
         let mut v: Vec<u8> = w.plain().iter().flat_map(|x| x.to_le_bytes()).collect();

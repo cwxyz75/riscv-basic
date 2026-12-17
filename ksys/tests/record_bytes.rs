@@ -140,17 +140,19 @@ fn a_threads_record_pays_for_what_it_holds() {
         let s = p2.aspace.held_mut();
         s.set_meter(JobId::ROOT);
         s.reserve_regions(&mut jobs, 2).unwrap();
-        s.map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+        let vr_5599 = vmos.vr(code);
+        s.map_region(&mut vmos, CODE, 1, vr_5599, 0, Perms::RX.user())
             .unwrap();
     }
     let rec = vmos.create(&mut jobs, 1);
+    let vr_5844 = vmos.vr(rec);
     us.shared
         .procs
         .get(&1)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
+        .map_region(&mut vmos, REC, 1, vr_5844, 0, Perms::RW.user())
         .unwrap();
     let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
@@ -272,7 +274,8 @@ fn a_processs_record_pays_for_what_it_holds() {
             let pid = us.procs.keys().max().unwrap();
             let s = us.shared.procs.get(&pid).unwrap().aspace.held_mut();
             s.reserve_regions(&mut jobs, 1).unwrap();
-            s.map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+            let vr_10273 = vmos.vr(code);
+            s.map_region(&mut vmos, CODE, 1, vr_10273, 0, Perms::RX.user())
                 .unwrap();
         }
         us.shared

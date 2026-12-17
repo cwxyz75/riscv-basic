@@ -330,7 +330,7 @@ fn shared_check<M: PhysMem>(
     if need.write && !m.perms.write {
         return Err(Status::AccessDenied);
     }
-    if need.stable && !mem.fam_keyed(m.vmo, m.fam).vmos.futex_stable(m.vmo) {
+    if need.stable && !mem.fam_keyed(m.vmo, m.fam).vmos.futex_stable(m.vmo.id) {
         return Err(Status::BadState);
     }
     Ok(())
@@ -387,6 +387,37 @@ pub fn futex_wait_resolve<M: PhysMem>(
     futex_wait_resolve_in(spaces.get_mut(me), mem, me, (a, buckets))
 }
 
+/// The futex a wait is on: a shared wait's key is made from its mapping (readable, stable), a private one's from the process and the address. A frame of its
+/// own (KT13).
+#[inline(never)]
+fn wait_key<M: PhysMem>(
+    space: &mut kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    addr: u64,
+    shared: bool,
+) -> Result<Key, Status> {
+    let mapped = if shared {
+        shared_mapping(
+            space,
+            mem,
+            addr,
+            Need {
+                read: true,
+                write: false,
+                stable: true,
+            },
+        )?
+    } else {
+        Mapped {
+            vmo: kcore::aspace::VmoRef::NONE,
+            vmo_page: 0,
+            start: 0,
+        }
+    };
+    Ok(kcore::futex::key_of(shared, me, addr, &mapped))
+}
+
 /// `futex_wait_resolve` on an address space the caller holds the lock of (the quiet path of L19 has no `UserState`: it reaches the space through
 /// the hart's record of its running process).
 pub fn futex_wait_resolve_in<M: PhysMem>(
@@ -400,30 +431,13 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
     if expected > u64::from(u32::MAX) {
         return Err(Status::InvalidArgs);
     }
-    let mapped = if fl.shared {
-        shared_mapping(
-            space,
-            mem,
-            addr,
-            Need {
-                read: true,
-                write: false,
-                stable: true,
-            },
-        )?
-    } else {
-        Mapped {
-            vmo: 0,
-            vmo_page: 0,
-            start: 0,
-        }
-    };
+    let key = wait_key(space, mem, me, addr, fl.shared)?;
     let pa = kcore::usercopy::resolve_user_word_in(space, mem, addr)?;
     // (the process's index of its futex buckets: the one reportable allocation of a wait, made where it can be refused, KT9)
     let index = space.futex_index(buckets).map_err(|_| Status::NoMemory)?;
     Ok(FutexWord {
         addr,
-        key: kcore::futex::key_of(fl.shared, me, addr, &mapped),
+        key,
         pa,
         expected: expected as u32,
         deadline,
@@ -543,7 +557,7 @@ pub fn futex_pi_resolve<M: PhysMem>(
         )?
     } else {
         Mapped {
-            vmo: 0,
+            vmo: kcore::aspace::VmoRef::NONE,
             vmo_page: 0,
             start: 0,
         }
@@ -618,7 +632,7 @@ pub fn futex_pi_word_of_owner<M: PhysMem>(
     spaces: &crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     pid: u64,
-    (vmo, offset): (u64, u64),
+    (vmo, offset): (kcore::aspace::VmoRef, u64),
 ) -> Option<PiWord> {
     let key = Key::shared(vmo, offset);
     if spaces.holds(pid) {
@@ -630,7 +644,7 @@ pub fn futex_pi_word_of_owner<M: PhysMem>(
             return Some(PiWord { addr, pa, key });
         }
     }
-    let pfn = mem.fam(vmo).vmos.owned_word_frame(vmo, offset / 4096)?;
+    let pfn = mem.fam(vmo).vmos.owned_word_frame(vmo.id, offset / 4096)?;
     Some(PiWord {
         addr: 0,
         pa: pfn.saturating_mul(4096) | (offset & 0xfff),
@@ -643,7 +657,7 @@ pub fn futex_pi_word_of_owner<M: PhysMem>(
 /// writable, so its page was written or made dirty already.
 pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord) {
     if let (0, Key::Shared { vmo, offset }) = (w.addr, w.key) {
-        mem.fam(vmo).vmos.word_written(vmo, offset / 4096);
+        mem.fam(vmo).vmos.word_written(vmo.id, offset / 4096);
     }
 }
 
@@ -686,7 +700,7 @@ pub fn pi_lock_rechecking<T>(
 
 /// Does `space` (a process's, held by the caller) map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a
 /// thread of such a process.)
-pub fn futex_pi_maps_shared(space: &AddressSpace, vmo: u64, offset: u64) -> bool {
+pub fn futex_pi_maps_shared(space: &AddressSpace, vmo: kcore::aspace::VmoRef, offset: u64) -> bool {
     space.maps_writable(vmo, offset)
 }
 
@@ -822,6 +836,18 @@ fn shared_key_of(me: u64, addr: u64, r: &kcore::aspace::FutexMap) -> Key {
     )
 }
 
+/// What a requeue needs of the first word's mapping (readable, writable, stable) and of the second's (writable: it is only a key).
+const FIRST_WORD: Need = Need {
+    read: true,
+    write: true,
+    stable: true,
+};
+const SECOND_WORD: Need = Need {
+    read: false,
+    write: true,
+    stable: false,
+};
+
 /// The two keys of a SHARED requeue: both words are looked up before either is judged (the arguments, then the rights, then the state); the first is
 /// compared through its frame (its VMO's pages must be its own), the second is only a key.
 #[inline(never)]
@@ -833,22 +859,13 @@ fn shared_requeue_keys<M: PhysMem>(
 ) -> Result<(Key, Key), Status> {
     let r1 = shared_region(space, addr1)?;
     let r2 = shared_region(space, addr2)?;
-    let (k1, k2) = (shared_key_of(me, addr1, &r1), shared_key_of(me, addr2, &r2));
+    let k1 = shared_key_of(me, addr1, &r1);
+    let k2 = shared_key_of(me, addr2, &r2);
     if k1 == k2 {
         return Err(Status::InvalidArgs);
     }
-    let need1 = Need {
-        read: true,
-        write: true,
-        stable: true,
-    };
-    let need2 = Need {
-        read: false,
-        write: true,
-        stable: false,
-    };
-    shared_check(mem, &r1, need1)?;
-    shared_check(mem, &r2, need2)?;
+    shared_check(mem, &r1, FIRST_WORD)?;
+    shared_check(mem, &r2, SECOND_WORD)?;
     Ok((k1, k2))
 }
 

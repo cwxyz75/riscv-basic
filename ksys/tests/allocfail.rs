@@ -374,7 +374,7 @@ fn armed_cleanup(w: &mut World) {
     while let Some(o) = w.objs.cx().take_cleanup() {
         match o {
             kcore::ipc::KObj::Vmo(id) => {
-                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => {
                 assert!(
@@ -684,7 +684,12 @@ impl PW {
         .unwrap();
         let id = self
             .vmos
-            .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT)
+            .create_in(
+                &mut self.jobs,
+                pages,
+                kcore::job::JobId::ROOT,
+                self.vmos.host_uids(1),
+            )
             .unwrap();
         let vh = kcore::ipc::vmo_object_create_in(
             &mut self.objs.cx(),
@@ -716,7 +721,7 @@ impl PW {
                 any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
-                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
+                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
                         assert!(
@@ -1040,13 +1045,14 @@ fn uworld(created: bool) -> UW {
         (1, REC, Perms::RW.user()),
     ] {
         let v = vmos.create(&mut jobs, 1);
+        let vr_v = vmos.vr(v);
         us.shared
             .procs
             .get(&pid)
             .unwrap()
             .aspace
             .held_mut()
-            .map_region(&mut vmos, at, 1, v, 0, perms)
+            .map_region(&mut vmos, at, 1, vr_v, 0, perms)
             .unwrap();
     }
     let p = us.shared.procs.get(&1).unwrap();
@@ -1087,7 +1093,7 @@ impl UW {
                 any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
-                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
+                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
                         ksys::job_object_destroyed(&mut self.us, &mut self.jobs, &j)
@@ -1808,7 +1814,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     while !aspace.destroy_tables_chunk(&mut w.mm, 64) {}
     aspace.finish_destroy_user(&mut w.mm);
     while let Some(id) = process.lock().vmos.pop() {
-        let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+        let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
     }
     // the credits, and the end
     let job = process.job;
@@ -1861,9 +1867,14 @@ fn pager_setup(w: &mut UW) {
         )
         .unwrap()
     };
-    let vmo = w
-        .vmos
-        .create_pager_in(&mut w.jobs, 8, JobId::ROOT, (id, Some(pobj)), 0x77);
+    let vmo = w.vmos.create_pager_in(
+        &mut w.jobs,
+        8,
+        JobId::ROOT,
+        (id, Some(pobj)),
+        0x77,
+        w.vmos.host_uids(1),
+    );
     let src = w.vmos.create(&mut w.jobs, 2);
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
@@ -1881,7 +1892,7 @@ fn pager_setup(w: &mut UW) {
         .0
     };
     let vh = handle(w, vmo, Rights::PAGER_VMO);
-    let sh = handle(w, src, Rights::VMO);
+    let sh = handle(w, w.vmos.vr(src), Rights::VMO);
     let mut env = ksys::pager::HostEnv::new(&w.us, &w.jobs);
     for (tid, page) in [(10, 3), (11, 4)] {
         let node = Box::new(kcore::pager::WaitNode::new(tid, vmo, page));
@@ -1942,7 +1953,7 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
         match o {
             kcore::ipc::KObj::Pager(b) => body = Some(b),
             kcore::ipc::KObj::Vmo(id) => {
-                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j),
             _ => {}

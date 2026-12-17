@@ -397,8 +397,8 @@ impl<'m> World<'m> {
                 return MapStart::Refused(IoError::NoMemory);
             }
         };
-        let rec = Record::new(vmo, first, pages, access).unwrap();
-        assert_eq!((rec.vmo(), rec.pages()), (vmo, pages));
+        let rec = Record::new(self.vmos.vr(vmo), first, pages, access).unwrap();
+        assert_eq!((rec.vmo().id, rec.pages()), (vmo, pages));
         let World {
             mem,
             sim,
@@ -421,7 +421,7 @@ impl<'m> World<'m> {
             Err(MapFailed::Refused(e, rec)) => {
                 charge.refund(&self.jobs);
                 self.vmos
-                    .release(&mut self.mm, &mut self.jobs, rec.vmo())
+                    .release(&mut self.mm, &mut self.jobs, rec.vmo().id)
                     .unwrap();
                 MapStart::Refused(e)
             }
@@ -447,7 +447,7 @@ impl<'m> World<'m> {
     pub fn settle(&mut self, r: Released) {
         let vmo = r.vmo();
         self.vmos
-            .release(&mut self.mm, &mut self.jobs, vmo)
+            .release(&mut self.mm, &mut self.jobs, vmo.id)
             .unwrap();
         self.vmos.drain_all(&mut self.mm, &mut self.jobs);
         let World {
@@ -525,7 +525,7 @@ pub fn unmap_ok(w: &mut World, d: DomainId, iova: u64, pages: u64) -> (u64, u64)
         .complete(&p)
         .unwrap()
         .expect("the record comes back");
-    let got = (rel.vmo(), rel.pages());
+    let got = (rel.vmo().id, rel.pages());
     w.settle(rel);
     got
 }
@@ -538,7 +538,7 @@ pub fn destroy_ok(w: &mut World, d: DomainId) -> Vec<(u64, u64)> {
     let mut det = w.store.destroy_complete(w.mem, &x).unwrap().unwrap();
     let mut got = vec![];
     while let Some(rel) = det.next_record() {
-        got.push((rel.vmo(), rel.pages()));
+        got.push((rel.vmo().id, rel.pages()));
         w.settle(rel);
     }
     w.finish(det);

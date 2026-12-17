@@ -112,9 +112,14 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
         // (each segment a family of its own, T305 B)
+        let uid = mem.uids(1).expect("a uid for the library's VMOs");
         let k = mem.fresh().expect("memory for the library's VMOs");
         k.vmos.reserve_one().expect("memory for the library's VMOs"); // (KT9: the slot's room first)
-        let id = k.vmos.create(k.jobs, end - first);
+        let vref = k
+            .vmos
+            .create_in(k.jobs, end - first, kcore::job::JobId::ROOT, uid)
+            .expect("memory for the library's VMOs");
+        let id = vref.id;
         if seg.perms.exec {
             let bytes = &IMAGE[seg.offset as usize..(seg.offset + seg.filesz) as usize];
             k.vmos
@@ -143,7 +148,7 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
             publish_harts_online();
         }
         segs.push(ksys::LibSeg {
-            vmo: id,
+            vmo: vref,
             first,
             pages: end - first,
             perms: seg.perms,
