@@ -145,7 +145,7 @@ impl ObjId {
         ObjId { index, gen }
     }
 
-    pub(crate) fn index(self) -> u32 {
+    pub fn index(self) -> u32 {
         self.index
     }
 
@@ -514,6 +514,13 @@ pub struct Aux {
     pub(crate) dlink: crate::sync::AtomicU32,
     pub(crate) peer: crate::sync::AtomicU32,
     pub(crate) lent: crate::sync::AtomicU64,
+    /// AVR1 (the pager's request channel's **flush mark**): on the user end of a pager's channel, the pager to flush when a read takes a message from this end
+    /// (its slot plus one, with the low 32 bits of the end's generation above them; 0: no mark). Set under the pager's `OBJ` by whoever leaves a request unsent
+    /// (`Shared::flush_mark_set`), taken with no lock by the read that makes room (`Shared::flush_mark_take`: one load when there is none).
+    pub(crate) flush: crate::sync::AtomicU64,
+    /// AVR1: the next pager slot on the stack of pagers whose request channel lost its reader (`Shared::pager_dead_note`): 0 when not on it, else the next
+    /// slot's index plus 2 (1 is the bottom). The slot is a pager's.
+    pub(crate) plink: crate::sync::AtomicU32,
     /// IPF2: the words of the port in the slot that the scheduler's hook reads and changes with no lock ([`crate::portwait::PortGate`]).
     pub(crate) port: crate::portwait::PortGate,
 }
@@ -529,6 +536,8 @@ impl Aux {
             dlink: crate::sync::AtomicU32::new(NIL),
             peer: crate::sync::AtomicU32::new(NIL),
             lent: crate::sync::AtomicU64::new(0),
+            flush: crate::sync::AtomicU64::new(0),
+            plink: crate::sync::AtomicU32::new(0),
             port: crate::portwait::PortGate::new(),
         }
     }
@@ -801,11 +810,13 @@ pub struct Registry<T: Object> {
     pub timers: crate::timer::TimerSet,
 }
 
-/// The kinds of peer-close watch (KSC4, `Object::close_watch`): a pager's request channel (the kernel's end, tagged with the pager), and a job's exception channel
-/// (tagged with the job). One counter each (`Shared::dead_peers_take`, ORG1), so that a reaper takes only its own.
-pub const CLOSE_KINDS: usize = 2;
-pub const CLOSE_PAGER: usize = 0;
-pub const CLOSE_JOB_EXC: usize = 1;
+/// The kinds of peer-close watch (KSC4, `Object::close_watch`): a job's exception channel (tagged with the job), counted (`Shared::dead_peers_take`, ORG1), and a pager's
+/// request channel (the kernel's end, tagged with the pager's slot), which is not counted but listed (AVR1).
+pub const CLOSE_KINDS: usize = 1;
+pub const CLOSE_JOB_EXC: usize = 0;
+/// A pager's request channel (AVR1): not counted. The destruction of the user end pushes the pager's slot on the stack of dead pagers
+/// (`Shared::pager_dead_note`), which the close's own payer carries out (`Shared::pager_dead_claim`) after its section, with no lock held.
+pub const CLOSE_PAGER: usize = 1;
 
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -888,6 +899,8 @@ pub struct Shared<T: Object> {
     /// watched survivor adds one (after the survivor's word is stored); the reaper swaps it to 0 and, if it was not, looks at the objects it keeps
     /// (`Object::close_watch`; a death that comes during the look adds one again, so the next look finds it).
     dead_peers: [crate::sync::AtomicU64; CLOSE_KINDS],
+    /// AVR1: the top of the stack of pagers whose request channel lost its reader (a pager's slot plus one; 0: none), linked through `Aux::plink`.
+    pager_dead: crate::sync::AtomicU32,
     /// ORG1 (K6): adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first). A statistic.
     short_binds: core::sync::atomic::AtomicU32,
     /// ORG1 (K9): the slices of owed references paid since boot (`Dying::pay` over a non-empty list), a statistic (`debug_stat` 333).
@@ -1038,10 +1051,8 @@ impl<T: Object> Shared<T> {
             next_koid: AtomicU64::new(1),
             #[cfg(feature = "fault-stash-shared")]
             fault_stash: AtomicU64::new(u64::MAX),
-            dead_peers: [
-                crate::sync::AtomicU64::new(0),
-                crate::sync::AtomicU64::new(0),
-            ],
+            dead_peers: [crate::sync::AtomicU64::new(0)],
+            pager_dead: crate::sync::AtomicU32::new(0),
             short_binds: core::sync::atomic::AtomicU32::new(0),
             slices_paid: AtomicU64::new(0),
             dy: [const { AtomicU64::new(0) }; 4],
@@ -1097,6 +1108,7 @@ impl<T: Object> Shared<T> {
             #[cfg(feature = "fault-stash-shared")]
             fault_stash: AtomicU64::new(self.fault_stash.load(SeqCst)),
             dead_peers: self.copy_dead_peers(),
+            pager_dead: crate::sync::AtomicU32::new(self.pager_dead.load(SeqCst)),
             short_binds: core::sync::atomic::AtomicU32::new(self.short_binds.load(Relaxed)),
             slices_paid: AtomicU64::new(self.slices_paid.load(Relaxed)),
             dy: self.copy_dy(),
@@ -1723,6 +1735,121 @@ impl<T: Object> Shared<T> {
     /// The deaths of watched peers of `kind` not taken yet (a look, the tests').
     pub fn dead_peers_pending(&self, kind: usize) -> u64 {
         self.dead_peers.get(kind).map_or(0, |c| c.load(Acquire))
+    }
+
+    /// AVR1: pager slot `index` goes on the stack of pagers whose request channel lost its reader (the survivor was told in the destruction that took the user
+    /// end; no lock, no allocation). A pager already on it stays where it is (a 0 to 1 compare-and-swap of its link: the reaper's release store of 0 is what it
+    /// reads). The reaper looks at the pager **after** it took the slot off (`pager_dead_next`), so a death that finds the slot listed is seen by that look.
+    pub(crate) fn pager_dead_note(&self, index: u32) -> bool {
+        let Some(()) = aux_do(&*self.cells, index, |a| {
+            if a.plink
+                .compare_exchange(
+                    0,
+                    1,
+                    crate::sync::Ordering::AcqRel,
+                    crate::sync::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let me = index.saturating_add(1);
+            let mut top = self.pager_dead.load(crate::sync::Ordering::Relaxed);
+            loop {
+                a.plink
+                    .store(top.saturating_add(1), crate::sync::Ordering::Relaxed);
+                match self.pager_dead.compare_exchange_weak(
+                    top,
+                    me,
+                    crate::sync::Ordering::Release,
+                    crate::sync::Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(now) => top = now,
+                }
+            }
+        }) else {
+            return false;
+        };
+        true
+    }
+
+    /// AVR1: is a pager's death waiting to be carried out? One load (every call's end looks).
+    pub fn pager_dead_pending(&self) -> bool {
+        self.pager_dead.load(crate::sync::Ordering::Acquire) != 0
+    }
+
+    /// AVR1: take every pager off the stack of dead pagers at once (one swap: the list is the caller's alone). The cursor [`Shared::pager_dead_next`] walks; 0
+    /// for an empty stack.
+    pub fn pager_dead_claim(&self) -> u32 {
+        // (negative control `fault-pager-dead-store`: the stack read and then cleared by a store, so a pager listed between the two is lost)
+        #[cfg(feature = "fault-pager-dead-store")]
+        {
+            let top = self.pager_dead.load(crate::sync::Ordering::Acquire);
+            self.pager_dead.store(0, crate::sync::Ordering::Release);
+            top
+        }
+        #[cfg(not(feature = "fault-pager-dead-store"))]
+        self.pager_dead.swap(0, crate::sync::Ordering::Acquire)
+    }
+
+    /// AVR1: the next pager of a claimed list, the cursor moved on (0 at the end): the object now in that slot (`ObjId::NONE` for an empty slot), whose link is
+    /// cleared **after** the next one was read, so a death after this call lists the pager again and the caller's look at it, which comes after, sees what a
+    /// refused note would have said.
+    pub fn pager_dead_next(&self, cursor: &mut u32) -> Option<ObjId> {
+        let me = cursor.checked_sub(1)?;
+        let link = aux_do(&*self.cells, me, |a| {
+            let l = a.plink.load(crate::sync::Ordering::Acquire);
+            a.plink.store(0, crate::sync::Ordering::Release);
+            l
+        });
+        let Some(link) = link else {
+            *cursor = 0;
+            return Some(ObjId::NONE);
+        };
+        *cursor = link.saturating_sub(1);
+        Some(
+            self.cells
+                .published(me)
+                .map_or(ObjId::NONE, |g| ObjId::from_parts(me, g)),
+        )
+    }
+
+    /// AVR1: the object now living in slot `index` (read with no lock), if any.
+    pub fn live_at(&self, index: u32) -> Option<ObjId> {
+        self.cells
+            .published(index)
+            .map(|g| ObjId::from_parts(index, g))
+    }
+
+    /// AVR1: mark the user end `user` of a pager's request channel: a read that takes a message from it flushes the pager in slot `pager`. **`SeqCst`**, and
+    /// the caller tries its write once more after (a reader that took its message before the mark is stored is seen by that write, one after it sees the mark).
+    /// Nothing for an end that is gone.
+    pub fn flush_mark_set(&self, user: ObjId, pager: u32) {
+        if self.cells.published(user.index) != Some(user.gen) {
+            return;
+        }
+        aux_do(&*self.cells, user.index, |a| {
+            let w = (user.gen & 0xFFFF_FFFF) << 32 | u64::from(pager.saturating_add(1));
+            a.flush.store(w, crate::sync::Ordering::SeqCst);
+        });
+    }
+
+    /// AVR1: the mark on end `id`, taken (0: none). One `SeqCst` load when there is none (the read path's cost); the read calls it **after** its message left
+    /// the queue. The pager's slot plus one.
+    pub fn flush_mark_take(&self, id: ObjId) -> u32 {
+        aux_do(&*self.cells, id.index, |a| {
+            if a.flush.load(crate::sync::Ordering::SeqCst) == 0 {
+                return 0;
+            }
+            let w = a.flush.swap(0, crate::sync::Ordering::SeqCst);
+            if w >> 32 == id.gen & 0xFFFF_FFFF {
+                (w & 0xFFFF_FFFF) as u32
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
     }
 
     /// A slice of owed references is paid (K9, a statistic).
@@ -2904,9 +3031,14 @@ impl<'a, T: Object> Reach<'a, T> {
             }
         };
         // (KLIM10: a job's exception channel whose user end closed is pushed on the job heads' stack, so the reap costs the closes; no ledger, no jobs)
+        let shared = self.shared;
         let watch_told = |kind: usize, tag: u64| {
             if let (CLOSE_JOB_EXC, Some(l), Ok(index)) = (kind, ledger, u32::try_from(tag)) {
                 let _ = l.heads().note_closed(JobId::from_index(index));
+            }
+            // (AVR1: a pager whose request channel lost its reader is listed for the close's own payer)
+            if let (CLOSE_PAGER, Ok(index)) = (kind, u32::try_from(tag)) {
+                let _ = shared.pager_dead_note(index);
             }
         };
         let mut env = crate::dying::DyEnv {

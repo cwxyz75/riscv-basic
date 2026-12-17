@@ -20788,6 +20788,172 @@ fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     Ok(())
 }
 
+/// Pages the waiters of AVR1's pager tests ask for, one each.
+const PGF_PAGES: u64 = 160;
+static PGF_OK: AtomicU32 = AtomicU32::new(0);
+static PGF_PEER: AtomicU32 = AtomicU32::new(0);
+static PGF_OTHER: AtomicU32 = AtomicU32::new(0);
+/// The VMO of the test's waiters.
+static PGF_VMO: AtomicU64 = AtomicU64::new(0);
+
+/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes, tried again while the call says RETRY; ends with the status counted.
+extern "C" fn pgf_waiter(arg: usize) -> ! {
+    let v = PGF_VMO.load(Ordering::SeqCst);
+    let mut b = [0u8; 8];
+    loop {
+        let r = sys::vmo_read(v, arg as u64 * 4096, b.as_mut_ptr(), 8);
+        match st(r) {
+            Some(S::Ok) => {
+                PGF_OK.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
+            Some(S::Retry) => continue,
+            Some(S::PeerClosed) => {
+                PGF_PEER.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
+            _ => {
+                PGF_OTHER.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// AVR1 (OD417): a full request channel is written when the pager reads. A pager's channel keeps room for `EXC_QUEUE_MSGS` (128) requests; 160 threads each wait
+/// for a page of their own, so 32 requests are refused for room and are **nobody's to write but the pager's own read** (a wait for a page has no deadline: no tick
+/// writes them). The pager reads the 160 requests one by one, answering none: each read of a full channel makes room, and the flush it takes after its section writes
+/// the next refused request. A read that did not flush would leave the 129th request unwritten and the pager's read of it would time out. Then the pager supplies
+/// every page and every waiter ends. (Mutation, recorded in the PR: no flush after the read: the 129th request never arrives.)
+fn a_full_pager_channel_is_written_when_the_pager_reads() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, PGF_PAGES * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    PGF_VMO.store(v, Ordering::SeqCst);
+    for c in [&PGF_OK, &PGF_PEER, &PGF_OTHER] {
+        c.store(0, Ordering::SeqCst);
+    }
+    let mut ts = Vec::new();
+    for i in 0..PGF_PAGES {
+        ts.push(new_thread(pgf_waiter, i as usize)?);
+    }
+    // (every waiter has linked and flushed: 128 requests are on the channel and the rest are refused: wait for the first, then read them all)
+    let mut asked = vec![false; PGF_PAGES as usize];
+    for n in 0..PGF_PAGES {
+        let q = pager_request_within(ch, 5000);
+        ensure_eq!(
+            q.is_ok(),
+            true,
+            "request {n} of 160 never arrived: a request refused for room is written by the pager's own read"
+        );
+        let (key, off, len, kind) = q?;
+        ensure_eq!(
+            (key, len, kind),
+            (PG_KEY, 4096, rt::abi::pager::READ),
+            "a read request"
+        );
+        let page = (off / 4096) as usize;
+        ensure!(
+            page < asked.len() && !asked[page],
+            "each page is asked for once"
+        );
+        asked[page] = true;
+    }
+    ensure!(asked.iter().all(|a| *a), "every page was asked for");
+    let src = vmo(PGF_PAGES)?;
+    ensure_eq!(
+        st(sys::vmo_commit(src, 0, PGF_PAGES * 4096)),
+        Some(S::Ok),
+        "commit the source"
+    );
+    ensure_eq!(
+        st(retrying(|| sys::pager_supply(
+            pager,
+            v,
+            0,
+            PGF_PAGES * 4096,
+            src,
+            0
+        ))),
+        Some(S::Ok),
+        "supply every page"
+    );
+    for t in ts {
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000).status,
+            0,
+            "a waiter ended"
+        );
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        (
+            PGF_OK.load(Ordering::SeqCst),
+            PGF_PEER.load(Ordering::SeqCst),
+            PGF_OTHER.load(Ordering::SeqCst)
+        ),
+        (PGF_PAGES as u32, 0, 0),
+        "every waiter read its page"
+    );
+    for h in [src, v, ch, pager] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// AVR1 (OD417): a destroyed pager's waiters leave. 160 threads wait with no deadline (a full channel's, too: 32 of them have no request written); the pager's last
+/// handle goes; every waiter ends with PEER_CLOSED at the destruction (the waiters of the object are ended by its destroyer, and a waiter that is killed meanwhile
+/// waits for its node's result with no deadline: `Leave::Gone`).
+fn a_destroyed_pagers_waiters_leave() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, PGF_PAGES * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    PGF_VMO.store(v, Ordering::SeqCst);
+    for c in [&PGF_OK, &PGF_PEER, &PGF_OTHER] {
+        c.store(0, Ordering::SeqCst);
+    }
+    let mut ts = Vec::new();
+    for i in 0..PGF_PAGES {
+        ts.push(new_thread(pgf_waiter, i as usize)?);
+    }
+    pager_request_within(ch, 5000)?;
+    ensure_eq!(
+        st(sys::handle_close(pager)),
+        Some(S::Ok),
+        "the pager's last handle goes"
+    );
+    for t in ts {
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000).status,
+            0,
+            "a waiter ended at the destruction"
+        );
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        (
+            PGF_OK.load(Ordering::SeqCst),
+            PGF_PEER.load(Ordering::SeqCst),
+            PGF_OTHER.load(Ordering::SeqCst)
+        ),
+        (0, PGF_PAGES as u32, 0),
+        "every waiter was told PEER_CLOSED"
+    );
+    for h in [v, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 extern "C" fn pg_reader(_arg: usize) -> ! {
     // SAFETY: PG_MAP is the test's read-write mapping of the pager's VMO; the read waits for page 2.
     let b = unsafe { core::ptr::read_volatile((PG_MAP + 2 * 4096) as *const u8) };
@@ -20977,7 +21143,7 @@ fn pager_request_once_per_page_on_four_harts() -> Outcome {
     Ok(())
 }
 
-/// `pager_death_runs_off_the_call_tail`'s hogs: spin at priority 20 until told to stop.
+/// `a_dead_pagers_waiters_are_answered_at_its_close`'s hogs: spin at priority 20 until told to stop.
 static PG_HOG_STOP: AtomicU32 = AtomicU32::new(0);
 static PG_HOGS_UP: AtomicU32 = AtomicU32::new(0);
 
@@ -20990,7 +21156,7 @@ extern "C" fn pg_hog(_arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// The waiter of `pager_death_runs_off_the_call_tail`: at priority 30, it reads page 2 of the pager's VMO (mapped at `PG_MAP`) and waits for the pager.
+/// The waiter of `a_dead_pagers_waiters_are_answered_at_its_close`: at priority 30, it reads page 2 of the pager's VMO (mapped at `PG_MAP`) and waits for the pager.
 extern "C" fn pg_high_reader(_arg: usize) -> ! {
     let _ = sys::thread_set_sched(0, 30, 0);
     // SAFETY: PG_MAP is the test's mapping of the pager's VMO; the read waits for page 2 (and after the pager's death, for the handler's replacement).
@@ -20999,7 +21165,7 @@ extern "C" fn pg_high_reader(_arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// The unrelated thread of `pager_death_runs_off_the_call_tail`: 1,000 reads of an empty channel (each SHOULD_WAIT), at priority 30.
+/// The unrelated thread of `a_dead_pagers_waiters_are_answered_at_its_close`: 1,000 reads of an empty channel (each SHOULD_WAIT), at priority 30.
 static PG_READS_CH: AtomicU64 = AtomicU64::new(0);
 static PG_READS_DONE: AtomicU32 = AtomicU32::new(0);
 
@@ -21014,12 +21180,12 @@ extern "C" fn pg_reads(_arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// OMM1 (owner answer 1, review M3): a pager's death is not run on the tail of other calls, and its waiter does not wait for the memory worker. A thread at
-/// priority 30 waits for a page whose request the pager has read; hogs at priority 20 run on every hart (the memory worker, below them, does not run); the
-/// pager's reader closes its channel's end. The waiter takes the PAGER exception within 100 ms (its 10 ms tick finds the closed end and ends the waits itself),
-/// while a third thread's 1,000 reads run. That no call's end runs the walk for dead pagers is asserted in the kernel: a debug build panics when
-/// `pager_deaths_unit` runs on any thread but the memory worker.
-fn pager_death_runs_off_the_call_tail() -> Outcome {
+/// AVR1 (OD417; was OMM1's `pager_death_runs_off_the_call_tail`): a pager's death is the close's own act, not a worker's and not a tick's. A thread at priority 30
+/// waits for a page whose request the pager has read (and has no deadline: nothing but an event ends its wait); hogs at priority 20 run on every hart (the memory
+/// worker, below them, does not run); the pager's reader closes its channel's end. The close's own payer carries the death out before the call returns
+/// (`debug_stat` 397 counts the reaps: one more), and the waiter takes the PAGER exception within 100 ms, while a third thread's 1,000 reads run. No unit of the
+/// memory worker has a pager's death to run (the unit is gone: the reap is the only way a death is found).
+fn a_dead_pagers_waiters_are_answered_at_its_close() -> Outcome {
     let me = me()?;
     let (pager, ch, v) = pager_vmo()?;
     ensure_eq!(
@@ -21062,7 +21228,9 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
     }
     // the reader of the pager's channel goes: the pager is dead
     let t0 = sys::clock_get();
+    let reaps0 = sys::debug_stat(397);
     sys::handle_close(ch);
+    let reaps1 = sys::debug_stat(397);
     let reads = new_thread(pg_reads, 0)?;
     let took = sys::object_wait(ech, sig::READABLE, t0 + 100);
     let late = sys::clock_get().saturating_sub(t0);
@@ -21077,9 +21245,14 @@ fn pager_death_runs_off_the_call_tail() -> Outcome {
     }
     let _ = sys::thread_set_sched(0, 10, 0);
     ensure_eq!(
+        reaps1,
+        reaps0 + 1,
+        "the close's own payer carried the death out before its call returned"
+    );
+    ensure_eq!(
         took.status,
         0,
-        "the waiter took the PAGER exception within 100 ms of the death ({late} ms): its own tick, not the memory worker"
+        "the waiter took the PAGER exception within 100 ms of the death ({late} ms): the close's act, with the memory worker starved"
     );
     let (kind, _tid, _pc, addr, cause, th, eh) = ex2_message(ech)?;
     ensure_eq!(
@@ -59733,6 +59906,14 @@ pub fn app_main() -> i32 {
             a_pager_that_dies_fails_the_reader_with_a_pager_fault,
         ),
         (
+            "a_full_pager_channel_is_written_when_the_pager_reads",
+            a_full_pager_channel_is_written_when_the_pager_reads,
+        ),
+        (
+            "a_destroyed_pagers_waiters_leave",
+            a_destroyed_pagers_waiters_leave,
+        ),
+        (
             "a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry",
             a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry,
         ),
@@ -59741,8 +59922,8 @@ pub fn app_main() -> i32 {
             pager_request_once_per_page_on_four_harts,
         ),
         (
-            "pager_death_runs_off_the_call_tail",
-            pager_death_runs_off_the_call_tail,
+            "a_dead_pagers_waiters_are_answered_at_its_close",
+            a_dead_pagers_waiters_are_answered_at_its_close,
         ),
         ("refused_commit_helps_the_drain", refused_commit_helps_the_drain),
         ("refused_clone_helps_the_drain", refused_clone_helps_the_drain),

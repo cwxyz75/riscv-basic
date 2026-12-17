@@ -212,6 +212,8 @@ pub fn kernel_write(
         out: 0,
         taken: 0,
         held: false,
+        // (AVR1: the kernel's own request: free on an end that kept room for it)
+        free: true,
     });
     enqueue_message(v, jobs, &route, &mut msg)
 }
@@ -700,7 +702,7 @@ fn read_commit(
             if let Some(t) = txid {
                 crate::observe::call_taken_in(&mut c.calls, t, m.serial);
             }
-            let cost = m.cost();
+            let cost = m.charged();
             cx.shared.meter_sub(cost);
             if let Some(j) = job {
                 jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
@@ -713,6 +715,12 @@ fn read_commit(
             }
         })
         .flatten();
+    // (AVR1: the message left the queue above, **then** the mark is looked at (`SeqCst` both): a pager's request that the kernel's write was refused for want of
+    // room, whose flusher stored the mark and then tried once more, is written by whichever of the two comes second. The flush is the call's, after its section)
+    let mark = v.shared().flush_mark_take(me);
+    if mark != 0 {
+        v.answer().set_flush(mark);
+    }
     if let Some(lent) = lent {
         donate(lent);
     }
@@ -959,7 +967,7 @@ fn once_removed(c: &mut Channel, read: &mut OnceRead) {
     if let Some(t) = read.txid {
         crate::observe::call_taken_in(&mut c.calls, t, read.msg.serial);
     }
-    read.cost = read.msg.cost();
+    read.cost = read.msg.charged();
     read.live = true;
 }
 

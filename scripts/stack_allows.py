@@ -29,6 +29,8 @@ TEST_FILE = re.compile(r"(_tests|selftest)\.rs$")
 # at boot on the boot stack (or only in a test build, or only on a test's failure), never on a path a user thread or an interrupt takes.
 BOOT = {
     # IOL5: the route table and the identity table, made once at boot (`aia::init`; the tests' worlds), and their audits (the host tests' oracles, built only with `count-visits`)
+    # AVR1: the pager index's whole-structure check, a host test's oracle (behind `std-cells`, which the kernel never turns on)
+    ("kcore/src/pager.rs", "check"),
     ("kcore/src/iovec.rs", "new"),
     ("kcore/src/iovec.rs", "audit"),
     ("kcore/src/msiid.rs", "with_routes"),

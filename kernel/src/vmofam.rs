@@ -1276,7 +1276,6 @@ impl Session {
         let mut head = kcore::pager::WaitHead {
             first: cell.map_or(0, |c| c.fence_first.load(Ordering::Relaxed)),
             last: 0,
-            claimed: false,
         };
         let r = {
             // SAFETY: the head is this family's list of fence sleepers (a copy of the cell's words, written back below), and the family's lock is held

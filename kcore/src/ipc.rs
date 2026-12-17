@@ -38,6 +38,10 @@ pub struct Message {
     taken: usize,
     /// A hot read holds it (its bytes and handles are out: `taken` and `out` say how many), so every other read skips it, an empty message included.
     held: bool,
+    /// AVR1: the kernel's own request (`hot::kernel_write`: a pager's, a swap area's, a dirty notice), which an end that kept room for it (`channel_reserve_queue`)
+    /// takes **with no charge**: its bytes and its place are paid for by that room, so no job's limit and no system budget can refuse it. Set by the writer; the
+    /// admission clears it when the end kept no room (then the message is charged as any other).
+    pub(crate) free: bool,
 }
 
 /// What one queued message holds of the kernel heap beyond its bytes and its handle entries (KLIM6, OD407 (6)): its entry in the end's queue (the key, the `Message`)
@@ -83,6 +87,7 @@ impl Message {
             out: 0,
             taken: 0,
             held: false,
+            free: false,
         }
     }
 
@@ -102,6 +107,16 @@ impl Message {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
         self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * HANDLE_COST
+    }
+
+    /// What this message is charged to the receiving end's job and to the system's queued-data budget: its cost, or nothing for the kernel's own request on an
+    /// end that kept room for it ([`Message::free`]).
+    pub(crate) fn charged(&self) -> usize {
+        if self.free {
+            0
+        } else {
+            self.cost()
+        }
     }
 }
 
@@ -263,6 +278,9 @@ impl Channel {
     /// Queue `m` (its `serial` set) with its entry in the index of transaction ids. Allocates nothing: the room was made ([`Channel::fit_maps`]).
     fn put(&mut self, m: Message) {
         self.queued_cost = self.queued_cost.saturating_add(m.cost());
+        self.free_cost = self
+            .free_cost
+            .saturating_add(m.cost().saturating_sub(m.charged()));
         self.queued_handles = self.queued_handles.saturating_add(m.handles.len());
         if let Some(t) = txid_of(&m.data) {
             self.by_txid.insert_reserved((t, m.serial), ());
@@ -275,6 +293,9 @@ impl Channel {
     fn take(&mut self, serial: u64, txid: Option<u32>) -> Option<Message> {
         let m = self.queue.remove(&serial)?;
         self.queued_cost = self.queued_cost.saturating_sub(m.cost());
+        self.free_cost = self
+            .free_cost
+            .saturating_sub(m.cost().saturating_sub(m.charged()));
         self.queued_handles = self.queued_handles.saturating_sub(m.handles.len());
         if let Some(t) = txid {
             self.by_txid.remove(&(t, serial));
@@ -299,6 +320,8 @@ pub struct Channel {
     floored: bool,
     /// The cost of `queue` (`Message::cost`), kept with it (KSC4): added where a message is queued, taken off where one leaves.
     queued_cost: usize,
+    /// The part of `queued_cost` that is **free** messages' (`Message::free`: not charged, paid for by the room the end kept).
+    free_cost: usize,
     /// The handles in the messages of `queue` (those a read has not moved out): `held_count` is this, not a walk of the queue.
     queued_handles: usize,
     /// A destroyed end's walk over its queue for the handles it still holds ([`Object::take_held`]): the serial from which a message may still hold one.
@@ -478,7 +501,7 @@ pub struct VectorRef {
 /// * `job`: the job that pays for the pager, whose list of pagers names it (`kcore::job::Jobs::pager_add`); the object holds a use of it until its
 ///   destruction has taken it off the list.
 /// * `alive`: false from the moment the pager is found dead or is destroyed; every path checks it first, under the lock (P15).
-/// * `waiters`: the head of the threads waiting for its pages (`klock::waitlist`, nodes on the waiters' stacks; the rules are `kcore::pager`'s).
+/// * `waiters`: the index of the threads waiting for its pages, by `(VMO uid, page)` (`klock::waitlist::WaitIndex`, nodes on the waiters' stacks; the rules are `kcore::pager`'s, AVR1).
 /// * `area`: the swap area this pager is, once `swap_attach` made it one (T324).
 /// * `own`: the object's own id, set by its creator once it is made (the destruction, which gets the body by value, unlists it by this).
 #[derive(Debug)]
@@ -487,9 +510,11 @@ pub struct PagerObj {
     pub own: Option<ObjId>,
     pub end: Handle,
     pub end_obj: ObjId,
+    /// The user end of the request channel (AVR1): the end whose reader makes room, which carries the flush mark (`Shared::flush_mark_set`).
+    pub user_end: ObjId,
     pub job: JobId,
     pub alive: bool,
-    pub waiters: crate::pager::WaitHead,
+    pub waiters: crate::pager::PagerIndex,
     pub area: Option<alloc::boxed::Box<crate::swap::Area>>,
 }
 
@@ -501,9 +526,10 @@ impl PagerObj {
             own: None,
             end,
             end_obj,
+            user_end: ObjId::NONE,
             job,
             alive: true,
-            waiters: crate::pager::WaitHead::new(),
+            waiters: crate::pager::PagerIndex::new(),
             area: None,
         }
     }
@@ -1318,7 +1344,10 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
     fn meter(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queued_cost.saturating_add(c.held_cost),
+            KObj::Channel(c) => c
+                .queued_cost
+                .saturating_sub(c.free_cost)
+                .saturating_add(c.held_cost),
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -1327,7 +1356,10 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `meter`
     fn charged_bytes(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queued_cost.saturating_add(c.held_cost),
+            KObj::Channel(c) => c
+                .queued_cost
+                .saturating_sub(c.free_cost)
+                .saturating_add(c.held_cost),
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -1929,8 +1961,11 @@ fn create_room(reg: &mut Kobjs, table: &mut HandleTable, n: usize) -> Result<(),
 
 /// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (their entries in the two maps, [`MSG_OVERHEAD`] each).
 pub const fn queue_room_bytes(n: usize) -> u64 {
-    (n as u64).saturating_mul(MSG_OVERHEAD as u64)
+    (n as u64).saturating_mul((MSG_OVERHEAD + KERNEL_MSG_BYTES) as u64)
 }
+
+/// The data bytes of a kernel message that an end with room kept takes free (AVR1: `Message::free`): a pager's request, a swap area's and a dirty notice are one request record (`abi::pager::REQUEST_BYTES`).
+pub const KERNEL_MSG_BYTES: usize = abi::pager::REQUEST_BYTES;
 
 /// Keep room for `EXC_QUEUE_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
 /// job and credited with it (T257: an exception channel's user end, so that a message the kernel writes there never grows the queue). QUOTA or
@@ -2132,6 +2167,7 @@ fn exception_queue(
         out: 0,
         taken: 0,
         held: false,
+        free: false,
     });
     let put = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
         let (Some(KObj::Channel(p)), Some(mut mm)) = (ps.obj.as_mut(), msg.take()) else {
@@ -2327,6 +2363,7 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         by_txid: inbox.by_txid,
         floored: false,
         queued_cost: 0,
+        free_cost: 0,
         queued_handles: 0,
         drain_from: 0,
         capacity: CHANNEL_CAPACITY_DEFAULT,
@@ -2625,6 +2662,7 @@ fn queue_or_restore(
         out: 0,
         taken: 0,
         held: false,
+        free: false,
     });
     let r = enqueue_message(reg, jobs, route, &mut msg);
     if r.is_err() {
@@ -2720,14 +2758,21 @@ fn admit_put(
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
     (cost, lent): (usize, usize),
 ) -> Settled<Result<(), HotError>> {
-    if let Err(e) = admit_message(cx, p, (job, jobs), lent, cost) {
+    // (AVR1: free only for a kernel request that fits what the end kept room for)
+    let free = msg.as_ref().is_some_and(|m| {
+        m.free && p.reserved != 0 && m.len() <= KERNEL_MSG_BYTES && m.handles.is_empty()
+    });
+    if let Err(e) = admit_message(cx, p, (job, jobs), lent, (cost, free)) {
         return refused(Err(e));
     }
-    let Some(m) = msg.take() else {
+    let Some(mut m) = msg.take() else {
         // (not reached: looked at above; what was charged goes back)
-        unadmit_message(cx.shared, (job, jobs), cost);
+        if !free {
+            unadmit_message(cx.shared, (job, jobs), cost);
+        }
         return refused(Err(Status::BadState.into()));
     };
+    m.free = free;
     put_message(cx.shared, p, m)
 }
 
@@ -2785,12 +2830,21 @@ fn admit_message(
     p: &mut Channel,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
     lent: usize,
-    cost: usize,
+    (cost, free): (usize, bool),
 ) -> Result<(), HotError> {
     let shared = cx.shared;
     // (KLIM14: the capacity is never below the cost of a maximum message, so a message the ABI allows fits an empty queue and waits only for what is queued)
     if !p.has_room_for(cost) {
         return Err(Status::ShouldWait.into());
+    }
+    // (AVR1: the kernel's own request on an end that kept room for it is paid for by that room: it takes its place (the maps' room was kept: a queue
+    // beyond it is full, the full path's) and is charged nothing, so the only refusals are for a full queue)
+    if free {
+        if !cx.may_grow && !p.maps_fit(lent) {
+            return Err(HotError::Full(Full::QueueRoom));
+        }
+        p.lower_maps(lent);
+        return Ok(());
     }
     // (the queue's place: the two maps' room is made under the lock only on the registry's own path; a hot write whose maps are full to what they keep goes to
     // the full path, before anything is taken. K6) (the places kept are not a write's to use: an exception's, and a lent message's, which goes back with no
@@ -7237,7 +7291,7 @@ pub fn channel_watch_peer_close(
     if !is_kind(reg, obj, abi::info::kind::CHANNEL) {
         return Err(Status::BadHandle);
     }
-    if kind >= crate::object::CLOSE_KINDS {
+    if kind > crate::object::CLOSE_PAGER {
         return Err(Status::InvalidArgs);
     }
     // (the look and the watch in one take of the end's lock: no answer of one take is acted on in another, OSP4 review finding 5; the peer's destruction

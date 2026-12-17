@@ -297,6 +297,16 @@ fault-dead-peers-store = []
 # (OMM1: `tests/pager_waitlist.rs` (loom, shuttle) must FAIL with each) the supplier ends the waits before it moves the frames (a waiter that looked
 # before the move sleeps for good); the waiter links without the presence check in the same hold of the pager's lock (a waiter that looked before the
 # move links after the end); the flusher writes the oldest request without the sending claim (two flushers write it twice)
+# (AVR1) `tests/pager_events_loom.rs` (loom, shuttle) must FAIL with each: the reader loads the flush mark before it takes its message (a mark stored between the two is
+# missed: the request is left unsent with room in the queue); the death ends the waiters before it clears `alive` (a waiter that registers between the two is never ended).
+# `tests/dead_pager_scan.rs` (shuttle) must FAIL with `fault-pager-dead-store`: the stack of dead pagers is taken with a load and a store, not a swap (a pager listed between
+# the two is lost). `tests/pager_index.rs` must FAIL with `fault-pager-range-from-first` (a range end walks from the first entry: the step test at 100,000) and with
+# `fault-pager-no-handover` (an entry that leaves does not pass its request to the next waiter of its page: the model).
+fault-pager-mark-load-first = []
+fault-pager-end-before-alive = []
+fault-pager-dead-store = []
+fault-pager-range-from-first = []
+fault-pager-no-handover = []
 fault-pager-end-before-move = []
 fault-pager-link-unchecked = []
 fault-pager-no-claim = []
