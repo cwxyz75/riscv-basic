@@ -302,8 +302,6 @@ struct Netd {
     charged: Ledger,
     /// Listeners whose posted accept was refused for want of memory: told (`ROOM`) when it is back.
     starved: Starved,
-    /// A post was refused by the heap since memory last came back (any refund, any connection released).
-    post_heap_refused: bool,
     /// The memory the stack's streams may use (read once at start), and whether the pool is under pressure.
     budget: Budget,
     pressure: Pressure,
@@ -1179,8 +1177,6 @@ impl Netd {
 
     /// Give back exactly what was charged. An account that nothing holds any more is closed.
     fn refund(&mut self, account: AccountId, bytes: u64) {
-        // (memory came back: a post the heap refused may be tried again)
-        self.post_heap_refused = false;
         self.core.accounts().release_stream(account, bytes);
         // (the account may have been waiting only for this: close it if nothing else holds it)
         let _ = self.core.accounts().close(account);
@@ -1431,14 +1427,15 @@ impl Netd {
         let refuse = |d: &mut Netd, status: i32| {
             close_all(&[ch, sock]);
             // (a refusal for want of memory is told again when it is back: the client has no other event to wait for)
-            if status == pn::status::NO_BUFFERS || status == pn::status::NO_MEMORY {
-                d.starved.starve(key);
-                if status == pn::status::NO_MEMORY {
-                    d.post_heap_refused = true;
-                }
-            }
             let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-            d.cookie_notice(key, cookie, n);
+            if status == pn::status::NO_BUFFERS || status == pn::status::NO_MEMORY {
+                if status == pn::status::NO_MEMORY {
+                    d.give_back_a_queued_connection(lid);
+                }
+                d.refusal_then_starve(key, cookie, n);
+            } else {
+                d.cookie_notice(key, cookie, n);
+            }
         };
         if !self.admit_socket(sock) {
             return refuse(self, pn::status::BAD_HANDLE);
@@ -1464,7 +1461,11 @@ impl Netd {
         // accept takes one and its record becomes the stream's own, so a full queue never keeps its own accepts out)
         let mut charged_own = true;
         if let Err(status) = self.charge(account, CONN_BYTES) {
-            if status == pn::status::NO_BUFFERS && self.net.tcp_queued(lid) > 0 {
+            if ledger::queue_prepays(
+                status == pn::status::NO_BUFFERS,
+                status == pn::status::QUOTA,
+                self.net.tcp_queued(lid),
+            ) {
                 charged_own = false;
                 st.prepaid = true;
             } else {
@@ -1505,12 +1506,13 @@ impl Netd {
                     netcore::AcceptError::NoMemory => pn::status::NO_MEMORY,
                     _ => pn::status::BAD_REQUEST,
                 };
-                if status == pn::status::NO_MEMORY {
-                    self.starved.starve(key);
-                    self.post_heap_refused = true;
-                }
                 let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                self.cookie_notice(key, cookie, n);
+                if status == pn::status::NO_MEMORY {
+                    self.give_back_a_queued_connection(lid);
+                    self.refusal_then_starve(key, cookie, n);
+                } else {
+                    self.cookie_notice(key, cookie, n);
+                }
             }
         }
     }
@@ -1666,11 +1668,42 @@ impl Netd {
     /// refused since something last went.
     fn starved_ready(&mut self) -> bool {
         let left = self.core.accounts().stream_left(svc::ROOT);
-        self.starved.ready(left, CONN_BYTES, self.post_heap_refused)
+        // (the heap is asked, not remembered: whatever freed memory, in this process or by a limit that rose, it is room now)
+        !self.starved.is_empty()
+            && self.starved.ready(
+                left,
+                CONN_BYTES,
+                svc::Room::room(&mut service::HeapRoom, CONN_BYTES as usize),
+            )
+    }
+
+    /// The post was refused for want of memory and the listener's own queued connections may be what holds it: reset the newest, so that the
+    /// memory comes back (its `Released` frees it) and the post made again can succeed. Without this a listener whose queue fills the heap would
+    /// wait for memory that only its own accepts could free.
+    fn give_back_a_queued_connection(&mut self, lid: ListenerId) {
+        self.net.tcp_drop_newest_queued(lid);
+    }
+
+    /// Send the refusal of a post that memory will cure, and have the listener told (`ROOM`) once memory is back. A refusal that is held for a
+    /// client with no room reaches it after any message sent now, so the listener is starved when the hold is delivered (`wake_unheld`), not
+    /// before: a `ROOM` read ahead of the refusal it answers would be ignored and the client would wait for another.
+    fn refusal_then_starve(&mut self, key: u64, cookie: u32, n: Vec<u8>) {
+        self.cookie_notice(key, cookie, n);
+        if !self.core.notify_unheld(key) {
+            self.starved.starve(key);
+        }
+    }
+
+    /// The refusals that were held have reached their clients: their listeners wait for memory now.
+    fn wake_unheld(&mut self) {
+        for key in self.core.take_unheld() {
+            self.starved.starve(key);
+        }
     }
 
     /// Tell the listeners waiting for memory that it is back (at most `GRANTS_PER_PASS` a pass; `more` asks for the rest).
     fn wake_starved(&mut self) {
+        self.wake_unheld();
         if !self.starved_ready() {
             return;
         }
@@ -1805,13 +1838,14 @@ impl Netd {
                             Some(Conn::Stream(st)) => st.cookie,
                             _ => 0,
                         };
+                        // (the stream's own account is at its limit: a refusal that room in the pool does not cure, so the listener is not
+                        // told ROOM, which would send its client round again to abort the next queued connection)
                         let n = pn::encode_notice(
                             pn::notice::CONNECT_FAILED,
                             cookie,
-                            pn::status::NO_BUFFERS as u32,
+                            pn::status::QUOTA as u32,
                         );
                         self.cookie_notice(lkey, cookie, n);
-                        self.starved.starve(lkey);
                     }
                     self.net.tcp_abort(conn);
                     return;
@@ -1922,7 +1956,6 @@ impl Netd {
                 self.end_drain(conn);
                 self.unpark(conn);
                 self.heap_refused = false;
-                self.post_heap_refused = false;
                 // the connection left the table: if its peer's FIN was delivered but the socket not yet shut down, do it now
                 // (a FIN that arrives with nothing before it ends the connection in one step: the pump never sees it)
                 if let Some(&key) = self.streams.get(&conn) {
@@ -2543,7 +2576,6 @@ pub fn app_main() -> i32 {
         held: HeldSocks::new(),
         charged: Ledger::new(),
         starved: Starved::new(),
-        post_heap_refused: false,
         budget,
         pressure: budget.pressure(),
         parked: pn::Parked::default(),

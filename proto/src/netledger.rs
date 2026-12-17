@@ -144,6 +144,13 @@ impl Ledger {
     }
 }
 
+/// Does a connection waiting in the queue pay for the accept that takes it? A post refused by the pool (`NO_BUFFERS`) or by its account's own
+/// limit (`QUOTA`: the account is full of the queue's own records) takes the oldest queued connection's record as the stream's own, so a
+/// full queue never keeps its own accepts out. Any other refusal (a bad handle, no heap) is not cured by it.
+pub fn queue_prepays(no_buffers: bool, quota: bool, queued: usize) -> bool {
+    (no_buffers || quota) && queued > 0
+}
+
 /// The listeners whose posted accept was refused for want of memory (the pool had no room for its record, or the heap none for its rows),
 /// each told once, by the `ROOM` notice, when memory has come back so that its client posts again (NLIM3): a client with nothing else to
 /// wait for would otherwise have no event to wait on. A map step for each refusal, each wake and each listener that goes.
@@ -175,9 +182,10 @@ impl Starved {
         self.keys.is_empty()
     }
 
-    /// Is memory back for a post of `need` bytes: the pool has that left and the heap has not refused since something went?
-    pub fn ready(&self, pool_left: u64, need: u64, heap_refused: bool) -> bool {
-        !self.keys.is_empty() && !heap_refused && pool_left >= need
+    /// Is memory back for a post of `need` bytes: the pool has that left and the heap, asked now (`heap_room`), has room? The heap is asked,
+    /// not remembered, so whatever freed it ends the wait.
+    pub fn ready(&self, pool_left: u64, need: u64, heap_room: bool) -> bool {
+        !self.keys.is_empty() && heap_room && pool_left >= need
     }
 
     /// Up to `max` listeners to tell, oldest key first; each leaves the set (a refusal after it puts it back).

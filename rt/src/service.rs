@@ -191,6 +191,9 @@ pub struct Core<C> {
     defer: bool,
     /// The port keys of the back-end channels (`watch_backend`).
     backends: BTreeSet<u64>,
+    /// Connections whose held reply the server wants to hear of when it is delivered (`notify_unheld`), and those delivered since (`take_unheld`).
+    unheld_watch: BTreeSet<u64>,
+    unheld: Vec<u64>,
 }
 
 /// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
@@ -248,6 +251,8 @@ impl<C> Core<C> {
             pending: None,
             defer: false,
             backends: BTreeSet::new(),
+            unheld_watch: BTreeSet::new(),
+            unheld: Vec::new(),
         }
     }
 
@@ -603,6 +608,7 @@ impl<C> Core<C> {
     /// End a connection: unwatch and close its channel, drop a held reply (and the handle it carried), and
     /// queue its state for `pop_closed`.
     pub fn close_conn(&mut self, key: u64) {
+        self.unheld_watch.remove(&key);
         // (a reply sent before the close reaches the client before the end of the channel does)
         if self.keeps_reply_for(key) {
             self.flush();
@@ -770,6 +776,22 @@ impl<C> Core<C> {
         }
     }
 
+    /// Ask to hear when the reply held for `key` has been delivered (`take_unheld`): `false` if none is held (nothing will be said). For a
+    /// server that must not send something to a client before a reply held for it has reached it (the stack's `ROOM` after a refusal).
+    pub fn notify_unheld(&mut self, key: u64) -> bool {
+        if self.conns.is_held(key) {
+            self.unheld_watch.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The connections whose held reply was delivered since the last call and that asked (`notify_unheld`); one that ended is not among them.
+    pub fn take_unheld(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.unheld)
+    }
+
     /// A reply to `key` is kept back.
     fn keeps_reply_for(&self, key: u64) -> bool {
         self.pending.as_ref().is_some_and(|p| p.key == key)
@@ -874,6 +896,9 @@ impl<C> Core<C> {
         match r.status() {
             Some(Status::Ok) => {
                 self.refused_remove(key);
+                if self.unheld_watch.remove(&key) {
+                    self.unheld.push(key);
+                }
                 if !self.bind(key, ch, Watch::Requests) {
                     // (a connection the port cannot watch cannot be served)
                     self.close_conn(key);

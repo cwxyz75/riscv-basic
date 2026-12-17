@@ -248,20 +248,20 @@ fn random_histories_leave_the_pool_whole() {
 #[test]
 fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
     let mut s = Starved::new();
-    assert!(!s.ready(1 << 20, 300, false), "nobody is waiting");
+    assert!(!s.ready(1 << 20, 300, true), "nobody is waiting");
     s.starve(7);
     s.starve(3);
     s.starve(7);
     assert_eq!(s.len(), 2, "a listener is waiting once");
     assert!(
-        !s.ready(299, 300, false),
+        !s.ready(299, 300, true),
         "the pool has no room for the record"
     );
     assert!(
-        !s.ready(1 << 20, 300, true),
-        "the heap refused since something last went"
+        !s.ready(1 << 20, 300, false),
+        "the heap, asked now, has no room"
     );
-    assert!(s.ready(300, 300, false));
+    assert!(s.ready(300, 300, true));
     assert_eq!(
         s.take(1),
         vec![3],
@@ -270,7 +270,7 @@ fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
     s.forget(7);
     assert!(s.is_empty());
     assert!(
-        !s.ready(1 << 20, 300, false),
+        !s.ready(1 << 20, 300, true),
         "told once: nothing more to say"
     );
     assert_eq!(s.take(8), Vec::<u64>::new());
@@ -325,25 +325,41 @@ fn a_full_pool_refuses_a_post_and_tells_the_listener_once_when_room_returns() {
     assert!(!admit(&mut a, &mut p, acc, CONN, false, true));
     starved.starve(11);
     assert!(
-        !starved.ready(left(&a), CONN, false),
+        !starved.ready(left(&a), CONN, true),
         "nothing is told while the pool is full"
     );
     // a connection of that listener is released: the room is back, and the listener is told once
     l.released(&mut a, &mut p, 1);
-    assert!(starved.ready(left(&a), CONN, false));
+    assert!(starved.ready(left(&a), CONN, true));
     assert_eq!(starved.take(8), vec![11]);
-    assert!(!starved.ready(left(&a), CONN, false), "told once");
-    // the client posts again and is admitted; a heap refusal of that post (NO_MEMORY) is not told again until something is released
+    assert!(!starved.ready(left(&a), CONN, true), "told once");
+    // the client posts again and is admitted; the heap's room is asked at the time, not remembered from a refusal
     assert!(admit(&mut a, &mut p, acc, CONN, false, true));
     assert!(!admit(&mut a, &mut p, acc, CONN, false, true), "full again");
     starved.starve(11);
     assert!(
-        !starved.ready(left(&a), CONN, true),
-        "the heap refused since: not told"
+        !starved.ready(left(&a), CONN, false),
+        "the heap has no room now: not told"
     );
     l.released(&mut a, &mut p, 0);
     assert!(
-        starved.ready(left(&a), CONN, false),
-        "a release cleared the heap's refusal and made room"
+        starved.ready(left(&a), CONN, true),
+        "the heap has room again, from whatever freed it: told"
+    );
+}
+
+#[test]
+fn a_queued_connection_pays_for_its_accept_when_the_pool_or_the_account_is_full_and_only_then() {
+    use proto::netledger::queue_prepays;
+    assert!(queue_prepays(true, false, 1), "the pool is full of records");
+    assert!(
+        queue_prepays(false, true, 5),
+        "the account is full of its own queue's records"
+    );
+    assert!(!queue_prepays(true, false, 0), "nothing queued to pay");
+    assert!(!queue_prepays(false, true, 0));
+    assert!(
+        !queue_prepays(false, false, 3),
+        "a refusal the record does not cure"
     );
 }

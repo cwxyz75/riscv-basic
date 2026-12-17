@@ -729,7 +729,9 @@ def host_httpd_client(tcp_port, emit):
     want_sha = hashlib.sha256(tcp_pattern(13, 200_000)).hexdigest()
     bad = []
 
-    def raw(data, hangup=False, timeout=20):
+    def raw(data, hangup=False, timeout=20, note=None):
+        note = note if note is not None else ["", 0]
+        note[0] = "connecting"
         for _ in range(60):
             try:
                 s = socket.create_connection(("127.0.0.1", tcp_port), timeout=timeout)
@@ -738,8 +740,10 @@ def host_httpd_client(tcp_port, emit):
                 time.sleep(0.25)
         else:
             return None, b""
+        note[0] = "connected"
         try:
             s.sendall(data)
+            note[0] = "sent"
             if hangup:
                 s.close()
                 return None, b""
@@ -749,6 +753,8 @@ def host_httpd_client(tcp_port, emit):
                 if not d:
                     break
                 buf += d
+                note[0], note[1] = "receiving", len(buf)
+            note[0] = "done"
             return buf.split(b"\r\n", 1)[0], buf
         except OSError as e:
             bad.append("socket error: %s" % e)
@@ -764,8 +770,8 @@ def host_httpd_client(tcp_port, emit):
 
     last = [None, b""]
 
-    def get(path, extra=b"", method=b"GET", version=b"HTTP/1.1"):
-        line, body = raw(method + b" " + path + b" " + version + b"\r\nHost: x\r\n" + extra + b"\r\n")
+    def get(path, extra=b"", method=b"GET", version=b"HTTP/1.1", note=None):
+        line, body = raw(method + b" " + path + b" " + version + b"\r\nHost: x\r\n" + extra + b"\r\n", note=note)
         last[:] = [line, body]
         return line, body
 
@@ -801,15 +807,22 @@ def host_httpd_client(tcp_port, emit):
     raw(b"GET / HT", hangup=True)
     results = []
 
-    def dl():
-        l, b = get(b"/file.bin")
+    notes = [["", 0] for _ in range(32)]
+
+    def dl(i):
+        l, b = get(b"/file.bin", note=notes[i])
         results.append(status(l) == 200 and hashlib.sha256(b.partition(b"\r\n\r\n")[2]).hexdigest() == want_sha)
 
-    ts = [threading.Thread(target=dl) for _ in range(32)]
+    ts = [threading.Thread(target=dl, args=(i,), daemon=True) for i in range(32)]
     for t in ts:
         t.start()
+    # (one deadline for all of them, so that the verdict is printed while the guest's test is still waiting, with where each one stood)
+    end = time.time() + 80
     for t in ts:
-        t.join(timeout=100)
+        t.join(timeout=max(0.1, end - time.time()))
+    stuck = [(i, n[0], n[1]) for i, n in enumerate(notes) if n[0] != "done"]
+    if stuck:
+        bad.append("downloads not finished after 80 s: %s" % stuck)
     check("32 downloads at once", len(results) == 32 and all(results))
     emit("##HOSTNET httpd " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
 

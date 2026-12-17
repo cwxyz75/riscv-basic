@@ -763,6 +763,13 @@ impl Listener {
     pub fn channel(&self) -> u64 {
         self.ch
     }
+
+    /// No accept is posted (the last was refused, or the replacement could not be made): a connection may wait in the stack's queue with
+    /// nothing to bring it, and no notice will say so. A client that watches the listener counts that as a connection waiting (Linux's
+    /// listener is readable while its queue is not empty): its next `accept` posts, or fails plainly with the reason.
+    pub fn needs_post(&self) -> bool {
+        self.posted.lock().list.is_empty()
+    }
 }
 
 impl Drop for Listener {
