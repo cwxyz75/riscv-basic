@@ -255,11 +255,17 @@ pub struct Scan {
     pub next: u64,
 }
 
+/// `PageMap::len`'s top bit: an entry changed since `take_changed` last said so.
+const CHANGED: u32 = 1 << 31;
+
 #[derive(Debug, Default)]
 pub struct PageMap {
     leaves: FMap<u64, Leaf>,
-    /// Frames (not holes, not slots). A `u32` (a VMO has at most `USER_TOP / PAGE_SIZE` pages, far below 2^32): the two counts share the 8 bytes one `usize` had,
-    /// so a VMO slot does not grow (the slot table builds one in a frame of its own, KT13).
+    /// Frames (not holes, not slots), in the low 31 bits. A `u32` (a VMO has at most `USER_TOP / PAGE_SIZE` pages, far below 2^31): the two counts share the 8 bytes one
+    /// `usize` had, so a VMO slot does not grow (the slot table builds one in a frame of its own, KT13). The top bit is `CHANGED`: an entry was put, removed or
+    /// changed in kind (a frame, a hole, a swap slot, nothing) since `take_changed` last said so (VID4, OD418 (3)), which is what the family's shape counter is bumped
+    /// by (`Vmos::vmo_in` reads it as the borrow of the node ends). Set by every method that changes what `entry` answers for a page, and by none that changes only a
+    /// page's bits (dirty, in transit, recent).
     len: u32,
     /// Pages out on swap (T323), likewise.
     swapped: u32,
@@ -315,6 +321,26 @@ impl PageMap {
         }
     }
 
+    /// Say that something a climb reads changed in the node that owns this map but not in the map (its link or window): `take_changed` answers `true` next (`Vmo::link_changed`).
+    pub fn note_changed(&mut self) {
+        self.len |= CHANGED;
+    }
+
+    /// Did an entry change since this was last asked (and clear the answer)? The family's shape counter is bumped when it did (VID4).
+    pub fn take_changed(&mut self) -> bool {
+        let changed = self.len & CHANGED != 0;
+        self.len &= !CHANGED;
+        changed
+    }
+
+    /// The whole map, leaving an empty one that says it changed: a node's index moved out (a SNAPSHOT's hidden node takes the source's, a node going), which
+    /// changes what every lookup through the node sees (VID4).
+    pub fn take_all(&mut self) -> PageMap {
+        let old = core::mem::replace(self, PageMap::new());
+        self.len |= CHANGED;
+        old
+    }
+
     /// The pages `0 .. pages` mapped to the frames `first ..` (the device and DMA VMOs, which are made once, with privilege).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: first + pages is a frame range the caller checked
     pub fn from_run(pages: u64, first: Pfn) -> PageMap {
@@ -331,11 +357,11 @@ impl PageMap {
 
     /// Frames in the map.
     pub fn len(&self) -> usize {
-        usize::try_from(self.len).unwrap_or(usize::MAX)
+        usize::try_from(self.len & !CHANGED).unwrap_or(usize::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len & !CHANGED == 0
     }
 
     /// Leaves held, empty ones a removal kept included: the kernel bytes the index costs are `leaf_count() * LEAF_BYTES`.
@@ -423,6 +449,7 @@ impl PageMap {
         leaf.forget(at);
         self.len -= 1;
         self.swapped += 1;
+        self.len |= CHANGED;
         Some(v)
     }
 
@@ -441,6 +468,7 @@ impl PageMap {
         leaf.recent |= 1u64 << at;
         self.swapped -= 1;
         self.len += 1;
+        self.len |= CHANGED;
         Some(v & !SWAP_TAG)
     }
 
@@ -455,6 +483,7 @@ impl PageMap {
         }
         let old = core::mem::replace(slot, HOLE);
         leaf.forget((page % CHUNK) as usize);
+        self.len |= CHANGED;
         match Self::decode(old) {
             Entry::Frame(pfn) => {
                 self.len -= 1;
@@ -487,6 +516,7 @@ impl PageMap {
                 },
             );
         }
+        self.len |= CHANGED;
         if let Some(leaf) = self.leaves.get_mut(&key) {
             let slot = &mut leaf.slots[(page % CHUNK) as usize];
             let was_frame = is_frame(*slot);
@@ -957,6 +987,7 @@ impl PageMap {
         *slot = NONE;
         leaf.forget((page % CHUNK) as usize);
         leaf.used -= 1;
+        self.len |= CHANGED;
         let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
         if is_frame(v) {
             self.len -= 1;
@@ -987,6 +1018,7 @@ impl PageMap {
         *slot = NONE;
         leaf.forget((page % CHUNK) as usize);
         leaf.used -= 1;
+        self.len |= CHANGED;
         let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
         self.len -= 1;
         if gone {
@@ -1048,8 +1080,9 @@ impl PageMap {
             }
         }
         self.leaves.clear();
-        self.len = 0;
+        self.len &= CHANGED;
         self.swapped = 0;
+        self.len |= CHANGED;
     }
 }
 

@@ -3074,7 +3074,6 @@ fn child_prepare<M: PhysMem, X: Machine>(
         .map_err(|x| match x {
             VmoError::Gone => Status::BadHandle,
             VmoError::JobMismatch => Status::AccessDenied,
-            VmoError::TooDeep => Status::BadState,
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
@@ -3235,7 +3234,6 @@ fn child_attach_in<M: PhysMem>(
             | kcore::aspace::VmoError::Device
             | kcore::aspace::VmoError::Fixed
             | kcore::aspace::VmoError::NotResizable
-            | kcore::aspace::VmoError::TooDeep
             | kcore::aspace::VmoError::JobMismatch
             | kcore::aspace::VmoError::HasChildren
             | kcore::aspace::VmoError::NeedPager
@@ -3551,10 +3549,19 @@ fn clone_do<M: PhysMem, X: Machine>(
     // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
     // grows by the fault as the parent's did, and costs nothing to make: a fork does not pay for 8 MiB of stack, only for the pages the parent has)
     if cl.snapshot && cl.region.grows {
-        let gap = {
+        // (the walk up the region's chain is sliced, VID4: each slice is a section, and a slice that ends the walk's budget ends its section and opens the next by the
+        // VMO's `VmoRef`; a family that changed meanwhile makes it begin again, and after two such restarts it finishes in one hold)
+        let mut rs = kcore::aspace::Resume::NEW;
+        let gap = loop {
             let f = c.mem.fam(cl.region.vmo);
-            f.vmos
-                .uncommitted_prefix(cl.region.vmo.id, cl.region.vmo_page, cl.region.pages)
+            if let Some(gap) = f.vmos.uncommitted_prefix_step(
+                cl.region.vmo.id,
+                cl.region.vmo_page,
+                cl.region.pages,
+                &mut rs,
+            ) {
+                break gap;
+            }
         };
         if gap > 0 {
             return clone_grown(c, cl, gap, prebuilt);
@@ -3998,7 +4005,6 @@ fn clone_source(
     ) {
         Ok(c) => Ok((c, 0, Some(c))),
         Err(x) => Err(match x {
-            VmoError::TooDeep => Status::BadState,
             VmoError::JobMismatch => Status::AccessDenied,
             VmoError::Gone => Status::BadHandle,
             VmoError::NotCopyable => Status::NotSupported,

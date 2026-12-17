@@ -27,13 +27,9 @@ fn resolve<M: PhysMem>(
     // a page mapped read-only under a writable region is shared copy-on-write (MM8): the fault path makes the writer's own copy
     let cow = access == Access::Write && t.is_some_and(|t| !t.perms.write);
     if t.is_none() || cow {
-        // (the fault runs under the family of the region's VMO, T305 B)
-        let (vmo, key) = aspace
-            .family_at(page)
-            .unwrap_or((crate::aspace::VmoRef::NONE, 0));
-        let s = mem.fam_keyed(vmo, key);
+        // (the fault runs under the family of the region's VMO, T305 B; its climb is sliced, VID4: the section ends and opens again inside it)
         aspace
-            .handle_fault(s.mm, s.vmos, s.jobs, page, access)
+            .handle_fault_mapped_in(mem, page, access)
             .map_err(|e| fault_status(&e))?;
         t = aspace.table().translate(mem.mm(), page);
     }

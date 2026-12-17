@@ -252,12 +252,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                             // (the refusal is at the call, and changed nothing: checked by `check`)
                             w.refused[0] += 0;
                         }
-                        Err(
-                            VmoError::NotCopyable
-                            | VmoError::TooDeep
-                            | VmoError::Busy
-                            | VmoError::HasChildren,
-                        ) => {}
+                        Err(VmoError::NotCopyable | VmoError::Busy | VmoError::HasChildren) => {}
                         Err(e) => panic!("{ctx}: child_prepare: {e:?}"),
                     }
                 }

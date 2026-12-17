@@ -51797,6 +51797,112 @@ fn fork_shares_file_offsets() -> Outcome {
     Ok(())
 }
 
+/// VID4: two hundred fork children alive at once. `fork` is `process_clone_region` with SNAPSHOT into a new process, so this makes the same copy-on-write chain
+/// without the memory two hundred real C programs cost (a fork of `ctest` is refused with ENOMEM at 57 children on this boot's 256 MiB: its heap and stack are
+/// reserved for each): the one page is written between clones, so each child's snapshot is of the page as it was, and the parent's own page, written after all
+/// of them, is a copy made up a chain of two hundred hidden nodes (a climb a link a unit, in slices of the budget, with no depth limit). Every child stays alive to the end.
+fn fork_keeps_200_children_alive() -> Outcome {
+    const N: usize = 200;
+    let v = vmo(1)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the page here")?;
+    let mut children = Vec::with_capacity(N);
+    for i in 0..N {
+        // SAFETY: the page is mapped read-write at `at`; the write is a fault that copies it on every round after the first clone.
+        unsafe { core::ptr::write_volatile(at as *mut u8, (i % 250) as u8 + 1) };
+        let target = proc_create()?;
+        ensure_eq!(
+            st(sys::process_clone_region(
+                me,
+                target,
+                at,
+                rt::abi::clone_mode::SNAPSHOT
+            )),
+            Some(S::Ok),
+            "clone the region {i}"
+        );
+        children.push(target);
+    }
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(at as *mut u8, 0xee) };
+    // SAFETY: as above.
+    let mine = unsafe { core::ptr::read_volatile(at as *const u8) };
+    ensure_eq!(
+        mine,
+        0xee,
+        "the parent's own page, written after the clones"
+    );
+    // (the VMO reads what the mapping wrote)
+    let mut b = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(v, 0, b.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the parent's VMO"
+    );
+    ensure_eq!(b[0], 0xee, "the VMO has the parent's last write");
+    for t in children {
+        sys::handle_close(t);
+    }
+    unmap_here(at);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// VID4: a chain of a thousand SNAPSHOTs, each of the one before, is read from its far end down to the root's bytes, and a write to the root after them
+/// is not seen at the end (a climb is a link a unit, sliced by the budget, and the chain has no depth limit).
+fn a_chain_of_1000_snapshots_reads_its_root() -> Outcome {
+    const N: usize = 1000;
+    let root = vmo(1)?;
+    let fill = [0x5au8; 64];
+    ensure_eq!(
+        st(sys::vmo_write(root, 0, fill.as_ptr(), fill.len())),
+        Some(S::Ok),
+        "write the root"
+    );
+    let mut chain = Vec::with_capacity(N);
+    let mut cur = root;
+    for i in 0..N {
+        cur = snapshot_child(cur, 1)?;
+        chain.push(cur);
+        if i % 250 == 249 {
+            // (a middle link reads the root's bytes too)
+            let mut b = [0u8; 64];
+            ensure_eq!(
+                st(sys::vmo_read(cur, 0, b.as_mut_ptr(), b.len())),
+                Some(S::Ok),
+                "read a link of the chain"
+            );
+            ensure!(b == fill, "link {i} reads the root's bytes");
+        }
+    }
+    let mut b = [0u8; 64];
+    ensure_eq!(
+        st(sys::vmo_read(cur, 0, b.as_mut_ptr(), b.len())),
+        Some(S::Ok),
+        "read the far end"
+    );
+    ensure!(b == fill, "the far end reads the root's bytes");
+    // (a write to the root after the snapshots: the far end keeps what it had)
+    let other = [0x11u8; 64];
+    ensure_eq!(
+        st(sys::vmo_write(root, 0, other.as_ptr(), other.len())),
+        Some(S::Ok),
+        "write the root again"
+    );
+    let mut b = [0u8; 64];
+    ensure_eq!(
+        st(sys::vmo_read(cur, 0, b.as_mut_ptr(), b.len())),
+        Some(S::Ok),
+        "read the far end again"
+    );
+    ensure!(b == fill, "the far end keeps what it was when snapshotted");
+    for h in chain {
+        sys::handle_close(h);
+    }
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// S11-FORK: children killed while blocked and while running, and one left behind when its parent ends, leave nothing: the job is empty and has every
 /// page, thread and kernel byte back.
 fn killing_a_fork_child_leaks_nothing() -> Outcome {
@@ -59066,6 +59172,14 @@ pub fn app_main() -> i32 {
         (
             "fork_children_see_a_snapshot_and_write_privately",
             fork_children_see_a_snapshot_and_write_privately,
+        ),
+        (
+            "fork_keeps_200_children_alive",
+            fork_keeps_200_children_alive,
+        ),
+        (
+            "a_chain_of_1000_snapshots_reads_its_root",
+            a_chain_of_1000_snapshots_reads_its_root,
         ),
         (
             "a_shared_anonymous_mapping_is_shared_after_fork",

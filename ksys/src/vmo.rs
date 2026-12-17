@@ -732,7 +732,6 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         // (not reached: the store's write returns none of these; NO_MEMORY as before)
         E::Fixed
         | E::NotResizable
-        | E::TooDeep
         | E::JobMismatch
         | E::HasChildren
         | E::NotSuppliable
@@ -755,7 +754,6 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::Quota
         | E::Fixed
         | E::NotResizable
-        | E::TooDeep
         | E::JobMismatch
         | E::HasChildren
         | E::NotSuppliable
@@ -778,11 +776,17 @@ fn vmo_read_out<M: PhysMem>(
     let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     data.try_reserve_exact(len).map_err(|_| Status::NoMemory)?;
     data.resize(len, 0);
-    {
+    // (the walk up the VMO's chain is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; a read of a deep chain is not one
+    // atomic look at its pages)
+    let mut at = kcore::aspace::ReadAt::NEW;
+    loop {
         let f = mem.fam(id);
-        f.vmos
-            .read(f.mm, id.id, offset, &mut data)
-            .map_err(read_status)?;
+        if f.vmos
+            .read_step(f.mm, id.id, offset, &mut data, &mut at)
+            .map_err(read_status)?
+        {
+            break;
+        }
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
 }

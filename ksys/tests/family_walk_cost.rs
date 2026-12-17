@@ -1,14 +1,13 @@
 //! VID3 (OD418, KW1, ASF1): what a walk of a family costs does not depend on how big the family is, but on the part of it the walk is about. Each case runs at two
 //! sizes and holds the cost to one bound for both (the style of `job_walk_cost.rs`):
 //!
-//! (a) the mapwalk over a subtree: a root with 10 and with 1,000 descendants (one level of siblings; and a chain, as deep as a family goes: `MAX_FAMILY_DEPTH`, VID4
-//!     lifts it and the chain's size with it) costs at most `WALK_BUDGET + STEP_SLACK` units in every step, and the whole walk the nodes plus the links climbed
+//! (a) the mapwalk over a subtree: a root with 10 and with 1,000 descendants (one level of siblings; and a chain, 1,000 deep: VID4 took the depth limit away) costs at most `WALK_BUDGET + STEP_SLACK` units in every step, and the whole walk the nodes plus the links climbed
 //!     plus the entries it looks at (it was a scan of the family's slots for every node it left);
 //! (b) the copy log: a sync of one thread's entries looks at O(log threads) of the map of runs (`kcore::fmap::visits`, which counts the entries an iteration steps
 //!     over: a lookup steps over none) and at its own entries, with 10 threads and with 1,000, each with one entry (it was every entry of the log).
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, ChildMode, VmoRef, Vmos, MAX_FAMILY_DEPTH};
+use kcore::aspace::{Access, AddressSpace, ChildMode, VmoRef, Vmos};
 use kcore::fmap;
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits};
@@ -155,9 +154,8 @@ fn a_walk_over_siblings_costs_a_unit_a_node_and_no_step_more_than_the_budget() {
 
 #[test]
 fn a_walk_down_a_chain_costs_a_unit_a_node_and_a_link() {
-    let depth = MAX_FAMILY_DEPTH as u64 - 2;
     let mut costs = Vec::new();
-    for n in [FEW, depth] {
+    for n in [FEW, MANY] {
         let (w, root) = chain(n);
         let (worst, total, visits) = walk_cost(&w, root, 4);
         assert_eq!(visits, n);
@@ -177,17 +175,151 @@ fn a_walk_down_a_chain_costs_a_unit_a_node_and_a_link() {
     );
 }
 
-/// The chain of 1,000 the ticket asks for (VID3 acceptance (a)). **Left ready for VID4**: `chain` stops at the family-depth limit (`MAX_FAMILY_DEPTH`, 64: a
-/// `child_prepare` below it is refused), so this cannot be built until VID4 lifts the limit. When VID4 does, remove the `#[ignore]` and run it as it stands:
-/// it holds the same bounds as the shorter chain (no step past `WALK_BUDGET + STEP_SLACK`, a few units a node), at a depth the old per-node climb made quadratic.
-/// Nothing else in it needs to change; `a_walk_down_a_chain_costs_a_unit_a_node_and_a_link` keeps the deepest chain the limit allows meanwhile.
+/// The chain of 1,000 the ticket asks for (VID3 acceptance (a), un-ignored by VID4: the depth limit is gone): the same bounds as the shorter chain, at a depth the
+/// old per-node climb made quadratic.
 #[test]
-#[ignore = "VID4 lifts MAX_FAMILY_DEPTH: a chain of 1,000 can be built then"]
 fn a_walk_down_a_chain_of_a_thousand_costs_a_unit_a_node_and_a_link() {
     let (w, root) = chain(MANY);
     let (worst, total, _) = walk_cost(&w, root, 4);
     assert!(worst <= WALK_BUDGET + STEP_SLACK);
     assert!(total <= 4 * MANY + 8);
+}
+
+/// VID4 acceptance (a): a lookup of the root's page from the bottom of a chain costs at most `WALK_BUDGET` links in any slice, and the chain's length in all (a unit a
+/// link), at 10 and at 1,000; a page that is the VMO's own costs no link.
+#[test]
+fn a_lookup_up_a_chain_costs_a_link_each_in_slices_of_the_budget() {
+    let mut costs = Vec::new();
+    for n in [FEW, MANY] {
+        let (mut w, root) = W::new(4);
+        let (mm, vmos, jobs) = (&mut w.mm, &mut w.vmos, &mut w.jobs);
+        vmos.write(mm, jobs, root.id, 0, &[9]).unwrap();
+        let mut at = root;
+        for _ in 0..n {
+            at = w.child(at, 4, ChildMode::Private);
+        }
+        let (slices, most, total, frame) = w.vmos.climb_cost(at.id, 0).unwrap();
+        eprintln!("chain {n}: {slices} slices, most {most}, total {total}, frame {frame}");
+        assert!(frame, "the root's byte is found ({n} links)");
+        assert!(
+            most <= WALK_BUDGET,
+            "chain of {n}: a slice did {most} links"
+        );
+        assert_eq!(total, n, "a unit a link ({n} links)");
+        assert_eq!(slices, n / WALK_BUDGET + 1, "slices at {n}");
+        assert_eq!(
+            w.vmos.climb_cost(root.id, 0).unwrap().2,
+            0,
+            "its own page costs no link"
+        );
+        // (a read through the chain, a slice at a time, gives the byte)
+        let mut b = [0u8; 1];
+        let mut rd = kcore::aspace::ReadAt::NEW;
+        let mut calls = 0;
+        while !w
+            .vmos
+            .read_step(&mut w.mm, at.id, 0, &mut b, &mut rd)
+            .unwrap()
+        {
+            calls += 1;
+        }
+        assert_eq!(b[0], 9);
+        assert_eq!(
+            calls,
+            n / WALK_BUDGET,
+            "a read of {n} links is {calls} sections more"
+        );
+        costs.push((n, total));
+    }
+    assert_eq!(
+        costs[1].1 / costs[0].1,
+        MANY / FEW,
+        "the cost is linear in the chain"
+    );
+}
+
+/// VID4 acceptance (a): a SNAPSHOT of the deepest child of a chain does work that does not grow with the subtree the chain makes above it: the mapwalk it starts
+/// visits the one node and costs the same number of units with 10 nodes above it and with 1,000 (the old `child_prepare` measured the chain's depth and height).
+#[test]
+fn a_snapshot_of_the_deepest_child_costs_the_same_under_ten_nodes_and_a_thousand() {
+    let mut costs = Vec::new();
+    for n in [FEW, MANY] {
+        let (mut w, root) = W::new(4);
+        let mut at = root;
+        for i in 0..n {
+            at = w.child(at, 4, ChildMode::Private);
+            if i + 1 == n {
+                w.map(10 + i, at, 4, Perms::R);
+            }
+        }
+        let before = w.vmos.count();
+        let snap = w.child(at, 4, ChildMode::Snapshot);
+        // (one new hidden node and the child)
+        assert_eq!(w.vmos.count(), before + 2, "{n}");
+        let (worst, total, visits) = walk_cost(&w, at, 4);
+        let (_, snap_total, _) = walk_cost(&w, snap, 4);
+        eprintln!("snapshot under {n}: worst {worst}, total {total}, visits {visits}, the child's walk {snap_total}");
+        assert!(worst <= WALK_BUDGET + STEP_SLACK);
+        costs.push((n, total, visits, snap_total));
+    }
+    assert_eq!(
+        (costs[0].1, costs[0].2, costs[0].3),
+        (costs[1].1, costs[1].2, costs[1].3),
+        "{costs:?}: the same work with {FEW} nodes above and {MANY}"
+    );
+}
+
+/// VID4: a walk whose cursor's node dies under it goes on from where it was, and **does not walk again what it has passed**. The adversary: each time the cursor stands
+/// on a leaf child of the root, SNAPSHOT it (a hidden node over it, in its seat), hang `K` new children on the snapshot, and close the leaf: the hidden node merges into the
+/// snapshot, which takes the leaf's seat, and the cursor's anchor finds it at the seat it went on from. The walk used to walk that snapshot again (and its `K` children)
+/// for every round; a node made after the walk began shows the changed state, so it is passed. The walk's work is the same after 10 rounds as after 40.
+#[test]
+fn a_walk_whose_node_is_snapshotted_and_closed_again_and_again_does_not_walk_what_it_passed() {
+    const KIDS: u64 = 30;
+    const M: u64 = 40;
+    let mut costs = Vec::new();
+    for rounds in [10u64, M] {
+        let (mut w, root) = W::new(4);
+        let leaves: Vec<VmoRef> = (0..M)
+            .map(|_| w.child(root, 4, ChildMode::Private))
+            .collect();
+        let mut walk = MapperWalk::new_of(&w.vmos, root, 0, 4).with_budget(1);
+        let mut done_rounds = 0;
+        let mut steps = 0u64;
+        loop {
+            steps += 1;
+            assert!(
+                steps < 100_000,
+                "the walk does not end: it walks what it passed again"
+            );
+            let step = walk.next(&w.vmos);
+            if matches!(step, WalkStep::Done) {
+                break;
+            }
+            let at = walk.cursor_node();
+            if done_rounds < rounds {
+                if let Some(&leaf) = leaves.iter().find(|l| l.id == at) {
+                    let snap = w.child(leaf, 4, ChildMode::Snapshot);
+                    for _ in 0..KIDS {
+                        w.child(snap, 4, ChildMode::Private);
+                    }
+                    w.vmos.release(&mut w.mm, &mut w.jobs, leaf.id).unwrap();
+                    done_rounds += 1;
+                }
+            }
+        }
+        assert_eq!(done_rounds, rounds, "the adversary got its rounds");
+        eprintln!("snapshot-and-close, {rounds} rounds: work {}", walk.work());
+        costs.push((rounds, walk.work()));
+    }
+    assert!(
+        costs[1].1 <= costs[0].1 + 8 * (M - costs[0].0),
+        "{costs:?}: the work grows with the rounds of the adversary, not with the nodes the walk began with"
+    );
+    assert!(
+        costs[1].1 <= 6 * M + 16,
+        "{costs:?}: more than a few units a node the walk began with"
+    );
 }
 
 /// A family with `threads` threads, each with one entry in the copy log (every other page of the root, so none coalesces), and a reader of the child that made
