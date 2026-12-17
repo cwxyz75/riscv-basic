@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAC: [[u8; 6]; 2] = [[0x52, 0x54, 0, 0, 0, 1], [0x52, 0x54, 0, 0, 0, 2]];
 const IP: [[u8; 4]; 2] = [[10, 0, 2, 15], [10, 0, 2, 20]];
 
+/// What each node of the storm may hold in frames.
+const FRAME_BUDGET: usize = 64 * 1024;
+
 struct Node {
     core: Core,
     /// endpoint id -> its UDP port
@@ -41,6 +44,7 @@ impl World {
     fn new(seed: u64, faults: Faults) -> World {
         let mk = |i: usize| {
             let mut core = Core::new(MAC[i]);
+            core.set_frame_budget(FRAME_BUDGET);
             core.link(true);
             core.configure(
                 Config {
@@ -141,16 +145,19 @@ impl World {
     fn bounds(&self, ctx: &str) {
         for n in &self.nodes {
             assert!(
-                n.core.arp_len() <= ARP_CACHE_MAX,
-                "{ctx}: ARP cache over its bound"
-            );
-            assert!(
-                n.core.pending_len() <= ARP_PENDING_TOTAL,
-                "{ctx}: pending queues over their bound"
+                n.core.arp_len() + n.core.resolving_len() <= NEIGH_MAX,
+                "{ctx}: neighbour table over its bound"
             );
             assert!(
                 n.core.tx_queue_len() <= TX_QUEUE_MAX,
                 "{ctx}: transmit queue over its bound"
+            );
+            if let Err(e) = n.core.check_frame_bytes() {
+                panic!("{ctx}: the frame counts disagree with the queues: {e}");
+            }
+            assert!(
+                n.core.frame_bytes() <= FRAME_BUDGET,
+                "{ctx}: frames held over the budget"
             );
             assert_eq!(
                 n.core.endpoint_count(),
@@ -521,5 +528,157 @@ fn a_big_window_fills_a_long_fat_link() {
         1.5 * ideal,
         o.max_in_flight,
         o.final_bufs
+    );
+}
+
+// ---- the frame counts against the queues they count (NLIM4) ----
+
+/// A device that takes as many frames as it is told to for a while, and then none.
+struct Trickle {
+    room: usize,
+    taken: usize,
+}
+impl Device for Trickle {
+    fn tx(&mut self, _frame: &[u8]) -> bool {
+        if self.taken >= self.room {
+            return false;
+        }
+        self.taken += 1;
+        true
+    }
+}
+
+/// Random sends, ARP replies and timeouts, closes and `egress` calls on one core with a small frame budget: after every step the running
+/// counts say what a scan of every queue says, and no bound is passed.
+/// Returns what the run dropped from the queues of neighbours (to show the byte bound was met).
+fn frame_counts_seed(seed: u64) -> u64 {
+    let mut rng = Rng::new(seed);
+    let me = [0x52, 0x54, 0, 0, 0, 1];
+    let my_ip = [10, 0, 0, 15];
+    let mut core = Core::new(me);
+    core.link(true);
+    core.configure(
+        Config {
+            addr: my_ip,
+            mask: [255, 255, 240, 0],
+            gateway: [10, 0, 0, 1],
+            dns: [0; 4],
+        },
+        0,
+    );
+    // every third seed is a big one: a budget above one neighbour's byte bound, two hot neighbours and long runs, so that the oldest packets are dropped
+    let big = seed.is_multiple_of(3);
+    let (budget, hot, steps) = if big {
+        (4_000_000, 2, 3000)
+    } else {
+        (4_000 + rng.below(40_000) as usize, 6, 400)
+    };
+    core.set_frame_budget(budget);
+    let host = |i: u64| [10, 0, 1 + (i / 200) as u8, 1 + (i % 200) as u8];
+    let mut eps: Vec<EpId> = Vec::new();
+    let mut now: Instant = 0;
+    for step in 0..steps {
+        let ctx = format!("seed {seed} step {step}");
+        match rng.below(12) {
+            0 => {
+                if let Ok((ep, _)) = core.open_udp(0, None, false) {
+                    eps.push(ep);
+                }
+            }
+            1 | 2 => {
+                if !eps.is_empty() && !big {
+                    let i = rng.below(eps.len() as u64) as usize;
+                    core.close(eps.swap_remove(i));
+                }
+            }
+            3..=6 => {
+                if !eps.is_empty() {
+                    let ep = eps[rng.below(eps.len() as u64) as usize];
+                    let len = if big {
+                        1200 + rng.below(200) as usize
+                    } else {
+                        rng.below(1400) as usize
+                    };
+                    // a few hosts get most of the traffic, some go to ourselves (the loopback queue)
+                    let dst = match rng.below(10) {
+                        0 => my_ip,
+                        1..=6 => host(rng.below(hot)),
+                        _ => host(rng.below(300)),
+                    };
+                    let r = core.send_udp(ep, dst, 9, &vec![5u8; len], step as u32, now);
+                    if let Err(e) = r {
+                        assert_eq!(e, SendError::NoBuffers, "{ctx}");
+                    }
+                }
+            }
+            7 | 8 => {
+                // an answer from one of the hosts
+                let ip = host(rng.below(300));
+                let a = netwire::arp::Arp {
+                    op: netwire::arp::OP_REPLY,
+                    sha: [0x52, 0x55, ip[0], ip[1], ip[2], ip[3]],
+                    spa: ip,
+                    tha: me,
+                    tpa: my_ip,
+                };
+                let mut f = vec![0u8; 60];
+                netwire::eth::write_header(&mut f, me, a.sha, netwire::eth::ETHERTYPE_ARP).unwrap();
+                netwire::arp::write(&mut f[14..], &a).unwrap();
+                core.ingress(&f, now);
+            }
+            9 | 10 => {
+                let mut d = Trickle {
+                    room: rng.below(30) as usize,
+                    taken: 0,
+                };
+                core.egress(&mut d, now, 1000);
+            }
+            _ => {
+                // time passes: retries, give-ups and expiries
+                now += rng.below(if big { 5 } else { 1500 }) * MS;
+                core.poll(now);
+            }
+        }
+        if let Err(e) = core.check_frame_bytes() {
+            panic!("{ctx}: {e}");
+        }
+        assert!(core.frame_bytes() <= budget, "{ctx}: over the budget");
+        assert!(core.tx_queue_len() <= TX_QUEUE_MAX, "{ctx}");
+        assert!(core.arp_len() + core.resolving_len() <= NEIGH_MAX, "{ctx}");
+        if !big && rng.below(100) == 0 {
+            core.link(false);
+            core.link(true);
+            if let Err(e) = core.check_frame_bytes() {
+                panic!("{ctx}: after a link flap: {e}");
+            }
+            assert_eq!(core.pending_len(), 0, "{ctx}");
+        }
+    }
+    // everything drained or given up: nothing is counted that is not held
+    for t in 1..=5 {
+        let mut d = Trickle {
+            room: usize::MAX,
+            taken: 0,
+        };
+        core.egress(&mut d, now + t * SEC, 10_000);
+    }
+    core.check_frame_bytes().unwrap();
+    assert_eq!(
+        core.pending_len(),
+        0,
+        "seed {seed}: the resolutions gave up"
+    );
+    core.counters().arp_queue_dropped
+}
+
+#[test]
+fn the_frame_counts_say_what_the_queues_hold_over_300_random_runs() {
+    let mut trimmed = 0;
+    for seed in 1..=300 {
+        trimmed += frame_counts_seed(seed);
+    }
+    assert!(
+        trimmed > 0,
+        "no run met the byte bound of a neighbour's queue: that path is not covered"
     );
 }
