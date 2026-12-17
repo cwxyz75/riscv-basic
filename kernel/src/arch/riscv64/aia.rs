@@ -967,21 +967,25 @@ impl Routes<'_> {
         let Some(t) = self.0.as_deref_mut() else {
             return Ok(()); // (no controller)
         };
-        let Table { ids, vecs: _ } = t;
-        ids.evacuate(from, usable_file, |c| match c {
-            kcore::msiid::Evacuated::Cancelled { at: p, .. } => ask(usize::from(p.hart)),
-            kcore::msiid::Evacuated::Moved { to, .. } => ask(usize::from(to.hart)),
-            // (a new route not opened yet is placed again: the source's record follows it, and both harts have work)
-            kcore::msiid::Evacuated::Replaced { route, from, to } => {
-                if let Route::Wired(s) | Route::Kernel(s) = route {
-                    // (one source's lock at a time, never nested: ODV2)
-                    let _src = src_lock(s).map(|l| l.lock());
-                    if at_get(s) == Some(from) {
-                        at_set(s, Some(to));
+        let Table { ids, vecs } = t;
+        ids.evacuate(from, usable_file, |c| {
+            // (a vector's route may owe a move now: the settle stack)
+            vecs.note_evacuated(&c);
+            match c {
+                kcore::msiid::Evacuated::Cancelled { at: p, .. } => ask(usize::from(p.hart)),
+                kcore::msiid::Evacuated::Moved { to, .. } => ask(usize::from(to.hart)),
+                // (a new route not opened yet is placed again: the source's record follows it, and both harts have work)
+                kcore::msiid::Evacuated::Replaced { route, from, to } => {
+                    if let Route::Wired(s) | Route::Kernel(s) = route {
+                        // (one source's lock at a time, never nested: ODV2)
+                        let _src = src_lock(s).map(|l| l.lock());
+                        if at_get(s) == Some(from) {
+                            at_set(s, Some(to));
+                        }
                     }
+                    ask(usize::from(from.hart));
+                    ask(usize::from(to.hart));
                 }
-                ask(usize::from(from.hart));
-                ask(usize::from(to.hart));
             }
         })
         .map_err(|()| abi::status::Status::NoMemory)

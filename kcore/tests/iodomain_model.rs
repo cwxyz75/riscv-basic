@@ -1438,6 +1438,36 @@ fn fill_queue(w: &mut World, d: DomainId, v: u64) -> (Vec<Mapped>, Mapped) {
     panic!("the queue never filled");
 }
 
+/// A map whose commands were never queued (a full queue) while its domain's destruction has begun: `requeue_map` owes nothing (`Done`). The destruction's own
+/// fence, queued after the map's leaves were written (a map writes them in one hold, and a domain that is not attached takes no map), is a whole-domain invalidation
+/// (`iotinval.gvma` of the domain's GSCID): it covers the leaves, whether the quarantine is queued before or after the map's retry.
+#[test]
+fn a_map_not_queued_when_its_domain_is_destroyed_is_covered_by_the_destruction_fence() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
+        .unwrap();
+    let (queued, mut m) = fill_queue(&mut w, d, v.id);
+    assert!(w.store.destroy_begin(&mut w.sim, d, true));
+    assert_eq!(
+        w.store.requeue_map(w.mem, &mut w.sim, d, &mut m),
+        Fence::Done,
+        "the destruction's fence is the map's"
+    );
+    // (the queue drains, then the destruction queues its whole-domain invalidation, and its fence completes)
+    w.sim.process_commands();
+    let x = w.store.destroy_quarantine(w.mem, &mut w.sim, d).unwrap();
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+    for q in &queued {
+        assert_eq!(w.store.poll(&mut w.sim, q.ticket), Fence::Done);
+    }
+}
+
 #[test]
 fn a_full_queue_is_queued_again_not_failed() {
     let mem = IoMem::new();

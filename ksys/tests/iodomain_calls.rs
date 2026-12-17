@@ -870,19 +870,23 @@ fn evacuate(h: &mut Host<'_>, f: u16) -> bool {
         .map(|g| g != f && !h.harts.offline[usize::from(g)])
         .collect();
     let asked = &mut h.harts.asked;
+    let vecs = &mut h.vecs;
     let r = h.ids.evacuate(
         f,
         |g| usable[usize::from(g)],
-        |c| match c {
-            kcore::msiid::Evacuated::Cancelled { at, .. } => {
-                asked.insert(at.hart);
-            }
-            kcore::msiid::Evacuated::Moved { to, .. } => {
-                asked.insert(to.hart);
-            }
-            kcore::msiid::Evacuated::Replaced { from, to, .. } => {
-                asked.insert(from.hart);
-                asked.insert(to.hart);
+        |c| {
+            vecs.note_evacuated(&c);
+            match c {
+                kcore::msiid::Evacuated::Cancelled { at, .. } => {
+                    asked.insert(at.hart);
+                }
+                kcore::msiid::Evacuated::Moved { to, .. } => {
+                    asked.insert(to.hart);
+                }
+                kcore::msiid::Evacuated::Replaced { from, to, .. } => {
+                    asked.insert(from.hart);
+                    asked.insert(to.hart);
+                }
             }
         },
     );

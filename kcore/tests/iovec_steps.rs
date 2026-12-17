@@ -307,6 +307,59 @@ fn a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits() {
     ids.audit().unwrap();
 }
 
+/// The settle of the moves a hart's evacuation owes (`next_to_settle`) pops the routes the evacuation named, and reads no table: on a table of 1,000 routes and on one
+/// of 100,000 (the same eight granted), the visits are the entries pushed, and an idle call visits none.
+fn the_settle_of_moves_visits_what_was_pushed_not_the_table() {
+    let mut per_size = Vec::new();
+    for routes in [1_000usize, 100_000] {
+        let mut ids = MsiIds::with_routes(4, 2047, routes).unwrap();
+        let mut vecs = Vectors::new(routes).unwrap();
+        let mut h = H { harts: 4 };
+        let d = DomainId::from_raw(1 << 32 | 1);
+        // (eight routes are granted, all placed on hart 0, the calling one: the rest of the table is free)
+        for k in 0..8u16 {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap();
+        }
+        let before = visits();
+        assert_eq!(vecs.next_to_settle(&ids), None);
+        assert_eq!(
+            visits() - before,
+            0,
+            "an idle settle visits nothing ({routes} routes)"
+        );
+        // hart 0 goes offline: every route on it is moved or placed again, and named to the settle
+        let mut named = 0;
+        ids.evacuate(
+            0,
+            |g| g != 0,
+            |c| {
+                vecs.note_evacuated(&c);
+                named += 1;
+            },
+        )
+        .unwrap();
+        let before = visits();
+        // (the routes are Granting, not Live: each entry is popped and dropped)
+        assert_eq!(vecs.next_to_settle(&ids), None);
+        let popped = visits() - before;
+        assert!(popped <= named, "{popped} visits for {named} changes");
+        let before = visits();
+        assert_eq!(vecs.next_to_settle(&ids), None);
+        assert_eq!(visits() - before, 0, "the stack is empty after it");
+        vecs.audit().unwrap();
+        per_size.push((named, popped));
+    }
+    assert!(
+        per_size[0].0 > 0 && per_size[0].0 == per_size[0].1,
+        "each change is named and popped once: {per_size:?}"
+    );
+    assert_eq!(
+        per_size[0], per_size[1],
+        "the same work on a table of 100x the routes"
+    );
+}
+
 /// The counters are the process's (a static, as `kcore::fmap::visits`'s is), so the three checks run one after the other in one test, not in the test harness's
 /// parallel threads.
 #[test]
@@ -316,4 +369,5 @@ fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
     a_domains_teardown_visits_its_own_routes_whatever_the_table();
     an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
     a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();
+    the_settle_of_moves_visits_what_was_pushed_not_the_table();
 }
