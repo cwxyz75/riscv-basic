@@ -650,7 +650,7 @@ MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo
 MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
-MIRI_IOMMU_5 := iova_props sim_conformance
+MIRI_IOMMU_5 := iova_props iova_chunks sim_conformance
 MIRI_IOMMU_6 := walkers cmdq_seen
 MIRI_SHARDS := os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6
 os-miri:

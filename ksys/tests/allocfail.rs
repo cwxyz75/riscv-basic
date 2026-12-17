@@ -2158,6 +2158,18 @@ fn iscenarios() -> Vec<IScenario> {
                 }
             },
         },
+        // (IOL6) a map whose range goes above the allocator's first chunk: the chunk is charged and made between two holds, and refused whole
+        IScenario {
+            name: "iodomain_map_above_the_made_chunks",
+            run: |h, go| {
+                const PAGES: u64 = 30_721; // from page 2048 of the window: one page into the second chunk
+                h.w.vmos.set_dma_total_cap(40_000);
+                let (_, d, v) = idomain(h, PAGES);
+                if let Ok((Some(io), _)) = go(h, nr::IODOMAIN_MAP, [d, v, 0, PAGES, 1, 0]) {
+                    let _ = go(h, nr::IODOMAIN_UNMAP, [d, io, PAGES, 0, 0, 0]);
+                }
+            },
+        },
         IScenario {
             name: "iodomain_destroy_with_mappings",
             run: |h, go| {
@@ -2249,10 +2261,16 @@ fn ichild(name: &str, n: usize, persist: bool) {
         .find(|s| s.name == name)
         .expect("scenario");
     let mem = IoMem::default();
-    let mut h = Host::new(&mem);
+    let mut h = if name == "iodomain_map_above_the_made_chunks" {
+        // (a DMA VMO of a chunk's worth of pages: more frames than the usual host has)
+        Host::with_world(&mem, common::world_with_frames(64, 40_000))
+    } else {
+        Host::new(&mem)
+    };
     h.w.poke(BASE, &[0; 64]); // (the scenarios' scratch page, committed before the free frames are counted)
     let free = h.w.mm.db.free_count();
     let free_ids = h.ids.free_total();
+    let kernel_bytes = h.kernel_bytes(kcore::job::JobId::ROOT);
     PERSIST.store(usize::from(persist), Ordering::Relaxed);
     let mut made = 0;
     start(n);
@@ -2341,6 +2359,12 @@ fn ichild(name: &str, n: usize, persist: bool) {
             "scenario {name}, failing allocation {n}: the root job still holds {used} of {r:?}"
         );
     }
+    // (IOL6: the chunks of a domain's I/O address allocator, charged to the job by the maps that made them, are credited with the domain)
+    assert_eq!(
+        h.kernel_bytes(kcore::job::JobId::ROOT),
+        kernel_bytes,
+        "scenario {name}, failing allocation {n}: kernel bytes still charged"
+    );
     assert_eq!(
         h.w.mm.db.free_count(),
         free,

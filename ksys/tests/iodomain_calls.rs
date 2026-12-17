@@ -2571,3 +2571,76 @@ fn closing_a_domain_with_many_vectors_takes_its_holds_in_windows_and_leaves_noth
     h.close(d2);
     assert!(h.timeouts.is_empty());
 }
+
+/// IOL6: a map whose range goes above the allocator's first chunk (128 MiB of the window; the interrupt window takes 8 MiB of it) is charged the chunk it
+/// makes, in the domain's job's kernel bytes, before anything is changed: with the limit one byte short of the record, the tables and the chunk, it is QUOTA and
+/// the job, the I/O pages, the VMO's holders and the frames are as they were; with the byte it maps, the address is in the second chunk, and the chunk is
+/// credited when the domain is destroyed.
+#[test]
+fn a_map_above_the_made_chunks_is_charged_its_chunks_and_a_refusal_changes_nothing() {
+    use kcore::iodomain::{
+        chunk_need, table_prepay, IOVA_CHUNK_BYTES, IOVA_GROUP_BYTES, MAPPING_BYTES,
+    };
+    const PAGES: u64 = 30_721; // from page 2048 of the window: one page into the second chunk
+    let mem = IoMem::default();
+    let mut h = Host::with_world(&mem, world_with_frames(64, 40_000));
+    h.w.vmos.set_dma_total_cap(40_000);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let j = h.job_of(job);
+    let free = h.w.mm.db.free_count();
+    let nothing = h.kernel_bytes(j);
+    let d = h.ok(nr::IODOMAIN_CREATE, [res, 7, job, 0, 0, 0]).0.unwrap();
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, PAGES, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let base = h.kernel_bytes(j);
+    let (chunks, groups) = chunk_need(PAGES);
+    let chunk_bytes = IOVA_CHUNK_BYTES * chunks as u64 + IOVA_GROUP_BYTES * groups as u64;
+    let rest = MAPPING_BYTES + table_prepay(PAGES) * 4096;
+    let set_kernel_bytes = |h: &mut Host<'_>, kb: u64| {
+        let u = UNLIMITED;
+        let rec: Vec<u8> = [u, u, u, u, u, u, kb, u, 0, 0, u, u]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        h.w.poke(BASE, &rec);
+        h.ok(nr::JOB_SET_LIMITS, [job, BASE, rec.len() as u64, 0, 0, 0]);
+    };
+    set_kernel_bytes(&mut h, base + rest + chunk_bytes - 1);
+    let refs = h.w.vmos.refs(h.vmo_id(v));
+    let frames = h.w.mm.db.free_count();
+    let st = h.err(nr::IODOMAIN_MAP, [d, v, 0, PAGES, 1, 0]);
+    assert_eq!(st, Status::Quota, "the chunk's bytes do not fit");
+    assert_eq!(h.kernel_bytes(j), base, "nothing is charged");
+    assert_eq!(h.io_used(j), 0);
+    assert_eq!(h.w.vmos.refs(h.vmo_id(v)), refs, "no hold is left");
+    assert_eq!(h.w.mm.db.free_count(), frames, "no frame is taken");
+    set_kernel_bytes(&mut h, base + rest + chunk_bytes);
+    let iova = h.map(d, v, 0, PAGES, 1);
+    assert_eq!(
+        iova,
+        (1 << 40) + 2048 * 4096,
+        "from the bottom of the DMA part, into the second chunk"
+    );
+    assert!(
+        h.kernel_bytes(j) >= base + IOVA_CHUNK_BYTES,
+        "the chunk stays charged while the domain lives"
+    );
+    h.ok(nr::IODOMAIN_UNMAP, [d, iova, PAGES, 0, 0, 0]);
+    assert!(
+        h.kernel_bytes(j) >= base + IOVA_CHUNK_BYTES,
+        "an unmap keeps the chunk (a later map reuses it)"
+    );
+    h.close(d);
+    h.close(v);
+    assert_eq!(
+        h.kernel_bytes(j),
+        nothing,
+        "the chunk is credited with the domain"
+    );
+    h.close(job);
+    assert_eq!(h.w.mm.db.free_count(), free, "every frame is back");
+    assert!(h.timeouts.is_empty());
+}

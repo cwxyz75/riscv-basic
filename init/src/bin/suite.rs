@@ -45137,6 +45137,85 @@ fn iodomain_grants_vectors_to_2047() -> Outcome {
     r.and(vectors_at_baseline(live, ids))
 }
 
+/// IOL6 (OD410 (5)): a domain's I/O window is the top half of Sv39x4, 1 TiB (2^28 pages from `IO_BASE`), not 1 GiB, and what a domain holds of it follows
+/// use. One 64-page DMA VMO is mapped 4,200 times into a domain of a job of its own (4,200 x 64 pages is 1.03 GiB of I/O addresses): each address is the lowest
+/// fit (directly after the one before it, the first after the interrupt window), the last is beyond `IO_BASE` plus 2^18 pages (the old window), the job's
+/// I/O pages count them all; unmapping every one returns them, and the domain's destruction returns the job's kernel bytes (the allocator's chunks, which the
+/// maps beyond the first 128 MiB were charged, are credited with the domain) to nothing. Before IOL6 the map after the 4,093rd was NO_MEMORY.
+fn iodomain_window_is_a_tebibyte_and_its_chunks_follow_use() -> Outcome {
+    const IO_BASE: u64 = 1 << 40;
+    const RUNS: u64 = 4200;
+    const PAGES: u64 = 64;
+    const STRIDE: u64 = PAGES * 4096;
+    let _ = device_worker_idle(2000);
+    let root = ok(rt::roots::job(), "the root job")?.a1 as u64;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let usage = |r: sys::Reading| sys::job_usage(j, r).a1 as u64;
+    let r = with_test_function(|res, _f, _pa| {
+        let sup = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, j),
+            "a domain paid for by the job",
+        )?
+        .a1 as u64;
+        let r = (|| {
+            let buf = ok(sys::vmo_create_dma_in(res, PAGES, j), "a 64-page DMA VMO")?.a1 as u64;
+            let r = (|| -> Outcome {
+                let (mut first, mut last) = (0, 0);
+                for i in 0..RUNS {
+                    let a = ok(sys::iodomain_map(sup, buf, 0, PAGES, 1), "a map")?.a1 as u64;
+                    if i == 0 {
+                        first = a;
+                    } else {
+                        ensure_eq!(a, last + STRIDE, "map {} is the lowest fit", i);
+                    }
+                    last = a;
+                }
+                ensure_eq!(
+                    first,
+                    IO_BASE + 2048 * 4096,
+                    "the first is right after the interrupt window"
+                );
+                ensure!(
+                    last >= IO_BASE + (1 << 18) * 4096,
+                    "the last address {last:#x} is beyond the old 1 GiB window"
+                );
+                ensure_eq!(
+                    usage(sys::Reading::IoPages),
+                    RUNS * PAGES,
+                    "the job's I/O pages"
+                );
+                for i in 0..RUNS {
+                    ensure_eq!(
+                        st(sys::iodomain_unmap(sup, first + i * STRIDE, PAGES)),
+                        Some(S::Ok),
+                        "unmap {}",
+                        i
+                    );
+                }
+                ensure_eq!(usage(sys::Reading::IoPages), 0, "every page unmapped");
+                Ok(())
+            })();
+            sys::handle_close(buf);
+            r
+        })();
+        sys::handle_close(sup);
+        r
+    });
+    r?;
+    // the destruction runs in the background; what the maps' chunks were charged is credited with the domain
+    let t0 = sys::clock_get();
+    while usage(sys::Reading::KernelBytes) != 0 && sys::clock_get() < t0 + 2000 {
+        device_nap();
+    }
+    ensure_eq!(
+        usage(sys::Reading::KernelBytes),
+        0,
+        "the job's kernel bytes are back at nothing once the domain is destroyed"
+    );
+    sys::handle_close(j);
+    Ok(())
+}
+
 /// IOL5 (OD410 (4)): a destruction clears the enable bits of a domain's granted vectors 64 at a time, a preemption point between two (`sliced(vectors, 64)`,
 /// SYSCALLS.md's Work column). The preemption points of an `iodomain_destroy` of a domain with `n` granted vectors, less those of one with none (the release of its
 /// mappings has its own), are at least `n / 64 - 1`. `n` is 512 or, on a machine whose interrupt files hold fewer free identities, what they hold less a few.
@@ -58363,6 +58442,10 @@ pub fn app_main() -> i32 {
         (
             "iodomain_destroy_takes_windows_in_slices",
             iodomain_destroy_takes_windows_in_slices,
+        ),
+        (
+            "iodomain_window_is_a_tebibyte_and_its_chunks_follow_use",
+            iodomain_window_is_a_tebibyte_and_its_chunks_follow_use,
         ),
         (
             "interrupt_path_takes_no_global_lock",
