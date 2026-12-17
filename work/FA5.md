@@ -6,8 +6,8 @@ area: libc
 horizon: long
 complexity: H
 change_risk: M
-epic: falloc
-blocked_by: [FA3, FA4]
+epic: falloc-core
+blocked_by: [FA3, FA4, CALL4, NR9, NR12, NR13]
 refs: [FA0, FA1, FA3, FA4, OD422, D20, CALL4, NR12]
 ---
 

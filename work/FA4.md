@@ -6,8 +6,8 @@ area: ipc
 horizon: long
 complexity: H
 change_risk: M
-epic: falloc
-blocked_by: [FA1]
+epic: falloc-core
+blocked_by: [FA1, CALL4]
 refs: [FA0, FA1, OD422, QDEF0, D20, NLIM2]
 ---
 

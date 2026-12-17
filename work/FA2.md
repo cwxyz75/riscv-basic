@@ -6,8 +6,8 @@ area: libc
 horizon: long
 complexity: M
 change_risk: M
-epic: falloc
-blocked_by: [FA1]
+epic: falloc-core
+blocked_by: [FA1, DL2]
 refs: [FA0, FA1, OD422, LOCK-ALLOW]
 ---
 
@@ -61,6 +61,7 @@ refs: [FA0, FA1, OD422, LOCK-ALLOW]
      that is acceptable);
    - the not-yet list (crates and daemons still linking alloc, with the ticket that converts each);
    - the `or_abort` count per daemon.
+   - The list goes to `main` with `falloc-core`, and `falloc` empties it (FA0).
    - Start it with every crate that links alloc today on the not-yet list, so the check passes on day one and catches any **new**
      crate.
 4. **Run it** in `scripts/hooks/pre-commit`, beside format, the docs check and clippy, and in the feature gate (`make feature`, a

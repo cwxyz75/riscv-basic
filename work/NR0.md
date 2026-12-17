@@ -70,6 +70,9 @@ for a call that is itself bounded (KW1). As the fence's restarts already are (OD
 | NR13 | libc: `fork` waits for exiting threads instead of retrying; named semaphores are published whole; `waitpid` (a new RESUMED process signal) and `sigwait` wait for events; socket calls get no libc-made deadline or EAGAIN; `getrandom` follows Linux and rngd stops blocking its loop | NR11, CALL1 |
 | CALL1-CALL4 | `channel_call` by out-of-band reply ids (OD421): the call record, `channel_reply`, CALLER_GONE, withdraw and resume of interrupted calls; local clients stop resending and the request-id machinery goes. CALL1 is their umbrella (FZ1 waits on it) | see CALL1 |
 
+**Place in the sequence** (`docs/records/epic-sequence-2026-12-17.md`): third, after `vmo-ids` and `async-vmo`, which NR1-NR4 wait for. Its user-space deletions
+(CALL4, NR9, NR11-NR13) must merge before `falloc-core` converts `rt`, `svc` and `proto`.
+
 **Order.** NR5, NR7, NR8 and NR11 can start at once. NR1 waits for AVR1, which rewrites the pager wait it calls. NR2 waits for VID0
 (VID1 changes `FenceSleeper` and `PagerNeed` to `VmoRef`). NR10 follows NR7, which edits the same PI code. NR12 and NR13 wait for CALL4,
 which removes the halfway resends in the same client functions. CALL2 can start at once; CALL3 and CALL4 follow it. NR9 is last among the kernel tickets; NR12 and NR13 may land after it.
