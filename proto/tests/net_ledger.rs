@@ -249,10 +249,10 @@ fn random_histories_leave_the_pool_whole() {
 fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
     let mut s = Starved::new();
     assert!(!s.ready(1 << 20, 300, true), "nobody is waiting");
-    s.starve(7);
-    s.starve(3);
-    s.starve(7);
-    assert_eq!(s.len(), 2, "a listener is waiting once");
+    assert!(s.reserve() && s.reserve(), "two listeners keep their room");
+    s.push(7);
+    s.push(3);
+    assert_eq!(s.len(), 2);
     assert!(
         !s.ready(299, 300, true),
         "the pool has no room for the record"
@@ -262,18 +262,33 @@ fn a_refused_post_is_told_once_when_memory_is_back_and_not_before() {
         "the heap, asked now, has no room"
     );
     assert!(s.ready(300, 300, true));
-    assert_eq!(
-        s.take(1),
-        vec![3],
-        "oldest key first, at most as many as asked"
-    );
-    s.forget(7);
+    assert_eq!(s.pop(), Some(7), "oldest first");
+    assert_eq!(s.pop(), Some(3));
     assert!(s.is_empty());
     assert!(
         !s.ready(1 << 20, 300, true),
         "told once: nothing more to say"
     );
-    assert_eq!(s.take(8), Vec::<u64>::new());
+    assert_eq!(s.pop(), None);
+    s.release();
+    s.release();
+}
+
+/// `push` allocates nothing: with the room kept by `reserve` it never grows the queue, however often listeners are refused and told.
+#[test]
+fn recording_a_refusal_allocates_nothing() {
+    let mut s = Starved::new();
+    for _ in 0..4 {
+        assert!(s.reserve());
+    }
+    let cap = s.capacity();
+    for round in 0..50u64 {
+        for k in 0..4 {
+            s.push(round * 4 + k);
+        }
+        while s.pop().is_some() {}
+    }
+    assert_eq!(s.capacity(), cap, "the queue never grew");
 }
 
 #[test]
@@ -323,7 +338,8 @@ fn a_full_pool_refuses_a_post_and_tells_the_listener_once_when_room_returns() {
     // a post: charged a stream's record, refused (NO_BUFFERS), the listener starved
     let left = |a: &Accounts| a.stream_left(ROOT);
     assert!(!admit(&mut a, &mut p, acc, CONN, false, true));
-    starved.starve(11);
+    assert!(starved.reserve());
+    starved.push(11);
     assert!(
         !starved.ready(left(&a), CONN, true),
         "nothing is told while the pool is full"
@@ -331,12 +347,12 @@ fn a_full_pool_refuses_a_post_and_tells_the_listener_once_when_room_returns() {
     // a connection of that listener is released: the room is back, and the listener is told once
     l.released(&mut a, &mut p, 1);
     assert!(starved.ready(left(&a), CONN, true));
-    assert_eq!(starved.take(8), vec![11]);
+    assert_eq!(starved.pop(), Some(11));
     assert!(!starved.ready(left(&a), CONN, true), "told once");
     // the client posts again and is admitted; the heap's room is asked at the time, not remembered from a refusal
     assert!(admit(&mut a, &mut p, acc, CONN, false, true));
     assert!(!admit(&mut a, &mut p, acc, CONN, false, true), "full again");
-    starved.starve(11);
+    starved.push(11);
     assert!(
         !starved.ready(left(&a), CONN, false),
         "the heap has no room now: not told"

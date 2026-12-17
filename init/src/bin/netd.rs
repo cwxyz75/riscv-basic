@@ -94,7 +94,12 @@ enum Conn {
     /// A TCP stream's endpoint channel (S9): control and notices; the bytes travel on the socket it names.
     Stream(Box<StreamState>),
     /// A TCP listener's endpoint channel: posted accepts arrive here, `Accepted` notices leave. It charged `CONN_BYTES` to `account`.
-    TcpListener { lid: ListenerId, account: AccountId },
+    /// `starved`: the listener is in the stack's queue of those to tell `ROOM` (once at a time).
+    TcpListener {
+        lid: ListenerId,
+        account: AccountId,
+        starved: bool,
+    },
 }
 
 /// What the stack keeps for a stream, in bytes charged to its account when it is made and given back exactly when it goes (NET7, NET13): its
@@ -1257,10 +1262,23 @@ impl Netd {
                     sys::handle_close(ch);
                     return self.reply(key, txid, status, &[]);
                 }
-                match self
-                    .core
-                    .try_add_conn(ch, account, Conn::TcpListener { lid, account })
-                {
+                // (the room for this listener's place in the queue of those to tell `ROOM` is kept now, so that a refusal for want of memory
+                // can be recorded when the heap has none)
+                if !self.starved.reserve() {
+                    self.refund(account, CONN_BYTES);
+                    self.net.tcp_close_listener(lid);
+                    sys::handle_close(ch);
+                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                }
+                match self.core.try_add_conn(
+                    ch,
+                    account,
+                    Conn::TcpListener {
+                        lid,
+                        account,
+                        starved: false,
+                    },
+                ) {
                     Ok(k) => {
                         self.listeners.insert(lid, k);
                         self.reply(
@@ -1271,6 +1289,7 @@ impl Netd {
                         );
                     }
                     Err(e) => {
+                        self.starved.release();
                         self.refund(account, CONN_BYTES);
                         self.net.tcp_close_listener(lid);
                         sys::handle_close(ch);
@@ -1584,9 +1603,10 @@ impl Netd {
     }
 
     /// A listener's endpoint channel closed: its posted accepts go with it.
-    fn listener_closed(&mut self, lid: ListenerId, account: AccountId) {
-        if let Some(&key) = self.listeners.get(&lid) {
-            self.starved.forget(key);
+    fn listener_closed(&mut self, lid: ListenerId, account: AccountId, starved: bool) {
+        // (a listener in the queue of those to tell leaves its entry, and the room of it, until it is popped)
+        if !starved {
+            self.starved.release();
         }
         // (what the core has admitted for this listener's connections is charged to it while it is known: the events say so)
         self.drain_tcp();
@@ -1693,18 +1713,28 @@ impl Netd {
         // (the reply a request produces is kept back until the loop waits: it is written now, so that it is either sent or held, and
         // the `ROOM` that follows cannot be written ahead of it)
         self.core.flush();
-        if !self.core.notify_unheld(key) {
-            self.starved.starve(key);
+        // (`NoRoom`: the heap cannot promise to say when it is delivered, and the listener is starved now: a `ROOM` could then reach a
+        // client with no room ahead of its refusal, which needs the heap empty and the channel full at once)
+        if self.core.notify_unheld(key) != service::Unheld::Watching {
+            self.starve_key(key);
+        }
+    }
+
+    /// Put the listener `key` in the queue of those to be told `ROOM` (once; a flag in its row, and the room was kept when it was made).
+    fn starve_key(&mut self, key: u64) {
+        if let Some(Conn::TcpListener { starved, .. }) = self.core.conn_mut(key) {
+            if !*starved {
+                *starved = true;
+                self.starved.push(key);
+            }
         }
     }
 
     /// The refusals that were held have reached their clients: their listeners wait for memory now.
     fn wake_unheld(&mut self) {
-        for key in self.core.take_unheld() {
-            // (a listener that ended since has nobody to tell)
-            if self.core.conn(key).is_some() {
-                self.starved.starve(key);
-            }
+        while let Some(key) = self.core.pop_unheld() {
+            // (a listener that ended since is not there to tell)
+            self.starve_key(key);
         }
     }
 
@@ -1714,11 +1744,21 @@ impl Netd {
         if !self.starved_ready() {
             return;
         }
-        for key in self.starved.take(GRANTS_PER_PASS) {
-            // (a datagram: a client whose channel is full is readable already, and a second held message closes a channel)
-            let _ = self
-                .core
-                .send_datagram(key, &pn::encode_notice(pn::notice::ROOM, 0, 0));
+        for _ in 0..GRANTS_PER_PASS {
+            let Some(key) = self.starved.pop() else {
+                break;
+            };
+            match self.core.conn_mut(key) {
+                Some(Conn::TcpListener { starved, .. }) => {
+                    *starved = false;
+                    // (a datagram: a client whose channel is full is readable already, and a second held message closes a channel)
+                    let _ = self
+                        .core
+                        .send_datagram(key, &pn::encode_notice(pn::notice::ROOM, 0, 0));
+                }
+                // (the listener closed while it waited: its place goes)
+                _ => self.starved.release(),
+            }
         }
     }
 
@@ -2448,7 +2488,11 @@ impl Service for Netd {
                 self.refund(account, ENDPOINT_BYTES);
             }
             Conn::Stream(st) => self.stream_closed(*st),
-            Conn::TcpListener { lid, account } => self.listener_closed(lid, account),
+            Conn::TcpListener {
+                lid,
+                account,
+                starved,
+            } => self.listener_closed(lid, account, starved),
             _ => {}
         }
     }

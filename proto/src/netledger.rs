@@ -153,10 +153,16 @@ pub fn queue_prepays(no_buffers: bool, quota: bool, queued: usize) -> bool {
 
 /// The listeners whose posted accept was refused for want of memory (the pool had no room for its record, or the heap none for its rows),
 /// each told once, by the `ROOM` notice, when memory has come back so that its client posts again (NLIM3): a client with nothing else to
-/// wait for would otherwise have no event to wait on. A map step for each refusal, each wake and each listener that goes.
+/// wait for would otherwise have no event to wait on.
+///
+/// It allocates only when a listener is made (`reserve`, which can be refused like any other row of the listener): `push` and `pop` use the
+/// room kept for each listener, so a refusal for want of memory is recorded when the heap has none. A listener is in the queue at most once
+/// (the caller keeps that flag in the listener's own row). An entry whose listener closed stays until it is popped, and its room with it.
 #[derive(Default)]
 pub struct Starved {
-    keys: alloc::collections::BTreeSet<u64>,
+    q: alloc::collections::VecDeque<u64>,
+    /// Rooms kept: one for each listener and each entry of a listener that has closed.
+    reserved: usize,
 }
 
 impl Starved {
@@ -164,39 +170,51 @@ impl Starved {
         Starved::default()
     }
 
-    /// The listener `key`'s post was refused for want of memory.
-    pub fn starve(&mut self, key: u64) {
-        self.keys.insert(key);
+    /// Keep room for one more listener. `false`: the heap has none (the listener is refused NO_MEMORY).
+    pub fn reserve(&mut self) -> bool {
+        let want = self.reserved + 1;
+        if self.q.capacity() < want && self.q.try_reserve(want - self.q.len()).is_err() {
+            return false;
+        }
+        self.reserved = want;
+        true
     }
 
-    /// The listener is gone.
-    pub fn forget(&mut self, key: u64) {
-        self.keys.remove(&key);
+    /// A listener that is not in the queue is gone, or an entry was popped for one that was: its room goes.
+    pub fn release(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+        if self.q.is_empty() {
+            self.q.shrink_to(self.reserved);
+        }
+    }
+
+    /// The listener `key`'s post was refused for want of memory (once for each: the caller's flag). Allocates nothing.
+    pub fn push(&mut self, key: u64) {
+        debug_assert!(self.q.len() < self.q.capacity());
+        self.q.push_back(key);
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.q.len()
+    }
+
+    /// Entries the queue can hold without growing.
+    pub fn capacity(&self) -> usize {
+        self.q.capacity()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.q.is_empty()
     }
 
     /// Is memory back for a post of `need` bytes: the pool has that left and the heap, asked now (`heap_room`), has room? The heap is asked,
     /// not remembered, so whatever freed it ends the wait.
     pub fn ready(&self, pool_left: u64, need: u64, heap_room: bool) -> bool {
-        !self.keys.is_empty() && heap_room && pool_left >= need
+        !self.q.is_empty() && heap_room && pool_left >= need
     }
 
-    /// Up to `max` listeners to tell, oldest key first; each leaves the set (a refusal after it puts it back).
-    pub fn take(&mut self, max: usize) -> alloc::vec::Vec<u64> {
-        let mut v = alloc::vec::Vec::new();
-        while v.len() < max {
-            match self.keys.pop_first() {
-                Some(k) => v.push(k),
-                None => break,
-            }
-        }
-        v
+    /// The listener to tell, the oldest first; it leaves the queue (a refusal after it puts it back).
+    pub fn pop(&mut self) -> Option<u64> {
+        self.q.pop_front()
     }
 }

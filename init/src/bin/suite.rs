@@ -59175,6 +59175,14 @@ pub fn app_main() -> i32 {
         ("net_request_ids", net_tests::net_request_ids),
         ("net_stream_cookies", net_tests::net_stream_cookies),
         (
+            "net_listener_is_told_when_room_returns",
+            net_tests::net_listener_is_told_when_room_returns,
+        ),
+        (
+            "net_queued_notices_never_crowd_out_an_answer",
+            net_tests::net_queued_notices_never_crowd_out_an_answer,
+        ),
+        (
             "net_static_config_and_ping_the_gateway",
             net_tests::net_static_config_and_ping_the_gateway,
         ),

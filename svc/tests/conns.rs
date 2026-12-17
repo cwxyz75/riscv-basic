@@ -251,3 +251,19 @@ fn an_admissions_allocation_is_within_what_it_asked_for() {
         assert!(b <= room.0, "account {i}: {b} allocated, {} asked", room.0);
     }
 }
+
+/// The ask to hear a held reply delivered is a flag in the connection: made only while a reply is held, once, and taken back exactly once.
+#[test]
+fn the_ask_to_hear_a_delivery_is_a_flag_made_only_while_a_reply_is_held() {
+    let mut acc = Accounts::new(Limits::NONE);
+    let mut t: ConnTable<()> = ConnTable::new();
+    let k = t.insert(&mut acc, &mut Always, ROOT, ()).unwrap();
+    assert!(!t.watch_unheld(k), "nothing is held");
+    t.hold(&mut acc, &mut Always, k, vec![1, 2], None, 0)
+        .unwrap();
+    assert!(t.watch_unheld(k));
+    assert!(!t.watch_unheld(k), "once");
+    assert!(t.take_watch(k));
+    assert!(!t.take_watch(k), "taken back once");
+    assert!(!t.take_watch(k + 1), "no such connection");
+}
