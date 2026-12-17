@@ -1004,3 +1004,25 @@ fn run_after(bits: &Bits, b: u32, cap: u32) -> (u32, u64) {
     }
     (count, steps)
 }
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    /// `take` is only given what `plan` found free: a debug build refuses any other range (IO3: no address is handed out twice), so a bug in a summary
+    /// is a failed test and not a silent double map.
+    #[test]
+    #[should_panic(expected = "IO3")]
+    fn take_refuses_a_range_that_is_not_free() {
+        let mut a = Iova::new(1, CHUNK_PAGES).unwrap();
+        a.alloc_growing(100).unwrap();
+        a.take(10, 5, None);
+    }
+
+    #[test]
+    fn take_of_a_free_range_is_fine() {
+        let mut a = Iova::new(1, CHUNK_PAGES).unwrap();
+        a.alloc_growing(100).unwrap();
+        a.take(100, 5, None);
+    }
+}
