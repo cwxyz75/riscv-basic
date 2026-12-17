@@ -2534,3 +2534,36 @@ fn a_close_of_the_payers_job_handle_during_a_domain_or_dma_creation_leaves_its_r
     }
     assert!(h.timeouts.is_empty());
 }
+
+/// IOL5: the last handle of a domain with 130 granted vectors: the destruction's first step clears the enable bits 64 a hold with an interrupt window between (three holds,
+/// and a window after each but the last, at least two), the windows find the domain refusing a second destroyer and offering the device worker nothing, and everything
+/// comes back.
+#[test]
+fn closing_a_domain_with_many_vectors_takes_its_holds_in_windows_and_leaves_nothing() {
+    let mem = IoMem::default();
+    // (a handle table for 130 interrupt objects)
+    let mut h = Host::with_world(&mem, common::world_with_frames(256, 2048));
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let d = h.ok(nr::IODOMAIN_CREATE, [res, 7, job, 0, 0, 0]).0.unwrap();
+    let mut irqs = vec![];
+    for k in 0..130 {
+        irqs.push(h.grant(d, k).0);
+    }
+    assert_eq!(h.store.stats().vectors, 130);
+    let before = h.probes;
+    h.close(d);
+    assert!(
+        h.probes - before >= 2,
+        "{} windows for 130 vectors",
+        h.probes - before
+    );
+    for i in irqs {
+        h.close(i);
+    }
+    assert_eq!(h.store.stats().vectors, 0, "no vector is left counted");
+    // (the device can be claimed again)
+    let d2 = h.domain(res, 7);
+    h.close(d2);
+    assert!(h.timeouts.is_empty());
+}

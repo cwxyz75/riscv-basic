@@ -259,7 +259,13 @@ enum Map {
 }
 
 fn map(k: &K, d: DomainId, pages: u64) -> Map {
-    let rec = Record::new(1, 0, pages, Access::ReadWrite).unwrap();
+    let rec = Record::new(
+        kcore::aspace::VmoRef { id: 1, uid: 1 },
+        0,
+        pages,
+        Access::ReadWrite,
+    )
+    .unwrap();
     let pfns: Vec<u64> = (0..pages).map(|i| 0x9_0000 + i).collect();
     let mut cur = match k.io(|io| io.map_begin(d, rec)) {
         Ok(c) => c,

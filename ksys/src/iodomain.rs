@@ -24,7 +24,7 @@ use kcore::iodomain::{
     self as iod, Destroying, DomDir, DomainId, Fence, Io, IoDomains, IoError, IoFrames, MapFailed,
     MapStep, Mapped, Pending, Record, Released, Ticket, UnmapStep, RANGE_STEP,
 };
-use kcore::iovec::{Attached, Harts, MoveError, Moved, RState, Vectors};
+use kcore::iovec::{Attached, DomainCursor, Harts, MoveError, Moved, RState, Vectors};
 use kcore::ipc::hot;
 use kcore::ipc::{self, HotError, KObj, Kobjs, Quota, VectorRef};
 #[allow(unused_imports)]
@@ -561,7 +561,11 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
         release(e, rel);
         e.relax();
     }
-    while !e.frame(|db, _, p| det.step(p, &mut DbFrames { db, mem: p })) {
+    // (and the vectors cleared `DISABLE_SLICE` a hold: each hold does a step of both, and the interrupt window follows)
+    while !e.frame(|db, _, p| {
+        let tables = det.step(p, &mut DbFrames { db, mem: p });
+        det.vectors_step(p) && tables
+    }) {
         e.relax();
     }
     let tag = det.tag();
@@ -592,10 +596,9 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
 /// cached), and it is ended all the same: nothing more will be done for it, and no route of it is left to wait for. A frame of its own (KT13).
 #[inline(never)]
 fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
-    let abandoned = e.irq_iommu(|c, mem, s, _| {
+    let abandoned = e.irq_iommu(|_, _, s, _| {
         let tag = s.tag_of(x.domain());
         if s.destroy_abandon(x) {
-            c.vecs.domain_leaked(mem, x.domain());
             return tag;
         }
         None
@@ -612,6 +615,13 @@ fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
         }),
     };
     if let Some(tag) = abandoned {
+        // (the routes the domain's destruction did not end are leaked `ROUTE_SLICE` a hold of `AIA`, with a preemption point between two)
+        let mut cursor = DomainCursor::default();
+        while e.irq_iommu(|c, mem, _, _| c.vecs.domain_leaked_step(mem, x.domain(), &mut cursor))
+            == Some(true)
+        {
+            e.relax();
+        }
         ended(e, x.domain(), tag);
     }
 }
@@ -622,15 +632,28 @@ fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
 /// so no waiter sleeps for ever on a claimed domain). A frame of its own (KT13).
 #[inline(never)]
 fn destroy_detach<E: IoEnv>(e: &mut E, x: &Destroying) -> Option<iod::Detached> {
-    let t = match e.irq_iommu(|c, _, s, _| {
-        let t = s.destroy_take(x);
-        if matches!(t, Ok(Some(_))) {
-            c.vecs.domain_gone(c.ids, c.harts, x.domain());
+    // (the routes end `ROUTE_SLICE` a hold of `AIA`, a preemption point between two, while the domain is still the store's, detaching, its fence done: nothing grants
+    // against it, and the files are freed after, in the same destruction: IOL5)
+    /// What one hold did.
+    enum Hold {
+        More,
+        Took(Result<Option<(iod::Detached, [u64; 2])>, kcore::iodomain::IoError>),
+    }
+    let mut cursor = DomainCursor::default();
+    let t = loop {
+        match e.irq_iommu(|c, _, s, _| {
+            if s.destroy_done(x)
+                && c.vecs
+                    .domain_gone_step(c.ids, c.harts, x.domain(), &mut cursor)
+            {
+                return Hold::More;
+            }
+            Hold::Took(s.destroy_take(x))
+        }) {
+            Some(Hold::More) => e.relax(),
+            Some(Hold::Took(t)) => break t,
+            None => break e.iommu(|s, _, _| s.destroy_take(x)),
         }
-        t
-    }) {
-        Some(t) => t,
-        None => e.iommu(|s, _, _| s.destroy_take(x)),
     };
     match t {
         Ok(Some((d, _))) => Some(d),
@@ -1969,15 +1992,19 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
     let mut looks = 0usize;
     while did < max && looks < max.saturating_mul(2) {
         looks = looks.saturating_add(1);
-        let Some(Some(v)) = e.irq(|c, _| match next {
-            None => c.vecs.next_revoking(),
-            Some(None) => None,
-            Some(Some(n)) if c.vecs.state(n) == Some(RState::Revoking) => Some(n),
-            Some(Some(_)) => c.vecs.next_revoking(),
+        let Some(Some((v, after))) = e.irq(|c, _| {
+            let v = match next {
+                None => c.vecs.next_revoking(),
+                Some(None) => None,
+                Some(Some(n)) if c.vecs.state(n) == Some(RState::Revoking) => Some(n),
+                Some(Some(_)) => c.vecs.next_revoking(),
+            }?;
+            // (the route after it, taken in the same hold: the step may take its route off the list)
+            Some((v, c.vecs.revoking_after(v)))
         }) else {
             break;
         };
-        next = Some(e.irq(|c, _| c.vecs.revoking_after(v)).flatten());
+        next = Some(after);
         let Some(Some((d, k))) = e.irq(|c, _| c.vecs.vector_of(v)) else {
             continue;
         };
@@ -1996,7 +2023,8 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
             r
         });
         if !matches!(ended, Some(Ok(()))) {
-            did = did.saturating_sub(1); // (a destruction's, not over: the unit does not count it)
+            did = did.saturating_sub(1); // (a destruction's, not over: the unit does not count it, and the revokes behind it go first next time)
+            let _ = e.irq(|c, _| c.vecs.revoking_to_back(v));
         }
     }
     // the charges of routes whose identities are all free: the harts' retires that finished them queued this item (a route still retiring comes back with its

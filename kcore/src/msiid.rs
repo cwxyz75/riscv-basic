@@ -354,6 +354,7 @@ impl Iterator for PlacesOf<'_> {
         let per = u32::from(self.ids.num_ids) + 1;
         let total = u32::from(self.ids.harts).saturating_mul(per);
         while self.scan < total {
+            step();
             let p = self.ids.place_at(self.scan);
             self.scan = self.scan.saturating_add(1);
             if p.id < 2 {
@@ -843,6 +844,7 @@ impl MsiIds {
         }
         for hart in 0..self.harts {
             for id in 2..=self.num_ids {
+                step();
                 let p = Place { hart, id };
                 if self.slot(p) == Some(Slot::Retiring { route, moved: true }) {
                     self.set(

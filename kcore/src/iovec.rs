@@ -1875,6 +1875,18 @@ impl Vectors {
         })
     }
 
+    /// Revoking route `v` goes to the back of the revoking list (the drain could not end it now: a revoke of a domain in the middle of its destruction ends with the
+    /// destruction, so it must not hold up the revokes behind it).
+    pub fn revoking_to_back(&mut self, v: VectorRef) {
+        if self.at(v).is_some_and(|r| r.state == RState::Revoking) {
+            let k = usize::try_from(v.n).unwrap_or(usize::MAX);
+            if self.rev_tail != v.n {
+                self.rev_unlink(k);
+                self.rev_push(k);
+            }
+        }
+    }
+
     /// The revoke after route `v` on the revoking list (the drain that cannot complete `v` yet goes on to the next): `None` at the end, or when `v` is not revoking any more
     /// (the drain's position is lost: it starts again at [`Vectors::next_revoking`]).
     pub fn revoking_after(&self, v: VectorRef) -> Option<VectorRef> {
@@ -2043,38 +2055,103 @@ impl Vectors {
     }
 
     /// Domain `d`'s destruction fence has completed (6.3, 10.6 step 4; before the store releases its files): every route of the
-    /// domain ends and its identities are retired. A walk of the domain's own routes.
+    /// domain ends and its identities are retired. A walk of the domain's own routes (the whole of it: [`Vectors::domain_gone_step`] is the sliced one).
     pub fn domain_gone(&mut self, ids: &mut MsiIds, h: &mut dyn Harts, d: DomainId) {
-        let Some((_, e)) = self.dom_entry(d.raw()) else {
-            return;
-        };
-        let mut cur = e.head;
-        while let Some(r) = self.routes.get(cur as usize).filter(|_| cur != NONE) {
-            step();
-            let (next, gen, state) = (r.dnext, r.gen, r.state);
+        let mut c = DomainCursor::default();
+        while self.domain_gone_step(ids, h, d, &mut c) {}
+    }
+
+    /// [`Vectors::domain_gone`] for the next `ROUTE_SLICE` routes at or after the cursor (one hold of `AIA`, a preemption point between two). Whether routes are
+    /// left. A route that has not ended stays on its domain's list while the domain is destroyed (a grant against it is refused), so the cursor holds; one that
+    /// left (a grant that was cancelled) sends the walk back to the head, over the routes ended already, which cost nothing but their look.
+    pub fn domain_gone_step(
+        &mut self,
+        ids: &mut MsiIds,
+        h: &mut dyn Harts,
+        d: DomainId,
+        c: &mut DomainCursor,
+    ) -> bool {
+        self.domain_walk(d, c, |v, n, gen, state| {
             if matches!(state, RState::Granting | RState::Live | RState::Revoking) {
-                self.end(ids, h, VectorRef { n: cur, gen });
+                v.end(ids, h, VectorRef { n, gen });
+                return true;
             }
-            cur = next;
-        }
+            false
+        })
     }
 
     /// Domain `d`'s destruction fence will not complete (6.4): every route of the domain that has not ended is leaked (IO8). A walk of the domain's own routes.
     pub fn domain_leaked<M: PhysMem64>(&mut self, mem: &M, d: DomainId) {
+        let mut c = DomainCursor::default();
+        while self.domain_leaked_step(mem, d, &mut c) {}
+    }
+
+    /// [`Vectors::domain_leaked`] for the next `ROUTE_SLICE` routes (as [`Vectors::domain_gone_step`]).
+    pub fn domain_leaked_step<M: PhysMem64>(
+        &mut self,
+        mem: &M,
+        d: DomainId,
+        c: &mut DomainCursor,
+    ) -> bool {
+        self.domain_walk(d, c, |v, n, gen, state| {
+            if matches!(state, RState::Granting | RState::Live | RState::Revoking) {
+                v.leak(mem, VectorRef { n, gen });
+                return true;
+            }
+            false
+        })
+    }
+
+    /// The walk of the two: `act` on each route of the domain's list from the cursor (it says whether it did something, which counts toward the slice).
+    fn domain_walk(
+        &mut self,
+        d: DomainId,
+        c: &mut DomainCursor,
+        mut act: impl FnMut(&mut Vectors, u32, u32, RState) -> bool,
+    ) -> bool {
         let Some((_, e)) = self.dom_entry(d.raw()) else {
-            return;
+            return false;
         };
-        let mut cur = e.head;
+        let valid = |v: &Vectors, n: u32| {
+            v.routes
+                .get(n as usize)
+                .is_some_and(|r| r.domain == d.raw() && !matches!(r.state, RState::Free))
+        };
+        let mut cur = if c.started && c.next != NONE && valid(self, c.next) {
+            c.next
+        } else if c.started && c.next == NONE {
+            return false;
+        } else {
+            e.head
+        };
+        c.started = true;
+        let mut done = 0usize;
         while let Some(r) = self.routes.get(cur as usize).filter(|_| cur != NONE) {
+            if done >= ROUTE_SLICE {
+                c.next = cur;
+                return true;
+            }
             step();
             let (next, gen, state) = (r.dnext, r.gen, r.state);
-            if matches!(state, RState::Granting | RState::Live | RState::Revoking) {
-                self.leak(mem, VectorRef { n: cur, gen });
+            if act(self, cur, gen, state) {
+                done = done.saturating_add(1);
             }
             cur = next;
         }
+        c.next = NONE;
+        false
     }
 }
+
+/// How far a sliced walk of a domain's routes has got (`Vectors::domain_gone_step`, `domain_leaked_step`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DomainCursor {
+    next: u32,
+    started: bool,
+}
+
+/// The routes of a domain a hold of `AIA` ends or leaks at most (IOL5).
+pub const ROUTE_SLICE: usize = 64;
 
 /// Counters of the vector routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

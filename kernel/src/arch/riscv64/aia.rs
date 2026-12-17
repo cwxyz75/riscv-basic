@@ -246,7 +246,9 @@ pub fn discover(
         }
     }
     let files = aia.hart_order.len();
-    let Some(ids) = MsiIds::new(files, aia.num_ids) else {
+    // (twice the identities: a route whose identities are all free waits for its charge to be given back by a drain; `Vectors` has the same number)
+    let routes = files * aia.num_ids as usize * 2;
+    let Some(ids) = MsiIds::with_routes(files, aia.num_ids, routes) else {
         return;
     };
     // (T183: the per-source state is sized by the highest source in use, not by the controller's source count)
@@ -258,8 +260,7 @@ pub fn discover(
         .filter(|&s| s <= aia.num_sources)
         .max()
         .unwrap_or(0);
-    // (twice the identities: a route whose identities are all free waits for its charge to be given back by a drain)
-    let Some(vecs) = Vectors::new(files * aia.num_ids as usize * 2) else {
+    let Some(vecs) = Vectors::new(routes) else {
         return;
     };
     let table = Table { ids, vecs };

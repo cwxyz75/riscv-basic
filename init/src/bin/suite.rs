@@ -45171,6 +45171,43 @@ fn iodomain_destroy_takes_windows_in_slices() -> Outcome {
         }
         r
     });
+    r?;
+    // (the same for the last handle's close, `handle_close`: sliced(vectors, 64) as well)
+    let mut close_none = 0;
+    with_test_function(|res, _, _| {
+        let sup = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        sys::handle_close(sup);
+        close_none = windows_of_last_call();
+        Ok(())
+    })?;
+    let r = with_test_function(|res, _, _| {
+        let sup = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        let mut irqs = Vec::new();
+        let r = (|| {
+            for k in 0..n {
+                irqs.push(ok(sys::iodomain_grant_vector(sup, k), "grant a vector")?.a1 as u64);
+            }
+            Ok(())
+        })();
+        sys::handle_close(sup);
+        let got = windows_of_last_call();
+        for i in irqs {
+            sys::handle_close(i);
+        }
+        r?;
+        println!(
+            "iol5: handle_close of {n} vectors: {got} preemption points, {close_none} with none"
+        );
+        at_least_between_slices("handle_close", got.saturating_sub(close_none), n, 64)
+    });
     r.and(vectors_at_baseline(live, ids))
 }
 

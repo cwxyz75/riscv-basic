@@ -1904,6 +1904,7 @@ fn a_destroy_walks_the_vectors_granted_and_leaves_the_baseline() {
             assert_eq!(w.mem.read(o) & 2, 0, "no other file saw it");
         }
         assert_eq!(w.store.stats().vectors, picks.len() as u64);
+        assert_eq!(w.store.audit_vectors(d), Ok(true), "the bitmaps and counts");
         let before = slot_visits();
         destroy_ok(&mut w, d);
         visited.push(slot_visits() - before);
@@ -1924,6 +1925,6 @@ fn a_destroy_walks_the_vectors_granted_and_leaves_the_baseline() {
     assert_eq!(
         visited,
         vec![2 * 8, 2 * 2048],
-        "visits of vector slots: the granted ones, twice, and no constant"
+        "visits of vector slots: the granted ones, twice (the 256 frame groups the release looks at are a constant and no visit of a slot)"
     );
 }

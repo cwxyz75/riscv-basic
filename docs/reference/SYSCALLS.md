@@ -365,7 +365,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | iodomain_create | `a0` resource, `a1` device id, `a2` job (0: the caller's) | `a1` handle | sliced(records, 64) + blocking(the IOMMU's fence; the device worker's completion when a destruction on the device, or any destruction when memory is short, is unfinished) |
 | iodomain_map | `a0` domain, `a1` vmo, `a2` vmo offset, `a3` pages, `a4` access (1 READ, 2 WRITE) | `a1` I/O address | capped(IO_WINDOW_PAGES) + sliced(pages, 64) + blocking(the IOMMU's fence) |
 | iodomain_unmap | `a0` domain, `a1` I/O address, `a2` pages |  | capped(IO_WINDOW_PAGES) + sliced(pages, 64) + blocking(the IOMMU's fence) |
-| iodomain_destroy | `a0` domain |  | capped(vectors) + sliced(vectors, 64) + sliced(pages, 64) + blocking(the IOMMU's fence) |
+| iodomain_destroy | `a0` domain |  | sliced(vectors, 64) + sliced(pages, 64) + blocking(the IOMMU's fence) |
 | iodomain_fault_read | `a0` domain | `a1` cause \| direction << 16 \| dropped << 32, `a2` I/O address | const |
 | iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) | blocking(the IOMMU's fence; the device worker's completion when a refusal waits for vectors being given back) |
 | interrupt_deliver_here | `a0` interrupt |  | blocking(the IOMMU's fence) |
@@ -683,7 +683,7 @@ The **swap resource** (T323, KERNEL-V1-SPEC 3.5 as amended 2026-12-01, OD253): a
 ### process_exit(code) -> does not return
 
 Ends the calling process: its threads stop, its handle table is closed (INVARIANTS H6),
-its address space is torn down. A device domain whose last handle was the process's is quarantined at once and destroyed in the background (`handle_close`).
+its address space is torn down. A device domain whose last handle was the process's is quarantined (in the holds of `iodomain_destroy`) and destroyed in the background (`handle_close`).
 
 ### thread_yield() -> status, clock_get() -> status, nanoseconds, object_signals(handle) -> status, signals
 
@@ -1105,7 +1105,7 @@ unmap under way when the domain's destruction begins returns OK: the destruction
 
 Detaches the device (it becomes Quarantined: an empty table, fault reporting off) and empties the domain: every mapping is removed,
 then the domain's tables, root and record are freed after the fence (IOMMU-SPEC 6.3), and its job credited. Needs IO_DESTROY. Errors:
-BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED. A destroyed domain's destroy is OK and does nothing. **Step 1 is several holds of the domain's lock** (IOL5): the first makes the domain Detaching (maps, grants and moves are refused from then on), then the enable bits of its granted vectors are cleared 64 vectors a hold, a preemption point between two (the same for a domain handle's last close), and the last writes the device's quarantine state and queues the invalidations and the fence; a domain's walks of its vectors visit the ones granted (a bitmap), not its 2048 slots. The call returns when the device is
+BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED. A destroyed domain's destroy is OK and does nothing, and so is the destroy of a domain that another destroyer is already destroying (it does not wait for the other's holds or fence: whoever began finishes). **Step 1 is several holds of the domain's lock** (IOL5): the first makes the domain Detaching (maps, grants and moves are refused from then on), then the enable bits of its granted vectors are cleared 64 vectors a hold, a preemption point between two (the same for a domain handle's last close; the ending of the vectors' routes and the clearing of their records are in slices of 64 as well), and the last writes the device's quarantine state and queues the invalidations and the fence; a domain's walks of its vectors visit the ones granted (a bitmap), not its 2048 slots. The call returns when the device is
 quarantined and the domain's mappings are released (the call finishes that itself); the domain's vectors' identities are retired by
 their harts and their charges credited **in the background** (ODV1, the device worker), and `TERMINATED` rises on the domain object when all of it is
 done (immediately, when the domain has no vector). **When `TERMINATED` rises, and when it does not:** it rises exactly once, after the destruction's last step on the
@@ -1114,7 +1114,7 @@ same. A vector's identity is retired by **the hart that holds it**: a route whos
 charge is never credited, and `TERMINATED` does not rise: a waiter should give `object_wait` a deadline. The worker runs below an ordinary thread, so a machine whose every
 hart is busy with ordinary threads would delay it without bound; a queued unit that has waited 20 ms unserved is therefore lifted by the timer tick to the top of the ordinary
 priorities until it has run (the collector's rule), so `TERMINATED` and the credits come within a few ticks of the retire whatever the load. **Closing the last handle** begins the destruction the same way (and so does the teardown of the last
-process that held one): the device is quarantined at once and the call returns; the device worker ends it in the background (the mappings' holds dropped, the
+process that held one): the device is quarantined (step 1's holds, as above) and the call returns; the device worker ends it in the background (the mappings' holds dropped, the
 soft-context id and the tables freed, the job credited: until then the job's usage still counts it). `iodomain_create` for the same device in the meantime waits for
 the worker and does not fail with BAD_STATE for a destruction in progress. A destroyed domain's other handles stay valid: `iodomain_map`, `iodomain_unmap` and
 `iodomain_grant_vector` are BAD_STATE. The destruction revokes the domain's vectors (their objects stay, dead: IOMMU-SPEC 10.6).

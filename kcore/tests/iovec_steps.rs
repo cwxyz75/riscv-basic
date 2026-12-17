@@ -3,7 +3,7 @@
 //! `kcore::msiid::steps()` the identity slots and bitmap words (feature `count-visits`, on in this crate's tests): a domain's teardown visits the same number
 //! on a table built for 1 hart and on one built for 64 harts of 2047 identities, whatever the number of routes and identities.
 //!
-//! Each was written first, and fails (does not build) without the indexes; `a_scan_would_fail_it` shows that the counters do see a walk of the table.
+//! Each was written first, and fails (does not build) without the indexes; `a_scan_of_the_table_is_counted` is the negative control: a walk of the table (the places of a wired route) visits every identity, and the counter says so.
 use kcore::iodomain::DomainId;
 use kcore::iovec::{Harts, RState, Vectors};
 use kcore::job::JobId;
@@ -109,6 +109,19 @@ fn teardown(harts: u16, num_ids: u32) -> (u64, u64, u64, u64) {
     (gone, retire_most, taken, vecs.settling())
 }
 
+/// The negative control: `places_of` a route that is not a vector's is a scan of every identity, and the counter sees it.
+fn a_scan_of_the_table_is_counted() {
+    let (ids, _) = table(64, 2047);
+    let before = kcore::msiid::steps();
+    let n = ids.places_of(Route::Wired(5)).count();
+    let visited = kcore::msiid::steps() - before;
+    assert_eq!(n, 0);
+    assert!(
+        visited >= 64 * 2000,
+        "a scan of 64 x 2047 identities visited only {visited}: the counter does not see it"
+    );
+}
+
 fn a_domains_teardown_visits_its_own_routes_whatever_the_table() {
     let small = teardown(1, 63);
     let big = teardown(64, 2047);
@@ -198,6 +211,7 @@ fn a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits() {
 /// parallel threads.
 #[test]
 fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
+    a_scan_of_the_table_is_counted();
     a_domains_teardown_visits_its_own_routes_whatever_the_table();
     an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
     a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();

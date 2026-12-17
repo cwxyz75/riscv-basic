@@ -576,6 +576,13 @@ impl<'m> M<'m> {
         self.vecs
             .audit()
             .expect("the routes' indexes are what a scan finds");
+        // (IOL5: every domain's bitmaps and counts of vectors are what a scan of its slots finds)
+        for &d in self.doms.values() {
+            self.w
+                .store
+                .audit_vectors(d)
+                .expect("the domain's vector bitmaps and counts are what a scan finds");
+        }
         // IO10: no identity is Free while an MSI entry names it, in the tables or the IOMMU's cache
         let mut named = BTreeSet::new();
         let decode = |p: [u64; 2]| -> Option<(u64, u16)> {

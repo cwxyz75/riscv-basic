@@ -33,6 +33,7 @@ BOOT = {
     ("kcore/src/iovec.rs", "audit"),
     ("kcore/src/msiid.rs", "with_routes"),
     ("kcore/src/msiid.rs", "audit"),
+    ("kcore/src/iodomain.rs", "audit_vectors"),
     # ORG3: the observer table's growth, while the registry is its only owner (boot and the tests)
     ("kcore/src/object.rs", "with_recs"),
     ("kernel/src/main.rs", "kmain"),
