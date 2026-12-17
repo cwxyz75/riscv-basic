@@ -177,7 +177,10 @@ fn a_walk_down_a_chain_costs_a_unit_a_node_and_a_link() {
     );
 }
 
-/// The chain of 1,000 the ticket asks for needs the depth limit gone (VID4).
+/// The chain of 1,000 the ticket asks for (VID3 acceptance (a)). **Left ready for VID4**: `chain` stops at the family-depth limit (`MAX_FAMILY_DEPTH`, 64: a
+/// `child_prepare` below it is refused), so this cannot be built until VID4 lifts the limit. When VID4 does, remove the `#[ignore]` and run it as it stands:
+/// it holds the same bounds as the shorter chain (no step past `WALK_BUDGET + STEP_SLACK`, a few units a node), at a depth the old per-node climb made quadratic.
+/// Nothing else in it needs to change; `a_walk_down_a_chain_costs_a_unit_a_node_and_a_link` keeps the deepest chain the limit allows meanwhile.
 #[test]
 #[ignore = "VID4 lifts MAX_FAMILY_DEPTH: a chain of 1,000 can be built then"]
 fn a_walk_down_a_chain_of_a_thousand_costs_a_unit_a_node_and_a_link() {

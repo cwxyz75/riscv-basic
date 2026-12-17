@@ -1844,16 +1844,15 @@ fn negative_control_a_writeback_walk_that_stops_at_the_first_owner_is_caught() {
 // own (COW1's own clause; a SNAPSHOT here takes the write permission off every mapper of its source at once, as a fenced SNAPSHOT call does by its
 // end), and ML1 (`audit_maps`).
 //
-// **Negative controls** (each must be caught): a logger that takes another's entries too and walks them after its own (`SyncKind::Steal`: the other
-// finds none, returns early, and is checked while the thief is mid-walk); a merge that leaves a pending entry naming a gone node
-// (`SyncKind::Rename`, by the model hook `Vmos::copy_log_retarget`: the entries naming the merged child name the hidden node that went, whose walk
-// visits nothing).
+// **Negative control** (must be caught): a logger that takes another's entries too and walks them after its own (`SyncKind::Steal`: the other
+// finds none, returns early, and is checked while the thief is mid-walk).
 //
 // The merge question of T335 (5) and section 7, answered by reading `try_merge` and `merge_relink` (OD285 (5)): a merge folds a **hidden** node
 // into its last child, which keeps its id, its pages and every node below it; the hidden node goes. Entries name only VMOs a fault or a write was
 // made in, never a hidden node (nothing maps or writes one), and a node never becomes hidden (a SNAPSHOT makes a new hidden node above the
-// source), so no merge renames a node an entry names. A logged node that dies has no mapping and no child (both hold references), so nothing to
-// sync is left behind it.
+// source), so no merge renames a node an entry names, and the log needs no rewrite at a merge (VID3: there is none, and no index from a node to the threads
+// that name it). The model runs the real SNAPSHOT and release (merge) paths between the loggers' steps, and `audit_families` after every step checks that no
+// entry names a hidden node. A logged node that dies has no mapping and no child (both hold references), so nothing to sync is left behind it.
 
 const LOGGERS: u64 = 3;
 const HARTS: usize = 3;
@@ -1864,8 +1863,6 @@ enum SyncKind {
     Own,
     /// Negative control: a logger takes the others' entries too.
     Steal,
-    /// Negative control: a merge leaves the entries naming the merged child naming the hidden node that went.
-    Rename,
 }
 
 /// A page one logger logged: what it showed before the change.
@@ -1948,15 +1945,6 @@ impl L {
         out
     }
 
-    /// The parent of every node the test can find (to see which hidden node a release merged away).
-    fn parents(&self) -> Vec<(u64, u64)> {
-        let mut ids = self.candidates();
-        ids.extend(self.w.hidden());
-        ids.into_iter()
-            .filter_map(|c| self.w.vmos.parent_of(c).map(|p| (c, p)))
-            .collect()
-    }
-
     /// A harts flushes what a batch of owner `o`'s space changed (TLB2: every hart of its `ran` set).
     fn flush(&mut self, o: u64, b: &kcore::unmapbatch::UnmapBatch) {
         if b.is_empty() {
@@ -2029,17 +2017,8 @@ impl L {
     fn act(&mut self, t: u64) -> Result<(), String> {
         let before = self.frames_now();
         let was = self.logged(t);
-        let parents = self.parents();
         self.w.vmos.set_logger(t);
         self.w.op();
-        if self.kind == SyncKind::Rename {
-            // (the bad merge: a hidden node that went names, in the log, the child it was merged into)
-            for &(c, p) in &parents {
-                if self.w.vmos.pages(p).is_none() && self.w.vmos.pages(c).is_some() {
-                    self.w.vmos.copy_log_retarget(c, p);
-                }
-            }
-        }
         let now = self.logged(t);
         for (&(node, page), &n) in &now {
             if n > was.get(&(node, page)).copied().unwrap_or(0) {
@@ -2228,15 +2207,6 @@ fn negative_control_a_logger_that_takes_anothers_entries_is_caught() {
         .count();
     eprintln!("a logger taking another's entries caught on {n} of {SEEDS} seeds");
     assert!(n >= SEEDS as usize / 10, "a stolen entry went unnoticed");
-}
-
-#[test]
-fn negative_control_a_merge_that_renames_a_logged_node_is_caught() {
-    let n = (0..SEEDS)
-        .filter(|&s| run_loggers(s, SyncKind::Rename).is_err())
-        .count();
-    eprintln!("a merge leaving an entry naming a gone node caught on {n} of {SEEDS} seeds");
-    assert!(n >= SEEDS as usize / 20, "a renamed entry went unnoticed");
 }
 
 /// OD285 (3): a thread's record keeps four families in itself and more in a list whose room is made before the section that would need it, two at a
