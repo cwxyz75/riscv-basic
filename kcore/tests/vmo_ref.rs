@@ -266,3 +266,30 @@ fn the_uid_blocks_of_two_harts_never_collide_and_a_pair_never_straddles() {
     );
     assert!(near.load(Ordering::Relaxed) > UID_LIMIT - UID_BLOCK + 1);
 }
+
+/// A cursor with one uid left, asked for two, takes a new block (the pair does not straddle), and the counter exactly at the limit still gives its block.
+#[test]
+fn a_pair_asked_of_a_block_with_one_uid_left_takes_a_new_block() {
+    let shared = AtomicU64::new(1);
+    let mut c = UidCursor::new();
+    // (singles up to one short of the block's end, an odd number, then a pair)
+    for _ in 0..(UID_BLOCK - 1) {
+        c.take(&shared, 1).unwrap();
+    }
+    let first = c.take(&shared, 2).unwrap();
+    assert_eq!(
+        first,
+        UID_BLOCK + 1,
+        "the pair is the first two of the next block"
+    );
+    assert_eq!((first - 1) / UID_BLOCK, first / UID_BLOCK);
+    // (a refused take with a uid left in hand: the cursor keeps it)
+    let at_end = AtomicU64::new(UID_LIMIT + 1);
+    let mut d = UidCursor::new();
+    assert!(d.take(&at_end, 1).is_err());
+    let exact = AtomicU64::new(UID_LIMIT - UID_BLOCK + 1);
+    assert!(
+        UidCursor::new().take(&exact, 1).is_ok(),
+        "a block that ends at the limit is given"
+    );
+}

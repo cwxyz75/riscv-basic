@@ -607,7 +607,8 @@ fn a_vmo_closed_with_a_write_in_flight_leaks_nothing() {
     assert_eq!(w.mm.db.free_count(), frames_before);
 }
 
-/// VID1 (OD415): the write-out names its VMO by `VmoRef`. When the VMO is released and another is made in its place (another uid) before the answer, the answer
+/// VID1 (OD415): the write-out names its VMO by `VmoRef`. (The ids of the store carry a generation, so the old id is dead here whatever the uid; the
+/// stale-uid-at-a-live-id case is `vmo_ref.rs`'s, through the same `fam`.) When the VMO is released and another is made in its place (another uid) before the answer, the answer
 /// finds the page gone: `Kept`, the slot back, and the new VMO at that id is not touched (its page is not "committed to swap" by the old write).
 #[test]
 fn an_answer_for_a_released_vmo_whose_place_is_made_again_touches_nothing_of_the_new_one() {

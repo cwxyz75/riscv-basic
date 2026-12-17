@@ -51,7 +51,7 @@ pub trait MemAccess<M: PhysMem> {
     /// (`Vmo::parent`, `children`), which stay bare ids. A VMO a holder keeps across sections is kept as a `VmoRef`, never as an id.
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M>;
     /// The section of the family `r.id`'s tag names **now**, with **no uid check**. Only for an operation whose own key never repeats, so reaching
-    /// another family (the place now being another's) is a no-op there: today `look_abandon` (the looks are removed by the thread's id, which never
+    /// another family (the place now being another's) is a no-op there: today `look_abandon`, the end of a copy or snapshot walk, the fence sleepers' collection (the looks are removed by the thread's id, which never
     /// repeats, CNT1). Use it nowhere else.
     fn family_of(&mut self, r: VmoRef) -> Sec<'_, M>;
     /// The first of `n` consecutive uids (`n` is 1 or 2) for VMOs about to be made, never given before (CNT1). Called where a creating path

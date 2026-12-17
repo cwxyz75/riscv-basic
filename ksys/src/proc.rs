@@ -3256,7 +3256,7 @@ fn child_object<M: PhysMem>(
     table: &mut kcore::handle::HandleTable,
     mem: &mut dyn MemAccess<M>,
     payer: kcore::job::Payer,
-    (id, child): (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
+    (_id, child): (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
 ) -> Result<kcore::object::ObjId, Status> {
     mem.end();
     match ipc::vmo_object_make(
@@ -3267,7 +3267,8 @@ fn child_object<M: PhysMem>(
     ) {
         Ok(o) => Ok(o),
         Err(x) => {
-            let f = mem.fam(id);
+            // (a prepared child holds no reference on its source: the source may be gone, the child is what is released)
+            let f = mem.fam(child);
             let _ = f.vmos.release(f.mm, f.jobs, child.id);
             Err(x)
         }
@@ -3725,7 +3726,8 @@ fn clone_attach<M: PhysMem, X: Machine>(
     region: &kcore::aspace::RegionInfo,
 ) {
     {
-        let f = c.mem.fam(region.vmo);
+        // (opened by the child, which this call holds: the source need not be alive for the section to be the family's)
+        let f = c.mem.fam(ch);
         let (mm, vmos, jobs) = (f.mm, f.vmos, f.jobs);
         vmos.child_attach(
             jobs,

@@ -165,7 +165,12 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 /// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_finish`, which moves the frames first.
 /// `true` (a copy's only): not done, call again in a section of its own (`Vmos::copy_sync_end`, KW1).
 pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
-    let f = mem.fam(w.vmo());
+    // (a snapshot's and a copy's end is family-level work, and the walk holds no reference on its node: it may have been released meanwhile. The family is
+    // found by its tag, which no other family has: `MemAccess::family_of`; a stale `fam` would open the void and leave the mark up for good)
+    let f = match w.end {
+        WalkEnd::Snapshot { .. } | WalkEnd::Copy => mem.family_of(w.vmo()),
+        _ => mem.fam(w.vmo()),
+    };
     match w.end {
         WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
         WalkEnd::Writeback => f.vmos.protect_end(w.vmo().id),

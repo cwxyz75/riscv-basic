@@ -151,7 +151,8 @@ fn collect_pass(vmos: &[kcore::aspace::VmoRef], batch: &mut [u64]) -> usize {
     let mut n = 0usize;
     // (a SNAPSHOT's source and child are one family: the second look is the same section, and finds what the first left, if its batch filled)
     for &v in vmos {
-        let _ = mem.fam(v);
+        // (family-level: the sleepers linked under a VMO that has since gone are still on the family's list, `MemAccess::family_of`)
+        let _ = mem.family_of(v);
         let rest = batch.get_mut(n..).unwrap_or(&mut []);
         let got = mem.fence_sleepers(|_, l| {
             let got = kcore::fence::collect(l, vmos, rest);

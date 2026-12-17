@@ -436,8 +436,8 @@ pub struct FamPin {
 }
 
 impl FamPin {
-    /// Pin the family of VMO `r`; `None` if no family has its tag now (the VMO went with its family) or its place is another VMO's now (the uid
-    /// differs: CNT1; the check is of the pinned family's store, which is opened and let go at once).
+    /// Pin the family of VMO `r`; `None` if no family has its tag now (the VMO went with its family). **No uid check**: the pin is of the family, and
+    /// a caller that reads a VMO through it must compare the uid itself (the fence's `join` reads by id, which VID2's reuse of places will have to stamp).
     pub fn of(r: VmoRef) -> Option<FamPin> {
         lookup(r.id).map(|cell| FamPin {
             cell,
