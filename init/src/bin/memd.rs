@@ -16,7 +16,6 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use proto::memd::{self as pm, Act, Job, Level, Reactor, Stat};
 use proto::startup::Role;
 use rt::abi::rights::{JobRights, Rights};
@@ -24,7 +23,7 @@ use rt::abi::signals;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Limits};
+use svc::{AccountId, Limits, Room};
 
 static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 macro_rules! say {
@@ -38,23 +37,14 @@ macro_rules! say {
 /// The port key of the pressure object (the top bit: the runtime's keys count up from 1).
 const PRESSURE_KEY: u64 = 1 << 63;
 const LEVELS: u32 = signals::PRESSURE_NORMAL | signals::PRESSURE_LOW | signals::PRESSURE_CRITICAL;
-/// The most jobs marked, scopes and pagers at once.
-const MAX_MARKS: usize = 64;
-const MAX_SCOPES: usize = 64;
-const MAX_PAGERS: usize = 256;
-/// What one scope (one session) may hold, so that one session cannot take the tables from the others: client connections and pagers.
-const MAX_CLIENTS_PER_SCOPE: u32 = 8;
-const MAX_PAGERS_PER_SCOPE: usize = 4;
+// (There is no count of marks, scopes, clients or pagers: scopes and marks come only from trusted callers, a client is one connection of an account
+// of its own, and each insert asks the heap for room first; a pager is a registered client, so there are never more than there are clients.)
+/// What a scope costs the heap, a mark and a pager's entry in the set (a share of the nodes of the maps, and the key).
+const SCOPE_BYTES: usize = 256;
 /// The exit code a job ended by `memd` is given.
 const OOM_EXIT: i32 = -137;
 
-const POOL: Limits = Limits {
-    conns: 1024,
-    held_bytes: 1536 * 1024,
-    inflight: 1024,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: Limits = Limits::NONE;
 
 #[derive(Clone, Copy)]
 enum Class {
@@ -67,31 +57,12 @@ enum Class {
 
 struct Conn {
     class: Class,
+    /// The connection's port key (set once the runtime has given it): a pager is found in the book by it.
+    key: u64,
     account: Option<AccountId>,
     /// The pages this pager holds (it registered with `OP_PAGER`), and whether a notice is waiting for its answer.
     pager: Option<u64>,
     noticed: bool,
-}
-
-struct Scope {
-    id: u32,
-    /// The session's job (INSPECT): the figures of its memory.
-    job: u64,
-    /// The scope's listener is still open, and how many client connections it has made.
-    listening: bool,
-    clients: u32,
-    /// What this scope's pagers and offered job account for (a session's `OP_STAT` shows these, never the machine's).
-    trims: u64,
-    released: u64,
-    kills: u64,
-    last_victim: u64,
-}
-
-struct Mark {
-    job: u64,
-    koid: u64,
-    /// The scope that offered it (none: `init` marked it on the control connection).
-    scope: Option<u32>,
 }
 
 struct Memd {
@@ -100,16 +71,9 @@ struct Memd {
     /// The level the port's binding waits to leave.
     bound: Level,
     reactor: Reactor,
-    scopes: Vec<Scope>,
-    next_scope: u32,
-    marks: Vec<Mark>,
-    /// The keys of the connections registered as pagers.
-    pagers: Vec<u64>,
+    /// The scopes, the marks and the pagers, indexed, with the figures `OP_STAT` shows kept (`proto::memd::Book`).
+    book: pm::Book,
     honor_offers: bool,
-    trims: u64,
-    released: u64,
-    kills: u64,
-    last_victim: u64,
 }
 
 fn signal_level(sig: u32) -> Level {
@@ -152,34 +116,43 @@ impl Memd {
     }
 
     fn reply(&mut self, key: u64, txid: u32, status: i32, payload: &[u8]) {
-        let _ = self
-            .core
-            .send(key, pm::encode_reply(txid, status, payload), None);
-    }
-
-    /// A marked job that has ended some other way (its limits are zeroed when a job is killed, and nothing can be charged to a job like that) is no longer a mark.
-    fn prune_marks(&mut self) {
-        let mut j = 0;
-        while j < self.marks.len() {
-            let r = sys::job_usage(self.marks[j].job, sys::Reading::Pages);
-            if r.status != 0 || r.a2 == 0 {
-                let m = self.marks.remove(j);
-                sys::handle_close(m.job);
-            } else {
-                j += 1;
+        // (built without an abort: a reply that does not fit is NO_ROOM, and if not even that fits the connection ends)
+        match pm::try_encode_reply(txid, status, payload, &mut proto::reserve_exact) {
+            Some(b) => {
+                let _ = self.core.send(key, b, None);
             }
+            None => self.core.close_conn(key),
         }
     }
 
-    fn jobs(&self) -> Vec<Job> {
-        self.marks
-            .iter()
-            .map(|m| Job {
-                koid: m.koid,
-                pages: sys::job_usage(m.job, sys::Reading::Pages).a1 as u64,
-                marked: true,
-            })
-            .collect()
+    /// The pass over the marks that a victim is chosen from, and the only place a mark is found ended: a marked job that has ended some other
+    /// way (its limits are zeroed when a job is killed, and nothing can be charged to a job like that) is no longer a mark, and is removed
+    /// here, in the same walk. Reads one job per mark; run only at CRITICAL with marks present (`Book::needs_jobs`).
+    fn choose_victim(&mut self) -> Option<Job> {
+        let mut best: Option<(usize, Job)> = None;
+        let mut index = 0;
+        let mut at = None;
+        while let Some((koid, m)) = self.book.next_mark(at) {
+            at = Some(koid);
+            let r = sys::job_usage(m.job, sys::Reading::Pages);
+            if r.status != 0 || r.a2 == 0 {
+                if let Some(h) = self.book.take_mark(koid, false) {
+                    sys::handle_close(h);
+                }
+                continue;
+            }
+            pm::victim_step(
+                &mut best,
+                index,
+                Job {
+                    koid,
+                    pages: r.a1 as u64,
+                    marked: true,
+                },
+            );
+            index += 1;
+        }
+        best.map(|(_, j)| j)
     }
 
     /// Look at the level and the clock and do what the reactor says.
@@ -189,16 +162,19 @@ impl Memd {
             self.bind_away_from(level);
         }
         let now = sys::clock_get();
-        self.prune_marks();
         for _ in 0..8 {
-            let jobs = self.jobs();
-            let victim = pm::choose_victim(&jobs);
-            match self.reactor.step(now, level, victim.is_some()) {
+            // (a victim may exist only at CRITICAL with a mark; the jobs are read when the step says to kill, once)
+            match self.reactor.step(now, level, self.book.needs_jobs(level)) {
                 None => break,
                 Some(Act::Trim(l)) => self.trim_all(l),
                 Some(Act::Kill) => {
-                    if let Some(i) = victim {
-                        self.kill(jobs[i], level);
+                    match self.choose_victim() {
+                        Some(victim) => self.kill(victim, level),
+                        // (every mark idle or ended: nothing to end; the gate closes for a settle time, so the marks are not read on every message)
+                        None => {
+                            self.reactor.no_victim(now);
+                            break;
+                        }
                     }
                     self.reactor.killed(now);
                 }
@@ -206,54 +182,43 @@ impl Memd {
         }
     }
 
-    /// A notice to every registered pager.
+    /// A notice to every registered pager: one held message each, in key order, found by a cursor (O(pagers) work, and no list).
     fn trim_all(&mut self, level: Level) {
-        let keys: Vec<u64> = self.pager_keys();
         let mut sent = 0u64;
-        for k in &keys {
+        let mut at = None;
+        while let Some(k) = self.book.pager_after(at) {
+            at = Some(k);
             // (flushed here: inside a request a reply is kept back, and what was counted as sent must be what went; a write that failed closed the
             // connection)
-            let sent_to = self.core.send(*k, pm::encode_notice(level), None);
+            let Some(notice) = pm::try_encode_notice(level, &mut proto::reserve_exact) else {
+                continue;
+            };
+            let sent_to = self.core.send(k, notice, None);
             self.core.flush();
             match sent_to {
                 Sent::Closed => {}
-                _ if !self.core.has_conn(*k) => {}
+                _ if !self.core.has_conn(k) => {}
                 _ => {
                     sent += 1;
                     let mut of = None;
-                    if let Some(c) = self.core.conn_mut(*k) {
+                    if let Some(c) = self.core.conn_mut(k) {
                         c.noticed = true;
                         if let Class::Client(s) = c.class {
                             of = Some(s);
                         }
                     }
-                    if let Some(i) = of.and_then(|s| self.scope_index(s)) {
-                        self.scopes[i].trims += 1;
-                    }
+                    self.book.note_trim(of);
                 }
             }
         }
-        self.trims += sent;
         say!("memd: trim level={} pagers={}", level_name(level), sent);
     }
 
-    fn pager_keys(&self) -> Vec<u64> {
-        // (the runtime has no iterator over connections; the pagers are found by the keys they registered under)
-        self.pagers.to_vec()
-    }
-
     fn kill(&mut self, victim: Job, level: Level) {
-        let Some(at) = self.marks.iter().position(|m| m.koid == victim.koid) else {
+        let Some(job) = self.book.take_mark(victim.koid, true) else {
             return;
         };
-        let m = self.marks.remove(at);
-        let r = sys::job_kill(m.job, OOM_EXIT);
-        self.kills += 1;
-        self.last_victim = victim.koid;
-        if let Some(i) = m.scope.and_then(|s| self.scope_index(s)) {
-            self.scopes[i].kills += 1;
-            self.scopes[i].last_victim = victim.koid;
-        }
+        let r = sys::job_kill(job, OOM_EXIT);
         say!(
             "memd: oom-kill job={} pages={} level={} status={}",
             victim.koid,
@@ -261,31 +226,15 @@ impl Memd {
             level_name(level),
             r.status
         );
-        sys::handle_close(m.job);
+        sys::handle_close(job);
     }
 
-    fn scope_index(&self, id: u32) -> Option<usize> {
-        self.scopes.iter().position(|s| s.id == id)
-    }
-
+    /// A scope that nothing is attached to goes, with its marks and its job handle.
     fn drop_scope_if_done(&mut self, id: u32) {
-        let Some(i) = self.scope_index(id) else {
-            return;
-        };
-        if self.scopes[i].listening || self.scopes[i].clients > 0 {
-            return;
-        }
-        let s = self.scopes.remove(i);
-        sys::handle_close(s.job);
-        // what the scope offered goes with it: a mark is only as long as the session that made it
-        let mut j = 0;
-        while j < self.marks.len() {
-            if self.marks[j].scope == Some(id) {
-                let m = self.marks.remove(j);
-                sys::handle_close(m.job);
-            } else {
-                j += 1;
-            }
+        if let Some(job) = self.book.drop_scope_if_done(id, |h| {
+            sys::handle_close(h);
+        }) {
+            sys::handle_close(job);
         }
     }
 
@@ -305,69 +254,60 @@ impl Memd {
         Some(d)
     }
 
+    /// Mark `job` (a handle this function owns). `false` if the heap has no room for the mark: the handle is closed and nothing changed.
     fn add_mark(&mut self, job: u64, scope: Option<u32>) -> bool {
         let koid = sys::koids(job).a1 as u64;
-        if self.marks.iter().any(|m| m.koid == koid) {
-            sys::handle_close(job);
-            return true;
-        }
-        if self.marks.len() >= MAX_MARKS {
+        let nodes = svc::tree_ask(
+            &mut service::HeapRoom,
+            pm::Book::MARK_ENTRY,
+            self.book.marks_len(),
+        ) && svc::tree_ask(&mut service::HeapRoom, 8, self.book.scope_marks_len(scope));
+        if !nodes {
             sys::handle_close(job);
             return false;
         }
+        if !self.book.add_mark(koid, job, scope) {
+            // (already marked: the second handle is not needed)
+            sys::handle_close(job);
+            return true;
+        }
         say!("memd: mark job={koid}");
-        self.marks.push(Mark { job, koid, scope });
         true
     }
 
     /// The figures of a scope (a session's connection) or, for `init`'s control connection (`None`), the machine-wide ones: a session never sees another's.
     fn stat_for(&self, scope: Option<u32>) -> Stat {
-        let (committed, limit) = match scope.and_then(|s| self.scope_index(s)) {
-            Some(i) => {
-                let r = sys::job_usage(self.scopes[i].job, sys::Reading::Pages);
-                (r.a1 as u64, r.a2 as u64)
+        // (QDEF1: the limit in force, which is the machine's commit limit for a job none of whose chain has one; `init`'s connection, which is no scope,
+        // shows the machine itself)
+        let (committed, limit) = match scope.and_then(|s| self.book.scope(s)) {
+            Some(sc) => {
+                let used = sys::job_usage(sc.job(), sys::Reading::Pages);
+                let force = sys::job_usage(sc.job(), sys::Reading::PagesInForce);
+                (used.a1 as u64, force.a1 as u64)
             }
-            None => (0, u64::MAX),
+            None => sys::machine().map_or((0, u64::MAX), |m| {
+                (m.commit_limit.saturating_sub(m.commit_room), m.commit_limit)
+            }),
         };
-        let mine = |c: &Conn| match scope {
-            Some(s) => matches!(c.class, Class::Client(t) if t == s),
-            None => true,
-        };
-        let pagers = self
-            .pagers
-            .iter()
-            .filter_map(|k| self.core.conn(*k))
-            .filter(|c| mine(c));
-        let (mut cache_pages, mut n) = (0u64, 0u64);
-        for c in pagers {
-            cache_pages = cache_pages.saturating_add(c.pager.unwrap_or(0));
-            n += 1;
-        }
-        let sc = scope
-            .and_then(|s| self.scope_index(s))
-            .map(|i| &self.scopes[i]);
-        let marks = self
-            .marks
-            .iter()
-            .filter(|m| scope.is_none() || m.scope == scope)
-            .count() as u64;
+        // (every figure is kept as entries come and go: a lookup, never a sum over the pagers or the marks)
+        let f = self.book.figures(scope);
         Stat {
             level: self.level(),
             committed,
             limit,
-            cache_pages,
+            cache_pages: f.cache_pages,
             swap_total: 0,
             swap_free: 0,
-            trims: sc.map_or(self.trims, |s| s.trims),
-            released: sc.map_or(self.released, |s| s.released),
-            kills: sc.map_or(self.kills, |s| s.kills),
-            last_victim: sc.map_or(self.last_victim, |s| s.last_victim),
-            marks,
-            pagers: n,
+            trims: f.trims,
+            released: f.released,
+            kills: f.kills,
+            last_victim: f.last_victim,
+            marks: f.marks,
+            pagers: f.pagers,
         }
     }
 
-    /// A forwarded open of a scope's `/svc/memd`: the client's endpoint becomes a connection in an account of its own.
+    /// A forwarded open of a scope's `/svc/memd`: the client's endpoint becomes a connection in an account of its own, under the scope's.
     fn forwarded_open(&mut self, scope: u32, msg: &[u8], hs: &[u64]) {
         let ok = proto::file::decode_request(msg)
             .is_ok_and(|r| r.op == proto::file::op::OPEN && r.payload.is_empty())
@@ -378,35 +318,34 @@ impl Memd {
             }
             return;
         }
-        let full = self
-            .scope_index(scope)
-            .is_none_or(|i| self.scopes[i].clients >= MAX_CLIENTS_PER_SCOPE);
-        if full {
+        let Some(parent) = self.book.scope(scope).map(|s| AccountId(s.account())) else {
             sys::handle_close(hs[0]);
             return;
-        }
+        };
         let limits = Limits {
             conns: 1,
             held_bytes: 2048,
             inflight: 2,
-            stream_bytes: 0,
+            stream_bytes: u64::MAX,
             file_bytes: u32::MAX,
         };
-        let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+        let Ok(account) = self.core.open_account(parent, limits) else {
             sys::handle_close(hs[0]);
             return;
         };
         let conn = Conn {
             class: Class::Client(scope),
+            key: 0,
             account: Some(account),
             pager: None,
             noticed: false,
         };
         match self.core.add_conn(hs[0], account, conn) {
-            Some(_) => {
-                if let Some(i) = self.scope_index(scope) {
-                    self.scopes[i].clients += 1;
+            Some(key) => {
+                if let Some(c) = self.core.conn_mut(key) {
+                    c.key = key;
                 }
+                self.book.client_added(scope);
             }
             None => {
                 sys::handle_close(hs[0]);
@@ -508,35 +447,27 @@ impl Service for Memd {
             pm::OP_PAGER => match word(req.payload) {
                 Some(pages) => {
                     let Class::Client(scope) = class else { return };
-                    let already = self.core.conn(key).is_some_and(|c| c.pager.is_some());
-                    let in_scope = self
-                        .pagers
-                        .iter()
-                        .filter_map(|k| self.core.conn(*k))
-                        .filter(|c| matches!(c.class, Class::Client(t) if t == scope))
-                        .count();
-                    if !already
-                        && (self.pagers.len() >= MAX_PAGERS || in_scope >= MAX_PAGERS_PER_SCOPE)
+                    let old = self.core.conn(key).and_then(|c| c.pager);
+                    // (a pager is a registered client, so there are at most as many as clients; its entry asks the heap)
+                    if old.is_none()
+                        && !svc::tree_ask(&mut service::HeapRoom, 8, self.book.pagers_len())
                     {
                         return self.reply(key, txid, pm::status::NO_ROOM, &[]);
                     }
                     if let Some(c) = self.core.conn_mut(key) {
                         c.pager = Some(pages);
                     }
-                    if !already {
-                        self.pagers.push(key);
-                    }
+                    self.book.pager_set(scope, key, old, pages);
                     self.reply(key, txid, pm::status::OK, &[]);
                     // a pager that registers while the level is bad is asked at once
                     let level = self.level();
                     if level != Level::Normal {
-                        let _ = self.core.send(key, pm::encode_notice(level), None);
-                        if let Some(c) = self.core.conn_mut(key) {
-                            c.noticed = true;
-                        }
-                        self.trims += 1;
-                        if let Some(i) = self.scope_index(scope) {
-                            self.scopes[i].trims += 1;
+                        if let Some(n) = pm::try_encode_notice(level, &mut proto::reserve_exact) {
+                            let _ = self.core.send(key, n, None);
+                            if let Some(c) = self.core.conn_mut(key) {
+                                c.noticed = true;
+                            }
+                            self.book.note_trim(Some(scope));
                         }
                     }
                 }
@@ -553,14 +484,17 @@ impl Service for Memd {
                     c.pager = Some(pages);
                     let answered = core::mem::take(&mut c.noticed);
                     let class = c.class;
+                    if let Class::Client(s) = class {
+                        self.book.pager_set(s, key, Some(old), pages);
+                    }
                     if answered && pages < old {
-                        self.released = self.released.saturating_add(old - pages);
-                        if let Class::Client(s) = class {
-                            if let Some(i) = self.scope_index(s) {
-                                self.scopes[i].released =
-                                    self.scopes[i].released.saturating_add(old - pages);
-                            }
-                        }
+                        self.book.note_released(
+                            match class {
+                                Class::Client(s) => Some(s),
+                                _ => None,
+                            },
+                            old - pages,
+                        );
                         say!("memd: pager={key} released={} held={pages}", old - pages);
                     }
                     self.reply(key, txid, pm::status::OK, &[]);
@@ -573,7 +507,7 @@ impl Service for Memd {
                     Class::Control => None,
                     _ => return,
                 };
-                let s = self.stat_for(scope).encode();
+                let s = self.stat_for(scope).to_bytes();
                 self.reply(key, txid, pm::status::OK, &s);
             }
         }
@@ -585,22 +519,19 @@ impl Service for Memd {
         }
         match conn.class {
             Class::Listener(s) => {
-                if let Some(i) = self.scope_index(s) {
-                    self.scopes[i].listening = false;
-                }
+                self.book.listener_closed(s);
                 self.drop_scope_if_done(s);
             }
             Class::Client(s) => {
-                if let Some(i) = self.scope_index(s) {
-                    self.scopes[i].clients = self.scopes[i].clients.saturating_sub(1);
+                // (a pager goes from the set and from the figures; its key is found, not searched for)
+                if let Some(pages) = conn.pager {
+                    self.book.pager_gone(s, conn.key, pages);
                 }
+                self.book.client_removed(s);
                 self.drop_scope_if_done(s);
             }
             _ => {}
         }
-        // (the registered pagers whose connection is gone)
-        let core = &self.core;
-        self.pagers.retain(|k| core.has_conn(*k));
     }
 
     fn other_event(&mut self, key: u64, _observed: u32) {
@@ -610,14 +541,22 @@ impl Service for Memd {
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
-        let victim = pm::choose_victim(&self.jobs()).is_some();
-        self.reactor.next_wake(sys::clock_get(), victim)
+        // (nothing is due at NORMAL, and no job is read to say when: only whether a victim may exist)
+        if self.bound == Level::Normal {
+            return None;
+        }
+        self.reactor
+            .next_wake(sys::clock_get(), self.book.marks() != 0)
     }
 
     fn tick(&mut self) {
+        // (the level's changes arrive as events, and the requests that can change what is due evaluate themselves: this is only for a timer that
+        // fell due, which at NORMAL there is none of, so a message served at NORMAL costs nothing here)
+        if self.bound == Level::Normal {
+            return;
+        }
         // (`evaluate` may kill a job: the last request's client has its answer first)
         self.core.flush();
-        // (a timer that fell due; the level's changes arrive as events)
         self.evaluate();
     }
 }
@@ -634,46 +573,59 @@ impl Memd {
                 return self.reply(key, txid, pm::status::BAD_REQUEST, &[]);
             }
         };
-        if self.scopes.len() >= MAX_SCOPES {
+        let listener = hs[0];
+        // (the scope's room first: its record, and its account, which `open_account` asks the heap for)
+        let account = if service::HeapRoom.room(SCOPE_BYTES)
+            && svc::tree_ask(
+                &mut service::HeapRoom,
+                pm::Book::SCOPE_ENTRY,
+                self.book.scopes_len(),
+            ) {
+            self.core.open_account(svc::ROOT, Limits::NONE).ok()
+        } else {
+            None
+        };
+        let Some(account) = account else {
             for &h in hs {
                 sys::handle_close(h);
             }
             return self.reply(key, txid, pm::status::NO_ROOM, &[]);
-        }
-        let listener = hs[0];
+        };
         let Some(job) = Self::narrow_job(hs[1], Rights::INSPECT.0) else {
             sys::handle_close(listener);
             if offered {
                 sys::handle_close(hs[2]);
             }
+            let _ = self.core.accounts().close(account);
             return self.reply(key, txid, pm::status::BAD_HANDLE, &[]);
         };
-        let id = self.next_scope;
+        let id = self.book.next_scope_id();
         let conn = Conn {
             class: Class::Listener(id),
+            key: 0,
             account: None,
             pager: None,
             noticed: false,
         };
-        if self.core.add_conn(listener, svc::ROOT, conn).is_none() {
-            sys::handle_close(listener);
-            sys::handle_close(job);
-            if offered {
-                sys::handle_close(hs[2]);
+        // (the listener is a connection of the scope's account, which then lives as long as the listener or a client of it)
+        match self.core.add_conn(listener, account, conn) {
+            Some(k) => {
+                if let Some(c) = self.core.conn_mut(k) {
+                    c.key = k;
+                }
             }
-            return self.reply(key, txid, pm::status::BAD_HANDLE, &[]);
+            None => {
+                sys::handle_close(listener);
+                sys::handle_close(job);
+                if offered {
+                    sys::handle_close(hs[2]);
+                }
+                let _ = self.core.accounts().close(account);
+                return self.reply(key, txid, pm::status::BAD_HANDLE, &[]);
+            }
         }
-        self.next_scope += 1;
-        self.scopes.push(Scope {
-            id,
-            job,
-            listening: true,
-            clients: 0,
-            trims: 0,
-            released: 0,
-            kills: 0,
-            last_victim: 0,
-        });
+        let opened = self.book.open_scope(job, account.0);
+        debug_assert_eq!(opened, id);
         let mut marked = 0u8;
         if offered {
             // an offer is honoured only if `init`'s manifest policy says so: otherwise the handle is closed unread
@@ -723,15 +675,8 @@ pub fn app_main() -> i32 {
         pressure: pressure.a1 as u64,
         bound: Level::Normal,
         reactor: Reactor::new(),
-        scopes: Vec::new(),
-        next_scope: 1,
-        marks: Vec::new(),
+        book: pm::Book::new(),
         honor_offers: false,
-        trims: 0,
-        released: 0,
-        kills: 0,
-        last_victim: 0,
-        pagers: Vec::new(),
     };
     for (role, class) in [
         (Role::MemdControl, Class::Control),
@@ -740,6 +685,7 @@ pub fn app_main() -> i32 {
         if let Some(ch) = env.handle(role) {
             let conn = Conn {
                 class,
+                key: 0,
                 account: None,
                 pager: None,
                 noticed: false,

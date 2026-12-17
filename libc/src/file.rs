@@ -31,6 +31,11 @@ pub struct File {
     rlen: usize,
     wlen: usize,
     ungot: c_int,
+    /// The open-stream list (heap streams only; null for the static ones).
+    prev: *mut File,
+    next: *mut File,
+    /// The shell's pid when `popen` made this stream, else 0.
+    pub(crate) popen_pid: c_int,
 }
 
 impl File {
@@ -44,6 +49,9 @@ impl File {
             rlen: 0,
             wlen: 0,
             ungot: -1,
+            prev: core::ptr::null_mut(),
+            next: core::ptr::null_mut(),
+            popen_pid: 0,
         }
     }
 
@@ -276,11 +284,12 @@ pub fn init_std_buffering() {
     }
 }
 
-/// Every stream `fopen` made (the standard ones are static).
-struct OpenList([*mut File; 64]);
+/// Every stream `fopen` made (the standard ones are static): the head of an intrusive doubly linked list through
+/// `File::prev` and `next`, as musl's. No count (OD406): a stream is linked and unlinked in O(1).
+struct OpenList(*mut File);
 // SAFETY: guarded by the mutex; the pointers are FILEs this module allocated.
 unsafe impl Send for OpenList {}
-static OPEN: Mutex<OpenList> = Mutex::new(OpenList([core::ptr::null_mut(); 64]));
+static OPEN: Mutex<OpenList> = Mutex::new(OpenList(core::ptr::null_mut()));
 
 /// Flush every output stream (`fflush(NULL)`, and at exit).
 pub fn flush_all() {
@@ -289,9 +298,13 @@ pub fn flush_all() {
         unsafe { (*std_stream(i)).flush() };
     }
     let list = OPEN.lock();
-    for &f in list.0.iter().filter(|f| !f.is_null()) {
-        // SAFETY: a registered live FILE.
-        unsafe { (*f).flush() };
+    let mut f = list.0;
+    while !f.is_null() {
+        // SAFETY: a registered live FILE (linked and unlinked only under the lock we hold).
+        unsafe {
+            (*f).flush();
+            f = (*f).next;
+        }
     }
 }
 
@@ -362,21 +375,20 @@ fn adopt(n: c_int, fl: u32) -> *mut File {
             rlen: 0,
             wlen: 0,
             ungot: -1,
+            prev: core::ptr::null_mut(),
+            next: core::ptr::null_mut(),
+            popen_pid: 0,
         });
     }
     let mut list = OPEN.lock();
-    match list.0.iter_mut().find(|s| s.is_null()) {
-        Some(slot) => *slot = p,
-        None => {
-            // more streams than the table holds: refuse (EMFILE), as a full fd table does
-            drop(list);
-            fd::close(n);
-            // SAFETY: `p` was allocated by `malloc` just above.
-            unsafe { crate::stdlib::free(p as *mut c_void) };
-            errno::set(24);
-            return core::ptr::null_mut();
+    // SAFETY: `p` is ours; the old head is a live registered FILE (changed only under the lock).
+    unsafe {
+        (*p).next = list.0;
+        if !list.0.is_null() {
+            (*list.0).prev = p;
         }
     }
+    list.0 = p;
     p
 }
 
@@ -420,8 +432,14 @@ pub unsafe extern "C" fn fclose(f: *mut File) -> c_int {
     if (*f).flags & F_HEAP != 0 {
         {
             let mut list = OPEN.lock();
-            if let Some(slot) = list.0.iter_mut().find(|s| **s == f) {
-                *slot = core::ptr::null_mut();
+            let (prev, next) = ((*f).prev, (*f).next);
+            if prev.is_null() {
+                list.0 = next;
+            } else {
+                (*prev).next = next;
+            }
+            if !next.is_null() {
+                (*next).prev = prev;
             }
         }
         crate::stdlib::free((*f).buf as *mut c_void);

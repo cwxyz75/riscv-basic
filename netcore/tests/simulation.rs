@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAC: [[u8; 6]; 2] = [[0x52, 0x54, 0, 0, 0, 1], [0x52, 0x54, 0, 0, 0, 2]];
 const IP: [[u8; 4]; 2] = [[10, 0, 2, 15], [10, 0, 2, 20]];
 
+/// What each node of the storm may hold in frames.
+const FRAME_BUDGET: usize = 64 * 1024;
+
 struct Node {
     core: Core,
     /// endpoint id -> its UDP port
@@ -41,6 +44,7 @@ impl World {
     fn new(seed: u64, faults: Faults) -> World {
         let mk = |i: usize| {
             let mut core = Core::new(MAC[i]);
+            core.set_frame_budget(FRAME_BUDGET);
             core.link(true);
             core.configure(
                 Config {
@@ -141,16 +145,19 @@ impl World {
     fn bounds(&self, ctx: &str) {
         for n in &self.nodes {
             assert!(
-                n.core.arp_len() <= ARP_CACHE_MAX,
-                "{ctx}: ARP cache over its bound"
-            );
-            assert!(
-                n.core.pending_len() <= ARP_PENDING_TOTAL,
-                "{ctx}: pending queues over their bound"
+                n.core.arp_len() + n.core.resolving_len() <= NEIGH_MAX,
+                "{ctx}: neighbour table over its bound"
             );
             assert!(
                 n.core.tx_queue_len() <= TX_QUEUE_MAX,
                 "{ctx}: transmit queue over its bound"
+            );
+            if let Err(e) = n.core.check_frame_bytes() {
+                panic!("{ctx}: the frame counts disagree with the queues: {e}");
+            }
+            assert!(
+                n.core.frame_bytes() <= FRAME_BUDGET,
+                "{ctx}: frames held over the budget"
             );
             assert_eq!(
                 n.core.endpoint_count(),
@@ -295,4 +302,383 @@ fn the_long_simulation() {
     for seed in 1000..21_000 {
         let _ = run_seed(seed, 150);
     }
+}
+
+// ---- a long fat link (OD411): scaled windows and autotuned buffers fill it ----
+
+mod lfn {
+    use netcore::*;
+    use netsim::{Faults, Link};
+    use rngcore::sha256::Sha256;
+
+    /// One link time unit is 80 ns: a byte a unit is 12.5 MB/s, 100 Mbit/s.
+    const UNIT: Instant = 80;
+    const MS: Instant = 1_000_000;
+
+    #[derive(Default)]
+    struct Dev(Vec<Vec<u8>>);
+    impl Device for Dev {
+        fn tx(&mut self, f: &[u8]) -> bool {
+            self.0.push(f.to_vec());
+            true
+        }
+    }
+
+    pub struct Outcome {
+        pub sent_sha: [u8; 32],
+        pub got_sha: [u8; 32],
+        pub got: u64,
+        pub elapsed_ns: Instant,
+        pub max_in_flight: u32,
+        pub a_scale: (u8, u8),
+        pub b_scale: (u8, u8),
+        pub counters: (u64, u64),
+        pub final_bufs: ((usize, usize), (usize, usize)),
+    }
+
+    fn host(mac: [u8; 6], ip: [u8; 4]) -> Core {
+        let mut core = Core::new(mac);
+        core.link(true);
+        core.configure(
+            Config {
+                addr: ip,
+                mask: [255, 255, 255, 0],
+                gateway: [0; 4],
+                dns: [0; 4],
+            },
+            0,
+        );
+        core.set_tcp_secret([9; 16]);
+        core
+    }
+
+    /// `total` bytes from A to B over `rate` bytes per 80 ns and a one-way delay of `delay_ms`, the queue `queue` frames long.
+    /// Every want for buffer growth is granted.
+    pub fn transfer(total: u64, rate: u64, delay_ms: u64, queue: usize, cfg: TcpConfig) -> Outcome {
+        let mut a = host([0x52, 0x54, 0, 0, 0, 1], [10, 0, 2, 15]);
+        let mut b = host([0x52, 0x54, 0, 0, 0, 2], [10, 0, 2, 20]);
+        let mut link = Link::new(
+            1,
+            Faults {
+                min_delay: delay_ms * MS / UNIT,
+                max_delay: delay_ms * MS / UNIT,
+                rate,
+                queue_limit: queue,
+                ..Faults::NONE
+            },
+        );
+        let (mut da, mut db) = (Dev::default(), Dev::default());
+        let l = b.tcp_listen_with(None, 80, 16, cfg).unwrap();
+        b.tcp_post_accept(l, 1, cfg).unwrap();
+        let ca = a.tcp_connect([10, 0, 2, 20], 80, None, cfg, 0).unwrap();
+        let mut cb: Option<ConnId> = None;
+        let mut now: Instant = 0;
+        let (mut written, mut got) = (0u64, 0u64);
+        let (mut src_sha, mut dst_sha) = (Sha256::new(), Sha256::new());
+        let mut max_in_flight = 0;
+        let mut shut = false;
+        let mut done_at = None;
+        let mut buf = vec![0u8; 256 * 1024];
+        for _ in 0..4_000_000 {
+            // one instant: run until nothing more happens
+            for _ in 0..10_000 {
+                let mut progress = false;
+                for (to, f) in link.due(now / UNIT) {
+                    let (h, _) = if to == 0 { (&mut a, 0) } else { (&mut b, 1) };
+                    h.ingress(&f, now);
+                    progress = true;
+                }
+                for (i, (h, d)) in [(&mut a, &mut da), (&mut b, &mut db)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    h.egress(d, now, 64);
+                    for f in d.0.drain(..) {
+                        link.send(i, now / UNIT, &f);
+                        progress = true;
+                    }
+                }
+                for ev in b.take_tcp_events() {
+                    if let TcpEvent::Accepted { conn, .. } = ev {
+                        cb = Some(conn);
+                    }
+                }
+                a.take_tcp_events();
+                // the application: A writes pattern bytes, B reads them; every want is granted
+                let a_up = a
+                    .tcp_info(ca)
+                    .is_some_and(|i| i.state == nettcp::conn::State::Established);
+                if a_up && written < total {
+                    let space = a
+                        .tcp_send_space(ca)
+                        .min((total - written) as usize)
+                        .min(buf.len());
+                    if space > 0 {
+                        for (k, x) in buf[..space].iter_mut().enumerate() {
+                            *x = ((written + k as u64).wrapping_mul(2654435761) >> 7) as u8;
+                        }
+                        let n = a.tcp_write(ca, &buf[..space]);
+                        src_sha.update(&buf[..n]);
+                        written += n as u64;
+                        progress |= n > 0;
+                    }
+                    if written == total && !shut {
+                        a.tcp_shutdown_write(ca);
+                        shut = true;
+                    }
+                }
+                if let Some(id) = cb {
+                    loop {
+                        let n = b.tcp_read(id, &mut buf);
+                        if n == 0 {
+                            break;
+                        }
+                        dst_sha.update(&buf[..n]);
+                        got += n as u64;
+                        progress = true;
+                    }
+                }
+                for (h, label) in [(&mut a, 0), (&mut b, 1)] {
+                    for (id, s, r) in h.take_tcp_buffer_wants() {
+                        h.tcp_grow(id, s, r);
+                        progress = true;
+                        let _ = label;
+                    }
+                }
+                if let Some(i) = a.tcp_info(ca) {
+                    max_in_flight = max_in_flight.max(i.in_flight);
+                }
+                if !progress {
+                    break;
+                }
+            }
+            if got == total && done_at.is_none() {
+                done_at = Some(now);
+                break;
+            }
+            let next = [
+                link.next_arrival().map(|u| u * UNIT),
+                a.next_deadline(),
+                b.next_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .min();
+            now = next.unwrap_or(now + MS);
+        }
+        let info = |h: &Core, id: Option<ConnId>| {
+            id.and_then(|i| h.tcp_info(i))
+                .map(|i| ((i.snd_wscale, i.rcv_wscale), (i.snd_buf, i.rcv_buf)))
+                .unwrap_or(((0, 0), (0, 0)))
+        };
+        let (ai, bi) = (info(&a, Some(ca)), info(&b, cb));
+        Outcome {
+            sent_sha: src_sha.finish(),
+            got_sha: dst_sha.finish(),
+            got,
+            elapsed_ns: done_at.unwrap_or(now),
+            max_in_flight,
+            a_scale: ai.0,
+            b_scale: bi.0,
+            final_bufs: (ai.1, bi.1),
+            counters: (
+                a.counters().tcp_wscale_on + b.counters().tcp_wscale_on,
+                a.counters().tcp_wscale_clamped + b.counters().tcp_wscale_clamped,
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_big_window_fills_a_long_fat_link() {
+    // 100 Mbit/s, 50 ms round trip, a queue of two bandwidth-delay products (about 825 frames), 32 MiB
+    let cfg = netcore::TcpConfig {
+        snd_buf: 16 * 1024,
+        rcv_buf: 128 * 1024,
+        snd_buf_max: 4 << 20,
+        rcv_buf_max: 6 << 20,
+        ..netcore::TcpConfig::default()
+    };
+    let total: u64 = 32 << 20;
+    let o = lfn::transfer(total, 1, 25, 825, cfg);
+    assert_eq!(o.got, total, "everything arrived");
+    assert_eq!(o.got_sha, o.sent_sha, "the same bytes");
+    assert_eq!(o.a_scale, (7, 7), "both sides scale by 7");
+    assert_eq!(o.b_scale, (7, 7));
+    assert_eq!(
+        o.counters,
+        (2, 0),
+        "two connections negotiated scaling, none clamped"
+    );
+    assert!(
+        o.max_in_flight > 4 * 65535,
+        "the largest bytes in flight were {}",
+        o.max_in_flight
+    );
+    let ideal = total as f64 / 12.5e6;
+    let took = o.elapsed_ns as f64 / 1e9;
+    eprintln!(
+        "took {took:.3} s (ideal {ideal:.3}), in flight {}, bufs {:?}",
+        o.max_in_flight, o.final_bufs
+    );
+    assert!(
+        took <= 1.5 * ideal,
+        "took {took:.2} s, the ideal is {ideal:.2} s (limit {:.2} s); in flight at most {}; buffers {:?}",
+        1.5 * ideal,
+        o.max_in_flight,
+        o.final_bufs
+    );
+}
+
+// ---- the frame counts against the queues they count (NLIM4) ----
+
+/// A device that takes as many frames as it is told to for a while, and then none.
+struct Trickle {
+    room: usize,
+    taken: usize,
+}
+impl Device for Trickle {
+    fn tx(&mut self, _frame: &[u8]) -> bool {
+        if self.taken >= self.room {
+            return false;
+        }
+        self.taken += 1;
+        true
+    }
+}
+
+/// Random sends, ARP replies and timeouts, closes and `egress` calls on one core with a small frame budget: after every step the running
+/// counts say what a scan of every queue says, and no bound is passed.
+/// Returns what the run dropped from the queues of neighbours (to show the byte bound was met).
+fn frame_counts_seed(seed: u64) -> u64 {
+    let mut rng = Rng::new(seed);
+    let me = [0x52, 0x54, 0, 0, 0, 1];
+    let my_ip = [10, 0, 0, 15];
+    let mut core = Core::new(me);
+    core.link(true);
+    core.configure(
+        Config {
+            addr: my_ip,
+            mask: [255, 255, 240, 0],
+            gateway: [10, 0, 0, 1],
+            dns: [0; 4],
+        },
+        0,
+    );
+    // every third seed is a big one: a budget above one neighbour's byte bound, two hot neighbours and long runs, so that the oldest packets are dropped
+    let big = seed.is_multiple_of(3);
+    let (budget, hot, steps) = if big {
+        (4_000_000, 2, 3000)
+    } else {
+        (4_000 + rng.below(40_000) as usize, 6, 400)
+    };
+    core.set_frame_budget(budget);
+    let host = |i: u64| [10, 0, 1 + (i / 200) as u8, 1 + (i % 200) as u8];
+    let mut eps: Vec<EpId> = Vec::new();
+    let mut now: Instant = 0;
+    for step in 0..steps {
+        let ctx = format!("seed {seed} step {step}");
+        match rng.below(12) {
+            0 => {
+                if let Ok((ep, _)) = core.open_udp(0, None, false) {
+                    eps.push(ep);
+                }
+            }
+            1 | 2 => {
+                if !eps.is_empty() && !big {
+                    let i = rng.below(eps.len() as u64) as usize;
+                    core.close(eps.swap_remove(i));
+                }
+            }
+            3..=6 => {
+                if !eps.is_empty() {
+                    let ep = eps[rng.below(eps.len() as u64) as usize];
+                    let len = if big {
+                        1200 + rng.below(200) as usize
+                    } else {
+                        rng.below(1400) as usize
+                    };
+                    // a few hosts get most of the traffic, some go to ourselves (the loopback queue)
+                    let dst = match rng.below(10) {
+                        0 => my_ip,
+                        1..=6 => host(rng.below(hot)),
+                        _ => host(rng.below(300)),
+                    };
+                    let r = core.send_udp(ep, dst, 9, &vec![5u8; len], step as u32, now);
+                    if let Err(e) = r {
+                        assert_eq!(e, SendError::NoBuffers, "{ctx}");
+                    }
+                }
+            }
+            7 | 8 => {
+                // an answer from one of the hosts
+                let ip = host(rng.below(300));
+                let a = netwire::arp::Arp {
+                    op: netwire::arp::OP_REPLY,
+                    sha: [0x52, 0x55, ip[0], ip[1], ip[2], ip[3]],
+                    spa: ip,
+                    tha: me,
+                    tpa: my_ip,
+                };
+                let mut f = vec![0u8; 60];
+                netwire::eth::write_header(&mut f, me, a.sha, netwire::eth::ETHERTYPE_ARP).unwrap();
+                netwire::arp::write(&mut f[14..], &a).unwrap();
+                core.ingress(&f, now);
+            }
+            9 | 10 => {
+                let mut d = Trickle {
+                    room: rng.below(30) as usize,
+                    taken: 0,
+                };
+                core.egress(&mut d, now, 1000);
+            }
+            _ => {
+                // time passes: retries, give-ups and expiries
+                now += rng.below(if big { 5 } else { 1500 }) * MS;
+                core.poll(now);
+            }
+        }
+        if let Err(e) = core.check_frame_bytes() {
+            panic!("{ctx}: {e}");
+        }
+        assert!(core.frame_bytes() <= budget, "{ctx}: over the budget");
+        assert!(core.tx_queue_len() <= TX_QUEUE_MAX, "{ctx}");
+        assert!(core.arp_len() + core.resolving_len() <= NEIGH_MAX, "{ctx}");
+        if !big && rng.below(100) == 0 {
+            core.link(false);
+            core.link(true);
+            if let Err(e) = core.check_frame_bytes() {
+                panic!("{ctx}: after a link flap: {e}");
+            }
+            assert_eq!(core.pending_len(), 0, "{ctx}");
+        }
+    }
+    // everything drained or given up: nothing is counted that is not held
+    for t in 1..=5 {
+        let mut d = Trickle {
+            room: usize::MAX,
+            taken: 0,
+        };
+        core.egress(&mut d, now + t * SEC, 10_000);
+    }
+    core.check_frame_bytes().unwrap();
+    assert_eq!(
+        core.pending_len(),
+        0,
+        "seed {seed}: the resolutions gave up"
+    );
+    core.counters().arp_queue_dropped
+}
+
+#[test]
+fn the_frame_counts_say_what_the_queues_hold_over_300_random_runs() {
+    let mut trimmed = 0;
+    for seed in 1..=300 {
+        trimmed += frame_counts_seed(seed);
+    }
+    assert!(
+        trimmed > 0,
+        "no run met the byte bound of a neighbour's queue: that path is not covered"
+    );
 }

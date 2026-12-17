@@ -16,11 +16,80 @@ extern crate alloc;
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use svc::{AccountId, Accounts, Begin, ConnTable, CookieBegin, Limits};
+use svc::{AccountId, Accounts, Begin, ConnTable, CookieBegin, Limits, Room};
 
 /// How often (ticks) a held reply that the kernel refused for **quota or memory** (not for room) is tried again. No signal says that a job's quota or the
 /// system's memory has room again, so these are the only held replies on a timer; a reply held for room waits on the client's WRITABLE (OF3).
 pub const REFUSED_RETRY_TICKS: u64 = 10;
+
+/// Fallible admission against the real heap (QDEF2, D20, INVARIANTS SV1): can the heap grow by `bytes`? The caller asks for what its
+/// admission allocates (a record and the nodes a tree insert may split, `svc::split_bytes`), and a reply that may be large is built
+/// where it is, with `try_reserve` and a `NO_MEMORY` reply, so no slack is asked beyond it. The probe allocates `bytes` as blocks of
+/// at most a page and holds them all at once, then frees them: what the admission allocates is small blocks, cut from spans of single
+/// pages, and the heap shows that it can serve that many of them without a run of pages in one piece (D20: a contiguous probe was
+/// refused after a burst, with most of the heap's pages free in fragments). A null result is no.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeapRoom;
+
+/// The size of the blocks the probe holds at once.
+const PROBE_PIECE: usize = PAGE_BYTES;
+const PAGE_BYTES: usize = 4096;
+/// The most blocks held at once (the rest of a larger ask is one block).
+const PROBE_PIECES: usize = 32;
+
+impl Room for HeapRoom {
+    fn room(&mut self, bytes: usize) -> bool {
+        // (whole pages: a tail of a few hundred bytes would be a block of a class whose span may be several pages)
+        let pieces = bytes.div_ceil(PROBE_PIECE);
+        if pieces > PROBE_PIECES {
+            // a large ask: the held pieces, and the rest in one block
+            let rest = bytes - PROBE_PIECES * PROBE_PIECE;
+            return self.room_blocks(PROBE_PIECE, PROBE_PIECES) && self.room_blocks(rest, 1);
+        }
+        self.room_blocks(PROBE_PIECE, pieces)
+    }
+
+    fn room_blocks(&mut self, size: usize, count: usize) -> bool {
+        let Ok(layout) = alloc::alloc::Layout::from_size_align(size.max(1), 16) else {
+            return false;
+        };
+        // (more than a batch is probed in batches: each is held at once, and the batches one after another)
+        let mut left = count;
+        while left > 0 {
+            let n = left.min(PROBE_PIECES);
+            if !Self::hold_and_free(layout, n) {
+                return false;
+            }
+            left -= n;
+        }
+        true
+    }
+}
+
+impl HeapRoom {
+    /// `count` (at most [`PROBE_PIECES`]) blocks of `layout` held at once, then freed: did the heap give them all?
+    fn hold_and_free(layout: alloc::alloc::Layout, count: usize) -> bool {
+        use alloc::alloc::{alloc, dealloc};
+        let mut held = [core::ptr::null_mut::<u8>(); PROBE_PIECES];
+        let mut got = 0;
+        // SAFETY: the layout has a non-zero size; each block is freed with that layout, once, and none is read or written.
+        // (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing.)
+        unsafe {
+            while got < count {
+                let p = core::hint::black_box(alloc(layout));
+                if p.is_null() {
+                    break;
+                }
+                held[got] = p;
+                got += 1;
+            }
+            for &p in &held[..got] {
+                dealloc(p, layout);
+            }
+        }
+        got == count
+    }
+}
 
 /// What the loop calls on a server.
 pub trait Service {
@@ -66,6 +135,13 @@ struct Slot<C> {
     /// The kernel object id of `ch`, to spot a client that hands over both ends of one channel.
     koid: u64,
     state: C,
+    /// The request waits on a back end (`park`): the connection is not read. A flag in the slot, so that it costs no allocation.
+    parked: bool,
+    /// The held reply was refused for quota or memory (see `Core::refused_head`): the connection is in the list of those, linked through the
+    /// slots themselves (no allocation, and the retry walks only them).
+    refused: bool,
+    refused_prev: Option<u64>,
+    refused_next: Option<u64>,
 }
 
 /// How a read from a connection ended.
@@ -98,13 +174,15 @@ pub struct Core<C> {
     rx: Vec<u8>,
     max_handles: usize,
     hold_timeout: u64,
-    /// Connections that ended since the server last looked (see `drain_closed`).
+    /// Connections that ended since the server last looked (see `pop_closed`).
     closed: Vec<C>,
     /// Set by `exit_with`: the loop returns this once the current request is done.
     exit: Option<i32>,
     /// Connections whose held reply the kernel refused for quota or memory (`Sent`'s `Quota`/`NoMemory`/`Retry`): WRITABLE is up for them (it is about the
     /// client's queue only), so they are not bound for it; `retry_refused` tries them on a timer.
-    refused: BTreeSet<u64>,
+    refused_head: Option<u64>,
+    refused_tail: Option<u64>,
+    refused_len: usize,
     /// The tick at which `retry_refused` next tries them (set when the first one is refused, and after each try).
     next_retry: u64,
     /// The reply `run` keeps back to send with its next wait (`channel_reply_wait`, IPF1): the last one a request produced.
@@ -113,8 +191,19 @@ pub struct Core<C> {
     defer: bool,
     /// The port keys of the back-end channels (`watch_backend`).
     backends: BTreeSet<u64>,
-    /// Connections whose request waits on a back end (`park`): not watched, so not read.
-    parked: BTreeSet<u64>,
+    /// Connections whose held reply the server wants to hear of when it is delivered (`notify_unheld`), and those delivered since (`take_unheld`).
+    unheld: svc::DeliveryWatch,
+}
+
+/// What `Core::notify_unheld` found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unheld {
+    /// No reply is held for the connection: nothing will be said, what the server wanted to wait for is already so.
+    NotHeld,
+    /// It will be said, by `pop_unheld`, when the held reply is delivered.
+    Watching,
+    /// The heap has no room to promise it: the server decides (the stack starves the listener at once).
+    NoRoom,
 }
 
 /// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
@@ -137,6 +226,14 @@ enum Watch {
 }
 
 impl<C> Core<C> {
+    /// What one connection of state `C` keeps in the server's heap, as a share (a node of an ordered map is at least 5/11 full, and the nodes
+    /// above add a fifth: the whole node a lone entry may need, [`svc::conn_bytes`], over five and a fifth) and the room for its state when
+    /// it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
+    /// state's own cost.
+    pub const fn conn_share_bytes() -> usize {
+        svc::conn_bytes::<Slot<C>>() * 6 / 25 + core::mem::size_of::<C>()
+    }
+
     /// A runtime on `port`: `pool` is the server's total (the root account's limits), `max_msg` the largest
     /// request in bytes, `max_handles` the most handles one request may carry (a message with more is a
     /// protocol violation), `hold_timeout` how long (ticks) a reply may be held before its connection ends.
@@ -157,12 +254,14 @@ impl<C> Core<C> {
             hold_timeout,
             closed: Vec::new(),
             exit: None,
-            refused: BTreeSet::new(),
+            refused_head: None,
+            refused_tail: None,
+            refused_len: 0,
             next_retry: 0,
             pending: None,
             defer: false,
             backends: BTreeSet::new(),
-            parked: BTreeSet::new(),
+            unheld: svc::DeliveryWatch::new(),
         }
     }
 
@@ -187,19 +286,26 @@ impl<C> Core<C> {
     /// keep their order, a client has one request waiting at a time, and every other connection is served meanwhile. A client
     /// that leaves meanwhile is seen at the resume (or by the admission check of a full account).
     pub fn park(&mut self, key: u64) {
-        if self.conns.get(key).is_some() && self.parked.insert(key) {
-            sys::port_unbind(self.port, key);
+        if let Some(slot) = self.conns.get_mut(key) {
+            if !slot.parked {
+                slot.parked = true;
+                sys::port_unbind(self.port, key);
+            }
         }
     }
 
     pub fn is_parked(&self, key: u64) -> bool {
-        self.parked.contains(&key)
+        self.conns.get(key).is_some_and(|s| s.parked)
     }
 
     /// The parked request of `key` has been answered (call it after the `send`): read the connection again. Nothing if the
     /// connection has ended, or if the reply is held for room (its binding reads the connection again when it has gone).
     pub fn resume(&mut self, key: u64) {
-        if !self.parked.remove(&key) || self.conns.is_held(key) {
+        match self.conns.get_mut(key) {
+            Some(slot) if slot.parked => slot.parked = false,
+            _ => return,
+        }
+        if self.conns.is_held(key) {
             return;
         }
         let Some(ch) = self.conns.get(key).map(|s| s.ch) else {
@@ -215,7 +321,7 @@ impl<C> Core<C> {
     /// is [`dispatch`], or a server outside the loop that keeps its own `Core`.
     pub fn begin_request(&mut self, key: u64, k: &proto::retry::Key) -> Begin {
         self.conns
-            .begin_request(&mut self.accounts, key, k.id, k.fp, k.retry)
+            .begin_request(&mut self.accounts, &mut HeapRoom, key, k.id, k.fp, k.retry)
             .unwrap_or(Begin::InFlight)
     }
 
@@ -304,26 +410,52 @@ impl<C> Core<C> {
         &mut self.accounts
     }
 
+    /// Give back held bytes charged to `account` that no connection holds (a server's own record for the client: a queued read), and end
+    /// the account if nothing else keeps it (the client has gone while the record stood).
+    pub fn release_held(&mut self, account: AccountId, bytes: u32) {
+        self.accounts.release_held(account, bytes);
+        self.reap_account(account);
+    }
+
+    /// A child account of `parent` (see `Accounts::open`), admitted only if the heap can grow by it: `NoMemory` otherwise, and the
+    /// server lives on.
+    pub fn open_account(
+        &mut self,
+        parent: AccountId,
+        limits: Limits,
+    ) -> Result<AccountId, svc::Refuse> {
+        self.accounts.open(&mut HeapRoom, parent, limits)
+    }
+
     /// Would a new connection be admitted to `account` now? (A server that must not create or change
     /// anything for an open that will be refused asks first.) Before the answer is no, the connections whose
     /// clients have closed them are ended: a client that closes one and then opens another has room for it,
     /// whichever of the two the port reports first (its requests may be on a connection already waiting
     /// there). On a refusal only, and only the connections that count against the full account are asked.
     pub fn would_admit(&mut self, account: AccountId) -> bool {
+        self.admit(account).is_ok()
+    }
+
+    /// `would_admit`, with the reason for a refusal: `Quota` (an account on the chain is at its connection limit) or `NoMemory` (the
+    /// server's heap cannot grow by a connection, `HeapRoom`).
+    pub fn admit(&mut self, account: AccountId) -> Result<(), svc::Refuse> {
         if let Some(full) = self.accounts.full_for_conn(account) {
             self.reap_closed(full);
         }
-        self.accounts.would_admit_conn(account)
+        if !self.accounts.would_admit_conn(account) {
+            return Err(svc::Refuse::Quota);
+        }
+        if !svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len()) {
+            return Err(svc::Refuse::NoMemory);
+        }
+        Ok(())
     }
 
-    /// End the connections of `top` and the accounts below it whose peer is closed and that have nothing left to read.
+    /// End the connections of `top` and the accounts below it whose peer is closed and that have nothing left to read. Only that
+    /// subtree is walked (`ConnTable::keys_within`): the cost is the full account's own state, never every connection of the server.
     fn reap_closed(&mut self, top: AccountId) {
-        for key in self.conns.keys() {
-            let within = self
-                .conns
-                .account(key)
-                .is_some_and(|a| self.accounts.is_within(a, top));
-            let Some(slot) = self.conns.get(key).filter(|_| within) else {
+        for key in self.conns.keys_within(&self.accounts, top) {
+            let Some(slot) = self.conns.get(key) else {
                 continue;
             };
             let r = sys::object_signals(slot.ch);
@@ -337,6 +469,11 @@ impl<C> Core<C> {
     /// The port (a server may bind its own objects on it, with keys that have the top bit set).
     pub fn port(&self) -> u64 {
         self.port
+    }
+
+    /// The channel end connection `key` is served on (a server that parks a request and must see its client leave binds it for PEER_CLOSED itself).
+    pub fn channel_of(&self, key: u64) -> Option<u64> {
+        self.conns.get(key).map(|s| s.ch)
     }
 
     pub fn has_conn(&self, key: u64) -> bool {
@@ -365,8 +502,27 @@ impl<C> Core<C> {
     }
 
     /// Connections that ended since the last call, to release what they held (`Service::closed`).
-    pub fn drain_closed(&mut self) -> Vec<C> {
-        core::mem::take(&mut self.closed)
+    /// One at a time and in place, so that the vector keeps the capacity `try_add_conn` reserved: a close allocates nothing, ever.
+    pub fn pop_closed(&mut self) -> Option<C> {
+        let c = self.closed.pop();
+        if c.is_none() {
+            self.trim_closed();
+        }
+        c
+    }
+
+    /// Nothing outlives the clients (SV1): when the vector of ended states is empty and holds more than twice what the live connections can
+    /// need, it is replaced by one that holds what they need. The new one is asked for first and fallibly (a heap at its edge keeps the
+    /// old); the old one is freed, which allocates nothing, so a close still allocates nothing.
+    fn trim_closed(&mut self) {
+        let need = self.conns.len() + 1;
+        if !self.closed.is_empty() || self.closed.capacity() <= 2 * need + 8 {
+            return;
+        }
+        let mut fresh: Vec<C> = Vec::new();
+        if fresh.try_reserve_exact(need).is_ok() {
+            self.closed = fresh;
+        }
     }
 
     /// Bind a connection for what it is waiting for (see `Watch`). A reply held for room waits on the client's WRITABLE, which means room for a message of
@@ -386,6 +542,17 @@ impl<C> Core<C> {
     /// may read and write, both ends of one channel, the port cannot watch it, or the account is at its
     /// limit): nothing changes then, and the handle is still the caller's to close.
     pub fn add_conn(&mut self, ch: u64, account: AccountId, state: C) -> Option<u64> {
+        self.try_add_conn(ch, account, state).ok()
+    }
+
+    /// [`Core::add_conn`] saying why it refused: `Invalid` for a handle that cannot be served, `Quota` for an account at its limit
+    /// and `NoMemory` for a heap that cannot grow by what the connection costs (the reply for the last is `NO_MEMORY`).
+    pub fn try_add_conn(
+        &mut self,
+        ch: u64,
+        account: AccountId,
+        state: C,
+    ) -> Result<u64, svc::Refuse> {
         // Only a channel end we may read and write can be served: probe with a zero-sized read (an event
         // or a VMO answers WRONG_TYPE; a channel says SHOULD_WAIT, PEER_CLOSED or BUFFER_TOO_SMALL and
         // loses nothing).
@@ -394,35 +561,62 @@ impl<C> Core<C> {
             probe.status(),
             Some(Status::WrongType) | Some(Status::AccessDenied) | Some(Status::BadHandle)
         ) {
-            return None;
+            return Err(svc::Refuse::Invalid);
         }
         // Both ends of one channel must never be served at once: neither would ever see PEER_CLOSED, the
         // connections could not be reclaimed, and a reply sent on one end would be read back as a request
         // on the other (an endless exchange).
         let info = sys::koids(ch);
         if info.status != 0 || (info.a2 != 0 && self.own.contains(&(info.a2 as u64))) {
-            return None;
+            return Err(svc::Refuse::Invalid);
         }
         let koid = info.a1 as u64;
         // (ends the closed ones first if the account is full)
-        self.would_admit(account);
-        let key = self
-            .conns
-            .insert(&mut self.accounts, account, Slot { ch, koid, state })
-            .ok()?;
+        self.admit(account)?;
+        // (the room for the state of the connection when it ends, taken now: a close allocates nothing)
+        if !self.room_for_closed_state() {
+            return Err(svc::Refuse::NoMemory);
+        }
+        if self.closed.capacity() < self.closed.len() + self.conns.len() + 1 {
+            let target = (self.closed.len() + self.conns.len() + 1).max(2 * self.closed.capacity());
+            if self
+                .closed
+                .try_reserve_exact(target - self.closed.len())
+                .is_err()
+            {
+                return Err(svc::Refuse::NoMemory);
+            }
+        }
+        let key = self.conns.insert(
+            &mut self.accounts,
+            &mut HeapRoom,
+            account,
+            Slot {
+                ch,
+                koid,
+                state,
+                parked: false,
+                refused: false,
+                refused_prev: None,
+                refused_next: None,
+            },
+        )?;
         if sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key).status != 0
         {
             // (the state is dropped with the slot; the caller never got a key)
             self.conns.remove(&mut self.accounts, key);
-            return None;
+            return Err(svc::Refuse::Invalid);
         }
         self.own.insert(koid);
-        Some(key)
+        Ok(key)
     }
 
     /// End a connection: unwatch and close its channel, drop a held reply (and the handle it carried), and
-    /// queue its state for `drain_closed`.
+    /// queue its state for `pop_closed`.
     pub fn close_conn(&mut self, key: u64) {
+        if self.conns.take_watch(key) {
+            self.unheld.cancel();
+        }
         // (a reply sent before the close reaches the client before the end of the channel does)
         if self.keeps_reply_for(key) {
             self.flush();
@@ -432,13 +626,14 @@ impl<C> Core<C> {
                 sys::handle_close(handle);
             }
         }
-        self.refused.remove(&key);
-        self.parked.remove(&key);
+        self.refused_remove(key);
         let account = self.conns.account(key);
         if let Some(slot) = self.conns.remove(&mut self.accounts, key) {
             sys::port_unbind(self.port, key);
             sys::handle_close(slot.ch);
             self.own.remove(&slot.koid);
+            // (room for it was reserved when the connection was admitted: a close allocates nothing)
+            debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(slot.state);
             if let Some(a) = account {
                 self.reap_account(a);
@@ -448,7 +643,7 @@ impl<C> Core<C> {
 
     /// Close an account that has no connections and no sub-accounts left, and its parents that become
     /// idle too (an account is only "the connections descended from one root"; with none left it is gone).
-    fn reap_account(&mut self, mut a: AccountId) {
+    pub fn reap_account(&mut self, mut a: AccountId) {
         while a != svc::ROOT {
             let parent = self.accounts.parent(a);
             if self.accounts.close(a).is_err() {
@@ -478,6 +673,25 @@ impl<C> Core<C> {
     /// anything else the runtime writes, whichever comes first; the answer here is then `Sent`, and a write that fails later is handled as this one
     /// would have been (held, or the connection ended).
     pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+        self.send_vec(key, bytes, handle)
+    }
+
+    /// [`Core::send`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
+    /// the connection ends (a reply of this size cannot be made smaller), the handle is closed, and the server lives.
+    pub fn send_copy(&mut self, key: u64, bytes: &[u8], handle: Option<u64>) -> Sent {
+        match try_copy(bytes) {
+            Some(v) => self.send_vec(key, v, handle),
+            None => {
+                if let Some(h) = handle {
+                    sys::handle_close(h);
+                }
+                self.close_conn(key);
+                Sent::Closed
+            }
+        }
+    }
+
+    fn send_vec(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
@@ -541,10 +755,14 @@ impl<C> Core<C> {
             | Some(Status::Retry)
             | Some(Status::NoMemory)
             | Some(Status::Quota) => {
-                match self
-                    .conns
-                    .hold(&mut self.accounts, key, bytes, handle, sys::clock_get())
-                {
+                match self.conns.hold(
+                    &mut self.accounts,
+                    &mut HeapRoom,
+                    key,
+                    bytes,
+                    handle,
+                    sys::clock_get(),
+                ) {
                     Ok(()) => {
                         self.watch_held(key, ch, status);
                         Sent::Held
@@ -564,6 +782,71 @@ impl<C> Core<C> {
                 Sent::Closed
             }
         }
+    }
+
+    /// Ask to hear when the reply held for `key` has been delivered (`pop_unheld`). The ask is a flag in the connection and the room for its
+    /// answer is reserved here, so that the delivery, which may come when the heap is refusing, allocates nothing.
+    pub fn notify_unheld(&mut self, key: u64) -> Unheld {
+        if !self.conns.is_held(key) {
+            return Unheld::NotHeld;
+        }
+        if self.conns.watching(key) {
+            // (already asked: the earlier ask answers both)
+            return Unheld::Watching;
+        }
+        // (a listener kept the room for its answer when it was made, `reserve_delivery_slot`: a connection that did not has none)
+        if !self.unheld.ask() {
+            return Unheld::NoRoom;
+        }
+        if !self.conns.watch_unheld(key) {
+            self.unheld.cancel();
+        }
+        Unheld::Watching
+    }
+
+    /// Keep the room, before a listener is made, for the answers of its asks to hear a held refusal delivered (`notify_unheld`). `false`: the
+    /// heap has none, and the listener is refused NO_MEMORY. With it an ask never lacks room for its answer.
+    pub fn reserve_delivery_slot(&mut self) -> bool {
+        self.unheld.reserve_slot()
+    }
+
+    /// A listener that reserved is gone.
+    pub fn release_delivery_slot(&mut self) {
+        self.unheld.release_slot();
+    }
+
+    /// Is a reply held for `key` (for a client with no room)?
+    pub fn is_held(&self, key: u64) -> bool {
+        self.conns.is_held(key)
+    }
+
+    /// Has a held reply that was asked about been delivered, and not yet taken (`take_unheld`)? Work for the next pass.
+    pub fn has_unheld(&self) -> bool {
+        self.unheld.has_done()
+    }
+
+    /// Is there room in the heap for what admitting one more connection allocates (what `try_add_conn` asks)?
+    pub fn room_for_conn(&self) -> bool {
+        self.room_for_closed_state() && svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len())
+    }
+
+    /// Is there room for the vector of ended connections' states to hold one more (it grows by doubling, and the room is asked before it does)?
+    /// What `try_add_conn` asks first, so that the probe of `room_for_conn` and the admission cannot differ.
+    fn room_for_closed_state(&self) -> bool {
+        let want = self.closed.len() + self.conns.len() + 1;
+        if self.closed.capacity() >= want {
+            return true;
+        }
+        let target = want.max(2 * self.closed.capacity());
+        target
+            .checked_mul(core::mem::size_of::<C>())
+            .is_some_and(|bytes| HeapRoom.room(bytes))
+    }
+
+    /// A connection whose held reply was delivered and that asked (`notify_unheld`), one at a time; one that ended is not among them. When
+    /// none is left and none is watched, the room reserved for them goes back.
+    pub fn pop_unheld(&mut self) -> Option<u64> {
+        self.unheld.pop()
     }
 
     /// A reply to `key` is kept back.
@@ -643,13 +926,13 @@ impl<C> Core<C> {
     /// Bind a connection whose reply the kernel just refused with `why`: for room, wait on WRITABLE; for quota or memory (WRITABLE is up for those), the timer.
     fn watch_held(&mut self, key: u64, ch: u64, why: Option<Status>) {
         if why == Some(Status::ShouldWait) && self.bind(key, ch, Watch::Room) {
-            self.refused.remove(&key);
+            self.refused_remove(key);
         } else {
             // (quota or memory, or the port could not take the binding: the timer, and the hold timeout ends it if the client never reads)
-            if self.refused.is_empty() {
+            if self.refused_head.is_none() {
                 self.next_retry = sys::clock_get().saturating_add(REFUSED_RETRY_TICKS);
             }
-            self.refused.insert(key);
+            self.refused_add(key);
             self.bind(key, ch, Watch::Leaving);
         }
     }
@@ -669,7 +952,11 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => {
-                self.refused.remove(&key);
+                self.refused_remove(key);
+                if self.conns.take_watch(key) {
+                    // (room was reserved when the ask was made: this allocates nothing)
+                    self.unheld.delivered(key);
+                }
                 if !self.bind(key, ch, Watch::Requests) {
                     // (a connection the port cannot watch cannot be served)
                     self.close_conn(key);
@@ -682,7 +969,11 @@ impl<C> Core<C> {
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still no room (or quota): keep it, with its first `since`
-                if self.conns.rehold(&mut self.accounts, key, h).is_err() {
+                if self
+                    .conns
+                    .rehold(&mut self.accounts, &mut HeapRoom, key, h)
+                    .is_err()
+                {
                     self.close_conn(key);
                 } else {
                     self.watch_held(key, ch, r.status());
@@ -708,13 +999,79 @@ impl<C> Core<C> {
     /// Try again every reply the kernel refused for quota or memory (the timer: no signal says that those have room).
     pub fn retry_refused(&mut self) {
         let now = sys::clock_get();
-        if self.refused.is_empty() || now < self.next_retry {
+        if self.refused_head.is_none() || now < self.next_retry {
             return;
         }
         self.next_retry = now.saturating_add(REFUSED_RETRY_TICKS);
-        for k in self.refused.iter().copied().collect::<Vec<_>>() {
+        // (the list is walked in place, and at most as many steps as it had: a retry that ends a connection may take others with it, then the
+        // walk goes on from the head, and a reply that is still refused stays where it is)
+        let mut budget = self.refused_len;
+        let mut cur = self.refused_head;
+        while let Some(k) = cur {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let next = self.conns.get(k).and_then(|s| s.refused_next);
             self.retry_held(k);
+            cur = match next {
+                Some(n) if self.conns.get(n).is_some_and(|s| s.refused) => Some(n),
+                // (cannot happen: a retry changes only its own connection; start again from the oldest if it ever does)
+                Some(_) => self.refused_head,
+                None => None,
+            };
         }
+    }
+
+    /// Put a connection in the list of refused replies, at the tail (the oldest refusal is retried first; nothing if it is there already).
+    /// No allocation.
+    fn refused_add(&mut self, key: u64) {
+        let tail = self.refused_tail;
+        match self.conns.get_mut(key) {
+            Some(slot) if !slot.refused => {
+                slot.refused = true;
+                slot.refused_prev = tail;
+                slot.refused_next = None;
+            }
+            _ => return,
+        }
+        match tail {
+            Some(t) => {
+                if let Some(s) = self.conns.get_mut(t) {
+                    s.refused_next = Some(key);
+                }
+            }
+            None => self.refused_head = Some(key),
+        }
+        self.refused_tail = Some(key);
+        self.refused_len += 1;
+    }
+
+    fn refused_remove(&mut self, key: u64) {
+        let (prev, next) = match self.conns.get_mut(key) {
+            Some(slot) if slot.refused => {
+                slot.refused = false;
+                (slot.refused_prev.take(), slot.refused_next.take())
+            }
+            _ => return,
+        };
+        match prev {
+            Some(p) => {
+                if let Some(s) = self.conns.get_mut(p) {
+                    s.refused_next = next;
+                }
+            }
+            None => self.refused_head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(s) = self.conns.get_mut(n) {
+                    s.refused_prev = prev;
+                }
+            }
+            None => self.refused_tail = prev,
+        }
+        self.refused_len -= 1;
     }
 
     /// End the connections whose reply has been held longer than the timeout (the client never reads).
@@ -734,7 +1091,7 @@ impl<C> Core<C> {
     /// (A reply held for room has no timer but its timeout: it waits on WRITABLE.)
     pub fn next_hold_deadline(&self) -> Option<u64> {
         let expiry = self.conns.next_expiry(self.hold_timeout);
-        let retry = if self.refused.is_empty() {
+        let retry = if self.refused_head.is_none() {
             None
         } else {
             Some(self.next_retry)
@@ -788,8 +1145,17 @@ impl<C> Core<C> {
             }
         }
         let (nb, nh) = (r.a1, r.a2);
-        let handles: Vec<u64> = hs[..nh].to_vec();
+        // (built without an abort: a heap that cannot hold the message or its handles ends this connection, and the server lives)
+        let mut handles: Vec<u64> = Vec::new();
         let mut msg = Vec::new();
+        if handles.try_reserve_exact(nh).is_err() {
+            for &h in &hs[..nh] {
+                sys::handle_close(h);
+            }
+            self.close_conn(key);
+            return Read::Ended;
+        }
+        handles.extend_from_slice(&hs[..nh]);
         if msg.try_reserve_exact(nb).is_err() {
             for &h in &handles {
                 sys::handle_close(h);
@@ -844,7 +1210,7 @@ pub fn dispatch<S: Service>(service: &mut S, key: u64, mut msg: Vec<u8>, handles
         }
         // the account has no room for the entry, or the first outcome could not be kept: nothing was done for this request, so the
         // connection ends (the client sees it end and knows) rather than answer wrongly or act twice
-        Begin::Quota | Begin::Lost => {
+        Begin::Quota | Begin::NoMemory | Begin::Lost => {
             for &h in handles {
                 sys::handle_close(h);
             }
@@ -890,7 +1256,7 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
         service.tick();
         service.core().retry_refused();
         service.core().expire_held();
-        for c in service.core().drain_closed() {
+        while let Some(c) = service.core().pop_closed() {
             // (`closed` may wait: for a driver's process to end, say)
             service.core().flush();
             service.closed(c);

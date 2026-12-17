@@ -7,7 +7,9 @@
 extern crate alloc;
 
 pub mod conn;
+pub mod footprint;
 pub mod reasm;
+pub mod room;
 pub mod rto;
 pub mod sendbuf;
 pub mod seq;

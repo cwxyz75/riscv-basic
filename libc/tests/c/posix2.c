@@ -267,8 +267,8 @@ int posix2_test(void) {
         CHECK(munmap(m + 2 * 4096, 2 * 4096) == 0, "unmapping a hole is not an error");
         CHECK(mprotect(m, len, PROT_READ) == -1 && errno == ENOMEM, "a protect over the hole is ENOMEM");
         CHECK(munmap(m, 2 * 4096) == 0 && munmap(m + 4 * 4096, 4 * 4096) == 0, "the rest goes");
-        unsigned char *f = mmap((void *)0x600000000UL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        CHECK(f == (unsigned char *)0x600000000UL, "MAP_FIXED maps where it is told");
+        unsigned char *f = mmap((void *)0x3800000000UL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        CHECK(f == (unsigned char *)0x3800000000UL, "MAP_FIXED maps where it is told");
         f[0] = 7;
         unsigned char *g = mmap(f, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         CHECK(g == f && g[0] == 0, "and replaces what was there");
@@ -313,60 +313,6 @@ int posix2_test(void) {
         if (parts) many[129 * 4096] = 3;
         CHECK(parts && many[129 * 4096] == 3 && munmap(many, 130 * 4096) == 0, "a MAP_FIXED over 65 mappings is made in parts, all of it new");
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
-    }
-    {
-        /* OD188: a program's job at one of its limits (here the objects, the regions or the kernel bytes: every anonymous mapping is a VMO,
-           a region and, since T294, the kernel bytes of the VMO's record) is QUOTA to the kernel and ENOMEM to C, the same errno as a machine
-           that has no memory to give (NO_MEMORY); the program is refused, not ended, and has the room back when it gives the mappings up. */
-        enum { MANY = 4000 };
-        static void *maps[MANY];
-        int made = 0;
-        errno = 0;
-        for (; made < MANY; made++) {
-            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) break;
-            maps[made] = p;
-        }
-        CHECK(made > 0 && made < MANY && errno == ENOMEM, "a mapping refused at the job's limit is ENOMEM");
-        for (int i = 0; i < made; i++) munmap(maps[i], 4096);
-        void *again = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        CHECK(again != MAP_FAILED, "and the job has its room back once they are unmapped");
-        if (again != MAP_FAILED) munmap(again, 4096);
-    }
-    {
-        /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
-           has memory) and not ENOSPC (a volume has no room). */
-        static char chunk[64 * 1024];
-        memset(chunk, 'q', sizeof chunk);
-        /* Four files of 1.5 MiB (24 writes each: under the 4 MiB a file may hold) so the quota is reached in the middle of the third, not at the
-           end of a file: what stops the writer is the account's 4 MiB, and nothing about a file's own maximum. */
-        int fd[4];
-        char name[4][16];
-        long total = 0;
-        int err = 0, opened = 0;
-        for (int f = 0; f < 4; f++) {
-            snprintf(name[f], sizeof name[f], "/tmp/quota-%d", f);
-            fd[f] = open(name[f], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd[f] >= 0) opened++;
-        }
-        for (int f = 0; f < 4 && !err; f++) {
-            for (int i = 0; i < 24 && !err; i++) {
-                ssize_t n = write(fd[f], chunk, sizeof chunk);
-                if (n < 0) err = errno;
-                else total += n;
-            }
-        }
-        CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
-        int gone = 1;
-        for (int f = 0; f < 4; f++) {
-            close(fd[f]);
-            if (unlink(name[f]) != 0) gone = 0;
-        }
-        CHECK(gone, "the files go");
-        int fc = open("/tmp/quota-c", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        CHECK(fc >= 0 && write(fc, chunk, sizeof chunk) == (ssize_t)sizeof chunk, "and the bytes are the account's again");
-        close(fc);
-        unlink("/tmp/quota-c");
     }
     printf("posix2: %d failures\n", failures);
     return failures;
@@ -459,6 +405,41 @@ int names_test(void) {
     return names_child_result;
 }
 
+/* OD188, QDEF1: a program's job at its page limit (or the kernel bytes derived from it, OD213 (8)) is QUOTA to the kernel and ENOMEM to C, the same errno as a machine with no memory to give; the program
+ * is refused, not ended, and has the room back when it gives the mappings up. A program has no limit of its own, so this runs where a job has one: the suite
+ * starts `ctest mapfull` in a job of its footprint and 2 MiB (`a_c_programs_mmap_is_enomem_at_its_jobs_limit`). The return value says which check failed
+ * (0: none). */
+int mapfull_test(void) {
+    enum { MANY = 4000 };
+    static void *maps[MANY];
+    int made = 0;
+    errno = 0;
+    for (; made < MANY; made++) {
+        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        maps[made] = p;
+    }
+    if (made == 0) return 1;
+    if (made == MANY) return 2; /* never refused: the job's limit did not apply */
+    if (errno != ENOMEM) return 3;
+    for (int i = 0; i < made; i++)
+        if (munmap(maps[i], 4096) != 0) return 5;
+    /* the room is all back: the same mappings again, at the same addresses. (Not "as many again at addresses of the kernel's choosing": the kernel places a mapping at
+     * random, and what a mapping costs in kernel bytes depends on where it falls (a mapping in a 2 MiB span that has a page table costs a region's record, one in a new
+     * span costs a table frame as well), so the count of single pages that fit under the limit differs from one round to the next by a table or two: measured at four
+     * harts, 28 and then 27, with no drain pending (`DRAINS_QUEUED` equal to `DRAINS_DONE`) at every refusal.) The same addresses cost the same. */
+    for (int i = 0; i < made; i++) {
+        void *p = mmap(maps[i], 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (p == MAP_FAILED || p != maps[i]) return 6;
+    }
+    for (int i = 0; i < made; i++) munmap(maps[i], 4096);
+    /* and a mapping still works where there was room (the first round's refused address, anywhere: nothing is left half done) */
+    void *last = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (last == MAP_FAILED) return 4;
+    munmap(last, 4096);
+    return 0;
+}
+
 /* T297 (OD192, OD188): a program whose job has no pages left is told so by `malloc`, which returns NULL with ENOMEM, and is never ended by a
  * fault on a page that the job could not pay for: the heap's memory is charged when it is made (an arena is a VMO, charged whole), so a block
  * that `malloc` returned is there, end to end. Run by the suite in a job of a few megabytes (`ctest memlimit`); the return value says which
@@ -490,4 +471,45 @@ int memlimit_test(void) {
     if (!again) return 7;     /* the memory is the heap's again */
     free(again);
     return 0;
+}
+
+/* QDEF2 (OD409): a program's account has no file-bytes limit of its own; a session's quota gives one. `ctest edquot` writes past the limit of
+   the account it was started in (the suite gives it 4 MiB: `ctest_hits_edquot_at_its_accounts_file_bytes`), which is a test of the file
+   server's accounting and not of the shell's table of programs (the table is gone). The lines are the ones the `posix2` step used to print. */
+int edquot_test(void) {
+    /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
+       has memory) and not ENOSPC (a volume has no room). */
+    static char chunk[64 * 1024];
+    memset(chunk, 'q', sizeof chunk);
+    /* Four files of 1.5 MiB (24 writes each: under the 4 MiB a file may hold) so the quota is reached in the middle of the third, not at the
+       end of a file: what stops the writer is the account's 4 MiB, and nothing about a file's own maximum. */
+    int fd[4];
+    char name[4][16];
+    long total = 0;
+    int err = 0, opened = 0;
+    for (int f = 0; f < 4; f++) {
+        snprintf(name[f], sizeof name[f], "/tmp/quota-%d", f);
+        fd[f] = open(name[f], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd[f] >= 0) opened++;
+    }
+    for (int f = 0; f < 4 && !err; f++) {
+        for (int i = 0; i < 24 && !err; i++) {
+            ssize_t n = write(fd[f], chunk, sizeof chunk);
+            if (n < 0) err = errno;
+            else total += n;
+        }
+    }
+    CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
+    int gone = 1;
+    for (int f = 0; f < 4; f++) {
+        close(fd[f]);
+        if (unlink(name[f]) != 0) gone = 0;
+    }
+    CHECK(gone, "the files go");
+    int fc = open("/tmp/quota-c", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fc >= 0 && write(fc, chunk, sizeof chunk) == (ssize_t)sizeof chunk, "and the bytes are the account's again");
+    close(fc);
+    unlink("/tmp/quota-c");
+    printf("edquot: %d failures\n", failures);
+    return failures;
 }

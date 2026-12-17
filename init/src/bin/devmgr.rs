@@ -775,13 +775,7 @@ fn print_teardown_failed(bdf: Bdf, what: &str) {
 }
 
 /// The service's total pool (OD84): a supervisor and a few more.
-const POOL: svc::Limits = svc::Limits {
-    conns: 16,
-    held_bytes: 64 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    file_bytes: u32::MAX,
-};
+const POOL: svc::Limits = svc::Limits::NONE;
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 
@@ -803,7 +797,7 @@ impl DevMgr {
     fn reply(&mut self, key: u64, txid: u32, status: Status, handle: Option<u64>) {
         let _ = self
             .core
-            .send(key, devmgr::encode_reply(txid, status), handle);
+            .send_copy(key, &devmgr::reply_bytes(txid, status), handle);
     }
 }
 
@@ -850,8 +844,8 @@ impl Service for DevMgr {
                 return self.reply(key, txid, Status::BadRequest, None);
             }
             let account = self.core.account_of(key).unwrap_or(svc::ROOT);
-            return match self.core.add_conn(hs[0], account, 0) {
-                Some(k) => {
+            return match self.core.try_add_conn(hs[0], account, 0) {
+                Ok(k) => {
                     if let Some(c) = self.core.conn_mut(k) {
                         *c = k;
                     }
@@ -860,11 +854,16 @@ impl Service for DevMgr {
                     }
                     self.reply(key, txid, Status::Ok, None)
                 }
-                None => {
+                Err(e) => {
                     for &h in hs {
                         sys::handle_close(h);
                     }
-                    self.reply(key, txid, Status::Quota, None)
+                    let st = match e {
+                        svc::Refuse::NoMemory => Status::NoMemory,
+                        svc::Refuse::Quota => Status::Quota,
+                        _ => Status::BadRequest,
+                    };
+                    self.reply(key, txid, st, None)
                 }
             };
         }
@@ -1371,7 +1370,7 @@ impl DevMgr {
                 roles,
                 ..Startup::default()
             }
-            .encode()
+            .encode_inline()
             .ok()
         });
         let (Some(bytes), Some(image)) = (bytes, self.image) else {

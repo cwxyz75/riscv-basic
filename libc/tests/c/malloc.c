@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 enum { THREADS = 8, WAVES = 2, ROUNDS = 800, SLOTS = 24 };
 
@@ -194,12 +195,61 @@ static int edges(void) {
     return 0;
 }
 
+#ifndef STANDALONE
+/* T376: a mapping of the program's own inside the heap's chunk range (a MAP_FIXED of 1 GiB, 4096 slots, a few chunks past the first block) is
+ * no reason for `malloc` to fail: 100,000 small blocks are all served, some from beyond the mapping, and are all distinct. The number
+ * is the first check that failed, 0 if none. It runs first, while the heap holds a chunk or two, so that the mapping (a MAP_FIXED
+ * replaces what is there) lands on nothing of the heap's. */
+static int foreign(void) {
+    enum { COUNT = 100000, CHUNKS_AHEAD = 4 << 20 };
+    const size_t len = (size_t)1 << 30;
+    unsigned char *first = CALL(malloc(100));
+    if (!first) return 1;
+    uintptr_t at = ((uintptr_t)first & ~(uintptr_t)4095) + CHUNKS_AHEAD;
+    void *m = mmap((void *)at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (m != (void *)at) return 2;
+    unsigned char **blocks = calloc(COUNT, sizeof(void *));
+    if (!blocks) return 3;
+    int bad = 0;
+    unsigned long beyond = 0, in_range = 0;
+    for (int i = 0; i < COUNT && !bad; i++) {
+        unsigned char *p = CALL(malloc(128));
+        if (!p) {
+            bad = 4;
+            blocks[i] = NULL;
+            break;
+        }
+        p[0] = (unsigned char)i;
+        p[127] = (unsigned char)(i >> 8);
+        if ((uintptr_t)p >= at + len) beyond++;
+        /* a block in the chunk range just past the mapping: the machine named where the mapping ends, and the heap went on there */
+        if ((uintptr_t)p >= at + len && (uintptr_t)p < at + len + ((uintptr_t)1 << 30)) in_range++;
+        if ((uintptr_t)p + 128 > at && (uintptr_t)p < at + len) bad = 5; /* inside the program's own mapping */
+        blocks[i] = p;
+    }
+    for (int i = 0; i < COUNT && blocks[i]; i++) {
+        if (blocks[i][0] != (unsigned char)i || blocks[i][127] != (unsigned char)(i >> 8)) bad = bad ? bad : 6;
+        free(blocks[i]);
+    }
+    free(blocks);
+    free(first);
+    munmap(m, len);
+    return bad ? bad : !beyond ? 7 : !in_range ? 8 : 0;
+}
+#endif
+
 #ifdef STANDALONE
 int main(void) {
 #else
 int malloc_test(void) {
 #endif
     struct tally all = {0};
+#ifndef STANDALONE
+    int f = foreign();
+    if (f) printf("foreign mapping in the heap's range: check %d failed\n", f);
+#else
+    int f = 0;
+#endif
     for (int i = 0; i < THREADS; i++) {
         pthread_mutex_init(&boxes[i].m, NULL);
         boxes[i].items = malloc(ROUNDS * sizeof(struct block));
@@ -236,7 +286,7 @@ int malloc_test(void) {
     printf("corrupt %lu, misaligned %lu, refused %lu\n", all.corrupt, all.misaligned, all.refused);
     int e = edges();
     printf("edges: %d\n", e);
-    int failures = e != 0 || all.corrupt || all.misaligned || all.refused || all.blocks != all.freed;
+    int failures = f != 0 || e != 0 || all.corrupt || all.misaligned || all.refused || all.blocks != all.freed;
     printf("malloc: %d failures\n", failures);
     return failures;
 }

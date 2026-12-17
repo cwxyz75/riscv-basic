@@ -277,14 +277,8 @@ impl Service for Rngd {
                 }
                 return;
             }
-            let limits = Limits {
-                conns: 4,
-                held_bytes: 16 * 1024,
-                inflight: 4,
-                stream_bytes: 0,
-                file_bytes: u32::MAX,
-            };
-            let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+            let limits = Limits::NONE;
+            let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
                 sys::handle_close(hs[0]);
                 return;
             };
@@ -300,9 +294,17 @@ impl Service for Rngd {
         let (txid, n) = match pr::decode_request(msg) {
             Ok(x) => x,
             Err(Some(t)) => {
-                let _ =
-                    self.core
-                        .send(key, pr::encode_reply(t, pr::status::BAD_REQUEST, &[]), None);
+                match pr::try_encode_reply(
+                    t,
+                    pr::status::BAD_REQUEST,
+                    &[],
+                    &mut proto::reserve_exact,
+                ) {
+                    Some(b) => {
+                        let _ = self.core.send(key, b, None);
+                    }
+                    None => self.core.close_conn(key),
+                }
                 return;
             }
             Err(None) => return self.core.violation(key),
@@ -312,15 +314,27 @@ impl Service for Rngd {
         }
         // not yet seeded: try the device again (it may have been slow at boot)
         while !self.drbg.is_seeded() && self.pull() {}
-        let mut out: Vec<u8> = alloc::vec![0u8; n];
-        let reply = if self.drbg.fill(&mut out) {
-            self.served += n as u64;
-            pr::encode_reply(txid, pr::status::OK, &out)
+        // (the buffer and the reply are built without an abort: a refusal is NO_MEMORY, or the end of this connection if not even that fits)
+        let mut out: Vec<u8> = Vec::new();
+        let reply = if out.try_reserve_exact(n).is_err() {
+            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[], &mut proto::reserve_exact)
         } else {
-            pr::encode_reply(txid, pr::status::NOT_SEEDED, &[])
+            out.resize(n, 0);
+            let r = if self.drbg.fill(&mut out) {
+                self.served += n as u64;
+                pr::try_encode_reply(txid, pr::status::OK, &out, &mut proto::reserve_exact)
+            } else {
+                pr::try_encode_reply(txid, pr::status::NOT_SEEDED, &[], &mut proto::reserve_exact)
+            };
+            out.fill(0);
+            r
         };
-        out.fill(0);
-        let _ = self.core.send(key, reply, None);
+        match reply {
+            Some(b) => {
+                let _ = self.core.send(key, b, None);
+            }
+            None => self.core.close_conn(key),
+        }
     }
 
     fn closed(&mut self, _conn: Conn) {}
@@ -345,13 +359,7 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 5;
     }
-    let pool = Limits {
-        conns: 64,
-        held_bytes: 64 * 1024,
-        inflight: 64,
-        stream_bytes: 0,
-        file_bytes: u32::MAX,
-    };
+    let pool = Limits::NONE;
     let mut d = Rngd {
         core: Core::new(
             p.a1 as u64,

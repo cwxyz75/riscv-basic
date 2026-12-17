@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 /// The longest name (RFC 1035: 255 bytes on the wire, 253 as text).
@@ -187,6 +188,8 @@ pub fn parse_response(msg: &[u8], id: u16, name: &[u8]) -> Result<Option<Reply>,
             _ if truncated => break,
             _ => return Err(Error::Malformed),
         };
+        // (RFC 2181 8: a TTL with the top bit set is taken as zero)
+        let rttl = if rttl >> 31 == 1 { 0 } else { rttl };
         let rdata_at = p + 10;
         let Some(rdata) = msg.get(rdata_at..rdata_at + rdlen) else {
             if truncated {
@@ -227,12 +230,19 @@ pub fn parse_response(msg: &[u8], id: u16, name: &[u8]) -> Result<Option<Reply>,
 
 // ---------------------------------------------------------------------------------------------------- cache
 
-pub const CACHE_ENTRIES: usize = 16;
-pub const MAX_TTL_SECS: u32 = 300;
+/// The most names the cache holds (systemd-resolved's `CACHE_MAX`: 4096; a cap the ticket keeps, NLIM4).
+pub const CACHE_ENTRIES: usize = 4096;
+/// The longest an answer is kept, whatever its TTL says (systemd-resolved's cache maximum, 2 hours).
+pub const MAX_TTL_SECS: u32 = 7200;
 
+/// The cache: the answers by name (lower-cased, no final dot), and the same names ordered by when they expire. A lookup costs `O(log n)`;
+/// expired entries leave from the front of the order when the cache is looked at, so expiry costs only the expired. A full cache gives up
+/// the entry that expires soonest.
 #[derive(Default)]
 pub struct Cache {
-    entries: Vec<(Vec<u8>, Vec<[u8; 4]>, u64)>, // (name, addresses, expires at ms)
+    by_name: BTreeMap<Vec<u8>, (Vec<[u8; 4]>, u64)>, // name -> (addresses, expires at ms)
+    expiry: BTreeSet<(u64, Vec<u8>)>,
+    visits: u64,
 }
 
 impl Cache {
@@ -240,13 +250,45 @@ impl Cache {
         Cache::default()
     }
 
+    /// The names held (expired ones not yet looked past included).
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    /// The entries examined so far, expired ones popped and names looked up (a test's step count).
+    pub fn visits(&self) -> u64 {
+        self.visits
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        while let Some((t, _)) = self.expiry.first() {
+            if *t > now_ms {
+                break;
+            }
+            if let Some((_, name)) = self.expiry.pop_first() {
+                self.by_name.remove(&name);
+                self.visits += 1;
+            }
+        }
+    }
+
     pub fn get(&mut self, name: &[u8], now_ms: u64) -> Option<Vec<[u8; 4]>> {
-        self.entries.retain(|e| e.2 > now_ms);
+        self.expire(now_ms);
         let n = name.strip_suffix(b".").unwrap_or(name);
-        self.entries
-            .iter()
-            .find(|e| e.0.eq_ignore_ascii_case(n))
-            .map(|e| e.1.clone())
+        if n.len() > MAX_NAME {
+            return None; // (no such name is ever held)
+        }
+        // (the name lower-cased on the stack: a lookup allocates nothing for its key)
+        let mut key = [0u8; MAX_NAME];
+        let key = &mut key[..n.len()];
+        key.copy_from_slice(n);
+        key.make_ascii_lowercase();
+        self.visits += 1;
+        self.by_name.get(&*key).map(|e| e.0.clone())
     }
 
     pub fn put(&mut self, name: &[u8], addrs: &[[u8; 4]], ttl_secs: u32, now_ms: u64) {
@@ -254,12 +296,20 @@ impl Cache {
             return;
         }
         let n = name.strip_suffix(b".").unwrap_or(name).to_ascii_lowercase();
-        self.entries.retain(|e| e.0 != n && e.2 > now_ms);
-        if self.entries.len() >= CACHE_ENTRIES {
-            self.entries.remove(0);
+        self.expire(now_ms);
+        if let Some((_, old)) = self.by_name.remove(&n) {
+            self.visits += 1;
+            self.expiry.remove(&(old, n.clone()));
         }
-        let life = u64::from(ttl_secs.min(MAX_TTL_SECS)) * 1000;
-        self.entries.push((n, addrs.to_vec(), now_ms + life));
+        if self.by_name.len() >= CACHE_ENTRIES {
+            if let Some((_, soonest)) = self.expiry.pop_first() {
+                self.by_name.remove(&soonest);
+                self.visits += 1;
+            }
+        }
+        let until = now_ms + u64::from(ttl_secs.min(MAX_TTL_SECS)) * 1000;
+        self.expiry.insert((until, n.clone()));
+        self.by_name.insert(n, (addrs.to_vec(), until));
     }
 }
 
@@ -272,8 +322,9 @@ pub enum Step {
     Send(Vec<u8>),
     /// Nothing to do until the deadline.
     Wait,
-    /// The lookup is over.
-    Done(Result<Vec<[u8; 4]>, Failure>),
+    /// The lookup is over: the addresses and their TTL in seconds (the smallest of the address records and the CNAME records that led to
+    /// them), or why not.
+    Done(Result<(Vec<[u8; 4]>, u32), Failure>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -360,7 +411,7 @@ impl Query {
             match parse_response(msg, self.id(n), &self.name) {
                 Ok(Some(r)) => {
                     let out = match r {
-                        Reply::Addresses { addrs, .. } => Ok(addrs),
+                        Reply::Addresses { addrs, ttl } => Ok((addrs, ttl)),
                         Reply::NoSuchName => Err(Failure::NoSuchName),
                         Reply::NoData => Err(Failure::NoData),
                         Reply::Truncated => Err(Failure::Truncated),

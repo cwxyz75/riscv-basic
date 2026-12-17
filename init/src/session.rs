@@ -80,24 +80,24 @@ pub struct Stack {
     pub term: Option<u64>,
 }
 
-/// What the shell's own account on memfsd may use (OD191): see where it is made. The shell holds a handful of connections and
-/// transiently a few more (the image it reads to start a program, a directory it makes). No file-bytes limit of its own (OD197): its
-/// sibling, the programs' account, is limited to 6 MiB so the shell always has the rest of the pool.
+/// What the shell's own account on memfsd may use (OD191): see where it is made. No count of connections or requests (QDEF2, OD409: the
+/// 40 and 16 it had were counts, and a count is a limit a program of the session meets for no reason), only its held bytes. No file-bytes
+/// limit of its own (OD197): its sibling, the programs' account, is limited to 6 MiB so the shell always has the rest of the pool.
 const SHELL_ACCOUNT: svc::Limits = svc::Limits {
-    conns: 40,
+    conns: u32::MAX,
     held_bytes: 256 * 1024,
-    inflight: 16,
+    inflight: u32::MAX,
     stream_bytes: 0,
     file_bytes: u32::MAX,
 };
 
-/// The account all the programs' accounts are made under: 150 of the server's 200 connections, so that the two accounts together
-/// fit its pool, 16 requests in flight, 1 MiB of held replies (of 2 MiB), and 6 MiB of file bytes (of the server's 8 MiB pool, OD197): all
-/// the programs together can never take the room the shell needs for its own files.
+/// The account all the programs' accounts are made under: no count of connections or requests (QDEF2, OD409: it was 150 connections,
+/// and a program of the session stopped at 146 clones of its working directory), 1 MiB of held replies, and 6 MiB of file bytes (of the
+/// server's 8 MiB pool, OD197): all the programs together can never take the room the shell needs for its own files.
 const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
-    conns: 150,
+    conns: u32::MAX,
     held_bytes: 1024 * 1024,
-    inflight: 16,
+    inflight: u32::MAX,
     stream_bytes: 0,
     file_bytes: 6 * 1024 * 1024,
 };
@@ -251,16 +251,16 @@ pub fn start_stack(
         }
         Ok((c.a1 as u64, c.a2 as u64))
     };
-    // The session's job, and under it the job the launcher makes every program's job in (S4.5).
-    // Limits are generous for the services and bounded for programs: all together at most 64 MiB
-    // of memory, 32 processes, 64 threads, 4000 objects and 1.5 MiB of queued IPC data; programs
-    // all together at most 16 processes, 32 MiB, 1000 objects and 768 KiB queued.
+    // The session's job, and under it the job the launcher makes every program's job in (S4.5). The session job sets no limit of its own (OD406,
+    // OD409: limits are memory quotas, not counts, and a default is none): the services, the programs and the file server are bounded by the
+    // machine and by `memd`, which refuses a commit the machine cannot hold and never kills a job its manifest did not mark. What bounds a
+    // *user* is the profile's quota, on the `apps` job below.
     let root = sys::handle_duplicate(powers.root_job, Rights::SAME.0);
     if root.status != 0 {
         return Err(38);
     }
     let root = root.a1 as u64;
-    let session = sys::job_create(root, &[32, 64, 49152, 40, 4000, 1536 * 1024, 0, u64::MAX]);
+    let session = sys::job_create(root, &sys::NO_LIMITS);
     sys::handle_close(root);
     if session.status != 0 {
         return Err(38);
@@ -269,38 +269,29 @@ pub fn start_stack(
     // Policy (SCHED-SMP-SPEC 4.9): a session's programs stay in the normal band (at most 31) and have no real-time budget.
     // (`apps` below starts with these values, and the launcher lowers each program's job to 20.)
     let _ = sys::job_set_sched(session, 31, 0, 1024);
-    // (a profile's quota can only lower what programs may have)
-    let (app_procs, app_pages) = match &who.profile.quota {
-        Some(q) => (q.processes.min(16), (q.memory_mib * 256).min(40960)),
-        None => (16, 40960),
-    };
-    // (kernel bytes of their own, 1 MiB a process: each holds a kernel stack, page tables and records, about 70 KiB at its start (T254), which
-    // the derived eighth of a small profile's pages would not cover)
-    let apps = sys::job_create(
-        session,
-        &[
-            app_procs,
-            32,
-            app_pages,
-            20,
-            1000,
-            768 * 1024,
-            app_procs << 20,
-            u64::MAX,
-        ],
-    );
+    // The job every program of the session runs in carries the profile's quota and nothing else (`profile::apps_limits`: processes, pages, queued
+    // IPC bytes and kernel bytes from `memory_mib` and `processes`; no limit on threads, jobs or objects). A session with no quota is unbounded.
+    let apps = sys::job_create(session, &profile::apps_limits(who.profile.quota.as_ref()));
     if apps.status != 0 {
         sys::handle_close(session);
         return Err(38);
     }
     let apps = apps.a1 as u64;
-    // The file server's own job under the session's, with limits (T294): the file data it keeps for the session's clients (8 MiB at most, with its
-    // names and its own heap), is charged to it and bounded, not to the session job at large.
-    // (16 MiB of kernel bytes: a small file is a VMO, whose record, object and page-index leaf are about 2.8 KiB, T254; the derived 4 MiB would
-    // stop it at about 1400 files, well before its pages)
+    // The file server's own job under the session's (T294), with no limit but a prohibition: processes 1 and jobs 0 say "it makes no process and no
+    // job" (a deny mask cannot say "no process but the one its parent made": it would bind `sessiond`'s own `process_create_in`). The file data it
+    // keeps for the session's clients is bounded by memfs's own limits (IOL7), not by this job.
     let memfsd_job = sys::job_create(
         session,
-        &[1, 8, 8192, 0, u64::MAX, u64::MAX, 16 << 20, u64::MAX],
+        &[
+            1,
+            u64::MAX,
+            u64::MAX,
+            0,
+            u64::MAX,
+            u64::MAX,
+            sys::KERNEL_BYTES_DERIVED,
+            u64::MAX,
+        ],
     );
     if memfsd_job.status != 0 {
         sys::handle_close(apps);
@@ -344,7 +335,7 @@ pub fn start_stack(
             env: [alloc::vec![b"QUIET=1".to_vec()], extra].concat(),
             ..Startup::default()
         };
-        let Ok(bytes) = st.encode() else {
+        let Ok(bytes) = st.encode_inline() else {
             return Err(32);
         };
         // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
@@ -408,7 +399,7 @@ pub fn start_stack(
     // (the process holds its job now; ours is not needed)
     sys::handle_close(memfsd_job);
     let memfsd = memfsd?;
-    // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool of 200 connections: one for what the shell holds
+    // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool: one for what the shell holds
     // itself (its root, its working directory, its `/tmp`, a few transient opens), so that nothing a program does can stop the shell
     // from starting the next one; and one the shell mints each program's account from (`Role::FsRoot`), under which all programs
     // together stay. Only the connection used to make them is in the root account, and it is closed here.
@@ -926,7 +917,7 @@ pub fn start_authd(
         roles: alloc::vec![(Role::ServiceAuth, 0), (Role::BootImage, 1)],
         ..proto::startup::Startup::default()
     };
-    let bytes = startup.encode().ok()?;
+    let bytes = startup.encode_inline().ok()?;
     rt::spawn::spawn(bin, &bytes, &[theirs, image.a1 as u64]).ok()?;
     Some(Authd {
         ch: mine,

@@ -112,7 +112,7 @@ impl Authd {
             // (a request is served to the end before the next is read: nothing is in flight)
             Begin::InFlight => return "refused".into(),
             // no room for the entry, or an outcome the table could not keep: nothing was done
-            Begin::Quota | Begin::Lost => return "refused".into(),
+            Begin::Quota | Begin::NoMemory | Begin::Lost => return "refused".into(),
             Begin::New => {}
         }
         let out: String = if !self.may_set() {

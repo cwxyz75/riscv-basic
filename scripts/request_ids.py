@@ -29,7 +29,7 @@ MODULES = {
     "memd": ("proto/src/memd.rs", None),
 }
 # Modules of `proto` that define no request: the startup message, the boot image layout, the line discipline, the retry helpers.
-NON_REQUEST = {"lib", "startup", "bootimg", "tty", "retry"}
+NON_REQUEST = {"lib", "startup", "bootimg", "tty", "retry", "procfs", "netledger"}
 MISMATCH = []
 CLASSES = {"read-only", "idempotent", "id", "no reply"}
 

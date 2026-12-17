@@ -5,7 +5,7 @@ use proto::bootimg::{self, BootImageError};
 use proto::console::{self, Control, ControlError};
 use proto::file::{self, DirEntry, FrameError, PathError, Reply, Request};
 use proto::launch::{self, LaunchError, Spawn};
-use proto::startup::{Role, Startup, StartupError};
+use proto::startup::{Encoded, Role, Startup, StartupError};
 
 fn hex(s: &str) -> Vec<u8> {
     s.split_whitespace()
@@ -40,10 +40,23 @@ fn sample_startup() -> Startup {
 }
 
 const STARTUP_HEX: &str =
-    "52 41 54 53  01 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
-     02 00 6c 73  02 00 2d 6c \
-     01 00 2e  00 00 00 00 \
+    "52 41 54 53  02 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
+     0c 00 00 00  ff ff ff ff \
+     01 00 00 00 2e  00 00 00 00 \
+     01 00 00 00 01 00 00 00  02 00 00 00 02 00 00 00 \
+     02 00 00 00 6c 73  02 00 00 00 2d 6c";
+
+/// The same message with the strings in a VMO, the fourth of four handles (index 3).
+const STARTUP_SPLIT_HEAD_HEX: &str =
+    "52 41 54 53  02 00 00 00  02 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00 \
+     0c 00 00 00  03 00 00 00 \
+     01 00 00 00 2e  00 00 00 00 \
      01 00 00 00 01 00 00 00  02 00 00 00 02 00 00 00";
+const STARTUP_SPLIT_STRINGS_HEX: &str = "02 00 00 00 6c 73  02 00 00 00 2d 6c";
+
+fn enc(s: &Startup) -> Vec<u8> {
+    s.encode().unwrap().inline().unwrap()
+}
 
 #[test]
 fn startup_names_a_drivers_interrupts_by_what_they_are_for() {
@@ -70,18 +83,57 @@ fn startup_names_a_drivers_interrupts_by_what_they_are_for() {
         roles: vec![(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue0, 1)],
         ..Startup::default()
     };
-    let b = s.encode().unwrap();
+    let b = s.encode().unwrap().inline().unwrap();
     let d = Startup::decode(&b, 2).unwrap();
     assert_eq!(d, s);
     assert_eq!(d.handle_of(Role::DeviceIrqQueue0), Some(1));
 }
 
 #[test]
-fn startup_golden_bytes() {
+fn startup_v2_golden_bytes() {
     let want = hex(STARTUP_HEX);
-    assert_eq!(want.len(), 55);
-    assert_eq!(sample_startup().encode().unwrap(), want);
+    assert_eq!(want.len(), 32 + 9 + 16 + 12);
+    assert_eq!(enc(&sample_startup()), want);
     assert_eq!(Startup::decode(&want, 3).unwrap(), sample_startup());
+}
+
+#[test]
+fn startup_v2_split_golden_bytes() {
+    let s = sample_startup();
+    let (head, strings) = (hex(STARTUP_SPLIT_HEAD_HEX), hex(STARTUP_SPLIT_STRINGS_HEX));
+    // the strings handle is the fourth of four; the caller names where it goes
+    assert_eq!(
+        s.encode_with_handles(3).unwrap(),
+        // inline while small: the split layout is only for a message that needs it
+        Encoded::Inline(hex(STARTUP_HEX))
+    );
+    let h = Startup::decode_head(&head, 4).unwrap();
+    assert_eq!(
+        (h.argc, h.envc, h.strings_len, h.strings_handle),
+        (2, 0, 12, Some(3))
+    );
+    assert_eq!(h.with_strings(&strings).unwrap(), s);
+    // a split message is not an inline one
+    assert_eq!(Startup::decode(&head, 4), Err(StartupError::BlockMissing));
+    // the head with its handle missing, a short or a long block
+    assert_eq!(Startup::decode_head(&head, 3), Err(StartupError::BadIndex));
+    assert_eq!(h.with_strings(&strings[1..]), Err(StartupError::Truncated));
+    let mut long = strings.clone();
+    long.push(0);
+    assert_eq!(h.with_strings(&long), Err(StartupError::TrailingBytes));
+    // and the encoder produces exactly this head for strings over the inline limit
+    let big = Startup {
+        args: vec![vec![b'a'; 40_000]],
+        namespace: vec![(b".".to_vec(), 0)],
+        roles: vec![(Role::Stdin, 1), (Role::Stdout, 2)],
+        ..Startup::default()
+    };
+    let Encoded::Split { head, strings } = big.encode().unwrap() else {
+        panic!("inline")
+    };
+    assert_eq!(head.len(), 32 + 9 + 16);
+    assert_eq!(&head[24..32], &[0x44, 0x9c, 0, 0, 3, 0, 0, 0]); // strings_len 40,004; handle index 3
+    assert_eq!(strings.len(), 40_004);
 }
 
 #[test]
@@ -103,19 +155,20 @@ fn startup_rejects_every_kind_of_malformation() {
     m[0] ^= 1;
     assert_eq!(d(&m, 3), Err(StartupError::BadMagic));
     let mut v = good.clone();
-    v[4] = 2;
+    v[4] = 1;
     assert_eq!(d(&v, 3), Err(StartupError::BadVersion));
-    // counts beyond the limits (argc = 65)
-    let mut c = good.clone();
-    c[8] = 65;
-    assert_eq!(d(&c, 3), Err(StartupError::TooMany));
-    // a count larger than the bytes available
+    // a count larger than the bytes available (no count limit: only the bytes bound it)
+    for at in [8usize, 12] {
+        let mut c = good.clone();
+        c[at + 3] = 0x7f;
+        assert!(d(&c, 3).is_err());
+    }
     let mut c = good.clone();
     c[8] = 9;
     assert!(d(&c, 3).is_err());
     // unknown role (13: the retired BlkIrq) and duplicate role (both Stdin)
     let mut r = good.clone();
-    let n = r.len();
+    let n = r.len() - 12;
     r[n - 8] = 13;
     assert_eq!(d(&r, 3), Err(StartupError::UnknownRole));
     let mut r = good.clone();
@@ -126,31 +179,222 @@ fn startup_rejects_every_kind_of_malformation() {
     x[n - 4] = 1;
     assert_eq!(d(&x, 3), Err(StartupError::DuplicateHandle));
     // too many handles claimed, message too big
-    assert_eq!(d(&good, 33), Err(StartupError::TooBig));
-    assert_eq!(d(&vec![0u8; 16 * 1024 + 1], 3), Err(StartupError::TooBig));
-    // a string longer than 1024
+    assert_eq!(
+        d(&good, proto::startup::MAX_HANDLES + 1),
+        Err(StartupError::TooBig)
+    );
+    assert_eq!(
+        d(&vec![0u8; proto::startup::MAX_BYTES + 1], 3),
+        Err(StartupError::TooBig)
+    );
+    // strings_len larger than the block bound; a string of 131,072 bytes
+    let mut b = good.clone();
+    b[24..28].copy_from_slice(&(proto::startup::BLOCK_MAX as u32 + 1).to_le_bytes());
+    assert_eq!(d(&b, 3), Err(StartupError::TooBig));
     let mut s = Startup::default();
-    s.args.push(vec![b'x'; 1025]);
+    s.args.push(vec![b'x'; proto::startup::ARG_STRLEN_MAX]);
     assert_eq!(s.encode(), Err(StartupError::StringTooLong));
 }
 
 #[test]
-fn startup_encoder_refuses_what_the_decoder_would() {
+fn startup_carries_100000_arguments() {
+    let args: Vec<Vec<u8>> = (0..100_000u32)
+        .map(|i| format!("arg{i}").into_bytes())
+        .collect();
+    let env: Vec<Vec<u8>> = (0..1000u32)
+        .map(|i| format!("VAR{i}={}", "x".repeat(990)).into_bytes())
+        .collect();
     let s = Startup {
-        args: vec![b"a".to_vec(); 65],
+        args,
+        env,
+        namespace: vec![(b".".to_vec(), 0)],
+        roles: vec![(Role::Stdin, 1), (Role::Stdout, 2)],
+    };
+    let total: usize = s.args.iter().chain(&s.env).map(|x| x.len()).sum();
+    assert!(total > 1_700_000, "{total}");
+    let Encoded::Split { head, strings } = s.encode().unwrap() else {
+        panic!("inline")
+    };
+    assert!(head.len() < 100);
+    // the strings VMO is the fourth handle of four
+    let h = Startup::decode_head(&head, 4).unwrap();
+    assert_eq!((h.argc, h.envc, h.strings_handle), (100_000, 1000, Some(3)));
+    assert_eq!(h.with_strings(&strings).unwrap(), s);
+    // and the inline decoder will not take it
+    assert_eq!(Startup::decode(&head, 4), Err(StartupError::BlockMissing));
+    // strings over the block bound are refused by the encoder
+    let huge = Startup {
+        args: vec![vec![b'a'; 100_000]; 45],
         ..Startup::default()
     };
-    assert_eq!(s.encode(), Err(StartupError::Limit));
-    let s = Startup {
-        args: vec![vec![b'y'; 1000]; 20],
+    assert_eq!(huge.encode(), Err(StartupError::TooBig));
+}
+
+#[test]
+fn startup_string_length_boundary_is_linuxs() {
+    let at = |n: usize| Startup {
+        args: vec![vec![b'q'; n]],
         ..Startup::default()
     };
+    // 131,071 bytes (and the NUL) pass; 131,072 is StringTooLong
+    let Encoded::Split { head, strings } = at(131_071).encode().unwrap() else {
+        panic!("inline")
+    };
+    // (no handles are named, so the VMO is handle 0)
+    let h = Startup::decode_head(&head, 1).unwrap();
+    assert_eq!(h.with_strings(&strings).unwrap(), at(131_071));
+    assert_eq!(at(131_072).encode(), Err(StartupError::StringTooLong));
+    // a decoder meets a hand-made 131,072-byte string and refuses it
+    let mut block = (131_072u32).to_le_bytes().to_vec();
+    block.extend(vec![b'q'; 131_072]);
+    let mut head = hex("52 41 54 53 02 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00");
+    head.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    let h = Startup::decode_head(&head, 1).unwrap();
+    assert_eq!(h.with_strings(&block), Err(StartupError::StringTooLong));
+}
+
+#[test]
+fn startup_names_up_to_252_handles() {
+    let mk = |ns: usize, roles: usize| Startup {
+        namespace: (0..ns)
+            .map(|i| (format!("/n{i}").into_bytes(), i as u32))
+            .collect(),
+        roles: (0..roles)
+            .map(|i| (Role::from_u32(1 + i as u32).unwrap(), (ns + i) as u32))
+            .collect(),
+        ..Startup::default()
+    };
+    // 244 namespace entries and 8 roles: 252 handles
+    let s = mk(244, 8);
+    let b = enc(&s);
+    assert_eq!(Startup::decode(&b, 252).unwrap(), s);
+    // 253 is one more than a launch request carries beside the image
+    let s = mk(245, 8);
     assert_eq!(s.encode(), Err(StartupError::TooBig));
-    let max = Startup {
-        args: vec![vec![b'z'; 1024]],
+    assert_eq!(Startup::decode(&b, 253), Err(StartupError::TooBig));
+    assert_eq!(
+        proto::startup::MAX_HANDLES,
+        abi::limits::MAX_MSG_HANDLES - 1
+    );
+}
+
+#[test]
+fn a_split_header_whose_handle_a_role_also_names_is_a_duplicate() {
+    // roles: Stdin -> index 1, Stdout -> index 2; the strings handle is index 1 too
+    let mut head = hex(STARTUP_SPLIT_HEAD_HEX);
+    head[28] = 1;
+    assert_eq!(
+        Startup::decode_head(&head, 4),
+        Err(StartupError::DuplicateHandle)
+    );
+    // or a namespace entry's (index 0)
+    let mut head = hex(STARTUP_SPLIT_HEAD_HEX);
+    head[28] = 0;
+    assert_eq!(
+        Startup::decode_head(&head, 4),
+        Err(StartupError::DuplicateHandle)
+    );
+    // the encoder will not name an index a role holds, either
+    let mut s = sample_startup();
+    s.args = vec![vec![b'a'; 40_000]];
+    assert_eq!(s.encode_with_handles(2), Err(StartupError::DuplicateHandle));
+    // and an unnamed fourth handle (the strings handle at 2 of 4: index 3 nobody names)
+    let mut head = hex(STARTUP_SPLIT_HEAD_HEX);
+    head[28] = 9;
+    assert_eq!(Startup::decode_head(&head, 4), Err(StartupError::BadIndex));
+}
+
+#[test]
+fn startup_encoder_refuses_what_the_decoder_would() {
+    // no count limit: 100,000 arguments encode (the strings go to a VMO)
+    let s = Startup {
+        args: vec![b"a".to_vec(); 100_000],
         ..Startup::default()
     };
-    assert!(Startup::decode(&max.encode().unwrap(), 0).is_ok());
+    assert!(matches!(s.encode(), Ok(Encoded::Split { .. })));
+    let max = Startup {
+        args: vec![vec![b'z'; 20_000]],
+        ..Startup::default()
+    };
+    assert!(Startup::decode(&enc(&max), 0).is_ok());
+    // a head that does not fit one message
+    let wide = Startup {
+        namespace: (0..244)
+            .map(|i| (format!("/{}{i}", "a".repeat(4000)).into_bytes(), i))
+            .collect(),
+        ..Startup::default()
+    };
+    assert_eq!(wide.encode(), Err(StartupError::TooBig));
+}
+
+/// A small xorshift builds random startups; they round-trip through `encode`, `decode_head` and `with_strings`, and mutated bytes never panic.
+#[test]
+fn startup_seeded_random_round_trips_and_mutations_never_panic() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let word = |rng: &mut Rng, max: u64| -> Vec<u8> {
+        let n = rng.below(max) as usize;
+        (0..n).map(|_| 1 + rng.below(255) as u8).collect()
+    };
+    for case in 0..10_000 {
+        let nroles = rng.below(8) as usize;
+        let nns = rng.below(6) as usize;
+        let mut s = Startup::default();
+        for i in 0..nns {
+            let prefix = if i == 0 {
+                b".".to_vec()
+            } else {
+                format!("/p{i}").into_bytes()
+            };
+            s.namespace.push((prefix, i as u32));
+        }
+        for i in 0..nroles {
+            s.roles
+                .push((Role::from_u32(1 + i as u32).unwrap(), (nns + i) as u32));
+        }
+        for _ in 0..rng.below(20) {
+            s.args.push(word(&mut rng, 40));
+        }
+        for _ in 0..rng.below(20) {
+            s.env.push(word(&mut rng, 40));
+        }
+        // sometimes enough to need the VMO
+        if case % 50 == 0 {
+            s.args.push(word(&mut rng, 100_000));
+            s.args.push(vec![b'k'; 30_000]);
+        }
+        let nh = nns + nroles;
+        let e = s.encode().unwrap();
+        let (bytes, back) = match &e {
+            Encoded::Inline(b) => (b.clone(), Startup::decode(b, nh).unwrap()),
+            Encoded::Split { head, strings } => {
+                let h = Startup::decode_head(head, nh + 1).unwrap();
+                (head.clone(), h.with_strings(strings).unwrap())
+            }
+        };
+        assert_eq!(back, s, "case {case}");
+        // mutate the head/message
+        for _ in 0..3 {
+            let mut m = bytes.clone();
+            for _ in 0..1 + rng.below(3) {
+                let i = rng.below(m.len() as u64) as usize;
+                m[i] = rng.next() as u8;
+            }
+            if rng.below(4) == 0 {
+                m.truncate(rng.below(m.len() as u64 + 1) as usize);
+            }
+            let nhm = rng.below(nh as u64 + 3) as usize;
+            if let Ok(h) = Startup::decode_head(&m, nhm) {
+                let tail = if h.strings_handle.is_some() {
+                    &[][..]
+                } else {
+                    &m[h.head_len..]
+                };
+                let _ = h.with_strings(tail);
+            }
+            let _ = Startup::decode(&m, nhm);
+        }
+    }
 }
 
 #[test]
@@ -169,7 +413,7 @@ fn startup_mutation_fuzz_never_panics_and_round_trips_what_it_accepts() {
         let nh = rng.below(6) as usize;
         if let Ok(s) = Startup::decode(&b, nh) {
             // whatever it accepts is canonical: encoding it gives back the same bytes
-            assert_eq!(s.encode().unwrap(), b);
+            assert_eq!(enc(&s), b);
         }
     }
 }
@@ -566,14 +810,14 @@ fn launch_golden_and_errors() {
         "offset + len overflows"
     );
     let mut big = want.clone();
-    big[24..28].copy_from_slice(&(16 * 1024 + 1u32).to_le_bytes());
+    big[24..28].copy_from_slice(&(proto::startup::MAX_BYTES as u32 + 1).to_le_bytes());
     assert_eq!(launch::decode_spawn(&big), Err(LaunchError::BadStartup));
     assert_eq!(
         launch::decode_reply(&launch::encode_reply(9, -108)),
         Some((9, -108))
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
-    assert_eq!(launch::MAX_HANDLES, 33);
+    assert_eq!(launch::MAX_HANDLES, 253);
 }
 
 #[test]
@@ -589,9 +833,9 @@ fn console_control_golden_and_errors() {
     let set = hex("05 00 00 00 01 00 00 00");
     let clear = hex("05 00 00 00 02 00 00 00");
     assert_eq!(console::decode(&set, 1), Ok((5, Control::SetForeground)));
-    assert_eq!(console::decode(&set, 16), Ok((5, Control::SetForeground)));
+    assert_eq!(console::decode(&set, 253), Ok((5, Control::SetForeground)));
     assert_eq!(console::decode(&set, 0), Err(ControlError::BadHandles));
-    assert_eq!(console::decode(&set, 17), Err(ControlError::BadHandles));
+    assert_eq!(console::decode(&set, 254), Err(ControlError::BadHandles));
     assert_eq!(
         console::decode(&clear, 0),
         Ok((5, Control::ClearForeground))
@@ -599,7 +843,15 @@ fn console_control_golden_and_errors() {
     assert_eq!(console::decode(&clear, 1), Err(ControlError::BadHandles));
     assert_eq!(console::decode(&set[..7], 1), Err(ControlError::TooShort));
     assert_eq!(
+        console::encode(5, Control::AddForeground),
+        hex("05 00 00 00 09 00 00 00")
+    );
+    assert_eq!(
         console::decode(&hex("05 00 00 00 09 00 00 00"), 1),
+        Ok((5, Control::AddForeground))
+    );
+    assert_eq!(
+        console::decode(&hex("05 00 00 00 0a 00 00 00"), 1),
         Err(ControlError::BadOp)
     );
     assert_eq!(
@@ -833,13 +1085,21 @@ mod streams {
 
     #[test]
     fn stream_limits_are_the_documented_ones() {
-        assert_eq!(pn::limits::STREAM_BUF_DEFAULT, 16384);
+        // Linux's sysctls (tcp_wmem, tcp_rmem, wmem_max, rmem_max)
+        assert_eq!(pn::limits::SND_BUF_DEFAULT, 16_384);
+        assert_eq!(pn::limits::RCV_BUF_DEFAULT, 131_072);
+        assert_eq!(pn::limits::BUF_MIN, 4096);
+        assert_eq!(pn::limits::BUF_SET_MAX, 212_992);
+        assert_eq!(pn::limits::SND_BUF_AUTO_MAX, 4_194_304);
+        assert_eq!(pn::limits::RCV_BUF_AUTO_MAX, 6_291_456);
+        // NLIM3: Linux's `net.core.somaxconn`; a listener's backlog is clamped to it
+        assert_eq!(pn::limits::SOMAXCONN, 4096);
+        // a memory refusal is its own status (the stack's heap), neither the pool being full nor an account's limit
+        assert_eq!(pn::status::NO_MEMORY, 17);
         assert_eq!(
-            (pn::limits::STREAM_BUF_MIN, pn::limits::STREAM_BUF_MAX),
-            (4096, 65536)
+            pn::decode_reply(&pn::encode_reply(9, pn::status::NO_MEMORY, &[])),
+            Some((9, 17, &[][..]))
         );
-        assert_eq!(pn::limits::STREAM_RCV_BUF_MAX, 65535);
-        assert_eq!(pn::limits::POSTED_ACCEPTS_MAX, 16);
     }
 }
 
@@ -1518,7 +1778,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         ],
         ..Startup::default()
     };
-    assert_eq!(Startup::decode(&s.encode().unwrap(), 7).unwrap(), s);
+    assert_eq!(Startup::decode(s.encode().unwrap().bytes(), 7).unwrap(), s);
     assert_eq!(
         (Role::DeviceDomain as u32, Role::BlkQueueDma as u32),
         (53, 54)
@@ -1529,6 +1789,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::from_u32(56), Some(Role::ServiceMemd));
     assert_eq!(Role::from_u32(57), Some(Role::MemdControl));
     assert_eq!(Role::from_u32(58), Some(Role::MemdAttach));
+    assert_eq!(Role::from_u32(59), Some(Role::OwnJob));
     assert_eq!(
         Role::from_u32(13),
         None,
@@ -1580,4 +1841,207 @@ fn a_file_state_counts_cuts_and_keeps_the_size() {
     // a cut and a growth back to the old size is not the old state
     assert_ne!(s.resized(10_000), FileState::new(0, 10_000));
     assert_eq!(s.resized(10_000).cuts(), 1);
+}
+
+#[test]
+fn a_spawn_head_that_claims_more_than_arg_max_is_refused_before_any_read() {
+    // (the strings are in a VMO the shell has not read yet: a head of 1,048,576 empty strings would make it read 4 MiB and allocate 16 MiB)
+    let mut head = Vec::new();
+    head.extend_from_slice(&7u32.to_le_bytes());
+    head.extend_from_slice(&1u16.to_le_bytes()); // OP_SPAWN
+    head.extend_from_slice(&0u16.to_le_bytes());
+    head.extend_from_slice(&1_048_576u32.to_le_bytes()); // nargs
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&4_194_304u32.to_le_bytes()); // strings_len
+    head.extend_from_slice(&1u32.to_le_bytes()); // FLAG_STRINGS_VMO
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.push(b'p');
+    assert!(proto::spawn::decode_head(&head).is_err());
+}
+
+// --- LLIM3 review: the head rewrites (HD4), the shell's refusals, the strings block a sender chooses ---
+
+fn big_startup(nargs: usize, roles: usize) -> Startup {
+    Startup {
+        args: (0..nargs)
+            .map(|i| format!("argument-{i:06}").into_bytes())
+            .collect(),
+        env: vec![b"A=1".to_vec()],
+        namespace: vec![(b"/n".to_vec(), 0)],
+        roles: (0..roles)
+            .map(|i| (Role::from_u32(1 + i as u32).unwrap(), 1 + i as u32))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_split_head_is_rewritten_with_a_role_added_and_decodes_to_the_same_startup_plus_it() {
+    let s = big_startup(5000, 2); // 5000 strings of 15 bytes + 4: over 32 KiB
+    let Encoded::Split { head, strings } = s.encode_with_handles(3).unwrap() else {
+        panic!("over the inline limit");
+    };
+    let mut h = Startup::decode_head(&head, 4).unwrap();
+    assert!(h.strings_handle.is_some());
+    assert!(
+        h.encode_inline(&strings).is_none(),
+        "a split head is not re-encoded inline"
+    );
+    h.roles.push((Role::Debug, 4));
+    let nh = h.encode_split().unwrap();
+    let again = Startup::decode_head(&nh, 5).unwrap();
+    assert_eq!(again.strings_handle, h.strings_handle);
+    let full = again.with_strings(&strings).unwrap();
+    let mut want = s.clone();
+    want.roles.push((Role::Debug, 4));
+    assert_eq!(full, want);
+    // a role that names the strings' handle is the duplicate the decoder refuses
+    let mut dup = h.clone();
+    dup.roles.push((Role::Tty, dup.strings_handle.unwrap()));
+    let b = dup.encode_split().unwrap();
+    assert_eq!(
+        Startup::decode_head(&b, 5),
+        Err(StartupError::DuplicateHandle)
+    );
+}
+
+#[test]
+fn an_inline_head_is_rewritten_with_a_role_added_and_refuses_what_does_not_fit() {
+    let s = big_startup(10, 2);
+    let inline = s.encode().unwrap().inline().unwrap();
+    let mut h = Startup::decode_head(&inline, 3).unwrap();
+    assert!(h.strings_handle.is_none());
+    assert!(
+        h.encode_split().is_none(),
+        "an inline head has no strings handle"
+    );
+    let strings = inline[h.head_len..].to_vec();
+    assert!(
+        h.encode_inline(&strings[1..]).is_none(),
+        "the strings are not this head's"
+    );
+    h.roles.push((Role::Debug, 3));
+    let nb = h.encode_inline(&strings).unwrap();
+    let mut want = s.clone();
+    want.roles.push((Role::Debug, 3));
+    assert_eq!(Startup::decode(&nb, 4).unwrap(), want);
+    // the boundary: 252 named handles still fit, 253 do not
+    let mut many = h.clone();
+    many.roles = (0..proto::startup::MAX_HANDLES - 1)
+        .map(|i| (Role::Debug, i as u32 + 1))
+        .collect();
+    assert!(many.encode_inline(&strings).is_some());
+    many.roles.push((Role::Debug, 999));
+    assert!(many.encode_inline(&strings).is_none());
+    // a split head: 251 names and the strings' handle are 252, 252 and it are 253
+    let Encoded::Split { head, .. } = big_startup(5000, 0).encode_with_handles(1).unwrap() else {
+        panic!("split");
+    };
+    let mut sh = Startup::decode_head(&head, 2).unwrap();
+    sh.namespace.clear();
+    sh.roles = (0..proto::startup::MAX_HANDLES - 1)
+        .map(|i| (Role::Debug, i as u32 + 1))
+        .collect();
+    sh.strings_handle = Some(0);
+    assert!(sh.encode_split().is_some());
+    sh.roles.push((Role::Debug, 999));
+    assert!(sh.encode_split().is_none());
+}
+
+#[test]
+fn the_shells_refusals_say_e2big_for_a_request_over_the_bounds_and_keep_the_channel() {
+    use proto::spawn::SpawnError as E;
+    assert_eq!(E::TooBig.refusal(), (file::status::ARG_TOO_BIG, true));
+    for e in [
+        E::TooShort,
+        E::BadOp,
+        E::TooMany,
+        E::BadLength,
+        E::BlockMissing,
+    ] {
+        assert_eq!(e.refusal(), (file::status::BAD_REQUEST, false), "{e:?}");
+    }
+    // and the decoder gives TooBig for each way over: a string of 131,072, a total over 2 MiB, a head that claims more than the rule allows
+    let long = vec![b'x'; proto::startup::ARG_STRLEN_MAX];
+    assert_eq!(
+        proto::spawn::encode(1, b"p", &[&long], &[]).unwrap_err(),
+        E::TooBig
+    );
+    let part = vec![b'x'; 100_000];
+    let many: Vec<&[u8]> = (0..22).map(|_| &part[..]).collect();
+    assert_eq!(
+        proto::spawn::encode(1, b"p", &many, &[]).unwrap_err(),
+        E::TooBig
+    );
+    // a program's name that cannot share a message with the head of a request whose strings are in a VMO
+    let name = vec![b'n'; 131_071];
+    let args: Vec<Vec<u8>> = (0..5000)
+        .map(|i| format!("argument-{i:06}").into_bytes())
+        .collect();
+    let a: Vec<&[u8]> = args.iter().map(|v| &v[..]).collect();
+    assert_eq!(
+        proto::spawn::encode(1, &name, &a, &[]).unwrap_err(),
+        E::TooBig
+    );
+}
+
+/// The strings a sender puts in a VMO are its choice, whole: with a valid head, any bytes there give a startup or an error and never a panic, and what
+/// is accepted is what the encoder would make again.
+#[test]
+fn a_hostile_strings_block_is_accepted_whole_or_refused_and_never_panics() {
+    let mut rng = Rng(0x5eed_1155);
+    let s = big_startup(3000, 1);
+    let Encoded::Split { head, strings } = s.encode_with_handles(2).unwrap() else {
+        panic!("split");
+    };
+    let h = Startup::decode_head(&head, 3).unwrap();
+    for case in 0..3000u32 {
+        let mut b = strings.clone();
+        match case % 4 {
+            0 => {
+                for _ in 0..1 + rng.below(8) {
+                    let i = rng.below(b.len() as u64) as usize;
+                    b[i] = rng.next() as u8;
+                }
+            }
+            1 => {
+                // a length word that claims the rest, or more
+                let i = (rng.below(3000) * 19) as usize % (b.len() - 4);
+                b[i..i + 4].copy_from_slice(&(rng.next() as u32).to_le_bytes());
+            }
+            2 => b.truncate(rng.below(b.len() as u64) as usize),
+            _ => b.iter_mut().for_each(|x| *x = rng.next() as u8),
+        }
+        if let Ok(got) = h.with_strings(&b) {
+            // accepted: it is the block's own strings, and encodes to this block again
+            if let Encoded::Split { strings: s2, .. } = got.encode_with_handles(2).unwrap() {
+                assert_eq!(s2, b, "case {case}");
+            }
+        }
+    }
+    // the same for a spawn request's block
+    let args: Vec<Vec<u8>> = (0..3000)
+        .map(|i| format!("argument-{i:06}").into_bytes())
+        .collect();
+    let a: Vec<&[u8]> = args.iter().map(|v| &v[..]).collect();
+    let proto::spawn::Encoded::Split { head, strings } =
+        proto::spawn::encode(7, b"prog", &a, &[]).unwrap()
+    else {
+        panic!("split");
+    };
+    let sh = proto::spawn::decode_head(&head).unwrap();
+    for case in 0..3000u32 {
+        let mut b = strings.clone();
+        match case % 3 {
+            0 => {
+                let i = rng.below(b.len() as u64) as usize;
+                b[i] = rng.next() as u8;
+            }
+            1 => {
+                let i = (rng.below(3000) * 19) as usize % (b.len() - 4);
+                b[i..i + 4].copy_from_slice(&(rng.next() as u32).to_le_bytes());
+            }
+            _ => b.iter_mut().for_each(|x| *x = rng.next() as u8),
+        }
+        let _ = sh.with_strings(&b);
+    }
 }

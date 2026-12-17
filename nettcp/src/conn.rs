@@ -2,8 +2,8 @@
 //! (`write`, `read`, `close`, `abort`) and time (`on_timer`), producing segments on request (`poll`). Sans-IO: it reads no
 //! clock and sends nothing by itself.
 //!
-//! Congestion control is RFC 5681 with NewReno recovery (RFC 6582), counted in bytes (5.7). Window scaling, SACK and
-//! timestamps are not negotiated (5.3).
+//! Congestion control is RFC 5681 with NewReno recovery (RFC 6582), counted in bytes (5.7). Window scaling (RFC 7323 section
+//! 2) is negotiated (5.3); SACK and timestamps are not.
 use crate::reasm::Reasm;
 use crate::rto::{Rto, MS};
 use crate::sendbuf::SendBuf;
@@ -16,6 +16,12 @@ use netwire::Ip;
 pub type Instant = u64;
 
 pub const MSS: u16 = 1460;
+/// The largest window scale shift (RFC 7323 2.3): a larger one received is used as this.
+pub const MAX_WSCALE: u8 = 14;
+/// RFC 3742's `max_ssthresh`, in segments.
+const LIMITED_SLOW_START: u32 = 100;
+/// The window field is 16 bits.
+const MAX_FIELD: u32 = 65535;
 pub const DEFAULT_PEER_MSS: u16 = 536;
 pub const DELAYED_ACK: u64 = 40 * MS;
 pub const QUICK_ACKS: u32 = 16;
@@ -67,23 +73,69 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// The send buffer's starting size.
     pub snd_buf: usize,
-    /// At most 65,535 (no window scaling).
+    /// The receive buffer's starting size.
     pub rcv_buf: usize,
+    /// What autotuning may grow the send buffer to; at most `snd_buf` (or equal) means locked, as Linux's `SOCK_SNDBUF_LOCK`.
+    pub snd_buf_max: usize,
+    /// What autotuning may grow the receive buffer to; at most `rcv_buf` means locked (`SOCK_RCVBUF_LOCK`). The window scale
+    /// shift we offer covers this size.
+    pub rcv_buf_max: usize,
     /// The MSS we announce.
     pub mss: u16,
     pub nodelay: bool,
 }
 
 impl Default for Config {
+    /// 16 KiB each way, locked.
     fn default() -> Config {
         Config {
             snd_buf: 16 * 1024,
             rcv_buf: 16 * 1024,
+            snd_buf_max: 16 * 1024,
+            rcv_buf_max: 16 * 1024,
             mss: MSS,
             nodelay: false,
         }
     }
+}
+
+impl Config {
+    /// The send buffer's ceiling (never below its starting size).
+    fn snd_max(&self) -> usize {
+        self.snd_buf_max.max(self.snd_buf)
+    }
+    /// The receive buffer's ceiling (never below its starting size).
+    fn rcv_max(&self) -> usize {
+        self.rcv_buf_max.max(self.rcv_buf)
+    }
+}
+
+/// The window scale shift to offer for a receive buffer that may grow to `rcv_buf_max`: the smallest `s <= 14` with
+/// `65535 << s` at least `rcv_buf_max + (2^s - 1)` (the slack that backs a rounded-up edge); 7 for 6 MiB, as Linux's
+/// `tcp_select_initial_window`.
+pub fn wscale_for(rcv_buf_max: usize) -> u8 {
+    let want = rcv_buf_max as u64;
+    for s in 0..MAX_WSCALE {
+        if (u64::from(MAX_FIELD) << s) >= want + (1u64 << s) - 1 {
+            return s;
+        }
+    }
+    MAX_WSCALE
+}
+
+/// What a connection noted for the counters of its owner, since it was last asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// Window scaling was negotiated (at most 1, when the handshake finished its options).
+    pub wscale_on: u64,
+    /// A window scale shift above 14 was used as 14.
+    pub wscale_clamped: u64,
+    /// Out-of-order ranges pruned from the far end for a nearer segment.
+    pub ooo_pruned: u64,
+    /// Segments dropped for want of a range (the bound, and not nearer than the farthest).
+    pub ooo_dropped: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +192,7 @@ pub struct Stats {
     pub dup_acks_received: u64,
     pub fast_retransmits: u64,
     pub partial_acks: u64,
+    pub ooo_pruned: u64,
 }
 
 pub struct Conn {
@@ -155,6 +208,8 @@ pub struct Conn {
     snd_wl2: u32,
     max_wnd: u32,
     peer_mss: u16,
+    /// The shift of the peer's windows (0 until scaling is negotiated).
+    snd_wscale: u8,
     sbuf: SendBuf,
     /// Sequence number of the first byte in `sbuf`.
     data_base: u32,
@@ -163,13 +218,26 @@ pub struct Conn {
     // ---- receive side ----
     irs: u32,
     rcv_nxt: u32,
+    /// The right edge R accepts and backs: never moves left. With scaling it is the natural edge `rcv_nom` rounded up to the
+    /// unit of the window field (what was advertised is inside it), at most `2^rcv_wscale - 1` bytes beyond it, which is R's slack.
     rcv_adv: u32,
+    /// The natural right edge: `RCV.NXT` plus the free space as it was when the window last opened, never moving left.
+    rcv_nom: u32,
+    /// The shift of the windows we advertise (0 until scaling is negotiated).
+    rcv_wscale: u8,
+    /// Both sides offered window scaling.
+    scaling: bool,
+    /// The shift we offer in our SYN or SYN-ACK; `None` when we send no window scale option.
+    ws_offer: Option<u8>,
     rbuf: Reasm,
     fin_rcvd: bool,
     // ---- output requests ----
     syn_pending: bool,
     synack_pending: bool,
     rtx_pending: bool,
+    /// After a retransmission timeout: the next sequence number to send again, go-back-N under slow start (RFC 5681 3.1 and
+    /// RFC 6298 5.5: the segments after the first are sent again as the window allows, not one a timeout each).
+    gbn_next: Option<u32>,
     probe_pending: bool,
     rst_pending: Option<(u32, u32, bool)>,
     ack_now: bool,
@@ -199,11 +267,39 @@ pub struct Conn {
     /// A SYN or SYN-ACK was retransmitted: the initial window is one segment (RFC 5681).
     syn_retransmitted: bool,
     last_send: Instant,
+    // ---- autotuning (the decisions; the grant is the owner's) ----
+    /// Receiver RTT measurement (Linux's `tcp_rcv_rtt_measure`): a record is `rtt_seq` and when it began.
+    rtt_seq: u32,
+    rtt_time: Option<Instant>,
+    /// The smallest sample, 0 when none yet.
+    rcv_rtt: u64,
+    /// Linux's `rcvq_space`: the most bytes the application took in one measurement period, and when the period began.
+    space: usize,
+    space_time: Instant,
+    /// Bytes the application has taken since `space_time`.
+    consumed: usize,
+    want_snd: usize,
+    want_rcv: usize,
+    notes: Notes,
+    /// A passive connection made from a SYN with no buffers yet (`try_accept_unbuffered`): its rings are provided when the handshake's
+    /// last ACK comes, so that a half-open connection costs a record and no more.
+    unbuffered: bool,
+    /// The probe of the heap asked before a new out-of-order range is kept.
+    room: Option<crate::room::NodeRoom>,
 }
 
 impl Conn {
-    fn base(tuple: Tuple, cfg: Config, iss: u32, now: Instant) -> Conn {
-        Conn {
+    fn base(
+        tuple: Tuple,
+        cfg: Config,
+        iss: u32,
+        now: Instant,
+        ws_offer: Option<u8>,
+    ) -> Option<Conn> {
+        let slack = ws_offer.map_or(0, |s| (1usize << s) - 1);
+        let sbuf = SendBuf::try_new(cfg.snd_buf)?;
+        let rbuf = Reasm::try_with_slack(cfg.rcv_buf, slack)?;
+        Some(Conn {
             tuple,
             cfg,
             state: State::Closed,
@@ -215,18 +311,24 @@ impl Conn {
             snd_wl2: 0,
             max_wnd: 0,
             peer_mss: DEFAULT_PEER_MSS,
-            sbuf: SendBuf::new(cfg.snd_buf),
+            snd_wscale: 0,
+            sbuf,
             data_base: iss.wrapping_add(1),
             fin_seq: None,
             pending_close: false,
             irs: 0,
             rcv_nxt: 0,
             rcv_adv: 0,
-            rbuf: Reasm::new(cfg.rcv_buf.min(65535)),
+            rcv_nom: 0,
+            rcv_wscale: 0,
+            scaling: false,
+            ws_offer,
+            rbuf,
             fin_rcvd: false,
             syn_pending: false,
             synack_pending: false,
             rtx_pending: false,
+            gbn_next: None,
             probe_pending: false,
             rst_pending: None,
             ack_now: false,
@@ -251,6 +353,49 @@ impl Conn {
             in_recovery: false,
             syn_retransmitted: false,
             last_send: now,
+            rtt_seq: 0,
+            rtt_time: None,
+            rcv_rtt: 0,
+            space: cfg.rcv_buf.min(10 * usize::from(cfg.mss)),
+            space_time: now,
+            consumed: 0,
+            want_snd: 0,
+            want_rcv: 0,
+            notes: Notes::default(),
+            unbuffered: false,
+            room: None,
+        })
+    }
+
+    /// The peer's SYN (or SYN-ACK) options: its MSS, and its window scale, which is used only if we offered ours too.
+    fn peer_syn_options(&mut self, o: &netwire::tcp::Options) {
+        self.peer_mss = o.mss.filter(|&m| m > 0).unwrap_or(DEFAULT_PEER_MSS);
+        match (self.ws_offer, o.window_scale) {
+            (Some(ours), Some(theirs)) => {
+                if theirs > MAX_WSCALE {
+                    self.notes.wscale_clamped += 1;
+                }
+                self.snd_wscale = theirs.min(MAX_WSCALE);
+                self.rcv_wscale = ours;
+                self.scaling = true;
+            }
+            _ => {
+                self.snd_wscale = 0;
+                self.rcv_wscale = 0;
+                if o.window_scale.is_none() {
+                    // a crossing SYN without the option: ours (the SYN-ACK of a simultaneous open) carries none either
+                    self.ws_offer = None;
+                }
+            }
+        }
+    }
+
+    /// The window of a segment from the peer, in bytes: a SYN's is never scaled.
+    fn peer_window(&self, s: &Tcp<'_>) -> u32 {
+        if s.has(tcp::SYN) {
+            u32::from(s.window)
+        } else {
+            u32::from(s.window) << self.snd_wscale
         }
     }
 
@@ -280,29 +425,161 @@ impl Conn {
 
     /// An active open: the first `poll` sends the SYN.
     pub fn connect(tuple: Tuple, iss: u32, cfg: Config, now: Instant) -> Conn {
-        let mut c = Conn::base(tuple, cfg, iss, now);
+        Conn::try_connect(tuple, iss, cfg, now).expect("the heap has room")
+    }
+
+    /// An active open, or `None` when the heap has no room for the buffers (nothing was kept).
+    pub fn try_connect(tuple: Tuple, iss: u32, cfg: Config, now: Instant) -> Option<Conn> {
+        let mut c = Conn::base(tuple, cfg, iss, now, Some(wscale_for(cfg.rcv_max())))?;
         c.state = State::SynSent;
         c.syn_pending = true;
-        c
+        Some(c)
+    }
+
+    /// The most [`Conn::charged_bytes`] a connection made with `cfg` can have at the start: both rings' footprints, the window-scale
+    /// slack of the receive ring when scaling is offered (always for an active open), and the out-of-order allowance.
+    pub fn charge_bound(cfg: &Config) -> usize {
+        Conn::charge_for(cfg, true)
+    }
+
+    /// What a passive open from `syn` would charge, computed without building anything: a SYN the owner cannot afford allocates nothing.
+    pub fn accept_bytes(cfg: &Config, syn: &Tcp<'_>) -> usize {
+        Conn::charge_for(cfg, syn.options.window_scale.is_some())
+    }
+
+    fn charge_for(cfg: &Config, scaling: bool) -> usize {
+        let slack = if scaling {
+            (1usize << wscale_for(cfg.rcv_max())) - 1
+        } else {
+            0
+        };
+        crate::footprint::heap_footprint(cfg.snd_buf) + Reasm::charge_of(cfg.rcv_buf, slack)
     }
 
     /// A passive open from a SYN that arrived for a listener: the first `poll` sends the SYN-ACK.
     pub fn accept(tuple: Tuple, syn: &Tcp<'_>, iss: u32, cfg: Config, now: Instant) -> Conn {
-        let mut c = Conn::base(tuple, cfg, iss, now);
+        Conn::try_accept(tuple, syn, iss, cfg, now).expect("the heap has room")
+    }
+
+    /// A passive open, or `None` when the heap has no room for the buffers (nothing was kept).
+    pub fn try_accept(
+        tuple: Tuple,
+        syn: &Tcp<'_>,
+        iss: u32,
+        cfg: Config,
+        now: Instant,
+    ) -> Option<Conn> {
+        // our SYN-ACK carries the window scale option only if the SYN did
+        let ws_offer = syn.options.window_scale.map(|_| wscale_for(cfg.rcv_max()));
+        let mut c = Conn::base(tuple, cfg, iss, now, ws_offer)?;
         c.state = State::SynReceived;
         c.irs = syn.seq;
         c.rcv_nxt = syn.seq.wrapping_add(1);
         c.rcv_adv = c.rcv_nxt.wrapping_add(c.rbuf.free().min(65535) as u32);
+        c.rcv_nom = c.rcv_adv;
         c.snd_wnd = u32::from(syn.window);
         c.snd_wl1 = syn.seq;
         c.max_wnd = c.snd_wnd;
-        c.peer_mss = syn
-            .options
-            .mss
-            .filter(|&m| m > 0)
-            .unwrap_or(DEFAULT_PEER_MSS);
+        c.peer_syn_options(&syn.options);
         c.synack_pending = true;
-        c
+        Some(c)
+    }
+
+    /// A passive open from a SYN that holds no buffers (a half-open record, as Linux's request sock): the SYN-ACK advertises
+    /// `min(rcv_buf, 65535)` unscaled and, when the SYN offered scaling, the shift that covers `rcv_buf_max`. The rings come with
+    /// [`Conn::provide_buffers`], which the owner calls when [`Conn::establishes_on`] says a segment would finish the handshake; until
+    /// then no segment can establish the connection or put a byte in it. `None` when the heap has no room even for the record.
+    pub fn try_accept_unbuffered(
+        tuple: Tuple,
+        syn: &Tcp<'_>,
+        iss: u32,
+        cfg: Config,
+        now: Instant,
+    ) -> Option<Conn> {
+        let ws_offer = syn.options.window_scale.map(|_| wscale_for(cfg.rcv_max()));
+        let empty = Config {
+            snd_buf: 0,
+            rcv_buf: 0,
+            ..cfg
+        };
+        let mut c = Conn::base(tuple, empty, iss, now, None)?;
+        // (the real sizes are kept: the slack and the rings are made from them later)
+        c.cfg = cfg;
+        c.space = cfg.rcv_buf.min(10 * usize::from(cfg.mss));
+        c.ws_offer = ws_offer;
+        c.unbuffered = true;
+        c.state = State::SynReceived;
+        c.irs = syn.seq;
+        c.rcv_nxt = syn.seq.wrapping_add(1);
+        c.rcv_adv = c.rcv_nxt.wrapping_add(cfg.rcv_buf.min(65535) as u32);
+        c.rcv_nom = c.rcv_adv;
+        c.snd_wnd = u32::from(syn.window);
+        c.snd_wl1 = syn.seq;
+        c.max_wnd = c.snd_wnd;
+        c.peer_syn_options(&syn.options);
+        c.synack_pending = true;
+        Some(c)
+    }
+
+    /// Is this a connection with no rings yet?
+    pub fn is_unbuffered(&self) -> bool {
+        self.unbuffered
+    }
+
+    /// What [`Conn::provide_buffers`] will have the connection hold (what its owner is asked to admit at the handshake's last ACK).
+    pub fn provide_bytes(&self) -> usize {
+        Conn::charge_for(&self.cfg, self.ws_offer.is_some())
+    }
+
+    /// Would `s` finish the handshake of a connection with no rings: an acceptable segment whose ACK covers our SYN-ACK, without SYN or RST?
+    /// The owner provides the rings (after admitting their bytes) before it gives the segment to `on_segment`; a segment for which this is
+    /// false cannot establish the connection.
+    pub fn establishes_on(&self, s: &Tcp<'_>) -> bool {
+        self.state == State::SynReceived
+            && self.unbuffered
+            && s.has(tcp::ACK)
+            && !s.has(tcp::RST)
+            && !s.has(tcp::SYN)
+            && seq::lt(self.snd_una, s.ack)
+            && seq::le(s.ack, self.snd_nxt)
+            && self.acceptable(s)
+    }
+
+    /// Make the rings of a connection that has none, from its configuration: all or nothing. `false`, with the connection as it was, when the
+    /// heap has no room.
+    pub fn provide_buffers(&mut self) -> bool {
+        if !self.unbuffered {
+            return true;
+        }
+        let slack = self.ws_offer.map_or(0, |s| (1usize << s) - 1);
+        let Some(sbuf) = SendBuf::try_new(self.cfg.snd_buf) else {
+            return false;
+        };
+        let Some(mut rbuf) = Reasm::try_with_slack(self.cfg.rcv_buf, slack) else {
+            return false;
+        };
+        rbuf.set_room(self.room);
+        self.sbuf = sbuf;
+        self.rbuf = rbuf;
+        self.unbuffered = false;
+        true
+    }
+
+    /// Ask this probe before the connection keeps a new out-of-order range.
+    pub fn set_room(&mut self, room: Option<crate::room::NodeRoom>) {
+        self.room = room;
+        self.rbuf.set_room(room);
+    }
+
+    /// A passive connection is handed to an accept that asked for these limits: the buffers may grow to them (the autotuning ceilings are
+    /// those of the accept when lower, never above what the offered window scale covers) and the sizes it asked for are wanted at once (the
+    /// owner grants them if it can). `nodelay` is the accept's.
+    pub fn adopt(&mut self, accept: &Config) {
+        self.cfg.snd_buf_max = accept.snd_buf_max;
+        self.cfg.rcv_buf_max = accept.rcv_buf_max.min(self.cfg.rcv_max());
+        self.cfg.nodelay = accept.nodelay;
+        self.want_snd = self.want_snd.max(accept.snd_buf.min(self.cfg.snd_max()));
+        self.want_rcv = self.want_rcv.max(accept.rcv_buf.min(self.cfg.rcv_max()));
     }
 
     pub fn state(&self) -> State {
@@ -322,6 +599,34 @@ impl Conn {
     }
     pub fn snd_wnd(&self) -> u32 {
         self.snd_wnd
+    }
+    /// The shift of the peer's windows (0 unless scaling was negotiated).
+    pub fn snd_wscale(&self) -> u8 {
+        self.snd_wscale
+    }
+    /// The shift of our advertised windows (0 unless scaling was negotiated).
+    pub fn rcv_wscale(&self) -> u8 {
+        self.rcv_wscale
+    }
+    /// The right edge R accepts (and backs with its slack): it never moves left, and what was advertised is inside it.
+    pub fn rcv_edge(&self) -> u32 {
+        self.rcv_adv
+    }
+    /// The send buffer's current size.
+    pub fn snd_buf_size(&self) -> usize {
+        self.sbuf.capacity()
+    }
+    /// The receive buffer's current size (the slack not counted).
+    pub fn rcv_buf_size(&self) -> usize {
+        self.rbuf.capacity()
+    }
+    /// What the connection's buffers hold in memory: S, R and R's window-scale slack. The owner charges this.
+    pub fn charged_bytes(&self) -> usize {
+        crate::footprint::heap_footprint(self.sbuf.capacity()) + self.rbuf.charged()
+    }
+    /// What the counters of the owner should add, since the last call.
+    pub fn take_notes(&mut self) -> Notes {
+        core::mem::take(&mut self.notes)
     }
     pub fn rto(&self) -> &Rto {
         &self.rto
@@ -366,6 +671,10 @@ impl Conn {
     }
 
     fn established(&mut self, now: Instant) {
+        debug_assert!(
+            !self.unbuffered,
+            "a connection with no rings never establishes"
+        );
         self.state = if self.pending_close {
             State::FinWait1
         } else {
@@ -373,6 +682,7 @@ impl Conn {
         };
         self.pending_close = false;
         self.events.push(Event::Connected);
+        self.notes.wscale_on += u64::from(self.scaling);
         self.last_activity = now;
         self.last_send = now;
         self.cwnd = self.initial_window();
@@ -396,6 +706,7 @@ impl Conn {
     /// Take in-order bytes the peer sent. Freeing buffer space may call for a window update.
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = self.rbuf.read(out);
+        self.consumed += n;
         if n > 0 && self.window_update_due() {
             self.ack_now = true;
         }
@@ -414,7 +725,9 @@ impl Conn {
 
     /// Take `n` bytes that `peek` showed (the application has them now). Freeing space may call for a window update.
     pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.rbuf.readable());
         self.rbuf.consume(n);
+        self.consumed += n;
         if n > 0 && self.window_update_due() {
             self.ack_now = true;
         }
@@ -472,6 +785,7 @@ impl Conn {
         self.syn_pending = false;
         self.synack_pending = false;
         self.rtx_pending = false;
+        self.gbn_next = None;
         self.events.push(Event::Reset(Reason::Aborted));
         if self.rst_pending.is_none() {
             self.state = State::Closed;
@@ -480,36 +794,53 @@ impl Conn {
 
     // ---------------------------------------------------------------- the window we advertise
 
+    /// The natural right edge if the window were opened now: `RCV.NXT` plus the free space, at most the largest window the
+    /// field can say at `shift`.
+    fn natural_edge(&self, shift: u8) -> u32 {
+        let most = (MAX_FIELD << shift) as usize;
+        self.rcv_nxt.wrapping_add(self.rbuf.free().min(most) as u32)
+    }
+
     fn window_update_due(&self) -> bool {
-        let edge = self.rcv_nxt.wrapping_add(self.rbuf.free() as u32);
-        if !seq::gt(edge, self.rcv_adv) {
+        if matches!(self.state, State::SynSent | State::SynReceived) {
+            return false; // a SYN's window is the one that fits the field; the bigger one follows the handshake
+        }
+        let edge = self.natural_edge(self.rcv_wscale);
+        if !seq::gt(edge, self.rcv_nom) {
             return false;
         }
-        let grow = seq::dist(self.rcv_adv, edge) as usize;
+        let grow = seq::dist(self.rcv_nom, edge) as usize;
         grow >= (2 * usize::from(self.cfg.mss)).min(self.rbuf.capacity() / 2)
     }
 
-    /// The window to put in the next segment; the right edge never moves left, and grows only in steps of at least
-    /// `min(MSS, rcv_buf / 2)` (receiver silly-window avoidance).
-    fn advertise(&mut self) -> u16 {
-        let edge = self
-            .rcv_nxt
-            .wrapping_add(self.rbuf.free().min(65535) as u32);
-        if seq::gt(edge, self.rcv_adv) {
-            let step = seq::dist(self.rcv_adv, edge) as usize;
+    /// The window field to put in the next segment (`syn`: of a SYN or SYN-ACK, which is never scaled). The natural edge
+    /// never moves left, and grows only in steps of at least `min(MSS, rcv_buf / 2)` (receiver silly-window avoidance). The
+    /// field is that window rounded up to the scale unit (Linux's `ALIGN`), so what the peer is told is never less than what
+    /// is free; `rcv_adv`, the edge R accepts, is kept at or beyond everything ever advertised, and it is at most
+    /// `2^shift - 1` bytes beyond the natural edge, which is the slack R has behind its size. With shift 0 it is the natural
+    /// edge exactly.
+    fn advertise(&mut self, syn: bool) -> u16 {
+        let shift = if syn { 0 } else { self.rcv_wscale };
+        let edge = self.natural_edge(shift);
+        if seq::gt(edge, self.rcv_nom) {
+            let step = seq::dist(self.rcv_nom, edge) as usize;
             let min_step = usize::from(self.cfg.mss)
                 .min(self.rbuf.capacity() / 2)
                 .max(1);
             if step >= min_step {
-                self.rcv_adv = edge;
+                self.rcv_nom = edge;
             }
         }
-        let w = seq::dist(self.rcv_nxt, self.rcv_adv);
-        if seq::lt(self.rcv_adv, self.rcv_nxt) {
-            0
-        } else {
-            w.min(65535) as u16
+        if seq::lt(self.rcv_nom, self.rcv_nxt) {
+            return 0;
         }
+        let w = seq::dist(self.rcv_nxt, self.rcv_nom);
+        let field = ((w + (1u32 << shift) - 1) >> shift).min(MAX_FIELD);
+        let told = self.rcv_nxt.wrapping_add(field << shift);
+        if seq::gt(told, self.rcv_adv) {
+            self.rcv_adv = told;
+        }
+        field as u16
     }
 
     fn rcv_window(&self) -> u32 {
@@ -518,6 +849,97 @@ impl Conn {
         } else {
             seq::dist(self.rcv_nxt, self.rcv_adv)
         }
+    }
+
+    // ---------------------------------------------------------------- autotuning decisions
+
+    /// Linux's `tcp_rcv_rtt_measure`: a record starts at `RCV.NXT + window`; when `RCV.NXT` reaches it, the time that took is
+    /// a sample of the round trip (the sender sends a window a round trip); the smallest is kept.
+    fn rcv_rtt_measure(&mut self, now: Instant) {
+        if let Some(t0) = self.rtt_time {
+            if seq::lt(self.rcv_nxt, self.rtt_seq) {
+                return;
+            }
+            let m = now.saturating_sub(t0).max(1);
+            if self.rcv_rtt == 0 || m < self.rcv_rtt {
+                self.rcv_rtt = m;
+            }
+        }
+        self.rtt_seq = self.rcv_nxt.wrapping_add(self.rcv_window());
+        self.rtt_time = Some(now);
+    }
+
+    /// Linux's `tcp_rcv_space_adjust` without timestamps: once a receiver round trip has passed, the bytes the application took
+    /// in it say how big R should be. Run at the next segment or poll after a read (the application's reads add to
+    /// `consumed`; time is only known here).
+    fn autotune_rcv(&mut self, now: Instant) {
+        if self.rcv_rtt == 0 || now.saturating_sub(self.space_time) < self.rcv_rtt {
+            return;
+        }
+        let copied = self.consumed as u64;
+        let space = self.space.max(1) as u64;
+        if copied > space && self.cfg.rcv_max() > self.cfg.rcv_buf {
+            let mut rcvwin = 2 * copied + 16 * u64::from(self.cfg.mss);
+            let grow = rcvwin * (copied - space) / space;
+            rcvwin += 2 * grow;
+            let want = rcvwin.min(self.cfg.rcv_max() as u64) as usize;
+            self.want_rcv = self.want_rcv.max(want);
+        }
+        self.space = self.space.max(self.consumed);
+        self.space_time = now;
+        self.consumed = 0;
+    }
+
+    /// Linux's `tcp_should_expand_sndbuf` and `tcp_sndbuf_expand`: an ACK freed send space, the buffer is not locked and fewer
+    /// bytes are in flight than the congestion window allows: the buffer should hold twice the window.
+    fn autotune_snd(&mut self) {
+        if self.cfg.snd_max() <= self.cfg.snd_buf {
+            return;
+        }
+        let in_flight = seq::dist(self.snd_una, self.snd_nxt);
+        if in_flight >= self.cwnd {
+            return;
+        }
+        let floor = 10 * u64::from(self.cfg.mss);
+        let want = (2 * u64::from(self.cwnd).max(floor)).min(self.cfg.snd_max() as u64) as usize;
+        self.want_snd = self.want_snd.max(want);
+    }
+
+    /// The buffer sizes autotuning would like, `(send, receive)`, when either is above the current size (each is the current
+    /// size when it wants no more). A locked direction never wants. The grant is the owner's: `grow`.
+    pub fn buffer_want(&self) -> Option<(usize, usize)> {
+        let (s, r) = (self.sbuf.capacity(), self.rbuf.capacity());
+        let (ws, wr) = (self.want_snd.max(s), self.want_rcv.max(r));
+        (ws > s || wr > r).then_some((ws, wr))
+    }
+
+    /// What `grow(snd, rcv)` adds to [`Conn::charged_bytes`]: the owner charges it before the grant. The sizes are clamped as `grow` clamps them.
+    pub fn grow_cost(&self, snd: usize, rcv: usize) -> usize {
+        let snd = snd.min(self.cfg.snd_max());
+        let rcv = rcv.min(self.cfg.rcv_max());
+        let s = if snd > self.sbuf.capacity() {
+            crate::footprint::heap_footprint(snd)
+                .saturating_sub(crate::footprint::heap_footprint(self.sbuf.capacity()))
+        } else {
+            0
+        };
+        let r = if rcv > self.rbuf.capacity() {
+            let slack = self.rbuf.physical() - self.rbuf.capacity();
+            Reasm::charge_of(rcv, slack).saturating_sub(self.rbuf.charged())
+        } else {
+            0
+        };
+        s + r
+    }
+
+    /// Apply a grant: the buffers become `snd` and `rcv` bytes, never smaller than they are and never above their maxima. Each ring is
+    /// grown alone and all or nothing, so a heap with no room for one leaves it as it was and the other may still grow; returns what
+    /// [`Conn::charged_bytes`] gained (at most the cost the owner charged) and whether the heap refused a ring.
+    pub fn grow(&mut self, snd: usize, rcv: usize) -> (usize, bool) {
+        let before = self.charged_bytes();
+        let s = self.sbuf.grow(snd.min(self.cfg.snd_max()));
+        let r = self.rbuf.grow(rcv.min(self.cfg.rcv_max()));
+        (self.charged_bytes().saturating_sub(before), !(s && r))
     }
 
     // ---------------------------------------------------------------- segments arriving
@@ -531,6 +953,7 @@ impl Conn {
 
     pub fn on_segment(&mut self, s: &Tcp<'_>, now: Instant, challenge: &mut RateLimit) {
         self.stats.segs_in += 1;
+        self.autotune_rcv(now);
         match self.state {
             State::Closed => {}
             State::SynSent => self.input_syn_sent(s, now),
@@ -564,8 +987,9 @@ impl Conn {
         self.rcv_adv = self
             .rcv_nxt
             .wrapping_add(self.rbuf.free().min(65535) as u32);
-        self.peer_mss = s.options.mss.filter(|&m| m > 0).unwrap_or(DEFAULT_PEER_MSS);
-        self.snd_wnd = u32::from(s.window);
+        self.rcv_nom = self.rcv_adv;
+        self.peer_syn_options(&s.options);
+        self.snd_wnd = u32::from(s.window); // a SYN's window is not scaled
         self.snd_wl1 = s.seq;
         self.snd_wl2 = s.ack;
         self.max_wnd = self.snd_wnd;
@@ -619,7 +1043,9 @@ impl Conn {
         // a SYN in SYN-RECEIVED that repeats the one that opened it: the peer retransmitting (answer with the SYN-ACK again),
         // or the SYN-ACK of a simultaneous open (take its ACK)
         let reopen = self.state == State::SynReceived && s.has(tcp::SYN) && s.seq == self.irs;
-        if reopen && !s.has(tcp::ACK) {
+        // (a connection with no rings cannot be finished by a SYN-ACK either: only a segment `establishes_on` allows, after its owner admitted
+        // the rings, does that; this one is taken for the peer's retransmission)
+        if reopen && (!s.has(tcp::ACK) || self.unbuffered) {
             self.synack_pending = true;
             return;
         }
@@ -651,7 +1077,7 @@ impl Conn {
         if self.state == State::SynReceived {
             if seq::lt(self.snd_una, s.ack) && seq::le(s.ack, self.snd_nxt) {
                 self.snd_una = s.ack;
-                self.snd_wnd = u32::from(s.window);
+                self.snd_wnd = self.peer_window(s);
                 self.snd_wl1 = s.seq;
                 self.snd_wl2 = s.ack;
                 self.max_wnd = self.max_wnd.max(self.snd_wnd);
@@ -727,6 +1153,9 @@ impl Conn {
             self.data_base = self.data_base.wrapping_add(acked_data);
             self.snd_una = s.ack;
             self.dup_acks = 0;
+            if !self.in_recovery {
+                self.autotune_snd();
+            }
             self.sample_rtt(s.ack, now);
             self.rtx_count = 0;
             self.oldest_outstanding_since = now;
@@ -737,6 +1166,11 @@ impl Conn {
             };
             if self.rtx_pending && seq::ge(self.snd_una, self.snd_nxt) {
                 self.rtx_pending = false;
+            }
+            match self.gbn_next {
+                Some(_) if seq::ge(self.snd_una, self.snd_nxt) => self.gbn_next = None,
+                Some(p) if seq::lt(p, self.snd_una) => self.gbn_next = Some(self.snd_una),
+                _ => {}
             }
             self.last_activity = now;
             if fin_acked {
@@ -769,7 +1203,7 @@ impl Conn {
             && s.payload.is_empty()
             && !s.has(tcp::SYN)
             && !s.has(tcp::FIN)
-            && u32::from(s.window) == self.snd_wnd
+            && self.peer_window(s) == self.snd_wnd
         {
             self.stats.dup_acks_received += 1;
             self.dup_acks += 1;
@@ -777,7 +1211,7 @@ impl Conn {
         }
         // the window: take it from the newest segment (RFC 9293 3.10.7.4)
         if seq::lt(self.snd_wl1, s.seq) || (self.snd_wl1 == s.seq && seq::le(self.snd_wl2, s.ack)) {
-            self.snd_wnd = u32::from(s.window);
+            self.snd_wnd = self.peer_window(s);
             self.snd_wl1 = s.seq;
             self.snd_wl2 = s.ack;
             self.max_wnd = self.max_wnd.max(self.snd_wnd);
@@ -808,7 +1242,17 @@ impl Conn {
             return;
         }
         if self.cwnd < self.ssthresh {
-            self.cwnd = self.cwnd.saturating_add(newly.min(mss));
+            // limited slow start (RFC 3742): above `max_ssthresh` the window grows by a fraction of a segment per ACK, so it
+            // adds at most `max_ssthresh / 2` segments a round trip and does not overshoot a large pipe by a whole window
+            // (without selective acknowledgements the loss of a whole window is repaired one segment a round trip)
+            let max_ssthresh = LIMITED_SLOW_START * mss;
+            let grow = if self.cwnd <= max_ssthresh {
+                newly.min(mss)
+            } else {
+                let k = self.cwnd / (max_ssthresh / 2).max(1);
+                newly.min(mss) / k.max(1)
+            };
+            self.cwnd = self.cwnd.saturating_add(grow.max(1));
         } else {
             let grow = (mss.saturating_mul(mss) / self.cwnd.max(1)).max(1);
             self.cwnd = self.cwnd.saturating_add(grow);
@@ -856,11 +1300,19 @@ impl Conn {
         let r = self.rbuf.insert(off, &data[..keep]);
         if r.dropped_ooo {
             self.stats.ooo_dropped += 1;
+            self.notes.ooo_dropped += 1;
             self.ack_now = true;
             return;
         }
+        if r.pruned_ooo {
+            self.stats.ooo_pruned += 1;
+            self.notes.ooo_pruned += 1;
+        }
         let was_in_order = off == 0;
         self.rcv_nxt = self.rcv_nxt.wrapping_add(r.advanced as u32);
+        if r.advanced > 0 {
+            self.rcv_rtt_measure(now);
+        }
         self.data_segs_rcvd = self.data_segs_rcvd.saturating_add(1);
         if !was_in_order || r.filled_hole || self.rbuf.has_ooo() {
             self.ack_now = true; // out of order, or it filled a hole
@@ -986,6 +1438,7 @@ impl Conn {
                 self.recover = self.snd_nxt;
                 self.rtx_count += 1;
                 self.rtx_pending = true;
+                self.gbn_next = Some(self.snd_una);
                 self.timed = None; // Karn: a retransmitted segment is never timed
                 self.rtx_deadline = Some(now + self.rto.backed_off(self.rtx_count));
             }
@@ -1020,7 +1473,7 @@ impl Conn {
         }
         let with_ack = self.state != State::SynSent;
         let window = if with_ack {
-            self.advertise()
+            self.advertise(flags & tcp::SYN != 0)
         } else {
             self.cfg.rcv_buf.min(65535) as u16
         };
@@ -1050,6 +1503,15 @@ impl Conn {
         Some(n)
     }
 
+    /// The options of our SYN or SYN-ACK: the MSS, and the window scale if we offer it.
+    fn syn_options(&self) -> Vec<u8> {
+        let mut o = tcp::mss_option(self.cfg.mss).to_vec();
+        if let Some(shift) = self.ws_offer {
+            o.extend_from_slice(&tcp::wscale_option(shift));
+        }
+        o
+    }
+
     fn start_rtx_if_idle(&mut self, now: Instant) {
         if self.rtx_deadline.is_none() {
             self.rtx_deadline = Some(now + self.rto.backed_off(self.rtx_count));
@@ -1059,6 +1521,7 @@ impl Conn {
     /// The next segment this connection wants to send, if any: written into `out` as TCP bytes (the caller adds the IP
     /// header). Call until it returns `None`.
     pub fn poll(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        self.autotune_rcv(now);
         if let Some((seq_no, ack, has_ack)) = self.rst_pending.take() {
             let h = Header {
                 src_port: self.tuple.lport,
@@ -1079,7 +1542,7 @@ impl Conn {
         if self.syn_pending {
             self.syn_pending = false;
             let first = self.snd_nxt == self.iss;
-            let opts = tcp::mss_option(self.cfg.mss);
+            let opts = self.syn_options();
             let n = self.build(tcp::SYN, self.iss, 0, &opts, out)?;
             if first {
                 self.snd_nxt = self.iss.wrapping_add(1);
@@ -1094,12 +1557,13 @@ impl Conn {
         if self.synack_pending {
             self.synack_pending = false;
             let first = self.snd_nxt == self.iss;
-            let opts = tcp::mss_option(self.cfg.mss);
+            let opts = self.syn_options();
             if self.rcv_adv == self.rcv_nxt {
                 // the first window we ever offer (the SYN-ACK has no earlier edge to respect)
                 self.rcv_adv = self
                     .rcv_nxt
                     .wrapping_add(self.rbuf.free().min(65535) as u32);
+                self.rcv_nom = self.rcv_adv;
             }
             let n = self.build(tcp::SYN, self.iss, 0, &opts, out)?;
             if first {
@@ -1141,7 +1605,40 @@ impl Conn {
             });
             if len > 0 || fin_here {
                 let flags = if fin_here { tcp::FIN } else { 0 };
+                if self.gbn_next == Some(self.snd_una) {
+                    self.gbn_next =
+                        Some(self.snd_una.wrapping_add(len as u32 + u32::from(fin_here)));
+                }
                 return self.build(flags, self.snd_una, len, &[], out);
+            }
+        }
+        // after a timeout: the segments behind the first are sent again as the window allows
+        if can_send {
+            if let Some(p) = self.gbn_next {
+                if seq::ge(p, self.snd_nxt) {
+                    self.gbn_next = None;
+                } else if seq::dist(self.snd_una, p) < self.cwnd {
+                    let sent_data = if seq::gt(self.snd_nxt, data_end) {
+                        data_end
+                    } else {
+                        self.snd_nxt
+                    };
+                    let left = if seq::gt(sent_data, p) {
+                        seq::dist(p, sent_data) as usize
+                    } else {
+                        0
+                    };
+                    let len = left.min(self.send_mss());
+                    let fin_here = self.fin_seq.is_some_and(|f| {
+                        p.wrapping_add(len as u32) == f && seq::gt(self.snd_nxt, f)
+                    });
+                    if len > 0 || fin_here {
+                        self.gbn_next = Some(p.wrapping_add(len as u32 + u32::from(fin_here)));
+                        let flags = if fin_here { tcp::FIN } else { 0 };
+                        return self.build(flags, p, len, &[], out);
+                    }
+                    self.gbn_next = None;
+                }
             }
         }
         if self.probe_pending && can_send {

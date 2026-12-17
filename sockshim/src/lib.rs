@@ -57,6 +57,7 @@ pub fn errno_of_status(s: i32) -> i32 {
         14 => EISCONN,      // AlreadyConnected
         15 => EHOSTUNREACH, // HostUnreachable
         16 => EINVAL,       // BadHandle: a library bug
+        17 => ENOBUFS,      // NoMemory: an allocation of the stack failed
         -109 => ENETDOWN,   // the registry's UNAVAILABLE: the stack is gone
         _ => EINVAL,
     }
@@ -318,7 +319,7 @@ pub struct Local {
     pub shut_wr: bool,
     /// A connection that was reset, or lost.
     pub failed: bool,
-    /// Bytes read ahead and not handed out yet (the terminal).
+    /// Bytes read ahead and not handed out yet (the terminal); for a listener, that no accept is posted.
     pub pending: bool,
 }
 
@@ -355,7 +356,8 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             set(local.failed, POLLERR | POLLHUP);
         }
         Kind::Listener => {
-            set(has(s::READABLE), POLLIN);
+            // (`pending`: no accept is posted, so a connection in the stack's queue sends no signal; the next `accept` posts or fails)
+            set(has(s::READABLE) || local.pending, POLLIN);
             set(gone, POLLHUP);
         }
         Kind::Udp => {

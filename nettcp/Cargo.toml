@@ -6,6 +6,8 @@ description = "OS track S9: the pure TCP state machine (RFC 9293 core, retransmi
 
 [dependencies]
 netwire = { path = "../netwire" }
+heapcore = { path = "../heapcore" }
+svc = { path = "../svc" }
 
 [dev-dependencies]
 netsim = { path = "../netsim" }

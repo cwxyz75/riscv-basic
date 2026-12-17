@@ -7,6 +7,7 @@
 
 use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 /// The three classes of authority (NET-SPEC 4.4), one registry name each.
@@ -58,6 +59,9 @@ pub mod status {
     pub const HOST_UNREACHABLE: i32 = 15;
     /// A passed handle is not a usable socket (S9-SPEC 8.3).
     pub const BAD_HANDLE: i32 = 16;
+    /// The stack's own heap cannot grow by what the request needs (the stack's job is out of memory): nothing was changed. Not a
+    /// quota (`QUOTA`: an account at a limit of its own) and not the stream pool being full (`NO_BUFFERS`).
+    pub const NO_MEMORY: i32 = 17;
 }
 
 pub mod kind {
@@ -99,27 +103,257 @@ pub mod oflags {
     pub const ALL: u32 = BROADCAST | SRC_ANY | NODELAY;
 }
 
-/// Limits in one place (NET-SPEC 7.4, 10).
+/// Limits in one place (NET-SPEC 7.4, 10; OD406, OD411).
 pub mod limits {
-    /// Connections per client (account): the service connection and its endpoints.
-    pub const CONNS_PER_ACCOUNT: u32 = 32;
-    /// Connections in the whole pool.
-    pub const POOL_CONNS: u32 = 256;
-    /// Bytes of stream buffers one client may reserve, and the pool (S9-SPEC 12). S8 charges none; the model carries them.
-    pub const STREAM_BYTES_PER_ACCOUNT: u32 = 512 * 1024;
-    pub const POOL_STREAM_BYTES: u32 = 4 * 1024 * 1024;
     pub const UDP_MAX: usize = 1472;
     /// The lowest port a normal connection may bind.
     pub const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
-    /// The most ARP entries `GetArp` returns.
-    pub const ARP_MAX: usize = 64;
-    /// Stream buffers: the default each, the range, and the cap on the receive buffer (no window scaling).
-    pub const STREAM_BUF_DEFAULT: u32 = 16 * 1024;
-    pub const STREAM_BUF_MIN: u32 = 4 * 1024;
-    pub const STREAM_BUF_MAX: u32 = 64 * 1024;
-    pub const STREAM_RCV_BUF_MAX: u32 = 65_535;
-    /// Posted accepts one listener may hold.
-    pub const POSTED_ACCEPTS_MAX: usize = 16;
+    /// The most ARP entries `GetArp` returns: the neighbour table's size (`netcore::NEIGH_MAX`, Linux's `gc_thresh3`; a unit test asserts they
+    /// are equal). The reply is `4 + 16 * ARP_MAX` bytes, inside `MAX_MSG_BYTES`.
+    pub const ARP_MAX: usize = 1024;
+    /// Stream buffers, as Linux's sysctls: the send buffer's default (`tcp_wmem[1]`) and the receive buffer's (`tcp_rmem[1]`), the least a
+    /// buffer is (`tcp_*mem[0]`), the most an explicit size gets (`wmem_max`, `rmem_max`), and what autotuning may grow a buffer to
+    /// (`tcp_wmem[2]`, `tcp_rmem[2]`).
+    pub const SND_BUF_DEFAULT: u32 = 16_384;
+    pub const RCV_BUF_DEFAULT: u32 = 131_072;
+    pub const BUF_MIN: u32 = 4_096;
+    pub const BUF_SET_MAX: u32 = 212_992;
+    pub const SND_BUF_AUTO_MAX: u32 = 4_194_304;
+    pub const RCV_BUF_AUTO_MAX: u32 = 6_291_456;
+    /// The largest listen backlog (`net.core.somaxconn`; the accept queue of a listener holds at most this many connections, half-open and
+    /// established). A larger one is clamped to it, as Linux clamps `listen`'s argument.
+    pub const SOMAXCONN: u32 = 4096;
+}
+
+/// The size a stream buffer starts at and the size it may grow to, for the size a client asked for (`Connect` and `Accept`'s `snd_buf` and
+/// `rcv_buf`; wire unchanged). 0 is the default, autotuned: `(default, auto_max)`. Anything else is explicit, clamped to
+/// `[BUF_MIN, BUF_SET_MAX]` and locked (`SO_SNDBUF` and `SO_RCVBUF`): `(v, v)`.
+pub fn buf_plan(asked: u32, default: u32, auto_max: u32) -> (usize, usize) {
+    if asked == 0 {
+        (default as usize, auto_max as usize)
+    } else {
+        let v = asked.clamp(limits::BUF_MIN, limits::BUF_SET_MAX) as usize;
+        (v, v)
+    }
+}
+
+/// The send buffer's start and ceiling for what the client asked for (see [`buf_plan`]).
+pub fn snd_buf_plan(asked: u32) -> (usize, usize) {
+    buf_plan(asked, limits::SND_BUF_DEFAULT, limits::SND_BUF_AUTO_MAX)
+}
+
+/// The receive buffer's start and ceiling for what the client asked for (see [`buf_plan`]).
+pub fn rcv_buf_plan(asked: u32) -> (usize, usize) {
+    buf_plan(asked, limits::RCV_BUF_DEFAULT, limits::RCV_BUF_AUTO_MAX)
+}
+
+/// What `setsockopt(SO_SNDBUF | SO_RCVBUF, v)` stores: `v` clamped to `[BUF_MIN, BUF_SET_MAX]` (Linux's `rmem_max` and `wmem_max`), which goes to the
+/// stack as the explicit, locked size of the next `connect` or `listen` (a negative `v` is 0 on the way in, and so `BUF_MIN`).
+pub fn stored_buf(v: u32) -> u32 {
+    v.clamp(limits::BUF_MIN, limits::BUF_SET_MAX)
+}
+
+/// What `getsockopt(SO_SNDBUF | SO_RCVBUF)` returns for the value stored (0: never set, so the default): twice the stored value, as Linux's
+/// observable doubling.
+pub fn reported_buf(stored: u32, default: u32) -> i32 {
+    if stored == 0 {
+        default as i32
+    } else {
+        stored.saturating_mul(2).min(i32::MAX as u32) as i32
+    }
+}
+
+/// What a record in an ordered map or set costs the heap: the node a lone entry of `entry` bytes (key and value) may need (11 entries and 12
+/// edges, and its header) is at least 5/11 full, so one record's share is that node over 5, and the nodes above it add at most a fifth;
+/// the same figure as `svc::ACCOUNT_BYTES` and `netcore::btree_slot_bytes`. Rounded up to a multiple of 8.
+pub const fn btree_slot_bytes(entry: usize) -> usize {
+    let node = 16 + 11 * entry + 12 * 8;
+    let share = node / 5;
+    (share + share / 5).div_ceil(8) * 8
+}
+
+/// What a charge to an account is rounded up to.
+pub const CHARGE_ROUND: usize = 64;
+
+/// `bytes` rounded up to a multiple of [`CHARGE_ROUND`].
+pub const fn round_charge(bytes: usize) -> usize {
+    bytes.div_ceil(CHARGE_ROUND) * CHARGE_ROUND
+}
+
+/// What one socket the stack holds costs its two indexes (`HeldSocks`): a slot of `held` (koid and peer, 16 bytes) and one of `held_peers`
+/// (8 bytes). Part of a stream's `CONN_BYTES`.
+pub const HELD_SOCK_BYTES: usize = btree_slot_bytes(16) + btree_slot_bytes(8);
+
+/// The sockets the stack holds (S9-SPEC 8.3: a socket may serve one connection only), indexed: `admit` and `forget` each cost a few
+/// map operations whatever the number held, so a stack with no count on its connections never walks a list of them.
+#[derive(Default)]
+pub struct HeldSocks {
+    /// Each held socket's koid to its peer's.
+    held: BTreeMap<u64, u64>,
+    /// The peers of the held sockets.
+    peers: BTreeSet<u64>,
+    /// Map operations made (a lookup, an insert or a removal each count one): what the step-count tests read.
+    #[doc(hidden)]
+    pub ops: u64,
+}
+
+impl HeldSocks {
+    pub fn new() -> HeldSocks {
+        HeldSocks::default()
+    }
+
+    /// How many sockets are held.
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    /// Hold the socket `koid`, whose peer is `peer`: refused (`false`, nothing changes) for a socket already held, the peer of one held, or a
+    /// socket whose peer is held. At most 5 map operations.
+    pub fn admit(&mut self, koid: u64, peer: u64) -> bool {
+        self.ops += 3;
+        if self.held.contains_key(&koid)
+            || self.peers.contains(&koid)
+            || self.held.contains_key(&peer)
+        {
+            return false;
+        }
+        self.ops += 2;
+        self.held.insert(koid, peer);
+        self.peers.insert(peer);
+        true
+    }
+
+    /// Let go of the socket `koid` (not held: nothing happens). At most 2 map operations.
+    pub fn forget(&mut self, koid: u64) {
+        self.ops += 1;
+        if let Some(peer) = self.held.remove(&koid) {
+            self.ops += 1;
+            self.peers.remove(&peer);
+        }
+    }
+}
+
+/// The buffer wants a pool had no room for, each with what it costs: `cheapest` is the one to try first, and when it does not fit nothing
+/// dearer does, so no want waits behind one it could pass. Every operation is one or two map steps.
+#[derive(Default, Debug)]
+pub struct Parked {
+    by_id: BTreeMap<u32, u64>,
+    by_cost: BTreeSet<(u64, u32)>,
+}
+
+impl Parked {
+    /// `id` waits for `cost` bytes (replacing what it waited for).
+    pub fn park(&mut self, id: u32, cost: u64) {
+        if let Some(old) = self.by_id.insert(id, cost) {
+            self.by_cost.remove(&(old, id));
+        }
+        self.by_cost.insert((cost, id));
+    }
+    pub fn unpark(&mut self, id: u32) {
+        if let Some(old) = self.by_id.remove(&id) {
+            self.by_cost.remove(&(old, id));
+        }
+    }
+    /// The want that costs least: `(cost, id)`.
+    pub fn cheapest(&self) -> Option<(u64, u32)> {
+        self.by_cost.first().copied()
+    }
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
+/// The stack's memory for streams, worked out once at start from the machine and the room its job has (KLIM9): Linux's `tcp_mem[2]` (3/32 of
+/// RAM) bounded by what the job can hold, and the ceilings of orphans and TIME-WAIT records from RAM (`tcp_init`'s `ehash / 2`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Budget {
+    /// The pool `P`: the most the stack's streams may hold in buffers and records.
+    pub pool: u64,
+    /// The established-hash size: one slot for each 128 KiB of RAM, a power of two.
+    pub ehash: u64,
+    /// Most connections kept as orphans, and most TIME-WAIT records: `ehash / 2`.
+    pub max_orphans: u64,
+    pub max_tw: u64,
+    /// What the core may hold in frames (queued packets, the transmit queue, the loopback queues): an eighth of the pool, which the stack
+    /// charges to the pool at start, so that the pool's arithmetic stays exact and a datagram storm cannot grow it past its budget (NLIM4).
+    pub frames: u64,
+}
+
+impl Budget {
+    /// `ram` bytes of memory in the machine, `room` bytes of the stack's job that it may use (the job's room in pages times 4096, three
+    /// quarters of it: a quarter stays for the stack's own heap, tables and fragmentation; see [`Budget::room_of_pages`]).
+    pub fn compute(ram: u64, room: u64) -> Budget {
+        let pool = (ram / 32 * 3).min(room);
+        let ehash = (ram / 131_072).max(1).next_power_of_two();
+        Budget {
+            pool,
+            ehash,
+            max_orphans: (ehash / 2).max(1),
+            max_tw: (ehash / 2).max(1),
+            frames: pool / 8,
+        }
+    }
+
+    /// The pages the stack's budget is taken from: the limit in force on its job (`pages_in_force`, the smallest `pages` limit along the
+    /// job's chain, at most the machine's commit limit) less what the stack's **own** job has used. The job's `pages_room` is not used: it
+    /// is the smallest `limit - usage` along the whole chain, so it falls with whatever else is committed under the same ancestors when it
+    /// is read, a dead stack's pages not yet given back included, and a restarted stack would read a smaller room than its predecessor and
+    /// start with a smaller pool (NLIM3). The limit in force and the stack's own use are the same for every start of the same stack.
+    pub fn pages_for_budget(pages_in_force: u64, own_pages_used: u64) -> u64 {
+        pages_in_force.saturating_sub(own_pages_used)
+    }
+
+    /// The pool's share of a job's room: `pages_room` pages, three quarters of the bytes.
+    pub fn room_of_pages(pages_room: u64) -> u64 {
+        (u128::from(pages_room) * 4096 * 3 / 4).min(u128::from(u64::MAX)) as u64
+    }
+
+    /// The pressure marks of the pool (Linux's `tcp_mem[0..1]`): on above two thirds, off below a half.
+    pub fn pressure(&self) -> Pressure {
+        Pressure::new(self.pool)
+    }
+}
+
+/// Memory pressure with hysteresis (Linux's `tcp_mem[1]` and `[0]`): it is on once the pool's use goes above `2P/3` and off again when
+/// it falls below `P/2`. While it is on, growth is not granted (a connection's start size still is).
+#[derive(Clone, Copy, Debug)]
+pub struct Pressure {
+    on_above: u64,
+    off_below: u64,
+    on: bool,
+}
+
+impl Pressure {
+    pub fn new(pool: u64) -> Pressure {
+        Pressure {
+            on_above: (u128::from(pool) * 2 / 3) as u64,
+            off_below: pool.div_ceil(2),
+            on: false,
+        }
+    }
+
+    /// The pool's use is now `used`: say whether pressure is on.
+    pub fn update(&mut self, used: u64) -> bool {
+        if self.on {
+            if used < self.off_below {
+                self.on = false;
+            }
+        } else if used > self.on_above {
+            self.on = true;
+        }
+        self.on
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
 }
 
 /// `netd`'s own counters in a `GetStats` answer (the core's are its `netcore::Counters`, numbered from 0, and the ring's follow them).
@@ -130,6 +364,14 @@ pub mod netd_stat {
     pub const TIMER_WAKES: u16 = 1001;
     /// Connections looked at: each stream pumped, each posted accept weighed, each connection the core ran a timer for or asked for segments.
     pub const CONN_WORK: u16 = 1002;
+    /// Gauges of the stream pool (NLIM2): its size `P`, what is charged to it now, whether pressure is on (0 or 1), the most orphans and
+    /// TIME-WAIT records kept, and the largest receive buffer any connection has had.
+    pub const POOL_BYTES: u16 = 1003;
+    pub const POOL_USED: u16 = 1004;
+    pub const POOL_PRESSURE: u16 = 1005;
+    pub const MAX_ORPHANS: u16 = 1006;
+    pub const MAX_TW: u16 = 1007;
+    pub const RCV_BUF_LARGEST: u16 = 1008;
 }
 
 /// Every request of the network protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
@@ -176,6 +418,11 @@ pub enum Request {
         local_port: u16,
         local_addr: [u8; 4],
         oflags: u32,
+        /// A TCP listener's backlog (netd clamps it to `[1, limits::SOMAXCONN]`) and its default buffer sizes, which the connections
+        /// it queues are made with (0: the defaults, autotuned; `Connect`'s rule). Zero for every other kind.
+        backlog: u32,
+        snd_buf: u32,
+        rcv_buf: u32,
     },
     SetConfig {
         addr: [u8; 4],
@@ -204,12 +451,18 @@ pub fn encode_request(txid: u32, flags: u16, r: &Request) -> Vec<u8> {
             local_port,
             local_addr,
             oflags,
+            backlog,
+            snd_buf,
+            rcv_buf,
         } => {
             let mut v = Vec::new();
             v.extend_from_slice(&kind.to_le_bytes());
             v.extend_from_slice(&local_port.to_le_bytes());
             v.extend_from_slice(local_addr);
             v.extend_from_slice(&oflags.to_le_bytes());
+            v.extend_from_slice(&backlog.to_le_bytes());
+            v.extend_from_slice(&snd_buf.to_le_bytes());
+            v.extend_from_slice(&rcv_buf.to_le_bytes());
             (op::OPEN, v)
         }
         Request::SetConfig {
@@ -245,11 +498,14 @@ pub fn decode_request(b: &[u8]) -> Result<(u32, u16, Request), Malformed> {
     let ip = |at: usize| -> Option<[u8; 4]> { body.get(at..at + 4)?.try_into().ok() };
     let req = match (op, body.len()) {
         (op::INFO, 0) => Request::Info,
-        (op::OPEN, 12) => Request::Open {
+        (op::OPEN, 24) => Request::Open {
             kind: rd_u16(body, 0).ok_or(bad)?,
             local_port: rd_u16(body, 2).ok_or(bad)?,
             local_addr: ip(4).ok_or(bad)?,
             oflags: rd_u32(body, 8).ok_or(bad)?,
+            backlog: rd_u32(body, 12).ok_or(bad)?,
+            snd_buf: rd_u32(body, 16).ok_or(bad)?,
+            rcv_buf: rd_u32(body, 20).ok_or(bad)?,
         },
         (op::SET_CONFIG, 16) => Request::SetConfig {
             addr: ip(0).ok_or(bad)?,
@@ -377,6 +633,13 @@ pub mod notice {
     pub const ACCEPTED: u16 = 20;
     /// SYNs are being dropped for want of posted accepts.
     pub const ACCEPT_STARVED: u16 = 21;
+    /// On a listener's channel: memory has come back after a posted accept was refused for want of it (`NO_BUFFERS`, `NO_MEMORY`); post
+    /// again. Sent once for each refusal, never while the stack has no room.
+    pub const ROOM: u16 = 22;
+    /// On a listener's channel: a connection was established and waits in the stack's accept queue (no accept was posted for it). One
+    /// for each, for a client that watches the channel (an edge for each arrival); `accept` reads past it and the connection comes with
+    /// the next posted accept.
+    pub const QUEUED: u16 = 23;
 }
 
 /// `Reset` reasons (the `detail` of a `RESET` notice).
@@ -744,6 +1007,18 @@ mod tests {
                 local_port: 7777,
                 local_addr: [0; 4],
                 oflags: oflags::BROADCAST,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
+            },
+            Request::Open {
+                kind: kind::TCP_LISTENER,
+                local_port: 80,
+                local_addr: [0; 4],
+                oflags: 0,
+                backlog: limits::SOMAXCONN,
+                snd_buf: 4096,
+                rcv_buf: 8192,
             },
             Request::SetConfig {
                 addr: [10, 0, 2, 15],
@@ -770,10 +1045,16 @@ mod tests {
                     kind: 1,
                     local_port: 0x1e61,
                     local_addr: [0; 4],
-                    oflags: 2
+                    oflags: 2,
+                    backlog: 4096,
+                    snd_buf: 0,
+                    rcv_buf: 0,
                 }
             ),
-            [1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0x61, 0x1e, 0, 0, 0, 0, 2, 0, 0, 0]
+            [
+                1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0x61, 0x1e, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x10, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0
+            ]
         );
     }
 
@@ -802,6 +1083,9 @@ mod tests {
                 local_port: 1,
                 local_addr: [0; 4],
                 oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
             },
         );
         open.pop();
@@ -897,6 +1181,40 @@ mod tests {
     }
 
     #[test]
+    fn a_full_arp_table_round_trips_and_one_more_is_refused() {
+        use super::limits::ARP_MAX;
+        assert_eq!(
+            ARP_MAX,
+            netcore::NEIGH_MAX,
+            "GetArp can say the whole neighbour table"
+        );
+        let rows: Vec<ArpRow> = (0..ARP_MAX as u32)
+            .map(|i| {
+                (
+                    [10, 0, (i >> 8) as u8, i as u8],
+                    [2, 0, 0, 0, 0, i as u8],
+                    i,
+                )
+            })
+            .collect();
+        let b = encode_arp(&rows);
+        assert_eq!(b.len(), 4 + 16 * ARP_MAX, "16,388 bytes");
+        assert!(b.len() <= abi::limits::MAX_MSG_BYTES);
+        assert_eq!(decode_arp(&b), Some(rows.clone()));
+        // a count of 1,025 is refused, whatever follows it
+        let mut over = vec![0u8; 4 + 16 * (ARP_MAX + 1)];
+        over[..4].copy_from_slice(&(ARP_MAX as u32 + 1).to_le_bytes());
+        assert_eq!(decode_arp(&over), None);
+        // and an encoder given more than the table holds says only the table's worth
+        let mut more = rows;
+        more.push(([9; 4], [9; 6], 9));
+        assert_eq!(
+            decode_arp(&encode_arp(&more)).map(|r| r.len()),
+            Some(ARP_MAX)
+        );
+    }
+
+    #[test]
     fn tables_round_trip() {
         let arp = vec![
             ([10, 0, 2, 2], [1, 2, 3, 4, 5, 6], 1234u32),
@@ -904,7 +1222,11 @@ mod tests {
         ];
         assert_eq!(decode_arp(&encode_arp(&arp)), Some(arp));
         assert_eq!(decode_arp(&[1, 0, 0, 0]), None, "a count with no entries");
-        assert_eq!(decode_arp(&[65, 0, 0, 0]), None, "more than the bound");
+        assert_eq!(
+            decode_arp(&[65, 0, 0, 0]),
+            None,
+            "a count with no rows behind it"
+        );
         let st = vec![(0u16, 5u64), (7, u64::MAX)];
         assert_eq!(decode_stats(&encode_stats(&st)), Some(st));
         assert_eq!(decode_stats(&[2, 0, 0, 0, 0]), None);
@@ -928,6 +1250,9 @@ mod tests {
                     local_port: 7,
                     local_addr: [1; 4],
                     oflags: 3,
+                    backlog: 5,
+                    snd_buf: 6,
+                    rcv_buf: 7,
                 },
             ),
             encode_request(

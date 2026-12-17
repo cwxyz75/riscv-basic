@@ -35,6 +35,7 @@ pub mod pager;
 mod proc;
 pub mod reclaim;
 pub mod roots;
+pub mod rounds;
 mod spaces;
 pub use spaces::{
     call_spaces, call_spaces_with, clone_source, spawn_target, start_target, Held, Owners, Procs,
@@ -57,8 +58,8 @@ pub use walks::{copy_sync_all, MemCtx, VmoWalk, WalkEnd, WithMem};
 pub mod exception;
 pub use job::{job_call, job_ledger_call, job_object_destroyed, job_status, process_left_job};
 pub use lifecycle::{
-    job_kill_begin, job_kill_next, job_set_sched, job_set_sched_own, kill_target, stop_target,
-    thread_set_sched_target, thread_target, SchedTarget,
+    job_cap_threads, job_kill_begin, job_kill_next, job_set_sched, job_set_sched_own, kill_target,
+    live_batch, stop_target, thread_set_sched_target, thread_target, SchedTarget, CAP_BATCH,
 };
 #[cfg(feature = "host")]
 pub use part::HostParts;
@@ -72,10 +73,15 @@ pub use proc::{
     put_process, tables_current, tables_prepare, tables_step, tables_undo_step, visit_in,
     visit_owner, vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take,
     vmo_range_unmap_in, vmo_range_unmap_owner, AsCall, CallCtx, CloneRun, LibRange, LibSeg,
-    Machine, MapInfoCall, NoMap, PCtx, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom,
-    ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc,
-    ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
-    PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
+    Machine, MapInfoCall, NoMap, PCtx, PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec,
+    ProcRoom, ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
+    RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,
+    MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    UNMAP_STEP_PTES,
+};
+pub use rounds::{
+    map_rounds, map_section, map_section_with, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps,
+    Stale,
 };
 pub use state::{
     hart, host_cells, host_kobjs, AsProcCx, Left, ProcCx, Shared, ThreadStart, Unit, UserState,

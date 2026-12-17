@@ -11,10 +11,12 @@
 
 extern crate alloc;
 
+pub mod chains;
+
 use alloc::vec::Vec;
 
-pub const MAX_STAGES: usize = 16;
-pub const MAX_WORDS: usize = 64;
+// (A line has no count of stages or words to refuse: both are bounded by the line, which the terminal bounds (`proto::tty::CANON_MAX`), and
+// what reaches a program by the startup message's own limits; each stage is a process of the `apps` job, which its quota bounds.)
 
 /// One stage of a pipeline: the command name followed by its arguments.
 pub type Stage = Vec<Vec<u8>>;
@@ -25,8 +27,6 @@ pub enum ParseError {
     UnterminatedQuote,
     /// A `|` with no command on one side of it.
     EmptyStage,
-    TooManyStages,
-    TooManyWords,
 }
 
 impl ParseError {
@@ -35,8 +35,6 @@ impl ParseError {
         match self {
             ParseError::UnterminatedQuote => "unterminated quote",
             ParseError::EmptyStage => "empty command in pipeline",
-            ParseError::TooManyStages => "too many commands in pipeline",
-            ParseError::TooManyWords => "too many words",
         }
     }
 }
@@ -50,17 +48,12 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
     let mut quote: Option<u8> = None;
     let mut seen_pipe = false;
     let mut i = 0;
-    let end_word =
-        |words: &mut Stage, cur: &mut Vec<u8>, in_word: &mut bool| -> Result<(), ParseError> {
-            if *in_word {
-                if words.len() >= MAX_WORDS {
-                    return Err(ParseError::TooManyWords);
-                }
-                words.push(core::mem::take(cur));
-                *in_word = false;
-            }
-            Ok(())
-        };
+    let end_word = |words: &mut Stage, cur: &mut Vec<u8>, in_word: &mut bool| {
+        if *in_word {
+            words.push(core::mem::take(cur));
+            *in_word = false;
+        }
+    };
     while i < line.len() {
         let b = line[i];
         i += 1;
@@ -77,14 +70,11 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
                 quote = Some(b);
                 in_word = true;
             }
-            b' ' | b'\t' => end_word(&mut words, &mut cur, &mut in_word)?,
+            b' ' | b'\t' => end_word(&mut words, &mut cur, &mut in_word),
             b'|' => {
-                end_word(&mut words, &mut cur, &mut in_word)?;
+                end_word(&mut words, &mut cur, &mut in_word);
                 if words.is_empty() {
                     return Err(ParseError::EmptyStage);
-                }
-                if stages.len() + 1 >= MAX_STAGES {
-                    return Err(ParseError::TooManyStages);
                 }
                 stages.push(core::mem::take(&mut words));
                 seen_pipe = true;
@@ -99,15 +89,12 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
     if quote.is_some() {
         return Err(ParseError::UnterminatedQuote);
     }
-    end_word(&mut words, &mut cur, &mut in_word)?;
+    end_word(&mut words, &mut cur, &mut in_word);
     if words.is_empty() {
         if seen_pipe {
             return Err(ParseError::EmptyStage); // `a |`
         }
         return Ok(stages); // an empty or comment-only line
-    }
-    if stages.len() >= MAX_STAGES {
-        return Err(ParseError::TooManyStages);
     }
     stages.push(words);
     Ok(stages)
@@ -182,6 +169,40 @@ pub fn may_pass_on(held: Option<&[Held]>, name: &[u8], source: &[u8], writable: 
     }
 }
 
+/// Is `status` a refusal for want of room: the machine has no memory, a job is at a memory limit (the kernel's `Quota`, `ENOMEM` to C as for no
+/// memory, OD188), or a file account is at its limit (the file `QUOTA`)? A start that meets one is refused (QDEF1), never run without what it could not be given.
+pub fn out_of_room(status: i32) -> bool {
+    status == abi::status::Status::NoMemory.code()
+        || status == abi::status::Status::Quota.code()
+        || status == proto::file::status::QUOTA
+}
+
+/// The status a program that asked the shell to start a program is answered when the start was refused with `status` (from the launcher, a file
+/// server or the shell's own calls; not a missing program or an ABI mismatch, which have their own). The kernel's `NoMemory` and `Quota` are the
+/// program's `ENOMEM` (libc maps -5), a limit of an account or on processes is `QUOTA` (`EAGAIN`), and the rest (a server that did not answer, a
+/// bad request) `UNAVAILABLE` (`EIO`): the same whoever refused (the launcher's and the shell's own mint of an account agree, QDEF1).
+pub fn refusal_status(status: i32) -> i32 {
+    if status == abi::status::Status::NoMemory.code() || status == abi::status::Status::Quota.code()
+    {
+        abi::status::Status::NoMemory.code()
+    } else if status == proto::file::status::QUOTA {
+        proto::file::status::QUOTA
+    } else {
+        proto::file::status::UNAVAILABLE
+    }
+}
+
+/// The words a user is told for a start refused with `status` while `what` was being done.
+pub fn refusal_text(what: &str, status: i32) -> alloc::string::String {
+    use alloc::format;
+    let kind = match refusal_status(status) {
+        s if s == abi::status::Status::NoMemory.code() => "no memory",
+        s if s == proto::file::status::QUOTA => "quota",
+        _ => "could not start",
+    };
+    format!("{kind}: {what} ({status})")
+}
+
 /// Does a file server's refusal to make a program's account end the start of the program (T294, OD197)? Yes for want of room (`QUOTA`, no
 /// memory, no answer in time) and for limits the server found wrong (`BAD_REQUEST`: a request looser than the starter's account, or a
 /// file-bytes limit it cannot hold): the program is never run outside the account that was meant for it, and the status is what the
@@ -190,6 +211,7 @@ pub fn account_refusal_ends_start(status: i32) -> bool {
     status == proto::file::status::QUOTA
         || status == proto::file::status::BAD_REQUEST
         || status == abi::status::Status::NoMemory.code()
+        || status == abi::status::Status::Quota.code()
         || status == abi::status::Status::TimedOut.code()
 }
 
@@ -214,41 +236,20 @@ pub fn mint_outcome<T>(answer: Result<T, i32>) -> Mint<T> {
     }
 }
 
-/// File bytes a program may hold at a file server unless it is known to write more.
-pub const FILE_BYTES_DEFAULT: u32 = 1024 * 1024;
-/// File bytes of the programs that write files (`busybox`, `ctest`, `sqlite3`).
-pub const FILE_BYTES_WRITER: u32 = 4 * 1024 * 1024;
-
-/// The limits the shell sets on a program's account at each file server (T293, OD191, R-SPEC section 4): R-SPEC's default of 16
-/// connections, 64 KiB held and 16 requests in flight, and a larger account for the few programs that are known to open many
-/// files at once. `cap` is the account of the program that starts this one (a program started by a program), the outer cap: nothing
-/// in it is more than the starter's, so what all a program starts holds together stays within the program's own limit.
+/// The limits the shell sets on a program's account at each file server (QDEF2, OD409): one rule for every program, no table keyed on its
+/// name. `base` is what the session gives each program, `profile::program_account` of its profile's quota (none of its own in every field
+/// when the profile has no quota, a share of the quota's memory in file bytes and held bytes when it has). `cap` is the account of the program that
+/// starts this one (a program started by a program), the outer cap: nothing in it is more than the starter's, so what all a program starts
+/// holds together stays within the program's own limit; a field of none never lowers another (`u32::MAX` is the largest value).
 ///
-/// Every program also gets an explicit file-bytes limit (OD197, the `c` of the Account request): 1 MiB by default, 2 MiB for `lua`, 4 MiB
-/// for the programs that write files (`busybox`, `ctest`, `sqlite3`). It is never none, so a program is always below its starter in
-/// the file server's pool, and the starter keeps room to write after it. (A file is charged to the account that made it, so the limit binds the files a program creates, not ones it grows that its starter made.)
-pub fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
-    let mut l = svc::DEFAULT_LIMITS;
-    l.file_bytes = FILE_BYTES_DEFAULT;
-    match prog {
-        b"busybox" | b"ctest" => {
-            l.conns = 64;
-            l.file_bytes = FILE_BYTES_WRITER;
-        }
-        b"sqlite3" => {
-            l.conns = 32;
-            l.file_bytes = FILE_BYTES_WRITER;
-        }
-        b"lua" => {
-            l.conns = 32;
-            l.file_bytes = 2 * 1024 * 1024;
-        }
-        _ => {}
-    }
+/// (The ticket gives this function the quota itself; `profile` depends on this crate, so the caller derives the account and passes it.)
+pub fn program_limits(base: svc::Limits, cap: Option<svc::Limits>) -> svc::Limits {
+    let mut l = base;
     if let Some(c) = cap {
         l.conns = l.conns.min(c.conns);
         l.held_bytes = l.held_bytes.min(c.held_bytes);
         l.inflight = l.inflight.min(c.inflight);
+        l.stream_bytes = l.stream_bytes.min(c.stream_bytes);
         l.file_bytes = l.file_bytes.min(c.file_bytes);
     }
     l
@@ -281,49 +282,35 @@ mod tests {
     }
 
     #[test]
-    fn program_limits_are_the_default_but_for_the_programs_known_to_need_more() {
-        let d = svc::Limits {
-            file_bytes: FILE_BYTES_DEFAULT,
-            ..svc::DEFAULT_LIMITS
+    fn program_limits_are_one_rule_for_every_program() {
+        // no profile quota: none of its own in every field, whatever the program is (the shell passes `Limits::NONE`)
+        assert_eq!(program_limits(svc::Limits::NONE, None), svc::Limits::NONE);
+        // a quota's share is the base, and a starter's account only lowers it
+        let base = svc::Limits {
+            held_bytes: 1 << 20,
+            file_bytes: 8 << 20,
+            ..svc::Limits::NONE
         };
-        assert_eq!(program_limits(b"ls", None), d);
-        assert_eq!(program_limits(b"probe", None), d);
-        // the larger accounts of the programs that open many files at once
-        assert_eq!(program_limits(b"busybox", None).conns, 64);
-        assert_eq!(program_limits(b"ctest", None).conns, 64);
-        assert_eq!(program_limits(b"sqlite3", None).conns, 32);
-        assert_eq!(program_limits(b"lua", None).conns, 32);
-        // and nothing else is larger (the held bytes and the requests in flight stay the default)
-        assert_eq!(program_limits(b"busybox", None).held_bytes, d.held_bytes);
-        assert_eq!(program_limits(b"busybox", None).inflight, d.inflight);
-    }
-
-    #[test]
-    fn a_started_program_gets_no_more_than_its_starter_has() {
+        assert_eq!(program_limits(base, None), base);
         let starter = svc::Limits {
             conns: 16,
             held_bytes: 32 * 1024,
             inflight: 8,
-            stream_bytes: 0,
-            file_bytes: u32::MAX,
-        };
-        let l = program_limits(b"busybox", Some(starter));
-        assert_eq!((l.conns, l.held_bytes, l.inflight), (16, 32 * 1024, 8));
-        // a starter with more than the default does not give its child more than the child's own limit
-        let big = svc::Limits {
-            conns: 64,
-            held_bytes: 1 << 20,
-            inflight: 64,
-            stream_bytes: 0,
-            file_bytes: u32::MAX,
+            stream_bytes: 1 << 33,
+            file_bytes: 256 * 1024,
         };
         assert_eq!(
-            program_limits(b"ls", Some(big)),
+            program_limits(base, Some(starter)),
             svc::Limits {
-                file_bytes: FILE_BYTES_DEFAULT,
-                ..svc::DEFAULT_LIMITS
+                conns: 16,
+                held_bytes: 32 * 1024,
+                inflight: 8,
+                stream_bytes: 1 << 33,
+                file_bytes: 256 * 1024,
             }
         );
+        // a starter with none of its own does not loosen the child's, and does not lower it either
+        assert_eq!(program_limits(base, Some(svc::Limits::NONE)), base);
     }
 
     #[test]
@@ -368,47 +355,6 @@ mod tests {
         ] {
             assert_eq!(mint_outcome::<u8>(Err(e)), Mint::Kept, "{e}");
         }
-    }
-
-    #[test]
-    fn every_program_has_an_explicit_file_bytes_limit_and_the_writers_have_more() {
-        for prog in [
-            &b"ls"[..],
-            b"probe",
-            b"cat",
-            b"busybox",
-            b"ctest",
-            b"sqlite3",
-            b"lua",
-        ] {
-            let l = program_limits(prog, None);
-            assert_ne!(l.file_bytes, u32::MAX, "{prog:?} has a limit of its own");
-            assert_ne!(l.file_bytes_wire(), 0);
-        }
-        let d = program_limits(b"ls", None).file_bytes;
-        assert_eq!(d, FILE_BYTES_DEFAULT);
-        for w in [&b"busybox"[..], b"ctest", b"sqlite3"] {
-            assert!(program_limits(w, None).file_bytes > d, "{w:?} writes files");
-        }
-        assert_eq!(
-            program_limits(b"sqlite3", None).file_bytes,
-            FILE_BYTES_WRITER
-        );
-    }
-
-    #[test]
-    fn a_started_programs_file_bytes_are_never_more_than_its_starters() {
-        let mut starter = svc::DEFAULT_LIMITS;
-        starter.file_bytes = 256 * 1024;
-        for prog in [&b"ls"[..], b"busybox", b"sqlite3"] {
-            assert_eq!(program_limits(prog, Some(starter)).file_bytes, 256 * 1024);
-        }
-        // a starter with none of its own does not loosen the child's
-        starter.file_bytes = u32::MAX;
-        assert_eq!(
-            program_limits(b"busybox", Some(starter)).file_bytes,
-            FILE_BYTES_WRITER
-        );
     }
 
     #[test]
@@ -464,18 +410,15 @@ mod tests {
     }
 
     #[test]
-    fn limits() {
-        let ok = vec!["a"; MAX_STAGES].join("|");
-        assert_eq!(p(&ok).unwrap().len(), MAX_STAGES);
-        let too_many = vec!["a"; MAX_STAGES + 1].join("|");
-        assert_eq!(p(&too_many), Err(ParseError::TooManyStages));
-        let words = vec!["w"; MAX_WORDS].join(" ");
-        assert_eq!(p(&words).unwrap()[0].len(), MAX_WORDS);
-        let too_many_words = vec!["w"; MAX_WORDS + 1].join(" ");
-        assert_eq!(p(&too_many_words), Err(ParseError::TooManyWords));
-        // the word limit is per stage
+    fn a_line_has_no_count_limits() {
+        // it was 16 stages and 64 words (`TooManyStages`, `TooManyWords`)
+        let hundred = vec!["a"; 100].join("|");
+        assert_eq!(p(&hundred).unwrap().len(), 100);
+        let words = vec!["w"; 10_000].join(" ");
+        assert_eq!(p(&words).unwrap()[0].len(), 10_000);
         let two = std::format!("{} | {}", words, words);
-        assert_eq!(p(&two).unwrap().len(), 2);
+        let stages = p(&two).unwrap();
+        assert_eq!((stages.len(), stages[1].len()), (2, 10_000));
     }
 
     #[test]

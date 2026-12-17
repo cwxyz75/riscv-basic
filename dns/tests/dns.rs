@@ -256,27 +256,120 @@ fn a_truncated_answer_uses_a_record_it_already_holds_and_otherwise_says_so() {
 }
 
 #[test]
-fn the_cache_expires_evicts_and_ignores_case() {
+fn the_cache_expires_and_ignores_case() {
     let mut c = Cache::new();
     c.put(b"Example.COM.", &[[1, 2, 3, 4]], 10, 0);
     assert_eq!(c.get(b"example.com", 9_999), Some(vec![[1, 2, 3, 4]]));
+    assert_eq!(c.get(b"EXAMPLE.com.", 9_999), Some(vec![[1, 2, 3, 4]]));
     assert_eq!(c.get(b"example.com", 10_000), None, "expired after the TTL");
-    c.put(b"long.test", &[[9, 9, 9, 9]], 100_000, 0);
-    assert!(
-        c.get(b"long.test", 299_999).is_some() && c.get(b"long.test", 300_000).is_none(),
-        "TTL capped at 300 s"
-    );
-    for i in 0..20u8 {
-        c.put(format!("h{i}.test").as_bytes(), &[[i, 0, 0, 1]], 60, 1000);
-    }
-    assert!(c.get(b"h0.test", 2000).is_none(), "the oldest entries went");
-    assert!(c.get(b"h19.test", 2000).is_some());
     c.put(b"none.test", &[], 60, 0);
     c.put(b"zero.test", &[[1, 1, 1, 1]], 0, 0);
     assert!(
         c.get(b"none.test", 1).is_none() && c.get(b"zero.test", 1).is_none(),
         "nothing to cache"
     );
+    // a second answer for a name replaces the first (and its place in the expiry order)
+    c.put(b"re.test", &[[1, 1, 1, 1]], 10, 0);
+    c.put(b"re.test", &[[2, 2, 2, 2]], 100, 0);
+    assert_eq!(c.get(b"re.test", 50_000), Some(vec![[2, 2, 2, 2]]));
+    assert_eq!(c.len(), 1);
+}
+
+#[test]
+fn ttl_is_capped_at_two_hours() {
+    let mut c = Cache::new();
+    c.put(b"long.test", &[[9, 9, 9, 9]], 100_000, 0);
+    assert!(
+        c.get(b"long.test", 7_199_999).is_some() && c.get(b"long.test", 7_200_000).is_none(),
+        "TTL capped at 2 h (systemd-resolved's cache maximum)"
+    );
+    assert_eq!(MAX_TTL_SECS, 7200);
+}
+
+#[test]
+fn a_ttl_with_the_top_bit_set_is_zero() {
+    // RFC 2181 8: not a 68-year lifetime, nothing to cache
+    let mut q = Query::new(b"big.test", 3);
+    q.poll(0);
+    let m = response(3, "big.test", 0, &[rr_ptr(1, 0x8000_0001, &[1, 2, 3, 4])]);
+    assert_eq!(
+        q.on_response(&m),
+        Some(Step::Done(Ok((vec![[1, 2, 3, 4]], 0))))
+    );
+}
+
+#[test]
+fn the_cache_holds_4096_and_evicts_the_soonest_to_expire() {
+    assert_eq!(CACHE_ENTRIES, 4096);
+    let mut c = Cache::new();
+    // the first name has the longest life: the oldest is not what goes
+    c.put(b"first.test", &[[1, 0, 0, 0]], 7000, 0);
+    for i in 0..CACHE_ENTRIES - 1 {
+        c.put(
+            format!("h{i}.test").as_bytes(),
+            &[[2, 0, 0, 1]],
+            100 + i as u32,
+            1000,
+        );
+    }
+    assert_eq!(c.len(), CACHE_ENTRIES, "all of them are held");
+    assert!(c.get(b"h0.test", 2000).is_some() && c.get(b"first.test", 2000).is_some());
+    c.put(b"new.test", &[[3, 0, 0, 1]], 50, 3000);
+    assert_eq!(c.len(), CACHE_ENTRIES, "never above the bound");
+    assert!(
+        c.get(b"h0.test", 4000).is_none(),
+        "the soonest to expire went"
+    );
+    assert!(c.get(b"h1.test", 4000).is_some(), "the next soonest stayed");
+    assert!(
+        c.get(b"first.test", 4000).is_some(),
+        "the oldest stayed: it expires last"
+    );
+    assert!(c.get(b"new.test", 4000).is_some());
+    // a put with all entries expired takes the expired one's place
+    c.put(b"late.test", &[[4, 0, 0, 1]], 50, 400_000);
+    assert!(c.get(b"late.test", 400_001).is_some());
+}
+
+/// The entries a cache examines for 1,000 lookups (`visits`), with `size` names held and none expired.
+fn lookup_visits(size: usize) -> u64 {
+    let mut c = Cache::new();
+    for i in 0..size {
+        c.put(format!("n{i}.test").as_bytes(), &[[1, 0, 0, 1]], 3600, 0);
+    }
+    let before = c.visits();
+    for i in 0..1000 {
+        assert!(c
+            .get(format!("n{}.test", i % size).as_bytes(), 1000)
+            .is_some());
+    }
+    c.visits() - before
+}
+
+#[test]
+fn a_lookup_examines_one_entry_at_any_size() {
+    let (few, many) = (lookup_visits(16), lookup_visits(4096));
+    assert!(few > 0 && few <= 1000, "{few}");
+    assert_eq!(many, few, "4096 entries cost what 16 do");
+}
+
+#[test]
+fn a_lookup_reports_the_smallest_ttl_of_its_answer() {
+    // a CNAME (TTL 30) to an A record (TTL 600): the answer is good for 30 seconds
+    for (cname_ttl, a_ttl, want) in [(30u32, 600u32, 30u32), (600, 7, 7)] {
+        let mut q = Query::new(b"www.example.com", 9);
+        q.poll(0);
+        let cname = rr_ptr(5, cname_ttl, &name_bytes("a.example.net"));
+        let mut a = name_bytes("a.example.net");
+        a.extend_from_slice(&[0, 1, 0, 1]);
+        a.extend_from_slice(&a_ttl.to_be_bytes());
+        a.extend_from_slice(&[0, 4, 5, 6, 7, 8]);
+        let m = response(9, "www.example.com", 0, &[cname, a]);
+        assert_eq!(
+            q.on_response(&m),
+            Some(Step::Done(Ok((vec![[5, 6, 7, 8]], want))))
+        );
+    }
 }
 
 #[test]
@@ -310,7 +403,7 @@ fn a_late_answer_to_an_earlier_send_still_counts_and_a_servfail_does_not_end_the
     let late = response(200, "example.com", 0, &[rr_ptr(1, 60, &[7, 7, 7, 7])]);
     assert_eq!(
         q.on_response(&late),
-        Some(Step::Done(Ok(vec![[7, 7, 7, 7]])))
+        Some(Step::Done(Ok((vec![[7, 7, 7, 7]], 60))))
     );
     assert_eq!(q.on_response(&late), None, "settled once");
     let mut n = Query::new(b"nope.test", 1);

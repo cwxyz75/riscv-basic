@@ -1514,6 +1514,21 @@ pub fn swap_mark_all_due() {
     });
 }
 
+/// `vmo_with_bytes`'s writes, 256 KiB at a time. A frame of its own (KT13).
+#[inline(never)]
+fn write_in_pieces(
+    k: &mut Sec<'_, DirectMap>,
+    id: u64,
+    bytes: &[u8],
+) -> Result<(), kcore::aspace::VmoError> {
+    let mut at = 0u64;
+    for piece in bytes.chunks(256 << 10) {
+        k.vmos.write(k.mm, k.jobs, id, at, piece)?;
+        at = at.saturating_add(piece.len() as u64);
+    }
+    Ok(())
+}
+
 /// A new VMO of a family of its own holding `bytes`, charged to `job` whole (the kernel's images and tables it hands to programs). QUOTA: the
 /// job is at a limit; NO_MEMORY: no memory. A frame of its own (KT13).
 #[inline(never)]
@@ -1523,11 +1538,13 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<u64, Statu
         _ => Status::NoMemory,
     };
     let mut mem = Session::call();
-    let k = mem.fresh()?;
+    let mut k = mem.fresh()?;
     k.vmos.reserve_one()?; // (KT9: the slot's room before anything changes)
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
     let id = k.vmos.create_in(k.jobs, pages, job).map_err(status)?;
-    if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, bytes) {
+    // (in pieces of 256 KiB: a write lists the pages it makes, one entry a page, and the boot image of a debug build is over 4096 pages, a run past the
+    // stated order (OD227 point 7); the VMO is reachable by nobody yet)
+    if let Err(e) = write_in_pieces(&mut k, id, bytes) {
         let _ = k.vmos.release(k.mm, k.jobs, id);
         return Err(status(e));
     }

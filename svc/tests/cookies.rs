@@ -40,7 +40,9 @@ impl Stack {
     }
 
     fn open(&mut self) -> u64 {
-        self.conns.insert(&mut self.accounts, ROOT, ()).unwrap()
+        self.conns
+            .insert(&mut self.accounts, &mut svc::Always, ROOT, ())
+            .unwrap()
     }
 
     /// A request carrying `handles` handles arrives. Returns what was decided.
@@ -231,4 +233,44 @@ fn a_cancelled_pending_cookie_is_forgotten_and_a_new_one_works_but_an_answered_o
     );
     assert_eq!(s.request(k, 3, 0), CookieBegin::New, "a new cookie works");
     assert_eq!(s.request(k, 2, 0), CookieBegin::Replay(b"two".to_vec()));
+}
+
+/// NLIM3: a listener's posted accepts have no count, so a table holds as many pending cookies as the account has room for, and each
+/// `begin`, `record` and `forget` is a lookup: 300,000 pending cookies begun, half answered, half forgotten in well under the time a scan
+/// of the entries would take (tens of billions of entry reads), and the account is whole at the end.
+#[test]
+fn a_table_of_many_pending_cookies_is_indexed() {
+    use svc::CookieTable;
+    let big = Limits {
+        conns: 64,
+        held_bytes: u32::MAX,
+        inflight: 64,
+        stream_bytes: 0,
+        file_bytes: u32::MAX,
+    };
+    let mut accounts = Accounts::new(big);
+    let mut t = CookieTable::new();
+    let n = 300_000u32;
+    let start = std::time::Instant::now();
+    for c in 1..=n {
+        assert_eq!(t.begin(&mut accounts, ROOT, c), CookieBegin::New);
+    }
+    for c in (1..=n).step_by(2) {
+        t.record(&mut accounts, ROOT, c, b"n");
+        assert!(matches!(
+            t.begin(&mut accounts, ROOT, c),
+            CookieBegin::Replay(_)
+        ));
+    }
+    for c in (2..=n).step_by(2) {
+        t.forget(&mut accounts, ROOT, c);
+    }
+    assert_eq!(t.len(), (n / 2) as usize);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "a scan of the entries on each call would be quadratic: {:?}",
+        start.elapsed()
+    );
+    t.release_all(&mut accounts, ROOT);
+    assert!(t.is_empty());
 }

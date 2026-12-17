@@ -452,15 +452,20 @@ pub extern "C" fn getpagesize() -> c_int {
 }
 
 /// `sysconf` for the limits the system has fixed (declared in `unistd.h` since the start, defined with S11-MMAP, whose conformance tests ask
-/// for `_SC_PAGE_SIZE`): the page size and the descriptor table's size. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
+/// for `_SC_PAGE_SIZE`): the argument size (`_SC_ARG_MAX`), the page size and the descriptor table's size, the stream, `atexit` and thread-key limits (none: lists), and the harts. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
     match name {
-        4 => crate::fd::limits().0 as core::ffi::c_long, // _SC_OPEN_MAX
-        30 => 4096,                                      // _SC_PAGESIZE
-        2 => CLK_TCK as core::ffi::c_long,               // _SC_CLK_TCK
+        0 => proto::startup::ARG_MAX as core::ffi::c_long, // _SC_ARG_MAX: Linux's (RLIMIT_STACK / 4 with the 8 MiB default), LLIM3, OD408
+        4 => crate::fd::limits().0 as core::ffi::c_long,   // _SC_OPEN_MAX
+        30 => 4096,                                        // _SC_PAGESIZE
+        2 => CLK_TCK as core::ffi::c_long,                 // _SC_CLK_TCK
         32 => -1, // _SC_SEM_NSEMS_MAX: no limit (the result is -1 with errno untouched, which POSIX says of an indeterminate limit)
         33 => 0x7fff_ffff, // _SC_SEM_VALUE_MAX
+        5 => 16, // _SC_STREAM_MAX: what POSIX guarantees (FOPEN_MAX), not a cap: streams are a list (OD406)
+        87 => i32::MAX as core::ffi::c_long, // _SC_ATEXIT_MAX: a list, as glibc's
+        74 => -1, // _SC_THREAD_KEYS_MAX: no limit (-1 with errno untouched)
+        83 | 84 => rt::library::page().map_or(1, |p| p.harts_online.max(1)) as core::ffi::c_long, // _SC_NPROCESSORS_CONF, _ONLN
         _ => {
             crate::errno::set(22);
             -1
@@ -543,7 +548,7 @@ pub(crate) fn my_process() -> Option<u64> {
 pub(crate) fn pieces_for_fork() -> alloc::vec::Vec<mapcore::Piece> {
     let mut t = MAPS.lock();
     t.keep_shared = true;
-    t.pieces.clone()
+    t.to_vec()
 }
 
 /// In a `fork` child: the handle to its parent's process this table cached is closed (it names the parent), and every anonymous private VMO the
@@ -555,10 +560,14 @@ pub(crate) fn fork_child_fix(remap: &[(u64, u64)]) {
         rt::sys::handle_close(me);
     }
     let mut t = MAPS.lock();
-    for p in t.pieces.iter_mut() {
-        if let Some(&(_, new)) = remap.iter().find(|&&(old, _)| old == p.vmo && p.vmo != 0) {
+    for p in t.iter_mut() {
+        if let Some(new) = mapcore::fork::remapped(remap, p.vmo, &mut ()) {
             p.vmo = new;
         }
+    }
+    // (the count of pieces holding each handle follows the rename)
+    for &(old, new) in remap {
+        t.rename(old, new);
     }
     drop(t);
     for &(old, _) in remap {
@@ -1184,26 +1193,14 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
 /// the earlier pieces done.
 fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), c_int> {
     // (a range that is not all mapped is refused before any child is charged: ENOMEM, as for the rest of `mprotect`)
-    let has = |p: &Piece| {
-        p.end() > lo && p.base < hi && p.src != 0 && p.kind == (Kind::File { shared: false })
-    };
-    if maps.pieces.iter().any(has) && !maps.covered(lo, hi) {
+    let has = |p: &Piece| p.src != 0 && p.kind == (Kind::File { shared: false });
+    if maps.next_from(lo, hi, has).is_some() && !maps.covered(lo, hi) {
         return Err(12);
     }
     let mut at = lo;
     loop {
         // (the table changes under the loop: look again from where we are)
-        let Some(p) = maps
-            .pieces
-            .iter()
-            .find(|p| {
-                p.end() > at
-                    && p.base < hi
-                    && p.src != 0
-                    && p.kind == (Kind::File { shared: false })
-            })
-            .copied()
-        else {
+        let Some(p) = maps.next_from(at, hi, has) else {
             return Ok(());
         };
         let (a, b) = (p.base.max(lo), p.end().min(hi));
@@ -1283,49 +1280,49 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
         }
     }
     // access to a guard range: its pages are committed first (a touch of a page that is not ends the program), the pieces split where the
-    // range cuts them so that each knows whether it is committed
+    // range cuts them so that each knows whether it is committed (a piece that is committed is left whole)
     let mut fresh: alloc::vec::Vec<Piece> = alloc::vec::Vec::new();
     if pf != 0 {
-        let mut i = 0;
-        while i < maps.pieces.len() {
-            let p = maps.pieces[i];
-            let (s, e) = (p.base, p.end());
-            if p.committed || e <= lo || s >= hi {
-                i += 1;
-                continue;
+        // (room is made only if an edge cuts an uncommitted piece: a range of committed pieces needs none)
+        let cuts = |maps: &Table, edge: usize| {
+            maps.piece_at(edge)
+                .is_some_and(|p| !p.committed && p.base < edge)
+        };
+        if (cuts(&maps, lo) || cuts(&maps, hi)) && !maps.reserve(2) {
+            crate::errno::set(12);
+            return -1;
+        }
+        for edge in [lo, hi] {
+            if cuts(&maps, edge) {
+                maps.split_at(edge);
             }
-            let (a, b) = (s.max(lo), e.min(hi));
-            if !maps.reserve(2) || fresh.try_reserve(1).is_err() {
-                undo_commits(&mut maps.pieces, &fresh);
-                crate::errno::set(12);
-                return -1;
+        }
+        let mut failed: Option<c_int> = None;
+        maps.range_mut(lo, hi, |p| {
+            if p.committed || failed.is_some() {
+                return;
             }
-            let mid = Piece {
-                committed: true,
-                ..p.slice(a, b)
-            };
-            let st = commit(p.vmo, mid.off, mid.len as u64);
+            if fresh.try_reserve(1).is_err() {
+                failed = Some(12);
+                return;
+            }
+            let st = commit(p.vmo, p.off, p.len as u64);
             if st != 0 {
-                undo_commits(&mut maps.pieces, &fresh);
-                crate::errno::set(mem_errno(st));
-                return -1;
+                failed = Some(mem_errno(st));
+                return;
             }
-            fresh.push(mid);
-            maps.pieces.remove(i);
-            if b < e {
-                maps.pieces.insert(i, p.slice(b, e));
-            }
-            maps.pieces.insert(i, mid);
-            if a > s {
-                maps.pieces.insert(i, p.slice(s, a));
-                i += 1;
-            }
-            i += 1;
+            p.committed = true;
+            fresh.push(*p);
+        });
+        if let Some(e) = failed {
+            undo_commits(&mut maps, &fresh);
+            crate::errno::set(e);
+            return -1;
         }
     }
     let r = again(|| rt::sys::process_protect(me, addr as u64, size as u64, pf));
     if r.status != 0 {
-        undo_commits(&mut maps.pieces, &fresh);
+        undo_commits(&mut maps, &fresh);
         // (the range is not all mapped: POSIX says ENOMEM; the other refusals are the kernel's own codes)
         crate::errno::set(if r.status == -4 {
             12
@@ -1339,10 +1336,10 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
 
 /// An `mprotect` that was refused gives back what it committed: those pieces are guard pieces again (the split pieces stay split; each is
 /// still a piece of its VMO).
-fn undo_commits(maps: &mut [Piece], fresh: &[Piece]) {
+fn undo_commits(maps: &mut Table, fresh: &[Piece]) {
     for f in fresh {
         again(|| rt::sys::vmo_decommit(f.vmo, f.off, f.len as u64));
-        if let Some(p) = maps.iter_mut().find(|p| p.base == f.base) {
+        if let Some(p) = maps.get_mut(&f.base) {
             p.committed = false;
         }
     }
@@ -1386,13 +1383,8 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
         // one `Sync` for each connection the shared writable file pieces of the range keep (the table is held across the calls: a `munmap` in
         // another thread could close one meanwhile)
         let mut done: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-        for p in maps.pieces.iter() {
-            if p.end() <= lo
-                || p.base >= hi
-                || p.src == 0
-                || p.kind != (Kind::File { shared: true })
-                || done.contains(&p.src)
-            {
+        for p in maps.iter_touching(lo, hi) {
+            if p.src == 0 || p.kind != (Kind::File { shared: true }) {
                 continue;
             }
             if done.try_reserve(1).is_err() {
@@ -1400,7 +1392,12 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
                 return -1;
             }
             done.push(p.src);
-            if let Err(status) = crate::fd::dir_view(p.src).sync() {
+        }
+        // (each connection once: sorted and deduplicated, not searched for each piece)
+        done.sort_unstable();
+        done.dedup();
+        for &src in &done {
+            if let Err(status) = crate::fd::dir_view(src).sync() {
                 crate::errno::set(crate::fd::errno_of(status));
                 return -1;
             }
@@ -1737,30 +1734,77 @@ extern "C" {
     fn mkdir(path: *const c_char, mode: c_int) -> c_int;
 }
 
-unsafe fn env_entries() -> alloc::vec::Vec<*mut c_char> {
-    let mut v = alloc::vec::Vec::new();
-    let mut p = environ;
-    if !p.is_null() {
-        while !(*p).is_null() {
-            v.push(*p);
-            p = p.add(1);
+/// The process's environment: one growable array, NUL-terminated (`v.last()` is null), owned by this library (LLIM3, OD408). `run_main` builds it from the
+/// startup message's environment and points `environ` at it; `setenv`, `putenv`, `unsetenv` and `clearenv` edit it in place, so a call costs the time of its
+/// scan and leaks no array. **Strings** a call makes stay leaked (a `getenv` result stays valid: glibc's choice); an array is never leaked by a call, but for the one a program's own assignment to `environ` replaced (it may still hold that pointer).
+struct EnvArray {
+    v: alloc::vec::Vec<*mut c_char>,
+}
+
+// SAFETY: the pointers are NUL-terminated strings that live (leaked) as long as the process; every use of the array is under the `ENV` lock.
+unsafe impl Send for EnvArray {}
+
+/// The lock of [`EnvArray`]: taken by the four editing calls only (`getenv` walks `environ` with no lock, as POSIX lets a program edit `environ` itself).
+/// A leaf: nothing is taken while it is held but the heap's own lock.
+static ENV: rt::sync::Mutex<EnvArray> = rt::sync::Mutex::new(EnvArray {
+    v: alloc::vec::Vec::new(),
+});
+
+/// Make `entries` (leaked NUL-terminated `NAME=value` strings) the environment (`run_main`, once, before `main`).
+///
+/// # Safety
+/// Every pointer is a NUL-terminated string that is never freed; no other thread runs yet.
+pub unsafe fn env_init(entries: alloc::vec::Vec<*mut c_char>) {
+    let mut g = ENV.lock();
+    g.v = entries;
+    g.v.push(core::ptr::null_mut());
+    environ = g.v.as_mut_ptr();
+}
+
+impl EnvArray {
+    /// The program assigned `environ` itself: copy its entries into a fresh array once (the program's array is the program's; it is not freed or edited).
+    unsafe fn adopt(&mut self) -> bool {
+        if core::ptr::eq(environ as *const *mut c_char, self.v.as_ptr()) && !self.v.is_empty() {
+            // (the program may have cut the array short in place, `environ[0] = NULL` say: the first NULL ends it, as it does for every libc)
+            if let Some(n) = self.v.iter().position(|e| e.is_null()) {
+                self.v.truncate(n + 1);
+            }
+            return true;
         }
+        let mut fresh: alloc::vec::Vec<*mut c_char> = alloc::vec::Vec::new();
+        let mut p = environ;
+        if !p.is_null() {
+            while !(*p).is_null() {
+                if fresh.try_reserve(1).is_err() {
+                    return false;
+                }
+                fresh.push(*p);
+                p = p.add(1);
+            }
+        }
+        if fresh.try_reserve(1).is_err() {
+            return false;
+        }
+        fresh.push(core::ptr::null_mut());
+        // (the array `environ` pointed to before is kept, not freed: a program that saved that pointer and puts it back must find it whole. It is the
+        // library's own first array or one this call made, and each swap of `environ` by the program costs one such array, as in glibc)
+        core::mem::forget(core::mem::replace(&mut self.v, fresh));
+        true
     }
-    v
-}
 
-/// Replace the environment array with `v` (a fresh leaked array: a `getenv` result stays valid).
-unsafe fn set_env_entries(mut v: alloc::vec::Vec<*mut c_char>) {
-    v.push(core::ptr::null_mut());
-    let b = alloc::boxed::Box::leak(v.into_boxed_slice());
-    environ = b.as_mut_ptr();
-}
+    /// Where the entry for `name` is (the first), a byte-wise walk that stops at the first byte that differs.
+    unsafe fn index(&self, name: &[u8]) -> Option<usize> {
+        let n = self.v.len().saturating_sub(1);
+        self.v[..n].iter().position(|&e| {
+            name.iter().enumerate().all(|(i, &b)| *e.add(i) as u8 == b)
+                && *e.add(name.len()) as u8 == b'='
+        })
+    }
 
-unsafe fn env_index(v: &[*mut c_char], name: &[u8]) -> Option<usize> {
-    v.iter().position(|&e| {
-        let s = core::ffi::CStr::from_ptr(e).to_bytes();
-        s.len() > name.len() && &s[..name.len()] == name && s[name.len()] == b'='
-    })
+    /// `environ` follows the array (it may have moved when it grew).
+    unsafe fn publish(&mut self) {
+        environ = self.v.as_mut_ptr();
+    }
 }
 
 #[no_mangle]
@@ -1769,12 +1813,19 @@ pub unsafe extern "C" fn putenv(s: *mut c_char) -> c_int {
     let Some(eq) = b.iter().position(|&c| c == b'=') else {
         return unsetenv(s);
     };
-    let mut v = env_entries();
-    match env_index(&v, &b[..eq]) {
-        Some(i) => v[i] = s,
-        None => v.push(s),
+    let mut g = ENV.lock();
+    if !g.adopt() || (g.index(&b[..eq]).is_none() && g.v.try_reserve(1).is_err()) {
+        crate::errno::set(12);
+        return -1;
     }
-    set_env_entries(v);
+    match g.index(&b[..eq]) {
+        Some(i) => g.v[i] = s,
+        None => {
+            let at = g.v.len() - 1;
+            g.v.insert(at, s);
+        }
+    }
+    g.publish();
     0
 }
 
@@ -1789,40 +1840,75 @@ pub unsafe extern "C" fn setenv(
         crate::errno::set(22);
         return -1;
     }
-    let mut v = env_entries();
-    let at = env_index(&v, n);
+    let mut g = ENV.lock();
+    if !g.adopt() {
+        crate::errno::set(12);
+        return -1;
+    }
+    let at = g.index(n);
     if at.is_some() && overwrite == 0 {
         return 0;
     }
+    // (nothing changes if the memory is refused)
+    if at.is_none() && g.v.try_reserve(1).is_err() {
+        crate::errno::set(12);
+        return -1;
+    }
     let val = core::ffi::CStr::from_ptr(value).to_bytes();
     let mut entry: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if entry
+        .try_reserve_exact(n.len() + 1 + val.len() + 1)
+        .is_err()
+    {
+        crate::errno::set(12);
+        return -1;
+    }
     entry.extend_from_slice(n);
     entry.push(b'=');
     entry.extend_from_slice(val);
     entry.push(0);
     let p = alloc::boxed::Box::leak(entry.into_boxed_slice()).as_mut_ptr() as *mut c_char;
     match at {
-        Some(i) => v[i] = p,
-        None => v.push(p),
+        Some(i) => g.v[i] = p,
+        None => {
+            let at = g.v.len() - 1;
+            g.v.insert(at, p);
+        }
     }
-    set_env_entries(v);
+    g.publish();
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
     let n = core::ffi::CStr::from_ptr(name).to_bytes();
-    let mut v = env_entries();
-    if let Some(i) = env_index(&v, n) {
-        v.remove(i);
-        set_env_entries(v);
+    if n.is_empty() || n.contains(&b'=') {
+        crate::errno::set(22);
+        return -1;
     }
+    let mut g = ENV.lock();
+    if !g.adopt() {
+        crate::errno::set(12);
+        return -1;
+    }
+    // (glibc removes every entry of the name; the order of the rest is kept)
+    while let Some(i) = g.index(n) {
+        g.v.remove(i);
+    }
+    g.publish();
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn clearenv() -> c_int {
-    set_env_entries(alloc::vec::Vec::new());
+    let mut g = ENV.lock();
+    g.v.clear();
+    if g.v.try_reserve(1).is_err() {
+        crate::errno::set(12);
+        return -1;
+    }
+    g.v.push(core::ptr::null_mut());
+    g.publish();
     0
 }
 
@@ -2114,8 +2200,8 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_in
             *rlim = [soft, hard];
             return 0;
         }
-        3 => 1024 * 1024,          // RLIMIT_STACK (the main thread's stack)
-        0 | 1 | 2 | 9 => u64::MAX, // CPU, FSIZE, DATA, AS
+        3 => abi::user::STACK_RESERVE_PAGES * 4096, // RLIMIT_STACK: the main stack the spawner made (KLIM4; LLIM4)
+        0 | 1 | 2 | 9 => u64::MAX,                  // CPU, FSIZE, DATA, AS
         _ => {
             crate::errno::set(22);
             return -1;

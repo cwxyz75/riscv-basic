@@ -12,15 +12,29 @@ use kcore::elf::{self, Source};
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
 /// what it can hold). The VMO handle is the caller's; it is only read.
-pub struct VmoSource {
+pub struct VmoSource<'a> {
     vmo: u64,
     base: u64,
     len: u64,
+    /// A server's request thread that may be cancelled (T377): each read looks at it right before it may wait for the VMO's pager, and a cancelled one fails.
+    cancel: Option<&'a crate::offload::Token>,
 }
 
-impl VmoSource {
+impl<'a> VmoSource<'a> {
+    /// [`VmoSource::new`] whose reads give up when `token` is cancelled (the image is a client's VMO, whose pager may never answer).
+    pub fn with_cancel(
+        vmo: u64,
+        offset: u64,
+        len: u64,
+        token: &'a crate::offload::Token,
+    ) -> Option<VmoSource<'a>> {
+        let mut s = VmoSource::new(vmo, offset, len)?;
+        s.cancel = Some(token);
+        Some(s)
+    }
+
     /// The `len` bytes of `vmo` from `offset`; `None` if they are not inside the VMO (or the VMO cannot be asked its size).
-    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource> {
+    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource<'a>> {
         let size = sys::vmo_size(vmo);
         if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
             return None;
@@ -29,11 +43,12 @@ impl VmoSource {
             vmo,
             base: offset,
             len,
+            cancel: None,
         })
     }
 }
 
-impl Source for VmoSource {
+impl Source for VmoSource<'_> {
     fn len(&self) -> u64 {
         self.len
     }
@@ -44,8 +59,17 @@ impl Source for VmoSource {
         if end > self.len {
             return false;
         }
-        buf.is_empty()
-            || sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
+        if buf.is_empty() {
+            return true;
+        }
+        match self.cancel {
+            Some(t) => t.read_all(self.vmo, self.base + offset, buf) == 0,
+            None => {
+                sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len())
+                    .status
+                    == 0
+            }
+        }
     }
 }
 
@@ -62,6 +86,9 @@ pub enum SpawnError {
     AbiMismatch,
     /// A syscall failed (the kernel status).
     Sys(i32),
+    /// The job holds as many processes as it may (`process_create_in` was refused `QUOTA`): a limit, the `EAGAIN` of `posix_spawn` and not an
+    /// `ENOMEM` (QDEF1 follow-up; a page or kernel-bytes limit is `Sys(QUOTA)`, which C reads as `ENOMEM`, OD188).
+    ProcessLimit,
 }
 
 const PF_R: u64 = 1;
@@ -130,24 +157,31 @@ fn with_debug(startup: &[u8], handles: &[u64]) -> (alloc::vec::Vec<u8>, alloc::v
     if dbg == 0 {
         return plain();
     }
-    let Ok(mut st) = Startup::decode(startup, handles.len()) else {
+    // (LLIM3: only the head is read and written: the strings, inline or in a VMO, are not needed to add a role)
+    let Ok(mut head) = Startup::decode_head(startup, handles.len()) else {
         return plain();
     };
-    if st.roles.iter().any(|(r, _)| *r == Role::Debug) {
+    if head.roles.iter().any(|(r, _)| *r == Role::Debug) {
         return plain();
     }
     let d = sys::handle_duplicate(dbg, Rights::SAME.0);
     if d.status != 0 {
         return plain();
     }
-    st.roles.push((Role::Debug, handles.len() as u32));
-    match st.encode() {
-        Ok(bytes) => {
+    head.roles.push((Role::Debug, handles.len() as u32));
+    let bytes = if head.strings_handle.is_some() {
+        head.encode_split()
+    } else {
+        // inline: the strings follow the head and are copied as they are, with the head rewritten
+        head.encode_inline(&startup[head.head_len..])
+    };
+    match bytes {
+        Some(bytes) => {
             let mut hs = handles.to_vec();
             hs.push(d.a1 as u64);
             (bytes, hs)
         }
-        Err(_) => {
+        None => {
             sys::handle_close(d.a1 as u64);
             plain()
         }
@@ -212,7 +246,26 @@ pub fn spawn_from_vmo_exact(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let Some(src) = VmoSource::new(vmo, offset, len) else {
+    spawn_from_vmo_exact_cancel(vmo, offset, len, startup, handles, job, None)
+}
+
+/// [`spawn_from_vmo_exact`] for a server's request thread (T377): the image is read from a client's VMO, and every read of it gives up when `token` is
+/// cancelled (the spawn then fails with `BadElf`, its handles closed and nothing left behind). Every read of the image is the token's; the label read of the
+/// strings VMO in `handles` is not, so that handle must be the caller's own memory (the launcher copies a client's before it spawns).
+pub fn spawn_from_vmo_exact_cancel(
+    vmo: u64,
+    offset: u64,
+    len: u64,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+    token: Option<&crate::offload::Token>,
+) -> Result<u64, SpawnError> {
+    let src = match token {
+        Some(t) => VmoSource::with_cancel(vmo, offset, len, t),
+        None => VmoSource::new(vmo, offset, len),
+    };
+    let Some(src) = src else {
         for &h in handles {
             sys::handle_close(h);
         }
@@ -243,10 +296,15 @@ fn spawn_src_exact<S: Source + ?Sized>(
     }
     let p = sys::process_create_in(job);
     if p.status != 0 {
-        return early(handles, sys_err(p.status));
+        let e = if p.status == abi::status::Status::Quota.code() {
+            SpawnError::ProcessLimit
+        } else {
+            sys_err(p.status)
+        };
+        return early(handles, e);
     }
     let proc = p.a1 as u64;
-    label_process(proc, startup, handles.len());
+    label_process(proc, startup, handles);
     let mut moved = false;
     let result = build_and_start(proc, &parsed, image, startup, handles, job, &mut moved);
     match result {
@@ -277,13 +335,37 @@ fn spawn_src_exact<S: Source + ?Sized>(
 
 /// Give the new process (the full handle, before it is narrowed) a display name from the program's name in the startup message: the last path component
 /// of `args[0]`. **A label only (NM1)**: a dump or `ps` prints it; nothing looks a process up by it. Errors are ignored (an unnamed process is valid).
-fn label_process(proc: u64, startup: &[u8], handles: usize) {
-    let Ok(st) = proto::startup::Startup::decode(startup, handles) else {
+fn label_process(proc: u64, startup: &[u8], handles: &[u64]) {
+    let Ok(head) = proto::startup::Startup::decode_head(startup, handles.len()) else {
         return;
     };
-    let Some(arg0) = st.args.first() else {
+    // (the first string is all that is wanted: inline it follows the head, and in a VMO it is at its start, one read of a length word and the name's
+    // first 255 bytes, from the spawner's own VMO or the one it was sent: a label read that fails or is refused gives an unnamed process)
+    let mut name = [0u8; 4 + 255];
+    let first: &[u8] = match head.strings_handle {
+        None => startup.get(head.head_len..).unwrap_or(&[]),
+        Some(at) => {
+            let Some(&h) = handles.get(at as usize) else {
+                return;
+            };
+            let want = head.strings_len.min(name.len());
+            if want < 4 {
+                return;
+            }
+            if sys::vmo_read_all(h, 0, &mut name[..want]) != 0 {
+                return;
+            }
+            &name[..want]
+        }
+    };
+    if head.argc == 0 || first.len() < 4 {
+        return;
+    }
+    let n = u32::from_le_bytes([first[0], first[1], first[2], first[3]]) as usize;
+    let Some(arg0) = first.get(4..4 + n.min(first.len() - 4)) else {
         return;
     };
+    // (a name cut short by the 255 bytes read is a label of its tail: the last component of what was read)
     let base = arg0.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     if let Ok(s) = core::str::from_utf8(base) {
         let _ = crate::name::set_fitted(proc, s);
@@ -318,14 +400,10 @@ pub fn map_image_src<S: Source + ?Sized>(
     let mut stack_top = STACK_TOP;
     if parsed.pie {
         // (both reservations stay until both are made, so that the stack cannot be given the image's place; then both go)
-        let Ok(b) = reserve(proc, parsed.span, job) else {
-            return Err(SpawnError::TooBig);
-        };
+        let b = reserve(proc, parsed.span, job).map_err(sys_err)?;
         let st = reserve(proc, (STACK_RESERVE_PAGES + 2) * 4096, job);
         let given = sys::process_unmap_range(proc, b, parsed.span).status;
-        let Ok(st) = st else {
-            return Err(SpawnError::TooBig);
-        };
+        let st = st.map_err(sys_err)?;
         if given != 0
             || sys::process_unmap_range(proc, st, (STACK_RESERVE_PAGES + 2) * 4096).status != 0
         {
@@ -503,16 +581,16 @@ fn build_and_start<S: Source + ?Sized>(
 /// stands until then). A RESERVE VMO is charged nothing until it is committed and this one never is (OD192: an ordinary VMO would be charged its whole size
 /// to `job` for as long as the reservation stands). Only for a process that has not started (nobody else maps into it between this and the mappings that
 /// follow).
-fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, ()> {
+fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
     let v = sys::vmo_create_flags(bytes / 4096, job, abi::vmo_flags::RESERVE);
     if v.status != 0 {
-        return Err(());
+        return Err(v.status);
     }
     let vmo = v.a1 as u64;
     let m = sys::process_map_anywhere(proc, vmo, 0, bytes, PF_R);
     sys::handle_close(vmo);
     if m.status != 0 {
-        return Err(());
+        return Err(m.status);
     }
     Ok(m.a1 as u64)
 }
@@ -545,6 +623,25 @@ impl ImageRef {
         job: u64,
     ) -> Result<u64, SpawnError> {
         spawn_from_vmo_exact(self.vmo, self.offset, self.len, startup, handles, job)
+    }
+
+    /// [`spawn_from_vmo_exact_cancel`] of this image.
+    pub fn spawn_exact_cancel(
+        &self,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+        token: &crate::offload::Token,
+    ) -> Result<u64, SpawnError> {
+        spawn_from_vmo_exact_cancel(
+            self.vmo,
+            self.offset,
+            self.len,
+            startup,
+            handles,
+            job,
+            Some(token),
+        )
     }
 
     /// The whole extent in memory: for a file of data (a table, a manifest) that a service must read whole, never for a program.

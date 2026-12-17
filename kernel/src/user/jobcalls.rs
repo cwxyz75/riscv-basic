@@ -10,7 +10,7 @@ use abi::Handle;
 use kcore::job::JobId;
 
 /// `thread_set_sched(thread, priority, flags)` (P28): the maximum is read with the generation of the job's limits, the priority set, and the
-/// generation read again: a `job_set_sched` that moved it meanwhile may have walked the thread table before the priority was set, so it is capped
+/// generation read again: a `job_set_sched` that moved it meanwhile may have walked its subtree's threads before the priority was set, so it is capped
 /// here.
 #[inline(never)]
 pub(super) fn thread_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
@@ -65,17 +65,20 @@ pub(super) fn job_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
         ksys::job_set_sched_own(&shared.reg, &shared.procs, &mut kmem::lazy_jobs(), me, a)
     })
     .map_err(|e: Status| (e, None, None))?;
-    clamp_below(job, limits);
-    cap_priorities(job);
+    clamp_and_cap(job, limits);
     Ok((None, None))
 }
 
-/// The limits of every job below `job` clamped to `limits` (PR1) and their real-time budgets mirrored into the CPU accounting table (the job's own too), the jobs found
-/// through the child lists and no more than `kcore::job::JOB_WALK_BUDGET` of them a step (KLIM12, KW1): a preemption point between steps, each step in a pin of its
-/// own, none inside one. The walk holds a use of the job it stands on between steps, so the jobs it has not reached cannot be freed under it. The cost follows the
-/// subtree whose limits this call changes, never the number of jobs, and no lock is held across a step (the ordering argument is `Jobs::clamp_below_step`'s).
+/// The limits of every job below `job` clamped to `limits` (PR1) and their real-time budgets mirrored into the CPU accounting table (the job's own too), and the threads
+/// of the subtree held to the maximum their own job now has, in one walk of the subtree (KLIM12, KW1, T375): `Jobs::sched_walk_step` clamps each job when it enters it,
+/// before any of its processes, and gives the processes; no more than `kcore::job::JOB_WALK_BUDGET` jobs a step, each step in a pin of its own, none inside one. A
+/// process's threads are read from its own set 16 at a time (`ksys::live_batch`, as `wake_threads_of`) and capped with no lock held, a preemption point between two batches
+/// and after each process. The walk holds a use of the job it stands on between steps, so the jobs it has not reached cannot be freed under it. The cost follows the
+/// subtree whose limits this call changes, never the number of jobs or threads, no lock is held across a step, nothing is allocated (so the call is not refused for want
+/// of memory) and a thread of another subtree is not looked at. A thread made in the subtree meanwhile starts at a priority under its job's new maximum (the clamp went
+/// first); one that left is skipped by `set_priority`'s own check.
 #[inline(never)]
-fn clamp_below(job: JobId, limits: kcore::job::SchedLimits) {
+fn clamp_and_cap(job: JobId, limits: kcore::job::SchedLimits) {
     let mut walk = pinned(|| {
         let mut guard = kmem::jobs();
         let jobs = guard.jobs();
@@ -83,47 +86,55 @@ fn clamp_below(job: JobId, limits: kcore::job::SchedLimits) {
         jobs.walk(job)
     });
     loop {
-        let more = pinned(|| {
+        let step = pinned(|| {
             let mut guard = kmem::jobs();
             let jobs = guard.jobs();
-            jobs.clamp_below_step(&mut walk, limits, kcore::job::JOB_WALK_BUDGET, |j| {
+            jobs.sched_walk_step(&mut walk, limits, kcore::job::JOB_WALK_BUDGET, |j| {
                 thread::job_sched().sync_budget(jobs, j)
             })
         });
-        if !more {
-            return;
+        match step {
+            kcore::job::SchedStep::Process { pid, job, .. } => {
+                cap_process(pid, job);
+                irq::window();
+            }
+            kcore::job::SchedStep::More => irq::window(),
+            kcore::job::SchedStep::End => return,
         }
-        irq::window();
     }
 }
 
-/// The threads of `job` and everything below it held to the maximum their own job now allows: the thread table a shard at a time under a pin, with
-/// no lock, and a preemption point between two shards. Nothing is collected, so it cannot fail for want of memory (T248). A thread made after its
-/// shard was looked at is capped at its first run.
+/// The threads of process `pid` held to the maximum of its job `job`: its set read 16 at a time after the last tid done (the process's `PROC` alone, let go),
+/// then each thread's base priority looked at and lowered with no lock held, a preemption point between two batches. The maximum is read with the generation of the
+/// job's limits for each batch and the batch done again if the generation moved while it ran, as `cap_new_thread` does (PR1: a second `job_set_sched` that lowered the
+/// job meanwhile is not undone by this one's older figure, and a `thread_set_sched` that raised a thread after a raise is not lowered by it).
 #[inline(never)]
-fn cap_priorities(job: JobId) {
-    for shard in 0..thread::shards() {
-        thread::each_user_part_in(shard, |tid, p| cap_one(job, tid, p.pid()));
-        irq::window();
-    }
-}
-
-/// One thread of [`cap_priorities`], inside its pin (a thread's process is immutable, and a process's job).
-#[inline(never)]
-fn cap_one(job: JobId, tid: kcore::sched::Tid, pid: u64) {
-    let max = {
-        let mut guard = kmem::jobs();
-        let jobs = guard.jobs();
-        let Some(pj) = shared().procs.get(&pid).map(|p| p.job) else {
+fn cap_process(pid: u64, job: JobId) {
+    let mut after = 0;
+    loop {
+        let Some((batch, n)) = with_process(pid, |p| ksys::live_batch(p, after)) else {
             return;
         };
-        match jobs.sched(pj) {
-            Some(l) if jobs.is_within(pj, job) => l.max_prio,
+        let Some(got) = batch.get(..n) else { return };
+        let read = || kmem::jobs().jobs().max_prio_gen(job).unwrap_or((63, 0));
+        let (mut max, mut gen) = read();
+        loop {
+            for &tid in got {
+                if thread::priority_of(tid).is_some_and(|now| now > max) {
+                    thread::set_priority(tid, max);
+                }
+            }
+            let (now_max, now_gen) = read();
+            if now_gen == gen {
+                break;
+            }
+            (max, gen) = (now_max, now_gen);
+        }
+        match got.last() {
+            Some(&t) if n == ksys::CAP_BATCH => after = t,
             _ => return,
         }
-    };
-    if thread::priority_of(tid).is_some_and(|now| now > max) {
-        thread::set_priority(tid, max);
+        irq::window();
     }
 }
 

@@ -67,6 +67,18 @@ static void refusals(void) {
     CHECK(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0, "SO_REUSEADDR is accepted");
     struct linger l = {1, 5};
     CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, &l, sizeof l) < 0 && errno == EINVAL, "SO_LINGER {1,5} is EINVAL");
+    /* the buffer sizes are Linux's: never set, the default; set, twice the clamped value */
+    {
+        int v = 0;
+        socklen_t vl = sizeof v;
+        CHECK(getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 131072, "SO_RCVBUF never set reads 131072");
+        int want = 32768;
+        vl = sizeof v;
+        CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof want) == 0 && getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 65536, "SO_RCVBUF set to 32768 reads back 65536");
+        want = 1000000;
+        vl = sizeof v;
+        CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof want) == 0 && getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 425984, "SO_RCVBUF set to 1000000 reads back 425984 (twice rmem_max)");
+    }
     char b[4];
     CHECK(recv(s, b, 4, MSG_PEEK) < 0 && errno == EOPNOTSUPP, "MSG_PEEK is EOPNOTSUPP");
     CHECK(send(s, b, 4, MSG_OOB) < 0 && errno == EOPNOTSUPP, "MSG_OOB is EOPNOTSUPP");
@@ -141,6 +153,47 @@ static void tcp_loopback(void) {
     pthread_join(th, &rv);
     CHECK(rv == NULL, "the server thread echoed all of it");
     close(c);
+    close(l);
+}
+
+/* NLIM3: Linux's backlog. SOMAXCONN is 4096; a listener queues its backlog of completed connections before any accept, and each accept
+ * returns one of them, with the byte its client sent. */
+static void backlog_queues_connections(void) {
+    CHECK(SOMAXCONN == 4096, "SOMAXCONN is Linux's 4096");
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = addr_of("0.0.0.0", 7304);
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, SOMAXCONN) == 0, "listen(SOMAXCONN)");
+    /* (both ends of each connection are in the one stack, and an accepted one whose client still holds its end keeps its buffers: 16 pairs fit the pool with room) */
+    enum { N = 16 };
+    int c[N];
+    struct sockaddr_in to = addr_of("127.0.0.1", 7304);
+    int up = 0;
+    for (int i = 0; i < N; i++) {
+        c[i] = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(c[i], F_SETFL, fcntl(c[i], F_GETFL) | O_NONBLOCK);
+        int r = connect(c[i], (struct sockaddr *)&to, sizeof to);
+        CHECK(r == 0 || errno == EINPROGRESS, "a nonblocking connect starts with no accept posted by the program");
+    }
+    for (int i = 0; i < N; i++) {
+        struct pollfd p = {c[i], POLLOUT, 0};
+        if (poll(&p, 1, 5000) == 1 && (p.revents & POLLOUT)) up++;
+        unsigned char b = (unsigned char)i;
+        send(c[i], &b, 1, 0);
+    }
+    CHECK(up == N, "all 16 connections complete before the first accept");
+    int seen[N] = {0}, got = 0;
+    for (int i = 0; i < N; i++) {
+        int s = accept(l, NULL, NULL);
+        if (s < 0) break;
+        unsigned char b = 255;
+        if (recv(s, &b, 1, 0) == 1 && b < N && !seen[b]) {
+            seen[b] = 1;
+            got++;
+        }
+        close(s);
+    }
+    CHECK(got == N, "16 accepts return the 16 connections, each with its own byte");
+    for (int i = 0; i < N; i++) close(c[i]);
     close(l);
 }
 
@@ -286,6 +339,7 @@ int sockets_test(void) {
     refusals();
     tcp_loopback();
     nonblocking_and_poll();
+    backlog_queues_connections();
     abort_and_reset();
     names();
     udp();

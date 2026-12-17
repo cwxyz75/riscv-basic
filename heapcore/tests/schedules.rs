@@ -1,13 +1,15 @@
-//! The windows outside the lock (LSC1) under shuttle's random schedules: pages reserved, mapped and then published; a run taken
-//! out, unmapped and then released. `map` and `unmap` yield, so another thread runs inside every window: a mapping made over one
-//! that is still there, a block handed out twice or a block written over fails.
+//! The windows outside the lock (LSC1) under shuttle's random schedules: a slot reserved, mapped and then published; a chunk taken
+//! out, unmapped and then released; a large run mapped (`map_anywhere`) and unmapped, with nothing in the heap's books. `map`,
+//! `map_anywhere` and `unmap` yield, so another thread runs inside every window: a mapping made over one that is still there, a
+//! block handed out twice or a block written over fails.
 
 use heapcore::*;
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
 use std::collections::{BTreeMap, HashMap};
 
-const BASE: usize = 0x8_0000_0000;
+const BASE: usize = 0x1_0000_0000;
+const ARENA: usize = 0x9_0000_0000;
 const THREADS: usize = 3;
 
 type Region = (usize, HashMap<usize, usize>);
@@ -17,6 +19,10 @@ struct Sim {
     // (never held across a yield, so a `std` lock will do)
     regions: std::sync::Mutex<BTreeMap<usize, Region>>,
     live: std::sync::Mutex<BTreeMap<usize, usize>>,
+    /// Where the next `map_anywhere` is placed.
+    arena: std::sync::Mutex<usize>,
+    /// The program's own mappings in the range (start, end): a chunk's map that overlaps one is refused with where it ends.
+    foreign: std::sync::Mutex<Vec<(usize, usize)>>,
 }
 
 impl Sim {
@@ -47,14 +53,43 @@ impl Env for Sim {
         self.word(addr, Some(v));
     }
 
-    fn map(&self, addr: usize, len: usize) -> bool {
+    fn map(&self, addr: usize, len: usize) -> Result<(), MapError> {
         thread::yield_now();
+        assert!(
+            addr >= BASE && addr + len <= BASE + RANGE,
+            "outside the range"
+        );
         let mut r = self.regions.lock().unwrap();
+        if let Some(&(_, end)) = self
+            .foreign
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(from, to)| from < addr + len && addr < to)
+            .min()
+        {
+            return Err(MapError::Overlap(end));
+        }
         if let Some((&at, region)) = r.range(..addr + len).next_back() {
             assert!(at + region.0 <= addr, "mapped over a mapping");
         }
         r.insert(addr, (len, HashMap::new()));
-        true
+        Ok(())
+    }
+
+    fn map_anywhere(&self, len: usize, align: usize) -> Option<usize> {
+        // (the place is chosen, and then another thread runs before the mapping is there)
+        let at = {
+            let mut cursor = self.arena.lock().unwrap();
+            let at = (*cursor).next_multiple_of(align);
+            *cursor = at + len + PAGE;
+            at
+        };
+        thread::yield_now();
+        let mut r = self.regions.lock().unwrap();
+        assert!(at >= ARENA, "inside the chunk range");
+        r.insert(at, (len, HashMap::new()));
+        Some(at)
     }
 
     fn unmap(&self, addr: usize, len: usize) -> bool {
@@ -104,7 +139,22 @@ fn reserve_map_publish_and_take_out_unmap_release_under_any_schedule() {
             central: Mutex::new(Central::new()),
             regions: Default::default(),
             live: Default::default(),
+            arena: std::sync::Mutex::new(ARENA),
+            // (a run at the start of the range, and one that arrives while the threads run, over slots a chunk may be mapped at)
+            foreign: std::sync::Mutex::new(vec![(BASE, BASE + 2 * CHUNK)]),
         });
+        let arriving = {
+            let sim = sim.clone();
+            thread::spawn(move || {
+                thread::yield_now();
+                // (a mapping can only arrive where nothing of the heap's is: slots no chunk is in yet)
+                let r = sim.regions.lock().unwrap();
+                let taken = r.keys().filter(|&&at| at < BASE + RANGE).max().copied();
+                let from = taken.map_or(BASE, |at| at + CHUNK) + CHUNK;
+                drop(r);
+                sim.foreign.lock().unwrap().push((from, from + 3 * CHUNK));
+            })
+        };
         let passed: Arc<Mutex<Vec<Block>>> = Arc::new(Mutex::new(Vec::new()));
         let threads: Vec<_> = (0..THREADS)
             .map(|t| {
@@ -131,6 +181,7 @@ fn reserve_map_publish_and_take_out_unmap_release_under_any_schedule() {
         for t in threads {
             t.join().unwrap();
         }
+        arriving.join().unwrap();
         let left = std::mem::take(&mut *passed.lock().unwrap());
         for b in left {
             give(&sim, None, b);

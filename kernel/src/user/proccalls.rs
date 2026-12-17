@@ -506,65 +506,86 @@ fn thread_spawn_call(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     let me = cx.pid;
     // (a stack of more than `ksys::TABLE_CHUNK_PAGES` pages has its page tables built a slice at a time first, each a section of its own with the switch point
     // between, and never inside the epoch read section the spawn runs in: KLIM4 follow-up)
-    match spawn_plan(cx, me, a) {
-        Some(plan) => spawn_sliced(cx, (me, a), (Some(prepared), pin), plan),
-        None => spawn_plain(cx, (me, a), (prepared, pin)),
+    let plan = spawn_plan(cx, me, a);
+    spawn_rounds(cx, (me, a), (Some(prepared), pin), plan)
+}
+
+/// `thread_spawn_call` after the first plan: the rounds of `ksys::spawn_rounds` (T372, CONCURRENCY rule 1: a spawn that finds the tables stale says RETRY to
+/// this loop, never to the caller). A frame of its own (KT13).
+#[inline(never)]
+fn spawn_rounds(
+    cx: &mut CallCx,
+    (me, a): (u64, [u64; 6]),
+    (prepared, pin): (Option<thread::PreparedThread>, Option<usize>),
+    plan: Option<ksys::TablePlan>,
+) -> Reply {
+    let mut ops = KSpawn {
+        cx,
+        me,
+        a,
+        prepared,
+        pin,
+    };
+    ksys::spawn_rounds(plan, &mut ops)
+}
+
+/// The kernel's sections of a `thread_spawn` (`ksys::SpawnOps`).
+struct KSpawn<'a> {
+    cx: &'a mut CallCx,
+    me: u64,
+    a: [u64; 6],
+    prepared: Option<thread::PreparedThread>,
+    pin: Option<usize>,
+}
+
+impl ksys::SpawnOps<Reply> for KSpawn<'_> {
+    fn once(&mut self, plan: &mut ksys::TablePlan) -> Result<Reply, ksys::Stale> {
+        let (me, a, pin) = (self.me, self.a, self.pin);
+        spawn_once(self.cx, (me, a), (&mut self.prepared, pin), plan)
+    }
+    fn plain(&mut self) -> Result<Reply, ksys::Stale> {
+        let (me, a, pin) = (self.me, self.a, self.pin);
+        spawn_plain(self.cx, (me, a), (&mut self.prepared, pin))
+    }
+    fn fresh(&mut self) -> Option<ksys::TablePlan> {
+        spawn_plan(self.cx, self.me, self.a)
+    }
+    fn undo(&mut self, plan: &mut ksys::TablePlan) {
+        super::calls::map_undo(self.cx, plan);
+    }
+    fn window(&mut self) {
+        // (the switch point between two rounds: nothing is held, no pin or epoch section is open)
+        irq::window();
     }
 }
 
-/// `thread_spawn_call` for a call with no large stack (or one that will be refused): the spawn itself. A stack that turned large since the plan was made says
-/// RETRY and is planned again. A frame of its own (KT13).
+/// `thread_spawn_call` for a call with no large stack (or one that will be refused): the spawn itself. `Err`: a stack that turned large since the plan was made
+/// says RETRY, and the caller plans it. A frame of its own (KT13).
 #[inline(never)]
 fn spawn_plain(
     cx: &mut CallCx,
     (me, a): (u64, [u64; 6]),
-    (prepared, pin): (thread::PreparedThread, Option<usize>),
-) -> Reply {
+    (prepared, pin): (&mut Option<thread::PreparedThread>, Option<usize>),
+) -> Result<Reply, ksys::Stale> {
+    let Some(prepared) = prepared.take().or_else(thread::prepare_user_thread) else {
+        return Ok(bad(Status::NoMemory));
+    };
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), ksys::SPAWN_SLICED)) {
-        Ok((handle, tid)) => Ok((Some(handle), Some(tid))),
-        Err(Status::Retry) => match spawn_plan(cx, me, a) {
-            Some(plan) => spawn_sliced(cx, (me, a), (None, pin), plan),
-            None => bad(Status::Retry),
-        },
-        Err(e) => bad(e),
+        Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
+        Err(Status::Retry) => Err(ksys::Stale),
+        Err(e) => Ok(bad(e)),
     }
 }
 
-/// How many times a spawn with a large stack is started again after the tables it built went stale (a sibling freed one, or took the place: see
-/// `ksys::thread_spawn_plan`).
-const SPAWN_ATTEMPTS: u32 = 8;
-
-/// `thread_spawn_call` for a large stack: its tables built in slices, then the spawn; what was built goes back (a slice at a time) when the spawn is refused
-/// or went stale. The process or the thread killed meanwhile leaves nothing owed: a target that is gone has its tables credited by its teardown
-/// (`tables_undo_step`). A frame of its own (KT13).
-#[inline(never)]
-fn spawn_sliced(
-    cx: &mut CallCx,
-    (me, a): (u64, [u64; 6]),
-    (mut prepared, pin): (Option<thread::PreparedThread>, Option<usize>),
-    mut plan: ksys::TablePlan,
-) -> Reply {
-    for _ in 0..SPAWN_ATTEMPTS {
-        match spawn_once(cx, (me, a), (&mut prepared, pin), &mut plan) {
-            Ok(r) => return r,
-            // (stale: plan again; the kernel stack was made again by the attempt)
-            Err(()) => match spawn_plan(cx, me, a) {
-                Some(fresh) => plan = fresh,
-                None => return bad(Status::Retry),
-            },
-        }
-    }
-    bad(Status::Retry)
-}
-
-/// One attempt of `spawn_sliced`: the slices, then the spawn. `Err`: the tables went stale (given back already), try again. A frame of its own (KT13).
+/// One round of a spawn with a large stack: the slices, then the spawn. `Err`: the tables went stale (what was built stays: the next round builds what is
+/// missing, or the caller gives it back when the record asks for another stack). A frame of its own (KT13).
 #[inline(never)]
 fn spawn_once(
     cx: &mut CallCx,
     (me, a): (u64, [u64; 6]),
     (prepared, pin): (&mut Option<thread::PreparedThread>, Option<usize>),
     plan: &mut ksys::TablePlan,
-) -> Result<Reply, ()> {
+) -> Result<Reply, ksys::Stale> {
     if let Err(e) = super::calls::map_build(cx, plan) {
         super::calls::map_undo(cx, plan);
         return Ok(bad(e));
@@ -576,13 +597,10 @@ fn spawn_once(
     let pre = ksys::spawn_pre(plan.start, plan.pages, plan.gen);
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), pre)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
+        Err(Status::Retry) => Err(ksys::Stale),
         Err(e) => {
             super::calls::map_undo(cx, plan);
-            if e == Status::Retry {
-                Err(())
-            } else {
-                Ok(bad(e))
-            }
+            Ok(bad(e))
         }
     }
 }
@@ -638,7 +656,7 @@ fn spawn_pinned(
     me: u64,
     a: [u64; 6],
     (prepared, pin): (thread::PreparedThread, Option<usize>),
-    pre: u64,
+    pre: u128,
 ) -> Result<(u64, Tid), Status> {
     let shared = shared();
     let creator = calls::creator_prio(shared);
@@ -651,7 +669,7 @@ fn spawn_pinned(
     };
     spawn_read(
         &mut us,
-        (me, creator, &a, pre),
+        (me, creator, &a, &pre),
         (target, kt),
         (prepared, pin),
     )
@@ -661,7 +679,7 @@ fn spawn_pinned(
 #[inline(never)]
 fn spawn_read(
     us: &mut ProcCx<'_>,
-    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], &u128),
     (target, kt): (Option<u64>, htlocks::KernelHold),
     (prepared, pin): (thread::PreparedThread, Option<usize>),
 ) -> Result<(u64, Tid), Status> {
@@ -698,7 +716,7 @@ fn spawn_refused(
 #[inline(never)]
 fn spawn_locked(
     us: &mut ProcCx<'_>,
-    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], &u128),
     rec: &ksys::SpawnRecord,
     ((tpid, p), mut kt): ((u64, &ksys::Process), htlocks::KernelHold),
     (prepared, pin): (thread::PreparedThread, Option<usize>),
@@ -724,7 +742,7 @@ fn spawn_locked(
 #[inline(never)]
 fn spawn_held(
     us: &mut ProcCx<'_>,
-    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], &u128),
     rec: &ksys::SpawnRecord,
     (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
     (prepared, pin): (thread::PreparedThread, Option<usize>),
@@ -741,7 +759,7 @@ fn spawn_held(
 #[inline(never)]
 fn spawn_in(
     us: &mut ProcCx<'_>,
-    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], u64),
+    (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], &u128),
     rec: &ksys::SpawnRecord,
     (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
 ) -> Result<ksys::Spawn, Status> {
@@ -752,7 +770,7 @@ fn spawn_in(
         &mut held,
         &mut mem,
         (me, creator),
-        (a, pre),
+        (a, *pre),
         rec,
         Some((p, g)),
     )

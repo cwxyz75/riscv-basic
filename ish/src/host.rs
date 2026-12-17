@@ -20,6 +20,9 @@ pub enum HostError {
     /// The other end of a pipe is gone.
     Closed,
     Other(String),
+    /// A start the machine or a server refused: the status a program that asked for the start is answered (a field, not text parsed back; QDEF1) and
+    /// the words a user is told.
+    Refused(i32, String),
 }
 
 impl HostError {
@@ -28,7 +31,7 @@ impl HostError {
             HostError::NotFound => String::from("not found"),
             HostError::Denied => String::from("permission denied"),
             HostError::Closed => String::from("broken pipe"),
-            HostError::Other(m) => m.clone(),
+            HostError::Other(m) | HostError::Refused(_, m) => m.clone(),
         }
     }
 }

@@ -344,3 +344,151 @@ pub fn parse_response_head(buf: &[u8]) -> Result<ResponseHead, ResponseError> {
         head_len: end,
     })
 }
+
+/// The deadlines of a server's connections, indexed (NLIM3): each key (a connection) has at most one, and the earliest is the first row of an
+/// ordered set, so a server waits until `next()` and serves the keys `pop_due` returns, never a scan of every connection. A change is a
+/// removal of the old row and the insertion of the new one: at most three map operations (`ops` counts them, for the step-count test).
+#[derive(Default)]
+pub struct Deadlines {
+    /// `(deadline, key)`, earliest first.
+    due: alloc::collections::BTreeSet<(u64, u64)>,
+    /// Each key's current deadline (its row in `due`).
+    by_key: alloc::collections::BTreeMap<u64, u64>,
+    ops: u64,
+}
+
+impl Deadlines {
+    pub fn new() -> Deadlines {
+        Deadlines::default()
+    }
+
+    /// Give `key` this deadline, replacing the one it had.
+    pub fn set(&mut self, key: u64, deadline: u64) {
+        self.ops += 1;
+        if let Some(old) = self.by_key.insert(key, deadline) {
+            self.ops += 1;
+            self.due.remove(&(old, key));
+        }
+        self.ops += 1;
+        self.due.insert((deadline, key));
+    }
+
+    /// `key` has no deadline any more (a connection that ended).
+    pub fn remove(&mut self, key: u64) {
+        self.ops += 1;
+        if let Some(old) = self.by_key.remove(&key) {
+            self.ops += 1;
+            self.due.remove(&(old, key));
+        }
+    }
+
+    /// The earliest deadline, if any key has one.
+    pub fn next(&self) -> Option<u64> {
+        self.due.first().map(|&(d, _)| d)
+    }
+
+    /// The keys whose deadline is `now` or earlier, earliest first. Each leaves the index (its owner sets a new deadline if it has one).
+    pub fn pop_due(&mut self, now: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        // (one look at the front to see whether anything is due; each key then costs its removal from the set and from the index, and the
+        // look at the next front, which is the same descent as that removal's, is not counted again)
+        self.ops += 1;
+        while self.due.first().is_some_and(|&(d, _)| d <= now) {
+            self.ops += 2;
+            if let Some((_, key)) = self.due.pop_first() {
+                self.by_key.remove(&key);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    /// The map operations made so far (a test's step count).
+    #[doc(hidden)]
+    pub fn ops(&self) -> u64 {
+        self.ops
+    }
+
+    /// The rows of the ordered set recomputed from each key's deadline (a test's oracle).
+    #[doc(hidden)]
+    pub fn recomputed(&self) -> alloc::collections::BTreeSet<(u64, u64)> {
+        self.by_key.iter().map(|(&k, &d)| (d, k)).collect()
+    }
+
+    #[doc(hidden)]
+    pub fn rows(&self) -> &alloc::collections::BTreeSet<(u64, u64)> {
+        &self.due
+    }
+}
+
+/// Where a refused accept leaves a server (NLIM3): it stops asking, and waits for the one event that says asking may succeed. A refusal the
+/// stack made for want of its own memory (`Stack`) is followed by a `ROOM` notice on the listener when memory is back, so the listener is
+/// watched while paused; a refusal that is the server's own (`Local`: its handles or heap) clears only when one of its connections ends,
+/// and the listener is **not** watched (it would be readable at once for what is already on it, and the server would spin). With nothing
+/// running and a `Local` refusal there is no event to wait for, and the server ends rather than wait for ever.
+#[derive(Default)]
+pub struct AcceptPause {
+    paused: Option<Refusal>,
+}
+
+/// What a server does after a refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Keep running: wait on the port (the listener's notice, the connections' events, the next deadline).
+    Wait,
+    /// No event can come: end with a failure.
+    Fail,
+}
+
+/// Who refused.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Refusal {
+    Stack,
+    Local,
+}
+
+impl AcceptPause {
+    pub fn new() -> AcceptPause {
+        AcceptPause::default()
+    }
+
+    /// May the server ask for a connection now?
+    pub fn may_accept(&self) -> bool {
+        self.paused.is_none()
+    }
+
+    /// Should the listener's channel be watched: yes unless the server is paused for its own refusal.
+    pub fn watch_listener(&self) -> bool {
+        self.paused != Some(Refusal::Local)
+    }
+
+    pub fn refused(&mut self, who: Refusal, running: usize) -> Verdict {
+        self.paused = Some(who);
+        if who == Refusal::Local && running == 0 {
+            Verdict::Fail
+        } else {
+            Verdict::Wait
+        }
+    }
+
+    /// A connection ended: what it held is free.
+    pub fn connection_ended(&mut self) {
+        self.paused = None;
+    }
+
+    /// The listener's channel became readable: if the stack's refusal was the cause, its notice that memory is back may be on it. (Our
+    /// own refusal is not cleared by it.)
+    pub fn listener_readable(&mut self) {
+        if self.paused == Some(Refusal::Stack) {
+            self.paused = None;
+        }
+    }
+}

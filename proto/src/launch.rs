@@ -20,27 +20,33 @@ pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
 }
 
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
-pub const MAX_HANDLES: usize = 1 + startup::MAX_HANDLES;
+pub const MAX_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
 pub const HEADER: usize = 28;
 
-/// The most processes a program's job may hold, and what it holds when the request names no count (OD247). A session profile may lower a program's
-/// allowance, never raise it; the launcher clamps what it is asked for to this.
-pub const MAX_PROCESSES: u16 = 256;
-
-/// The allowance of a program: the lower of its own (a profile entry's `processes`; none is the default) and the asker's, if a program is
-/// starting it (OD118's rule: a child holds no more than the program that started it).
-pub fn allowance(own: Option<u16>, asker: Option<u16>) -> u16 {
-    let own = own.unwrap_or(MAX_PROCESSES).clamp(1, MAX_PROCESSES);
-    own.min(asker.unwrap_or(MAX_PROCESSES))
+/// The allowance of a program (OD247, OD406): the lower of its own (a profile entry's `processes`) and the asker's, if a program is starting it
+/// (OD118's rule: a child holds no more than the program that started it). `None` when neither is given: the program has no process limit of its own
+/// (its parent's limits apply).
+pub fn allowance(own: Option<u16>, asker: Option<u16>) -> Option<u16> {
+    match (own, asker) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
-/// The process limit of the job the launcher makes for a request that names `n` (0: the default).
-pub fn clamp_processes(n: u16) -> u16 {
-    if n == 0 {
-        MAX_PROCESSES
+/// The limits record of the job the launcher makes for a program (QDEF1, OD406): the first version's eight words (`processes, threads, pages, jobs, objects,
+/// ipc bytes, kernel bytes, large pages`) and the creation policy. The program has no limit of its own but the processes its request names (0 names none: the
+/// parent's limits apply), and may make no job (`abi::deny::JOB`). Kernel bytes are the derived default, which is none without a page limit (OD213 (8)).
+pub fn program_limits(processes: u16) -> ([u64; 8], u64) {
+    const NONE: u64 = u64::MAX;
+    let procs = if processes == 0 {
+        NONE
     } else {
-        n.min(MAX_PROCESSES)
-    }
+        u64::from(processes)
+    };
+    (
+        [procs, NONE, NONE, NONE, NONE, NONE, 0, NONE],
+        abi::deny::JOB,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +55,7 @@ pub struct Spawn<'a> {
     /// Where the ELF file starts in the image VMO, and its length.
     pub image_offset: u64,
     pub image_len: u64,
-    /// How many processes the program's job allows (OD247); 0: the default, `MAX_PROCESSES`. The launcher clamps it to `MAX_PROCESSES`.
+    /// How many processes the program's job allows (OD247); 0: none of its own (the parent's limits apply), 1 to 65535: a limit. A wire figure.
     pub processes: u16,
     /// The encoded startup message for the child (`startup::Startup::encode`).
     pub startup: &'a [u8],
@@ -116,10 +122,15 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
 /// The launcher's reply: `txid:u32, status:i32` (and the process handle in the handle array
 /// on success).
 pub fn encode_reply(txid: u32, status: i32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&status.to_le_bytes());
-    out
+    reply_bytes(txid, status).to_vec()
+}
+
+/// The bytes of [`encode_reply`], with no allocation.
+pub fn reply_bytes(txid: u32, status: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0..4].copy_from_slice(&txid.to_le_bytes());
+    b[4..8].copy_from_slice(&status.to_le_bytes());
+    b
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32)> {

@@ -68,4 +68,19 @@ counters!(
     tcp_orphan_reset,
     tcp_loopback_dropped,
     tcp_tx_no_route,
+    // net-limits 1: window scaling (RFC 7323 section 2) and the out-of-order bound
+    tcp_wscale_on,
+    tcp_wscale_clamped,
+    tcp_ooo_pruned,
+    tcp_ooo_dropped,
+    // net-limits 2: the owner's grants of growth, and TIME-WAIT past its ceiling
+    tcp_grow_refused,
+    tcp_rcvbuf_grown,
+    tcp_sndbuf_grown,
+    tcp_tw_overflow,
+    tcp_no_memory,
+    // net-limits 4: the neighbour table and the frame queues
+    arp_table_full,
+    arp_no_memory,
+    frame_budget_drops,
 );

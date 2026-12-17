@@ -48,7 +48,7 @@ fn every_kind_of_bad_line_is_refused_with_its_line_number() {
         (&[&format!("{U1} .hidden")], 1, ErrorKind::BadName),
         (&[&format!("{U1} a/b")], 1, ErrorKind::BadName),
         (
-            &[&format!("{U1} {}", "x".repeat(33))],
+            &[&format!("{U1} {}", "x".repeat(MAX_NAME + 1))],
             1,
             ErrorKind::BadName,
         ),
@@ -191,4 +191,52 @@ fn the_parser_is_total_over_random_and_mutated_text() {
         let t: Vec<u8> = (0..n).map(|_| next() as u8).collect();
         let _ = parse(&t);
     }
+}
+
+#[test]
+fn a_name_may_be_as_long_as_a_registry_name_less_vol() {
+    // `volmgr` publishes `vol-<name>`, which must fit a registry name (255)
+    assert_eq!(MAX_NAME, 251);
+    let longest = "x".repeat(251);
+    let t = parse(&text(&[&format!("{U1} {longest}")])).unwrap();
+    assert_eq!(t[0].name, longest);
+    assert!(valid_name(&longest));
+    assert!(!valid_name(&"x".repeat(252)));
+    assert_eq!(
+        parse(&text(&[&format!("{U1} {}", "x".repeat(252))])),
+        Err(ParseError {
+            line: 1,
+            kind: ErrorKind::BadName
+        })
+    );
+}
+
+#[test]
+fn a_table_has_no_count_limit_and_still_refuses_duplicates() {
+    let line = |i: u64| format!("{:032x} vol{i}", i + 1);
+    let lines: Vec<String> = (0..1000).map(line).collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    let t = parse(&text(&refs)).unwrap();
+    assert_eq!(t.len(), 1000);
+    // a duplicate uuid and a duplicate name, at the end of a long table
+    let mut dup_uuid = lines.clone();
+    dup_uuid.push(format!("{:032x} other", 5));
+    let r: Vec<&str> = dup_uuid.iter().map(|s| s.as_str()).collect();
+    assert_eq!(
+        parse(&text(&r)),
+        Err(ParseError {
+            line: 1001,
+            kind: ErrorKind::Duplicate
+        })
+    );
+    let mut dup_name = lines;
+    dup_name.push(format!("{:032x} vol7", 5000));
+    let r: Vec<&str> = dup_name.iter().map(|s| s.as_str()).collect();
+    assert_eq!(
+        parse(&text(&r)),
+        Err(ParseError {
+            line: 1001,
+            kind: ErrorKind::Duplicate
+        })
+    );
 }

@@ -20,7 +20,9 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
-    posix_tests.py --wait-self-test   (the feature gate, job `host (rest)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
+    posix_tests.py --wait-self-test   (the epic gate, job `host (rest)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
+    posix_tests.py --args-c           print the host's transcript of `libc/tests/c/args.c` (`ctest args`, a Linux host's: `args.expected`; `--args-env-c`: `args_env.expected`)
+    posix_tests.py --limits-c         print the host's transcript of `libc/tests/c/limits.c` (`ctest limits`, a Linux host's: `limits.expected`)
     posix_tests.py --rwlock-c         print the host's transcript of `libc/tests/c/rwlock.c` (`ctest rwlock`; a Linux host's: `rwlock.expected`)
     posix_tests.py --self-test
 """
@@ -277,7 +279,7 @@ def sockets_c_expected():
 
 
 def host_wait_c_transcript(name, *args):
-    """`libc/tests/c/<name>.c` (`epoll`, `pollmany`, `fdkinds`) built and run on a Linux host: the transcript `ctest <name>` must print (EPL1)."""
+    """`libc/tests/c/<name>.c` (`epoll`, `pollmany`, `fdkinds`, `limits`) built and run on a Linux host: the transcript `ctest <name>` must print (EPL1)."""
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, name + "_host")
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", name + ".c"), "-lpthread"], capture_output=True, text=True)
@@ -307,6 +309,10 @@ def wait_self_test():
     wait_c_expected("pollmany")
     wait_c_expected("pollmany", "spawnin", expected="pipein.expected")
     wait_c_expected("fdkinds")
+    wait_c_expected("limits")
+    # LLIM3: the arguments and the environment at Linux's size (the host is Linux: its own ARG_MAX is the transcript's oracle)
+    wait_c_expected("args", "args")
+    wait_c_expected("args", "args", "env", expected="args_env.expected")
     # (`ctest children` has its stop and continue lines: the host's run of it is the oracle there too)
     children_c_expected()
 
@@ -456,6 +462,12 @@ if __name__ == "__main__":
         print("\n".join(host_wait_c_transcript("epoll")))
     elif "--pollmany-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("pollmany")))
+    elif "--args-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("args", "args")))
+    elif "--args-env-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("args", "args", "env")))
+    elif "--limits-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("limits")))
     elif "--fdkinds-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("fdkinds")))
     elif "--rwlock-c" in sys.argv:

@@ -775,8 +775,12 @@ int pts_test(int argc, char **argv);
 #define RUN_PTS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pts") == 0)
 int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
+int edquot_test(void);
+#define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int memlimit_test(void);
+int mapfull_test(void);
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
+#define RUN_MAPFULL(argc, argv) ((argc) > 1 && strcmp((argv)[1], "mapfull") == 0)
 int names_test(void);
 #define RUN_NAMES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "names") == 0)
 int guard_test(int mapped);
@@ -785,18 +789,24 @@ int trim_test(void);
 #define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
 int fork_test(const char *which);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
+int spawnmany_test(int argc, char **argv);
+#define RUN_SPAWNMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "spawnmany") == 0)
 int pshared_test(void);
 #define RUN_PSHARED(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pshared") == 0)
 int malloc_test(void);
 #define RUN_MALLOC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "malloc") == 0)
 int fdthreads_test(int argc, char **argv);
 #define RUN_FDTHREADS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdthreads") == 0)
+int limits_test(int argc, char **argv);
+#define RUN_LIMITS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "limits") == 0)
 int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
 int files_test(const char *dir);
 #define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
 int onecall_test(const char *dir);
 #define RUN_ONECALL(argc, argv) ((argc) > 2 && strcmp((argv)[1], "onecall") == 0)
+int args_test(int argc, char **argv);
+#define RUN_ARGS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "args") == 0)
 int children_test(int argc, char **argv);
 #define RUN_CHILDREN(argc, argv) ((argc) > 1 && strcmp((argv)[1], "children") == 0)
 int epoll_test(int argc, char **argv);
@@ -818,7 +828,11 @@ static int pts_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_PTS(argc, argv) 0
 static int posix2_test(void) { return 0; }
 #define RUN_POSIX2(argc, argv) 0
+static int edquot_test(void) { return 0; }
+#define RUN_EDQUOT(argc, argv) 0
 static int memlimit_test(void) { return 0; }
+static int mapfull_test(void) { return 0; }
+#define RUN_MAPFULL(argc, argv) 0
 #define RUN_MEMLIMIT(argc, argv) 0
 static int names_test(void) { return 0; }
 #define RUN_NAMES(argc, argv) 0
@@ -828,18 +842,24 @@ static int trim_test(void) { return 0; }
 #define RUN_TRIM(argc, argv) 0
 static int fork_test(const char *which) { (void)which; return 0; }
 #define RUN_FORK(argc, argv) 0
+static int spawnmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_SPAWNMANY(argc, argv) 0
 static int pshared_test(void) { return 0; }
 #define RUN_PSHARED(argc, argv) 0
 static int malloc_test(void) { return 0; }
 static int fdthreads_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_FDTHREADS(argc, argv) 0
 #define RUN_MALLOC(argc, argv) 0
+static int limits_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_LIMITS(argc, argv) 0
 static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
 static int onecall_test(const char *dir) { (void)dir; return 0; }
 #define RUN_ONECALL(argc, argv) 0
+static int args_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_ARGS(argc, argv) 0
 static int children_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_CHILDREN(argc, argv) 0
 static int epoll_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -903,17 +923,22 @@ int main(int argc, char **argv) {
     if (RUN_MMAP(argc, argv)) return mmap_test(argc, argv);
     if (RUN_PTS(argc, argv)) return pts_test(argc, argv);
     if (RUN_POSIX2(argc, argv)) return posix2_test();
+    if (RUN_EDQUOT(argc, argv)) return edquot_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
+    if (RUN_MAPFULL(argc, argv)) return mapfull_test();
     if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
     if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
+    if (RUN_SPAWNMANY(argc, argv)) return spawnmany_test(argc, argv);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();
     if (RUN_FDTHREADS(argc, argv)) return fdthreads_test(argc, argv);
+    if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);
+    if (RUN_ARGS(argc, argv)) return args_test(argc, argv);
     if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);
     if (RUN_EPOLL(argc, argv)) return epoll_test(argc, argv);
     if (RUN_POLLMANY(argc, argv)) return pollmany_test(argc, argv);

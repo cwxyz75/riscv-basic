@@ -8,7 +8,7 @@
 
 use crate::errno::ERANGE;
 use alloc::boxed::Box;
-use core::arch::{asm, global_asm};
+use core::arch::asm;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
@@ -16,19 +16,17 @@ use rt::abi::status::Status;
 use rt::sync::Mutex;
 
 pub const EAGAIN: c_int = 11;
+pub const ENOMEM: c_int = 12;
 pub const EBUSY: c_int = 16;
 pub const EINVAL: c_int = 22;
 pub const EDEADLK: c_int = 35;
 pub const EPERM: c_int = 1;
 pub const ETIMEDOUT: c_int = 110;
 
+/// Thread-specific values kept inline in the TCB (the hot path); keys past these are in `Tcb::more`. Not a limit.
 const KEYS: usize = 32;
 /// The default thread stack: 256 KiB (the kernel maps it in the stack arena, committed lazily, with a guard below).
 const STACK_BYTES: u64 = 256 * 1024;
-/// The main thread's stack: 1 MiB, mapped lazily where the kernel chooses (ANYWHERE: a fixed address in the mapping arena may hold the
-/// program's image or the system library, which are placed at random, T272).
-const MAIN_STACK_BYTES: u64 = 1024 * 1024;
-
 /// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
 static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
 
@@ -56,6 +54,8 @@ pub struct Tcb {
     start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     arg: *mut c_void,
     keys: [*mut c_void; KEYS],
+    /// The values of keys `KEYS..`, grown by `pthread_setspecific` (empty until the first such key is set); freed with the TCB.
+    more: alloc::vec::Vec<*mut c_void>,
     main: bool,
     /// The thread's `poll` set (`poll.rs`; 0: none yet).
     poll: usize,
@@ -115,6 +115,7 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
         start: None,
         arg: core::ptr::null_mut(),
         keys: [core::ptr::null_mut(); KEYS],
+        more: alloc::vec::Vec::new(),
         main,
         poll: 0,
     }))
@@ -131,57 +132,6 @@ pub fn init_main_thread() {
     // (the entry's block is left behind: what it cached goes back)
     rt::heap::retire_thread();
     set_tcb(t);
-}
-
-// ---- the big main stack ----
-
-global_asm!(
-    r#"
-    .section .text.os_call_on_stack,"ax",@progbits
-    .globl os_call_on_stack
-os_call_on_stack:
-    addi sp, sp, -32
-    sd ra, 24(sp)
-    sd s0, 16(sp)
-    mv s0, sp
-    mv sp, a0
-    mv t1, a1
-    mv a0, a2
-    jalr t1
-    mv sp, s0
-    ld ra, 24(sp)
-    ld s0, 16(sp)
-    addi sp, sp, 32
-    ret
-"#
-);
-
-extern "C" {
-    fn os_call_on_stack(sp: usize, f: extern "C" fn(usize) -> c_int, arg: usize) -> c_int;
-}
-
-/// Run `f(arg)` on a fresh 1 MiB stack (the loader gives a program 256 KiB, too tight for Lua's
-/// nested C calls); on any failure to map one, on the current stack.
-pub fn on_big_stack(f: extern "C" fn(usize) -> c_int, arg: usize) -> c_int {
-    // (a page more than the stack, and that page unmapped again: a guard below it, so an overflow faults instead of running into a neighbour)
-    let vmo = rt::sys::vmo_create(MAIN_STACK_BYTES / 4096 + 1);
-    if vmo.status == 0 {
-        let me = rt::sys::process_self().a1 as u64;
-        let m = rt::sys::process_map_anywhere(me, vmo.a1 as u64, 0, MAIN_STACK_BYTES + 4096, 3);
-        let guarded =
-            m.status == 0 && rt::sys::process_unmap_range(me, m.a1 as u64, 4096).status == 0;
-        if m.status == 0 && !guarded {
-            rt::sys::process_unmap_range(me, m.a1 as u64, MAIN_STACK_BYTES + 4096);
-        }
-        rt::sys::handle_close(vmo.a1 as u64);
-        rt::sys::handle_close(me);
-        if guarded {
-            let top = m.a1 as u64 + 4096 + MAIN_STACK_BYTES;
-            // SAFETY: the stack `[top - MAIN_STACK_BYTES, top)` was just mapped read-write; `f` is a plain function.
-            return unsafe { os_call_on_stack(top as usize, f, arg) };
-        }
-    }
-    f(arg)
 }
 
 // ---- thread creation ----
@@ -1288,30 +1238,43 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
     }
 }
 
-static KEY_USED: Mutex<[bool; KEYS]> = Mutex::new([false; KEYS]);
+/// The keys made, as an id allocator behind one mutex taken only by `pthread_key_create` and `_delete` (never on a per-call path of
+/// `setspecific` or `getspecific`).
+static KEY_USED: Mutex<fdtable::Ids> = Mutex::new(fdtable::Ids::new());
+/// One past the highest key ever made: what `pthread_setspecific` checks a key past the inline ones against, with no lock (CONCURRENCY.md).
+static KEYS_MADE: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _destructor: *const c_void) -> c_int {
-    let mut used = KEY_USED.lock();
-    match used.iter().position(|u| !u) {
-        Some(i) => {
-            used[i] = true;
-            *key = i as u32;
-            // a re-used index must not show the old key's value (in this thread; others: T52)
-            let t = tcb();
-            if !t.is_null() {
-                (*t).keys[i] = core::ptr::null_mut();
+    // no count (OD406): the lowest freed key or a new one; refused (EAGAIN, POSIX's code) only when memory is
+    let i = {
+        let mut ids = KEY_USED.lock();
+        let Some(i) = ids.take() else {
+            return EAGAIN;
+        };
+        KEYS_MADE.store(ids.issued(), Ordering::Release);
+        i
+    };
+    *key = i;
+    // a re-used index must not show the old key's value (in this thread; others: T52)
+    let t = tcb();
+    if !t.is_null() {
+        let i = i as usize;
+        if i < KEYS {
+            (*t).keys[i] = core::ptr::null_mut();
+        } else {
+            let more = &mut *core::ptr::addr_of_mut!((*t).more);
+            if let Some(v) = more.get_mut(i - KEYS) {
+                *v = core::ptr::null_mut();
             }
-            0
         }
-        None => EAGAIN,
     }
+    0
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
-    if (key as usize) < KEYS {
-        KEY_USED.lock()[key as usize] = false;
+    if KEY_USED.lock().give(key) {
         0
     } else {
         EINVAL
@@ -1321,20 +1284,42 @@ pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> c_int {
     let t = tcb();
-    if t.is_null() || key as usize >= KEYS {
+    if t.is_null() {
         return EINVAL;
     }
-    (*t).keys[key as usize] = value as *mut c_void;
+    let i = key as usize;
+    if i < KEYS {
+        (*t).keys[i] = value as *mut c_void;
+        return 0;
+    }
+    // (a key never made is refused before anything grows)
+    if key >= KEYS_MADE.load(Ordering::Acquire) {
+        return EINVAL;
+    }
+    let more = &mut *core::ptr::addr_of_mut!((*t).more);
+    let at = i - KEYS;
+    if more.len() <= at {
+        if more.try_reserve(at + 1 - more.len()).is_err() {
+            return ENOMEM;
+        }
+        more.resize(at + 1, core::ptr::null_mut());
+    }
+    more[at] = value as *mut c_void;
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
     let t = tcb();
-    if t.is_null() || key as usize >= KEYS {
+    if t.is_null() {
         return core::ptr::null_mut();
     }
-    (*t).keys[key as usize]
+    let i = key as usize;
+    if i < KEYS {
+        return (*t).keys[i];
+    }
+    let more = &*core::ptr::addr_of!((*t).more);
+    more.get(i - KEYS).copied().unwrap_or(core::ptr::null_mut())
 }
 
 // ---- time and scheduling helpers ----

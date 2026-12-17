@@ -108,17 +108,32 @@ pub fn resolve(
     }
 }
 
+/// Can the heap take one more entry in a cache of `len` names: a row in each of its two trees, the name twice and the addresses? (A refusal
+/// to cache is not an error: the lookup itself succeeded.)
+fn cache_has_room(len: usize, name: usize, addrs: usize) -> bool {
+    use core::mem::size_of;
+    use svc::Room;
+    let mut heap = crate::service::HeapRoom;
+    svc::tree_ask(
+        &mut heap,
+        size_of::<alloc::vec::Vec<u8>>() + size_of::<(alloc::vec::Vec<[u8; 4]>, u64)>(),
+        len,
+    ) && svc::tree_ask(&mut heap, size_of::<(u64, alloc::vec::Vec<u8>)>(), len)
+        && heap.room(2 * name + 4 * addrs)
+}
+
 fn finish(
     name: &[u8],
-    r: Result<alloc::vec::Vec<[u8; 4]>, Failure>,
+    r: Result<(alloc::vec::Vec<[u8; 4]>, u32), Failure>,
 ) -> Result<[u8; 4], ResolveError> {
     match r {
-        Ok(addrs) => {
-            // (the TTL is not carried by `Step`: cache for a minute, within the 300 s cap)
-            CACHE
-                .lock()
-                .get_or_insert_with(Cache::new)
-                .put(name, &addrs, 60, sys::clock_get());
+        Ok((addrs, ttl)) => {
+            // cached for the answer's own TTL (the cache caps it); when the heap has no room for the entry the answer is simply not kept
+            let mut cache = CACHE.lock();
+            let cache = cache.get_or_insert_with(Cache::new);
+            if cache_has_room(cache.len(), name.len(), addrs.len()) {
+                cache.put(name, &addrs, ttl, sys::clock_get());
+            }
             addrs.first().copied().ok_or(ResolveError::NoData)
         }
         Err(Failure::NoSuchName) => Err(ResolveError::NoSuchName),

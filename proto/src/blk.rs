@@ -58,6 +58,8 @@ pub enum Status {
     IoError = 4,
     Timeout = 5,
     BadRequest = 6,
+    /// The server's heap could not hold the reply (QDEF0): nothing was done that a retry would repeat wrongly, and the server keeps running.
+    NoMemory = 7,
 }
 
 impl Status {
@@ -70,6 +72,7 @@ impl Status {
             4 => Status::IoError,
             5 => Status::Timeout,
             6 => Status::BadRequest,
+            7 => Status::NoMemory,
             _ => return None,
         })
     }
@@ -221,12 +224,30 @@ pub fn encode_reply(txid: u32, status: Status, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY` (a reply that cannot be built is refused, and the
+/// connection lives), else `None` (not even the header fits: the caller ends the connection).
+pub fn try_encode_reply(
+    txid: u32,
+    status: Status,
+    body: &[u8],
+    reserve: crate::Reserve<'_>,
+) -> Option<Vec<u8>> {
+    let t = txid.to_le_bytes();
+    crate::build(&[&t, &(status as i32).to_le_bytes(), body], reserve)
+        .or_else(|| crate::build(&[&t, &(Status::NoMemory as i32).to_le_bytes()], reserve))
+}
+
 pub fn encode_info(i: &Info) -> Vec<u8> {
-    let mut b = Vec::with_capacity(INFO_BODY);
-    b.extend_from_slice(&i.sectors.to_le_bytes());
-    b.extend_from_slice(&i.sector_size.to_le_bytes());
-    b.extend_from_slice(&u32::from(i.read_only).to_le_bytes());
-    b.extend_from_slice(&i.max_io.to_le_bytes());
+    info_bytes(i).to_vec()
+}
+
+/// The bytes of [`encode_info`], with no allocation.
+pub fn info_bytes(i: &Info) -> [u8; INFO_BODY] {
+    let mut b = [0u8; INFO_BODY];
+    b[0..8].copy_from_slice(&i.sectors.to_le_bytes());
+    b[8..12].copy_from_slice(&i.sector_size.to_le_bytes());
+    b[12..16].copy_from_slice(&u32::from(i.read_only).to_le_bytes());
+    b[16..20].copy_from_slice(&i.max_io.to_le_bytes());
     b
 }
 

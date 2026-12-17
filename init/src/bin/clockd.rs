@@ -100,14 +100,8 @@ impl Service for Clockd {
                 }
                 return;
             }
-            let limits = Limits {
-                conns: 4,
-                held_bytes: 4 * 1024,
-                inflight: 4,
-                stream_bytes: 0,
-                file_bytes: u32::MAX,
-            };
-            let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
+            let limits = Limits::NONE;
+            let Ok(account) = self.core.open_account(svc::ROOT, limits) else {
                 sys::handle_close(hs[0]);
                 return;
             };
@@ -123,22 +117,22 @@ impl Service for Clockd {
         let txid = match pc::decode_request(msg) {
             Ok(t) => t,
             Err(Some(t)) => {
-                let _ = self.core.send(
+                let _ = self.core.send_copy(
                     key,
-                    pc::encode_reply(t, pc::status::BAD_REQUEST, 0, 0),
+                    &pc::reply_bytes(t, pc::status::BAD_REQUEST, 0, 0),
                     None,
                 );
                 return;
             }
             Err(None) => return self.core.violation(key),
         };
-        let reply = pc::encode_reply(
+        let reply = pc::reply_bytes(
             txid,
             pc::status::OK,
             self.model.now(mono_ns()),
             quality_code(self.model.quality()),
         );
-        let _ = self.core.send(key, reply, None);
+        let _ = self.core.send_copy(key, &reply, None);
     }
 
     fn closed(&mut self, _conn: Conn) {}
@@ -203,13 +197,7 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 5;
     }
-    let pool = Limits {
-        conns: 32,
-        held_bytes: 32 * 1024,
-        inflight: 32,
-        stream_bytes: 0,
-        file_bytes: u32::MAX,
-    };
+    let pool = Limits::NONE;
     let mut d = Clockd {
         core: Core::new(
             p.a1 as u64,

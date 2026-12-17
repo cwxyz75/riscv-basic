@@ -396,26 +396,22 @@ unsafe fn build(
         e
     };
     let pieces = crate::compat::pieces_for_fork();
-    // the anonymous private VMOs: the child's own, one for each of the parent's handles
-    let mut seen: Vec<u64> = Vec::new();
-    for p in &pieces {
-        if matches!(p.kind, mapcore::Kind::Anon { shared: false })
-            && p.vmo != 0
-            && !seen.contains(&p.vmo)
-        {
-            if seen.try_reserve(1).is_err() {
-                return Err(aborted(12));
-            }
-            seen.push(p.vmo);
-            let any = pieces.iter().any(|q| q.vmo == p.vmo && q.committed);
-            let new = child_vmo(p.vmo, any).map_err(aborted)?;
-            if made.try_reserve(1).is_err() {
-                sys::handle_close(new);
-                return Err(aborted(12));
-            }
-            made.push((p.vmo, new));
-        }
+    // the anonymous private VMOs: the child's own, one for each of the parent's handles (`made`, sorted by the parent's VMO, which the lookups
+    // below and the child's `fork_child_fix` search)
+    let Some(private) = mapcore::fork::private_vmos(&pieces) else {
+        return Err(aborted(12));
+    };
+    if made.try_reserve(private.len()).is_err() {
+        return Err(aborted(12));
     }
+    for (vmo, any) in private {
+        let new = child_vmo(vmo, any).map_err(aborted)?;
+        made.push((vmo, new));
+    }
+    // the bases of the chunks of shared descriptions, sorted (made now: a chunk made later is not in the regions)
+    let Some(chunks) = crate::fd::description_chunks() else {
+        return Err(aborted(12));
+    };
     let mut table: Vec<(u64, u64)> = Vec::new();
     if table.try_reserve_exact(made.len()).is_err() {
         return Err(aborted(12));
@@ -438,11 +434,7 @@ unsafe fn build(
     }
     drop(counted);
     regions(me, &mut regs).map_err(aborted)?;
-    let find = |at: u64| {
-        pieces
-            .iter()
-            .find(|p| (p.base as u64) <= at && at < (p.base + p.len) as u64)
-    };
+    let find = |at: u64| mapcore::fork::piece_at(&pieces, at, &mut ());
 
     // ---- from here to the child's start nothing allocates or frees ----
     let r = sys::process_clone_handles(me, child);
@@ -451,7 +443,7 @@ unsafe fn build(
     }
     for g in &regs {
         let share = |why: u64| sys::process_clone_region(me, child, g.base, why);
-        let r = if crate::fd::is_descriptions(g.base) {
+        let r = if mapcore::fork::is_chunk(&chunks, g.base, &mut ()) {
             share(clone_mode::SHARE)
         } else if let Some(p) = find(g.base) {
             match p.kind {
@@ -459,10 +451,7 @@ unsafe fn build(
                 | mapcore::Kind::File { shared: true }
                 | mapcore::Kind::Hole => share(clone_mode::SHARE),
                 mapcore::Kind::Anon { shared: false } => {
-                    let new = made
-                        .iter()
-                        .find(|&&(old, _)| old == p.vmo)
-                        .map_or(0, |&(_, n)| n);
+                    let new = mapcore::fork::made_for(made, p.vmo, &mut ());
                     sys::process_map(child, new, g.base, g.off, g.len, g.perms)
                 }
                 mapcore::Kind::File { shared: false } => share(by_ceiling(g)),

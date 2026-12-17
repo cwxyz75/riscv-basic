@@ -19,18 +19,11 @@ use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits as Limits2;
 
-/// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
-/// replies held for clients that have no room (all connections together). With the name budget (2 MiB) and this, the worst case fits the heap (the file
-/// quota, 8 MiB, is in VMOs since T16, charged to the server's job); a connection that would push the total over is
-/// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
-const POOL: Limits2 = Limits2 {
-    conns: 200,
-    held_bytes: 2 * 1024 * 1024,
-    inflight: 16,
-    stream_bytes: 0,
-    // the file quota below, counted as this server counts it (whole chunks, OD197)
-    file_bytes: 8 * 1024 * 1024,
-};
+/// The server's total pool (R-SPEC.md, OD84): none of its own in any field (QDEF2, OD409). What the server keeps for a client is charged to the
+/// client's account as held bytes and admitted only if the heap can grow (`NO_MEMORY` otherwise), so the server's memory is the bound, and a client's own
+/// account (a profile's quota share, or none) the limit of that client. The files' bytes have no limit of the root account's own (QDEF1): memfs's own
+/// limits (`memfs::Limits`, IOL7) are the one ceiling on all files together.
+const POOL: Limits2 = Limits2::NONE;
 /// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
 const FILE_VMO_RIGHTS: u32 = Rights::READ.0
     | VmoRights::MAP.bits()
@@ -271,8 +264,8 @@ impl Server {
         node: NodeId,
         rights: u32,
         is_dir: bool,
-    ) -> Option<u64> {
-        let key = self.core.add_conn(
+    ) -> Result<u64, svc::Refuse> {
+        let key = self.core.try_add_conn(
             ch,
             account,
             Conn {
@@ -284,7 +277,7 @@ impl Server {
         )?;
         let _ = self.fs.retain(node);
         self.fs.owner_hold(owner);
-        Some(key)
+        Ok(key)
     }
 
     /// End a connection and release what it held.
@@ -294,7 +287,7 @@ impl Server {
     }
 
     fn release_closed(&mut self) {
-        for c in self.core.drain_closed() {
+        while let Some(c) = self.core.pop_closed() {
             self.fs.release(c.node);
             self.fs.owner_release(c.owner);
         }
@@ -430,7 +423,7 @@ impl Server {
                     conns: req.a as u32,
                     held_bytes,
                     inflight: (req.a >> 32) as u32,
-                    stream_bytes: 0,
+                    stream_bytes: u64::MAX,
                     file_bytes,
                 };
                 let parent = self
@@ -443,11 +436,16 @@ impl Server {
                 } else {
                     file_bytes as usize
                 };
-                let account = match self.core.accounts().open(parent, limits) {
+                let account = match self.core.open_account(parent, limits) {
                     Ok(a) => a,
                     Err(svc::Refuse::Quota) => {
                         close_ep(endpoint);
                         self.send(key, txid, status::QUOTA, 0, &[], None);
+                        return;
+                    }
+                    Err(svc::Refuse::NoMemory) => {
+                        close_ep(endpoint);
+                        self.send(key, txid, Status::NoMemory.code(), 0, &[], None);
                         return;
                     }
                     Err(_) => {
@@ -851,8 +849,10 @@ impl Server {
         let denied = Status::AccessDenied.code();
         // The connection limit comes first: nothing may be created or truncated for an open that
         // is going to be refused.
-        if !self.core.would_admit(account) {
-            return Err(status::QUOTA);
+        match self.core.admit(account) {
+            Ok(()) => {}
+            Err(svc::Refuse::NoMemory) => return Err(Status::NoMemory.code()),
+            Err(_) => return Err(status::QUOTA),
         }
         // A clone (or an open of an empty path) names the node it is on: no flag applies.
         let fl = if path.is_empty() { 0 } else { fl };
@@ -919,9 +919,13 @@ impl Server {
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
             return undo(self, status::BAD_REQUEST);
         }
-        let Some(key) = self.add_conn(account, owner, endpoint, target, want, is_dir) else {
+        let key = match self.add_conn(account, owner, endpoint, target, want, is_dir) {
+            Ok(key) => key,
+            // the server's heap cannot grow by it: the one reply a program can tell from a full account
+            Err(svc::Refuse::NoMemory) => return undo(self, Status::NoMemory.code()),
+            Err(svc::Refuse::Quota) => return undo(self, status::QUOTA),
             // not something the port can watch (an event or a VMO passed as the "endpoint")
-            return undo(self, status::BAD_REQUEST);
+            Err(_) => return undo(self, status::BAD_REQUEST),
         };
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
@@ -1059,7 +1063,7 @@ pub fn app_main() -> i32 {
     // The service channel is the root directory connection with every right.
     if server
         .add_conn(svc::ROOT, memfs::ROOT_OWNER, root_ch, ROOT, pr::ALL, true)
-        .is_none()
+        .is_err()
     {
         return 9;
     }

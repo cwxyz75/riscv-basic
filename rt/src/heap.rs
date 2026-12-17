@@ -1,32 +1,29 @@
-//! The user heap (S4-SPEC section 9; LSC1, OD280, OD372): the `#[global_allocator]` of every program with the `heap` feature, Rust
-//! and C alike (libc's `malloc` calls it). The logic is `heapcore` (pure, host-tested): size classes served from the calling
-//! thread's cache with no lock and no atomic, a central part under a futex mutex that is never held across a system call, and
-//! large sizes as mapped runs of their own, in one reserved range of [`HEAP_LIMIT`] bytes. This file is the machine under it:
-//! the lock, the words of memory, `vmo_create` with `process_map`, and where a thread's cache is.
+//! The user heap (S4-SPEC section 9; LSC1, OD280, OD372, OD408): the `#[global_allocator]` of every program with the `heap` feature,
+//! Rust and C alike (libc's `malloc` calls it). The logic is `heapcore` (pure, host-tested): size classes served from the calling
+//! thread's cache with no lock and no atomic, a central part under a futex mutex that is never held across a system call, blocks of up
+//! to 128 KiB cut from chunks in a fixed range of [`heapcore::RANGE`] bytes (16 GiB, in the window `abi::user::HEAP_WINDOW_BASE` to
+//! `MAP_ARENA_BASE`), and larger blocks as mappings of their own that the kernel places (ANYWHERE), as the `mmap` threshold of glibc and
+//! musl does: the heap has no ceiling of its own, memory is the limit. This file is the machine under it: the lock, the words of
+//! memory, `vmo_create` with `process_map`, and where a thread's cache is.
 //!
 //! **A thread's cache** is in its [`ThreadBlock`] (T244), which `tp` points to: the block `rt_start` makes for the first thread,
 //! or the C library's thread control block. A thread with no block (one started with `thread_spawn` and no `tp`, or a `tp` of its
 //! creator's own) allocates from the central part, under the lock.
 //!
 //! **Memory is charged when it is mapped** (`vmo_create` charges the whole size, OD192), so exhaustion (the job's page limit, the
-//! machine's commit limit, the range) is a null return from the allocator and never a fault on first touch. A chunk or a large
-//! run with nothing live in it goes back (`process_unmap`), except one of each, kept for the next request.
+//! machine's commit limit) is a null return from the allocator and never a fault on first touch. A chunk or a large run with nothing
+//! live in it goes back (`process_unmap`), except one of each, kept for the next request.
 
 use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
 use alloc::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
-use heapcore::{Central, Env};
+use heapcore::{Central, Env, MapError};
 pub use heapcore::{ThreadCache, CHUNK_PAGES};
 
 extern crate alloc;
 
-/// Start of the reserved range (below `STACK_TOP`, away from the program image).
-pub const HEAP_BASE: u64 = 0x08_0000_0000;
-/// Largest heap: 128 MiB of address space (memory is charged to the job when mapped). Lua's stack-overflow test alone needs about
-/// 70 MiB here (S7e).
-pub const HEAP_LIMIT: usize = heapcore::RANGE;
-
 const PROT_RW: u64 = 1 | 2;
+const PAGE: usize = 4096;
 
 pub struct UserHeap {
     /// Held for the bookkeeping only, never across a system call (`heapcore`); the last in any order, as nothing is taken under it.
@@ -95,23 +92,86 @@ impl Default for UserHeap {
     }
 }
 
-/// The heap's start (HD2). A fixed-address program (its stack is the kernel's default one, just below `STACK_TOP`) keeps `HEAP_BASE`. A position-independent one has
-/// a stack and an image the kernel placed at random, so the heap starts at a page of the 4 GiB window above `HEAP_BASE` chosen by a hash of those two addresses:
-/// the window lies below the mapping arena, so nothing the kernel places ANYWHERE can fall into the range the heap grows through.
+/// Where the run of the program's own mappings that overlaps `addr..addr + len` ends (`process_map_info`: the mapping at or after
+/// `addr`, and while the next one starts where this one ends, that one too, at most 8 in all); the end of the slot if the query finds
+/// none there (it went away meanwhile), so that the caller always steps past at least the slot.
+fn foreign_end(me: u64, addr: usize, len: usize) -> usize {
+    let mut at = addr;
+    let mut end = addr + len;
+    for step in 0..8 {
+        let mut rec = [0u64; 8];
+        // (the layout words only: the cheap form)
+        let r = sys::process_map_info_raw(me, at as u64, rec.as_mut_ptr() as usize, 16);
+        let (base, length) = (rec[0] as usize, rec[1] as usize);
+        if r.status != 0 || length == 0 || base > end || (step > 0 && base != at) {
+            break;
+        }
+        end = end.max(base.saturating_add(length));
+        at = end;
+    }
+    end
+}
+
+/// The start of the chunk range (HD2). A fixed-address program (its stack is the kernel's default one, just below `STACK_TOP`) takes
+/// `HEAP_WINDOW_BASE`. A position-independent one has a stack and an image the kernel placed at random, so the range starts at a
+/// page of the window chosen by a hash of those two addresses: the range is half the window, so it fits wherever the base falls, and
+/// the window lies below the mapping arena, so nothing the kernel places ANYWHERE can fall into it.
 fn pick_base() -> u64 {
     let probe = 0u8;
     let sp = core::ptr::addr_of!(probe) as u64;
     let top = abi::user::STACK_TOP;
     if sp <= top && sp >= top - (abi::user::STACK_RESERVE_PAGES + 1) * 4096 {
-        return HEAP_BASE;
+        return abi::user::HEAP_WINDOW_BASE;
     }
     let image = core::ptr::addr_of!(HEAP) as u64;
     let mut x = (sp >> 12) ^ (image >> 12).rotate_left(23);
     x = (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 32)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    let slots = (0x1_0000_0000u64 - HEAP_LIMIT as u64) / 4096;
-    HEAP_BASE + (x % slots) * 4096
+    let slots =
+        (abi::user::MAP_ARENA_BASE - abi::user::HEAP_WINDOW_BASE - heapcore::RANGE as u64) / 4096;
+    abi::user::HEAP_WINDOW_BASE + (x % slots) * 4096
+}
+
+/// Map `vmo` (`len` bytes) at an address the kernel chooses that is a multiple of `align` (a power of two over a page), charging
+/// nothing more than the VMO: a RESERVE VMO of `len + align - PAGE` bytes is mapped ANYWHERE to find a place with room (it commits
+/// no page, OD192 (3)), the real one is mapped over the aligned part of it (REPLACE, T306), and the rest of the placeholder is
+/// unmapped. A refusal at any step unmaps what was made.
+fn map_aligned(me: u64, vmo: u64, len: usize, align: usize) -> Option<usize> {
+    let span = len.checked_add(align - PAGE)?;
+    let ph = sys::vmo_create_bytes(span as u64, 0, abi::vmo_flags::RESERVE);
+    if ph.status != 0 {
+        return None;
+    }
+    let holder = ph.a1 as u64;
+    let m = sys::process_map_anywhere(me, holder, 0, span as u64, PROT_RW);
+    sys::handle_close(holder);
+    if m.status != 0 {
+        return None;
+    }
+    let start = m.a1;
+    let at = start.next_multiple_of(align);
+    let r = sys::process_map(
+        me,
+        vmo,
+        at as u64,
+        0,
+        len as u64,
+        PROT_RW | abi::map_flags::REPLACE,
+    );
+    if r.status != 0 {
+        sys::process_unmap_range(me, start as u64, span as u64);
+        return None;
+    }
+    // (the head and the tail of the placeholder: untouched, uncharged address space)
+    if at > start {
+        sys::process_unmap_range(me, start as u64, (at - start) as u64);
+    }
+    let (end, placeholder_end) = (at + len, start + span);
+    if placeholder_end > end {
+        sys::process_unmap_range(me, end as u64, (placeholder_end - end) as u64);
+    }
+    Some(at)
 }
 
 impl Env for UserHeap {
@@ -134,14 +194,14 @@ impl Env for UserHeap {
         unsafe { core::ptr::write(addr as *mut usize, v) }
     }
 
-    fn map(&self, addr: usize, len: usize) -> bool {
+    fn map(&self, addr: usize, len: usize) -> Result<(), MapError> {
         let me = self.me();
         if me == 0 {
-            return false;
+            return Err(MapError::Refused);
         }
-        let v = sys::vmo_create((len / 4096) as u64);
+        let v = sys::vmo_create((len / PAGE) as u64);
         if v.status != 0 {
-            return false;
+            return Err(MapError::Refused);
         }
         let vmo = v.a1 as u64;
         // (charged whole by `vmo_create` (OD192): exhaustion is a refusal there, so a failed allocation here, and a touch of the
@@ -149,7 +209,36 @@ impl Env for UserHeap {
         let m = sys::process_map(me, vmo, addr as u64, 0, len as u64, PROT_RW);
         // The mapping holds the memory; our handle is not needed any more.
         sys::handle_close(vmo);
-        m.status == 0
+        match m.status {
+            0 => Ok(()),
+            // (a mapping of the program's own is in the way: a fixed address it chose in the window)
+            s if s == abi::status::Status::InvalidArgs as i32 => {
+                Err(MapError::Overlap(foreign_end(me, addr, len)))
+            }
+            _ => Err(MapError::Refused),
+        }
+    }
+
+    fn map_anywhere(&self, len: usize, align: usize) -> Option<usize> {
+        let me = self.me();
+        if me == 0 {
+            return None;
+        }
+        // (charged whole, and charged exactly `len` whatever the alignment: the placeholder below is a RESERVE VMO)
+        let v = sys::vmo_create((len / PAGE) as u64);
+        if v.status != 0 {
+            return None;
+        }
+        let vmo = v.a1 as u64;
+        let at = if align <= PAGE {
+            let m = sys::process_map_anywhere(me, vmo, 0, len as u64, PROT_RW);
+            (m.status == 0).then_some(m.a1)
+        } else {
+            map_aligned(me, vmo, len, align)
+        };
+        // The mapping holds the memory; our handle is not needed any more.
+        sys::handle_close(vmo);
+        at
     }
 
     fn unmap(&self, addr: usize, len: usize) -> bool {

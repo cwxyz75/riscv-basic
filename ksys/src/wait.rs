@@ -648,7 +648,7 @@ pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord
 }
 
 /// How many times a shared `futex_lock_pi` starts again because the word named an owner of a process whose space it did not hold (T335 slice D, OD283):
-/// the 8th such recheck answers RETRY (as `process_map` after `MAP_ATTEMPTS`). Only a process that maps the word writable, and so shares the lock,
+/// the 8th such recheck answers RETRY (T354 covers it). Only a process that maps the word writable, and so shares the lock,
 /// can rewrite it so.
 pub const PI_RECHECKS: u32 = 8;
 

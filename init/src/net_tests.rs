@@ -62,7 +62,7 @@ fn spawn_prog_env(
         env,
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, handles, job).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
@@ -577,6 +577,22 @@ fn start_full_with(dhcp: bool) -> Result<Option<Full>, Detail> {
 
 /// `fault`: a deliberate fault for the children to run (`FAULT=name`; the negative controls of NET-SPEC 12.4).
 fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Detail> {
+    start_full_env(dhcp, fault, Vec::new())
+}
+
+/// A stack whose netd job has a limit of `pages` pages (`NETD_PAGES`): netd's pool is a share of the job's room, so this is a small machine.
+fn start_full_small(pages: u64) -> Result<Option<Full>, Detail> {
+    let mut v = b"NETD_PAGES=".to_vec();
+    v.extend_from_slice(alloc::format!("{pages}").as_bytes());
+    start_full_env(false, None, vec![v])
+}
+
+/// `extra`: more environment for `netsup`.
+fn start_full_env(
+    dhcp: bool,
+    fault: Option<&[u8]>,
+    extra: Vec<Vec<u8>>,
+) -> Result<Option<Full>, Detail> {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root_j = root_job()?;
@@ -647,7 +663,11 @@ fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Det
         ..Startup::default()
     };
     let reg = image
-        .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], rj)
+        .spawn_in(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[reg_theirs],
+            rj,
+        )
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish_conn = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
@@ -666,9 +686,10 @@ fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Det
     sys::handle_close(gj);
     let (ctl, ctl_theirs) = channel()?;
     let bi2 = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup image")?.a1 as u64;
-    let fault_env: Vec<Vec<u8>> = fault
+    let mut fault_env: Vec<Vec<u8>> = fault
         .map(|f| vec![[&b"FAULT="[..], f].concat()])
         .unwrap_or_default();
+    fault_env.extend(extra);
     let sup = spawn_prog_env(
         bi,
         b"bin/netsup",
@@ -1392,7 +1413,7 @@ fn configure_static(cfg: &mut rt::net::Net) -> Outcome {
     }
 }
 
-/// Q6, Q7 and Q10: an account confines a client; authority is the name a program's view contains; an endpoint lives exactly as long
+/// Q7 and Q10: a service class confines a client; authority is the name a program's view contains; an endpoint lives exactly as long
 /// as its channel.
 pub fn net_clients_are_confined() -> Outcome {
     use rt::net::NetError::Stack;
@@ -1476,53 +1497,8 @@ pub fn net_clients_are_confined() -> Outcome {
                 .is_err(),
             "a view without /svc/net-priv cannot open it"
         );
-        // Q6: thirty-one endpoints, then Quota; a second client is unaffected; closing releases exactly
-        let mut held = Vec::new();
-        let quota = pn_status(6);
-        loop {
-            match net.open_udp(0, 0, t(3000)) {
-                Ok(u) => held.push(u),
-                Err(e) => {
-                    ensure_eq!(e, Stack(quota), "the endpoint beyond the account's limit");
-                    break;
-                }
-            }
-            ensure!(held.len() <= 40, "no limit was enforced");
-        }
-        ensure_eq!(
-            held.len(),
-            31,
-            "exactly 31 endpoints beside the service connection"
-        );
-        let second = f.connect(b"net")?;
-        ensure!(
-            second.open_udp(0, 0, t(3000)).is_ok(),
-            "a second client's endpoints are unaffected"
-        );
-        held.pop();
-        // (the stack notices the closed channel on its next pass)
-        let mut again = None;
-        for _ in 0..50 {
-            match net.open_udp(0, 0, t(3000)) {
-                Ok(u) => {
-                    again = Some(u);
-                    break;
-                }
-                Err(_) => nap(20)?,
-            }
-        }
-        ensure!(
-            again.is_some(),
-            "closing one endpoint freed exactly one place"
-        );
-        ensure_eq!(
-            net.open_udp(0, 0, t(3000)).err(),
-            Some(Stack(quota)),
-            "and only one"
-        );
+        // (Q6, the account's limit, is `net_stream_quotas_and_bad_handles`: an account has no count any more)
         // Q10: a closed endpoint frees its port at once
-        drop(held);
-        drop(again);
         let first = privileged
             .open_udp(7010, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
@@ -1561,6 +1537,9 @@ pub fn net_clients_are_confined() -> Outcome {
                 local_port: 0,
                 local_addr: [0; 4],
                 oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
             };
             let r = net.call_with(&req, &theirs, t(3000));
             // the stack closed what it was sent: our ends see the peer gone
@@ -2129,120 +2108,211 @@ pub fn net_streams_over_loopback() -> Outcome {
     r
 }
 
-/// The quotas of the stream path (S9-SPEC 6): `stream_bytes` per account, the connection limit, and everything coming back.
+/// A stack whose netd job is this small (`NETD_PAGES`): the pool is a share of what the job has room for, so a few hundred KiB.
+const SMALL_NETD_PAGES: u64 = 640;
+
+/// Wait (bounded) for `POOL_USED` to be `want`: closed channels are noticed on the stack's next pass and orphans finish on its timers.
+fn pool_used_settles(cfg: &mut rt::net::Net, want: u64, ms: u64) -> Result<u64, Detail> {
+    use proto::net::netd_stat::POOL_USED;
+    let until = sys::clock_get() + ms;
+    loop {
+        let used = netd_counter(cfg, POOL_USED)?;
+        if used == want || sys::clock_get() >= until {
+            return Ok(used);
+        }
+        nap(50)?;
+    }
+}
+
+/// Q6 and the stream quotas (NLIM2, NET7, NET13): an account has no count. The pool is the bytes of the stack's memory budget; UDP
+/// endpoints and streams open until it is full (`NoBuffers`, for every client, not `Quota`), each costing what the stack says it holds,
+/// and closing everything gives every byte back. Then the bad handles of the stream path.
 pub fn net_stream_quotas_and_bad_handles() -> Outcome {
-    let Some(mut f) = start_full()? else {
+    use proto::net::netd_stat::{POOL_BYTES, POOL_USED};
+    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
     };
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
+        let no_buffers = Stack(proto::net::status::NO_BUFFERS);
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
         let server = f.connect(b"net")?;
         let mut client = f.connect(b"net")?;
+        let other = f.connect(b"net")?;
+        let pool = netd_counter(&mut cfg, POOL_BYTES)?;
+        ensure!(
+            (64 * 1024..=4 * 1024 * 1024).contains(&pool),
+            "the small stack's pool is a share of its job: {pool}"
+        );
+        let base = netd_counter(&mut cfg, POOL_USED)?;
+        // ---- UDP endpoints: each costs the same whole number of 64-byte units, and the pool bounds the number
+        let mut held = Vec::new();
+        let mut cost = 0;
+        let end = loop {
+            match client.open_udp(0, 0, t(3000)) {
+                Ok(u) => {
+                    held.push(u);
+                    if held.len() == 1 {
+                        cost = netd_counter(&mut cfg, POOL_USED)? - base;
+                        ensure!(
+                            cost > 0 && cost % 64 == 0,
+                            "an endpoint costs units of 64 bytes: {cost}"
+                        );
+                    }
+                }
+                Err(e) => break e,
+            }
+            ensure!(held.len() <= 6000, "no limit was enforced");
+        };
+        ensure_eq!(
+            end,
+            no_buffers,
+            "the endpoint beyond the pool is NoBuffers, not Quota"
+        );
+        let used = netd_counter(&mut cfg, POOL_USED)?;
+        ensure_eq!(
+            used - base,
+            held.len() as u64 * cost,
+            "every endpoint charged the same bytes"
+        );
+        ensure!(
+            pool - used < cost,
+            "and the pool is full: no room for one more endpoint"
+        );
+        ensure_eq!(
+            other.open_udp(0, 0, t(3000)).err(),
+            Some(no_buffers),
+            "a second client shares the pool: its endpoint is NoBuffers too"
+        );
+        // a closed endpoint gives back exactly its bytes, and the next open takes them
+        held.pop();
+        ensure_eq!(
+            pool_used_settles(&mut cfg, used - cost, 3000)?,
+            used - cost,
+            "closing one endpoint freed exactly its bytes"
+        );
+        let again = other.open_udp(0, 0, t(3000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            other.open_udp(0, 0, t(3000)).err(),
+            Some(no_buffers),
+            "and only one"
+        );
+        drop((held, again));
+        ensure_eq!(
+            pool_used_settles(&mut cfg, base, 5000)?,
+            base,
+            "closing every endpoint gives the pool back exactly"
+        );
+        // ---- streams: loopback pairs with default buffers until the pool is full
         let l = server
             .listen_stream(7100, 16, 0, t(3000))
             .map_err(|_| msg_at(line!()))?;
-        // sixteen default streams (32 KiB each) fill the client's 512 KiB; the seventeenth is Quota
-        let mut held = Vec::new();
-        for i in 0..16 {
-            match client.connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(5000)) {
-                Ok(s) => held.push(s),
-                Err(e) => {
-                    let mut d = Detail::new();
-                    let _ = core::fmt::Write::write_fmt(&mut d, format_args!("stream {i}: {e:?}"));
-                    return Err(d);
+        let listening = netd_counter(&mut cfg, POOL_USED)?;
+        let mut cs = Vec::new();
+        let mut ss = Vec::new();
+        let mut pair_cost = 0;
+        loop {
+            let before = netd_counter(&mut cfg, POOL_USED)?;
+            match client.connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(3000)) {
+                Ok(c) => {
+                    cs.push(c);
+                    // (the pool is full at the server's end: its SYN was dropped, or the handshake's last ACK was refused, and the
+                    // connection stayed half-open: the client's end may be up, and no accept ever comes)
+                    match l.accept(t(1500)) {
+                        Ok(s) => ss.push(s),
+                        Err(rt::net::NetError::TimedOut) => {
+                            cs.pop();
+                            break;
+                        }
+                        Err(_) => return Err(msg_at(line!())),
+                    }
+                    if cs.len() == 1 {
+                        pair_cost = netd_counter(&mut cfg, POOL_USED)? - before;
+                        ensure!(pair_cost > 0, "a pair of streams costs bytes");
+                    }
                 }
-            }
-        }
-        ensure_eq!(
-            client
-                .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(5000))
-                .err(),
-            Some(Stack(pn_status(6))),
-            "the seventeenth default stream is over the account's stream_bytes"
-        );
-        // another client is not affected: it gets the posted accepts that are left over (none: the server's are used up), so
-        // its connect is dropped at the listener and ends by refusal or timeout rather than Quota
-        let other = f.connect(b"net")?;
-        let e = other
-            .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(2500))
-            .err();
-        ensure!(
-            e != Some(Stack(pn_status(6))),
-            "a second client has its own account: {e:?}"
-        );
-        // the accepted side: all sixteen connections arrived at the listener
-        let mut accepted = Vec::new();
-        for _ in 0..16 {
-            accepted.push(l.accept(t(5000)).map_err(|_| msg_at(line!()))?);
-        }
-        // everything comes back: close it all, and a fresh connect works again
-        drop(held);
-        drop(accepted);
-        let mut again = None;
-        for _ in 0..100 {
-            match client.connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(5000)) {
-                Ok(s) => {
-                    again = Some(s);
+                Err(e) => {
+                    ensure!(
+                        e == no_buffers || e == rt::net::NetError::TimedOut,
+                        "the pair beyond the pool is NoBuffers (or its SYN is dropped by the listener's admission): {e:?}"
+                    );
                     break;
                 }
-                Err(Stack(6)) => nap(30)?,
-                Err(_) => nap(30)?,
             }
+            ensure!(cs.len() <= 64, "no limit was enforced");
         }
+        ensure!(!cs.is_empty(), "at least one pair fits");
+        let full = netd_counter(&mut cfg, POOL_USED)?;
+        // (the failed connect gave its bound back)
         ensure!(
-            again.is_some(),
-            "the reservations came back when the streams were closed"
+            pool - full < pair_cost,
+            "no room for one more pair: {} left, a pair is {pair_cost}",
+            pool - full
         );
-        drop(again);
-        // ---- accepts reserve at the SYN, not at the post: six big accepts post fine, and only as many as the account can pay for
-        // are taken (4 of about 128 KiB in 512 KiB); the fifth connect gets no answer until a stream is gone
-        drop(l); // (its posted accepts and the connection `again` took go with it)
-        nap(1500)?; // (the orphans of the streams above finish and give their reservations back)
-        let big = server
-            .listen_stream(7101, 0, 0, t(3000))
-            .map_err(|_| msg_at(line!()))?;
-        for _ in 0..6 {
-            big.post(65536, 65535).map_err(|_| msg_at(line!()))?;
+        {
+            let line = alloc::format!(
+                "s9: pool {pool} base {base} listening {listening} pair {pair_cost} pairs {} full {full}\n",
+                cs.len()
+            );
+            sys::debug_write(line.as_bytes());
         }
-        let mut cs = Vec::new();
-        for i in 0..4 {
-            match client.connect_stream([10, 0, 2, 15], 7101, 0, 4096, 4096, t(5000)) {
-                Ok(c) => cs.push(c),
-                Err(e) => {
-                    let mut d = Detail::new();
-                    let _ =
-                        core::fmt::Write::write_fmt(&mut d, format_args!("big accept {i}: {e:?}"));
-                    return Err(d);
-                }
-            }
-        }
-        let mut ss = Vec::new();
-        for _ in 0..4 {
-            ss.push(big.accept(t(5000)).map_err(|_| msg_at(line!()))?);
-        }
+        // (a connect that was refused has a charge in flight until its connection is released: one pair more, at most)
         ensure!(
-            client
-                .connect_stream([10, 0, 2, 15], 7101, 0, 4096, 4096, t(2500))
+            full - listening <= (cs.len() as u64 + 1) * pair_cost,
+            "the pairs cost about what the first cost, buffers at their current size"
+        );
+        let expected = (pool - listening) / pair_cost;
+        ensure!(
+            (cs.len() as u64).abs_diff(expected) <= 1,
+            "the pairs that fit are the pool over a pair's cost, within one: {} against {expected}",
+            cs.len()
+        );
+        ensure!(
+            other
+                .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, t(2500))
                 .is_err(),
-            "a fifth big accept does not fit the server's account: its SYN is dropped"
+            "a second client shares the pool: its stream is refused too"
         );
-        drop(ss.pop());
-        drop(cs.pop());
-        let mut fourth = None;
-        for _ in 0..4 {
-            if let Ok(c) = client.connect_stream([10, 0, 2, 15], 7101, 0, 4096, 4096, t(9000)) {
-                fourth = Some(c);
-                break;
+        // everything comes back: close it all, the orphans finish, and a fresh pair works again
+        drop((cs, ss, l));
+        ensure_eq!(
+            pool_used_settles(&mut cfg, base, 15_000)?,
+            base,
+            "every byte of the streams, the listener and its posted accepts came back"
+        );
+        let (c, s, _l) = pair(&mut client, 7101)?;
+        drop((c, s));
+        // ---- accepts are charged at the SYN, exactly: a posted accept with explicit buffers is taken only when they fit
+        // (NLIM3: the buffers are the listener's, 128 KiB each, charged at the handshake's last ACK; a connection the pool cannot hold stays
+        // half-open and is never accepted)
+        let big = server
+            .listen_stream_with(7103, 8, 0, (131_072, 131_072), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut taken = 0;
+        let mut keep = Vec::new();
+        let mut kept_servers = Vec::new();
+        loop {
+            match client.connect_stream([10, 0, 2, 15], 7103, 0, 4096, 4096, t(2500)) {
+                Ok(c) => match big.accept(t(1500)) {
+                    Ok(s) => {
+                        keep.push(c);
+                        kept_servers.push(s);
+                        taken += 1;
+                    }
+                    Err(_) => break,
+                },
+                Err(_) => break,
             }
+            ensure!(taken <= 8, "no limit was enforced");
         }
         ensure!(
-            fourth.is_some(),
-            "once a stream is gone the next SYN is taken"
+            taken < 8,
+            "the pool took fewer big accepts than were posted: {taken}"
         );
-        drop((fourth, cs, ss, big));
+        drop((keep, kept_servers));
+        drop(big);
         // ---- bad handles: a channel where a socket belongs, one socket used twice, both ends of one pair
         let _lb = server
             .listen_stream(7102, 2, 0, t(3000))
@@ -2256,6 +2326,9 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
                 local_port: 0,
                 local_addr: [0; 4],
                 oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
             };
             let (st, _) = net
                 .call_with(&req, &[theirs], t(3000))
@@ -2332,9 +2405,100 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
     r
 }
 
+/// NLIM2: netd's budget is Linux's from the machine, and a default stream's buffers are Linux's autotuned ones: 16 MiB over loopback
+/// with default buffers turns window scaling on, grows the receive buffer past 64 KiB (a grant, counted), arrives byte for byte, and gives
+/// every byte of the pool back.
+pub fn net_stream_buffers_grow_and_come_back() -> Outcome {
+    use proto::net::netd_stat::{POOL_BYTES, POOL_USED, RCV_BUF_LARGEST};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        // (a) the pool is min(RAM * 3/32, three quarters of the job's room * 3/4), from the test's own readings
+        let machine = sys::machine().map_err(|_| msg_at(line!()))?;
+        let ram = machine.ram_pages * 4096;
+        let root = root_job()?;
+        let room = sys::job_usage(root, sys::Reading::PagesInForce);
+        sys::handle_close(root);
+        ensure_eq!(room.status, 0, "the root job's room");
+        let by_room = proto::net::Budget::room_of_pages(room.a2 as u64) / 4 * 3;
+        let pool = netd_counter(&mut cfg, POOL_BYTES)?;
+        ensure!(
+            pool <= ram / 32 * 3 + 4096,
+            "the pool is at most 3/32 of RAM: {pool}"
+        );
+        if by_room >= ram / 32 * 3 * 2 {
+            ensure_eq!(
+                pool,
+                ram * 3 / 32,
+                "with room to spare the pool is Linux's tcp_mem[2]"
+            );
+        }
+        let used0 = netd_counter(&mut cfg, POOL_USED)?;
+        // (b) 16 MiB through the stack with default buffers
+        let (c, s, l) = pair(&mut net, 7400)?;
+        let total = 16 * 1024 * 1024usize;
+        let (mut sent, mut got) = (0usize, 0usize);
+        let mut chunk = [0u8; 16384];
+        let mut rbuf = [0u8; 16384];
+        let until = sys::clock_get() + 240_000;
+        while got < total {
+            ensure!(
+                sys::clock_get() < until,
+                "16 MiB moved in four minutes ({sent} sent, {got} received)"
+            );
+            if sent < total {
+                let n = (total - sent).min(chunk.len());
+                for (k, b) in chunk[..n].iter_mut().enumerate() {
+                    *b = pattern(13, sent + k);
+                }
+                if let Ok(w) = c.write(&chunk[..n], sys::clock_get()) {
+                    sent += w;
+                }
+            }
+            if let Ok(n) = s.read(&mut rbuf, sys::clock_get()) {
+                for (k, &b) in rbuf[..n].iter().enumerate() {
+                    if b != pattern(13, got + k) {
+                        return Err(msg_at(line!()));
+                    }
+                }
+                got += n;
+            } else {
+                nap(1)?;
+            }
+        }
+        let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            counter(&stats, "tcp_wscale_on") >= 1,
+            "window scaling was negotiated"
+        );
+        ensure!(
+            counter(&stats, "tcp_rcvbuf_grown") >= 1,
+            "the receive buffer was granted growth"
+        );
+        let largest = netd_counter(&mut cfg, RCV_BUF_LARGEST)?;
+        ensure!(largest > 65_535, "a receive buffer past 64 KiB: {largest}");
+        // (c) everything comes back
+        drop((c, s, l));
+        ensure_eq!(
+            pool_used_settles(&mut cfg, used0, 20_000)?,
+            used0,
+            "the pool is what it was before the connection, grown buffers included"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// Kill the stack under live streams: each client sees a reset, never end-of-file; the stack comes back and streams work again.
 pub fn net_streams_survive_a_stack_restart() -> Outcome {
-    let Some(mut f) = start_full()? else {
+    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
     };
@@ -2348,6 +2512,7 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
             .map_err(|_| msg_at(line!()))?;
         let mut six = [0u8; 6];
         read_exact(&mut s, &mut six, t(3000)).map_err(|_| msg_at(line!()))?;
+        let pool0 = netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)?;
         ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let mut one = [0u8; 8];
         ensure_eq!(
@@ -2363,6 +2528,12 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
         drop((c, s));
         // the stack is back: a new connection works (the address came back from the blob)
         let mut net2 = f.connect(b"net")?;
+        let mut cfg2 = f.connect(b"net-config")?;
+        ensure_eq!(
+            netd_counter(&mut cfg2, proto::net::netd_stat::POOL_BYTES)?,
+            pool0,
+            "the restarted stack reads the same budget (its job is a fresh one, not the dead stack's with its pages still in it)"
+        );
         let (c, mut s, _l2) = pair(&mut net2, 7201)?;
         c.write_all(b"after", t(3000))
             .map_err(|_| msg_at(line!()))?;
@@ -2500,13 +2671,13 @@ pub fn net_tcp_to_the_host_server() -> Outcome {
     r
 }
 
-/// A connect that waits out Quota: a connection the client just closed keeps its reservation until its orphan has drained (up to
-/// 20 s, N22), so a churning client sees Quota for a moment. Anything else is an error.
+/// A connect that waits out a full pool: a connection the client just closed keeps its charge until its orphan has drained (up to
+/// 20 s, N22), so a churning client may see NoBuffers or Quota for a moment. Anything else is an error.
 fn connect_patiently(net: &mut rt::net::Net, port: u16) -> Result<rt::net::Stream, Detail> {
     for _ in 0..400 {
         match net.connect_stream([10, 0, 2, 15], port, 0, 4096, 4096, sys::clock_get() + 8000) {
             Ok(s) => return Ok(s),
-            Err(Stack(6)) => nap(50)?,
+            Err(Stack(6)) | Err(Stack(8)) => nap(50)?,
             Err(e) => {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(&mut d, format_args!("connect: {e:?}"));
@@ -2539,6 +2710,7 @@ pub fn net_tcp_churn() -> Outcome {
         // (an account holds at most 32 connections, its service connection among them: 32 streams at once need two clients)
         let mut client2 = f.connect(b"net")?;
         let t0 = sys::clock_get();
+        let pool_base = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
         // ---- in sequence: one listener, N connections, four ways to end
         let n_seq = if full { 2000 } else { 100 };
         let l = sa
@@ -2650,6 +2822,12 @@ pub fn net_tcp_churn() -> Outcome {
             nap(500)?;
         }
         ensure!(settled, "the account's streams came back after the churn");
+        drop(l);
+        ensure_eq!(
+            pool_used_settles(&mut cfg, pool_base, 40_000)?,
+            pool_base,
+            "the pool is exactly what it was before the churn"
+        );
         let secs = (sys::clock_get() - t0) / 1000;
         let msg = alloc::format!(
             "s9: churn done ({n_seq} in sequence, {rounds} rounds of 32) in {secs} s\n"
@@ -2741,7 +2919,11 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
             ..Startup::default()
         };
         let reg = image
-            .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], rj)
+            .spawn_in(
+                &s.encode_inline().map_err(|_| msg_at(line!()))?,
+                &[reg_theirs],
+                rj,
+            )
             .map_err(|_| msg_at(line!()))?;
         procs.push(reg);
         let mut root = Fs::new(reg_mine);
@@ -2942,7 +3124,7 @@ pub fn c_sockets_over_the_stack() -> Outcome {
                 .into_iter()
                 .collect(),
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let p = image
             .spawn(&bytes, &[out_theirs, svc_view.ch])
             .map_err(|e| {
@@ -3068,6 +3250,17 @@ fn run_with_svc(
     extra_ns: Vec<(Vec<u8>, u64)>,
     limit: u64,
 ) -> Result<(i64, Vec<u8>), Detail> {
+    let (p, out_mine) = spawn_with_svc(f, name, args, extra_ns)?;
+    finish_with_svc(p, out_mine, limit)
+}
+
+/// Start `name` with `/svc` (the stack's `net` view) and `extra_ns`; its process handle and the read end of its stdout.
+fn spawn_with_svc(
+    f: &mut Full,
+    name: &[u8],
+    args: &[&[u8]],
+    extra_ns: Vec<(Vec<u8>, u64)>,
+) -> Result<(u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, name)?;
     let image = rt::spawn::ImageRef {
@@ -3089,12 +3282,17 @@ fn run_with_svc(
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &handles).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
         d
     })?;
+    Ok((p, out_mine))
+}
+
+/// Read what a program spawned by `spawn_with_svc` writes until it ends (killed at `limit` ms), and its exit code (-9999 when killed).
+fn finish_with_svc(p: u64, out_mine: u64, limit: u64) -> Result<(i64, Vec<u8>), Detail> {
     let mut got = Vec::new();
     let mut buf = [0u8; 2048];
     let until = sys::clock_get() + limit;
@@ -3255,7 +3453,8 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
 
 /// `httpd` serving a directory of the memory filesystem for the host's own HTTP client (through `hostfwd=tcp`): the harness
 /// downloads a 200,000-byte file, reads the index, gets 404, 405, 400 (`..`, an encoded `..`, a body), 414, 431 and 505, sends
-/// HEAD, hangs up mid-head, and downloads four files at once; then `httpd` quits after its 16 connections.
+/// HEAD, hangs up mid-head, and downloads 32 files at once; then `httpd` quits after its 44 connections. Before the client starts, `httpd` idles for three seconds and
+/// its CPU time is read (NLIM3: the 2 ms nap it had cost about 1,500 wakes).
 pub fn net_httpd_for_the_host() -> Outcome {
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
@@ -3286,18 +3485,31 @@ pub fn net_httpd_for_the_host() -> Outcome {
             .map_err(|e| msg_e(e, line!()))?;
         let www = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
         sys::debug_write(b"s9: httpd ready\n");
-        let (code, _) = run_with_svc(
+        let (p, out) = spawn_with_svc(
             &mut f,
             b"bin/httpd",
-            &[b"httpd", b"-p", b"7778", b"--quit-after", b"16"],
+            &[b"httpd", b"-p", b"7778", b"--quit-after", b"44"],
             vec![(b"/www".to_vec(), www.ch)],
-            60_000,
         )?;
+        // NLIM3: with nothing to serve it sleeps on its port, with no deadline: the 2 ms nap it had cost about 1,500 wakes in these three
+        // seconds. It is given a moment to start and settle first.
+        nap(500)?;
+        let c0 = sys::process_cpu_ns(p).a1 as u64;
+        nap(3000)?;
+        let c1 = sys::process_cpu_ns(p).a1 as u64;
+        ensure!(
+            c1.saturating_sub(c0) < 3_000_000,
+            "an idle httpd used {} ns of CPU in 3 s",
+            c1.saturating_sub(c0)
+        );
+        // (the host's client starts on this line: with the server idle-checked and waiting)
+        sys::debug_write(b"s9: httpd idle checked\n");
+        let (code, _) = finish_with_svc(p, out, 120_000)?;
         // (httpd quits once it has written its last answer and closed; the stack still owes the host the unacknowledged tail of those
         // answers and their FINs. Behind the lossy relay that takes retransmissions, and stopping the stack at once left one of the four
         // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
         nap(drain_ms(300))?;
-        ensure_eq!(code, 0, "httpd served its 16 connections and quit");
+        ensure_eq!(code, 0, "httpd served its 44 connections and quit");
         Ok(())
     })();
     f.close();
@@ -3342,6 +3554,9 @@ pub fn net_request_ids() -> Outcome {
                     local_port: 5555,
                     local_addr: [0; 4],
                     oflags: 0,
+                    backlog: 0,
+                    snd_buf: 0,
+                    rcv_buf: 0,
                 },
             )
         };
@@ -3432,12 +3647,13 @@ fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
 /// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
 pub fn net_stream_cookies() -> Outcome {
     use super::request_ids_tests::message as raw_message;
-    // (the stack also says `AcceptStarved` on a listener whose peer found no accept: it is not what these checks are about)
+    // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
+    // waits for an accept: neither is what these checks are about)
     let starved = |m: &[u8]| {
         matches!(
             pn::decode_ep_event(m),
             Some(EpEvent::Notice {
-                code: pn::notice::ACCEPT_STARVED,
+                code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
                 ..
             })
         )
@@ -3502,15 +3718,12 @@ pub fn net_stream_cookies() -> Outcome {
             _ => return Err(detail("the first notice is Accepted for cookie 41")),
         }
         quiet(lch)?;
-        // a second peer finds no accept: the repeat did not post a second one
+        // a second peer finds no accept (the repeat did not post a second one): the stack queues its connection (backlog), and nothing
+        // is accepted for it
         let b = net
             .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
-        ensure!(
-            b.finish_connect(t(2500)).is_err(),
-            "the repeated cookie posted no second accept"
-        );
-        drop(b);
+        b.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
         quiet(lch)?;
         // a repeat after the answer gets the same Accepted again, and its handles are closed
         let (c3, s3) = post_accept_by_hand(lch, 41)?;
@@ -3541,6 +3754,22 @@ pub fn net_stream_cookies() -> Outcome {
             }) => {}
             _ => return Err(detail("control: a fresh cookie is a second accept")),
         }
+        // (it took the connection that was waiting, `b`'s; `d`'s waits in its turn, and a third accept takes it, so that the cancel below
+        // finds the queue empty)
+        let (c7, s7) = post_accept_by_hand(lch, 43)?;
+        match pn::decode_ep_event(&message(lch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 43,
+                ..
+            }) => {}
+            _ => {
+                return Err(detail(
+                    "the connection that waited is taken by the next accept",
+                ))
+            }
+        }
+        quiet(lch)?;
         // Connect: a repeated cookie on an established stream gets the same Connected, not AlreadyConnected. (The first Connected was
         // read by `finish_connect`; the library fixes the cookie at 1.)
         let sock = ok(sys::socket_create(), "socket_create")?;
@@ -3626,7 +3855,7 @@ pub fn net_stream_cookies() -> Outcome {
         for h in [c6, s6, m1, m2] {
             sys::handle_close(h);
         }
-        for h in [c1, s1, c4, s4, smine] {
+        for h in [c1, s1, c4, s4, c7, s7, smine] {
             sys::handle_close(h);
         }
         drop(l);
@@ -3650,8 +3879,8 @@ fn netd_counter(cfg: &mut rt::net::Net, id: u16) -> Result<u64, Detail> {
         .ok_or_else(|| msg_at(line!()))
 }
 
-/// Idle loopback connections through one stack: `PER_ACCOUNT` pairs on each client connection (an account holds 32 channels: the
-/// connection, its listener, the posted accept and 28 stream endpoints), the smallest buffers.
+/// Idle loopback connections through one stack: `PER_ACCOUNT` pairs on each client connection (a handful of listeners keep each one's
+/// channels few), the smallest buffers.
 #[derive(Default)]
 struct Idle {
     nets: Vec<(rt::net::Net, rt::net::Listener)>,
@@ -3667,11 +3896,10 @@ impl Idle {
             let port = 7100 + (self.pairs.len() / PER_ACCOUNT) as u16;
             if self.pairs.len().is_multiple_of(PER_ACCOUNT) {
                 let net = f.connect(b"net")?;
+                // (small buffers, which the listener's connections have; one accept posted, and each `accept` posts the next)
                 let l = net
-                    .listen_stream(port, 0, 0, t(3000))
+                    .listen_stream_with(port, PER_ACCOUNT, 0, (4096, 4096), t(3000))
                     .map_err(|_| msg_at(line!()))?;
-                // (one accept posted: each `accept` posts another with the same buffers)
-                l.post(4096, 4096).map_err(|_| msg_at(line!()))?;
                 self.nets.push((net, l));
             }
             let (net, l) = self.nets.last().ok_or_else(|| msg_at(line!()))?;
@@ -3778,10 +4006,10 @@ pub fn netd_work_per_packet_does_not_grow_with_idle_connections() -> Outcome {
 }
 
 /// SIO5: a socket's end that netd hears of in the same wake as its channel's is not lost. A listener dropped with connections nobody
-/// accepted closes each one's channel and then its socket; the four here hold all of the account's `stream_bytes`, so the next four
-/// connect only when their reservations have come back, which must not wait for a drain to give up (20 s).
+/// accepted closes each one's channel and then its socket; the connections here (big buffers, as many as the small stack's pool takes) hold
+/// most of the pool, so the next ones connect only when their charges have come back, which must not wait for a drain to give up (20 s).
 pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
-    let Some(mut f) = start_full()? else {
+    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
     };
@@ -3791,15 +4019,16 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
         configure_static(&mut cfg)?;
         let server = f.connect(b"net")?;
         let client = f.connect(b"net")?;
+        // as many 128 KiB-buffer accepts as fit the pool, about (an accepted side is charged two 256 KiB chunks and its ranges)
+        let n = (netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)? / 8 * 7 / 560_000)
+            .max(1) as usize; // (an eighth of the pool is the frame budget)
         for round in 0..6u16 {
+            // (the listener's backlog holds the connections: 128 KiB buffers each, none accepted)
             let l = server
-                .listen_stream(7300 + round, 0, 0, t(3000))
+                .listen_stream_with(7300 + round, n, 0, (131_072, 131_072), t(3000))
                 .map_err(|_| msg_at(line!()))?;
-            for _ in 0..4 {
-                l.post(65536, 65535).map_err(|_| msg_at(line!()))?;
-            }
             let mut held = Vec::new();
-            for i in 0..4 {
+            for i in 0..n {
                 let c = client
                     .connect_stream([10, 0, 2, 15], 7300 + round, 0, 4096, 4096, t(5000))
                     .map_err(|e| {
@@ -3817,6 +4046,208 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
             drop(l);
             drop(held);
         }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// The notices a test skips on a listener's channel: what the stack says about the queue, not about an accept.
+fn queue_notice(m: &[u8]) -> bool {
+    use proto::net::{self as pn, EpEvent};
+    matches!(
+        pn::decode_ep_event(m),
+        Some(EpEvent::Notice {
+            code: pn::notice::ACCEPT_STARVED | pn::notice::QUEUED,
+            ..
+        })
+    )
+}
+
+/// The next message on `ch` that is not a queue notice (it waits for one, with the test's own deadline as the only backstop).
+fn next_answer(ch: u64) -> Result<Vec<u8>, Detail> {
+    use super::request_ids_tests::message as raw_message;
+    loop {
+        let m = raw_message(ch)?;
+        if !queue_notice(&m) {
+            return Ok(m);
+        }
+    }
+}
+
+/// NLIM3: the `ROOM` flow. With the pool full a posted accept is refused NO_BUFFERS and nothing more is said while it is full; when room
+/// comes back the listener is told once (`ROOM`), by an event the waiting client is woken for (no tick, no poll); a post made then is
+/// served and the connection is accepted.
+pub fn net_listener_is_told_when_room_returns() -> Outcome {
+    use proto::net::{self as pn, EpEvent};
+    let Some(mut f) = start_full_small(SMALL_NETD_PAGES)? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let filler = f.connect(b"net")?;
+        // a listener with no accept posted by the library
+        let l = net
+            .listen_stream(8110, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        // the pool is filled with endpoints until a client is refused
+        let mut held = Vec::new();
+        loop {
+            match filler.open_udp(0, 0, t(3000)) {
+                Ok(u) => held.push(u),
+                Err(e) => {
+                    ensure_eq!(e, Stack(pn::status::NO_BUFFERS), "the pool is full");
+                    break;
+                }
+            }
+            ensure!(held.len() <= 6000, "no limit was enforced");
+        }
+        // an accept is refused for want of memory, and the refusal is the answer to its cookie
+        let (c1, s1) = post_accept_by_hand(lch, 51)?;
+        match pn::decode_ep_event(&next_answer(lch)?) {
+            Some(EpEvent::Notice {
+                code: pn::notice::CONNECT_FAILED,
+                cookie: 51,
+                detail,
+            }) => ensure_eq!(
+                detail,
+                pn::status::NO_BUFFERS as u32,
+                "refused for the pool"
+            ),
+            _ => return Err(detail("a refused post is answered CONNECT_FAILED")),
+        }
+        for h in [c1, s1] {
+            sys::handle_close(h);
+        }
+        // while the pool is full nothing is said (no ROOM): the channel stays empty after the refusal was read
+        ensure!(
+            sys::object_signals(lch).a1 as u32 & sig::READABLE == 0,
+            "no ROOM while the pool is full"
+        );
+        // room returns: the clients' endpoints close, and the waiter is woken by the one event
+        held.clear();
+        let w = sys::object_wait(lch, sig::READABLE, t(10_000));
+        ensure_eq!(w.status, 0, "ROOM wakes the waiting listener");
+        match pn::decode_ep_event(&super::request_ids_tests::message(lch)?) {
+            Some(EpEvent::Notice {
+                code: pn::notice::ROOM,
+                ..
+            }) => {}
+            _ => return Err(detail("the wake is the ROOM notice")),
+        }
+        // (told once: nothing else follows)
+        ensure!(
+            sys::object_wait(lch, sig::READABLE, t(300)).status != 0,
+            "told exactly once"
+        );
+        // the post made now is served: a peer's connection is accepted for its cookie
+        let (c2, s2) = post_accept_by_hand(lch, 52)?;
+        let peer = net
+            .begin_connect([10, 0, 2, 15], 8110, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        peer.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
+        match pn::decode_ep_event(&next_answer(lch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 52,
+                ..
+            }) => {}
+            _ => return Err(detail("the post after ROOM is accepted")),
+        }
+        for h in [c2, s2] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// NLIM3: more connections queue than the listener's channel has room for notices (`QUEUED` is a datagram: dropped when the channel is
+/// full, and a full channel is readable already). The channel is given the least capacity a channel may have, and `N` connections are
+/// queued with the least buffers; every one of them is then accepted, in turn, each answer arriving although the channel was full of
+/// notices when its post was made, and the listener is still open at the end.
+pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
+    use proto::net::{self as pn, EpEvent};
+    // (the capacity floor holds on the order of a hundred of these notices: well over it is queued)
+    const N: usize = 300;
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream_with(8111, N, 0, (4096, 4096), t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        // the channel the notices go to is made as small as it may be: the first capacity the kernel takes, going up from one message
+        let mut cap = rt::abi::limits::MAX_MSG_BYTES as u64;
+        while sys::channel_set_capacity(lch, cap).status != 0 {
+            cap += 256;
+            ensure!(cap <= 212_992, "the channel takes a capacity");
+        }
+        let mut peers = Vec::new();
+        for i in 0..N {
+            let p = net
+                .begin_connect([10, 0, 2, 15], 8111, 0, 4096, 4096, t(10_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
+            peers.push(p);
+        }
+        for (i, p) in peers.iter().enumerate() {
+            p.finish_connect(t(30_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
+        }
+        // every queued connection is accepted: the first by the post the library made when it listened, the others by the posts made now
+        let mut seen = alloc::collections::BTreeSet::new();
+        for k in 0..N as u32 {
+            let cookie = 1000 + k;
+            let hs = if k == 0 {
+                None
+            } else {
+                let (cmine, ctheirs) = channel()?;
+                let pair = ok(sys::socket_create(), "socket_create")?;
+                let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
+                raw_request(
+                    lch,
+                    &pn::encode_accept(cookie, 4096, 4096),
+                    &[ctheirs, stheirs],
+                )?;
+                Some((cmine, smine))
+            };
+            match pn::decode_ep_event(&next_answer(lch)?) {
+                Some(EpEvent::ConnInfo {
+                    code: pn::notice::ACCEPTED,
+                    cookie: got,
+                    ..
+                }) => {
+                    ensure!(
+                        k == 0 || got == cookie,
+                        "the answer is for the post just made"
+                    );
+                    seen.insert(got);
+                }
+                _ => return Err(detail("every post is answered ACCEPTED")),
+            }
+            if let Some((c, s)) = hs {
+                for h in [c, s] {
+                    sys::handle_close(h);
+                }
+            }
+        }
+        ensure_eq!(seen.len(), N, "every queued connection was accepted");
+        ensure!(
+            sys::object_signals(lch).a1 as u32 & sig::PEER_CLOSED == 0,
+            "the listener was not closed by a held answer"
+        );
         Ok(())
     })();
     f.close();

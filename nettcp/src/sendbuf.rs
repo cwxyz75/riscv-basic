@@ -1,5 +1,4 @@
 //! S, the send buffer (S9-SPEC 5.4): a ring holding everything taken from the application and not yet acknowledged.
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub struct SendBuf {
@@ -10,11 +9,15 @@ pub struct SendBuf {
 
 impl SendBuf {
     pub fn new(cap: usize) -> SendBuf {
-        SendBuf {
-            buf: vec![0u8; cap],
+        SendBuf::try_new(cap).expect("the heap has room")
+    }
+    /// A buffer of `cap` bytes, or `None` when the heap has no room for it.
+    pub fn try_new(cap: usize) -> Option<SendBuf> {
+        Some(SendBuf {
+            buf: crate::footprint::try_zeroed(cap)?,
             head: 0,
             len: 0,
-        }
+        })
     }
     pub fn capacity(&self) -> usize {
         self.buf.len()
@@ -31,9 +34,11 @@ impl SendBuf {
     /// Append as much of `data` as fits; returns how much.
     pub fn push(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.free());
-        for (i, &b) in data[..n].iter().enumerate() {
-            let p = (self.head + self.len + i) % self.buf.len();
-            self.buf[p] = b;
+        if n > 0 {
+            let at = (self.head + self.len) % self.buf.len();
+            let first = n.min(self.buf.len() - at);
+            self.buf[at..at + first].copy_from_slice(&data[..first]);
+            self.buf[..n - first].copy_from_slice(&data[first..n]);
         }
         self.len += n;
         n
@@ -44,10 +49,28 @@ impl SendBuf {
             return 0;
         }
         let n = out.len().min(self.len - off);
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.buf[(self.head + off + i) % self.buf.len()];
-        }
+        let at = (self.head + off) % self.buf.len();
+        let first = n.min(self.buf.len() - at);
+        out[..first].copy_from_slice(&self.buf[at..at + first]);
+        out[first..n].copy_from_slice(&self.buf[..n - first]);
         n
+    }
+    /// Make the buffer `cap` bytes (never smaller): the held bytes are copied into a larger ring, in order. `false`, and nothing changed,
+    /// when the heap has no room for the larger ring.
+    pub fn grow(&mut self, cap: usize) -> bool {
+        if cap <= self.buf.len() {
+            return true;
+        }
+        let Some(mut bigger) = crate::footprint::try_zeroed(cap) else {
+            return false;
+        };
+        let n = self.len;
+        let first = n.min(self.buf.len() - self.head);
+        bigger[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        bigger[first..n].copy_from_slice(&self.buf[..n - first]);
+        self.buf = bigger;
+        self.head = 0;
+        true
     }
     /// Drop `n` acknowledged bytes from the front.
     pub fn ack(&mut self, n: usize) {

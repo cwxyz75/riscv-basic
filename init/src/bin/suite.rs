@@ -2862,6 +2862,21 @@ fn mem_want(what: &str, r: Ret) -> Result<(), String> {
     }
 }
 
+/// A call of `MemRig::round` on the pager's VMO, which must succeed once the conflict that answers RETRY has ended: the kernel's own reclaim pass (the other thread's forced
+/// `vmo_commit` refusal runs one) holds a pager's VMO with a range call of its own for a step, and `vmo_decommit`, `pager_supply` and the like then answer RETRY, "nothing
+/// changed; call again now" (SYSCALLS, "RETRY": the conflict is another call that is itself bounded). The caller's loop is the documented use, with a yield between
+/// two calls; a status other than RETRY ends it, and so does a million calls (a conflict that does not end is a failure).
+fn mem_want_again(what: &str, call: impl Fn() -> Ret) -> Result<(), String> {
+    for _ in 0..1_000_000 {
+        let r = call();
+        if st(r) != Some(S::Retry) {
+            return mem_want(what, r);
+        }
+        sys::thread_yield();
+    }
+    Err(format!("{what}: RETRY for a million calls"))
+}
+
 /// What one thread of `memory_calls_take_no_global_lock` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
 /// a pager with a VMO of its own, a page to supply from, and the address it maps at (each thread its own).
 struct MemRig {
@@ -2959,14 +2974,12 @@ impl MemRig {
             "fill the source",
             sys::vmo_write(self.src, 0, fill.as_ptr(), 4096),
         )?;
-        want(
-            "pager_supply",
-            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0),
-        )?;
-        want(
-            "vmo_decommit (the pager's)",
-            sys::vmo_decommit(self.pv, 0, 4096),
-        )?;
+        mem_want_again("pager_supply", || {
+            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0)
+        })?;
+        mem_want_again("vmo_decommit (the pager's)", || {
+            sys::vmo_decommit(self.pv, 0, 4096)
+        })?;
         want(
             "pager_fail",
             sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
@@ -2976,10 +2989,9 @@ impl MemRig {
             "pager_query_dirty",
             sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
         )?;
-        want(
-            "pager_writeback_begin",
-            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096),
-        )?;
+        mem_want_again("pager_writeback_begin", || {
+            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096)
+        })?;
         want(
             "pager_writeback_done",
             sys::pager_writeback_done(self.pager, self.pv, 0, 4 * 4096),
@@ -13420,7 +13432,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
     let src = vmo(1)?;
     ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
     let procs = kw1_mappers(src, PF_R)?;
-    let r = sys::pager_supply(pager, pv, 0, 4096, src, 0);
+    let r = retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0));
     let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "supply a page eight processes map");
     at_least_between_slices("pager_supply", got, KW1_MAPPERS, 1)?;
@@ -13430,7 +13442,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
         sys::vmo_write(pv, 0, [9u8].as_ptr(), 1),
         "make the page dirty",
     )?;
-    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
     let got = windows_of_last_call();
     ensure_eq!((r.status, r.a1), (0, 1), "the dirty page goes in transit");
     at_least_between_slices("pager_writeback_begin", got, KW1_MAPPERS, 1)?;
@@ -14604,6 +14616,112 @@ fn job_kill_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
+/// T375: a child of the test image in job `j` (a handle with MANAGE) with `n` more threads of it (role 144: each blocks on its bootstrap channel once it runs) and set to
+/// priority `prio`: the process, our end of its channel, and the threads' handles. Their stacks are slices of one mapping.
+fn child_with_threads(j: u64, n: u64, prio: u8) -> Result<(u64, u64, Vec<u64>), Detail> {
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
+    child_ready(p, mine)?;
+    let entry = child_entry(p)?;
+    let v = vmo(4 * n)?;
+    let base = ok(
+        sys::process_map_anywhere(p, v, 0, 4 * n * 4096, PF_R | PF_W),
+        "map the stacks",
+    )?
+    .a1 as u64;
+    sys::handle_close(v);
+    let mut ths = Vec::new();
+    for i in 0..n {
+        let th = ok(
+            sys::thread_on_stack(p, entry, base + (i + 1) * 4 * 4096, 144),
+            "a thread in the child",
+        )?
+        .a1 as u64;
+        ths.push(th);
+    }
+    // (every thread is made first and the priorities set after, each read back at once: a priority set on a thread that has not run yet is kept, which the
+    // read-back checks, so the test needs no wait for the threads to start)
+    for &th in &ths {
+        ensure_eq!(
+            st(sys::thread_set_sched(th, prio, 0)),
+            Some(S::Ok),
+            "the thread's priority"
+        );
+        let now = ok(sys::thread_sched(th), "the thread's priority")?.a1 as u8;
+        ensure_eq!(now, prio, "the thread is at the priority it was given");
+    }
+    Ok((p, mine, ths))
+}
+
+/// End child `p` made by [`child_with_threads`] and close its handles.
+fn end_child_with_threads(p: u64, mine: u64, ths: Vec<u64>) -> Outcome {
+    sys::process_kill(p, 3);
+    wait_ended(p, 3000)?;
+    for h in ths.into_iter().chain([mine, p]) {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T375: `job_set_sched` finds the threads it holds to the new maximum through the subtree's processes, 16 of a process at a time with a preemption point between two
+/// batches: a job of one process of 100 threads reads at least `100 / 16 - 1` windows (`debug_stat` 300), right after the call, and every thread ends at the maximum.
+fn job_set_sched_takes_windows_in_slices() -> Outcome {
+    const THREADS: u64 = 100;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine, ths) = child_with_threads(j, THREADS, 40)?;
+    let r = sys::job_set_sched(j, 20, 0, 1024);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "lower the job's maximum");
+    at_least_between_slices("job_set_sched", got, THREADS, 16)?;
+    for (i, &t) in ths.iter().enumerate() {
+        let base = ok(sys::thread_sched(t), "the thread's priority")?.a1 as u8;
+        ensure_eq!(
+            base,
+            20,
+            "thread {i} of {THREADS} (handle {t}) is held to its job's maximum"
+        );
+    }
+    end_child_with_threads(p, mine, ths)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// T375: a subtree of three jobs (a job, its child and its grandchild), a thread at priority 40 in a process of each, and a thread at 40 in a job beside it:
+/// `job_set_sched(top, 20)` leaves the three threads of the subtree at 20 and the thread outside at 40.
+fn job_set_sched_caps_the_subtree_and_no_other_thread() -> Outcome {
+    let root = root_job()?;
+    let a = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let b = job(a, u64::MAX, u64::MAX, u64::MAX)?;
+    let c = job(b, u64::MAX, u64::MAX, u64::MAX)?;
+    let beside = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut kids = Vec::new();
+    for j in [a, b, c, beside] {
+        kids.push(child_with_threads(j, 1, 40)?);
+    }
+    ensure_eq!(
+        st(sys::job_set_sched(a, 20, 0, 1024)),
+        Some(S::Ok),
+        "lower the top job's maximum"
+    );
+    for (i, (_, _, ths)) in kids.iter().enumerate() {
+        let base = ok(sys::thread_sched(ths[0]), "the thread's priority")?.a1 as u8;
+        let want = if i < 3 { 20 } else { 40 };
+        ensure_eq!(
+            base,
+            want,
+            "child {i}'s thread (the last is outside the subtree)"
+        );
+    }
+    for (p, mine, ths) in kids {
+        end_child_with_threads(p, mine, ths)?;
+    }
+    for j in [c, b, a, beside, root] {
+        sys::handle_close(j);
+    }
+    Ok(())
+}
+
 /// T206: closing the head of a chain of channels (each queues both ends of the next) is paid in slices with an interrupts window between them, and a
 /// timer tick taken in a window is recorded and handled at the window's own switch point (`irq::window`, `debug_stat(214)`): a few rounds of the close
 /// see at least one nested interrupt, every object is freed, and the stack budget check at the end of the boot (KT13) covers the depth.
@@ -15061,7 +15179,9 @@ fn a_program_with_a_64_mib_data_segment_runs() -> Outcome {
         offset: 0,
         len: total,
     };
-    let startup = Startup::default().encode().map_err(|_| msg_at(line!()))?;
+    let startup = Startup::default()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&startup, &[], j)
         .map_err(|e| detail(&alloc::format!("spawn: {e:?}")))?;
@@ -15281,6 +15401,28 @@ fn memd_call(
     Ok((0, Vec::new()))
 }
 
+/// The level a trim notice on `ch` asks for, waiting up to `ticks` for one (`None`: none came).
+fn memd_notice(ch: u64, ticks: u64) -> Result<Option<proto::memd::Level>, Detail> {
+    let until = sys::clock_get() + ticks;
+    for _ in 0..64 {
+        let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, until);
+        if w.status != 0 {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 64];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return Ok(None);
+        }
+        if let Some(l) =
+            proto::memd::decode_reply(&buf[..r.a1]).and_then(|rep| proto::memd::notice_level(&rep))
+        {
+            return Ok(Some(l));
+        }
+    }
+    Ok(None)
+}
+
 impl MemdRig {
     /// `memd` with `init`'s policy `honor` (does it honour the jobs a session offers for marking?).
     fn start(honor: bool) -> Result<MemdRig, Detail> {
@@ -15306,7 +15448,7 @@ impl MemdRig {
             ],
             ..Startup::default()
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let proc = image
             .spawn_in(&bytes, &[res, ctl_theirs, attach_theirs], job)
             .map_err(|e| {
@@ -15429,7 +15571,7 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
         roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[in_r_child, out_w_child], job)
         .map_err(|e| {
@@ -15665,6 +15807,16 @@ fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome
     let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
+    // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
+    // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
+    let _ = boot_image_vmo()?;
+    reclaim_settle();
+    // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
+    // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
+    let until = sys::clock_get() + 20_000;
+    while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
+        rt::io::nap(2);
+    }
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
@@ -16320,6 +16472,43 @@ fn memd_connection_classes_are_enforced() -> Outcome {
     let s = MemdRig::stat(me)?;
     ensure_eq!(s.cache_pages, u64::MAX, "the sum saturates");
     sys::handle_close(me2);
+    // QDEF3: a scope has no count of clients or pagers (it was 8 clients and 4 pagers): twenty clients register as pagers, and all twenty are
+    // asked to trim at LOW
+    ensure!(
+        memd_until(3000, || Ok(sys::debug_stat(280) == 0))?,
+        "the machine starts with plenty"
+    );
+    let mut pagers = Vec::new();
+    for i in 0..20u32 {
+        let c = MemdRig::client(scope.listener)?;
+        let (status, _) = memd_call(c, 100 + i, OP_PAGER, &1u64.to_le_bytes(), &[])?;
+        ensure_eq!(status, ms::OK, "pager {i} registers (the 5th was refused)");
+        pagers.push(c);
+    }
+    ensure!(
+        MemdRig::stat(pagers[0])?.pagers >= 20,
+        "the scope shows its pagers"
+    );
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard_hog = KillOnDrop(hog);
+    let mut held = HeldVmos::default();
+    memd_climb(hog, &mut held.0, 1, sys::debug_stat(281))?;
+    ensure_eq!(sys::debug_stat(280), 1, "the level is LOW");
+    for (i, &c) in pagers.iter().enumerate() {
+        ensure_eq!(
+            memd_notice(c, 8000)?,
+            Some(Level::Low),
+            "pager {i} is asked to trim at LOW"
+        );
+    }
+    drop(held);
+    ensure!(
+        memd_until(8000, || Ok(sys::debug_stat(280) == 0))?,
+        "the level returns to NORMAL"
+    );
+    for c in pagers {
+        sys::handle_close(c);
+    }
     // closing the client, then the listener's last holder, ends the scope and its mark
     sys::handle_close(me);
     sys::handle_close(scope.listener);
@@ -16711,7 +16900,7 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
         roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let fj = job(root, u64::MAX, u64::MAX, u64::MAX);
     sys::handle_close(root);
@@ -17016,7 +17205,7 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         ],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let pd = image
         .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
         .map_err(|e| {
@@ -17100,6 +17289,294 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         sys::handle_close(h);
     }
     rig.finish()
+}
+
+/// QDEF3: `procd` has no limit of 256 entries. It keys its entries by pid, so 300 entries need one process, not 300: the test hands it 300 `A`
+/// messages (pids 1000 to 1299), each with its own duplicate of **one** child's handle, and reads `/proc`. The running count is kept from the
+/// processes' TERMINATED events (`/proc/loadavg` makes no system call per entry): `300/300` while the child lives and `0/300` once it is ended
+/// and `procd` has seen it; the shell's `D`s then take the entries away. Runs on any boot (the 256 MiB suite's process backstop is 256).
+fn procd_lists_more_than_256_programs() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let start = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
+        let mut path = b"bin/".to_vec();
+        path.extend_from_slice(name);
+        let (off, len) = image_entry(bi, &path)?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let s = Startup {
+            args: vec![name.to_vec()],
+            roles,
+            ..Startup::default()
+        };
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        image.spawn(&bytes, hs).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+            d
+        })
+    };
+    let mut procs = KillProcsOnDrop(Vec::new());
+    let child = start(b"spin", vec![], &[])?;
+    procs.0.push(child);
+    let (root_mine, root_theirs) = channel()?;
+    let (ctl_mine, ctl_theirs) = channel()?;
+    let pd = start(
+        b"procd",
+        vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)],
+        &[root_theirs, ctl_theirs],
+    )?;
+    procs.0.push(pd);
+    // the shell's announcements: the process handle with INSPECT, TRANSFER and WAIT (procd watches it for TERMINATED)
+    let pids: Vec<u32> = (1000..1300).collect();
+    for &pid in &pids {
+        let h = weaker(
+            child,
+            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
+        )?;
+        let mut msg = vec![b'A'];
+        msg.extend_from_slice(&pid.to_le_bytes());
+        msg.extend_from_slice(b"sleep");
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl_mine,
+                msg.as_ptr(),
+                msg.len(),
+                [h].as_ptr(),
+                1
+            )),
+            Some(S::Ok),
+            "an announcement"
+        );
+    }
+    let mut root = Fs::new(root_mine);
+    let want: Vec<Vec<u8>> = pids
+        .iter()
+        .map(|p| format!("{p}").into_bytes())
+        .chain(proto::procfs::SYS_NAMES.iter().map(|n| n.to_vec()))
+        .collect();
+    let names = |root: &mut Fs| -> Result<Vec<Vec<u8>>, Detail> {
+        Ok(root
+            .read_dir()
+            .map_err(|e| msg_e(e, line!()))?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    };
+    ensure!(
+        memd_until(5000, || Ok(names(&mut root)? == want))?,
+        "300 pid entries and the fixed files (it was 256 entries)"
+    );
+    let loadavg = |root: &mut Fs| -> Result<String, Detail> {
+        let mut f = root
+            .open(b"loadavg", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let text = f.read_all().map_err(|e| msg_e(e, line!()))?;
+        sys::handle_close(f.ch);
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    };
+    ensure_eq!(
+        loadavg(&mut root)?,
+        "0.00 0.00 0.00 300/300 1299\n",
+        "every entry is running"
+    );
+    // the child ends: procd sees the 300 ends and counts them out, with no call per entry
+    sys::process_kill(child, -1);
+    wait_ended(child, 5000)?;
+    ensure!(
+        memd_until(5000, || Ok(
+            loadavg(&mut root)? == "0.00 0.00 0.00 0/300 1299\n"
+        ))?,
+        "none is running and 300 are known: {}",
+        loadavg(&mut root)?
+    );
+    let mut status = root
+        .open(b"1000/status", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let text = status.read_all().map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(status.ch);
+    ensure!(
+        String::from_utf8_lossy(&text).contains("State:\tZ"),
+        "an ended program is Z"
+    );
+    // the shell has waited for them all: `D` takes each entry away
+    for &pid in &pids {
+        let mut msg = vec![b'D'];
+        msg.extend_from_slice(&pid.to_le_bytes());
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl_mine,
+                msg.as_ptr(),
+                msg.len(),
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "a forget"
+        );
+    }
+    let fixed: Vec<Vec<u8>> = proto::procfs::SYS_NAMES
+        .iter()
+        .map(|n| n.to_vec())
+        .collect();
+    ensure!(
+        memd_until(5000, || Ok(names(&mut root)? == fixed))?,
+        "/proc lists none of them once they are forgotten"
+    );
+    ensure_eq!(
+        loadavg(&mut root)?,
+        "0.00 0.00 0.00 0/0 0\n",
+        "and none is known"
+    );
+    for h in [root.ch, ctl_mine] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// QDEF3: a foreground set of more than one message's handles (the shell sends the first `MAX_MSG_HANDLES` with `SetForeground` and the rest with
+/// `AddForeground`) is ended by Ctrl-C **whole**. Twenty spinning children: `SetForeground` carries 253 handles (duplicates of children 1 to 15,
+/// round robin) and `AddForeground` ten more (duplicates of children 16 to 20 only, so those five are named by `AddForeground` alone). A `0x03` on the
+/// serial line must end all twenty. (Mutation, by hand: `consoled` replaces the set on `AddForeground` instead of appending: children 1 to 15 then
+/// survive and the test fails.)
+fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
+    use proto::console as pc;
+    let bi = boot_image_vmo()?;
+    let spawn_named = |name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]| -> Result<u64, Detail> {
+        let mut path = b"bin/".to_vec();
+        path.extend_from_slice(name);
+        let (off, len) = image_entry(bi, &path)?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let s = Startup {
+            args: vec![name.to_vec()],
+            roles,
+            ..Startup::default()
+        };
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        image.spawn(&bytes, hs).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+            d
+        })
+    };
+    let mut procs = KillProcsOnDrop(Vec::new());
+    let (serial_ours, serial_theirs) = socket()?;
+    let (_tty_ours, tty_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let (term, term_theirs) = channel()?;
+    let consoled = spawn_named(
+        b"consoled",
+        vec![
+            (Role::Serial, 0),
+            (Role::Tty, 1),
+            (Role::ServiceConsole, 2),
+            (Role::ServiceTerm, 3),
+        ],
+        &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+    )?;
+    procs.0.push(consoled);
+    let mut children = Vec::new();
+    for _ in 0..20 {
+        let c = spawn_named(b"spin", vec![], &[])?;
+        procs.0.push(c);
+        children.push(c);
+    }
+    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
+    let mut txid = 9000u32;
+    let mut call = |what: pc::Control, of: &[u64]| -> Result<i32, Detail> {
+        txid += 1;
+        let mut hs = Vec::new();
+        for &i in of {
+            hs.push(weaker(children[i as usize], rights)?);
+        }
+        let req = pc::encode(txid, what);
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl,
+                req.as_ptr(),
+                req.len(),
+                hs.as_ptr(),
+                hs.len()
+            )),
+            Some(S::Ok),
+            "a control message"
+        );
+        // (the channel also carries the console server's events, which are read past)
+        let until = sys::clock_get() + 5000;
+        for _ in 0..16 {
+            let w = sys::object_wait(ctl, sig::READABLE | sig::PEER_CLOSED, until);
+            ensure!(w.status == 0, "consoled answers within 5 s");
+            let mut buf = [0u8; 16];
+            let r = sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            ensure!(r.status == 0, "a reply is read");
+            if let Some((t, status)) = pc::decode_reply(&buf[..r.a1]) {
+                if t == txid {
+                    return Ok(status);
+                }
+            }
+        }
+        ensure!(false, "no reply to request {txid} among 16 messages");
+        Ok(0)
+    };
+    // 253 handles: children 0 to 14, round robin
+    let first: Vec<u64> = (0..MAX_MSG_HANDLES as u64).map(|i| i % 15).collect();
+    ensure_eq!(
+        call(pc::Control::SetForeground, &first)?,
+        0,
+        "SetForeground carries a message's worth of handles (it was 16)"
+    );
+    // ten more, naming children 15 to 19 only
+    let more: Vec<u64> = (0..10u64).map(|i| 15 + i % 5).collect();
+    ensure_eq!(
+        call(pc::Control::AddForeground, &more)?,
+        0,
+        "AddForeground adds to the set"
+    );
+    // Ctrl-C on the serial line
+    ensure_eq!(
+        st(sys::socket_write(serial_ours, [0x03u8].as_ptr(), 1)),
+        Some(S::Ok),
+        "Ctrl-C is typed"
+    );
+    for (i, &c) in children.iter().enumerate() {
+        let r = wait_signal(
+            c,
+            sig::TERMINATED,
+            2000,
+            "a child of the foreground set ended",
+        );
+        ensure!(
+            r.is_ok(),
+            "child {} ({}) is ended by Ctrl-C",
+            i + 1,
+            if i < 15 {
+                "SetForeground"
+            } else {
+                "AddForeground only"
+            }
+        );
+    }
+    // with no foreground set an add is refused (BAD_STATE), not taken
+    ensure_eq!(
+        call(pc::Control::ClearForeground, &[])?,
+        0,
+        "the set is cleared"
+    );
+    ensure_eq!(
+        call(pc::Control::AddForeground, &[0])?,
+        S::BadState.code(),
+        "an add with no set is BAD_STATE"
+    );
+    for h in [serial_ours, ctl, term] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }
 
 /// T320 (OD236 (4)): the pressure object's handle, and what its waiter saw (the waiter thread of `pressure_rises_and_falls_with_the_commit`).
@@ -19952,6 +20429,27 @@ const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
 
+/// A call that answers RETRY (SYSCALLS: nothing changed, call again) while another range call, the reclaim pass or the memory worker's, holds the VMO: made
+/// again, at most a million times. The status of the last call is the answer, so a test that checks a status still sees it.
+fn retrying(mut call: impl FnMut() -> Ret) -> Ret {
+    let mut r = call();
+    for _ in 0..1_000_000 {
+        if st(r) != Some(S::Retry) {
+            break;
+        }
+        sys::thread_yield();
+        r = call();
+    }
+    r
+}
+
+/// `pager_supply`, again while it answers RETRY (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
+/// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
+/// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
+fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
+    retrying(|| sys::pager_supply(pager, vmo, off, len, src, soff))
+}
+
 /// A pager thread: serves each request on the channel by filling a page with `page + 1` and moving it in with `pager_supply`.
 extern "C" fn pg_server(_arg: usize) -> ! {
     while PG_STOP.load(Ordering::SeqCst) == 0 {
@@ -19980,7 +20478,7 @@ extern "C" fn pg_server(_arg: usize) -> ! {
         let src = sys::vmo_create(1).a1 as u64;
         let fill = [(off / 4096 + 1) as u8; 4096];
         sys::vmo_write(src, 0, fill.as_ptr(), 4096);
-        let r = sys::pager_supply(
+        let r = pager_supply_again(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
@@ -19992,6 +20490,12 @@ extern "C" fn pg_server(_arg: usize) -> ! {
         if r.status == 0 {
             PG_SERVED.fetch_add(1, Ordering::SeqCst);
         } else {
+            // (the reader of this page waits for it: say why it will not come)
+            println!(
+                "pg_server: pager_supply of page {} answered {}",
+                off / 4096,
+                r.status
+            );
             PG_BAD.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -20038,7 +20542,7 @@ extern "C" fn pg_busy_server(_arg: usize) -> ! {
         let src = sys::vmo_create(1).a1 as u64;
         let fill = [(off / 4096 + 1) as u8; 4096];
         sys::vmo_write(src, 0, fill.as_ptr(), 4096);
-        let r = sys::pager_supply(
+        let r = pager_supply_again(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
@@ -20094,7 +20598,12 @@ extern "C" fn pg_churn_reader(_arg: usize) -> ! {
 
 /// Read one request from `ch`: (key, offset, length, kind).
 fn pager_request(ch: u64) -> Result<(u64, u64, u64, u64), Detail> {
-    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
+    pager_request_within(ch, 1000)
+}
+
+/// [`pager_request`], waiting up to `ticks` for it (a request another process makes on its way, on a machine that is slow).
+fn pager_request_within(ch: u64, ticks: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + ticks);
     ensure_eq!(r.status, 0, "a request arrives");
     let mut b = [0u8; 40];
     let r = ok(
@@ -20300,13 +20809,13 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     let (_, off, _, _) = pager_request(ch)?;
     ensure_eq!(off, 2 * 4096, "it asked for page 2");
     ensure_eq!(
-        st(sys::pager_fail(
+        st(retrying(|| sys::pager_fail(
             pager,
             v,
             2 * 4096,
             4096,
             S::TimedOut.code()
-        )),
+        ))),
         Some(S::Ok),
         "fail it"
     );
@@ -20331,7 +20840,14 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
         "fill a page"
     );
     ensure_eq!(
-        st(sys::pager_supply(pager, v, 2 * 4096, 4096, src, 0)),
+        st(retrying(|| sys::pager_supply(
+            pager,
+            v,
+            2 * 4096,
+            4096,
+            src,
+            0
+        ))),
         Some(S::Ok),
         "supply it"
     );
@@ -20420,7 +20936,14 @@ fn pager_request_once_per_page_on_four_harts() -> Outcome {
         "fill a page"
     );
     ensure_eq!(
-        st(sys::pager_supply(pager, v, 4 * 4096, 4096, src, 0)),
+        st(retrying(|| sys::pager_supply(
+            pager,
+            v,
+            4 * 4096,
+            4096,
+            src,
+            0
+        ))),
         Some(S::Ok),
         "supply it"
     );
@@ -20901,22 +21424,24 @@ fn notices_run_off_the_call_tail() -> Outcome {
                     "window {window}, round {round}: no notice reached the pager within 2 s of 100 first stores"
                 );
                 ok(
-                    sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096),
+                    retrying(|| sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096)),
                     "pager_writeback_begin",
                 )?;
                 ok(
-                    sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096),
+                    retrying(|| sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096)),
                     "pager_writeback_done",
                 )?;
                 ok(
-                    sys::pager_query_dirty(
-                        pager,
-                        v,
-                        0,
-                        NOTICE_PAGES * 4096,
-                        dirty.as_mut_ptr(),
-                        16,
-                    ),
+                    retrying(|| {
+                        sys::pager_query_dirty(
+                            pager,
+                            v,
+                            0,
+                            NOTICE_PAGES * 4096,
+                            dirty.as_mut_ptr(),
+                            16,
+                        )
+                    }),
                     "pager_query_dirty",
                 )?;
             }
@@ -21043,7 +21568,9 @@ fn passes_take_no_global_lock() -> Outcome {
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let r = ok(
-        sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
+        retrying(|| {
+            sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2)
+        }),
         "pager_query_dirty",
     )?;
     Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
@@ -21110,7 +21637,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // a decommit of a VMO with a dirty page keeps it (the pager's only copy) and answers BAD_STATE
     ensure_eq!(
-        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
         Some(S::BadState),
         "a decommit keeps a dirty page"
     );
@@ -21122,7 +21649,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // begin: the dirty page is in transit, and write is taken away from the mapping
     let r = ok(
-        sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+        retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
         "begin",
     )?;
     ensure_eq!(r.a1, 1, "one page went in transit");
@@ -21140,7 +21667,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         "a store during a writeback makes the page dirty again"
     );
     let r = ok(
-        sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+        retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
         "done",
     )?;
     ensure_eq!(
@@ -21152,7 +21679,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     // begin and done with no store between: clean, and a decommit now takes it (the pager serves the page again)
     ensure_eq!(
         ok(
-            sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+            retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
             "begin"
         )?
         .a1,
@@ -21161,7 +21688,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(
         ok(
-            sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+            retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
             "done"
         )?
         .a1,
@@ -21170,7 +21697,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(dirty_runs_of(pager, v)?.1, 0, "no dirty page");
     ensure_eq!(
-        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
         Some(S::Ok),
         "a clean page may be decommitted"
     );
@@ -21378,7 +21905,14 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
             );
         }
         ensure_eq!(
-            st(sys::pager_supply(r.pager, r.v, at * 4096, n * 4096, src, 0)),
+            st(pager_supply_again(
+                r.pager,
+                r.v,
+                at * 4096,
+                n * 4096,
+                src,
+                0
+            )),
             Some(S::Ok),
             "supply {n} pages at {at}"
         );
@@ -21427,7 +21961,9 @@ fn reclaim_served(n: u32) -> Outcome {
 fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let q = ok(
-        sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
+        retrying(|| {
+            sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2)
+        }),
         "pager_query_dirty",
     )?;
     Ok((q.a2 as u64, out[0], out[1]))
@@ -21640,7 +22176,9 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
             // (every page of the source is written: a page nobody wrote is a hole, which a supply does not take)
             bad |= st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)) != Some(S::Ok);
         }
-        bad |= st(sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)) != Some(S::Ok);
+        bad |= st(retrying(|| {
+            sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)
+        })) != Some(S::Ok);
         sys::handle_close(src);
         sys::handle_close(v);
     }
@@ -21772,7 +22310,12 @@ fn pager_calls_check_their_arguments() -> Outcome {
         ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
     }
     ensure_eq!(
-        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
+        st(retrying(|| sys::pager_writeback_done(
+            pager,
+            big,
+            0,
+            cap * 4096
+        ))),
         Some(S::Ok),
         "pager_writeback_done at the limit"
     );
@@ -21960,7 +22503,7 @@ fn caller_stack_argument_checks() -> Outcome {
         "an entry that is not executable"
     );
     ensure_eq!(
-        go(me, 0x2_0000_0000, top),
+        go(me, FIXED_RINGS - 0x1_0000_0000, top),
         Some(S::InvalidArgs),
         "an unmapped entry"
     );
@@ -23424,7 +23967,9 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if v.status == 0 && src.status == 0 {
                     let data = [5u8; 8];
                     if sys::vmo_write(src.a1 as u64, 0, data.as_ptr(), data.len()).status == 0 {
-                        let _ = sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0);
+                        let _ = retrying(|| {
+                            sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0)
+                        });
                     }
                 }
                 for r in [v, src] {
@@ -27610,7 +28155,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         args: vec![b"hello".to_vec()],
         ..Startup::default()
     }
-    .encode()
+    .encode_inline()
     .map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -27704,7 +28249,7 @@ fn abi_conformance_passes() -> Outcome {
 }
 
 fn send_startup(mine: u64, s: &Startup, handles: &[u64]) -> Outcome {
-    let bytes = s.encode().map_err(|e| {
+    let bytes = s.encode_inline().map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("encode: {e:?}"));
         d
@@ -27828,32 +28373,88 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
     Ok(())
 }
 
-/// T207 PR 5: in a child, memory made and freed three times over (the heap trims between), the cap is still a null allocation and not a fault.
-fn runtime_heap_stops_at_its_cap_after_giving_memory_back() -> Outcome {
-    let (p, in_w, out_r) = start_hello(&[b"hello", b"trim"])?;
-    let _ = (out_r, in_w);
-    wait_ended(p, 60_000)?;
+/// LLIM1 (OD408): `hello` (its `hog` or `trim` mode: 1 MiB blocks until the allocator says no) in a job of `pages` pages, with every page of every block
+/// written first when `touch` (what the allocator handed out is there to be used: a heap whose memory is not paid for would end it with a fault, which
+/// is an exit code below -1000): how many blocks it was given. The job's page limit is what stops it, not a limit of the heap's own.
+fn hello_hogs_in_a_job(mode: &[u8], touch: bool, pages: u64) -> Result<(u64, u64), Detail> {
+    let image = HELLO_IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let footprint = image_footprint(rt::spawn::ImageRef {
+        vmo: image,
+        offset: 0,
+        len: size,
+    })?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
+    let (p, mine) = launch_image_in(image, 0, j)?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let mut args = vec![b"hello".to_vec(), mode.to_vec()];
+    if touch {
+        args.push(b"touch".to_vec());
+    }
+    let s = Startup {
+        args,
+        env: vec![],
+        namespace: vec![],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    };
+    send_startup(mine, &s, &[in_r, out_w])?;
+    wait_ended(p, 120_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
     ensure!(
-        (64..=128).contains(&blocks),
-        "the heap gave {blocks} MiB before refusing after three trims (cap 128 MiB; an exit code of 94 is an allocation that failed too soon)"
+        blocks >= 0,
+        "the program ended with {blocks} (an exit code below -1000 is a fault: an allocation that was handed out and not paid for; 94 is an allocation that failed too soon)"
     );
+    job_settled(j, R::Pages, 0)?;
+    for h in [p, in_w, out_r, j, root] {
+        sys::handle_close(h);
+    }
+    Ok((blocks as u64, footprint))
+}
+
+/// LLIM1 (OD408): a program's heap has no ceiling of its own. `hello hog` in a job of `pages` pages gets the job's pages less its image, stack and
+/// heap bookkeeping (within 8 MiB), twice the same; a refusal is a null return and the program goes on to exit.
+fn a_job_limits_the_heap_not_the_heap(pages: u64, touch: bool) -> Outcome {
+    let (first, footprint) = hello_hogs_in_a_job(b"hog", touch, pages)?;
+    let (second, _) = hello_hogs_in_a_job(b"hog", touch, pages)?;
+    let room = pages - footprint;
+    ensure!(
+        first * 256 <= room && first * 256 + 2048 >= room,
+        "the heap gave {first} MiB of a job of {pages} pages with an image of {footprint}: within 8 MiB of the room ({room} pages) is wanted"
+    );
+    ensure_eq!(second, first, "the second run gets what the first did");
     Ok(())
 }
 
-fn runtime_heap_stops_at_its_cap() -> Outcome {
-    let (p, in_w, out_r) = start_hello(&[b"hello", b"hog"])?;
-    let _ = out_r;
-    wait_ended(p, 30_000)?;
-    let blocks = sys::process_exit_code(p).a1 as i64;
-    // (the lower bound is what the machine has left for one program: 256 MiB less the kernel, which grows its heap in 2 MiB
-    // steps and never gives it back (T81), the boot image and the other programs; it was 112 and a run that had grown the
-    // kernel heap once more got 111, and the boot image has grown with every program since (the volume services alone are 2 MiB of debug code), CI saw 99, and 83 once authd, procd and the login programs were in the image (the lower bound is now 64). The test is about the cap stopping the heap, not about the exact figure.)
+/// LLIM1: the heap grows to its job's limit, past what the range of 128 MiB allowed (`hello hog touch` in a job of 64 MiB; and of 600 MiB when the root
+/// job's room allows it: the 4 GiB boot).
+fn a_programs_heap_grows_to_its_jobs_limit() -> Outcome {
+    a_job_limits_the_heap_not_the_heap(64 * 256, true)?;
+    let root = root_job()?;
+    // (the room the machine has: the root job's own page limit is none, so the commit's room is what says whether 600 MiB can be had)
+    let (_, room) = job_use(root, R::PagesInForce)?;
+    sys::handle_close(root);
+    // (not touched: 600 MiB written is a minute of emulation for what the refusal alone shows)
+    if room >= (600 + 64) * 256 {
+        a_job_limits_the_heap_not_the_heap(600 * 256, false)?;
+    } else {
+        println!("a_programs_heap_grows_to_its_jobs_limit: the root job has no room for the 600 MiB case (room {room} pages)");
+    }
+    Ok(())
+}
+
+/// T207 PR 5, LLIM1: in a child, memory made and freed three times over (the heap trims between), the job's limit is still a null allocation and not a fault.
+fn runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back() -> Outcome {
+    // (48 MiB: the three rounds are 32 MiB, and the full-system 256 MiB boot leaves a program about 80 MiB)
+    let pages = 48 * 256;
+    let (blocks, footprint) = hello_hogs_in_a_job(b"trim", false, pages)?;
+    let room = pages - footprint;
     ensure!(
-        (64..=128).contains(&blocks),
-        "the heap gave {blocks} MiB before refusing (cap 128 MiB, some in use: the boot image and the programs take memory from the machine's 256 MiB)"
+        blocks * 256 <= room && blocks * 256 + 2048 >= room,
+        "the heap gave {blocks} MiB before refusing after three trims, in a job of {pages} pages (an image of {footprint})"
     );
-    let _ = in_w;
     Ok(())
 }
 
@@ -28099,6 +28700,17 @@ fn start_launcher() -> Result<(u64, u64, u64), Detail> {
 
 /// `start_launcher`, and our handle to the job the launcher makes each program's job under.
 fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
+    start_launcher_with_jobs_limited(u64::MAX, u64::MAX, u64::MAX, u64::MAX)
+}
+
+/// `start_launcher_with_jobs`, the job the programs' jobs are made under having these processes, threads and pages (QDEF1: a program has no limit of its
+/// own, so these are the limits it has).
+fn start_launcher_with_jobs_limited(
+    procs: u64,
+    threads: u64,
+    pages: u64,
+    objects: u64,
+) -> Result<(u64, u64, u64, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/launcher")?;
     let image = rt::spawn::ImageRef {
@@ -28109,7 +28721,18 @@ fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
     let (mine, theirs) = channel()?;
     // (T294: the launcher makes every program's job under the one it is given)
     let root = root_job()?;
-    let programs = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let programs = job(root, procs, threads, pages)?;
+    if objects != u64::MAX {
+        let mut words = OPEN_LIMITS;
+        words[0] = procs;
+        words[1] = threads;
+        words[2] = pages;
+        words[4] = objects;
+        ok(
+            sys::job_set_limits_with(programs, &sys::JobLimits::new(words)),
+            "limit the programs' objects",
+        )?;
+    }
     sys::handle_close(root);
     let theirs_jobs = ok(
         sys::handle_duplicate(programs, Rights::SAME.0),
@@ -28121,7 +28744,7 @@ fn start_launcher_with_jobs() -> Result<(u64, u64, u64, u64), Detail> {
         roles: vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, theirs_jobs])
         .map(track)
@@ -28159,6 +28782,22 @@ fn ask_launcher_for(
     forward: &[u64],
     processes: u16,
 ) -> Result<(i32, Option<u64>), Detail> {
+    send_launcher(ch, bi, txid, off, len, startup, forward, processes)?;
+    launcher_reply(ch, txid, 10_000)
+}
+
+/// The request of `ask_launcher_for`, sent and not waited for.
+#[allow(clippy::too_many_arguments)]
+fn send_launcher(
+    ch: u64,
+    bi: u64,
+    txid: u32,
+    off: u64,
+    len: u64,
+    startup: &[u8],
+    forward: &[u64],
+    processes: u16,
+) -> Result<(), Detail> {
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup the image")?.a1 as u64;
     // Built by hand: the encoder refuses the invalid extents some tests need to send.
     let mut req = Vec::new();
@@ -28182,10 +28821,15 @@ fn ask_launcher_for(
         Some(S::Ok),
         "send the request"
     );
+    Ok(())
+}
+
+/// The launcher's answer to request `txid`, waiting up to `ticks`: (status, the process handle if one came).
+fn launcher_reply(ch: u64, txid: u32, ticks: u64) -> Result<(i32, Option<u64>), Detail> {
     let w = sys::object_wait(
         ch,
         sig::READABLE | sig::PEER_CLOSED,
-        sys::clock_get() + 10_000,
+        sys::clock_get() + ticks,
     );
     ensure_eq!(w.status, 0, "the launcher answered");
     let mut buf = [0u8; 16];
@@ -28210,7 +28854,7 @@ fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail
         roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     Ok((bytes, in_w, in_r_child, out_r, out_w_child))
 }
 
@@ -28380,8 +29024,9 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
         proto::file::status::BAD_REQUEST,
         "garbage is BAD_REQUEST"
     );
-    // a message larger than the launcher reads is a protocol violation: it drops the client
-    let big = alloc::vec![0u8; 20 * 1024];
+    // (LLIM3: the launcher reads a request of up to one channel message, so no message is larger than it reads: the one of the greatest size is a request like any
+    // other, and garbage is BAD_REQUEST; the launcher's own buffer is the channel's limit, which this case holds it to)
+    let big = alloc::vec![0u8; MAX_MSG_BYTES];
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -28391,17 +29036,25 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
             0
         )),
         Some(S::Ok),
-        "send an oversized request"
+        "send a request of the greatest size"
     );
+    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "the launcher answers it");
+    let r = sys::channel_read(ch, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "a reply to it");
+    let (_, status) = launch::decode_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(
+        status,
+        proto::file::status::BAD_REQUEST,
+        "a request of the greatest size that is not one is BAD_REQUEST"
+    );
+    // our end closed: the launcher has no client left and ends cleanly
+    sys::handle_close(ch);
     wait_ended(lp, 5000)?;
     ensure_eq!(
         sys::process_exit_code(lp).a1 as i64,
         0,
         "the launcher ended cleanly"
-    );
-    ensure!(
-        sys::object_signals(ch).a1 as u32 & sig::PEER_CLOSED != 0,
-        "and our channel to it is closed"
     );
     Ok(())
 }
@@ -28505,7 +29158,7 @@ fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
         roles: vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
         Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
         None => image.spawn(&bytes, &[theirs, image_dup]),
@@ -29236,7 +29889,7 @@ fn start_registry() -> Result<(u64, Fs), Detail> {
         roles: vec![(Role::ServiceRegistry, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[theirs]).map(track).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn registryd: {e:?}"));
@@ -29571,7 +30224,7 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
         roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher(
         lch,
         bi,
@@ -29699,39 +30352,46 @@ fn root_room(dir: &mut Fs, want: Option<usize>) -> Result<usize, Detail> {
     }
 }
 
-/// The scenario of "every program gets its own account on each file server" for the server `root` is a connection to: a program
-/// started by the launcher that clones its connection until refused stops at its own account's limit (16 connections: the
-/// account's root and fifteen clones) and not at the server's pool; a second program is not affected, and neither is the root
-/// account; and the room comes back when the program ends.
+/// The scenario of "every program gets an account of its own on each file server" for the server `root` is a connection to (QDEF2, OD409: the
+/// account has no limit of its own, so it is a grouping under the account the program's connection was made in): programs started from an
+/// account of 32 connections hold, all together, no more than it has; a program that clones its connection until refused stops at that
+/// account's room (its root, the program's root and what is left) and not at the server's pool; and the room comes back, to the
+/// connection, when the program ends, so the next program has the same.
 fn launcher_programs_have_accounts_on(root: &mut Fs) -> Outcome {
+    let mut outer = root
+        .account(32, 16, 64 * 1024, 0, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let (_lp, lch, bi) = start_launcher()?;
-    let base = root_room(root, None)?;
-    let a = start_account_probe(lch, bi, 1, root)?;
+    let base = root_room(&mut outer, None)?;
+    ensure_eq!(base, 31, "an account of 32 has its root and 31 clones");
+    let a = start_account_probe(lch, bi, 1, &mut outer)?;
+    let (n, end) = account_probe_says(&a)?;
     ensure_eq!(
-        account_probe_says(&a)?,
-        (15, pst::QUOTA),
-        "the first program stops at its account's limit, not the server's pool"
+        end,
+        pst::QUOTA,
+        "the program stops at the outer account's room"
     );
-    // a second program, while the first holds everything its account allows
-    let b = start_account_probe(lch, bi, 2, root)?;
-    ensure_eq!(
-        account_probe_says(&b)?,
-        (15, pst::QUOTA),
-        "the second program has a full account of its own"
-    );
-    end_account_probe(b)?;
-    // the server is not full, and the root account has lost exactly the first program's sixteen
-    ensure_eq!(
-        root_room(root, Some(base - 16))?,
-        base - 16,
-        "the root account is charged for the first program's account, and no more"
+    // (the outer account's own root, the program's root, and the clone made for it that the launcher closes a moment after the start)
+    ensure!(
+        (29..=30).contains(&n),
+        "the program got {n} clones: the outer account's room, not the server's pool"
     );
     end_account_probe(a)?;
     ensure_eq!(
-        root_room(root, Some(base))?,
+        root_room(&mut outer, Some(base))?,
         base,
         "the program's account and its connections are back when it ends"
     );
+    let b = start_account_probe(lch, bi, 2, &mut outer)?;
+    let (m, end) = account_probe_says(&b)?;
+    ensure_eq!(
+        (m, end),
+        (n, pst::QUOTA),
+        "the next program has the same room"
+    );
+    end_account_probe(b)?;
+    // (the server ends when its last client has gone: the outer account's root is one)
+    outer.close();
     Ok(())
 }
 
@@ -29740,32 +30400,40 @@ fn launcher_gives_each_program_its_own_account_on_memfsd() -> Outcome {
     launcher_programs_have_accounts_on(&mut root)
 }
 
-/// The account of a program nests under the account of the connection it was made from (what the session's account for the shell
-/// relies on): the programs started from a 24-connection account hold, all together, no more than it has, though each one's own
-/// account would allow 16.
+/// The account of a program nests under the account of the connection it was made from (what the session's account for the shell relies
+/// on, T297): a forwarded connection in a 16-connection account starts the program (the launcher's account has no limit of its own, so
+/// it nests; it was once `BAD_REQUEST`, a child looser than its parent), and the account's room is the program's: its connections stop at
+/// the sixteenth, the outer account's own root and the program's root included.
 fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut outer = root
-        .account(24, 16, 64 * 1024, 0, RO_DIR)
+        .account(16, 16, 64 * 1024, 0, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (_lp, lch, bi) = start_launcher()?;
     let a = start_account_probe(lch, bi, 1, &mut outer)?;
+    let (n, end) = account_probe_says(&a)?;
     ensure_eq!(
-        account_probe_says(&a)?,
-        (15, pst::QUOTA),
-        "the first program has its account's sixteen"
+        end,
+        pst::QUOTA,
+        "the program's connections stop at the outer account's room"
     );
-    // the outer account holds its own root and the first program's sixteen: 7 of its 24 are left, minus one the clone for the
-    // second program takes until the launcher has moved it
-    let b = start_account_probe(lch, bi, 2, &mut outer)?;
-    let (n, end) = account_probe_says(&b)?;
-    ensure_eq!(end, pst::QUOTA, "the second program is refused");
     ensure!(
-        (1..=6).contains(&n),
-        "the second program got {n} clones: the outer account's room, not its own sixteen"
+        (13..=14).contains(&n),
+        "the program got {n} clones: 16 less the outer root, its own root and (for a moment) the clone made for the launcher"
+    );
+    end_account_probe(a)?;
+    // a tighter account still starts a program: the parent's limit binds, it is no longer an error
+    let mut tight = root
+        .account(4, 16, 64 * 1024, 0, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let b = start_account_probe(lch, bi, 2, &mut tight)?;
+    let (m, end) = account_probe_says(&b)?;
+    ensure_eq!(end, pst::QUOTA, "a four-connection account binds too");
+    ensure!(
+        m <= 2,
+        "the program got {m} clones of a four-connection account"
     );
     end_account_probe(b)?;
-    end_account_probe(a)?;
     // and with both gone, the outer account has all its room again
     let deadline = sys::clock_get() + 20_000;
     loop {
@@ -29780,11 +30448,11 @@ fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Out
         for c in held {
             c.close();
         }
-        if room == 23 || sys::clock_get() >= deadline {
+        if room == 15 || sys::clock_get() >= deadline {
             ensure_eq!(
                 room,
-                23,
-                "the outer account's room is back (24 less its root)"
+                15,
+                "the outer account's room is back (16 less its root)"
             );
             return Ok(());
         }
@@ -29856,11 +30524,14 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         rt::io::nap(10);
     }
     ensure!(freed, "closing the last connection frees its bytes");
-    // connections: at most 200 live ones in all
+    // connections: an account made with 50 binds at 50 (the server's own pool has no count, QDEF2)
+    let mut acct = root
+        .account(50, 16, 64 * 1024, 0, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let mut conns: Vec<Fs> = Vec::new();
     let mut refused = None;
-    for _ in 0..205 {
-        match root.clone_conn(RO_DIR) {
+    for _ in 0..60 {
+        match acct.clone_conn(RO_DIR) {
             Ok(x) => conns.push(x),
             Err(e) => {
                 refused = Some(e);
@@ -29868,17 +30539,11 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
             }
         }
     }
-    ensure_eq!(refused, Some(pst::QUOTA), "the connection limit");
-    // 200 in all; four are ours (root, /tmp, b, c), `a` just closed (the server may not have seen
-    // that yet): so 196, or 195 if it has not
-    ensure!(
-        conns.len() == 196 || conns.len() == 195,
-        "{} clones were accepted",
-        conns.len()
-    );
+    ensure_eq!(refused, Some(pst::QUOTA), "the account's limit");
+    ensure_eq!(conns.len(), 49, "50 in all, the account's root among them");
     // a refused open must not have done anything: not even the truncation it asked for
     ensure_eq!(
-        code(tmp.open(b"c", pfl::TRUNCATE, prt::READ | prt::WRITE)),
+        code(acct.open(b"tmp/c", pfl::TRUNCATE, prt::READ | prt::WRITE)),
         Some(pst::QUOTA),
         "an open refused at the limit"
     );
@@ -29886,10 +30551,234 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
     for x in conns {
         x.close();
     }
-    ensure!(
-        root.clone_conn(RO_DIR).is_ok(),
-        "room again after they close"
+    let mut back = false;
+    for _ in 0..50 {
+        if acct.clone_conn(RO_DIR).is_ok() {
+            back = true;
+            break;
+        }
+        rt::io::nap(10);
+    }
+    ensure!(back, "room again after they close");
+    Ok(())
+}
+
+/// QDEF2 (OD409): a server's pool has no count. One account with no limit of its own opens a thousand connections to `memfsd` and all
+/// are served (the pool was 200).
+fn memfsd_takes_more_than_200_connections_from_one_client() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut acct = root
+        .account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut conns: Vec<Fs> = Vec::new();
+    for i in 0..1000 {
+        match acct.clone_conn(RO_DIR) {
+            Ok(c) => conns.push(c),
+            Err(e) => {
+                ensure!(false, "connection {i} was refused: {e}");
+            }
+        }
+    }
+    // (served: a request on the first and the last)
+    for c in [0usize, 999] {
+        ensure!(conns[c].stat(b"home").is_ok(), "connection {c} is served");
+    }
+    ensure_eq!(conns.len(), 1000, "a thousand connections");
+    for c in conns {
+        c.close();
+    }
+    Ok(())
+}
+
+/// QDEF2 (INVARIANTS SV1): `memfsd` in a job that has four chunks of pages beyond what it started with. A client with no limit of its own opens connections and
+/// accounts side by side until a reply is `NO_MEMORY` (not `QUOTA`: no account is full); the server refuses and lives (the requests that
+/// keep nothing are served), and when the client has closed everything it admits as many again.
+fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, u64::MAX)?;
+    let (p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    ensure!(root.stat(b"home").is_ok(), "memfsd is up");
+    let (base, _) = job_use(mj, R::Pages)?;
+    // (four chunks of growth: the pages-after-close bound below is under the limit, so it can fail)
+    let growth: u64 = 4 * rt::heap::CHUNK_PAGES as u64;
+    let budget = base + growth;
+    // (the kernel bytes of the job are not the limit under test: only its pages)
+    ensure_eq!(
+        st(sys::job_set_limits(
+            mj,
+            &[
+                u64::MAX,
+                u64::MAX,
+                budget,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ]
+        )),
+        Some(S::Ok),
+        "the job's pages are the baseline and four chunks more"
     );
+    let fill = |root: &mut Fs| -> Result<(Vec<Fs>, i32), Detail> {
+        let mut a = root
+            .account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut keep: Vec<Fs> = Vec::new();
+        let refused = loop {
+            ensure!(keep.len() < 200_000, "memfsd never ran out of memory");
+            match a.clone_conn(RO_DIR) {
+                Ok(c) => keep.push(c),
+                Err(e) => break e,
+            }
+            // (an account made on a connection of the root account: side by side, never nested, so the depth bound is not what ends it)
+            match root.account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR) {
+                Ok(c) => keep.push(c),
+                Err(e) => break e,
+            }
+        };
+        keep.push(a);
+        Ok((keep, refused))
+    };
+    let (held, refused) = fill(&mut root)?;
+    let first = held.len();
+    ensure_eq!(
+        refused,
+        S::NoMemory.code(),
+        "a refusal for memory, not for a quota"
+    );
+    // the server is alive and answers what keeps nothing
+    ensure!(root.stat(b"bin/hello").is_ok(), "memfsd answers a stat");
+    ensure!(root.read_dir().is_ok(), "and a directory listing");
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
+        "memfsd did not end"
+    );
+    for c in held {
+        c.close();
+    }
+    // everything comes back: the server takes the closes, and admits again, as many as before (give it a moment to see the closes)
+    let mut again = None;
+    for _ in 0..200 {
+        match root.open(b"bin/hello", 0, prt::READ) {
+            Ok(f) => {
+                again = Some(f);
+                break;
+            }
+            Err(_) => rt::io::nap(10),
+        }
+    }
+    let mut f = again.ok_or_else(|| msg_at(line!()))?;
+    ensure!(
+        f.read_all().is_ok(),
+        "a program image is read after the client has closed everything"
+    );
+    f.close();
+    // (the server reads the closes as they come: give it a moment before looking)
+    rt::io::nap(200);
+    let (used, _) = job_use(mj, R::Pages)?;
+    // Three more rounds, each filling to the refusal and closing everything (D20).
+    let mut counts = vec![first];
+    let mut pages = vec![(1, used, base)];
+    for round in 2..=4 {
+        let (more, refused) = fill(&mut root)?;
+        ensure_eq!(refused, S::NoMemory.code(), "the same refusal again");
+        counts.push(more.len());
+        for c in more {
+            c.close();
+        }
+        // (the server reads the closes as they come: give it a moment before looking)
+        rt::io::nap(200);
+        let (used, _) = job_use(mj, R::Pages)?;
+        pages.push((round, used, base));
+    }
+    println!("a_server_out_of_memory_refuses_and_lives: connections and accounts admitted per round {counts:?}; pages (round, used, baseline) just after each close {pages:?}");
+    // The pages after a close are not bounded from outside (D20, `heapcore/tests/model.rs`): the thread's cache pins the span of every block
+    // it holds, in every chunk the round grew, until a shortage gives them back (`reclaim`); retired, it leaves the one spare chunk (the host
+    // test asserts that). What is asserted here is that nothing ratchets: the pages after a close are what they were after the first.
+    for &(round, used, _) in &pages {
+        ensure!(
+            used <= pages[0].1,
+            "round {round}: pages after the close grew: {used} against {} after the first",
+            pages[0].1
+        );
+    }
+    // A round can lose to the one before only what that one left pinned, one chunk, out of what it fills (the job's growth and that chunk).
+    let chunk = rt::heap::CHUNK_PAGES as u64;
+    for (round, &n) in counts.iter().enumerate() {
+        ensure!(
+            n as u64 * (growth + chunk) >= counts[0] as u64 * growth,
+            "round {}: {n} admitted against {} in the first (the most one chunk pinned can cost)",
+            round + 1,
+            counts[0]
+        );
+    }
+    sys::handle_close(rootj);
+    Ok(())
+}
+
+/// QDEF2 (OD409): `ctest edquot` (`libc/tests/c/posix2.c`) writes past the file-bytes limit of the account it was started in. The launcher's
+/// account has no limit of its own and nests under the connection's, which has 4 MiB, so the write ends with `EDQUOT` at 4 MiB (the table of
+/// programs that gave `ctest` 4 MiB in the shell is gone).
+fn ctest_hits_edquot_at_its_accounts_file_bytes() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let (_lp, lch, bi) = start_launcher()?;
+    let mut acct = root
+        .account(u32::MAX, u32::MAX, u32::MAX, 4 << 20, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = acct
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"edquot".to_vec()],
+        namespace: vec![(b"/".to_vec(), 1), (b"/tmp".to_vec(), 2)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(
+        lch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[out_theirs, slash.ch, tmp.ch],
+    )?;
+    ensure_eq!(status, 0, "the launcher started ctest");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(proc, 30_000)?;
+    let code = sys::process_exit_code(proc).a1 as i64;
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    let text = String::from_utf8_lossy(&got).into_owned();
+    for want in [
+        "ok: a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT",
+        "ok: the files go",
+        "ok: and the bytes are the account's again",
+        "edquot: 0 failures",
+    ] {
+        ensure!(
+            text.lines().any(|l| l == want),
+            "ctest edquot did not print {want:?}: {text}"
+        );
+    }
+    ensure_eq!(code, 0, "ctest edquot exits 0");
     Ok(())
 }
 
@@ -30116,15 +31005,19 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
 /// always allowed; a limit no account could hold, and a payload that is not a limit, are refused.
 fn account_file_bytes_above_the_parents_are_bad_request() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
-    // from a root connection: the server's pool is 8 MiB of file bytes, and no account can be made with more
+    // from a root connection: the server's pool has no file-bytes limit of its own since QDEF1/QDEF2 (OD409: memfs's own `max_bytes` is the one ceiling on all
+    // files together), so an account may name any limit a limit can be (a limit above what memfs can hold never binds, as any limit above the free memory);
+    // what no account could hold, a number that is not a limit, is still refused (below)
+    for limit in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1, 1 << 30] {
+        root.account(2, 2, 1024, limit, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?
+            .close();
+    }
     ensure_eq!(
-        code(root.account(2, 2, 1024, 8 * 1024 * 1024 + 1, RW_DIR)),
+        code(root.account(2, 2, 1024, 1 << 33, RW_DIR)),
         Some(pst::BAD_REQUEST),
-        "a limit over the server's pool"
+        "a limit no account could hold, from the root too"
     );
-    root.account(2, 2, 1024, 8 * 1024 * 1024, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?
-        .close();
     let mut parent = root
         .account(8, 8, 32 * 1024, 64 * 1024, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
@@ -32452,7 +33345,7 @@ impl BlkRig {
                     roles,
                     ..Startup::default()
                 };
-                s.encode().map_err(|_| msg_at(line!()))
+                s.encode_inline().map_err(|_| msg_at(line!()))
             })();
             let bytes = match claimed {
                 Ok(b) => b,
@@ -36151,7 +37044,7 @@ fn c_transcript_matches_the_host() -> Outcome {
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, slash.ch, dot.ch])
         .map_err(|e| {
@@ -36213,7 +37106,7 @@ fn lua_script_matches_the_host_build() -> Outcome {
         roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
         .map_err(|e| {
@@ -36304,7 +37197,7 @@ fn run_lua_upstream(file: &str) -> Outcome {
         namespace: vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
         roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
         .map_err(|e| {
@@ -36407,7 +37300,7 @@ fn run_basic_golden(
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[out_theirs, ro.ch]).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn basic: {e:?}"));
@@ -37221,7 +38114,7 @@ fn spawn_devmgr(res: u64, bi: u64, theirs: u64, mj: u64, drivers: u64) -> Result
         ],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, &hs, mj).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn devmgr: {e:?}"));
@@ -37260,7 +38153,7 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
         roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, blk_ch])
         .map(track)
@@ -37375,7 +38268,7 @@ impl DiskRig {
             roles,
             ..Startup::default()
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
         let p = image.spawn_in(&bytes, &hs, fj).map(track).map_err(|e| {
             let mut d = Detail::new();
@@ -38085,7 +38978,7 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
         roles: vec![(Role::Stdout, 1), (Role::Stdin, 2)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let c = image
         .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
         .map_err(|e| {
@@ -38710,9 +39603,17 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
     }
     let (p1, mut root) = spawn_fsd(blk)?;
     servers.0.push(p1);
+    let t0 = sys::clock_get();
     launcher_programs_have_accounts_on(&mut root)?;
+    let t1 = sys::clock_get();
     root.close();
-    wait_ended(p1, 5000)?;
+    // (fsd ends the connections of two programs' worth of clones, each one a stamp on the disk)
+    wait_ended(p1, 20_000).map_err(|_| msg_at(line!()))?;
+    println!(
+        "launcher_gives_each_program_its_own_account_on_fsd: the scenario {} ms, fsd ended {} ms after its root closed",
+        t1 - t0,
+        sys::clock_get() - t1
+    );
     servers.done(p1);
     sys::handle_close(p1);
     sys::handle_close(mgr_ch);
@@ -38828,7 +39729,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
     };
     let reg = image
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[reg_theirs],
             job_h,
         )
@@ -38848,7 +39749,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
     };
     let clockd = image
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[devmgr_ch, publish.ch],
             job_h,
         )
@@ -38980,7 +39881,11 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         ..Startup::default()
     };
     image
-        .spawn_in(&s.encode().map_err(|_| msg_at(line!()))?, &[reg_theirs], mj)
+        .spawn_in(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[reg_theirs],
+            mj,
+        )
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(reg_mine);
     let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
@@ -39023,7 +39928,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     };
     cimage
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[cd_dm, clock_pub.ch],
             mj,
         )
@@ -39052,7 +39957,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     };
     image
         .spawn_in(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[vol_dm, publish.ch, bi_dup2],
             mj,
         )
@@ -39880,7 +40785,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     };
     let p = image
         .spawn(
-            &s.encode().map_err(|_| msg_at(line!()))?,
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
             &[theirs, devds_registry],
         )
         .map(track)
@@ -39966,6 +40871,125 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     Ok(())
 }
 
+/// QDEF2 (OD409): `devd`'s reads of `urandom` beyond what the random service's channel holds (128) wait in a queue with no count of its
+/// own, charged to the reader's account as held bytes (64 and the bytes it will collect), and are sent as the service answers. 200
+/// connections each send a read of 64 bytes before any answer is read, so 72 wait; 20 of the waiting ones close before their turn and are
+/// dropped when they reach the front. The 180 live reads are all answered with 64 bytes, and a second round of the same size is too.
+/// (`devd` makes no accounts of its own, so a limit cannot read the charge back here: `svc/tests/waitq.rs` holds the queue's charge and credit, and the suite shows
+/// that the queue works and that nothing is left in it.)
+fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
+    const BACKEND: usize = 128;
+    const WAITING: usize = 72;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/devd")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (mine, theirs) = channel()?;
+    let (registry, devds_registry) = channel()?;
+    let s = Startup {
+        args: vec![b"devd".to_vec()],
+        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+        ..Startup::default()
+    };
+    let p = image
+        .spawn(
+            &s.encode_inline().map_err(|_| msg_at(line!()))?,
+            &[theirs, devds_registry],
+        )
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    let random = {
+        wait_signal(registry, signals::READABLE, 5000, "devd opens random")?;
+        let mut b = [0u8; 256];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read(registry, b.as_mut_ptr(), b.len(), h.as_mut_ptr(), 1);
+        ensure_eq!((r.status, r.a2), (0, 1), "the open and its endpoint");
+        let ok = proto::file::Reply {
+            txid: proto::file::peek_txid(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?,
+            status: 0,
+            a: 1,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        ensure_eq!(w.status, 0, "the registry's answer");
+        h[0]
+    };
+    let mut root = Fs::new(mine);
+    let round = |acct: &mut Fs, closing: usize| -> Result<Vec<(u64, i32)>, Detail> {
+        let total = BACKEND + WAITING;
+        let mut readers: Vec<Fs> = Vec::new();
+        for _ in 0..total {
+            readers.push(
+                acct.open(b"urandom", 0, prt::READ)
+                    .map_err(|e| msg_e(e, line!()))?,
+            );
+        }
+        // the first 128 reads reach the service, which is then asked for no more than its channel holds: the others are sent after, and wait
+        for (i, r) in readers.iter().enumerate().take(BACKEND) {
+            file_read_send(r.ch, 100 + i as u32, 64)?;
+        }
+        let mut asked = Vec::new();
+        for _ in 0..BACKEND {
+            asked.push(urandom_asked(random)?);
+        }
+        for (i, r) in readers.iter().enumerate().skip(BACKEND) {
+            file_read_send(r.ch, 100 + i as u32, 64)?;
+        }
+        ensure!(
+            sys::object_wait(random, signals::READABLE, sys::clock_get() + 20).status != 0,
+            "the service is asked for no more than its channel holds"
+        );
+        // the waiting ones that go away before their turn (the last of them: they would be the last served)
+        let gone: Vec<Fs> = readers.drain(readers.len() - closing..).collect();
+        for g in gone {
+            g.close();
+        }
+        for a in asked {
+            urandom_answer(random, a, 0x5a)?;
+        }
+        // (the queue's pieces follow as the answers make room; the live ones are answered)
+        let live = readers.len();
+        let mut out = Vec::new();
+        for _ in 0..(live - BACKEND) {
+            let a = urandom_asked(random)?;
+            urandom_answer(random, a, 0x5b)?;
+        }
+        for (i, r) in readers.iter().enumerate() {
+            let (st, data) = file_read_reply(r.ch, 100 + i as u32)?;
+            out.push((data.len() as u64, st));
+        }
+        for r in readers {
+            r.close();
+        }
+        Ok(out)
+    };
+    // the first round: 72 wait, 20 of them close; the 180 live reads all get 64 bytes
+    let got = round(&mut root, 20)?;
+    ensure_eq!(got.len(), BACKEND + WAITING - 20, "the live reads");
+    ensure!(
+        got.iter().all(|&g| g == (64, 0)),
+        "every live read has its 64 bytes"
+    );
+    // and again, so that what the first round left in the queue (the ones that went away) did not stay there
+    let got = round(&mut root, 0)?;
+    ensure_eq!(got.len(), BACKEND + WAITING, "the second round's reads");
+    ensure!(
+        got.iter().all(|&g| g == (64, 0)),
+        "every read of the second round has its 64 bytes"
+    );
+    sys::handle_close(random);
+    sys::handle_close(registry);
+    root.close();
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// `/dev` (USER-VIEW-SPEC section 8, UV2): `null` and `zero` are files that behave like their Unix namesakes, and nothing can
 /// be created in the directory.
 fn devd_serves_null_and_zero() -> Outcome {
@@ -39983,7 +41007,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         ..Startup::default()
     };
     let p = image
-        .spawn(&s.encode().map_err(|_| msg_at(line!()))?, &[theirs])
+        .spawn(&s.encode_inline().map_err(|_| msg_at(line!()))?, &[theirs])
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(mine);
@@ -49269,7 +50293,7 @@ fn serve_spawns(
             sys::clock_get() + 120_000_000_000,
         );
         ensure_eq!(w.status, 0, "a spawn request or the end of the program");
-        let mut hs = [0u64; proto::spawn::HANDLES + 1];
+        let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
         match r.status() {
             Some(S::Ok) => {}
@@ -49281,8 +50305,26 @@ fn serve_spawns(
                 return Err(d);
             }
         }
+        // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read it and close it, as the shell does)
+        let block: Vec<u8>;
+        let mut nhs = proto::spawn::HANDLES;
         let req = match proto::spawn::decode_message(&buf[..r.a1]) {
             Ok(proto::spawn::Message::Spawn(req)) => req,
+            Ok(proto::spawn::Message::SpawnSplit(head)) => {
+                ensure_eq!(
+                    r.a2,
+                    proto::spawn::HANDLES_WITH_VMO,
+                    "three streams and the strings"
+                );
+                nhs = proto::spawn::HANDLES_WITH_VMO;
+                let vmo = hs[proto::spawn::HANDLES];
+                let mut b = vec![0u8; head.strings_len];
+                let rd = sys::vmo_read_all(vmo, 0, &mut b);
+                sys::handle_close(vmo);
+                ensure_eq!(rd, 0, "the strings VMO is read");
+                block = b;
+                head.with_strings(&block).map_err(|_| msg_at(line!()))?
+            }
             // (`kill(SIGCONT)` of a child also asks the shell to run its handler: none here has one)
             Ok(proto::spawn::Message::Signal { txid, sig, .. }) => {
                 let status = match signals_to {
@@ -49307,21 +50349,21 @@ fn serve_spawns(
             }
             _ => return Err(msg_at(line!())),
         };
-        ensure_eq!(r.a2, proto::spawn::HANDLES, "three streams");
+        ensure_eq!(r.a2, nhs, "three streams");
         let s = Startup {
             args: req.args.iter().map(|a| a.to_vec()).collect(),
             env: req.env.iter().map(|a| a.to_vec()).collect(),
             roles: vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
             ..Startup::default()
         };
-        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let p = image
-            .spawn_in(&bytes, &hs[..proto::spawn::HANDLES], j)
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
-                d
-            })?;
+        // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
+        let (bytes, give) = rt::startup::pack(&s, hs[..proto::spawn::HANDLES].to_vec(), j)
+            .map_err(|_| msg_at(line!()))?;
+        let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
+            d
+        })?;
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
         let pid = match req.args.get(2) {
             Some(&a) if a == b"exitsame" => 77,
@@ -49359,6 +50401,357 @@ fn a_c_program_waits_for_200_children_by_events() -> Outcome {
         "out of objects: 1\na read that must hear signals too is refused: 1\na wait for a signal alone sleeps until the alarm: 1\na child that cannot be watched is not started: 1\nand is no child: 1\n",
         1,
     )
+}
+
+/// LLIM3 (OD406, OD408): `ctest args` (`libc/tests/c/args.c`): a program is started with 100,000 arguments, one of 131,071 bytes, 1,000 environment strings of
+/// 1,000 bytes and arguments of 2 MiB less 64 KiB by Linux's count, each child saying what it was given (the suite serves the spawn requests and starts
+/// `hello`'s `args` mode, which prints the same line: the strings of such a request travel in a VMO), and the parent is refused with `E2BIG` for a string of
+/// 131,072 bytes and for 2 MiB and 64 KiB in all. Then `ctest args env`, the environment edited in place, in a job of 64 MiB (as LLIM1's `hog`): 1,000 and 10,000
+/// variables, 100,000 `setenv`s over one name, 1,000 added, every name unset; each call leaked a copy of the whole array before. Both transcripts are a Linux
+/// host's (`args.expected`, `args_env.expected`; `scripts/posix_tests.py --args-c`, held to them by `--wait-self-test`).
+fn a_c_program_passes_linux_sized_arguments() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/args.expected");
+    const WANT_ENV: &str = include_str!("../../../libc/tests/c/args_env.expected");
+    children_run(&[b"ctest", b"args"], u64::MAX, WANT, 4)?;
+    started_run_in(
+        &[b"ctest", b"args", b"env"],
+        u64::MAX,
+        64 * 256,
+        WANT_ENV,
+        0,
+        b"bin/hello",
+    )
+}
+
+/// A request for `hello args child` whose 4,000 arguments are over the inline limit, so they travel in a VMO: the startup message, its handles (the strings' VMO
+/// last), our end of the program's stdin and the read end of its stdout.
+fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
+    let mut args: Vec<Vec<u8>> = vec![
+        b"hello".to_vec(),
+        b"args".to_vec(),
+        b"child".to_vec(),
+        b"t".to_vec(),
+    ];
+    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
+    let st = Startup {
+        args,
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        ..Startup::default()
+    };
+    let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
+    let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(hs.len(), 3, "the strings are the third handle");
+    Ok((bytes, hs, in_w, out_r))
+}
+
+/// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is the VMO as a sender gives it (READ, TRANSFER, INSPECT; none
+/// of its pages supplied).
+fn pager_copy_of(v: u64) -> Result<PagerCopy, Detail> {
+    let n = ok(sys::vmo_size(v), "the strings' size")?.a1 as u64;
+    let pages = n.div_ceil(4096);
+    let mut bytes = vec![0u8; n as usize];
+    ensure_eq!(sys::vmo_read_all(v, 0, &mut bytes), 0, "the strings read");
+    let src = ok(sys::vmo_create_bytes(pages * 4096, 0, 0), "the source")?.a1 as u64;
+    ensure_eq!(sys::vmo_write_all(src, 0, &bytes), 0, "the source written");
+    let pg = ok(sys::pager_create(), "a pager")?;
+    let pv = ok(
+        sys::pager_create_vmo(pg.a1 as u64, 377, pages * 4096, 0),
+        "the pager's VMO",
+    )?
+    .a1 as u64;
+    let sent = ok(
+        sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0),
+        "the dup a sender gives",
+    )?
+    .a1 as u64;
+    Ok(PagerCopy {
+        pager: pg.a1 as u64,
+        requests: pg.a2 as u64,
+        sent,
+        own: pv,
+        src,
+    })
+}
+
+/// What `pager_copy_of` made: the pager, the channel its requests come on, the VMO to give away, our own handle to the same VMO, and the pages' source.
+struct PagerCopy {
+    pager: u64,
+    requests: u64,
+    sent: u64,
+    own: u64,
+    src: u64,
+}
+
+/// Supply the pages of the pager's VMO `v` (as `pager_copy_of` made it) from page `first` to its end, from `src` (the frames move: a page is supplied once).
+fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
+    let n = ok(sys::vmo_size(v), "the pager VMO's size")?.a1 as u64;
+    let end = n.div_ceil(4096) * 4096;
+    ok(
+        retrying(|| {
+            sys::pager_supply(
+                pager,
+                v,
+                first * 4096,
+                end - first * 4096,
+                src,
+                first * 4096,
+            )
+        }),
+        "the pager supplies its pages",
+    )?;
+    Ok(())
+}
+
+/// What `hello args child` printed for the request of `split_hello_request`, and that it ended 0 with no strings handle left open.
+fn hello_took_every_argument(in_w: u64, out_r: u64, proc: u64) -> Outcome {
+    sys::handle_close(in_w);
+    let out = read_to_end(out_r)?;
+    ensure!(
+        out.starts_with(b"t: argc 4004, envc 0, bytes 40010, fnv "),
+        "what the program was given"
+    );
+    wait_ended(proc, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(proc).a1 as i64,
+        0,
+        "it saw no strings handle left open"
+    );
+    sys::handle_close(proc);
+    sys::handle_close(out_r);
+    Ok(())
+}
+
+/// LLIM3 and T377 (OD406, OD408): **a VMO is legal tender**: no server refuses the VMO that carries a startup's strings for what backs it. The launcher takes a
+/// split startup (4,000 arguments: its strings are over the inline limit) and the program is given every one and finds the handle it came in closed (`hello`'s
+/// `args child` asks the kernel about the value). The same request with a VMO of the sender's **own pager**, none of whose pages is supplied, is *accepted*: the
+/// launcher asks the pager (the test sees the request) and answers nothing while the page is missing, and when the pager supplies it the program starts and is
+/// given every argument. And a program started directly with such a VMO as its strings (a parent that hands a child a pager's VMO) waits for the pages
+/// itself and is given them all.
+fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    // an ordinary VMO
+    let (bytes, hs, in_w, out_r) = split_hello_request()?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
+    ensure_eq!(status, 0, "the launcher started it");
+    hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+    // the sender's own pager, no page supplied
+    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
+    let PagerCopy {
+        pager: pg,
+        requests: pch,
+        sent,
+        own: pv,
+        src,
+    } = pager_copy_of(hs[2])?;
+    sys::handle_close(hs[2]);
+    hs[2] = sent;
+    send_launcher(ch, bi, 2, off, len, &bytes, &hs, 0)?;
+    // (the launcher is waiting for the pager: the pager is asked, and nothing is answered meanwhile)
+    let (key, _at, _n, kind) = pager_request_within(pch, 30_000)?;
+    ensure_eq!(
+        (key, kind),
+        (377, 1),
+        "the launcher asked the client's pager for a page"
+    );
+    let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, sys::clock_get() + 100);
+    ensure_eq!(
+        st(w),
+        Some(S::TimedOut),
+        "no answer while the page is missing"
+    );
+    supply_from(pg, pv, src, 0)?;
+    let (status, proc) = launcher_reply(ch, 2, 10_000)?;
+    ensure_eq!(status, 0, "the launcher started it when the pager answered");
+    hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+    // a program started with a pager's VMO for its strings: its first page is supplied first (the spawner's label reads it), the rest while the program waits
+    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
+    let PagerCopy {
+        pager: pg2,
+        requests: pch2,
+        sent: sent2,
+        own: pv2,
+        src: src2,
+    } = pager_copy_of(hs[2])?;
+    sys::handle_close(hs[2]);
+    hs[2] = sent2;
+    ok(
+        retrying(|| sys::pager_supply(pg2, pv2, 0, 4096, src2, 0)),
+        "the first page",
+    )?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let proc = image
+        .spawn_exact(&bytes, &hs, 0)
+        .map_err(|_| msg_at(line!()))?;
+    let (key, at, _n, _kind) = pager_request_within(pch2, 30_000)?;
+    ensure_eq!((key, at), (377, 4096), "the program asks for the next page");
+    supply_from(pg2, pv2, src2, 1)?;
+    hello_took_every_argument(in_w, out_r, proc)?;
+    for h in [src, src2, pg, pg2, pch, pch2, pv, pv2] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T377: a pager the client controls stalls its own request and nothing else: the launcher's loop stays free while a request waits for the client's pager, so the
+/// client closing its channel ends the launcher's wait (it sees the channel close at once, as it could not if the loop were stuck in the read) and the jobs it
+/// made hold nothing. That the thread itself is gone and its memory returned is `a_cancelled_request_thread_is_gone_and_its_memory_returned`'s: the launcher has
+/// one client and ends with it, so its own exit would free the thread whatever the cancel did.
+fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
+    let (lp, ch, bi, programs) = start_launcher_with_jobs()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
+    let PagerCopy {
+        pager: pg,
+        requests: pch,
+        sent,
+        own: pv,
+        src,
+    } = pager_copy_of(hs[2])?;
+    sys::handle_close(hs[2]);
+    hs[2] = sent;
+    send_launcher(ch, bi, 1, off, len, &bytes, &hs, 0)?;
+    let (key, _at, _n, _kind) = pager_request_within(pch, 30_000)?;
+    ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
+    // the client goes
+    sys::handle_close(ch);
+    wait_ended(lp, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(lp).a1 as i64,
+        0,
+        "the launcher saw its client go and ended"
+    );
+    job_settled(programs, R::Processes, 0)?;
+    job_settled(programs, R::Pages, 0)?;
+    for h in [in_w, out_r, src, pg, pch, pv, programs] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T377: a request thread that waits for a pager nobody serves is cancelled, and **its thread is gone and its memory returned**: `hello offload` (a program in a job
+/// of its own) starts an `rt::offload::Task` that reads a pager's VMO (`strings`: as the shell reads a request's strings) or spawns from it (`image`: as the
+/// launcher spawns from a client's image), says `ready` when its pager has been asked, and cancels the task when told. The job holds two threads while the task waits
+/// and one after the cancel, and the pages its stack was charged are back.
+fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    for mode in [&b"strings"[..], b"image"] {
+        let lj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"offload", mode])?;
+        let p = image
+            .spawn_in(&bytes, &[in_r, out_w], lj)
+            .map_err(|_| msg_at(line!()))?;
+        let say = |want: &[u8]| -> Outcome {
+            let w = sys::object_wait(out_r, sig::READABLE, sys::clock_get() + 30_000);
+            ensure_eq!(w.status, 0, "the program speaks");
+            let mut b = [0u8; 16];
+            let r = ok(sys::socket_read(out_r, b.as_mut_ptr(), 16), "read")?;
+            ensure!(b[..r.a1].starts_with(want), "it says {:?}", want);
+            Ok(())
+        };
+        say(b"ready")?;
+        ensure_eq!(
+            job_use(lj, R::Threads)?.0,
+            2,
+            "the thread that waits for the pager"
+        );
+        let busy = job_use(lj, R::Pages)?.0;
+        ensure_eq!(
+            sys::socket_write(in_w, b"c".as_ptr(), 1).status,
+            0,
+            "told to cancel"
+        );
+        say(b"cancelled")?;
+        // (the thread ends on its own time after the interrupt: wait for the count, bounded)
+        let until = sys::clock_get() + 10_000;
+        while job_use(lj, R::Threads)?.0 > 1 && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+        ensure_eq!(
+            job_use(lj, R::Threads)?.0,
+            1,
+            "the thread is gone after the cancel"
+        );
+        let after = job_use(lj, R::Pages)?.0;
+        ensure!(
+            after < busy,
+            "the thread's stack was returned: {after} pages held, {busy} while it waited"
+        );
+        sys::handle_close(in_w);
+        wait_ended(p, 5000)?;
+        sys::handle_close(p);
+        sys::handle_close(out_r);
+        job_settled(lj, R::Pages, 0)?;
+        sys::handle_close(lj);
+    }
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// T377: **a page of a sender's strings that the system swapped out is not a reason to refuse them.** The strings' VMO is written, then the machine is filled
+/// beyond its memory so that its pages go to swap (`committed_pages` falls short: the record the old refusal went by); the launcher is given it and starts the
+/// program with every argument.
+fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
+    swap_rig(|r| {
+        let (_lp, ch, bi) = start_launcher()?;
+        let (off, len) = image_entry(bi, b"bin/hello")?;
+        let (bytes, hs, in_w, out_r) = split_hello_request()?;
+        // (the strings are copied to a VMO of the hog's job, and so is a twin made and written at the same time: the fill below pages out the oldest pages)
+        let n = ok(sys::vmo_size(hs[2]), "the strings' size")?.a1 as u64;
+        let mut strings = vec![0u8; n as usize];
+        ensure_eq!(
+            sys::vmo_read_all(hs[2], 0, &mut strings),
+            0,
+            "the strings read"
+        );
+        // (the strings are the first pages of one VMO of the hog's job, written first; the fill of the rest of it pages out the oldest pages, which are these: a VMO
+        // made small and written before the fill is not paged out first)
+        let pages = r.ceiling + SW_OVER;
+        let mine =
+            r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        ensure_eq!(sys::vmo_write_all(mine, 0, &strings), 0, "written");
+        let first = 16;
+        ensure!(n.div_ceil(4096) <= first, "the strings fit the first pages");
+        sw_fill(mine, first, pages - first, 1)?;
+        reclaim_settle();
+        // (the oracle: the page the fill wrote right after the strings' is read back from swap, which the kernel counts (the old refusal went by `committed_pages`,
+        // which a swapped page is not in))
+        let before = sys::debug_stat(293);
+        let mut b = [0u8; 1];
+        ensure_eq!(
+            sys::vmo_read_retrying(mine, first * 4096, b.as_mut_ptr(), 1).status,
+            0,
+            "the page reads"
+        );
+        ensure!(
+            sys::debug_stat(293) > before,
+            "the page after the strings was on swap"
+        );
+        let sent = ok(
+            sys::handle_duplicate(
+                mine,
+                Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0,
+            ),
+            "the dup a sender gives",
+        )?
+        .a1 as u64;
+        sys::handle_close(hs[2]);
+        let hs = [hs[0], hs[1], sent];
+        let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &hs)?;
+        ensure_eq!(status, 0, "the launcher took the swapped-out strings");
+        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)
+    })
 }
 
 /// EPL2: `ctest fdkinds` (`libc/tests/c/fdkinds.c`): `eventfd`, `timerfd` and `signalfd`, each alone and in an epoll set. Its
@@ -49402,7 +50795,7 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, dot.ch], j)
         .map_err(|e| {
@@ -49454,6 +50847,18 @@ fn children_run(args: &[&[u8]], objects: u64, want: &str, starts: u32) -> Outcom
 
 /// [`children_run`] with the image the program's starts get.
 fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]) -> Outcome {
+    started_run_in(args, objects, u64::MAX, want, starts, kid)
+}
+
+/// [`started_run`] in a job whose page limit is `pages` (`u64::MAX`: none).
+fn started_run_in(
+    args: &[&[u8]],
+    objects: u64,
+    pages: u64,
+    want: &str,
+    starts: u32,
+    kid: &[u8],
+) -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -49468,8 +50873,9 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
         len,
     };
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
     let mut limits = OPEN_LIMITS;
+    limits[2] = pages;
     limits[4] = objects;
     ensure_eq!(
         sys::job_set_limits_with(j, &sys::JobLimits::new(limits)).status,
@@ -49495,21 +50901,48 @@ fn started_run(args: &[&[u8]], objects: u64, want: &str, starts: u32, kid: &[u8]
         roles,
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
-    // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-    let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine))?;
-    sys::handle_close(spawn_mine);
-    let got = read_to_end(out_mine)?;
-    wait_ended(p, 30_000_000_000)?;
-    sys::handle_close(sig_mine);
-    let code = sys::process_exit_code(p).a1 as i64;
-    sys::handle_close(p);
-    sys::handle_close(out_mine);
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    // (a failure anywhere in the run ends both jobs, and so the program and every child it started, closes what the run still held and waits for the teardown: a
+    // test that failed and left them alive kept the machine's memory, and every test after it met a full machine. `a_c_program_waits_for_200_children_by_events`
+    // had 170 children running when the room (about 33,000 pages of 50,000 at the start of the suite) ran out)
+    let mut p = 0u64;
+    let mut run = || -> Result<(u32, Vec<u8>, i64), Detail> {
+        p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+        // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
+        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine));
+        sys::handle_close(spawn_mine);
+        let spawned = spawned?;
+        let got = read_to_end(out_mine)?;
+        wait_ended(p, 30_000_000_000)?;
+        sys::handle_close(sig_mine);
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        sys::handle_close(out_mine);
+        Ok((spawned, got, code))
+    };
+    let (spawned, got, code) = match run() {
+        Ok(r) => r,
+        Err(e) => {
+            sys::job_kill(j, -1);
+            sys::job_kill(kids, -1);
+            // (the handles the run did not close: `p` and the two ends of ours that only its last steps close)
+            if p != 0 {
+                sys::handle_close(p);
+            }
+            sys::handle_close(out_mine);
+            sys::handle_close(sig_mine);
+            let _ = job_settled_within(j, R::Processes, 0, 30_000);
+            let _ = job_settled_within(kids, R::Processes, 0, 30_000);
+            sys::handle_close(j);
+            sys::handle_close(kids);
+            sys::handle_close(root);
+            return Err(e);
+        }
+    };
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
@@ -49552,7 +50985,7 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
         args: vec![b"ctest".to_vec(), b"memlimit".to_vec()],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -49576,6 +51009,69 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+/// QDEF1: 1500 rounds of mapping a file, writing, unmapping and refusing leave no object behind. A program has no limit of its own, so `ctest mmap leak`
+/// (`leak_test` in `mmap.c`) runs in a job of 256 objects, which a leaked VMO or handle per round would run out; it exits 0 when no round failed.
+fn a_c_programs_mmap_rounds_leak_no_objects() -> Outcome {
+    let (code, _) = via_launcher(
+        b"bin/ctest",
+        vec![b"ctest".to_vec(), b"mmap".to_vec(), b"leak".to_vec()],
+        true,
+        0,
+        (u64::MAX, u64::MAX, u64::MAX, 256),
+    )?;
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest mmap leak exits 0 (1, 2, 3: the round that failed; 10, 11: the file; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// QDEF1 (OD188): a mapping refused at the job's page limit (or the kernel bytes derived from it, OD213 (8): that one comes first) is `ENOMEM` (as Linux reports RLIMIT_AS), the program is refused and not ended, and has the room back
+/// when it unmaps. A program has no limit of its own now, so `ctest mapfull` (`mapfull_test` in `posix2.c`) is started in a job of its own footprint and 2 MiB,
+/// as `ctest memlimit` is; it exits 0 when 4,000 single-page `mmap`s met the limit with `ENOMEM` and the room came back.
+fn a_c_programs_mmap_is_enomem_at_its_jobs_limit() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 512)?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"mapfull".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, R::Pages, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest mapfull exits 0 (1: no block, 2: never refused, 3: not ENOMEM, 4: a block lost its contents, 5/6: calloc/realloc, 7: no room again; -1001: a fault)"
+    );
+    Ok(())
+}
+
 /// OF6 (INVARIANTS NM1, the C library): `pthread_setname_np` and `pthread_getname_np` over the kernel's names: a thread names itself and another joinable thread, reads a
 /// name back, and is refused what the call refuses (ERANGE, EINVAL, ESRCH for the main thread from another). The program is `ctest names` (`names_test` in `posix2.c`); it
 /// exits 0 when every check held (the number says which failed).
@@ -49591,7 +51087,7 @@ fn a_c_program_names_its_threads() -> Outcome {
         args: vec![b"ctest".to_vec(), b"names".to_vec()],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[]).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -49818,7 +51314,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         args: vec![b"ctest".to_vec(), b"trim".to_vec()],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -49872,7 +51368,7 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         namespace: vec![(b"/".to_vec(), 0), (b".".to_vec(), 1)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[slash.ch, dot.ch], j)
         .map_err(|e| {
@@ -49942,40 +51438,71 @@ fn killing_a_fork_child_leaks_nothing() -> Outcome {
     Ok(())
 }
 
-/// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is the
-/// default). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
+/// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is none of
+/// its own). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
 fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>), Detail> {
-    let (_lp, ch, bi, programs) = start_launcher_with_jobs()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
-    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let dot = fsroot
-        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?;
+    ctest_fork_via_launcher_in(which, processes, (u64::MAX, u64::MAX, u64::MAX, u64::MAX))
+}
+
+/// `ctest_fork_via_launcher` with the launcher's `programs` job limited to (processes, threads, pages): what the program's job inherits (QDEF1).
+fn ctest_fork_via_launcher_in(
+    which: &[u8],
+    processes: u16,
+    limits: (u64, u64, u64, u64),
+) -> Result<(i64, Vec<u8>), Detail> {
+    via_launcher(
+        b"bin/ctest",
+        vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
+        true,
+        processes,
+        limits,
+    )
+}
+
+/// A program of the image started by the launcher (a job of its own, under a `programs` job with the limits given), with its standard output and, when
+/// `fs`, a scratch filesystem as `/` and `.`: its exit code and what it printed. The `programs` job must be empty and hold no pages afterwards.
+fn via_launcher(
+    image: &[u8],
+    args: Vec<Vec<u8>>,
+    fs: bool,
+    processes: u16,
+    (procs, threads, pages, objects): (u64, u64, u64, u64),
+) -> Result<(i64, Vec<u8>), Detail> {
+    let (_lp, ch, bi, programs) = start_launcher_with_jobs_limited(procs, threads, pages, objects)?;
+    let (off, len) = image_entry(bi, image)?;
     let (out_mine, out_theirs) = socket()?;
     let out_child = weaker(
         out_theirs,
         Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
     )?;
     sys::handle_close(out_theirs);
+    let mut forward = vec![out_child];
+    let mut namespace = Vec::new();
+    // (the scratch filesystem's server and its root stay up for the program's run)
+    let _fs_server;
+    if fs {
+        let (fsd, mut fsroot, _bi) = start_memfsd()?;
+        _fs_server = (
+            fsd,
+            fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?,
+        );
+        let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let dot = fsroot
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        namespace = vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)];
+        forward.push(slash.ch);
+        forward.push(dot.ch);
+    }
     let s = Startup {
-        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        args,
+        namespace,
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let (status, proc) = ask_launcher_for(
-        ch,
-        bi,
-        1,
-        off,
-        len,
-        &bytes,
-        &[out_child, slash.ch, dot.ch],
-        processes,
-    )?;
-    ensure_eq!(status, 0, "the launcher started ctest");
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher_for(ch, bi, 1, off, len, &bytes, &forward, processes)?;
+    ensure_eq!(status, 0, "the launcher started the program");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     let got = read_to_end(out_mine)?;
     wait_ended(proc, 60_000)?;
@@ -50006,8 +51533,8 @@ fn bomb_line(out: &[u8]) -> Result<(u64, u64), Detail> {
     Ok((n, e))
 }
 
-/// OD247: a program the launcher starts has 256 processes by default, so it can `fork`, and what it forked ends with it (the job the launcher made
-/// for it is empty, with every page back).
+/// OD247, OD406: a program the launcher starts has no process limit of its own, so it can `fork`, and what it forked ends with it (the job the launcher
+/// made for it is empty, with every page back).
 fn a_launcher_started_program_may_fork_and_its_children_end_with_it() -> Outcome {
     let (code, _) = ctest_fork_via_launcher(b"killed", 0)?;
     ensure_eq!(code, 0, "ctest fork killed exits 0 as a launcher program");
@@ -50027,33 +51554,96 @@ fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
     Ok(())
 }
 
-/// OD247: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`); a request above the
-/// ceiling is clamped to the default; and at the default the bomb stops at whichever limit of the job comes first: the job's 256 objects (each fork
-/// child costs the parent's job several, with its process, thread and the snapshots), which is reached before 256 processes (T328 revisits the numbers).
+/// OD247, OD406, QDEF1: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`) and never
+/// above the job the launcher makes the program's under: with that job at 64 processes, a request for 40 gives 39 children, one for none of its own the
+/// parent's 63, and one above the parent's (the wire's 65535) the parent's too. The program's job has no limit of its own (no 256, no objects).
 fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
-    let (code, out) = ctest_fork_via_launcher(b"bomb", 3)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 3");
-    ensure_eq!(bomb_line(&out)?, (2, 11), "two children, then EAGAIN");
-    let (code, out) = ctest_fork_via_launcher(b"bomb", 40)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 40");
+    let under_64 = (64, u64::MAX, u64::MAX, u64::MAX);
+    for (request, want) in [(3, 2), (40, 39), (0, 63), (u16::MAX, 63)] {
+        let (code, out) = ctest_fork_via_launcher_in(b"bomb", request, under_64)?;
+        ensure_eq!(
+            code,
+            0,
+            "ctest fork bomb exits 0 with a request of {request}"
+        );
+        ensure_eq!(
+            bomb_line(&out)?,
+            (want, 11),
+            "forks, then EAGAIN, for a request of {request} under 64 processes"
+        );
+    }
+    Ok(())
+}
+
+/// QDEF1: a program the launcher starts has the limits of the job above it and none of its own: under 64 processes a fork bomb makes 63 children, under 300
+/// threads a thread bomb makes 299 beside its main thread (and the 300th is `EAGAIN`), and under 40960 pages (160 MiB) a memory hog is refused above the
+/// 136 MiB that the launcher's job used to allow (and `rt`'s heap cap of 128 MiB before that).
+fn a_launched_program_inherits_its_parents_limits() -> Outcome {
+    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (64, u64::MAX, u64::MAX, u64::MAX))?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 under 64 processes");
+    ensure_eq!(bomb_line(&out)?, (63, 11), "the parent's 64, inherited");
+    let (code, out) =
+        ctest_fork_via_launcher_in(b"threads", 0, (u64::MAX, 300, u64::MAX, u64::MAX))?;
+    ensure_eq!(code, 0, "ctest fork threads exits 0 under 300 threads");
+    let text = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        bomb_line(&out)?,
-        (39, 11),
-        "the request's count, not a constant"
+        text.trim(),
+        "threads 299 errno 11",
+        "299 threads beside the main one, then EAGAIN"
     );
-    let (code, out) = ctest_fork_via_launcher(b"bomb", 0)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 at the default");
-    let (n, e) = bomb_line(&out)?;
-    ensure!(e == 11 || e == 12, "refused with EAGAIN or ENOMEM, not {e}");
-    ensure!((16..255).contains(&n), "the bomb stopped after {n} forks: more than a few, and by the object quota before 256 processes");
-    let (code, out) = ctest_fork_via_launcher(b"bomb", u16::MAX)?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 above the ceiling");
-    // (where the object quota stops it varies by a few forks with when each child's objects are given back)
-    let (n2, e2) = bomb_line(&out)?;
+    // (the hog needs 160 MiB of the machine's commit: the 256 MiB boot leaves a program about 80 MiB, so the case runs where the room allows it, as the 600 MiB case of
+    // `a_programs_heap_grows_to_its_jobs_limit` does)
+    let root = root_job()?;
+    let (_, room) = job_use(root, R::PagesInForce)?;
+    sys::handle_close(root);
+    if room < 40960 + 4096 {
+        println!("a_launched_program_inherits_its_parents_limits: no room for the 160 MiB hog case (room {room} pages)");
+        return Ok(());
+    }
+    let (code, out) = via_launcher(
+        b"bin/hog",
+        vec![b"hog".to_vec()],
+        false,
+        0,
+        (u64::MAX, u64::MAX, 40960, u64::MAX),
+    )?;
+    ensure_eq!(code, 7, "hog ends refused (7)");
+    let text = core::str::from_utf8(&out).map_err(|_| msg_at(line!()))?;
+    let at: u64 = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("hog: refused at ")?
+                .strip_suffix(" MiB")?
+                .parse()
+                .ok()
+        })
+        .ok_or_else(|| msg_at(line!()))?;
     ensure!(
-        e2 == e && (16..255).contains(&n2),
-        "a count above 256 is the default: {n2} forks and errno {e2}, as {n} and {e}"
+        (137..=160).contains(&at),
+        "the hog was refused at {at} MiB: above the old 136 MiB, within the 160 MiB of the parent"
     );
+    Ok(())
+}
+
+/// QDEF1: the record the launcher gives a program's job (`proto::launch::program_limits`) forbids a job below it: a program that held a handle of its job could
+/// not make another (`ACCESS_DENIED`), and its other limits are none. (A launched program holds no job handle, so this is the job itself, made as the launcher makes it.)
+fn a_launched_programs_job_may_not_make_a_job() -> Outcome {
+    let root = root_job()?;
+    let (words, deny) = proto::launch::program_limits(0);
+    let l = rt::sys::JobLimits::new(words).with_deny(deny);
+    let job = ok(
+        rt::sys::job_create_with(root, &l),
+        "a job as the launcher makes it",
+    )?
+    .a1 as u64;
+    let r = rt::sys::job_create_with(job, &rt::sys::JobLimits::new(rt::sys::NO_LIMITS));
+    ensure_eq!(
+        r.status(),
+        Some(S::AccessDenied),
+        "job_create under it is refused"
+    );
+    sys::handle_close(job);
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -50102,7 +51692,7 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         roles: vec![(Role::Stdout, 0)],
         ..Startup::default()
     };
-    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
         .map_err(|e| {
@@ -55355,7 +56945,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     held.0.push(src);
     ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
     ensure_eq!(
-        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
+        st(retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0))),
         Some(S::Ok),
         "pager_supply over N mappers"
     );
@@ -55365,7 +56955,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     )?;
     ensure_eq!(x[0], 3, "the supplied page");
     ok(sys::vmo_write(pv, 0, [4u8].as_ptr(), 1), "dirty the page")?;
-    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
     ensure_eq!(
         (r.status, r.a1),
         (0, 1),
@@ -56015,6 +57605,40 @@ pub fn app_main() -> i32 {
             process_start_argument_checks,
         ),
         ("fetch_the_program_image", fetch_the_program_image),
+        // (the tests that need the most room at once: a 128 MiB stack is 32,768 pages, a LARGE VMO needs its frames in runs. The machine has about 50,000 pages of room at the
+        // start of the suite and 32,600 after the tests before these have left what they leave (kernel objects' slabs, the servers each one started), a few hundred pages
+        // short of a stack of 128 MiB, so they run with the 200 children and the 63 forks below, while the room is there)
+        (
+            "thread_spawn_takes_a_128_mib_stack",
+            thread_spawn_takes_a_128_mib_stack,
+        ),
+        (
+            "a_stack_longer_than_a_slice_is_built_and_freed_in_slices",
+            a_stack_longer_than_a_slice_is_built_and_freed_in_slices,
+        ),
+        (
+            "thread_spawn_takes_windows_in_slices",
+            thread_spawn_takes_windows_in_slices,
+        ),
+        (
+            "fenced_writers_wake_at_the_walks_end_on_four_harts",
+            fenced_writers_wake_at_the_walks_end_on_four_harts,
+        ),
+        (
+            "a_large_vmo_maps_with_no_level_zero_tables",
+            a_large_vmo_maps_with_no_level_zero_tables,
+        ),
+        // (these two hold the most live processes of the suite at once, 200 children of about 205 pages (800 KiB) each and 63 forks of about 580 pages: more than the
+        // 256 MiB machine has room for once the tests before them have left their servers' and the kernel's own growth (about 33,000 pages of room of 50,000 at the
+        // start of the suite). They run while the machine is fresh: at 33,000 pages the first got 170 children and the second 58 forks)
+        (
+            "a_c_program_waits_for_200_children_by_events",
+            a_c_program_waits_for_200_children_by_events,
+        ),
+        (
+            "a_fork_bomb_stops_at_the_allowance",
+            a_fork_bomb_stops_at_the_allowance,
+        ),
         (
             "child_exit_code_and_terminated_signal",
             child_exit_code_and_terminated_signal,
@@ -56653,12 +58277,12 @@ pub fn app_main() -> i32 {
             runtime_startup_heap_and_stdio,
         ),
         (
-            "runtime_heap_stops_at_its_cap",
-            runtime_heap_stops_at_its_cap,
+            "a_programs_heap_grows_to_its_jobs_limit",
+            a_programs_heap_grows_to_its_jobs_limit,
         ),
         (
-            "runtime_heap_stops_at_its_cap_after_giving_memory_back",
-            runtime_heap_stops_at_its_cap_after_giving_memory_back,
+            "runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back",
+            runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back,
         ),
         (
             "an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault",
@@ -56750,6 +58374,22 @@ pub fn app_main() -> i32 {
         (
             "memfsd_quotas_and_connection_limit",
             memfsd_quotas_and_connection_limit,
+        ),
+        (
+            "memfsd_takes_more_than_200_connections_from_one_client",
+            memfsd_takes_more_than_200_connections_from_one_client,
+        ),
+        (
+            "a_server_out_of_memory_refuses_and_lives",
+            a_server_out_of_memory_refuses_and_lives,
+        ),
+        (
+            "ctest_hits_edquot_at_its_accounts_file_bytes",
+            ctest_hits_edquot_at_its_accounts_file_bytes,
+        ),
+        (
+            "devd_queues_random_reads_past_the_backend_and_skips_the_gone",
+            devd_queues_random_reads_past_the_backend_and_skips_the_gone,
         ),
         (
             "memfsd_refuses_endpoints_it_cannot_serve_and_orphans",
@@ -56869,8 +58509,20 @@ pub fn app_main() -> i32 {
             a_program_lowered_to_one_process_gets_eagain_from_fork,
         ),
         (
-            "a_fork_bomb_stops_at_the_allowance",
-            a_fork_bomb_stops_at_the_allowance,
+            "a_c_programs_mmap_rounds_leak_no_objects",
+            a_c_programs_mmap_rounds_leak_no_objects,
+        ),
+        (
+            "a_c_programs_mmap_is_enomem_at_its_jobs_limit",
+            a_c_programs_mmap_is_enomem_at_its_jobs_limit,
+        ),
+        (
+            "a_launched_programs_job_may_not_make_a_job",
+            a_launched_programs_job_may_not_make_a_job,
+        ),
+        (
+            "a_launched_program_inherits_its_parents_limits",
+            a_launched_program_inherits_its_parents_limits,
         ),
         (
             "job_limits_stop_a_process_bomb_and_usage_comes_back",
@@ -56937,10 +58589,6 @@ pub fn app_main() -> i32 {
             a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
         ),
         (
-            "fenced_writers_wake_at_the_walks_end_on_four_harts",
-            fenced_writers_wake_at_the_walks_end_on_four_harts,
-        ),
-        (
             "killed_fence_sleeper_leaves_the_family_list",
             killed_fence_sleeper_leaves_the_family_list,
         ),
@@ -56993,6 +58641,14 @@ pub fn app_main() -> i32 {
             job_kill_takes_windows_in_slices,
         ),
         (
+            "job_set_sched_takes_windows_in_slices",
+            job_set_sched_takes_windows_in_slices,
+        ),
+        (
+            "job_set_sched_caps_the_subtree_and_no_other_thread",
+            job_set_sched_caps_the_subtree_and_no_other_thread,
+        ),
+        (
             "a_decommit_under_way_refuses_the_calls_that_would_race_it",
             a_decommit_under_way_refuses_the_calls_that_would_race_it,
         ),
@@ -57012,18 +58668,6 @@ pub fn app_main() -> i32 {
         (
             "a_program_with_a_64_mib_data_segment_runs",
             a_program_with_a_64_mib_data_segment_runs,
-        ),
-        (
-            "thread_spawn_takes_a_128_mib_stack",
-            thread_spawn_takes_a_128_mib_stack,
-        ),
-        (
-            "a_stack_longer_than_a_slice_is_built_and_freed_in_slices",
-            a_stack_longer_than_a_slice_is_built_and_freed_in_slices,
-        ),
-        (
-            "thread_spawn_takes_windows_in_slices",
-            thread_spawn_takes_windows_in_slices,
         ),
         ("prot_none_is_a_guard_page", prot_none_is_a_guard_page),
         ("map_fixed_replace_is_atomic", map_fixed_replace_is_atomic),
@@ -57057,8 +58701,20 @@ pub fn app_main() -> i32 {
             fork_in_a_threaded_process_is_refused,
         ),
         (
-            "a_c_program_waits_for_200_children_by_events",
-            a_c_program_waits_for_200_children_by_events,
+            "a_c_program_passes_linux_sized_arguments",
+            a_c_program_passes_linux_sized_arguments,
+        ),
+        (
+            "a_strings_vmo_is_legal_tender_whatever_backs_it",
+            a_strings_vmo_is_legal_tender_whatever_backs_it,
+        ),
+        (
+            "a_stalled_strings_pager_ends_with_its_client",
+            a_stalled_strings_pager_ends_with_its_client,
+        ),
+        (
+            "a_cancelled_request_thread_is_gone_and_its_memory_returned",
+            a_cancelled_request_thread_is_gone_and_its_memory_returned,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",
@@ -57096,6 +58752,10 @@ pub fn app_main() -> i32 {
         (
             "committed_memory_beyond_ram_survives_on_swap",
             committed_memory_beyond_ram_survives_on_swap,
+        ),
+        (
+            "a_swapped_out_strings_vmo_is_taken",
+            a_swapped_out_strings_vmo_is_taken,
         ),
         (
             "swapd_death_fails_only_the_pages_on_swap",
@@ -57138,12 +58798,16 @@ pub fn app_main() -> i32 {
             proc_meminfo_shows_commit_cache_and_swap,
         ),
         (
-            "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
-            a_two_gib_sparse_vmo_is_mapped_touched_and_given_back,
+            "procd_lists_more_than_256_programs",
+            procd_lists_more_than_256_programs,
         ),
         (
-            "a_large_vmo_maps_with_no_level_zero_tables",
-            a_large_vmo_maps_with_no_level_zero_tables,
+            "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
+            a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c,
+        ),
+        (
+            "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
+            a_two_gib_sparse_vmo_is_mapped_touched_and_given_back,
         ),
         (
             "a_large_vmo_refuses_children_and_partial_protect",
@@ -57558,8 +59222,8 @@ pub fn app_main() -> i32 {
             stream_proto::a_bad_stream_handle_is_refused,
         ),
         (
-            "stream_budgets_with_the_launcher_defaults",
-            stream_proto::stream_budgets_with_the_launcher_defaults,
+            "stream_budgets_with_256_objects_and_192_kib",
+            stream_proto::stream_budgets_with_256_objects_and_192_kib,
         ),
         (
             "random_service_gives_seeded_distinct_bytes",
@@ -57598,6 +59262,10 @@ pub fn app_main() -> i32 {
         (
             "net_stream_quotas_and_bad_handles",
             net_tests::net_stream_quotas_and_bad_handles,
+        ),
+        (
+            "net_stream_buffers_grow_and_come_back",
+            net_tests::net_stream_buffers_grow_and_come_back,
         ),
         (
             "net_tcp_echo_for_the_host",
@@ -57639,6 +59307,14 @@ pub fn app_main() -> i32 {
         ),
         ("net_request_ids", net_tests::net_request_ids),
         ("net_stream_cookies", net_tests::net_stream_cookies),
+        (
+            "net_listener_is_told_when_room_returns",
+            net_tests::net_listener_is_told_when_room_returns,
+        ),
+        (
+            "net_queued_notices_never_crowd_out_an_answer",
+            net_tests::net_queued_notices_never_crowd_out_an_answer,
+        ),
         (
             "net_static_config_and_ping_the_gateway",
             net_tests::net_static_config_and_ping_the_gateway,
@@ -57916,11 +59592,12 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them)
-    const SWAP_HEAVY: [&str; 4] = [
+    const SWAP_HEAVY: [&str; 5] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
         "passes_take_no_global_lock",
+        "a_swapped_out_strings_vmo_is_taken",
     ];
     // The five heavy lifecycle tests run with the swap half (`kpart=swap`), not the other, and in shard `b`, not `a` (TESTING.md, Budgets). The list is in
     // `scripts/os_boot_test.py` too.

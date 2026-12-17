@@ -7,6 +7,9 @@
  * "Inside a read" is shown by a handshake, not by time: on the OS the library calls a probe from inside `read`, while it holds
  * whatever a read holds, and the probe waits there for the other thread to finish its operations. The host has no probe: the
  * handshake is made after the first read returns. */
+#ifdef __APPLE__
+#define _DARWIN_UNLIMITED_SELECT 1 /* (a macOS host's select refuses n over FD_SETSIZE otherwise) */
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -558,13 +561,16 @@ static void selects(void) {
     if (high == 255) FD_SET(high, &r);
     check(high == 255 && select(256, &r, NULL, NULL, &now) == 1 && FD_ISSET(255, &r), "select sees the highest descriptor a set can name");
     FD_ZERO(&r);
-    errno = 0;
-#ifdef STANDALONE
-    int refused = 1; /* (hosts differ: the OS refuses, since its sets hold no descriptor past FD_SETSIZE) */
-#else
-    int refused = select(FD_SETSIZE + 1, &r, NULL, NULL, &now) == -1 && errno == EINVAL;
-#endif
-    check(refused, "and refuses more than a set can name");
+    /* (a set of FD_SETSIZE descriptors with n past it is read as the words n reaches: accepted up to the soft limit, OD393) */
+    unsigned long wide[FD_SETSIZE / 64 + 1] = {0};
+    struct rlimit saved, raised;
+    int raise_ok = getrlimit(RLIMIT_NOFILE, &saved) == 0;
+    raised = saved;
+    raised.rlim_cur = 2048;
+    raise_ok = raise_ok && setrlimit(RLIMIT_NOFILE, &raised) == 0;
+    int ready = raise_ok ? select(FD_SETSIZE + 1, (fd_set *)wide, NULL, NULL, &now) : -1;
+    if (raise_ok) setrlimit(RLIMIT_NOFILE, &saved);
+    check(ready == 0, "and accepts more than a set holds, up to the soft limit");
     close(a);
     close(high);
 }

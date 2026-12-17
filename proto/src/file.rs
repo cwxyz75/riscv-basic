@@ -283,6 +283,9 @@ pub mod status {
     pub const NO_SPACE: i32 = -117;
     /// The program to start was built for another ABI than the running kernel's, or carries no ABI note (AC1b, P10; the launcher): the library says `ENOEXEC`.
     pub const ABI_MISMATCH: i32 = -118;
+    /// The arguments of a program to start are over Linux's `ARG_MAX` (2 MiB, counted as `execve` counts: `proto::startup::arg_size`) or a string is
+    /// 131,072 bytes (`MAX_ARG_STRLEN`, with its NUL) or more (LLIM3, OD408; the shell): the library says `E2BIG`.
+    pub const ARG_TOO_BIG: i32 = -119;
 }
 
 /// A request, borrowing its payload.
@@ -379,6 +382,23 @@ pub struct Reply<'a> {
 }
 
 impl Reply<'_> {
+    /// [`Reply::encode`] that reports a refused allocation as `None` instead of aborting (a server builds a reply that may be large
+    /// where it is built: QDEF2, D20). `Some(Err(..))` is the frame error, as for `encode`.
+    pub fn try_encode(&self) -> Option<Result<Vec<u8>, FrameError>> {
+        if self.payload.len() > MAX_IO {
+            return Some(Err(FrameError::TooBig));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(REPLY_HEADER + self.payload.len())
+            .ok()?;
+        out.extend_from_slice(&self.txid.to_le_bytes());
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&self.a.to_le_bytes());
+        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(self.payload);
+        Some(Ok(out))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
         if self.payload.len() > MAX_IO {
             return Err(FrameError::TooBig);
@@ -540,6 +560,41 @@ pub fn encode_entries(entries: &[DirEntry], max: usize) -> (Vec<u8>, usize) {
     (out, n)
 }
 
+/// Append one directory entry to `out` (the framing of [`encode_entries`]) unless it would take `out` past `max` bytes, reserving what it
+/// needs with `reserve` and never aborting: `None` if the reservation is refused, `Some(false)` if the entry does not fit under `max`
+/// (nothing is appended), `Some(true)` if it was appended. A server builds a page of a listing this way, one entry at a time, with no
+/// vector of entries.
+pub fn push_entry(
+    out: &mut Vec<u8>,
+    max: usize,
+    is_dir: bool,
+    is_link: bool,
+    name: &[u8],
+    reserve: crate::Reserve<'_>,
+) -> Option<bool> {
+    let need = 3 + name.len();
+    if out.len() + need > max {
+        return Some(false);
+    }
+    if out.capacity() - out.len() < need {
+        // (grown by what is there, so a page of many entries is a few reservations)
+        let more = need.max(out.len()).max(256);
+        if !reserve(out, more) && !reserve(out, need) {
+            return None;
+        }
+    }
+    out.push(if is_dir {
+        2
+    } else if is_link {
+        3
+    } else {
+        1
+    });
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(name);
+    Some(true)
+}
+
 pub fn decode_entries(b: &[u8]) -> Result<Vec<DirEntry>, FrameError> {
     let mut at = 0;
     let mut out = Vec::new();
@@ -591,12 +646,17 @@ pub const STAT_PAYLOAD: usize = 21;
 
 impl StatInfo {
     pub fn encode_payload(&self) -> Vec<u8> {
-        let mut p = Vec::with_capacity(STAT_PAYLOAD);
-        p.push(self.kind);
-        p.extend_from_slice(&self.mtime.to_le_bytes());
-        p.extend_from_slice(&self.mode.to_le_bytes());
-        p.extend_from_slice(&self.uid.to_le_bytes());
-        p.extend_from_slice(&self.gid.to_le_bytes());
+        self.to_bytes().to_vec()
+    }
+
+    /// The same bytes as [`StatInfo::encode_payload`], with no allocation (a server builds its reply from them without an abort).
+    pub fn to_bytes(&self) -> [u8; STAT_PAYLOAD] {
+        let mut p = [0u8; STAT_PAYLOAD];
+        p[0] = self.kind;
+        p[1..9].copy_from_slice(&self.mtime.to_le_bytes());
+        p[9..13].copy_from_slice(&self.mode.to_le_bytes());
+        p[13..17].copy_from_slice(&self.uid.to_le_bytes());
+        p[17..21].copy_from_slice(&self.gid.to_le_bytes());
         p
     }
 

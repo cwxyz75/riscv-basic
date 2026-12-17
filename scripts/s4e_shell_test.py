@@ -24,6 +24,10 @@ def fail(session, msg):
     print(f"s4e shell test FAILED: {msg}")
     print(f"last lines: {[l[:80] for l in session.seen[-8:]]}")
     print(f"partial line: {getattr(session, 'partial', None)!r}")
+    # what the machine said after the failing step (a service that died, a fault): without it a failure cannot be attributed
+    time.sleep(4)
+    while not session.lines.empty():
+        print("after:", session.lines.get()[:200])
     session.p.kill()
     sys.exit(1)
 
@@ -111,6 +115,7 @@ def main():
     # admits no virtio-mmio device, and `devmgr` serves disks only on PCI since IOMMU10)
     Session.EXTRA_ARGS = ["-drive", f"file={img},if=none,format=raw,id=pd0",
                           "-device", "virtio-blk-pci,iommu_platform=on,disable-legacy=on,addr=0x5,drive=pd0,num-queues=1"]
+    Session.RAM = "512M"  # (a hundred live `busybox sleep` programs are about 150 MiB, QDEF1; the 256 MiB machine holds 95)
     s = Session(sys.argv[1])
     s.skip_to(BANNER, "the banner")
     step = s.step
@@ -311,9 +316,8 @@ def main():
                       b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "probe: nothing outside the working directory")
 
-    # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
-    # account of 16 connections, so after cloning one entry until refused the other gets nothing; a program's child is charged to the
-    # program's account, so what it can take is what is left of the parent's
+    # accounts (T293, OD191, QDEF2): each program's connections to the memory filesystem (its working directory and its /tmp) are in one
+    # account that has no count of its own, so both entries get all fifty the probe asks for, and so does the program's child
     def line_with(send, echo, what):
         s.prompt()
         s.p.stdin.write(send)
@@ -324,8 +328,8 @@ def main():
 
     line_with(b"probe accounts once\n", b"$ probe accounts once", "probe accounts once")
     m = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("probe accounts once"))
-    if not m or not 5 <= int(m.group(1)) <= 15 or int(m.group(2)) != 0:
-        fail(s, f"one account for a program's connections to a server: got {m and m.group(0)!r}, want clones 5..15 tmp 0")
+    if not m or int(m.group(1)) != 50 or int(m.group(2)) != 50:
+        fail(s, f"a program has no connection limit of its own (QDEF2): got {m and m.group(0)!r}, want clones 50 tmp 50")
     # a spawn request whose reply was lost is sent again with the same id (T296, OD189): the shell answers with the first reply and
     # starts nothing, so the child's line is printed once and the retry draws the same reply and no other
     line_with(b"probe retry\n", b"$ probe retry", "probe retry")
@@ -340,57 +344,11 @@ def main():
     line_with(b"probe accounts child\n", b"$ probe accounts child", "probe accounts child")
     child = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child's line"))
     parent = re.fullmatch(rb"parent clones (\d+) tmp (\d+) child status 0", s.next_line("the parent's line"))
-    if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
-        fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
+    if not child or not parent or int(child.group(1)) != 50 or int(child.group(2)) != 50 or int(parent.group(1)) != 50 or int(parent.group(2)) != 50:
+        fail(s, f"neither a program nor its child has a connection limit of its own (QDEF2): got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
-    # limits (S4.5): a program's job allows 256 processes, it runs at most 31 threads, and
-    # has a bounded amount of memory, whatever it tries
-    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: 0", b"bomb: more processes: refused with -15", b"bomb: threads: 31 then -15"],
-         "a program may make processes (its job allows 256, OD247), a bomb of them is refused, and so is a thread bomb")
-    # (the memory the machine has just before the hog: CI's machine gave the hog 26 MiB where this one gives 120 or more)
-    s.prompt()
-    s.p.stdin.write(b"free\n")
-    s.p.stdin.flush()
-    free_lines = [s.next_line("free") for _ in range(5)]
-    print("memory before the hog:", free_lines[1:], flush=True)
-    counts = []
-    for attempt in (1, 2):
-        step(b"hog\n", [b"$ hog"], f"a memory hog, run {attempt}")
-        mib = 0
-        while True:
-            line = s.next_line("the hog's output")
-            if line == f"hog: refused at {mib} MiB".encode():
-                break
-            mib += 1
-            if line != f"hog: {mib} MiB".encode():
-                fail(s, f"hog output: expected 'hog: {mib} MiB', got {line!r}")
-        line = s.next_line("the hog's exit")
-        if line != b"[exit 7]":
-            fail(s, f"the hog ended with {line!r}, wanted [exit 7]")
-        counts.append(mib)
-    # the heap stops at 128 MiB (some of it is the program's own); the 136 MiB job never has to refuse
-    if not 120 <= counts[0] <= 128:
-        fail(s, f"the hog got {counts[0]} MiB of a 128 MiB heap (memory before it: {free_lines[1:]})")
-    if counts[0] != counts[1]:
-        fail(s, f"the second hog got {counts[1]} MiB, the first {counts[0]}: memory was not given back")
-    step(b"echo survived\n", [b"$ echo survived", b"survived"], "the shell after the hog")
-
-    # quotas on kernel objects and queued data (S4.5c): the hog is stopped by its own job, twice
-    # with identical results, and the pipes of the shell keep working around it
-    results = []
-    for attempt in (1, 2):
-        step(b"ipchog\n", [b"$ ipchog", b"ipchog: queued 192 KiB"], f"an ipc and object hog, run {attempt}")
-        line = s.next_line("the hog's event count")
-        m = re.fullmatch(rb"ipchog: made (\d+) events", line)
-        if not m:
-            fail(s, f"ipchog: expected the event count, got {line!r}")
-        results.append(int(m.group(1)))
-        step(b"echo through | cat | cat\n", [b"$ echo through | cat | cat", b"through"],
-             "pipes work right after the hog")
-    if not 180 <= results[0] <= 250:
-        fail(s, f"the hog made {results[0]} events of a 256-object job")
-    if results[0] != results[1]:
-        fail(s, f"second run {results[1]} events, first {results[0]}: objects were not given back")
+    # (the limits of a program's job, S4.5: a bomb of processes and threads, a hog of memory and one of queued data, moved to `uv5_sessions_test.py`: a
+    # program has no limit of its own now, and the session's quota is what stops them, OD406)
 
     # Ctrl-C
     step(b"spin\n", [b"$ spin", b"spinning"], "a running job")
@@ -435,7 +393,7 @@ def main():
     s.wait_for_prompt = True
     step(b"echo after kilo\n", [b"$ echo after kilo", b"after kilo"], "the terminal is cooked again after the editor")
     # the POSIX additions of the libc gap survey (LIBC-GAPS.md): the *at family, error, execlp, strings.h, creat, ...
-    step(b"ctest posix2\n", [b"$ ctest posix2", b"ok: open a directory descriptor", b"ok: openat makes a file below the descriptor", b"ok: fstatat sees it", b"ok: fstatat with AT_FDCWD and an absolute path", b"ok: fstatat of a missing name is ENOENT", b"ok: faccessat", b"ok: fchmodat", b"ok: mkdirat", b"ok: renameat", b"ok: linkat is refused", b"ok: mkfifoat is not supported", b"ok: unlinkat removes a file", b"ok: unlinkat with AT_REMOVEDIR removes a directory", b"ok: and a missing name fails", b"ok: a bad descriptor is EBADF", b"ok: bcmp", b"ok: bcopy overlaps like memmove", b"ok: index and rindex", b"ok: creat", b"ok: creat truncates", b"ok: ftello", b"ok: mkostemp", b"ok: strxfrm in the C locale is a copy", b"ok: getopt_long returns short and long options in order", b"ok: and the operands are moved behind them (`--` ends the options)", b"ok: an abbreviated long option and its index", b"ok: an unknown long option is '?'", b"ok: mbrtowc decodes a two-byte character", b"ok: mbrtowc refuses bytes that are not UTF-8 with EILSEQ", b"ok: a character split across two calls (-2, then the rest)", b"ok: wcrtomb encodes three bytes", b"ok: and refuses a surrogate", b"ok: mbstowcs and wcslen", b"ok: wcwidth: wide, narrow, combining", b"ok: the wide classes and case", b"ok: wctype and iswctype", b"ok: fscanf reads three fields", b"ok: the rest of the stream is where the format stopped", b"ok: repeated fscanf calls continue where the last one ended", b"ok: a field that is not a number fails with no conversions", b"ok: sigwait returns a blocked pending signal", b"ctest: cannot open file: No such file or directory", b"ctest:f.c:7: bad 3", b"ok: error counts its messages (the text is on standard error)", b"from execlp", b"ok: execlp runs a program found by name", b"from-script arg", b"ok: a script with a #! line runs", b"spawned-sh", b"ok: posix_spawn of /bin/sh runs the compat shell", b"ok: a missing script is ENOENT", b"ok: a file with no #! line is ENOEXEC", b"ok: the rest of POSIX's errno names have Linux's numbers and messages", b"ok: strerror texts", b"ok: MB_CUR_MAX, LC_MESSAGES, AT_EACCESS, FNM_FILE_NAME and FNM_LEADING_DIR", b"ok: the remaining termios names", b"ok: thrd_create", b"ok: thrd_join returns the result", b"ok: a mutex, a condition variable, thread-specific data and call_once", b"ok: semaphore counts", b"ok: sem_timedwait times out", b"ok: and succeeds after a post", b"ok: a named semaphore is made, waited, closed and removed", b"ok: mtx_trylock", b"ok: mmap anywhere gives page-aligned memory", b"ok: and it is zeroed", b"ok: mprotect to read-only keeps the contents", b"ok: writable with executable is ENOTSUP", b"ok: and back to read-write", b"ok: munmap of the middle pages", b"ok: leaves the rest as it was", b"ok: unmapping a hole is not an error", b"ok: a protect over the hole is ENOMEM", b"ok: the rest goes", b"ok: MAP_FIXED maps where it is told", b"ok: and replaces what was there", b"ok: a refused MAP_FIXED leaves the old mapping alone", b"ok: a mapping of a descriptor that is not open is EBADF", b"ok: PROT_NONE maps a guard range", b"ok: mprotect gives part of it access: zeroed and writable", b"ok: taking access away and giving it back keeps the contents", b"ok: the guard range goes", b"ok: a touch of a guard page is SIGSEGV", b"ok: a touch of a written page protected to none is SIGSEGV", b"ok: a MAP_FIXED over 65 mappings is made in parts, all of it new", b"ok: a zero length is EINVAL", b"ok: a mapping refused at the job's limit is ENOMEM", b"ok: and the job has its room back once they are unmapped", b"ok: a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT", b"ok: the files go", b"ok: and the bytes are the account's again", b"posix2: 0 failures"], "the POSIX additions")
+    step(b"ctest posix2\n", [b"$ ctest posix2", b"ok: open a directory descriptor", b"ok: openat makes a file below the descriptor", b"ok: fstatat sees it", b"ok: fstatat with AT_FDCWD and an absolute path", b"ok: fstatat of a missing name is ENOENT", b"ok: faccessat", b"ok: fchmodat", b"ok: mkdirat", b"ok: renameat", b"ok: linkat is refused", b"ok: mkfifoat is not supported", b"ok: unlinkat removes a file", b"ok: unlinkat with AT_REMOVEDIR removes a directory", b"ok: and a missing name fails", b"ok: a bad descriptor is EBADF", b"ok: bcmp", b"ok: bcopy overlaps like memmove", b"ok: index and rindex", b"ok: creat", b"ok: creat truncates", b"ok: ftello", b"ok: mkostemp", b"ok: strxfrm in the C locale is a copy", b"ok: getopt_long returns short and long options in order", b"ok: and the operands are moved behind them (`--` ends the options)", b"ok: an abbreviated long option and its index", b"ok: an unknown long option is '?'", b"ok: mbrtowc decodes a two-byte character", b"ok: mbrtowc refuses bytes that are not UTF-8 with EILSEQ", b"ok: a character split across two calls (-2, then the rest)", b"ok: wcrtomb encodes three bytes", b"ok: and refuses a surrogate", b"ok: mbstowcs and wcslen", b"ok: wcwidth: wide, narrow, combining", b"ok: the wide classes and case", b"ok: wctype and iswctype", b"ok: fscanf reads three fields", b"ok: the rest of the stream is where the format stopped", b"ok: repeated fscanf calls continue where the last one ended", b"ok: a field that is not a number fails with no conversions", b"ok: sigwait returns a blocked pending signal", b"ctest: cannot open file: No such file or directory", b"ctest:f.c:7: bad 3", b"ok: error counts its messages (the text is on standard error)", b"from execlp", b"ok: execlp runs a program found by name", b"from-script arg", b"ok: a script with a #! line runs", b"spawned-sh", b"ok: posix_spawn of /bin/sh runs the compat shell", b"ok: a missing script is ENOENT", b"ok: a file with no #! line is ENOEXEC", b"ok: the rest of POSIX's errno names have Linux's numbers and messages", b"ok: strerror texts", b"ok: MB_CUR_MAX, LC_MESSAGES, AT_EACCESS, FNM_FILE_NAME and FNM_LEADING_DIR", b"ok: the remaining termios names", b"ok: thrd_create", b"ok: thrd_join returns the result", b"ok: a mutex, a condition variable, thread-specific data and call_once", b"ok: semaphore counts", b"ok: sem_timedwait times out", b"ok: and succeeds after a post", b"ok: a named semaphore is made, waited, closed and removed", b"ok: mtx_trylock", b"ok: mmap anywhere gives page-aligned memory", b"ok: and it is zeroed", b"ok: mprotect to read-only keeps the contents", b"ok: writable with executable is ENOTSUP", b"ok: and back to read-write", b"ok: munmap of the middle pages", b"ok: leaves the rest as it was", b"ok: unmapping a hole is not an error", b"ok: a protect over the hole is ENOMEM", b"ok: the rest goes", b"ok: MAP_FIXED maps where it is told", b"ok: and replaces what was there", b"ok: a refused MAP_FIXED leaves the old mapping alone", b"ok: a mapping of a descriptor that is not open is EBADF", b"ok: PROT_NONE maps a guard range", b"ok: mprotect gives part of it access: zeroed and writable", b"ok: taking access away and giving it back keeps the contents", b"ok: the guard range goes", b"ok: a touch of a guard page is SIGSEGV", b"ok: a touch of a written page protected to none is SIGSEGV", b"ok: a MAP_FIXED over 65 mappings is made in parts, all of it new", b"ok: a zero length is EINVAL", b"posix2: 0 failures"], "the POSIX additions")
     # SQLite, unmodified: the same SQL through ours and the host's sqlite3 (the oracle); then a database file that two processes use
     # (a journal, fsync, truncate, rename on the memory file system) and one on the disk volume (the file system under test)
     import subprocess as sp
@@ -579,6 +537,20 @@ def main():
         rest.append(line)
     if rest != [b"hello", b"world!", b"d/", b"d/a.txt", b"d/b.txt"]:
         fail(s, f"tar: extract and the pipe through gzip: {rest}")
+    # a spawn request whose strings are in a VMO of the program's own pager (T377: a VMO is legal tender): the shell asks the pager, waits for it
+    # in a thread of its own, serves another program's request meanwhile, and starts the program when the pager has supplied its pages
+    step(b"hello shellpager\n", [b"$ hello shellpager", b"stalled: the shell asked this program's pager for a page",
+                                  b"served meanwhile: another program's request, while this one waited for the pager",
+                                  b"released: status 0, the child was given every argument"],
+         "a spawn request that waits for its program's pager does not hold up another program's")
+    # a program that leaves while the shell waits for its pager: the shell cancels the thread that waits (the session allows 64 threads in all, so a thread
+    # left behind by each of 70 such programs would end the shell's ability to start anything; the programs' pagers go with them, so this holds for a thread
+    # that ends with its pager as well: the cancel itself is tested exactly for the thread, in the suite)
+    step(b"hello shellpager gone\n", [b"$ hello shellpager gone", b"left: the request was dropped while the shell waited for the pager"],
+         "a program that leaves its request while the shell waits for its pager")
+    for _ in range(70):
+        step(b"hello shellpager gone\n", [b"$ hello shellpager gone", b"left: the request was dropped while the shell waited for the pager"],
+             "and again: no thread is left behind")
     # Ctrl-C is the signal SIGINT for a program that handles it (the shell keeps it off the console server's kill list)
     step(b"ctest signals int-handler\n", [b"$ ctest signals int-handler", b"ready"], "a program that handles SIGINT")
     s.wait_for_prompt = False
@@ -736,6 +708,25 @@ def main():
             out.append(got)
         return out
 
+    # a pipeline has no count of stages (it was refused above 16: "too many commands in pipeline"), and a canonical line may be 4095 bytes
+    # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left
+    # (the first stage reads nothing from the terminal: a Ctrl-C that comes while the stages are still being started, as it does on a slow machine, is then left
+    # on the terminal for the shell to find when the job is registered (T31), and is not read by a stage that is already running as input. The stages after it read
+    # a pipe. So the Ctrl-C is typed at once, with no wait for the stages: whichever of the two things it meets, the job's registration or the shell's look at the
+    # terminal after it, it ends all twenty)
+    twenty = b" | ".join([b"busybox sleep 100000"] + [b"busybox cat"] * 19)
+    step(twenty + b"\n", [b"$ " + twenty], "a 20-stage pipeline")
+    s.wait_for_prompt = False
+    step(b"\x03", [b"^C"] + [b"[exit -130]"] * 20, "Ctrl-C ends every one of the twenty stages")
+    s.wait_for_prompt = True
+    step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "none of the twenty is left")
+    # a 1000-byte line typed to a program in canonical mode comes back whole
+    step(b"cat\n", [b"$ cat"], "cat reads the terminal")
+    s.wait_for_prompt = False
+    line = b"x" * 1000
+    step(line + b"\n", [line, line], "a 1000-byte line is echoed and read by cat whole")
+    step(b"\x03", [b"^C", b"[exit -130]"], "Ctrl-C ends cat")
+    s.wait_for_prompt = True
     step(b"busybox --list | busybox grep -x xargs\n", [b"$ busybox --list | busybox grep -x xargs", b"xargs"], "busybox --list names the applets")
     step_re(b"busybox --list | busybox wc -l\n", [b"$ busybox --list | busybox wc -l", re.compile(rb"8[0-9]|9[0-9]|1[0-9][0-9]")], "... the configured applets (the count follows scripts/busybox_configure.sh)")
     # programs that start programs (UV8, OD118): the shell is the broker, each program holds only what its starter held
@@ -826,11 +817,99 @@ def main():
     step(b"busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'\n", [b"$ busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'", b"a", b"b"], "hush: a started program inherits a redirected file")
     # (globbing reads the working directory: the fixtures are hello.txt, lines.txt and sub/inner.txt)
     step(b"busybox hush -c 'echo *.txt; echo sub/*; echo nomatch*'\n", [b"$ busybox hush -c 'echo *.txt; echo sub/*; echo nomatch*'", b"hello.txt lines.txt", b"sub/inner.txt", b"nomatch*"], "hush: globs match what is there and stay as written when nothing is")
-    # the chain has a depth limit: the fifth program down holds no spawn grant
-    step(b"busybox env busybox env busybox env busybox env busybox env busybox echo deep\n",
-         [b"$ busybox env busybox env busybox env busybox env busybox env busybox echo deep", b"env: can't execute 'busybox': Function not implemented", b"[exit 126]"],
-         "programs may start programs only four deep")
-    step(b"busybox env busybox env busybox env busybox env busybox echo four\n", [b"$ busybox env busybox env busybox env busybox env busybox echo four", b"four"], "four deep works")
+    # no depth limit of the shell's own (QDEF1): a chain of eight programs, each started by the one before, runs (what bounds it is the file servers'
+    # accounts, sixteen deep, OD414)
+    step(b"busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox echo eight\n",
+         [b"$ busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox echo eight", b"eight"],
+         "programs may start programs eight deep")
+    # many live descendants of one program do not slow the shell: the shell watches each object once and is told which has news (a poll of every
+    # descendant on every wakeup was quadratic for `xargs -P` or `make -j`). `ctest spawnmany` starts up to a hundred `busybox sleep 3600` and waits for them.
+    def ps_rows():
+        s.prompt()
+        s.p.stdin.write(b"ps\n")
+        s.p.stdin.flush()
+        rows, header, deadline = [], False, time.time() + base.TIMEOUT
+        while time.time() < deadline:
+            if not s.lines.empty():
+                l = s.next_line("ps")
+                if l.startswith(b"PID"):
+                    header = True
+                elif header:
+                    rows.append(l)
+            elif header and s.partial == b"$ ":
+                return rows
+            else:
+                time.sleep(0.002)
+        fail(s, "ps did not finish")
+
+    def meminfo():
+        s.prompt()
+        s.p.stdin.write(b"cat /proc/meminfo\n")
+        s.p.stdin.flush()
+        kv, header, deadline = {}, False, time.time() + base.TIMEOUT
+        while time.time() < deadline:
+            if not s.lines.empty():
+                l = s.next_line("meminfo")
+                m = re.fullmatch(rb"(\w+): +(\d+) kB", l)
+                if m:
+                    kv[m.group(1).decode()] = int(m.group(2))
+                header = header or l.startswith(b"MemTotal")
+            elif header and s.partial == b"$ ":
+                return kv
+            else:
+                time.sleep(0.002)
+        fail(s, "cat /proc/meminfo did not finish")
+
+    free_before = meminfo()
+    # (it asks for a hundred, and all of them start: a program's account on each file server has no limit of its own (QDEF2, OD409), so the connections of
+    # its children are not what stops it.)
+    step(b'many = spawn { "out": "discard" } ctest spawnmany 100 3600\n', [b'$ many = spawn { "out": "discard" } ctest spawnmany 100 3600'], "a program with many live descendants")
+    # (the children sleep for an hour and live until the program is ended below: they used to sleep 30 s, and on a runner that starts 4 programs a second the first ones
+    # were gone before the hundredth began, so that "steady" was reached at 5. The wait is for progress: it fails when no more have started for the harness's usual
+    # time without one, not at a time counted from the start)
+    deadline = time.time() + base.TIMEOUT
+    live, same = 0, 0
+    while same < 3:
+        n = len([r for r in ps_rows() if r.endswith(b"busybox sleep 3600")])
+        same = same + 1 if n == live and n >= 100 else 0
+        if n > live:
+            deadline = time.time() + base.TIMEOUT
+        live = n
+        if time.time() > deadline:
+            fail(s, f"the descendants did not start: {live} live `busybox sleep 3600` (want 100, steady)")
+        time.sleep(0.2)
+    print(f"spawnmany: {live} live descendants of one program", flush=True)
+    # (what a live `busybox sleep` costs the machine, all in: its own copy of the image's pages, its stack and first heap chunk, and what the shell, the file servers and the kernel keep for it; QDEF1 follow-up)
+    free_after = meminfo()
+    if "MemFree" not in free_before or "MemFree" not in free_after:
+        fail(s, "cat /proc/meminfo gave no MemFree")
+    spent = free_before["MemFree"] - free_after["MemFree"]
+    print(f"spawnmany: MemFree {free_before['MemFree']} kB before, {free_after['MemFree']} kB after: {spent / max(live, 1):.0f} kB per live descendant "
+          f"(Committed_AS {free_before.get('Committed_AS')} -> {free_after.get('Committed_AS')} kB)", flush=True)
+    slowest = 0.0
+    for _ in range(10):
+        s.prompt()
+        t0 = time.time()
+        step(b"busybox true\n", [b"$ busybox true"], "a program started beside the hundred")
+        s.prompt()
+        slowest = max(slowest, time.time() - t0)
+    print(f"{live} live descendants: slowest start of a program {slowest:.2f} s", flush=True)
+    # (a second on a machine that starts programs at the rate of a laptop; on a slower one, five times what one start took in the spawn-rate step above)
+    bound = max(1.0, 5 * secs / 100)
+    if slowest >= bound:
+        fail(s, f"with {live} live descendants the slowest `busybox true` took {slowest:.2f} s (bound {bound:.2f} s)")
+    step(b"kill $many\n", [b"$ kill $many"], "end the program that started them")
+    # (the chain ends with its root: the wait is for progress, as above, and fails when the number left has not fallen for the harness's usual time)
+    left, deadline = live, time.time() + base.TIMEOUT
+    while True:
+        n = len([r for r in ps_rows() if r.endswith(b"busybox sleep 3600")])
+        if n == 0:
+            break
+        if n < left:
+            left, deadline = n, time.time() + base.TIMEOUT
+        if time.time() > deadline:
+            fail(s, f"what the program started is still running ({n} left) with none ended for {base.TIMEOUT:.0f} s after its end (the chain ends with its root)")
+    step(b"set r = wait $many\n", [b"$ set r = wait $many"], "wait for it")
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
     step(b"ctest signals\n", [b"$ ctest signals"] + expected, "signals: the C library's subset, interrupted waits, signals between programs")
@@ -870,6 +949,9 @@ def main():
     # the descriptor table under threads (LSC2): a thread inside a read blocks nothing of another's, descriptors share a description, the table grows; the host's transcript
     ft = [l.encode() for l in posix_tests.fdthreads_c_expected()]
     step(b"ctest fdthreads\n", [b"$ ctest fdthreads"] + ft, "the fd table under threads: open, stat, dup and close while another thread is inside a read; 2000 descriptors; writers on one description")
+    # the C library's tables have no count (LLIM2, OD406): 2000 streams, 1000 atexit handlers, thousands of thread keys, select past 1023, 200 popens; a Linux host's transcript (`limits.expected`)
+    lm = [l.encode() for l in posix_tests.wait_c_expected("limits")]
+    step(b"ctest limits\n", [b"$ ctest limits"] + lm, "the C library's tables have no count: streams, atexit handlers, thread keys, select past 1023, popen streams")
     # a file's data as two processes see it (SIO4): on the disk volume a read and a write inside the size are calls on the file's pages (no message); in
     # /tmp they are the protocol's. The host's transcript (`files.expected`) both times.
     fl = [l.encode() for l in posix_tests.files_c_expected()]
@@ -912,11 +994,15 @@ def main():
 
     step(b"nproc\n", [b"$ nproc", cpus], "nproc counts /proc/cpuinfo")
     step_re(b"cat /proc/cpuinfo\n", [b"$ cat /proc/cpuinfo"] + [x for i in range(int(cpus)) for x in (f"processor\t: {i}".encode(), b"")], "cpuinfo has a stanza per hart")
-    got = step_re(b"free\n", [b"$ free", b"total used free", re.compile(rb"196608 \d+ \d+"), b"limit committed cache swap-total swap-free", re.compile(rb"196608 \d+ \d+ 0 0")], "free reads /proc/meminfo")
+    # (QDEF1: the limit in force, which here is the machine's commit limit: the session job and its `apps` job have none of their own)
+    got = step_re(b"free\n", [b"$ free", b"total used free", re.compile(rb"\d+ \d+ \d+"), b"limit committed cache swap-total swap-free", re.compile(rb"\d+ \d+ \d+ 0 0")], "free reads /proc/meminfo")
     total, used, free = (int(x) for x in got[2].split())
     if used + free != total or used == 0:
         fail(s, f"free: {got[2]!r} does not add up")
-    step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +196608 kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB"), re.compile(rb"CommitLimit: +196608 kB"), re.compile(rb"Committed_AS: +\d+ kB"), re.compile(rb"Cached: +\d+ kB"), re.compile(rb"SwapTotal: +0 kB"), re.compile(rb"SwapFree: +0 kB")], "meminfo")
+    got = step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +\d+ kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB"), re.compile(rb"CommitLimit: +\d+ kB"), re.compile(rb"Committed_AS: +\d+ kB"), re.compile(rb"Cached: +\d+ kB"), re.compile(rb"SwapTotal: +0 kB"), re.compile(rb"SwapFree: +0 kB")], "meminfo")
+    mem_total, commit_limit = (int(got[i].split()[1]) for i in (1, 4))
+    if mem_total != commit_limit or not 131072 <= mem_total <= 524288 or total != mem_total:
+        fail(s, f"meminfo: MemTotal {mem_total} kB, CommitLimit {commit_limit} kB and free's {total}: wanted all three equal, between 131072 and 524288 kB on the 512 MiB machine")
     step_re(b"cat /proc/uptime\n", [b"$ cat /proc/uptime", re.compile(rb"\d+\.\d\d 0\.00")], "uptime")
     step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 1/\d+ \d+")], "loadavg: only cat is running")
     # a program sees itself and nothing else: not the services, not other sessions
@@ -942,6 +1028,17 @@ def main():
     step(b"cat /proc/" + zpid + b"/status\n", [b"$ cat /proc/" + zpid + b"/status", b"Name:\techo", b"State:\tZ", b"Pid:\t" + zpid, b"ExitCode:\t0"], "a Z program's status")
     step(b"set r = wait $e\n", [b"$ set r = wait $e"], "wait for it")
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "ps once it is waited for")
+
+    # a program's arguments and environment at Linux's size (LLIM3, OD408): the startup message and the spawn request carry strings in a VMO. ish sets 40 variables (its `$env`
+    # binding: they end with this session) and a program started by it is given all of them; and `busybox sh -c` makes one command line of 131,072 words (262,143 bytes: the strings
+    # of a request are over the 32 KiB that go inline, and each is far under Linux's 131,072) for a program started through libc's `posix_spawn`, the shell's spawn service and the launcher.
+    # (The ticket's `/bin/echo "$x"` of 200,000 bytes is ONE argument: Linux refuses it with E2BIG over MAX_ARG_STRLEN, and so does this system; the words are many.)
+    for i in range(40):
+        step(f"set env.V{i} = '{i}'\n".encode(), [f"$ set env.V{i} = '{i}'".encode()], f"set env.V{i}")
+    step_re(b"busybox env | busybox wc -l\n", [b"$ busybox env | busybox wc -l", re.compile(rb"([4-9][0-9]|[1-9][0-9][0-9]+)")], "a program is given 40 environment variables and the shell's own (the startup message held 16)")
+    doubling = b"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=\"$x $x\"; done"
+    cmd = b"busybox sh -c 'x=a; " + doubling + b"; /bin/echo $x' | busybox wc -c"
+    step(cmd + b"\n", [b"$ " + cmd, b"262144"], "a program is started with 131,072 arguments of 262,143 bytes (their strings in a VMO) and prints them all")
 
     # end of input and exit: the shell ends and a fresh session starts
     step(b"\x04", [b"$ sessiond: autologin: user", BANNER], "Ctrl-D ends the shell; init starts a new one")

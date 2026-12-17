@@ -1,7 +1,7 @@
 //! The line editor: a byte-at-a-time state machine. Echo and editing keys follow
 //! the "Console model" in `DESIGN.md` and the session rules in `BASIC.md`.
 
-/// Longest line the editor will hold; further characters are ignored.
+/// Longest line the home computer's editor will hold; further characters are ignored.
 pub const MAX_LEN: usize = 255;
 
 const BS: u8 = 0x08;
@@ -39,9 +39,11 @@ enum Escape {
     Ss3,
 }
 
+/// The editor with a line of at most `N` bytes. The home computer uses [`LineEditor`] (`N` = [`MAX_LEN`], its contract); the OS's terminal
+/// server holds a longer line (`proto::tty`).
 #[derive(Debug, Clone)]
-pub struct LineEditor {
-    buf: [u8; MAX_LEN],
+pub struct LineEditorN<const N: usize> {
+    buf: [u8; N],
     len: usize,
     /// The previous event ended a line; the next byte starts a new one.
     finished: bool,
@@ -50,16 +52,19 @@ pub struct LineEditor {
     escape: Escape,
 }
 
-impl Default for LineEditor {
+/// The home computer's line editor: 255 bytes.
+pub type LineEditor = LineEditorN<MAX_LEN>;
+
+impl<const N: usize> Default for LineEditorN<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LineEditor {
+impl<const N: usize> LineEditorN<N> {
     pub const fn new() -> Self {
-        LineEditor {
-            buf: [0; MAX_LEN],
+        LineEditorN {
+            buf: [0; N],
             len: 0,
             finished: false,
             after_cr: false,
@@ -137,7 +142,7 @@ impl LineEditor {
                 Event::Pending
             }
             0x20..=0x7e => {
-                if self.len < MAX_LEN {
+                if self.len < N {
                     self.buf[self.len] = byte;
                     self.len += 1;
                     echo(&[byte]);
@@ -159,7 +164,10 @@ mod tests {
 
     /// Feed `bytes`; return the events that were not `Pending`, the lines
     /// finished (in order), and everything echoed.
-    fn run(ed: &mut LineEditor, bytes: &[u8]) -> (Vec<Event>, Vec<String>, Vec<u8>) {
+    fn run<const N: usize>(
+        ed: &mut LineEditorN<N>,
+        bytes: &[u8],
+    ) -> (Vec<Event>, Vec<String>, Vec<u8>) {
         let mut events = Vec::new();
         let mut lines = Vec::new();
         let mut echoed = Vec::new();
@@ -243,6 +251,15 @@ mod tests {
         let (_, lines, echo) = run(&mut LineEditor::new(), &input);
         assert_eq!(lines[0].len(), MAX_LEN);
         assert_eq!(echo.len(), MAX_LEN + 2);
+    }
+
+    #[test]
+    fn a_longer_editor_holds_its_own_length_and_drops_the_rest() {
+        let mut input = std::vec![b'a'; 4096];
+        input.push(b'\r');
+        let (_, lines, echo) = run(&mut LineEditorN::<4095>::new(), &input);
+        assert_eq!(lines[0].len(), 4095, "the 4096th byte is dropped");
+        assert_eq!(echo.len(), 4095 + 2);
     }
 
     #[test]

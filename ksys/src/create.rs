@@ -317,10 +317,26 @@ fn install(
 /// cell is held by the pool alone, so arming cannot fail. A frame of its own (KT13).
 #[inline(never)]
 fn arm_space(record: &mut FBox<Process>, table: PageTable, (pid, job): (u64, kcore::job::JobId)) {
-    let mut aspace = AddressSpace::new_owned_in(table, pid, record.aspace.counter());
-    aspace.set_meter(job);
-    let armed = AsCell::arm(&mut record.aspace, pid, aspace);
+    let counter = record.aspace.counter();
+    let armed = AsCell::arm(
+        &mut record.aspace,
+        pid,
+        new_space(table, (pid, job), counter),
+    );
     debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
+}
+
+/// The process's address space over its first table, metered to its job. A frame of its own (KT13: the space has grown with the record of the frees of
+/// tables, T372, and a frame holds it more than once).
+#[inline(never)]
+fn new_space(
+    table: PageTable,
+    (pid, job): (u64, kcore::job::JobId),
+    counter: kcore::aspace::TableCount,
+) -> AddressSpace {
+    let mut aspace = AddressSpace::new_owned_in(table, pid, counter);
+    aspace.set_meter(job);
+    aspace
 }
 
 /// The new process's handle table in its box, over the cell's growth note and directory; `None` without memory. A frame of its own (KT13).

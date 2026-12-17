@@ -21,7 +21,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -103 | `IS_DIRECTORY` | The operation needs a file and the name is a directory. | `EISDIR` 21 | devd, fsd, memfsd, procd |
 | -104 | `NOT_DIRECTORY` | The operation needs a directory and the name is not one. | `ENOTDIR` 20 | devd, fsd, memfsd, procd |
 | -105 | `NAME_TOO_LONG` | A component is longer than `MAX_COMPONENT`. | `ENAMETOOLONG` 36 | fsd, memfsd |
-| -106 | `QUOTA` | An account's or a job's limit is reached (OD188). | `EDQUOT` 122 | devd, fsd, memfsd, procd, registryd |
+| -106 | `QUOTA` | An account's or a job's limit is reached (OD188). | `EDQUOT` 122 | devd, fsd, launcher, memfsd, procd, registryd |
 | -107 | `BAD_ELF` | The file to start is not a loadable program (launcher). | `EIO` 5 | launcher |
 | -108 | `BAD_REQUEST` | A malformed request, argument or path the server refuses. | `EINVAL` 22 | devd, fsd, launcher, memfsd, procd, registryd |
 | -109 | `UNAVAILABLE` | The service behind a published name is gone: try again later. | `EIO` 5 | registryd |
@@ -34,6 +34,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -116 | `BAD_NAME` | A name that is not UTF-8 or has a control character (FS-SPEC F6). | `EILSEQ` 84 | fsd, memfsd |
 | -117 | `NO_SPACE` | The volume has no room left (memfsd's full store is `QUOTA`); `QUOTA` stays for an account's or a job's limit. | `ENOSPC` 28 | fsd |
 | -118 | `ABI_MISMATCH` | The program to start was built for another ABI than the running kernel's (a different major, or a higher minor), or carries no ABI note (AC1b, P10). | `ENOEXEC` 8 | launcher |
+| -119 | `ARG_TOO_BIG` | The arguments of a program to start are over `ARG_MAX` (2 MiB, counted as Linux's `execve` counts: `proto::startup::arg_size`), or a string is 131,072 bytes (`MAX_ARG_STRLEN`, with its NUL) or more (LLIM3, OD408). Answered by the shell's spawn service (not a file-protocol server: no server is listed). | `E2BIG` 7 | |
 
 ## Notes
 
@@ -45,6 +46,6 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 - **`SYMLINK` reaches the C library only as a loop.** `pathres` follows a link on the client's side; `ELOOP` is what a path that
   never ends gives, and `fd.rs` maps `SYMLINK` to it for a caller that did not follow.
 - **The spawn channel's own mapping** (`libc/src/spawn.rs`, `status_errno`) is narrower: `NOT_FOUND` is `ENOENT`, `QUOTA` is `EAGAIN`
-  (a process limit rather than a disk quota) and `BAD_REQUEST` is `EINVAL`, `ABI_MISMATCH` is `ENOEXEC` (the shell relays the launcher's refusal of a program built for another ABI); the kernel's `NO_MEMORY` and `QUOTA` (-5, -15) are `ENOMEM`; the rest is `EIO`.
+  (a process limit rather than a disk quota: the launcher answers it when the program's job holds as many processes as it may) and `BAD_REQUEST` is `EINVAL`, `ARG_TOO_BIG` is `E2BIG`, `ABI_MISMATCH` is `ENOEXEC` (the shell relays the launcher's refusal of a program built for another ABI); the kernel's `NO_MEMORY` and `QUOTA` (-5, -15) are `ENOMEM` (the shell passes a start refused for want of memory or at a job's memory limit on as `NO_MEMORY`, and a failed request call is the same errno; the status is a field of the shell's refusal, `ish::HostError::Refused(status, text)` and `shell_core::refusal_status`, the same whoever refused: the launcher, a file server or the shell's own calls, so a refused connection or directory the program is owed (`/dev`, `/proc`, `/tmp`, the working directory, a grant, the spawn channel) refuses the start and is never dropped silently; the reply's wire form is unchanged, a status in the existing reply field); the rest is `EIO`.
 - **`EIO` for the last group** (`BAD_ELF`, `UNAVAILABLE`, the attribute and index statuses, `IO_ERROR`) is the library's fall-through:
   libc has no attribute or index interface, and `rt::fs` callers see the status itself.

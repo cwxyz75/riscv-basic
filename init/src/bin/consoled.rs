@@ -93,6 +93,8 @@ impl Console {
         for h in self.jobs.drain(..) {
             sys::handle_close(h);
         }
+        // (a set that was large does not keep its room)
+        self.jobs.shrink_to_fit();
     }
 
     fn kill_jobs(&self) {
@@ -326,20 +328,20 @@ impl Console {
     }
 
     fn reply(&self, ch: u64, txid: u32, status: i32) {
-        let bytes = ctl::encode_reply(txid, status);
+        let bytes = ctl::reply_bytes(txid, status);
         // (a full or dead channel loses the reply; the client's call then fails: its problem)
         sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
     }
 
     fn reply_value(&self, ch: u64, txid: u32, value: u32) {
-        let bytes = ctl::encode_reply_value(txid, 0, value);
+        let bytes = ctl::reply_value_bytes(txid, 0, value);
         sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
     }
 
     fn on_ctl(&mut self) {
         let Some(ch) = self.ctl_ch else { return };
         let mut bytes = [0u8; 16];
-        let mut handles = [0u64; ctl::MAX_JOBS + 1];
+        let mut handles = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
         let r = sys::channel_read(
             ch,
             bytes.as_mut_ptr(),
@@ -374,7 +376,10 @@ impl Console {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return;
                     }
-                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
+                    svc::Begin::InFlight
+                    | svc::Begin::Quota
+                    | svc::Begin::NoMemory
+                    | svc::Begin::Lost => {
                         for &h in hs {
                             sys::handle_close(h);
                         }
@@ -387,10 +392,42 @@ impl Console {
             Ok((txid, Control::SetForeground)) => {
                 self.clear_jobs();
                 self.fg_active = true;
-                self.jobs.extend_from_slice(hs);
-                self.reply(ch, txid, 0);
+                // (no room to hold the handles: they are closed and the shell told, and the foreground is declared with nothing to end)
+                let st = if self.jobs.try_reserve(hs.len()).is_ok() {
+                    self.jobs.extend_from_slice(hs);
+                    0
+                } else {
+                    for &h in hs {
+                        sys::handle_close(h);
+                    }
+                    Status::NoMemory.code()
+                };
+                self.reply(ch, txid, st);
                 if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, 0));
+                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, st));
+                }
+            }
+            Ok((txid, Control::AddForeground)) => {
+                // (the set a `SetForeground` began: there is none to add to, or no room to hold the handles: they are closed and the shell told)
+                let refusal = if !self.fg_active {
+                    Some(Status::BadState)
+                } else if self.jobs.try_reserve(hs.len()).is_err() {
+                    Some(Status::NoMemory)
+                } else {
+                    None
+                };
+                match refusal {
+                    None => self.jobs.extend_from_slice(hs),
+                    Some(_) => {
+                        for &h in hs {
+                            sys::handle_close(h);
+                        }
+                    }
+                }
+                let st = refusal.map_or(0, |s| s.code());
+                self.reply(ch, txid, st);
+                if id.is_some() {
+                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, st));
                 }
             }
             Ok((txid, Control::ClearForeground)) => {
@@ -412,7 +449,7 @@ impl Console {
                 self.tty.set_size(cols, rows);
                 self.reply(ch, txid, 0);
                 if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, 0));
+                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, 0));
                 }
             }
             Ok((txid, Control::GetSize)) => {
@@ -431,7 +468,7 @@ impl Console {
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
                 self.reply(ch, txid, proto::file::status::BAD_REQUEST);
                 if id.is_some() {
-                    let reply = ctl::encode_reply(txid, proto::file::status::BAD_REQUEST);
+                    let reply = ctl::reply_bytes(txid, proto::file::status::BAD_REQUEST);
                     let _ = self.ctl_ids.record(txid, &reply);
                 }
             }
@@ -480,7 +517,10 @@ impl Console {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return true;
                     }
-                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
+                    svc::Begin::InFlight
+                    | svc::Begin::Quota
+                    | svc::Begin::NoMemory
+                    | svc::Begin::Lost => {
                         for &h in &handles[..nh] {
                             sys::handle_close(h);
                         }
@@ -494,7 +534,7 @@ impl Console {
                 self.attach(handles[0]);
                 self.reply(ch, txid, 0);
                 if id.is_some() {
-                    let _ = self.term_ids.record(txid, &ctl::encode_reply(txid, 0));
+                    let _ = self.term_ids.record(txid, &ctl::reply_bytes(txid, 0));
                 }
                 true
             }
@@ -521,7 +561,7 @@ impl Console {
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
                 self.reply(ch, txid, proto::file::status::BAD_REQUEST);
                 if id.is_some() {
-                    let reply = ctl::encode_reply(txid, proto::file::status::BAD_REQUEST);
+                    let reply = ctl::reply_bytes(txid, proto::file::status::BAD_REQUEST);
                     let _ = self.term_ids.record(txid, &reply);
                 }
                 true
