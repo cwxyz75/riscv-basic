@@ -594,6 +594,18 @@ fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     vmo_rw_resolved(writing, c.aspace, &mut *c.mem, id, *a)
 }
 
+/// The most parent links `debug_stat` 396 counts.
+pub const LINKS_STAT_MAX: u64 = 16;
+
+/// `debug_stat` 396 (VID5): the parent links above VMO `id` (at most `LINKS_STAT_MAX`), in a section of the VMO's family; all ones for a VMO that is gone. A test's
+/// reading of how deep a forking parent's chain is.
+pub fn vmo_links<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: VmoRef) -> u64 {
+    mem.fam(id)
+        .vmos
+        .links_above(id.id, LINKS_STAT_MAX)
+        .unwrap_or(u64::MAX)
+}
+
 /// `vmo_commit` once the handle is resolved (`id`): the part that touches the VMO store, the job ledger and the frames, so a caller may run it with the memory
 /// locks only (L20, T215: the pages are zeroed outside any object's lock).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the length is bounded (commit pages <= MAX_COMMIT_PAGES) before any sum

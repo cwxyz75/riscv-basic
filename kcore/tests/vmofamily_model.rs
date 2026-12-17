@@ -71,6 +71,8 @@ struct World {
     spaces: Vec<AddressSpace>,
     m: Model,
     total: usize,
+    /// How many SNAPSHOTs gave their child frames to copy the source's pages into (the shallow plan, VID5, with pages to copy).
+    copies_made: usize,
 }
 
 impl World {
@@ -124,13 +126,29 @@ impl World {
             mode,
             self.vmos.host_uids(2),
         )?;
+        if mode == ChildMode::Snapshot {
+            // (VID5: the kernel stages the frames of a shallow SNAPSHOT's copies after the prepare, and keeps them at the attach if the plan holds)
+            self.vmos
+                .child_stage(&mut self.mm, &mut self.jobs, (c.id, source), (off, len));
+            self.vmos
+                .child_settle(&mut self.mm, &mut self.jobs, (c.id, source), (off, len));
+        }
+        let staged =
+            mode == ChildMode::Snapshot && self.vmos.committed_pages(c.id).is_some_and(|n| n > 0);
         self.vmos
             .child_attach(&mut self.jobs, c.id, source, off, len, mode);
-        // (the kernel write-protects the source's mappings after a SNAPSHOT, a space at a time: `ksys::walks`)
+        // (a SNAPSHOT that kept frames staged for copies: the shallow plan with pages to copy)
+        self.copies_made += usize::from(staged);
+        // (the kernel write-protects the source's mappings after a SNAPSHOT, a space at a time, with the fence up: `ksys::walks`; the copies of a shallow SNAPSHOT are
+        // made by the fence's end)
         if mode == ChildMode::Snapshot {
+            self.vmos.snapshot_fence(source, c.id);
             for s in self.spaces.iter_mut() {
                 s.write_protect_vmo(&mut self.mm, self.vmos.vr(source));
             }
+            let (sr, cr) = (self.vmos.vr(source), self.vmos.vr(c.id));
+            self.vmos
+                .snapshot_unfence(&mut self.mm, &mut self.jobs, sr, cr);
         }
         Ok(c.id)
     }
@@ -243,6 +261,8 @@ impl World {
 
 #[test]
 fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_stale() {
+    // (VID5: the SNAPSHOTs of the run that gave their child copies of the source's own pages: the step is reached)
+    let mut copies = 0;
     for seed in 1..=400u64 {
         let mut rng = Rng::new(seed);
         let mut mm = Mm {
@@ -269,6 +289,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
             spaces,
             m: Model { nodes: vec![] },
             total,
+            copies_made: 0,
         };
         for j in 0..2 {
             let pages = 2 + rng.below(6);
@@ -429,9 +450,13 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     let r = w.child(id, off, len, job, ChildMode::Snapshot);
                     // the reference mirrors the structure: the same reuse rule (VID4: there is no limit on the longest chain)
                     let src = &w.m.nodes[i];
+                    // (VID5: a source with at most `SHALLOW_COPY_PAGES` pages of its own inside the window gives the child copies of them and makes no hidden node,
+                    // whatever it holds outside the window; with none at all that is the reuse of its hidden parent)
+                    let window = &src.own[off as usize..(off + len) as usize];
+                    let copies: Vec<Option<u8>> = window.to_vec();
                     let reuse = src.parent.is_some_and(|(h, _)| w.m.nodes[h].id.is_none())
-                        && src.own.iter().all(Option::is_none)
-                        && off + len <= src.inherit;
+                        && off + len <= src.inherit
+                        && copies.iter().filter(|e| e.is_some()).count() <= 16;
                     {
                         let child = r.unwrap();
                         let (hn, old_parent) = if reuse {
@@ -460,7 +485,11 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                             (h, 0)
                         };
                         w.add_member(Node {
-                            own: vec![None; len as usize],
+                            own: if reuse {
+                                copies
+                            } else {
+                                vec![None; len as usize]
+                            },
                             parent: Some((hn, old_parent + off)),
                             inherit: len,
                             job,
@@ -765,6 +794,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                 }
             }
         }
+        copies += w.copies_made;
         let World {
             mut mm,
             mut vmos,
@@ -796,6 +826,11 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
         }
         mm.db.audit().unwrap();
     }
+    assert!(
+        copies >= 400,
+        "the shallow SNAPSHOT's copies were made {copies} times in the run: the plan is not reached"
+    );
+    eprintln!("{copies} SNAPSHOTs copied the source's own pages");
 }
 
 /// VID4: a chain of children has no depth limit (the climb that reads through it is sliced, `chain_slices.rs`), a SNAPSHOT of its root is not refused, and every read

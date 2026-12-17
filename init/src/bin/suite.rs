@@ -52021,7 +52021,8 @@ fn fork_shares_file_offsets() -> Outcome {
 /// VID4: two hundred fork children alive at once. `fork` is `process_clone_region` with SNAPSHOT into a new process, so this makes the same copy-on-write chain
 /// without the memory two hundred real C programs cost (a fork of `ctest` is refused with ENOMEM at 57 children on this boot's 256 MiB: its heap and stack are
 /// reserved for each): the one page is written between clones, so each child's snapshot is of the page as it was, and the parent's own page, written after all
-/// of them, is a copy made up a chain of two hundred hidden nodes (a climb a link a unit, in slices of the budget, with no depth limit). Every child stays alive to the end.
+/// of them, is a copy of the page its parent holds (a fork after writing a page makes no hidden node since VID5: `fork_while_writing_sees_one_instant` reads the chain's
+/// depth). Every child stays alive to the end.
 fn fork_keeps_200_children_alive() -> Outcome {
     const N: usize = 200;
     let v = vmo(1)?;
@@ -52067,6 +52068,112 @@ fn fork_keeps_200_children_alive() -> Outcome {
     unmap_here(at);
     sys::handle_close(v);
     Ok(())
+}
+
+/// The word the counter's writer stores into, its address in the suite's own space, and whether it is to stop (`fork_while_writing_sees_one_instant`).
+static FWC_AT: AtomicU64 = AtomicU64::new(0);
+static FWC_STOP: AtomicU32 = AtomicU32::new(0);
+
+/// The writer of `fork_while_writing_sees_one_instant`: an 8-byte counter, both its 32-bit halves the same number, stored whole (one aligned store) as fast as it
+/// can until `FWC_STOP`.
+extern "C" fn fwc_writer(_arg: usize) -> ! {
+    let at = FWC_AT.load(Ordering::SeqCst) as *mut u64;
+    let mut n: u64 = 1;
+    while FWC_STOP.load(Ordering::Relaxed) == 0 {
+        n = n.wrapping_add(1) & 0xffff_ffff;
+        // SAFETY: `at` is the writer's own mapping of the counter's page, 8-byte aligned (offset 0 of a page), mapped read-write for the whole test.
+        unsafe { core::ptr::write_volatile(at, (n << 32) | n) };
+    }
+    sys::thread_exit(0)
+}
+
+/// VID5 (OD418 (4), COW1): one thread stores a counter into a page as fast as it can (an aligned 8-byte word whose two halves are the same number) while another
+/// forks 50 times. A fork here is the pair the libc's makes of each region: a SNAPSHOT child of the page's VMO (`vmo_create_child`, whose child the test reads) and a
+/// `process_clone_region` SNAPSHOT of its mapping into a new process (whose memory nobody can read before it runs, so this one is for the chain it makes). Each
+/// child reads the counter once and finds both halves equal (the copy of a page that is being stored to is one instant, not a mix of two) and a value between what the
+/// parent read just before the fork and just after it (the instant is inside the call). The page is the parent's own after the first fork, so every fork after it
+/// takes the shallow plan: the parent's chain stays at most 2 links deep (`debug_stat` 396, the parent links above the VMO) however many children live, where each
+/// fork used to make a hidden node (50 links).
+fn fork_while_writing_sees_one_instant() -> Outcome {
+    const FORKS: usize = 50;
+    let v = vmo(1)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the counter's page")?;
+    // SAFETY: the page is mapped read-write at `at`.
+    unsafe { core::ptr::write_volatile(at as *mut u64, (1u64 << 32) | 1) };
+    FWC_AT.store(at, Ordering::SeqCst);
+    FWC_STOP.store(0, Ordering::SeqCst);
+    let writer = new_thread(fwc_writer, 0)?;
+    let mut kids = Vec::with_capacity(FORKS);
+    let mut targets = Vec::with_capacity(FORKS);
+    let run = (|| -> Outcome {
+        let mut last = 0u32;
+        for i in 0..FORKS {
+            // SAFETY: as above (a read of the word the writer stores).
+            let before = unsafe { core::ptr::read_volatile(at as *const u64) };
+            let kid = snapshot_child(v, 1)?;
+            kids.push(kid);
+            let target = proc_create()?;
+            targets.push(target);
+            // (asked again while it answers RETRY, as `snapshot_child` is: the writer may change the source between the call's reckoning and its attach)
+            let mut cloned =
+                sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
+            let mut tries = 0;
+            while st(cloned) == Some(S::Retry) && tries < 1000 {
+                tries += 1;
+                cloned = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
+            }
+            ensure_eq!(st(cloned), Some(S::Ok), "clone the region {i}");
+            // SAFETY: as above.
+            let after = unsafe { core::ptr::read_volatile(at as *const u64) };
+            let mut b = [0u8; 8];
+            ensure_eq!(
+                st(sys::vmo_read(kid, 0, b.as_mut_ptr(), b.len())),
+                Some(S::Ok),
+                "child {i} reads the counter"
+            );
+            let seen = u64::from_le_bytes(b);
+            let (hi, lo) = ((seen >> 32) as u32, seen as u32);
+            ensure_eq!(
+                hi,
+                lo,
+                "fork {i}: both halves of the counter the child read ({seen:#x})"
+            );
+            // (the writer's counter wraps at 2^32: a run of that many stores inside one fork is not what is asked)
+            let (a, c, d) = (before as u32, lo, after as u32);
+            ensure!(
+                a <= c && c <= d,
+                "fork {i}: the child read {c}, the parent read {a} before the fork and {d} after it"
+            );
+            ensure!(
+                c >= last,
+                "fork {i}: a later child read {c}, an earlier one {last}"
+            );
+            last = c;
+        }
+        // (the reading works: a child hangs one link below the hidden node it shares with its parent)
+        ensure_eq!(
+            sys::debug_stat2(396, kids[0]),
+            1,
+            "the links above a SNAPSHOT child (debug_stat 396)"
+        );
+        let links = sys::debug_stat2(396, v);
+        ensure!(
+            links <= 2,
+            "the parent's chain is {links} links deep after {FORKS} forks"
+        );
+        println!("fork while writing: {FORKS} forks, the counter reached {last}, the parent's chain {links} link(s) deep");
+        Ok(())
+    })();
+    FWC_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(writer, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(writer);
+    for h in kids.into_iter().chain(targets) {
+        sys::handle_close(h);
+    }
+    unmap_here(at);
+    sys::handle_close(v);
+    run
 }
 
 /// VID4: a chain of a thousand SNAPSHOTs, each of the one before, is read from its far end down to the root's bytes, and a write to the root after them
@@ -59398,6 +59505,10 @@ pub fn app_main() -> i32 {
         (
             "fork_keeps_200_children_alive",
             fork_keeps_200_children_alive,
+        ),
+        (
+            "fork_while_writing_sees_one_instant",
+            fork_while_writing_sees_one_instant,
         ),
         (
             "a_chain_of_1000_snapshots_reads_its_root",

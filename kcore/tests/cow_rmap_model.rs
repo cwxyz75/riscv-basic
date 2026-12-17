@@ -1326,7 +1326,14 @@ impl W {
         ) else {
             return Ok(());
         };
-        // the call's first section: the attach, the fence and the walk's start, in one hold of the family's lock
+        // the call's first section: the attach, the fence and the walk's start, in one hold of the family's lock (VID5: a shallow SNAPSHOT stages the copies' frames
+        // after the prepare and keeps them if its plan holds at the attach; not in the negative control, which has no fence for a pending copy to wait behind)
+        if fenced {
+            self.vmos
+                .child_stage(&mut self.mm, &mut self.jobs, (child.id, src), (off, pages));
+            self.vmos
+                .child_settle(&mut self.mm, &mut self.jobs, (child.id, src), (off, pages));
+        }
         self.vmos.child_attach(
             &mut self.jobs,
             child.id,
@@ -1388,7 +1395,8 @@ impl W {
         }
         // the walk's last section
         if fenced {
-            self.vmos.snapshot_unfence(self.vmos.vr(src), child);
+            self.vmos
+                .snapshot_unfence(&mut self.mm, &mut self.jobs, self.vmos.vr(src), child);
         }
         // (the call returns: every thread that logged a copy has synced it)
         self.sync();

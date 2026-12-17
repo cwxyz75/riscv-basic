@@ -3069,7 +3069,8 @@ fn child_prepare<M: PhysMem, X: Machine>(
 ) -> Result<kcore::aspace::VmoRef, Status> {
     use kcore::aspace::VmoError;
     let f = c.mem.fam(id);
-    f.vmos
+    let child = f
+        .vmos
         .child_prepare_as(f.jobs, id.id, first, pages, job, mode, writable, uid)
         .map_err(|x| match x {
             VmoError::Gone => Status::BadHandle,
@@ -3079,7 +3080,13 @@ fn child_prepare<M: PhysMem, X: Machine>(
             VmoError::Quota => Status::Quota,
             VmoError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
-        })
+        })?;
+    // (VID5: the frames a shallow SNAPSHOT copies its source's few own pages into, if it can have them; the attach decides again)
+    if mode == kcore::aspace::ChildMode::Snapshot {
+        f.vmos
+            .child_stage(f.mm, f.jobs, (child.id, id.id), (first, pages));
+    }
+    Ok(child)
 }
 
 /// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
@@ -3215,6 +3222,11 @@ fn child_attach_in<M: PhysMem>(
     mode: kcore::aspace::ChildMode,
 ) -> Result<(), Status> {
     let f = mem.fam(id);
+    if mode == kcore::aspace::ChildMode::Snapshot {
+        // (VID5: the frames staged at the prepare are kept only if the shallow plan still holds in this hold)
+        f.vmos
+            .child_settle(f.mm, f.jobs, (child.id, id.id), (first, pages));
+    }
     if let Err(x) = f
         .vmos
         .child_attach_paid(f.jobs, child.id, id.id, first, pages, mode)
@@ -3602,7 +3614,7 @@ fn clone_part<M: PhysMem, X: Machine>(
     let uid = if snapshot { Some(c.mem.uids(2)?) } else { None };
     let (map_vmo, map_page, child) = {
         let f = c.mem.fam(region.vmo);
-        clone_source(f.vmos, f.jobs, region, cl.vmo_job, uid)?
+        clone_source((f.mm, f.vmos), f.jobs, region, cl.vmo_job, uid)?
     };
     clone_map(
         c,
@@ -3766,6 +3778,13 @@ pub fn attach_clone_child<M: PhysMem>(
 ) {
     let f = mem.fam(ch);
     let (mm, vmos, jobs) = (f.mm, f.vmos, f.jobs);
+    // (VID5: the frames staged at the prepare are kept only if the shallow plan still holds in this hold)
+    vmos.child_settle(
+        mm,
+        jobs,
+        (ch.id, region.vmo.id),
+        (region.vmo_page, region.pages),
+    );
     vmos.child_attach(
         jobs,
         ch.id,
@@ -3995,8 +4014,8 @@ fn clone_v1<M: PhysMem>(
 /// What `process_clone_region` maps: the source's VMO window as it is (SHARE), or a SNAPSHOT child of it, prepared (not yet attached: the
 /// call can still fail). (The VMO, its first page, and the child.) A frame of its own (KT13).
 #[inline(never)]
-fn clone_source(
-    vmos: &mut Vmos,
+fn clone_source<M: PhysMem>(
+    (mm, vmos): (&mut kcore::Mm<M>, &mut Vmos),
     jobs: &mut dyn JobsAt,
     region: &kcore::aspace::RegionInfo,
     vmo_job: JobId,
@@ -4016,7 +4035,16 @@ fn clone_source(
         kcore::aspace::ChildMode::Snapshot,
         uid,
     ) {
-        Ok(c) => Ok((c, 0, Some(c))),
+        Ok(c) => {
+            // (VID5: the frames a shallow SNAPSHOT copies its source's few own pages into, if it can have them; the attach decides again)
+            vmos.child_stage(
+                mm,
+                jobs,
+                (c.id, region.vmo.id),
+                (region.vmo_page, region.pages),
+            );
+            Ok((c, 0, Some(c)))
+        }
         Err(x) => Err(match x {
             VmoError::JobMismatch => Status::AccessDenied,
             VmoError::Gone => Status::BadHandle,

@@ -164,7 +164,7 @@ pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
         _ => mem.fam(w.vmo()),
     };
     match w.end {
-        WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
+        WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(f.mm, f.jobs, source, child),
         WalkEnd::Writeback => f.vmos.protect_end(w.vmo().id),
         // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
         WalkEnd::Copy => return f.vmos.copy_sync_end(f.mm),
