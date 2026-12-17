@@ -283,11 +283,14 @@ pub fn reclaim_drop_hold<M: PhysMem, S: DropSections<M>>(
                     run.at = DropAt::Over;
                     continue;
                 };
-                if s.section(|c| vmo_range_take(c, call, batch)).is_err() {
-                    run.ok = false;
-                    run.at = DropAt::End;
-                } else {
-                    run.at = DropAt::Walk;
+                match s.section(|c| vmo_range_take(c, call, batch)) {
+                    Err(_) => {
+                        run.ok = false;
+                        run.at = DropAt::End;
+                    }
+                    Ok(true) => run.at = DropAt::Walk,
+                    // (the plan of the step's credit spent its slice: nothing is taken and the VMO stays busy; the hold ends, and the next goes on from the plan)
+                    Ok(false) => return false,
                 }
             }
             DropAt::Walk => {

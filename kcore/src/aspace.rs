@@ -607,9 +607,192 @@ impl ReadAt {
     }
 }
 
-/// The units of work the climbs of `chain_all` and the takeover scans of `Resume::one_hold` have done (a link climbed, a child looked at): what a call's all-or-nothing step costs
-/// the family's lock (`write_plan`, `commit_plan`, the merge's lookup); a resumed walk's debug oracle counts too. Not the climbs of a walk that held after two restarts, nor the
-/// scan of the slots (`MapperWalk::work` counts those). Debug builds only (the host tests and the test kernel); `kcore/tests/chain_hold_units.rs` pins what a hold of 16 pages costs.
+/// What the plan of a write or commit decided for one page (VID4, OD418 (3), the plan/apply split): the apply does this and nothing else, and climbs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Planned {
+    /// The VMO has a frame of its own there already (a write needs nothing, a commit skips it).
+    Own,
+    /// An inherited frame no other node sees: the node and page that hold it, and the frame, which moves to the VMO.
+    Take { node: u64, page: u64, pfn: Pfn },
+    /// A new frame of the VMO's own: what the family showed there (a frame to copy, a hole, or nothing: `page_make`).
+    Make(Option<Hit>),
+}
+
+/// What a plan is for (`Vmos::plan_range`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanFor {
+    /// A write: a RESERVE page nobody committed is refused (`NotCommitted`).
+    Write,
+    /// A commit: pages that hold a frame are left alone, and with `skip_swapped` a page out on swap that is the VMO's own is too (a grow-down stack's batch).
+    Commit { skip_swapped: bool },
+}
+
+/// What a sliced write or commit keeps from one section of the family to the next (VID4, the plan/apply split): the pages planned so far, the climb under way in the next
+/// one, the family's shape as the last slice left it, and how many times the plan began again. **The plan changes nothing**: a slice that finds the shape moved throws the
+/// plan away and begins again at the first page (counted: `RESTARTS_BEFORE_ONE_HOLD` restarts, and the plan and its apply are one hold, bounded by the family's nodes:
+/// OD418's backstop), and a plan whose last slice left the shape as it is is applied at once, in the section where it ended, by `Vmos::write_step` or `commit_step`, which
+/// climb nothing and cost a constant for each page. The caller owns this, in its frame: no field of the store.
+#[derive(Debug)]
+pub struct PlanAt {
+    rs: Resume,
+    shape: u64,
+    pages: alloc::vec::Vec<Planned>,
+}
+
+impl PlanAt {
+    /// A plan that has not begun.
+    pub const NEW: PlanAt = PlanAt {
+        rs: Resume::NEW,
+        shape: 0,
+        pages: alloc::vec::Vec::new(),
+    };
+
+    /// A plan done in one hold with its apply: the callers that cannot end their section (the host tests' and the kernel's own).
+    pub const fn one_hold() -> PlanAt {
+        PlanAt {
+            rs: Resume::one_hold(),
+            shape: 0,
+            pages: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// The times the plan has begun again (a shape that moved).
+    pub fn restarts(&self) -> u8 {
+        self.rs.restarts()
+    }
+
+    /// Does the plan go on in one hold?
+    fn holds(&self) -> bool {
+        self.rs.holds()
+    }
+
+    /// The family's shape is `now`: a plan that left it as another is thrown away (counted). Nothing was changed, so nothing is undone.
+    fn sync(&mut self, now: u64) {
+        let begun = !self.pages.is_empty() || self.rs.pending();
+        if begun && self.shape != now {
+            self.pages.clear();
+            self.rs = Resume {
+                restarts: self.rs.restarts.saturating_add(1),
+                ..Resume::NEW
+            };
+        }
+    }
+}
+
+/// How many words the bits of a step's plan take: one bit for each page of `RANGE_SPAN`.
+const ANC_WORDS: usize = RANGE_SPAN as usize / 64;
+
+/// What the plan of one step of a decommit or shrink of a RESERVE VMO that inherits keeps (VID4, the plan/apply split, `Vmos::range_plan`): the pages the step's charge needs
+/// the family's answer for, found a slice at a time, so that the apply (`range_step_planned`) climbs nothing. **One of two sets of bits**, by what the step is: the pages of the
+/// window the VMO inherits that show a frame (their own or an ancestor's: `shown`, at most 64), or the pages of the window a shrink has cut (`restore`) that an ancestor shows a
+/// frame for (`anc`, at most `RANGE_SPAN`). The caller owns it, in the step's batch, and `clear`s it for the next step.
+#[derive(Debug)]
+pub struct StepPlan {
+    rs: Resume,
+    shape: u64,
+    /// The cursor the plan is for (`Vmo::busy`'s start): a plan for another cursor is not this step's.
+    lo: u64,
+    /// The next page to look at, once the plan has begun.
+    next: u64,
+    began: bool,
+    complete: bool,
+    shown: u64,
+    anc: [u64; ANC_WORDS],
+}
+
+/// The plan of a step that needs none (`Vmos::range_needs_plan`).
+static NO_PLAN: StepPlan = StepPlan::EMPTY;
+
+impl StepPlan {
+    /// A plan that has not begun.
+    pub const EMPTY: StepPlan = StepPlan {
+        rs: Resume::NEW,
+        shape: 0,
+        lo: 0,
+        next: 0,
+        began: false,
+        complete: false,
+        shown: 0,
+        anc: [0; ANC_WORDS],
+    };
+
+    /// A plan done in one hold at once (the host tests': nothing runs between the slices).
+    pub const fn one_hold() -> StepPlan {
+        StepPlan {
+            rs: Resume::one_hold(),
+            ..StepPlan::EMPTY
+        }
+    }
+
+    /// The plan, empty, for the next step (the restarts too).
+    pub fn clear(&mut self) {
+        *self = StepPlan::EMPTY;
+    }
+
+    /// The times the plan began again (a shape that moved).
+    pub fn restarts(&self) -> u8 {
+        self.rs.restarts()
+    }
+
+    /// Is the plan done?
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// How many of the pages `lo .. stop` an ancestor shows a frame for.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `rest` is below 64, so the mask is at least 1 bit; the count is at most the pages of a span
+    fn anc_count(&self, lo: u64, stop: u64) -> u64 {
+        let n = stop.saturating_sub(lo).min(RANGE_SPAN);
+        let (words, rest) = ((n / 64) as usize, n % 64);
+        let mut c: u64 = self
+            .anc
+            .iter()
+            .take(words)
+            .map(|w| u64::from(w.count_ones()))
+            .sum();
+        if rest > 0 {
+            let mask = 1u64.checked_shl(rest as u32).map_or(u64::MAX, |b| b - 1);
+            c += u64::from((self.anc.get(words).copied().unwrap_or(0) & mask).count_ones());
+        }
+        c
+    }
+
+    /// Does an ancestor show a frame at page `lo + k`?
+    fn anc_bit(&self, k: u64) -> bool {
+        self.anc
+            .get((k / 64) as usize)
+            .is_some_and(|w| w >> (k % 64) & 1 == 1)
+    }
+
+    fn set(&mut self, windowed: bool, k: u64) {
+        if windowed {
+            self.shown |= 1u64.checked_shl(k as u32).unwrap_or(0);
+        } else if let Some(w) = self.anc.get_mut((k / 64) as usize) {
+            *w |= 1u64 << (k % 64);
+        }
+    }
+
+    /// The family's shape is `now` and the cursor `lo`: a plan begun under another shape, or for another cursor, is thrown away (counted when it was the shape).
+    fn sync(&mut self, now: u64, lo: u64) {
+        // (a plan under way, or done, for this cursor under this shape goes on)
+        if (self.began || self.complete) && self.lo == lo && self.shape == now {
+            return;
+        }
+        let moved = self.began && self.shape != now && self.lo == lo;
+        let restarts = self.rs.restarts;
+        *self = StepPlan::EMPTY;
+        self.lo = lo;
+        self.rs.restarts = if moved {
+            restarts.saturating_add(1)
+        } else {
+            restarts
+        };
+    }
+}
+
+/// The units of work the family's climbs and scans have done, in every form (a link climbed, a child of a hidden node looked at; VID4): `chain_all`, `climb_within` (sliced
+/// or holding), `climb_base` and the takeover scan; not the debug oracle's own recomputation. What one section costs the family's lock is the difference between this at the
+/// section's open and its end (`kcore::vmofam::Gapped::most_in_a_section`, which `kcore/tests/chain_hold_units.rs` pins). Debug builds only (the host tests and the test kernel).
 #[cfg(debug_assertions)]
 pub static HOLD_UNITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -3056,6 +3239,7 @@ impl Vmos {
         let mut budget = usize::try_from(*left).unwrap_or(usize::MAX);
         let before = budget;
         let step = self.chain_find(&mut at, ChainGoal::Node(root), &mut budget);
+        hold_units(before.saturating_sub(budget));
         *left = left.saturating_sub(u64::try_from(before.saturating_sub(budget)).unwrap_or(0));
         match step {
             ChainStep::Found { node, page, .. } if node == root => Climb::Below(page),
@@ -4405,10 +4589,23 @@ impl Vmos {
         let before = budget;
         let step = self.chain_find(&mut at, goal, &mut budget);
         hold_units(before.saturating_sub(budget));
+        Self::chain_whole(&at, step)
+    }
+
+    /// `chain_all` without the count (the oracle's).
+    fn chain_all_quiet(&self, at: ChainAt, goal: ChainGoal) -> ChainStep {
+        let mut at = at;
+        let mut budget = self.slots.len().saturating_add(1);
+        let step = self.chain_find(&mut at, goal, &mut budget);
+        Self::chain_whole(&at, step)
+    }
+
+    /// The answer of a climb that had the family's nodes for a budget: one that is still going is a cycle.
+    fn chain_whole(at: &ChainAt, step: ChainStep) -> ChainStep {
         match step {
             ChainStep::More => {
                 debug_assert!(false, "a chain longer than its family's table: a cycle");
-                Self::chain_end(&at, Entry::None)
+                Self::chain_end(at, Entry::None)
             }
             other => other,
         }
@@ -4447,7 +4644,9 @@ impl Vmos {
         } else {
             *left
         };
+        let before = budget;
         let step = self.chain_find(&mut at, goal, &mut budget);
+        hold_units(before.saturating_sub(budget));
         if !rs.holds() {
             *left = budget;
         }
@@ -4475,7 +4674,7 @@ impl Vmos {
     #[inline(never)]
     fn oracle(&self, start: &ChainAt, goal: ChainGoal, step: &ChainStep) {
         debug_assert!(
-            *step == self.chain_all(*start, goal),
+            *step == self.chain_all_quiet(*start, goal),
             "a resumed climb differs from a fresh one: a change to the family was not counted by its shape"
         );
     }
@@ -4584,12 +4783,6 @@ impl Vmos {
             },
             page,
         })
-    }
-
-    /// `need_of` for a page nobody has found in one hold (the callers that cannot end their section).
-    fn pager_need(&self, id: u64, page: u64) -> Option<PagerNeed> {
-        let at = self.chain_start(id, page, None)?;
-        self.need_of(&self.chain_all(at, ChainGoal::Entry))
     }
 
     /// Does some node above `id` (inclusive) have a pager? A bit (`Vmo::pager_above`, set when a link is made: a node's chain never changes its pagers), no climb.
@@ -5583,20 +5776,11 @@ impl Vmos {
     /// Can the VMO take over the frame it inherits at `page` instead of copying it (KERNEL-V1-SPEC 4.3: "moves it, when no other leaf can see
     /// it")? Only from a hidden node it hangs under directly, charged to the same job, when every other child of that node already holds
     /// its own entry for the page or does not reach it: nothing else can then see the frame, and handing it over changes no one's contents
-    /// and no one's charge. Returns the node and the page in it. **In one hold**, bounded by the family's nodes (a call's all-or-nothing steps: `write_plan`);
-    /// the fault scans in slices (`takeover_scan`).
-    fn takeover_source(&self, id: u64, page: u64) -> Option<(u64, u64)> {
-        match self.takeover_scan(id, page, &mut Resume::one_hold()) {
-            Takeover::Source(node, op) => Some((node, op)),
-            _ => None,
-        }
-    }
-
-    /// `takeover_source`, **a slice at a time** (VID4, OD418 (3)): the hidden node's children are looked at in the order of their seats, at most `WALK_BUDGET` of them a
+    /// and no one's charge.     /// The node and page that hold the frame a takeover would move, if no other node sees it, **a slice at a time** (VID4, OD418 (3)): the hidden node's children are looked at in the order of their seats, at most `left` (`WALK_BUDGET` a section, shared with the climb before it) of them a
     /// slice, and `Takeover::More` keeps the seat the next slice goes on from in `rs` (with the shape: a family that changed under it starts the whole decision again,
     /// `Vmos::page_found`). A walk that holds (`Resume::one_hold`) looks at them all.
     #[inline(never)]
-    fn takeover_scan(&self, id: u64, page: u64, rs: &mut Resume) -> Takeover {
+    fn takeover_scan(&self, id: u64, page: u64, rs: &mut Resume, left: &mut usize) -> Takeover {
         let Some(v) = self.vmo(id) else {
             return Takeover::No;
         };
@@ -5615,23 +5799,17 @@ impl Vmos {
         if !o.hidden || o.job != v.job || !matches!(o.committed.entry(op), Entry::Frame(_)) {
             return Takeover::No;
         }
-        let mut budget = if rs.holds() {
-            self.slots.len().saturating_add(1)
-        } else {
-            crate::mapwalk::WALK_BUDGET as usize
-        };
-        let one_hold = rs.restarts == ONE_HOLD_FORM;
+        let mut whole = self.slots.len().saturating_add(1);
+        let budget: &mut usize = if rs.holds() { &mut whole } else { left };
         let mut at = rs.scan.take().unwrap_or(0);
         while let Some((seat, c)) = o.children.from(at, false) {
-            if one_hold {
-                hold_units(1);
-            }
-            if budget == 0 {
+            if *budget == 0 {
                 rs.scan = Some(seat);
                 rs.shape = self.slots.shape;
                 return Takeover::More;
             }
-            budget = budget.saturating_sub(1);
+            hold_units(1);
+            *budget = budget.saturating_sub(1);
             at = seat.saturating_add(1);
             if c == id {
                 continue;
@@ -7061,10 +7239,9 @@ impl Vmos {
         while self.drain_dying(mm, jobs, usize::MAX) {}
     }
 
-    /// Write bytes into a VMO at `offset`, committing pages as needed (loading a program
-    /// image, filling a buffer before it is shared). Nothing is written if the range does
-    /// not fit inside the VMO.
-    #[allow(clippy::indexing_slicing)] // INVARIANT: `range` comes from `access`, which computed it inside `data`
+    /// Write bytes into a VMO at `offset`, committing pages as needed (loading a program image, filling a buffer before it is shared). Nothing is written if the range does
+    /// not fit inside the VMO. **In one hold**, plan and apply together (the host tests' and the kernel's own writes of a VMO that has no chain); `vmo_write` slices the plan
+    /// (`write_step`).
     pub fn write<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -7073,13 +7250,468 @@ impl Vmos {
         offset: u64,
         data: &[u8],
     ) -> Result<(), VmoError> {
-        self.access(mm, jobs, id, offset, data.len(), |mm, pa, range| {
-            mm.mem.write_bytes(pa, &data[range])
-        })?;
-        // (T317: the pages of a pager's VMO that were written are dirty, whether or not a mapping exists)
-        self.mark_written(id, offset, data.len() as u64);
+        let mut at = PlanAt::one_hold();
+        if !self.write_step(mm, jobs, id, offset, data, &mut at)? {
+            debug_assert!(false, "a plan that holds ends in one slice");
+            return Err(VmoError::NoMemory);
+        }
         Ok(())
     }
+
+    /// One section of a write (VID4, the plan/apply split, OD418 (3)): **plan** the pages of the range a slice at a time (at most `WALK_BUDGET` links of the chains and
+    /// children of hidden nodes in all, each page a climb and, for an inherited frame, the scan of the hidden node's children, both kept in `at`), and when every page is
+    /// planned **apply** the plan in this same section: no climb and no scan, a constant for each page (an index insert, a frame copied or zeroed, a frame moved). `Ok(false)`:
+    /// the budget ended, nothing was changed, and the caller ends its section, opens it again by the VMO's `VmoRef` and calls again with the same `at` and the same arguments
+    /// (`ksys`'s `vmo_write`). A call that finds the family's shape moved since its last slice throws the plan away and begins again (`PlanAt`); after two restarts plan and
+    /// apply are one hold (the family's nodes bound it: OD418's backstop). **All or nothing, and the write happens at the apply**: its effect is what an unsliced write at that
+    /// moment would have done (V2). `Ok(true)`: written.
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: the range is checked first (`write_range`), against the VMO's size, and is not empty, so end - 1 does not underflow
+    pub fn write_step<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+        at: &mut PlanAt,
+    ) -> Result<bool, VmoError> {
+        let Some((first, end)) = self.write_range(id, offset, data.len())? else {
+            return Ok(true);
+        };
+        if !self.plan_range(id, (first, end), PlanFor::Write, at)? {
+            return Ok(false);
+        }
+        self.write_apply(mm, jobs, id, first, at)?;
+        self.write_copy(mm, id, offset, data);
+        // (T317: the pages of a pager's VMO that were written are dirty, whether or not a mapping exists)
+        self.mark_written(id, offset, data.len() as u64);
+        Ok(true)
+    }
+
+    /// The checks of a write: the VMO is there, not device memory, not read-only, and the range is inside it. The pages `first .. end` it touches; `None`: nothing to write. A
+    /// frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: as `write_step`: the range is checked with checked_add against the VMO's size before any sum
+    #[inline(never)]
+    fn write_range(
+        &self,
+        id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<(u64, u64)>, VmoError> {
+        let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
+        if vmo.kind == VmoKind::Device {
+            return Err(VmoError::Device);
+        }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
+        }
+        let end = offset.checked_add(len as u64).ok_or(VmoError::OutOfRange)?;
+        if end > vmo.pages * PAGE_SIZE {
+            return Err(VmoError::OutOfRange);
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        Ok(Some((offset / PAGE_SIZE, (end - 1) / PAGE_SIZE + 1)))
+    }
+
+    /// The bytes into the frames the apply made sure the VMO holds. A frame of its own (KT13).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing
+    )]
+    // INVARIANT: the range was checked by `write_range` and every page of it holds a frame after the apply; `done < len` bounds every slice
+    #[inline(never)]
+    fn write_copy<M: PhysMem>(&mut self, mm: &mut Mm<M>, id: u64, offset: u64, data: &[u8]) {
+        let vmo = self.vmo(id).expect("exists");
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let (page, inner) = (at / PAGE_SIZE, at % PAGE_SIZE);
+            let n = ((PAGE_SIZE - inner) as usize).min(data.len() - done);
+            let pfn = vmo.committed.get(page).expect("committed above");
+            mm.mem
+                .write_bytes((pfn << 12) + inner, &data[done..done + n]);
+            done += n;
+        }
+    }
+
+    /// The apply of a write's plan, in the section where the plan ended: all or nothing (T307 B, V2): a refused write leaves the VMO, the frames and the ledger exactly as they
+    /// were. The plan (`plan_range`, which changed nothing but a posted pager need) said for each page: a page the VMO owns is done; a RESERVE page nobody committed is
+    /// `NotCommitted` and a page nobody has in a family with a pager is `NeedPager` (those two end the plan); an inherited frame nobody else sees is a takeover; every other page
+    /// needs a new frame. The steps, in an order in which only the undoable ones can fail:
+    ///
+    /// 1. The facts the shape does not cover are looked at again, each in a constant: a takeover is not allowed while translations of an older version are still to be dropped
+    ///    (`copies_pending`: a planned takeover becomes a copy of the same frame), and a debug build compares the plan with a fresh one (`plan_oracle`).
+    /// 2. The new frames (a zeroed page, or a copy of the inherited one), each recorded; a refusal (the frames, the index's memory, the job's kernel bytes for a leaf, or a walk's
+    ///    fence) gives back exactly what this call made (`write_undo`).
+    /// 3. A hole for each takeover whose leaf is not there yet (the leaf's memory and charge, undone the same way), so that step 4 needs nothing.
+    /// 4. The takeovers, which cannot fail now: a takeover moves a frame and its charge, and freeing it would lose the family's data, so it comes after everything that could
+    ///    fail. (Step 2 logs only this VMO's own other pages, so a takeover's frame has no stale translation outside this VMO: the condition is the one-page touch's empty log,
+    ///    taken at the plan.)
+    #[inline(never)]
+    fn write_apply<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        at: &mut PlanAt,
+    ) -> Result<(), VmoError> {
+        self.plan_recheck(id, first, PlanFor::Write, at);
+        self.write_make(mm, jobs, id, first, &at.pages)?;
+        // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since the plan
+        for (page, p) in (first..).zip(at.pages.iter()) {
+            let Planned::Take {
+                node,
+                page: op,
+                pfn,
+            } = *p
+            else {
+                continue;
+            };
+            if !self.take_over_from(jobs, (id, page), pfn, (node, op)) {
+                // (not reached, as above; a copy would keep the write correct, and its failure is reported as any other)
+                debug_assert!(false, "a planned takeover failed after its leaf was made");
+                self.plan_make(mm, jobs, id, page, Some(Hit::Frame(pfn, false)))
+                    .map_err(Self::fault_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Steps 2 and 3 of a write's apply: the new frames for the `Make` pages and the leaves for the `Take` pages, all undone on a refusal (`write_undo`). A frame of its own
+    /// (KT13).
+    #[inline(never)]
+    fn write_make<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        pages: &[Planned],
+    ) -> Result<(), VmoError> {
+        let fresh = pages
+            .iter()
+            .filter(|p| matches!(p, Planned::Make(_)))
+            .count();
+        let takes = pages
+            .iter()
+            .filter(|p| matches!(p, Planned::Take { .. }))
+            .count();
+        let mut done: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
+        done.try_reserve_exact(fresh)
+            .map_err(|_| VmoError::NoMemory)?;
+        let mut holes: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        holes
+            .try_reserve_exact(takes)
+            .map_err(|_| VmoError::NoMemory)?;
+        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
+        let log = self.log_mark();
+        let made = match self.write_fresh(mm, jobs, (id, first), pages, &mut done) {
+            Ok(()) => self.write_leaves(jobs, (id, first), pages, &mut holes),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
+            self.write_undo(mm, jobs, id, (&done, &holes), log);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Step 2 of a write's apply: a new frame for each `Make` page, each recorded in `done` (the page, and whether it was a hole) for the undo. A frame of its own (KT13).
+    #[inline(never)]
+    fn write_fresh<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, first): (u64, u64),
+        pages: &[Planned],
+        done: &mut alloc::vec::Vec<(u64, bool)>,
+    ) -> Result<(), VmoError> {
+        for (page, p) in (first..).zip(pages.iter()) {
+            let Planned::Make(hit) = *p else { continue };
+            let was_hole = self
+                .vmo(id)
+                .is_some_and(|v| v.committed.entry(page) == Entry::Hole);
+            self.plan_make(mm, jobs, id, page, hit)
+                .map_err(Self::fault_error)?;
+            done.push((page, was_hole));
+        }
+        Ok(())
+    }
+
+    /// Step 3 of a write's apply: a hole for each `Take` page whose leaf is not there yet, each recorded in `holes` for the undo. A frame of its own (KT13).
+    #[inline(never)]
+    fn write_leaves(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (id, first): (u64, u64),
+        pages: &[Planned],
+        holes: &mut alloc::vec::Vec<u64>,
+    ) -> Result<(), VmoError> {
+        for (page, p) in (first..).zip(pages.iter()) {
+            if matches!(p, Planned::Take { .. }) && self.write_leaf(jobs, id, page)? {
+                holes.push(page);
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 3 of a write's apply for `page` of VMO `id`: a hole, when the leaf that will hold the page is not there yet (`true`: one was made, for the undo). A frame of its
+    /// own (KT13).
+    #[inline(never)]
+    fn write_leaf(&mut self, jobs: &mut dyn JobsAt, id: u64, page: u64) -> Result<bool, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        if v.committed.has_leaf(page) {
+            return Ok(false);
+        }
+        v.put(jobs, page, None).map_err(VmoError::from_status)?;
+        Ok(true)
+    }
+
+    /// The status of a fault the apply of a plan met: what a write or commit answers (`Fenced` is `Busy`, the SNAPSHOT or supply fence: the caller waits and calls again).
+    fn fault_error(e: FaultError) -> VmoError {
+        match e {
+            FaultError::Quota => VmoError::Quota,
+            FaultError::NeedPager(_) => VmoError::NeedPager,
+            FaultError::Fenced => VmoError::Busy,
+            _ => VmoError::NoMemory,
+        }
+    }
+
+    /// A new frame of its own for `page` of VMO `id`, as the plan decided (`hit`: what the family showed there): a copy of the frame it showed, or zeros. The apply's only way to
+    /// make a page: the fence a walk puts up (`fenced`, not covered by the shape) is looked at here, and nothing is climbed. A frame of its own (KT13).
+    #[inline(never)]
+    fn plan_make<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        page: u64,
+        hit: Option<Hit>,
+    ) -> Result<Pfn, FaultError> {
+        if self.fenced(id, page, true) {
+            self.post_fence(id);
+            return Err(FaultError::Fenced);
+        }
+        let inherits = self.vmo(id).ok_or(FaultError::VmoGone)?.parent.is_some();
+        self.page_make(mm, jobs, id, page, hit, inherits)
+            .map(|(pfn, _)| pfn)
+    }
+
+    /// Plan pages `first .. end` of VMO `id` (VID4, the plan/apply split): from where `at` left off if the family's shape is as the last slice left it, else from the first
+    /// page, **a slice at a time**, each page one climb (and, for an inherited frame, the scan of the hidden node's children) in the budget of the section, and `Ok(false)`
+    /// when the budget ended. Changes nothing but a posted pager need. An error ends the plan (`NeedPager`, `NotCommitted`, `Gone`). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: first <= end, and both are page numbers of one VMO, which is below the user limit
+    #[inline(never)]
+    fn plan_range(
+        &mut self,
+        id: u64,
+        (first, end): (u64, u64),
+        kind: PlanFor,
+        at: &mut PlanAt,
+    ) -> Result<bool, VmoError> {
+        at.sync(self.slots.shape);
+        let want = (end - first) as usize;
+        if at.pages.capacity() < want {
+            at.pages
+                .try_reserve_exact(want - at.pages.len())
+                .map_err(|_| VmoError::NoMemory)?;
+        }
+        let may_take = !self.copies_pending();
+        let mut left = if at.holds() {
+            self.slots.len().saturating_add(1)
+        } else {
+            crate::mapwalk::WALK_BUDGET as usize
+        };
+        while at.pages.len() < want {
+            let page = first + at.pages.len() as u64;
+            let Some(p) = self.plan_page(id, page, (kind, may_take), &mut at.rs, &mut left)? else {
+                at.shape = self.slots.shape;
+                return Ok(false);
+            };
+            at.pages.push(p);
+            // (the next page's climb is its own; the restarts are the plan's)
+            at.rs = Resume {
+                restarts: at.rs.restarts,
+                ..Resume::NEW
+            };
+        }
+        at.shape = self.slots.shape;
+        Ok(true)
+    }
+
+    /// A page an ancestor holds a frame for: a takeover when the hidden node's only reader may take it (the scan of its children, a slice at a time), else a copy of the frame.
+    /// `None`: the scan ended its slice. A frame of its own (KT13).
+    #[inline(never)]
+    fn plan_inherited(
+        &self,
+        id: u64,
+        page: u64,
+        (found, pfn): (&ChainStep, Pfn),
+        may_take: bool,
+        rs: &mut Resume,
+        left: &mut usize,
+    ) -> Option<Planned> {
+        if may_take {
+            match self.takeover_scan(id, page, rs, left) {
+                Takeover::Source(node, op) => {
+                    return Some(Planned::Take {
+                        node,
+                        page: op,
+                        pfn,
+                    })
+                }
+                Takeover::No => {}
+                // (the scan ended its slice: the climb that came before it waits with it, and the shape says whether both still hold)
+                Takeover::More => {
+                    if let ChainStep::Found { node, page, .. } = *found {
+                        rs.found = Some((node, page, pfn));
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(Planned::Make(Some(Hit::Frame(pfn, false))))
+    }
+
+    /// What the plan decides for a page by what the climb found (`plan_page`). A frame of its own (KT13).
+    #[inline(never)]
+    fn plan_hit(
+        &mut self,
+        id: u64,
+        page: u64,
+        (kind, may_take, reserve): (PlanFor, bool, bool),
+        found: &ChainStep,
+        rs: &mut Resume,
+        left: &mut usize,
+    ) -> Result<Option<Planned>, VmoError> {
+        let hit = Self::hit_of(found);
+        match hit {
+            Some(Hit::Frame(_, true)) => Ok(Some(Planned::Own)),
+            Some(Hit::Frame(pfn, false)) => {
+                Ok(self.plan_inherited(id, page, (found, pfn), may_take, rs, left))
+            }
+            // (T324) out on swap: the slot is the page's only copy (a RESERVE VMO's page that is out on swap was committed): the swap pager is asked
+            Some(Hit::Swapped) => {
+                self.post_swap_need_for(found);
+                Err(VmoError::NeedPager)
+            }
+            // (OD192 point 3) a RESERVE page nobody committed is not there to be written
+            _ if reserve && kind == PlanFor::Write => Err(VmoError::NotCommitted),
+            // (MM9) a page nobody has, in a family with a pager: asked for, not zero
+            None => {
+                if self.post_need_for(found).is_some() {
+                    return Err(VmoError::NeedPager);
+                }
+                Ok(Some(Planned::Make(None)))
+            }
+            Some(Hit::Zero) => Ok(Some(Planned::Make(hit))),
+        }
+    }
+
+    /// What the plan decides for `page` of VMO `id` (`plan_range`): `None` when the slice ended (`rs` holds the climb, or the scan and the climb before it). A frame of its own
+    /// (KT13).
+    #[inline(never)]
+    fn plan_page(
+        &mut self,
+        id: u64,
+        page: u64,
+        (kind, may_take): (PlanFor, bool),
+        rs: &mut Resume,
+        left: &mut usize,
+    ) -> Result<Option<Planned>, VmoError> {
+        let reserve = self.vmo(id).ok_or(VmoError::Gone)?.reserve;
+        // (a commit leaves a page that holds a frame of its own alone, and for a stack's growth a page out on swap that is its own)
+        if let PlanFor::Commit { skip_swapped } = kind {
+            let held = self.vmo(id).is_some_and(|v| {
+                v.committed.contains(page)
+                    || (skip_swapped && matches!(v.committed.entry(page), Entry::Swap(_)))
+            });
+            if held {
+                return Ok(Some(Planned::Own));
+            }
+        }
+        let found = match self.found_of(id, page, rs, left) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(VmoError::Gone),
+        };
+        self.plan_hit(id, page, (kind, may_take, reserve), &found, rs, left)
+    }
+
+    /// The oracle of a step's plan (a debug build only): a plan made in slices whose shape did not move is the plan one hold makes now; a plan that is not this step's, or whose
+    /// shape moved, is a bug (the plan's last slice ended in this section). The units the fresh plan counts are not counted (`HOLD_UNITS`). A frame of its own (KT13).
+    #[cfg(debug_assertions)]
+    #[inline(never)]
+    fn plan_oracle_step(&self, id: u64, out_len: usize, plan: &StepPlan) {
+        let units = HOLD_UNITS.load(core::sync::atomic::Ordering::Relaxed);
+        let mut fresh = StepPlan::one_hold();
+        let r = self.range_plan(id, out_len, &mut fresh);
+        HOLD_UNITS.store(units, core::sync::atomic::Ordering::Relaxed);
+        debug_assert!(
+            r == Ok(true)
+                && plan.complete
+                && plan.shape == self.slots.shape
+                && fresh.shown == plan.shown
+                && fresh.anc == plan.anc,
+            "a step's plan differs from a fresh one: a change to the family was not counted by its shape"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn plan_oracle_step(&self, _: u64, _: usize, _: &StepPlan) {}
+
+    /// The facts a plan read that the shape counter does not cover, looked at again at the apply, each in a constant (VID4): whether a takeover is allowed now (a planned one
+    /// is a copy of the same frame when it is not), and, in a debug build, the plan itself against a fresh plan made in one hold (`plan_oracle`). A frame of its own (KT13).
+    #[inline(never)]
+    fn plan_recheck(&mut self, id: u64, first: u64, kind: PlanFor, at: &mut PlanAt) {
+        if self.copies_pending() {
+            for p in at.pages.iter_mut() {
+                if let Planned::Take { pfn, .. } = *p {
+                    *p = Planned::Make(Some(Hit::Frame(pfn, false)));
+                }
+            }
+        }
+        self.plan_oracle(id, first, kind, at);
+    }
+
+    /// The oracle of the plan (a debug build only): a plan made in slices, whose shape did not move, is the plan one hold makes now, page by page (a planned takeover and a copy
+    /// of the frame it would move are the same here: whether a takeover is allowed is not the shape's). Allocates nothing (a fresh plan would, and a test that makes the
+    /// N-th allocation fail would meet the oracle's). The units the fresh climbs count are not counted (`HOLD_UNITS`).
+    #[cfg(debug_assertions)]
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: the plan has a page for each page of the range, which is not empty
+    #[inline(never)]
+    fn plan_oracle(&mut self, id: u64, first: u64, kind: PlanFor, at: &PlanAt) {
+        let units = HOLD_UNITS.load(core::sync::atomic::Ordering::Relaxed);
+        let need = self.need;
+        let may_take = !self.copies_pending();
+        let same = |p: Planned| match p {
+            Planned::Take { pfn, .. } => Planned::Make(Some(Hit::Frame(pfn, false))),
+            other => other,
+        };
+        let mut agree = true;
+        for (page, p) in (first..).zip(at.pages.iter()) {
+            let mut rs = Resume::one_hold();
+            let fresh = self.plan_page(id, page, (kind, may_take), &mut rs, &mut 0);
+            agree &= matches!(fresh, Ok(Some(f)) if same(f) == same(*p));
+        }
+        HOLD_UNITS.store(units, core::sync::atomic::Ordering::Relaxed);
+        self.need = need;
+        debug_assert!(
+            agree,
+            "a plan whose shape did not move differs from a fresh one: a change to the family was not counted by its shape"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn plan_oracle(&mut self, _: u64, _: u64, _: PlanFor, _: &PlanAt) {}
 
     /// The bytes `offset .. offset + len` of VMO `id` were written (a `vmo_write`): the pages of a pager's VMO they touch are dirty. A frame of its
     /// own (KT13).
@@ -7224,250 +7856,7 @@ impl Vmos {
         Ok(true)
     }
 
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::expect_used,
-        clippy::indexing_slicing
-    )]
-    // INVARIANT: as `read`: the range was checked first; the committed lookup is of a page `page_for` committed in the loop above (nothing runs in between)
-    fn access<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        offset: u64,
-        len: usize,
-        mut each: impl FnMut(&mut Mm<M>, u64, core::ops::Range<usize>),
-    ) -> Result<(), VmoError> {
-        self.access_commit(mm, jobs, id, offset, len)?;
-        let vmo = self.vmo(id).expect("exists");
-        let mut done = 0;
-        while done < len {
-            let at = offset + done as u64;
-            let (page, inner) = (at / PAGE_SIZE, at % PAGE_SIZE);
-            let n = ((PAGE_SIZE - inner) as usize).min(len - done);
-            let pfn = vmo.committed.get(page).expect("committed above");
-            each(mm, (pfn << 12) + inner, done..done + n);
-            done += n;
-        }
-        Ok(())
-    }
-
-    /// The checks of `access`, and the commit of every page of the range first, so that a failure part-way leaves no half-written data. All or
-    /// nothing (T307 B, V2): a refused write leaves the VMO, the frames and the ledger exactly as they were. The steps, in an order in which only
-    /// the undoable ones can fail:
-    ///
-    /// 1. `write_plan` looks at every page and changes nothing: a page the VMO owns is done; a RESERVE page nobody committed is `NotCommitted`; a
-    ///    page nobody has in a family with a pager posts the need and is `NeedPager` (the pager is asked once, nothing to undo); an inherited frame
-    ///    nobody else sees is a takeover; every other page needs a new frame.
-    /// 2. The new frames (a zeroed page, or a copy of the inherited one), each recorded; a refusal (the frames, the index's memory or the job's
-    ///    kernel bytes for a leaf) gives back exactly what this call made (`write_undo`).
-    /// 3. A hole for each takeover whose leaf is not there yet (the leaf's memory and charge, undone the same way), so that step 4 needs nothing.
-    /// 4. The takeovers, which cannot fail now: a takeover moves a frame and its charge, and freeing it would lose the family's data, so it comes
-    ///    after everything that could fail. (Step 2 logs only this VMO's own other pages, so a takeover's frame has no stale translation outside
-    ///    this VMO: the condition is the one-page touch's empty log, taken at the plan.)
-    #[allow(clippy::arithmetic_side_effects)]
-    // INVARIANT: as `read`: the range is checked first, and it is not empty, so end - 1 does not underflow
-    #[inline(never)]
-    fn access_commit<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        offset: u64,
-        len: usize,
-    ) -> Result<(), VmoError> {
-        let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
-        if vmo.kind == VmoKind::Device {
-            return Err(VmoError::Device);
-        }
-        if vmo.read_only {
-            return Err(VmoError::ReadOnly);
-        }
-        let pages = vmo.pages;
-        let end = offset.checked_add(len as u64).ok_or(VmoError::OutOfRange)?;
-        if end > pages * PAGE_SIZE {
-            return Err(VmoError::OutOfRange);
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        let (fresh, takes) = self.write_plan(id, offset / PAGE_SIZE, (end - 1) / PAGE_SIZE + 1)?;
-        self.write_steps(mm, jobs, id, &fresh, &takes)
-    }
-
-    /// Steps 2 to 4 of `access_commit`: the new frames for `fresh`, the leaves and then the takeovers of `takes`, undone on a refusal. A frame of its
-    /// own (KT13).
-    #[inline(never)]
-    fn write_steps<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        fresh: &[u64],
-        takes: &[(u64, Pfn)],
-    ) -> Result<(), VmoError> {
-        self.write_make(mm, jobs, id, fresh, takes)?;
-        // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since
-        // the plan
-        for &(page, pfn) in takes {
-            if !self.take_over(jobs, id, page, pfn) {
-                // (not reached, as above; a copy would keep the write correct, and its failure is reported as any other)
-                debug_assert!(false, "a planned takeover failed after its leaf was made");
-                self.write_page(mm, jobs, id, page)
-                    .map_err(|_| VmoError::NoMemory)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Steps 2 and 3 of `access_commit`: the new frames for `fresh` and the leaves for `takes`, all undone on a refusal (`write_undo`). A frame of its
-    /// own (KT13).
-    #[inline(never)]
-    fn write_make<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        fresh: &[u64],
-        takes: &[(u64, Pfn)],
-    ) -> Result<(), VmoError> {
-        let mut done: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
-        done.try_reserve_exact(fresh.len())
-            .map_err(|_| VmoError::NoMemory)?;
-        let mut holes: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-        holes
-            .try_reserve_exact(takes.len())
-            .map_err(|_| VmoError::NoMemory)?;
-        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
-        let log = self.log_mark();
-        let made = match self.write_fresh(mm, jobs, id, fresh, &mut done) {
-            Ok(()) => self.write_leaves(jobs, id, takes, &mut holes),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = made {
-            self.write_undo(mm, jobs, id, (&done, &holes), log);
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    /// Step 2 of `access_commit`: a new frame for each page of `fresh`, each recorded in `done` (the page, and whether it was a hole) for the undo. A
-    /// frame of its own (KT13).
-    #[inline(never)]
-    fn write_fresh<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        fresh: &[u64],
-        done: &mut alloc::vec::Vec<(u64, bool)>,
-    ) -> Result<(), VmoError> {
-        for &page in fresh {
-            let was_hole = self
-                .vmo(id)
-                .is_some_and(|v| v.committed.entry(page) == Entry::Hole);
-            self.write_page(mm, jobs, id, page).map_err(|e| match e {
-                FaultError::Quota => VmoError::Quota,
-                FaultError::NeedPager(_) => VmoError::NeedPager,
-                FaultError::Fenced => VmoError::Busy,
-                _ => VmoError::NoMemory,
-            })?;
-            done.push((page, was_hole));
-        }
-        Ok(())
-    }
-
-    /// Step 3 of `access_commit`: a hole for each takeover of `takes` whose leaf is not there yet, each recorded in `holes` for the undo. A frame of
-    /// its own (KT13).
-    #[inline(never)]
-    fn write_leaves(
-        &mut self,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        takes: &[(u64, Pfn)],
-        holes: &mut alloc::vec::Vec<u64>,
-    ) -> Result<(), VmoError> {
-        for &(page, _) in takes {
-            if self.write_leaf(jobs, id, page)? {
-                holes.push(page);
-            }
-        }
-        Ok(())
-    }
-
-    /// Step 3 of `access_commit` for `page` of VMO `id`: a hole, when the leaf that will hold the page is not there yet (`true`: one was made, for
-    /// the undo). A frame of its own (KT13).
-    #[inline(never)]
-    fn write_leaf(&mut self, jobs: &mut dyn JobsAt, id: u64, page: u64) -> Result<bool, VmoError> {
-        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
-        if v.committed.has_leaf(page) {
-            return Ok(false);
-        }
-        v.put(jobs, page, None).map_err(VmoError::from_status)?;
-        Ok(true)
-    }
-
-    /// A page of its own for `page` of VMO `id`, for a write, never by a takeover (`write_steps`). A frame of its own (KT13).
-    #[inline(never)]
-    fn write_page<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        page: u64,
-    ) -> Result<(Pfn, bool), FaultError> {
-        self.page_for_hold(mm, jobs, id, page, (true, false, false))
-    }
-
-    /// Step 1 of `access_commit`: pages `first .. end` of VMO `id` (in its range, not read-only), changing nothing but a posted pager need. The pages
-    /// that need a new frame, and the takeovers (the page and the inherited frame). A frame of its own (KT13).
-    #[allow(clippy::type_complexity)]
-    #[inline(never)]
-    fn write_plan(
-        &mut self,
-        id: u64,
-        first: u64,
-        end: u64,
-    ) -> Result<(alloc::vec::Vec<u64>, alloc::vec::Vec<(u64, Pfn)>), VmoError> {
-        let reserve = self.vmo(id).ok_or(VmoError::Gone)?.reserve;
-        // (not while translations of an older version are still to be dropped: as `page_found`)
-        let may_take = !self.copies_pending();
-        let mut fresh: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-        let mut takes: alloc::vec::Vec<(u64, Pfn)> = alloc::vec::Vec::new();
-        for page in first..end {
-            match self.lookup_hit(id, page) {
-                Some(Hit::Frame(_, true)) => continue,
-                Some(Hit::Frame(pfn, false))
-                    if may_take && self.takeover_source(id, page).is_some() =>
-                {
-                    takes.try_reserve(1).map_err(|_| VmoError::NoMemory)?;
-                    takes.push((page, pfn));
-                    continue;
-                }
-                Some(Hit::Frame(..)) => {}
-                // (T324) out on swap: the slot is the page's only copy (a RESERVE VMO's page that is out on swap was committed): the swap pager is asked
-                Some(Hit::Swapped) => {
-                    self.post_swap_need(id, page);
-                    return Err(VmoError::NeedPager);
-                }
-                // (OD192 point 3) a RESERVE page nobody committed is not there to be written
-                _ if reserve => return Err(VmoError::NotCommitted),
-                // (MM9) a page nobody has, in a family with a pager: asked for, not zero
-                None => {
-                    if self.post_need(id, page).is_some() {
-                        return Err(VmoError::NeedPager);
-                    }
-                }
-                Some(Hit::Zero) => {}
-            }
-            fresh.try_reserve(1).map_err(|_| VmoError::NoMemory)?;
-            fresh.push(page);
-        }
-        Ok((fresh, takes))
-    }
-
-    /// Undo a refused `access_commit`: the new frames back (a page that was a hole is one again, in the leaf it never left, so this needs no memory),
+    /// Undo a refused write: the new frames back (a page that was a hole is one again, in the leaf it never left, so this needs no memory),
     /// the holes made for takeovers cleared, with the leaves they made and their charge, and the copy log as it was (`log`: the logger's run's length and
     /// newest entry, which a copy may have extended): no translation changed, so nothing is owed. A frame of its own (KT13).
     #[inline(never)]
@@ -7502,9 +7891,7 @@ impl Vmos {
     /// when it was made, so this only takes frames; in a RESERVE VMO it is the commit itself: the pages not committed yet are charged to the VMO's job
     /// (and the machine's commit) first, and a refusal is `Quota` (the job) or `NoMemory` (the machine). All or nothing: if the job's limit or the frames
     /// run out, everything this call committed is given back and the VMO and the ledger are exactly as before. Pages already committed are left as they
-    /// are. Device memory is never committed this way.
-    #[allow(clippy::expect_used, clippy::indexing_slicing)]
-    // INVARIANT: the id was looked up at the top and `committed` was checked in the same call; first + pages was checked against the VMO's size
+    /// are. Device memory is never committed this way. **In one hold** (the kernel's own commits); `vmo_commit` slices the plan (`commit_step`).
     pub fn commit<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -7513,7 +7900,7 @@ impl Vmos {
         first: u64,
         pages: u64,
     ) -> Result<(), VmoError> {
-        self.commit_batch(mm, jobs, id, (first, pages), false)
+        self.commit_whole(mm, jobs, id, (first, pages), false)
     }
 
     /// `commit` for a grow-down stack's batch (KLIM4): a page out on swap is committed and charged already, and is left alone, where `vmo_commit` of it posts the
@@ -7526,80 +7913,117 @@ impl Vmos {
         first: u64,
         pages: u64,
     ) -> Result<(), VmoError> {
-        self.commit_batch(mm, jobs, id, (first, pages), true)
+        self.commit_whole(mm, jobs, id, (first, pages), true)
     }
 
-    #[allow(clippy::expect_used, clippy::indexing_slicing)]
-    // INVARIANT: as `commit`
-    fn commit_batch<M: PhysMem>(
+    /// `commit` and `commit_growth` in one hold. A frame of its own (KT13).
+    #[inline(never)]
+    fn commit_whole<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        range: (u64, u64),
+        skip_swapped: bool,
+    ) -> Result<(), VmoError> {
+        let mut at = PlanAt::one_hold();
+        if !self.commit_step(mm, jobs, id, range, skip_swapped, &mut at)? {
+            debug_assert!(false, "a plan that holds ends in one slice");
+            return Err(VmoError::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// One section of a commit (VID4, the plan/apply split, as `write_step`): plan the pages a slice at a time, and when every page is planned apply the plan in the same section
+    /// (`Ok(true)`), with no climb and no scan: at most one frame made or moved for each page. `Ok(false)`: the budget ended, nothing was changed; the caller ends its section,
+    /// opens it again and calls again with the same `at` and arguments (`vmo_commit`). `skip_swapped`: `commit_growth`.
+    pub fn commit_step<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         id: u64,
         (first, pages): (u64, u64),
         skip_swapped: bool,
-    ) -> Result<(), VmoError> {
-        let (end, mut done, paid) = self.commit_plan(mm, jobs, id, first, pages)?;
-        for page in first..end {
-            if self.vmo(id).is_some_and(|v| {
-                v.committed.contains(page)
-                    || (skip_swapped && matches!(v.committed.entry(page), Entry::Swap(_)))
-            }) {
-                continue;
-            }
-            // (an inherited frame no other node sees is taken over, as a touch does: the hidden node must not keep a frame nobody sees, or a page
-            // would hold more frames than its owners are charged for (OD192). A takeover takes no frame and is not undone: it only moves the frame
-            // to the VMO that is the one to see it)
-            // (what the page was before: the frame an ancestor shows for it, which a takeover keeps, and whether it was a hole, which an undo restores)
-            let (pre, was_hole) = self.commit_before(id, page);
-            match self.page_for_hold(mm, jobs, id, page, (true, true, true)) {
-                Ok(_) => {
-                    let own = self.vmo(id).and_then(|v| match v.committed.entry(page) {
-                        Entry::Frame(pfn) => Some(pfn),
-                        _ => None,
-                    });
-                    if own.is_some() && own != pre {
-                        done.push((page, was_hole));
-                    }
+        at: &mut PlanAt,
+    ) -> Result<bool, VmoError> {
+        let end = self.commit_checks(id, first, pages)?;
+        let kind = PlanFor::Commit { skip_swapped };
+        if !self.plan_range(id, (first, end), kind, at)? {
+            return Ok(false);
+        }
+        self.plan_recheck(id, first, kind, at);
+        self.commit_apply(mm, jobs, id, first, at)?;
+        Ok(true)
+    }
+
+    /// One page of a commit's apply: `Some((page, was a hole))` when a frame was made for it, `None` when it was its own or taken over. A frame of its own (KT13).
+    #[inline(never)]
+    fn commit_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        page: u64,
+        p: Planned,
+    ) -> Result<Option<(u64, bool)>, VmoError> {
+        let hit = match p {
+            Planned::Own => return Ok(None),
+            Planned::Take {
+                node,
+                page: op,
+                pfn,
+            } => {
+                if self.fenced(id, page, true) {
+                    self.post_fence(id);
+                    return Err(VmoError::Busy);
                 }
+                if self.take_over_from(jobs, (id, page), pfn, (node, op)) {
+                    return Ok(None);
+                }
+                Some(Hit::Frame(pfn, false))
+            }
+            Planned::Make(hit) => hit,
+        };
+        let was_hole = self
+            .vmo(id)
+            .is_some_and(|v| matches!(v.committed.entry(page), Entry::Hole));
+        match self.plan_make(mm, jobs, id, page, hit) {
+            Ok(_) => Ok(Some((page, was_hole))),
+            Err(e) => Err(Self::fault_error(e)),
+        }
+    }
+
+    /// The apply of a commit's plan: the commit a RESERVE VMO's new pages are charged (the pages nobody shows a frame for, `paid`), the list for this call's commits (room
+    /// for every page it would commit, allocated before the first frame is taken: KT9), and then the pages in order, a frame made (`done`, for the undo) or an inherited frame
+    /// no other node sees taken over (a takeover takes no frame and is not undone: it only moves the frame to the VMO that is the one to see it, so a hidden node does not
+    /// keep a frame nobody sees, or a page would hold more frames than its owners are charged for, OD192). A refusal gives back what this call made. A frame of its own (KT13).
+    #[inline(never)]
+    fn commit_apply<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        at: &PlanAt,
+    ) -> Result<(), VmoError> {
+        let (mut done, paid) = self.commit_plan(mm, jobs, id, &at.pages)?;
+        for (page, p) in (first..).zip(at.pages.iter()) {
+            match self.commit_page(mm, jobs, id, page, *p) {
+                Ok(Some(made)) => done.push(made),
+                Ok(None) => {}
                 Err(e) => {
                     self.commit_undo(mm, jobs, id, done, paid);
-                    return Err(match e {
-                        FaultError::NeedPager(_) => VmoError::NeedPager,
-                        FaultError::Quota => VmoError::Quota,
-                        FaultError::Fenced => VmoError::Busy,
-                        _ => VmoError::NoMemory,
-                    });
+                    return Err(e);
                 }
             }
         }
         Ok(())
     }
 
-    /// The frame an ancestor shows for `page` of VMO `id` (what a takeover would keep), and whether the page is an explicit hole.
+    /// The checks of `commit`: the VMO is not the source of a supply under way (the call waits for the supply's walk, lending, and is made again: `walk_refused`), not
+    /// device memory, not read-only, and the range is inside it. The end of the range. A frame of its own (KT13).
     #[inline(never)]
-    fn commit_before(&self, id: u64, page: u64) -> (Option<Pfn>, bool) {
-        let hole = self
-            .vmo(id)
-            .is_some_and(|v| matches!(v.committed.entry(page), Entry::Hole));
-        match self.lookup_hit(id, page) {
-            Some(Hit::Frame(pfn, false)) => (Some(pfn), hole),
-            _ => (None, hole),
-        }
-    }
-
-    /// The checks of `commit`: the end of the range, the commit a RESERVE VMO's new pages are charged (made now: the pages, `paid`), and the list for
-    /// this call's commits (room for every page it would commit, allocated before the first frame is taken: KT9). A frame of its own (KT13).
-    #[inline(never)]
-    fn commit_plan<M: PhysMem>(
-        &mut self,
-        mm: &Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        first: u64,
-        pages: u64,
-    ) -> Result<(u64, Committed, u64), VmoError> {
-        // (the source of a supply under way: the call waits for the supply's walk, lending, and is made again: `walk_refused`)
+    fn commit_checks(&mut self, id: u64, first: u64, pages: u64) -> Result<u64, VmoError> {
         if self.vmo(id).is_some_and(|v| {
             v.kind != VmoKind::Device && !v.read_only && v.walk & WALK_SUPPLYING != 0
         }) {
@@ -7616,16 +8040,33 @@ impl Vmos {
         if end > vmo.pages {
             return Err(VmoError::OutOfRange);
         }
-        // Refuse at once what cannot fit (no frames taken and given back for nothing): count the pages
-        // this call would take frames for and compare with the free frames.
-        let needed = (first..end).filter(|p| !vmo.committed.contains(*p)).count() as u64;
+        Ok(end)
+    }
+
+    /// The charge of a commit, from its plan: refuse at once what cannot fit (no frames taken and given back for nothing: the pages this call would take frames for against
+    /// the free frames), the commit a RESERVE VMO's new pages are charged (made now: the pages nobody showed a frame for, `paid`), and the list for this call's commits (room
+    /// for every page it would commit, allocated before the first frame is taken: KT9). A frame of its own (KT13).
+    #[inline(never)]
+    fn commit_plan<M: PhysMem>(
+        &mut self,
+        mm: &Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        pages: &[Planned],
+    ) -> Result<(alloc::vec::Vec<(u64, bool)>, u64), VmoError> {
+        let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
+        let needed = pages.iter().filter(|p| **p != Planned::Own).count() as u64;
         if needed > mm.db.free_count() as u64 {
             return Err(VmoError::NoMemory);
         }
         // (a RESERVE VMO: the pages nobody shows a frame for are the ones committed now; one that is inherited is committed already)
         let fresh = if vmo.reserve {
-            (first..end)
-                .filter(|&p| !matches!(self.lookup_hit(id, p), Some(Hit::Frame(..) | Hit::Swapped)))
+            pages
+                .iter()
+                .filter(|p| {
+                    matches!(p, Planned::Make(hit)
+                        if !matches!(hit, Some(Hit::Frame(..) | Hit::Swapped)))
+                })
                 .count() as u64
         } else {
             0
@@ -7642,7 +8083,7 @@ impl Vmos {
                 v.charge = v.charge.saturating_add(fresh);
             }
         }
-        Ok((end, done, fresh))
+        Ok((done, fresh))
     }
 
     /// Undo a failed `commit`'s commits: frames back, the commit it charged back.
@@ -8022,12 +8463,125 @@ impl Vmos {
     ///
     /// The commit (OD192): an ordinary VMO keeps what it was charged (its pages read as zeros and can be touched again); a RESERVE VMO, or a pager's,
     /// gives back one page of its charge for each page it had committed, in this section, as the frames are detached.
+    /// **In one hold**, plan and apply together (the host tests', and the kernel's own decommits that cannot end their section); the kernel's call slices the plan
+    /// (`range_plan`, then `range_step_planned` in the section where it ended).
     pub fn range_step(
         &mut self,
         jobs: &mut dyn JobsAt,
         id: u64,
         out: &mut [Pfn],
         pinned: &dyn Fn(Pfn, u32) -> bool,
+    ) -> Result<RangeStep, VmoError> {
+        let mut plan = StepPlan::one_hold();
+        if !self.range_plan(id, out.len(), &mut plan)? {
+            debug_assert!(false, "a plan that holds ends in one slice");
+            return Err(VmoError::NoMemory);
+        }
+        self.range_step_planned(jobs, id, out, pinned, Some(&plan))
+    }
+
+    /// Does a step of VMO `id` need a plan (a RESERVE VMO that has a parent: what it credits depends on what the chain above it shows)? Every other step is applied with
+    /// none (`range_step_planned` with `None`), so a batch holds a plan's memory only for the steps that need one.
+    pub fn range_needs_plan(&self, id: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.reserve && v.parent.is_some())
+    }
+
+    /// One page of a range step's plan: the climb for the page `plan.next`, a slice of it at most. `false`: the slice ended (the climb waits in the plan). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the page is below the user limit
+    #[inline(never)]
+    fn plan_step_page(
+        &self,
+        id: u64,
+        (parent, windowed): (Option<Link>, bool),
+        plan: &mut StepPlan,
+        left: &mut usize,
+    ) -> bool {
+        let pg = plan.next;
+        // (a window page: from the VMO itself; outside it: from the parent, the VMO's own entry having gone with the step)
+        let start = match parent {
+            Some(l) if !windowed => pg
+                .checked_add(l.offset)
+                .and_then(|up| self.chain_start(l.id, up, None)),
+            _ => self.chain_start(id, pg, None),
+        };
+        if let Some(start) = start {
+            let Some(step) = self.climb_within(&start, ChainGoal::Entry, &mut plan.rs, left) else {
+                plan.shape = self.slots.shape;
+                plan.began = true;
+                return false;
+            };
+            if matches!(Self::hit_of(&step), Some(Hit::Frame(..) | Hit::Swapped)) {
+                plan.set(windowed, pg - plan.lo);
+            }
+        }
+        plan.rs = Resume {
+            restarts: plan.rs.restarts,
+            ..Resume::NEW
+        };
+        plan.next = pg + 1;
+        plan.began = true;
+        true
+    }
+
+    /// The plan of a step (VID4, the plan/apply split): what a RESERVE VMO that inherits needs of the family to credit the pages the step takes, found **a slice at a time**
+    /// (at most `WALK_BUDGET` links of the chains in all in this section; `Ok(false)`: the budget ended, nothing was changed, and the caller ends its section, opens it again
+    /// and calls again with the same `plan`). A plan whose last slice left the family's shape as it is is applied in that section by `range_step_planned`. A VMO that needs
+    /// nothing of the family (not RESERVE, or nothing it inherits) is planned at once. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: pages are below the user limit, so lo + 64 and lo + RANGE_SPAN do not overflow
+    #[inline(never)]
+    pub fn range_plan(
+        &self,
+        id: u64,
+        out_len: usize,
+        plan: &mut StepPlan,
+    ) -> Result<bool, VmoError> {
+        let v = self.vmo(id).ok_or(VmoError::Gone)?;
+        let Some((lo, end)) = v.busy else {
+            return Err(VmoError::OutOfRange);
+        };
+        plan.sync(self.slots.shape, lo);
+        if plan.complete {
+            return Ok(true);
+        }
+        let (parent, inherit, reserve) = (v.parent, v.inherit, v.reserve);
+        let was = v.restore.get().map(|(_, i)| i);
+        let windowed = parent.is_some() && lo < inherit;
+        // (the pages of the window a RESERVE VMO shows a frame for before the step turns them into holes; and, outside it, the pages of the window a shrink cut that an
+        // ancestor shows a frame for: what `credit_step` and `shadowing_own` count)
+        let stop = match (reserve, windowed, was, parent) {
+            (true, true, _, _) => end.min(inherit).min(lo + out_len.min(64) as u64),
+            (true, false, Some(w), Some(_)) => end.min(lo + RANGE_SPAN).min(w),
+            _ => lo,
+        };
+        let mut left = if plan.rs.holds() {
+            self.slots.len().saturating_add(1)
+        } else {
+            crate::mapwalk::WALK_BUDGET as usize
+        };
+        if !plan.began {
+            plan.next = lo;
+        }
+        while plan.next < stop {
+            if !self.plan_step_page(id, (parent, windowed), plan, &mut left) {
+                return Ok(false);
+            }
+        }
+        plan.shape = self.slots.shape;
+        plan.complete = true;
+        Ok(true)
+    }
+
+    /// The apply of a step: take the pages, as `range_step` says, with what the plan found (and nothing climbed). The plan is the one whose last slice ended in this section; a
+    /// debug build compares it with a fresh one made in one hold, and a plan that is not this step's (or whose shape moved: not reached) is made again here in one hold.
+    pub fn range_step_planned(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        out: &mut [Pfn],
+        pinned: &dyn Fn(Pfn, u32) -> bool,
+        plan: Option<&StepPlan>,
     ) -> Result<RangeStep, VmoError> {
         // (at most 64 pages a step: the mask below says which of them a RESERVE VMO had committed)
         let out_len = out.len().min(64);
@@ -8042,17 +8596,56 @@ impl Vmos {
         // the pages of the window a RESERVE VMO shows a frame for (its own or an ancestor's), before the step turns them into holes
         // (a shrink has cut the window already: the pages it cut, which a RESERVE VMO showed through its parent, are still charged to it, and are
         // credited by the steps that take the range)
+        // (a plan that is not this step's, or whose shape moved since its last slice, is never applied: the caller applies it in the section where it ended)
+        // (a step that needs nothing of the family has no plan: `range_needs_plan`)
+        let plan = match plan {
+            Some(p) => {
+                if !(p.complete && p.lo == lo && p.shape == self.slots.shape) {
+                    debug_assert!(false, "a step's plan is stale");
+                    return Err(VmoError::Busy);
+                }
+                self.plan_oracle_step(id, out_len, p);
+                p
+            }
+            None => {
+                debug_assert!(!(reserve && has_parent), "a step with no plan needs none");
+                &NO_PLAN
+            }
+        };
+        self.step_apply(
+            jobs,
+            id,
+            (lo, end, inherit),
+            (reserve, windowed),
+            (out, pinned),
+            plan,
+        )
+    }
+
+    /// The apply of a planned step: the credit, the pages taken. A frame of its own (KT13).
+    #[inline(never)]
+    fn step_apply(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (lo, end, inherit): (u64, u64, u64),
+        (reserve, windowed): (bool, bool),
+        (out, pinned): (&mut [Pfn], &dyn Fn(Pfn, u32) -> bool),
+        plan: &StepPlan,
+    ) -> Result<RangeStep, VmoError> {
+        let out_len = out.len();
         let (shown, was) = self.step_view(
             id,
             (lo, end, inherit),
             (reserve && windowed, out_len as u64, reserve && !windowed),
+            plan,
         );
         let (at, n, err) = self.step_take_credit(
             jobs,
             id,
             (lo, end, inherit),
             (windowed, out, pinned),
-            (reserve, shown, was),
+            (reserve, shown, was, plan),
         )?;
         let done = err.is_none() && at >= end;
         self.detached = self.detached.saturating_add(n as u64);
@@ -8074,12 +8667,12 @@ impl Vmos {
         id: u64,
         at: (u64, u64, u64),
         how: (bool, &mut [Pfn], &dyn Fn(Pfn, u32) -> bool),
-        credit: (bool, u64, Option<u64>),
+        credit: (bool, u64, Option<u64>, &StepPlan),
     ) -> Result<(u64, usize, Option<VmoError>), VmoError> {
         let (lo, windowed) = (at.0, how.0);
         let (next, n, err, tracked, kept) = self.step_take(jobs, id, at, how)?;
         if tracked {
-            let (reserve, shown, was) = credit;
+            let (reserve, shown, was, plan) = credit;
             // (pages the step kept because their frames are pinned are still committed: nothing is given back for them)
             // (outside the window `kept` counts the swap slots the step cleared: each was a committed page that goes, as a frame does)
             let (gone, shown) = if windowed {
@@ -8087,7 +8680,13 @@ impl Vmos {
             } else {
                 ((n as u64).saturating_add(kept), shown)
             };
-            self.credit_step(jobs, id, (lo, next, gone), (reserve, windowed, shown, was));
+            self.credit_step(
+                jobs,
+                id,
+                (lo, next, gone),
+                (reserve, windowed, shown, was),
+                plan,
+            );
         }
         Ok((next, n, err))
     }
@@ -8125,15 +8724,16 @@ impl Vmos {
         id: u64,
         at: (u64, u64, u64),
         mask: (bool, u64, bool),
+        plan: &StepPlan,
     ) -> (u64, Option<u64>) {
-        let (lo, end, inherit) = at;
+        let (lo, end, _) = at;
         let was = self.vmo(id).and_then(|v| v.restore.get()).map(|(_, i)| i);
         let shown = if mask.0 {
-            self.shown_mask(id, lo, end.min(inherit).min(lo.saturating_add(mask.1)))
+            plan.shown
         } else if let (true, Some(w)) = (mask.2, was) {
             // (outside the window of a shrunk RESERVE VMO: the pages the step is about to clear that hold a frame of the VMO's own and also show one of an ancestor's
             // are one charged page each, which `credit_step` would count twice, once as the VMO's own and once as inherited: their number goes in `shown`)
-            self.shadowing_own(id, lo, end, mask.1, w)
+            self.shadowing_own(id, (lo, end, mask.1, w), plan)
         } else {
             0
         };
@@ -8143,9 +8743,16 @@ impl Vmos {
     /// How many of the first `entries` index entries of VMO `id` from `lo` (below `end`, within one step's span) are a frame or a swap slot of its own on a
     /// page below `was` that an ancestor shows a frame for too (the entries `clear_step` clears next).
     #[inline(never)]
-    fn shadowing_own(&self, id: u64, lo: u64, end: u64, entries: u64, was: u64) -> u64 {
+    fn shadowing_own(
+        &self,
+        id: u64,
+        (lo, end, entries, was): (u64, u64, u64, u64),
+        plan: &StepPlan,
+    ) -> u64 {
         let Some(v) = self.vmo(id) else { return 0 };
-        let Some(link) = v.parent else { return 0 };
+        if v.parent.is_none() {
+            return 0;
+        }
         let limit = end.min(lo.saturating_add(RANGE_SPAN));
         let (mut at, mut seen, mut n) = (lo, 0u64, 0u64);
         while at < limit && seen < entries {
@@ -8158,16 +8765,9 @@ impl Vmos {
             seen = seen.saturating_add(1);
             at = pg.saturating_add(1);
             let own = matches!(e, Entry::Frame(_) | Entry::Swap(_));
-            if own && pg < was {
-                let up = pg.checked_add(link.offset);
-                if up.is_some_and(|u| {
-                    matches!(
-                        self.lookup_hit_inh(link.id, u, None),
-                        Some(Hit::Frame(..) | Hit::Swapped)
-                    )
-                }) {
-                    n = n.saturating_add(1);
-                }
+            // (what an ancestor shows there is in the plan: no climb)
+            if own && pg < was && plan.anc_bit(pg.saturating_sub(lo)) {
+                n = n.saturating_add(1);
             }
         }
         n
@@ -8182,6 +8782,7 @@ impl Vmos {
         id: u64,
         span: (u64, u64, u64),
         how: (bool, bool, u64, Option<u64>),
+        plan: &StepPlan,
     ) {
         let ((lo, at, n), (reserve, windowed, shown, was)) = (span, how);
         let mut gave = if reserve && windowed {
@@ -8193,42 +8794,13 @@ impl Vmos {
             if let Some(w) = was {
                 // (`shown` is the number of pages counted in both: see `step_view`)
                 gave = gave
-                    .saturating_add(self.inherited_shown(id, lo, at.min(w), w))
+                    .saturating_add(plan.anc_count(lo, at.min(w)))
                     .saturating_sub(shown);
             }
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.credit_tracked(jobs, gave);
         }
-    }
-
-    /// How many of the pages `lo .. stop` of VMO `id` show a frame of an ancestor (the window the VMO inherited was `was` pages).
-    #[inline(never)]
-    fn inherited_shown(&self, id: u64, lo: u64, stop: u64, was: u64) -> u64 {
-        (lo..stop)
-            .filter(|&pg| {
-                match self.lookup_hit_inh(id, pg, Some(was)) {
-                    Some(Hit::Frame(_, false)) => true,
-                    // (an ancestor's page that is out on swap: the VMO's own entry is not the slot)
-                    Some(Hit::Swapped) => self
-                        .vmo(id)
-                        .is_some_and(|v| !matches!(v.committed.entry(pg), Entry::Swap(_))),
-                    _ => false,
-                }
-            })
-            .count() as u64
-    }
-
-    /// Bit `k` is set when page `lo + k` (below `stop`, at most 64 of them) of VMO `id` shows a frame, its own or an ancestor's.
-    #[inline(never)]
-    fn shown_mask(&self, id: u64, lo: u64, stop: u64) -> u64 {
-        let mut shown = 0u64;
-        for (bit, pg) in (lo..stop).enumerate() {
-            if matches!(self.lookup_hit(id, pg), Some(Hit::Frame(..) | Hit::Swapped)) {
-                shown |= 1u64.checked_shl(bit as u32).unwrap_or(0);
-            }
-        }
-        shown
     }
 
     /// How many of the pages `shown` marks lie in the first `span` pages a step took.
@@ -8476,24 +9048,6 @@ impl Vmos {
         }))
     }
 
-    /// `page_for` in one hold: for the callers that cannot end their section (a call's all-or-nothing steps, the merge's).
-    fn page_for_hold<M: PhysMem>(
-        &mut self,
-        mm: &mut Mm<M>,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        page: u64,
-        flags: (bool, bool, bool),
-    ) -> Result<(Pfn, bool), FaultError> {
-        match self.page_for(mm, jobs, id, page, flags, &mut Resume::one_hold())? {
-            Pg::Got { pfn, own, .. } => Ok((pfn, own)),
-            Pg::More => {
-                debug_assert!(false, "a walk that holds ends in one slice");
-                Err(FaultError::NoMemory)
-            }
-        }
-    }
-
     /// Does a walk over the mappings of VMO `id` hold this access to its page `page` off (T335 slice C, `FaultError::Fenced`)? The source of a supply
     /// under way, whole (a page mapped again now would keep its frame from moving); and, while a SNAPSHOT of the VMO walks, a **write** to a page the VMO
     /// does not own (the SNAPSHOT fence: a copy, a takeover or a fresh page waits for the walk that takes the write permission off the source's
@@ -8519,6 +9073,17 @@ impl Vmos {
         self.flag(&PAGER_NEED_PENDING, true);
     }
 
+    /// `found_of` with a slice's budget (the fault's). A frame of its own (KT13).
+    #[inline(never)]
+    fn found_in_a_slice(
+        &self,
+        id: u64,
+        page: u64,
+        rs: &mut Resume,
+    ) -> Result<Option<ChainStep>, FaultError> {
+        self.found_of(id, page, rs, &mut (crate::mapwalk::WALK_BUDGET as usize))
+    }
+
     /// The first half of `page_for`: the page as the family has it (`Done`: the frame to map, and whether the VMO owns it, or an inherited
     /// frame taken over), or `Make`: a new frame of this VMO is needed (what the lookup found, and whether the VMO inherits), or `More`: the climb (or the
     /// scan of a takeover) ended its slice. A frame of its own (KT13).
@@ -8538,7 +9103,7 @@ impl Vmos {
             return Err(FaultError::NoRegion);
         }
         let inherits = v.parent.is_some();
-        let Some(found) = self.found_of(id, page, rs)? else {
+        let Some(found) = self.found_in_a_slice(id, page, rs)? else {
             return Ok(PageFound::More);
         };
         self.page_decide(
@@ -8596,6 +9161,7 @@ impl Vmos {
         id: u64,
         page: u64,
         rs: &mut Resume,
+        left: &mut usize,
     ) -> Result<Option<ChainStep>, FaultError> {
         let resumed = rs.sync(self.slots.shape);
         if let Some((node, page, pfn)) = rs.found.take().filter(|_| resumed) {
@@ -8611,7 +9177,7 @@ impl Vmos {
         let start = self
             .chain_start(id, page, None)
             .ok_or(FaultError::VmoGone)?;
-        Ok(self.climb(&start, ChainGoal::Entry, rs))
+        Ok(self.climb_within(&start, ChainGoal::Entry, rs, left))
     }
 
     /// The second half of `page_found`: a read of a hole maps the zero frame, a write may take over the inherited frame, and else a frame is to be made. A
@@ -8638,7 +9204,7 @@ impl Vmos {
         // still reads through; not for `commit`, whose undo frees what it made)
         if let (true, true, Some(Hit::Frame(pfn, false))) = (may_take, !self.copies_pending(), hit)
         {
-            match self.takeover_scan(id, page, rs) {
+            match self.takeover_scan(id, page, rs, &mut (crate::mapwalk::WALK_BUDGET as usize)) {
                 Takeover::Source(node, op) => {
                     if self.take_over_from(jobs, (id, page), pfn, (node, op)) {
                         return Ok(PageFound::Done(pfn, true, Some((id, page))));
@@ -8659,10 +9225,13 @@ impl Vmos {
         Ok(PageFound::Make(hit, inherits))
     }
 
-    /// Whether the VMO owns the frame at `page` (it is not one it inherits). A frame of its own (KT13).
+    /// Whether the VMO owns the frame at `page` (it is not one it inherits, and, of a pager's VMO, the page is dirty: `frame_info`'s `own`). **No climb** (VID4): the VMO owns a
+    /// frame there exactly when its own index has one (a hole or a slot is not one, and a read-only child owns nothing), whatever its chain. A frame of its own (KT13).
     #[inline(never)]
     fn frame_owned(vmos: &Vmos, id: u64, page: u64) -> bool {
-        vmos.frame_info(id, page).is_some_and(|(_, own)| own)
+        vmos.vmo(id)
+            .is_some_and(|v| !v.read_only && matches!(v.committed.entry(page), Entry::Frame(_)))
+            && vmos.writable_page(id, page)
     }
 
     /// `page_found`'s answer for a read of a page nobody has: the shared zero frame, read-only. A frame of its own (KT13).
@@ -8769,16 +9338,6 @@ impl Vmos {
         }
     }
 
-    /// A page nobody has in VMO `id`'s family, which has a pager (MM9): the request is posted for the pager (`take_need`), and returned.
-    /// `None`: the family has no pager. In one hold (a call's all-or-nothing steps). A frame of its own (KT13).
-    #[inline(never)]
-    fn post_need(&mut self, id: u64, page: u64) -> Option<PagerNeed> {
-        let need = self.pager_need(id, page)?;
-        self.need = Some(need);
-        self.flag(&PAGER_NEED_PENDING, true);
-        Some(need)
-    }
-
     /// `post_need` for what a climb found. A frame of its own (KT13).
     #[inline(never)]
     fn post_need_for(&mut self, found: &ChainStep) -> Option<PagerNeed> {
@@ -8786,17 +9345,6 @@ impl Vmos {
         self.need = Some(need);
         self.flag(&PAGER_NEED_PENDING, true);
         Some(need)
-    }
-
-    /// Take over inherited frame `pfn` at `page` of VMO `id` when no other node can see it (`page_found`): it moves to the VMO's index from the
-    /// node that held it. Whether it did (no: another node sees it, or the index found no memory, and nothing changed). **In one hold** (a call's all-or-nothing
-    /// steps); the fault scans in slices (`takeover_scan`) and then calls `take_over_from`. A frame of its own (KT13).
-    #[inline(never)]
-    fn take_over(&mut self, jobs: &mut dyn JobsAt, id: u64, page: u64, pfn: Pfn) -> bool {
-        let Some(source) = self.takeover_source(id, page) else {
-            return false;
-        };
-        self.take_over_from(jobs, (id, page), pfn, source)
     }
 
     /// `take_over` once the scan has found the node `node` and the page `op` in it that hold the frame. A frame of its own (KT13).
@@ -12127,9 +12675,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.table.destroy(mem.mm());
     }
 }
-
-/// The pages a `commit` took frames for, each with whether it was an explicit hole before (an undo restores that).
-type Committed = alloc::vec::Vec<(u64, bool)>;
 
 #[cfg(test)]
 mod tests {
