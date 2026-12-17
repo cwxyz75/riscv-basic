@@ -61,7 +61,7 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 - **Tests.** Acceptance first. Logic on the host, syscall behaviour in the suite, only what the machine shows in QEMU. No smoke or soak run by the engineer; CI runs the epic gate.
 - **The lock census** for DL3, which changes rights checks and charging.
 - **Fable review** for DL3 (kernel, security policy), DL1 (the loader) and DL6 (the library boundary).
-- **Specs.** The owner approved the amendments' content on 2026-12-17 and asked to see their text first. Drafts are in `docs/records/dynlink-spec-drafts-2026-12-17.md`. **No ticket edits a spec until the owner has approved that text**; when approved, the amendments go into the specs in one docs PR.
+- **Specs.** The owner approved the amendments' text on 2026-12-17 ("Approve as written"). They are in KERNEL-V1-SPEC (third amendment of 2026-12-17), USER-VIEW-SPEC, OS-ARCHITECTURE (second), S4-SPEC (second) and S7-SPEC, all dated 2026-12-17. The drafts are in `docs/records/dynlink-spec-drafts-2026-12-17.md`. Tickets build what those amendments say. The reference documents (SYSCALLS, INVARIANTS) change with the code, as usual.
 
 ## Tickets
 

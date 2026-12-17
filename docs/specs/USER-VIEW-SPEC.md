@@ -497,3 +497,14 @@ Section 15, item 10 and the sentence of section 8 (Adapters) that leaves "passin
    - `meminfo` reports the page limit in force on the session's job: the smallest of its own and its ancestors', or, when none has one, the
      machine's commit limit, as Linux shows the machine outside a memory cgroup.
    - `MemFree` and `MemAvailable` report the room under that limit.
+
+## Amendment 2026-12-17: the program boundary is libos.so (DL1, OD423) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17:** the owner answered "Approve as written" to the drafts in `docs/records/dynlink-spec-drafts-2026-12-17.md`, whose content they had agreed the same day (OD423). An agent may not amend a spec without such approval.
+
+**The program boundary is `libos.so` (DL1's amendment).**
+- Programs link `libos.so`, the dynamic loader, runtime and C library in one shared object, with versioned C-ABI exports (`LIBOS_1`, ...) that only grow.
+- Rust programs use it through the static `os` crate. Rust has no stable ABI, so anything shared across a library boundary has a C ABI with Rust underneath.
+- **Server protocols are private**: only the system set (the daemons, the shell, the launcher and the supervisors, version-locked with the servers) speaks them directly. Every other program reaches services through `libos.so`, so a program keeps working across a change of a protocol it does not know about.
+- A program finds libraries through the **loader service** its spawner hands it. A program can load only what its launcher allows.
+- `dlopen` is supported. `dlclose` never unloads a library.
