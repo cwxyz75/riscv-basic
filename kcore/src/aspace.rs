@@ -5002,6 +5002,8 @@ impl Vmos {
             && !v.large
             && !Self::walking(v)
             && v.busy.is_none()
+            // (VID5: a frame staged for a shallow SNAPSHOT's copy is not the sweep's: the fill would meet it in transit)
+            && v.pend == Pend::None
     }
 
     /// May the sweep take pages of this VMO: a pager's, with pages of its own, that is not a LARGE VMO or a read-only child, and that no chunked
@@ -5360,7 +5362,7 @@ impl Vmos {
     #[inline(never)]
     fn fill_staged<M: PhysMem>(&mut self, mm: &mut Mm<M>, source: VmoRef, child: VmoRef) {
         let live = |s: &Self, r: VmoRef| s.vmo(r.id).filter(|v| v.uid == r.uid).is_some();
-        if !live(self, child) {
+        if !live(self, child) || self.vmo(child.id).is_none_or(|c| c.pend != Pend::Child) {
             return;
         }
         // (the walk's reference keeps the source: `snapshot_shallow`)
@@ -5784,7 +5786,6 @@ impl Vmos {
         Takeover::Source(l.id, op)
     }
 
-    /// Is VMO `id` a hidden node (made by a SNAPSHOT to hold its source's pages)?
     /// The parent links above VMO `id`, counted up to `cap` (`None`: the VMO is gone): a reading for a test (`debug_stat` 396, VID5), bounded by `cap` reads of a
     /// record, not a climb that finds anything (a chain is walked by `chain_find`, sliced).
     pub fn links_above(&self, id: u64, cap: u64) -> Option<u64> {
@@ -5798,6 +5799,7 @@ impl Vmos {
         Some(n)
     }
 
+    /// Is VMO `id` a hidden node (made by a SNAPSHOT to hold its source's pages)?
     pub fn is_hidden(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.hidden)
     }
@@ -5898,6 +5900,7 @@ impl Vmos {
             || v.large
             || v.pager.is_some()
             || v.pager_above
+            || v.busy.is_some()
             || end > v.inherit
             || !self.vmo(l.id)?.hidden
         {
@@ -6021,7 +6024,10 @@ impl Vmos {
         (child, source): (u64, u64),
         (offset, pages): (u64, u64),
     ) {
-        let staged = self.vmo(child).is_some_and(|c| !c.committed.is_empty());
+        // (any entry: a hole staged alone is one too, `PageMap::is_empty` counts frames only)
+        let staged = self
+            .vmo(child)
+            .is_some_and(|c| c.committed.next_entry_at_or_after(0).is_some());
         if staged && self.shallow_plan(child, source, offset, pages).is_none() {
             self.unstage(mm, jobs, child);
         }
@@ -6430,7 +6436,8 @@ impl Vmos {
             Some(l)
         } else {
             debug_assert!(
-                self.vmo(child).is_none_or(|c| c.committed.is_empty()),
+                self.vmo(child)
+                    .is_none_or(|c| c.committed.next_entry_at_or_after(0).is_none()),
                 "a staged child reached the hidden path (`child_settle` goes first)"
             );
             let hidden = self.snapshot_hidden(jobs, child, source)?;

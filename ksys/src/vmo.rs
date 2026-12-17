@@ -758,7 +758,8 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
     match e {
         E::Gone => Status::BadHandle,
-        E::NeedPager => Status::Retry,
+        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `fence_restart`)
+        E::NeedPager | E::Busy => Status::Retry,
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
         // (not reached: the store's read returns none of these; INVALID_ARGS as before)
@@ -770,7 +771,6 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::HasChildren
         | E::NotSuppliable
         | E::NotCopyable
-        | E::Busy
         | E::NotCommitted
         | E::ReadOnly
         | E::Unclean => Status::InvalidArgs,
@@ -803,4 +803,20 @@ fn vmo_read_out<M: PhysMem>(
         mem.end();
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
+}
+
+#[cfg(test)]
+mod read_status_tests {
+    use super::read_status;
+    use abi::status::Status;
+    use kcore::aspace::VmoError;
+
+    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is RETRY here (the
+    /// trap path sleeps on the fence and reads again), not INVALID_ARGS.
+    #[test]
+    fn a_read_held_off_by_the_fence_is_retry() {
+        assert_eq!(read_status(VmoError::Busy), Status::Retry);
+        assert_eq!(read_status(VmoError::NeedPager), Status::Retry);
+        assert_eq!(read_status(VmoError::OutOfRange), Status::InvalidArgs);
+    }
 }

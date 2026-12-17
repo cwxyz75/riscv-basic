@@ -880,3 +880,123 @@ fn a_page_the_source_gave_up_and_another_it_gained_since_the_prepare_take_the_hi
     );
     assert_eq!(w.vmos.committed_pages(child.id), Some(0));
 }
+
+/// Review F1: a child staged with **holes only** (the source's own entries in the window are holes) is re-validated at the attach like any other. The source's page 2 is a hole
+/// when the child is staged; another thread writes it before the attach; the hidden path is taken, the stale hole is gone, and the child sees the page as the source
+/// had it at the attach.
+#[test]
+fn a_child_staged_with_only_holes_is_checked_at_the_attach() {
+    let mut w = W::new();
+    let (src, _first) = w.source(8, 0);
+    w.vmos
+        .decommit(&mut w.mm, &mut w.jobs, src.id, 2, 1)
+        .unwrap();
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            8,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_stage(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 8));
+    assert_eq!(
+        w.vmos.committed_pages(child.id),
+        Some(0),
+        "only a hole is staged"
+    );
+    // (another thread writes the page the source had as a hole)
+    w.put(src, 2, 0x99);
+    w.vmos
+        .child_settle(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 8));
+    let nodes = w.vmos.count();
+    w.vmos
+        .child_attach_paid(&mut w.jobs, child.id, src.id, 0, 8, ChildMode::Snapshot)
+        .unwrap();
+    assert_eq!(w.vmos.count(), nodes + 1, "the hidden node");
+    w.vmos.snapshot_fence(src.id, child.id);
+    w.vmos.snapshot_unfence(&mut w.mm, &mut w.jobs, src, child);
+    assert_eq!(
+        w.get(child, 2),
+        0x99,
+        "the child sees the page as it was at the attach, not the stale hole"
+    );
+    w.vmos.audit_families(true).unwrap();
+}
+
+/// Review F2: the swap sweep does not take a frame staged for a shallow SNAPSHOT's copy (the fill would meet it in transit and the write-out would commit zeros).
+#[test]
+fn the_swap_sweep_leaves_a_staged_frame_alone() {
+    let mut w = W::new();
+    let (src, _first) = w.source(8, 3);
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            8,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_stage(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 8));
+    assert_eq!(w.vmos.committed_pages(child.id), Some(3));
+    assert!(
+        w.vmos.swap_begin(child.id, 0, &|_| false).is_none(),
+        "a staged frame is not begun on"
+    );
+    w.vmos
+        .child_settle(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 8));
+    w.vmos
+        .child_attach_paid(&mut w.jobs, child.id, src.id, 0, 8, ChildMode::Snapshot)
+        .unwrap();
+    w.vmos.snapshot_fence(src.id, child.id);
+    w.vmos.snapshot_unfence(&mut w.mm, &mut w.jobs, src, child);
+    assert_eq!(w.get(child, 1), 0x11);
+}
+
+/// Review F4: a chunked decommit of the source that began after the prepare and before the attach takes the hidden node (the staged pages might be holes by the fence's end).
+#[test]
+fn a_decommit_under_way_in_the_source_at_the_attach_takes_the_hidden_node() {
+    let mut w = W::new();
+    let (src, _first) = w.source(100, 3);
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            100,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_stage(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 100));
+    assert_eq!(w.vmos.committed_pages(child.id), Some(3));
+    assert_eq!(
+        w.vmos.range_begin(&mut w.jobs, src.id, 0, 100, None),
+        Ok(true)
+    );
+    let free = w.mm.db.free_count();
+    w.vmos
+        .child_settle(&mut w.mm, &mut w.jobs, (child.id, src.id), (0, 100));
+    assert_eq!(
+        w.mm.db.free_count(),
+        free + 3,
+        "the staged frames went back"
+    );
+    assert_eq!(w.vmos.committed_pages(child.id), Some(0));
+}

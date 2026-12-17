@@ -52070,27 +52070,42 @@ fn fork_keeps_200_children_alive() -> Outcome {
     Ok(())
 }
 
+/// `process_clone_region` SNAPSHOT of `at`, asked again while it answers RETRY, bounded (as `snapshot_child` is).
+fn clone_region_again(me: u64, target: u64, at: u64) -> Ret {
+    let mut r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
+    let mut tries = 0;
+    while st(r) == Some(S::Retry) && tries < 1000 {
+        tries += 1;
+        r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
+    }
+    r
+}
+
 /// The word the counter's writer stores into, its address in the suite's own space, and whether it is to stop (`fork_while_writing_sees_one_instant`).
 static FWC_AT: AtomicU64 = AtomicU64::new(0);
 static FWC_STOP: AtomicU32 = AtomicU32::new(0);
 
-/// The writer of `fork_while_writing_sees_one_instant`: an 8-byte counter, both its 32-bit halves the same number, stored whole (one aligned store) as fast as it
-/// can until `FWC_STOP`.
+/// The writer of `fork_while_writing_sees_one_instant`: two 8-byte words of one page, `a` then `b`, each set to the next number in turn (so at any instant `a == b` or
+/// `a == b + 1`), as fast as it can until `FWC_STOP`. A copy of the page that is not of one instant (a store between the protect walk and the copy) can show `a < b`.
 extern "C" fn fwc_writer(_arg: usize) -> ! {
     let at = FWC_AT.load(Ordering::SeqCst) as *mut u64;
     let mut n: u64 = 1;
     while FWC_STOP.load(Ordering::Relaxed) == 0 {
-        n = n.wrapping_add(1) & 0xffff_ffff;
-        // SAFETY: `at` is the writer's own mapping of the counter's page, 8-byte aligned (offset 0 of a page), mapped read-write for the whole test.
-        unsafe { core::ptr::write_volatile(at, (n << 32) | n) };
+        n = n.wrapping_add(1);
+        // SAFETY: `at` is the writer's own mapping of the counter's page, 8-byte aligned (offset 0 of a page), mapped read-write for the whole test; the second word is
+        // in the same page.
+        unsafe {
+            core::ptr::write_volatile(at, n);
+            core::ptr::write_volatile(at.add(1), n);
+        }
     }
     sys::thread_exit(0)
 }
 
-/// VID5 (OD418 (4), COW1): one thread stores a counter into a page as fast as it can (an aligned 8-byte word whose two halves are the same number) while another
+/// VID5 (OD418 (4), COW1): one thread stores a counter into a page as fast as it can (two aligned 8-byte words, the first set and then the second) while another
 /// forks 50 times. A fork here is the pair the libc's makes of each region: a SNAPSHOT child of the page's VMO (`vmo_create_child`, whose child the test reads) and a
 /// `process_clone_region` SNAPSHOT of its mapping into a new process (whose memory nobody can read before it runs, so this one is for the chain it makes). Each
-/// child reads the counter once and finds both halves equal (the copy of a page that is being stored to is one instant, not a mix of two) and a value between what the
+/// child reads the counter once and finds the words as one instant has them (`a == b` or `a == b + 1`: a copy of a page that is being stored to is not a mix of two instants) and a value between what the
 /// parent read just before the fork and just after it (the instant is inside the call). The page is the parent's own after the first fork, so every fork after it
 /// takes the shallow plan: the parent's chain stays at most 2 links deep (`debug_stat` 396, the parent links above the VMO) however many children live, where each
 /// fork used to make a hidden node (50 links).
@@ -52100,14 +52115,17 @@ fn fork_while_writing_sees_one_instant() -> Outcome {
     let me = me()?;
     let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the counter's page")?;
     // SAFETY: the page is mapped read-write at `at`.
-    unsafe { core::ptr::write_volatile(at as *mut u64, (1u64 << 32) | 1) };
+    unsafe {
+        core::ptr::write_volatile(at as *mut u64, 1);
+        core::ptr::write_volatile((at as *mut u64).add(1), 1);
+    }
     FWC_AT.store(at, Ordering::SeqCst);
     FWC_STOP.store(0, Ordering::SeqCst);
     let writer = new_thread(fwc_writer, 0)?;
     let mut kids = Vec::with_capacity(FORKS);
     let mut targets = Vec::with_capacity(FORKS);
     let run = (|| -> Outcome {
-        let mut last = 0u32;
+        let mut last = 0u64;
         for i in 0..FORKS {
             // SAFETY: as above (a read of the word the writer stores).
             let before = unsafe { core::ptr::read_volatile(at as *const u64) };
@@ -52115,32 +52133,23 @@ fn fork_while_writing_sees_one_instant() -> Outcome {
             kids.push(kid);
             let target = proc_create()?;
             targets.push(target);
-            // (asked again while it answers RETRY, as `snapshot_child` is: the writer may change the source between the call's reckoning and its attach)
-            let mut cloned =
-                sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
-            let mut tries = 0;
-            while st(cloned) == Some(S::Retry) && tries < 1000 {
-                tries += 1;
-                cloned = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
-            }
+            let cloned = clone_region_again(me, target, at);
             ensure_eq!(st(cloned), Some(S::Ok), "clone the region {i}");
             // SAFETY: as above.
             let after = unsafe { core::ptr::read_volatile(at as *const u64) };
-            let mut b = [0u8; 8];
+            let mut b = [0u8; 16];
             ensure_eq!(
                 st(sys::vmo_read(kid, 0, b.as_mut_ptr(), b.len())),
                 Some(S::Ok),
                 "child {i} reads the counter"
             );
-            let seen = u64::from_le_bytes(b);
-            let (hi, lo) = ((seen >> 32) as u32, seen as u32);
-            ensure_eq!(
-                hi,
-                lo,
-                "fork {i}: both halves of the counter the child read ({seen:#x})"
+            let first = u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]));
+            let second = u64::from_le_bytes(b[8..].try_into().unwrap_or([0; 8]));
+            ensure!(
+                first == second || first == second.wrapping_add(1),
+                "fork {i}: the child read {first} and {second}: not the words of one instant"
             );
-            // (the writer's counter wraps at 2^32: a run of that many stores inside one fork is not what is asked)
-            let (a, c, d) = (before as u32, lo, after as u32);
+            let (a, c, d) = (before, first, after);
             ensure!(
                 a <= c && c <= d,
                 "fork {i}: the child read {c}, the parent read {a} before the fork and {d} after it"
