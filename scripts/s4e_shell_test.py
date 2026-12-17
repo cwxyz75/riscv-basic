@@ -823,7 +823,7 @@ def main():
          [b"$ busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox echo eight", b"eight"],
          "programs may start programs eight deep")
     # many live descendants of one program do not slow the shell: the shell watches each object once and is told which has news (a poll of every
-    # descendant on every wakeup was quadratic for `xargs -P` or `make -j`). `ctest spawnmany` starts up to a hundred `busybox sleep 30` and waits for them.
+    # descendant on every wakeup was quadratic for `xargs -P` or `make -j`). `ctest spawnmany` starts up to a hundred `busybox sleep 3600` and waits for them.
     def ps_rows():
         s.prompt()
         s.p.stdin.write(b"ps\n")
@@ -863,15 +863,20 @@ def main():
     free_before = meminfo()
     # (it asks for a hundred, and all of them start: a program's account on each file server has no limit of its own (QDEF2, OD409), so the connections of
     # its children are not what stops it.)
-    step(b'many = spawn { "out": "discard" } ctest spawnmany 100 30\n', [b'$ many = spawn { "out": "discard" } ctest spawnmany 100 30'], "a program with many live descendants")
-    deadline = time.time() + 60
+    step(b'many = spawn { "out": "discard" } ctest spawnmany 100 3600\n', [b'$ many = spawn { "out": "discard" } ctest spawnmany 100 3600'], "a program with many live descendants")
+    # (the children sleep for an hour and live until the program is ended below: they used to sleep 30 s, and on a runner that starts 4 programs a second the first ones
+    # were gone before the hundredth began, so that "steady" was reached at 5. The wait is for progress: it fails when no more have started for the harness's usual
+    # time without one, not at a time counted from the start)
+    deadline = time.time() + base.TIMEOUT
     live, same = 0, 0
     while same < 3:
-        n = len([r for r in ps_rows() if r.endswith(b"busybox sleep 30")])
+        n = len([r for r in ps_rows() if r.endswith(b"busybox sleep 3600")])
         same = same + 1 if n == live and n >= 100 else 0
+        if n > live:
+            deadline = time.time() + base.TIMEOUT
         live = n
         if time.time() > deadline:
-            fail(s, f"the descendants did not start: {live} live `busybox sleep 30` (want 100, steady)")
+            fail(s, f"the descendants did not start: {live} live `busybox sleep 3600` (want 100, steady)")
         time.sleep(0.2)
     print(f"spawnmany: {live} live descendants of one program", flush=True)
     # (what a live `busybox sleep` costs the machine, all in: its own copy of the image's pages, its stack and first heap chunk, and what the shell, the file servers and the kernel keep for it; QDEF1 follow-up)
@@ -889,13 +894,21 @@ def main():
         s.prompt()
         slowest = max(slowest, time.time() - t0)
     print(f"{live} live descendants: slowest start of a program {slowest:.2f} s", flush=True)
-    if slowest >= 1.0:
-        fail(s, f"with {live} live descendants the slowest `busybox true` took {slowest:.2f} s")
+    # (a second on a machine that starts programs at the rate of a laptop; on a slower one, five times what one start took in the spawn-rate step above)
+    bound = max(1.0, 5 * secs / 100)
+    if slowest >= bound:
+        fail(s, f"with {live} live descendants the slowest `busybox true` took {slowest:.2f} s (bound {bound:.2f} s)")
     step(b"kill $many\n", [b"$ kill $many"], "end the program that started them")
-    deadline = time.time() + 3
-    while any(r.endswith(b"busybox sleep 30") for r in ps_rows()):
+    # (the chain ends with its root: the wait is for progress, as above, and fails when the number left has not fallen for the harness's usual time)
+    left, deadline = live, time.time() + base.TIMEOUT
+    while True:
+        n = len([r for r in ps_rows() if r.endswith(b"busybox sleep 3600")])
+        if n == 0:
+            break
+        if n < left:
+            left, deadline = n, time.time() + base.TIMEOUT
         if time.time() > deadline:
-            fail(s, "what the program started is still running 3 s after its end (the chain ends with its root)")
+            fail(s, f"what the program started is still running ({n} left) with none ended for {base.TIMEOUT:.0f} s after its end (the chain ends with its root)")
     step(b"set r = wait $many\n", [b"$ set r = wait $many"], "wait for it")
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
