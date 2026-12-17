@@ -1675,7 +1675,10 @@ impl Netd {
             return;
         }
         for key in self.starved.take(GRANTS_PER_PASS) {
-            self.notice(key, pn::notice::ROOM, 0, 0);
+            // (a datagram: a client whose channel is full is readable already, and a second held message closes a channel)
+            let _ = self
+                .core
+                .send_datagram(key, &pn::encode_notice(pn::notice::ROOM, 0, 0));
         }
     }
 
@@ -1886,7 +1889,10 @@ impl Netd {
             }
             TcpEvent::AcceptStarved { listener } => {
                 if let Some(&lkey) = self.listeners.get(&listener) {
-                    self.notice(lkey, pn::notice::ACCEPT_STARVED, 0, 0);
+                    // (a datagram, like QUEUED: a hint nothing waits for, never held)
+                    let _ = self
+                        .core
+                        .send_datagram(lkey, &pn::encode_notice(pn::notice::ACCEPT_STARVED, 0, 0));
                 }
             }
             TcpEvent::Admitted {

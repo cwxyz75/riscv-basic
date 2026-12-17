@@ -636,10 +636,14 @@ static void edge_network(void) {
     /* a non-blocking accept does not wait: a connection that waited in the stack's queue is handed to the accept already posted, the stack
      * answers in a moment, and the listener says so (POLLIN) when it does */
     int s1 = -1, s2 = -1;
-    for (int i = 0; i < 100 && (s1 < 0 || s2 < 0); i++) {
+    for (int i = 0; i < 4 && (s1 < 0 || s2 < 0); i++) {
         int *s = s1 < 0 ? &s1 : &s2;
         *s = accept(l, NULL, NULL);
-        if (*s < 0 && errno == EAGAIN) {
+        if (*s < 0 && errno != EAGAIN) {
+            printf("edge: accept failed, errno %d\n", errno);
+            break;
+        }
+        if (*s < 0) {
             struct pollfd w = {l, POLLIN, 0};
             poll(&w, 1, 5000);
         }
