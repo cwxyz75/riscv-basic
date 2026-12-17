@@ -148,7 +148,7 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
         let mut vmos = Vmos::new();
         let mut jobs = Jobs::new();
         let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-        let ids: Vec<u64> = (0..3).map(|_| vmos.create(&mut jobs, VPAGES)).collect();
+        let ids: Vec<u64> = (0..3).map(|_| vmos.create(&mut jobs, VPAGES).id).collect();
         let mut model: Vec<Option<Pg>> = vec![None; WIN as usize];
         for step in 0..500 {
             let ctx = format!("seed {seed} step {step}");
@@ -420,7 +420,7 @@ fn range_operations_at_the_region_limit_need_exactly_the_room_they_use() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 2);
+    let id = vmos.create(&mut jobs, 2).id;
     // regions of two pages every four pages: each has an interior boundary and the gaps between them are holes
     let at = |i: usize| BASE + (i as u64) * 4 * PAGE;
     for i in 0..MAX_REGIONS - 1 {
@@ -539,7 +539,7 @@ fn a_job_limit_above_sixteen_thousand_is_quota_and_the_backstop_is_sixty_five_th
     };
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
-    let id = vmos.create(&mut jobs, 2);
+    let id = vmos.create(&mut jobs, 2).id;
     let at = |i: usize| BASE + (i as u64) * 4 * PAGE;
     let rw = pm(true, true, false);
     // a job's limit of 40,000
@@ -587,8 +587,8 @@ fn a_stack_split_by_protects_goes_whole_by_its_vmo() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let stack = vmos.create(&mut jobs, 8);
-    let other = vmos.create(&mut jobs, 1);
+    let stack = vmos.create(&mut jobs, 8).id;
+    let other = vmos.create(&mut jobs, 1).id;
     let rw = Perms {
         user: true,
         ..pm(true, true, false)
@@ -665,7 +665,7 @@ fn a_replacement_at_the_region_limit_and_over_a_busy_range_changes_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let rw = pm(true, true, false);
     let at = |i: usize| BASE + (i as u64) * 4 * PAGE;
     for i in 0..MAX_REGIONS {
@@ -743,7 +743,7 @@ fn a_replacement_swaps_and_puts_back_only_the_regions_it_marked() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 8);
+    let id = vmos.create(&mut jobs, 8).id;
     let rw = pm(true, true, false);
     let vr_28456 = vmos.vr(id);
     a.map_region(&mut vmos, BASE, 2, vr_28456, 0, rw).unwrap();
@@ -814,7 +814,7 @@ fn a_replacement_over_too_many_regions_is_refused() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let rw = pm(true, true, false);
     let n = REPLACE_MAX_OLD as u64 + 1;
     for i in 0..n {
@@ -847,7 +847,7 @@ fn an_abandoned_replacement_merges_what_a_sibling_mapped_beside_it() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 8);
+    let id = vmos.create(&mut jobs, 8).id;
     let rw = pm(true, true, false);
     let vr_32325 = vmos.vr(id);
     a.map_region(&mut vmos, BASE, 2, vr_32325, 0, rw).unwrap();

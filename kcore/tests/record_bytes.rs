@@ -138,7 +138,7 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         space.set_meter(JobId::ROOT);
         // (the space's map of regions, and the store's first chunk, before the count: a region made and unmapped leaves them in place)
-        let warm = vmos.create(&mut jobs, 1);
+        let warm = vmos.create(&mut jobs, 1).id;
         space.reserve_regions(&mut jobs, 1).unwrap();
         let vr_6011 = vmos.vr(warm);
         space
@@ -148,7 +148,7 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for i in 0..n {
             vmos.reserve_one().unwrap();
-            let id = vmos.create(&mut jobs, 1);
+            let id = vmos.create(&mut jobs, 1).id;
             vmos.set_name(id, a_name()).unwrap();
             vmos.commit(&mut mm, &mut jobs, id, 0, 1).unwrap();
             // (mapped twice: the second mapping's `reserve` makes the list's spare chunk, which every list with an entry keeps)
@@ -186,10 +186,10 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
     let pages = 64 * 200;
     // (the store's first block, before the count: a VMO made earlier left it)
     vmos.reserve_one().unwrap();
-    let _warm = vmos.create(&mut jobs, 1);
+    let _warm = vmos.create(&mut jobs, 1).id;
     let (h0, k0) = (held(), kernel_bytes(&jobs));
     vmos.reserve_one().unwrap();
-    let id = vmos.create(&mut jobs, pages);
+    let id = vmos.create(&mut jobs, pages).id;
     vmos.set_name(id, a_name()).unwrap();
     for chunk in 0..200 {
         vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
@@ -222,7 +222,7 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let mut acc = fams.access(&mut mm, &mut jobs);
             let f = acc.fresh().unwrap();
             f.vmos.reserve_one().unwrap();
-            let warm = f.vmos.create(f.jobs, 1);
+            let warm = f.vmos.create(f.jobs, 1).id;
             let vr_warm = f.vmos.vr(warm);
             space.reserve_regions(f.jobs, 1).unwrap();
             space
@@ -234,7 +234,7 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let mut acc = fams.access(&mut mm, &mut jobs);
             let f = acc.fresh().unwrap();
             f.vmos.reserve_one().unwrap();
-            let id = f.vmos.create(f.jobs, 1);
+            let id = f.vmos.create(f.jobs, 1).id;
             f.vmos.set_name(id, a_name()).unwrap();
             f.vmos.commit(f.mm, f.jobs, id, 0, 1).unwrap();
             let vr_id = f.vmos.vr(id);
@@ -273,14 +273,14 @@ fn a_regions_record_pays_for_its_entries() {
         let mut vmos = Vmos::new();
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         space.set_meter(JobId::ROOT);
-        let one = vmos.create(&mut jobs, 1);
+        let one = vmos.create(&mut jobs, 1).id;
         let mut own = Vec::new();
         // (each VMO's first two mappings, in another space: a list's first chunk and its spare are its VMO's record, `a_vmos_record_and_leaves_pay_for_what_it_holds`)
         let mut first = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         first.set_meter(JobId::ROOT);
         for i in 0..n {
             vmos.reserve_one().unwrap();
-            let v = vmos.create(&mut jobs, 1);
+            let v = vmos.create(&mut jobs, 1).id;
             vmos.set_name(v, a_name()).unwrap();
             for k in 0..2 {
                 first.reserve_regions(&mut jobs, 1).unwrap();
@@ -344,7 +344,7 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         space.set_meter(JobId::ROOT);
         vmos.reserve_one().unwrap();
-        let id = vmos.create(&mut jobs, 1);
+        let id = vmos.create(&mut jobs, 1).id;
         vmos.set_name(id, a_name()).unwrap();
         // (the first two mappings before the count: the maps' first chunks and spares are the records')
         for k in 0..2 {
@@ -380,7 +380,7 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         let mut jobs = Jobs::new();
         let mut vmos = Vmos::new();
         vmos.reserve_one().unwrap();
-        let _warm = vmos.create(&mut jobs, 1);
+        let _warm = vmos.create(&mut jobs, 1).id;
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         vmos.reserve_one().unwrap();
         // (a RESERVE VMO: an ordinary one keeps its leaves' charge, `leaf_floor`, so its index shrinking would show nothing)

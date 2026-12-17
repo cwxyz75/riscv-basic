@@ -161,7 +161,7 @@ fn an_unmapped_destination_is_a_bad_address_and_loses_nothing() {
     assert_eq!(w.copy_out(&d), Err(Status::InvalidArgs));
     w.abort(d);
     // (a fresh region for the second read)
-    let v = w.vmos.create(&mut w.jobs, 16);
+    let v = w.vmos.create(&mut w.jobs, 16).id;
     let vr_v = w.vmos.vr(v);
     w.aspace
         .map_region(

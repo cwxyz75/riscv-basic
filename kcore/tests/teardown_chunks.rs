@@ -22,7 +22,7 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, Vec<u64>) {
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let mut ids = Vec::new();
     for (i, pages) in [40u64, 7, 130, 1].into_iter().enumerate() {
-        let id = vmos.create(&mut jobs, pages);
+        let id = vmos.create(&mut jobs, pages).id;
         let vr_1349 = vmos.vr(id);
         a.map_region(
             &mut vmos,

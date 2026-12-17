@@ -293,3 +293,124 @@ fn a_pair_asked_of_a_block_with_one_uid_left_takes_a_new_block() {
         "a block that ends at the limit is given"
     );
 }
+
+/// What a walk or a log keeps across sections names its VMO by id **and uid** (VID1 review; VID2 makes places again): a copy-log entry carries the uid its
+/// node had when it was logged, the walk of it visits a node as the `VmoRef` it found, and the walk of a ref whose id names another VMO now is empty and
+/// still keeps the ref it was asked about (for the walk's end, which opens its family by tag).
+#[test]
+fn a_copy_log_entry_and_a_walk_keep_the_uid_of_their_node() {
+    use kcore::aspace::{AddressSpace, CopyTake};
+    use kcore::mapwalk::MapperWalk;
+    use kcore::pagetable::{PageTable, Perms};
+    let (mut mm, mut vmos, mut jobs) = (mm(), Vmos::new(), Jobs::new());
+    let src = vmos.create(&mut jobs, 4);
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[1]).unwrap();
+    vmos.reserve_n(2).unwrap();
+    let child = vmos
+        .child_prepare_as(
+            &mut jobs,
+            src.id,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, child.id, src.id, 0, 4, ChildMode::Snapshot);
+    let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let rw = Perms {
+        read: true,
+        write: true,
+        exec: false,
+        user: true,
+    };
+    space
+        .map_region(&mut vmos, 0x4000_0000, 4, src, 0, rw)
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[2]).unwrap();
+    let logged = *vmos.copy_entries().first().expect("the write was logged");
+    assert_eq!(
+        (logged.node, logged.uid),
+        (src.id, src.uid),
+        "the entry names its node by id and uid"
+    );
+    // (a walk begun from the entry, as the kernel's: the node's ref, and every visit names its node as the ref it found)
+    let mut cursor = usize::MAX;
+    let CopyTake::Entry(node, first, count) = vmos.take_copy_within(0, &mut cursor, usize::MAX)
+    else {
+        panic!("the entry is taken")
+    };
+    assert_eq!(node, src);
+    let mut w = MapperWalk::new_of(&vmos, node, first, count);
+    assert_eq!(w.vmo(), src);
+    let v = w.next_visit(&vmos).expect("the mapper is visited");
+    assert_eq!(v.node, src, "the visit's node carries the uid");
+    // (an id that names another VMO now: no walk, and the ref it was asked about is kept)
+    let other = VmoRef {
+        id: src.id,
+        uid: src.uid + 1_000_000,
+    };
+    let mut stale = MapperWalk::new_of(&vmos, other, first, count);
+    assert!(
+        stale.next_visit(&vmos).is_none(),
+        "a walk of another VMO's place visits nothing"
+    );
+    assert_eq!(stale.vmo(), other);
+    space
+        .unmap_region(&mut mm, &mut vmos, &mut jobs, 0x4000_0000)
+        .unwrap();
+}
+
+/// A walk in the middle of a node when the node's place is made again (VID2) does not read the new VMO's list of mappings: the uid the walk stamped on the node
+/// is not the place's, so the node is over. (The owners of the new VMO are not the ones the change was made for.)
+#[test]
+fn a_walk_in_a_node_whose_place_was_made_again_leaves_the_node() {
+    use kcore::aspace::AddressSpace;
+    use kcore::mapwalk::MapperWalk;
+    use kcore::pagetable::{PageTable, Perms};
+    let (mut mm, mut vmos, mut jobs) = (mm(), Vmos::new(), Jobs::new());
+    let src = vmos.create(&mut jobs, 4);
+    let rw = Perms {
+        read: true,
+        write: true,
+        exec: false,
+        user: true,
+    };
+    let mut spaces: Vec<AddressSpace> = (0..2)
+        .map(|_| AddressSpace::new(PageTable::new(&mut mm).unwrap()))
+        .collect();
+    for (i, s) in spaces.iter_mut().enumerate() {
+        s.set_meter(JobId::ROOT);
+        s.reserve_regions(&mut jobs, 1).unwrap();
+        s.map_region(
+            &mut vmos,
+            0x4000_0000 + (i as u64) * 0x10_0000,
+            4,
+            src,
+            0,
+            rw,
+        )
+        .unwrap();
+    }
+    let mut w = MapperWalk::new(&vmos, src.id, 0, 4);
+    let first = w.next_visit(&vmos).expect("the first mapper");
+    assert_eq!(first.node, src);
+    // (the node's place now holds another VMO, which two other spaces map)
+    vmos.reissue_uid(src.id, src.uid + 1_000_000);
+    assert!(
+        w.next_visit(&vmos).is_none(),
+        "the second owner of the old node is not visited: the node the walk was in is not the one at its place"
+    );
+    vmos.reissue_uid(src.id, src.uid);
+    for (i, s) in spaces.iter_mut().enumerate() {
+        s.unmap_region(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            0x4000_0000 + (i as u64) * 0x10_0000,
+        )
+        .unwrap();
+    }
+}

@@ -122,7 +122,7 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
 fn a_supply_refuses_what_is_not_the_sources_to_give() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (1, None), 1, vmos.host_uids(1));
-    let src = vmos.create(&mut jobs, 2);
+    let src = vmos.create(&mut jobs, 2).id;
     // nothing committed in the source
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, src, 0),
@@ -145,7 +145,7 @@ fn a_supply_refuses_what_is_not_the_sources_to_give() {
         vmos.supply(&mut mm, &mut jobs, pv.id, 3, 2, src, 0),
         Err((0, VmoError::OutOfRange))
     );
-    let plain = vmos.create(&mut jobs, 2);
+    let plain = vmos.create(&mut jobs, 2).id;
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, plain, 0, 1, src, 0),
         Err((0, VmoError::NotSuppliable))
@@ -162,10 +162,10 @@ fn a_supply_refuses_what_is_not_the_sources_to_give() {
     );
     let _ = child;
     // and the right ones go through, a page already supplied is left alone
-    let src2 = vmos.create(&mut jobs, 1);
+    let src2 = vmos.create(&mut jobs, 1).id;
     vmos.commit(&mut mm, &mut jobs, src2, 0, 1).unwrap();
     assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, 1, 1, src2, 0), Ok(1));
-    let src3 = vmos.create(&mut jobs, 1);
+    let src3 = vmos.create(&mut jobs, 1).id;
     vmos.commit(&mut mm, &mut jobs, src3, 0, 1).unwrap();
     assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, 1, 1, src3, 0), Ok(1));
     assert_eq!(
@@ -198,7 +198,7 @@ fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
         Err(FaultError::NeedPager(need))
     );
     // once the parent has it, the child reads it, and a write copies it
-    let src = vmos.create(&mut jobs, 1);
+    let src = vmos.create(&mut jobs, 1).id;
     vmos.write(&mut mm, &mut jobs, src, 0, &[7u8; 4096])
         .unwrap();
     assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, 2, 1, src, 0), Ok(1));
@@ -214,7 +214,7 @@ fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
 #[test]
 fn a_source_being_supplied_is_refused_to_commit_and_to_a_second_supply() {
     let (mut mm, mut vmos, mut jobs, _a) = world();
-    let src = vmos.create(&mut jobs, 4);
+    let src = vmos.create(&mut jobs, 4).id;
     vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
     vmos.supply_hold(src, 0, 2).unwrap();
     assert_eq!(
@@ -263,7 +263,7 @@ fn supply_one(
     page: u64,
     fill: u8,
 ) {
-    let src = vmos.create(jobs, 1);
+    let src = vmos.create(jobs, 1).id;
     vmos.write(mm, jobs, src, 0, &[fill; 4096]).unwrap();
     assert_eq!(vmos.supply(mm, jobs, pv, page, 1, src, 0), Ok(1));
 }
@@ -422,7 +422,7 @@ fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     assert_eq!(vmos.writeback_begin(pv, 0, 1), Ok(0));
     // out of range, and not a pager's VMO
     assert!(vmos.writeback_begin(pv, 3, 2).is_err());
-    let plain = vmos.create(&mut jobs, 1);
+    let plain = vmos.create(&mut jobs, 1).id;
     assert!(vmos.writeback_begin(plain, 0, 1).is_err());
 }
 

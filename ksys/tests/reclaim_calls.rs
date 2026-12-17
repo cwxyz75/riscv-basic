@@ -157,7 +157,7 @@ impl W {
                 f.vmos.host_uids(1),
             );
             let f = acc.fresh().unwrap();
-            let src = f.vmos.create(f.jobs, pages);
+            let src = f.vmos.create(f.jobs, pages).id;
             f.vmos
                 .write(
                     f.mm,

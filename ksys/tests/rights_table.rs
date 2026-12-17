@@ -80,7 +80,7 @@ struct PW {
 }
 
 fn map_region(w: &mut PW, pid: u64, va: u64, perms: Perms) {
-    let v = w.vmos.create(&mut w.jobs, 1);
+    let v = w.vmos.create(&mut w.jobs, 1).id;
     let vr_v = w.vmos.vr(v);
     w.us.shared
         .procs

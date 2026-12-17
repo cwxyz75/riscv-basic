@@ -505,7 +505,7 @@ mod payer {
             let mut vmos = Vmos::new();
             // (the setup is charged to the root: it is not what the cases measure)
             for pid in [2, 3] {
-                let code = vmos.create(&mut jobs, 1);
+                let code = vmos.create(&mut jobs, 1).id;
                 let vr_code = vmos.vr(code);
                 us.shared
                     .procs
@@ -516,7 +516,7 @@ mod payer {
                     .map_region(&mut vmos, CODE, 1, vr_code, 0, Perms::RX.user())
                     .unwrap();
             }
-            let rec = vmos.create(&mut jobs, 1);
+            let rec = vmos.create(&mut jobs, 1).id;
             let vr_rec = vmos.vr(rec);
             us.shared
                 .procs

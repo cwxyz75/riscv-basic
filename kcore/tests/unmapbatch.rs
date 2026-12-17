@@ -553,7 +553,7 @@ fn a_writeback_begin_notes_a_downgrade_of_exactly_the_dirty_pages() {
     let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1, vmos.host_uids(1));
     a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
     for p in 0..16 {
-        let src = vmos.create(&mut jobs, 1);
+        let src = vmos.create(&mut jobs, 1).id;
         vmos.write(&mut mm, &mut jobs, src, 0, &[1; 4096]).unwrap();
         assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, p, 1, src, 0), Ok(1));
         // pages 2..6 and 9 are stored to, the others only read
@@ -665,7 +665,7 @@ fn aging_a_mapped_page_notes_a_downgrade_of_exactly_the_pages_that_were_accessed
     let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1, vmos.host_uids(1));
     a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
     for p in 0..16 {
-        let src = vmos.create(&mut jobs, 1);
+        let src = vmos.create(&mut jobs, 1).id;
         vmos.write(&mut mm, &mut jobs, src, 0, &[1; 4096]).unwrap();
         assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, p, 1, src, 0), Ok(1));
         a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + p * PAGE, Access::Read)

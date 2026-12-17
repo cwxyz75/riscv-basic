@@ -108,7 +108,7 @@ fn a_vmo_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
         let mut last = 0;
         for _ in 0..3 {
             v.reserve_one().unwrap();
-            let id = v.create(&mut jobs, 1);
+            let id = v.create(&mut jobs, 1).id;
             assert!(v.pages(id).is_some());
             assert_eq!(id & 0xffff_ffff, 1, "the same slot is reused");
             last = id;
@@ -118,7 +118,7 @@ fn a_vmo_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
         assert_eq!(last >> 32, u64::from(u32::MAX), "the last one is at MAX");
         // the slot at generation MAX is retired: the next VMO gets a new slot, and no old id is alive
         v.reserve_one().unwrap();
-        let fresh = v.create(&mut jobs, 1);
+        let fresh = v.create(&mut jobs, 1).id;
         assert_ne!(fresh & 0xffff_ffff, 1, "an exhausted slot is not reused");
         for id in dead {
             assert!(v.pages(id).is_none(), "id {id:#x} came back to life");
@@ -225,10 +225,10 @@ fn a_family_vmo_slot_starts_at_most_at_its_last_generation_and_retires() {
     let mut v = Vmos::new_family(5, 0, None);
     v.set_first_generation(0xffff_fff0);
     v.reserve_one().unwrap();
-    let a = v.create(&mut jobs, 1);
+    let a = v.create(&mut jobs, 1).id;
     v.release(&mut mm, &mut jobs, a).unwrap();
     v.reserve_one().unwrap();
-    let b = v.create(&mut jobs, 1);
+    let b = v.create(&mut jobs, 1).id;
     assert_ne!(
         a, b,
         "the slot at its last generation was retired, not reused"
@@ -236,7 +236,7 @@ fn a_family_vmo_slot_starts_at_most_at_its_last_generation_and_retires() {
     assert!(v.pages(a).is_none() && v.pages(b).is_some());
     for _ in 0..4 {
         v.reserve_one().unwrap();
-        let c = v.create(&mut jobs, 1);
+        let c = v.create(&mut jobs, 1).id;
         assert!(v.pages(a).is_none() && v.pages(c).is_some());
         v.release(&mut mm, &mut jobs, c).unwrap();
     }

@@ -392,7 +392,7 @@ fn the_page_tables_of_a_big_large_mapping_are_the_level_one_tables_only() {
     assert_eq!(charged, 4096, "one table frame: the level-1 table");
     assert_eq!(a.table_pages(), 1);
     // the same mapping of an ordinary VMO at another gigabyte costs a level-0 table per 2 MiB
-    let plain = vmos.create(&mut jobs, blocks(8));
+    let plain = vmos.create(&mut jobs, blocks(8)).id;
     let at = BASE + (1 << 30);
     let before = jobs.usage(job).unwrap().get(Resource::KernelBytes);
     let vr_13537 = vmos.vr(plain);

@@ -508,7 +508,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
 fn a_vmo_that_goes_between_the_lookup_and_the_copy_answers_bad_handle() {
     for writing in [true, false] {
         let mut w = world();
-        let id = w.vmos.create(&mut w.jobs, 1);
+        let id = w.vmos.create(&mut w.jobs, 1).id;
         w.poke(BASE, b"bytes");
         let vr_17577 = w.vmos.vr(id);
         let mut mem = Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr_17577);

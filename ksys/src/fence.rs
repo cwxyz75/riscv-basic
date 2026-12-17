@@ -12,6 +12,17 @@ use kcore::donate::{self, Change, Graph, Kind};
 use kcore::fence::{Join, Sleepers};
 use kcore::sched::Tid;
 
+/// The section in which a walk's end collects the sleepers linked under VMO `v` (and the family's other VMOs): **family-level work, opened by the tag**
+/// (`MemAccess::family_of`) and not by the VMO. The sleepers linked under a VMO that has since gone (or whose place was made again) are still on the
+/// family's list, and the walk's end must wake them: a `fam(v)` for a VMO that went is the void, whose list is empty, and they would sleep for good
+/// (VID1 review).
+pub fn collect_family<M: kcore::pagetable::PhysMem>(
+    mem: &mut dyn kcore::vmofam::MemAccess<M>,
+    v: kcore::aspace::VmoRef,
+) -> kcore::vmofam::Sec<'_, M> {
+    mem.family_of(v)
+}
+
 /// How [`fence_join`] left the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entered {

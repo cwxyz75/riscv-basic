@@ -1044,7 +1044,7 @@ fn uworld(created: bool) -> UW {
         (2, CODE + 0x10_000, Perms::RW.user()),
         (1, REC, Perms::RW.user()),
     ] {
-        let v = vmos.create(&mut jobs, 1);
+        let v = vmos.create(&mut jobs, 1).id;
         let vr_v = vmos.vr(v);
         us.shared
             .procs
@@ -1875,7 +1875,7 @@ fn pager_setup(w: &mut UW) {
         0x77,
         w.vmos.host_uids(1),
     );
-    let src = w.vmos.create(&mut w.jobs, 2);
+    let src = w.vmos.create(&mut w.jobs, 2).id;
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
         .unwrap();

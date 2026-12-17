@@ -77,7 +77,7 @@ fn run(seed: u64, first_gen: u32, steps: usize) {
             let large =
                 live.values().filter(|v| v.1).count() + dying.len() < 8 && rng.below(4) == 0;
             vmos.reserve_one().unwrap();
-            let id = vmos.create(&mut jobs, if large { BIG } else { 1 });
+            let id = vmos.create(&mut jobs, if large { BIG } else { 1 }).id;
             if large {
                 vmos.commit(&mut mm, &mut jobs, id, 0, BIG).unwrap();
             }

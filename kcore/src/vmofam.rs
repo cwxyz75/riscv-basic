@@ -50,9 +50,21 @@ pub trait MemAccess<M: PhysMem> {
     /// because nothing else can free and reuse the place while the family's lock is held; so does a parent or child link of a VMO in the family
     /// (`Vmo::parent`, `children`), which stay bare ids. A VMO a holder keeps across sections is kept as a `VmoRef`, never as an id.
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M>;
-    /// The section of the family `r.id`'s tag names **now**, with **no uid check**. Only for an operation whose own key never repeats, so reaching
-    /// another family (the place now being another's) is a no-op there: today `look_abandon`, the end of a copy or snapshot walk, the fence sleepers' collection (the looks are removed by the thread's id, which never
-    /// repeats, CNT1). Use it nowhere else.
+    /// The section of the family `r.id`'s tag names **now**, with **no uid check**: the family-level work whose key is the tag and not a VMO. For an
+    /// operation on a VMO use `fam`, which checks the uid. Use this only where **the work is on the family itself, or is keyed by something that never
+    /// repeats**, so that reaching another family (the place now being another's) or finding nothing is right. The uses, all of them:
+    ///
+    /// * **The family by its tag, no VMO meant** (`r.uid` is 0): `ksys::walks::copy_next` (a thread's copy-log entries in the family it logged into, found by the
+    ///   thread's id, which never repeats), `ksys::iodomain::dma_publish` (a DMA build's family, begun before any VMO of it exists), and the accessors' own
+    ///   `fresh`, `notices`, `reclaimable` and `swappable` (the open family, or the void's).
+    /// * **The end of a walk** (`ksys::walks::walk_end`, `Snapshot` and `Copy`): the fence on the source and child (`snapshot_unfence`, which checks each
+    ///   uid itself) and the family's count of copy walks under way (`copy_sync_end`) are the family's. The walk holds no reference on its node, which may have
+    ///   been released since; a `fam` would open the void and leave the mark and the count up for good.
+    /// * **The fence sleepers' collection** (`ksys::fence::collect_family`, the kernel's `fence::collect_pass`): the sleepers linked under a VMO that has
+    ///   since gone are still on the family's list, and the walk's end wakes them; `kcore::fence::collect` picks them by `VmoRef`, uid included.
+    /// * **A killed thread's look** (`look_abandon`, the kernel's `calls.rs`): removed by the thread's id, which never repeats (CNT1).
+    ///
+    /// Anything else that opens by tag and then reads or changes one VMO by its id is a bug (a place made again would answer for the wrong VMO).
     fn family_of(&mut self, r: VmoRef) -> Sec<'_, M>;
     /// The first of `n` consecutive uids (`n` is 1 or 2) for VMOs about to be made, never given before (CNT1). Called where a creating path
     /// reserves its room, before anything changes, so a refusal (`NoMemory`, the counter's end) changes nothing. Uids need not be dense.
@@ -410,9 +422,9 @@ impl UidCursor {
     }
 }
 
-/// The host's uid counter, for [`Families`]: one cursor over one shared counter (the kernel's is a cursor in each hart's record over one static).
+/// The host's uid counter, for [`Families`]: one cursor over the process's one counter (`aspace::HOST_UIDS`, which `Vmos::host_uids` draws from too; the
+/// kernel's is a cursor in each hart's record over one static).
 pub struct UidCounter {
-    shared: core::sync::atomic::AtomicU64,
     cursor: UidCursor,
 }
 
@@ -420,14 +432,13 @@ impl UidCounter {
     /// The first uid is 1 (0 is [`VmoRef::NONE`]'s).
     pub const fn new() -> UidCounter {
         UidCounter {
-            shared: core::sync::atomic::AtomicU64::new(1),
             cursor: UidCursor::new(),
         }
     }
 
     /// The first of `n` uids.
     pub fn take(&mut self, n: u64) -> Result<u64, Status> {
-        self.cursor.take(&self.shared, n)
+        self.cursor.take(&crate::aspace::HOST_UIDS, n)
     }
 }
 

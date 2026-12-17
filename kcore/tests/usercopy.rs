@@ -55,7 +55,7 @@ fn world() -> World {
 }
 
 fn region(w: &mut World, start: u64, pages: u64, perms: Perms) -> u64 {
-    let id = w.vmos.create(&mut w.jobs, pages);
+    let id = w.vmos.create(&mut w.jobs, pages).id;
     let rid = w.vmos.vr(id);
     w.proc
         .map_region(&mut w.vmos, start, pages, rid, 0, perms)
@@ -255,7 +255,7 @@ fn a_stack_region_commits_lazily_and_a_guard_below_it_is_refused() {
 #[test]
 fn vmo_write_and_read_back_with_bounds() {
     let mut w = world();
-    let id = w.vmos.create(&mut w.jobs, 3);
+    let id = w.vmos.create(&mut w.jobs, 3).id;
     let data: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
     w.vmos
         .write(&mut w.mm, &mut w.jobs, id, 4000, &data)
@@ -287,7 +287,7 @@ fn vmo_write_and_read_back_with_bounds() {
         "an empty read at the end is fine"
     );
     // reading an uncommitted page does not commit it
-    let fresh = w.vmos.create(&mut w.jobs, 2);
+    let fresh = w.vmos.create(&mut w.jobs, 2).id;
     let free = w.mm.db.free_count();
     let mut page = vec![1u8; 4096];
     w.vmos.read(&mut w.mm, fresh, 0, &mut page).unwrap();
