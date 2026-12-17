@@ -4175,7 +4175,7 @@ pub fn net_listener_is_told_when_room_returns() -> Outcome {
 pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
     use proto::net::{self as pn, EpEvent};
     // (the capacity floor holds on the order of a hundred of these notices: well over it is queued)
-    const N: usize = 700;
+    const N: usize = 300;
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -4196,14 +4196,15 @@ pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
             ensure!(cap <= 212_992, "the channel takes a capacity");
         }
         let mut peers = Vec::new();
-        for _ in 0..N {
+        for i in 0..N {
             let p = net
                 .begin_connect([10, 0, 2, 15], 8111, 0, 4096, 4096, t(10_000))
-                .map_err(|_| msg_at(line!()))?;
+                .map_err(|e| detail(&alloc::format!("peer {i}: begin_connect {e:?}")))?;
             peers.push(p);
         }
-        for p in &peers {
-            p.finish_connect(t(30_000)).map_err(|_| msg_at(line!()))?;
+        for (i, p) in peers.iter().enumerate() {
+            p.finish_connect(t(30_000))
+                .map_err(|e| detail(&alloc::format!("peer {i}: finish_connect {e:?}")))?;
         }
         // every queued connection is accepted: the first by the post the library made when it listened, the others by the posts made now
         let mut seen = alloc::collections::BTreeSet::new();

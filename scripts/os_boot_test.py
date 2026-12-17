@@ -625,7 +625,7 @@ def run_profiled(cmd, kernel):
             stop_at_verdict(proc, raw)
             if b"s9: httpd idle checked" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
-                th = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
+                th = threading.Thread(target=host_httpd_client, args=(tp, live_emit), daemon=True)
                 http_client.append(th)
                 th.start()
             if b"s8: udpecho ready" in raw and not client:
@@ -720,6 +720,12 @@ def host_tcp_client(tcp_port, emit):
     emit("##HOSTNET tcp_echo " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
 
 
+def live_emit(line):
+    """A host-client verdict, kept for the end of the run and printed at once (a run that ends early would otherwise lose it)."""
+    HOST_NET.append(line)
+    print(line.replace("##HOSTNET", "host net (live):", 1), flush=True)
+
+
 def host_httpd_client(tcp_port, emit):
     """S9 step 7b, NLIM3: the host's own HTTP client against the guest's `httpd` through hostfwd=tcp: 44 connections (a download whose
     digest is checked, the index, 404, HEAD, 405, three kinds of 400, 414, 431, 505, a hang-up in mid-head, and 32 downloads
@@ -780,6 +786,7 @@ def host_httpd_client(tcp_port, emit):
         if not cond:
             bad.append("%s (got %r, %d bytes)" % (name, last[0], len(last[1])))
 
+    print("host net (live): httpd client started on port %d" % tcp_port, flush=True)
     line, body = get(b"/file.bin")
     head, _, payload = body.partition(b"\r\n\r\n")
     check("GET /file.bin: 200 and the digest", status(line) == 200 and hashlib.sha256(payload).hexdigest() == want_sha
@@ -805,6 +812,7 @@ def host_httpd_client(tcp_port, emit):
     line, _ = get(b"/", version=b"HTTP/2.0")
     check("505", status(line) == 505)
     raw(b"GET / HT", hangup=True)
+    print("host net (live): httpd client: the 12 sequential exchanges are done, starting 32 downloads; failures so far: %s" % bad, flush=True)
     results = []
 
     notes = [["", 0] for _ in range(32)]
@@ -814,8 +822,14 @@ def host_httpd_client(tcp_port, emit):
         results.append(status(l) == 200 and hashlib.sha256(b.partition(b"\r\n\r\n")[2]).hexdigest() == want_sha)
 
     ts = [threading.Thread(target=dl, args=(i,), daemon=True) for i in range(32)]
-    for t in ts:
+    # (they start one by one: slirp listens for the forward with a backlog of one, and a burst of 32 connects was seen to be reset by the
+    # host before the guest saw a SYN for four of them; each is given time to be connected and accepted by slirp before the next)
+    for i, t in enumerate(ts):
         t.start()
+        give_up = time.time() + 5
+        while notes[i][0] in ("", "connecting") and time.time() < give_up:
+            time.sleep(0.002)
+        time.sleep(0.03)
     # (one deadline for all of them, so that the verdict is printed while the guest's test is still waiting, with where each one stood)
     end = time.time() + 80
     for t in ts:
@@ -910,7 +924,7 @@ def run_streaming(cmd):
             stop_at_verdict(proc, raw)
             if b"s9: httpd idle checked" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
-                t = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
+                t = threading.Thread(target=host_httpd_client, args=(tp, live_emit), daemon=True)
                 http_client.append(t)
                 t.start()
             if b"s8: udpecho ready" in raw and not client:
