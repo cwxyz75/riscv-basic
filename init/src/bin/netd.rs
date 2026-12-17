@@ -307,6 +307,8 @@ struct Netd {
     charged: Ledger,
     /// Listeners whose posted accept was refused for want of memory: told (`ROOM`) when it is back.
     starved: Starved,
+    /// What the largest refusal waiting for `ROOM` needs of the pool (a connection's buffers, which a record's worth does not show).
+    starved_need: u64,
     /// The memory the stack's streams may use (read once at start), and whether the pool is under pressure.
     budget: Budget,
     pressure: Pressure,
@@ -1691,7 +1693,7 @@ impl Netd {
         !self.starved.is_empty()
             && self.starved.ready(
                 left,
-                CONN_BYTES,
+                CONN_BYTES.max(self.starved_need),
                 // (what `try_add_conn` asks for the accept's stream, and what its record needs: the refusal this ends)
                 self.core.room_for_conn()
                     && svc::Room::room(&mut service::HeapRoom, CONN_BYTES as usize),
@@ -1748,13 +1750,23 @@ impl Netd {
             let Some(key) = self.starved.pop() else {
                 break;
             };
+            if self.starved.is_empty() {
+                self.starved_need = 0;
+            }
             match self.core.conn_mut(key) {
                 Some(Conn::TcpListener { starved, .. }) => {
                     *starved = false;
-                    // (a datagram: a client whose channel is full is readable already, and a second held message closes a channel)
-                    let _ = self
-                        .core
-                        .send_datagram(key, &pn::encode_notice(pn::notice::ROOM, 0, 0));
+                    let room = pn::encode_notice(pn::notice::ROOM, 0, 0);
+                    // A reply held for the client reaches it before anything sent now (it waits for room that a notice does not need), so
+                    // while one is held the notice waits for its delivery, which puts the listener back (`wake_unheld`). With none held the
+                    // notice is held itself when the channel is full, and so is not lost to a client that has read the last of the channel.
+                    if self.core.is_held(key) {
+                        if self.core.notify_unheld(key) != service::Unheld::Watching {
+                            let _ = self.core.send_datagram(key, &room);
+                        }
+                    } else {
+                        let _ = self.core.send(key, room, None);
+                    }
                 }
                 // (the listener closed while it waited: its place goes)
                 _ => self.starved.release(),
@@ -1872,7 +1884,8 @@ impl Netd {
                 };
                 // The stream's own record was charged when the accept was posted, so the connection's (charged to the listener at its SYN)
                 // goes back; its buffers are the stream's now (the same account in practice: both are the listener's client's).
-                if !self.charged.accepted(
+                let buffers = self.charged.get(conn).map_or(0, |c| c.buffers);
+                if let Err(why) = self.charged.accepted(
                     self.core.accounts(),
                     &mut self.pressure,
                     conn,
@@ -1885,9 +1898,13 @@ impl Netd {
                             Some(Conn::Stream(st)) => st.cookie,
                             _ => 0,
                         };
-                        // (the stream's own account is at its limit: a refusal that room in the pool does not cure, so the listener is not
-                        // told ROOM, which would send its client round again to abort the next queued connection)
-                        let pool = self.core.accounts().stream_left(svc::ROOT) < CONN_BYTES;
+                        // (the pool's: told ROOM when it has room for these buffers, not before. The stream's own account at its limit is a
+                        // refusal that room in the pool does not cure, so the listener is not told ROOM, which would send its client
+                        // round again to abort the next queued connection)
+                        let pool = why == ledger::Refused::Pool;
+                        if pool {
+                            self.starved_need = self.starved_need.max(buffers);
+                        }
                         let status = if pool {
                             pn::status::NO_BUFFERS
                         } else {
@@ -2634,6 +2651,7 @@ pub fn app_main() -> i32 {
         held: HeldSocks::new(),
         charged: Ledger::new(),
         starved: Starved::new(),
+        starved_need: 0,
         budget,
         pressure: budget.pressure(),
         parked: pn::Parked::default(),

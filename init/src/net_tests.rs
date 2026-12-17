@@ -4174,7 +4174,7 @@ pub fn net_listener_is_told_when_room_returns() -> Outcome {
 /// notices when its post was made, and the listener is still open at the end.
 pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
     use proto::net::{self as pn, EpEvent};
-    // (the capacity floor holds a few hundred of these notices: well over it is queued)
+    // (the capacity floor holds on the order of a hundred of these notices: well over it is queued)
     const N: usize = 700;
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");

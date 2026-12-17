@@ -126,7 +126,7 @@ fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
     assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
     l.admitted(5, lacc, 4_000);
     assert_eq!(used(&a), 4_600);
-    assert!(l.accepted(&mut a, &mut p, 5, sacc, false));
+    assert!(l.accepted(&mut a, &mut p, 5, sacc, false).is_ok());
     assert_eq!(
         l.get(5),
         Some(&Charge {
@@ -159,9 +159,10 @@ fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_re
     l.admitted(9, lacc, 300);
     assert!(admit(&mut a, &mut p, lacc, 4_000, true, true));
     l.admitted(9, lacc, 4_000);
-    assert!(
-        !l.accepted(&mut a, &mut p, 9, small, false),
-        "the stream's account is too small"
+    assert_eq!(
+        l.accepted(&mut a, &mut p, 9, small, false),
+        Err(proto::netledger::Refused::Quota),
+        "the stream's account is too small: its own limit, which the pool's room does not cure"
     );
     assert_eq!(
         l.get(9),
@@ -214,7 +215,7 @@ fn random_histories_leave_the_pool_whole() {
                     if let Some(c) = alive.pop() {
                         if next() % 2 == 0 && admit(&mut a, &mut p, stream, 300, false, true) {
                             stream_records += 300;
-                            assert!(l.accepted(&mut a, &mut p, c, stream, false));
+                            assert!(l.accepted(&mut a, &mut p, c, stream, false).is_ok());
                         }
                         l.released(&mut a, &mut p, c);
                     }
@@ -306,7 +307,7 @@ fn a_prepaid_accept_keeps_the_connections_record_as_the_streams_own() {
         !admit(&mut a, &mut p, sacc, 300, false, true),
         "the post could not be charged: the pool is full of the queue's records"
     );
-    assert!(l.accepted(&mut a, &mut p, 4, sacc, true));
+    assert!(l.accepted(&mut a, &mut p, 4, sacc, true).is_ok());
     assert_eq!(used(&a), 300, "nothing refunded and nothing more charged");
     assert_eq!(
         l.get(4),
@@ -377,5 +378,25 @@ fn a_queued_connection_pays_for_its_accept_when_the_pool_or_the_account_is_full_
     assert!(
         !queue_prepays(false, false, 3),
         "a refusal the record does not cure"
+    );
+}
+
+/// A stream that cannot take a connection's buffers because the pool has not that much left says so (`Pool`, which `ROOM` cures), and one whose
+/// own account is full says `Quota` (which it does not).
+#[test]
+fn an_accept_refused_for_the_pool_says_pool() {
+    use proto::netledger::Refused;
+    let (mut a, mut p) = world(1_000);
+    let lacc = a.open(&mut Always, ROOT, client()).unwrap();
+    let sacc = a.open(&mut Always, ROOT, client()).unwrap();
+    let mut l = Ledger::new();
+    assert!(admit(&mut a, &mut p, lacc, 300, false, true));
+    l.admitted(3, lacc, 300);
+    assert!(admit(&mut a, &mut p, lacc, 600, true, true));
+    l.admitted(3, lacc, 600);
+    assert_eq!(
+        l.accepted(&mut a, &mut p, 3, sacc, false),
+        Err(Refused::Pool),
+        "the pool has 100 left and the buffers are 600"
     );
 }

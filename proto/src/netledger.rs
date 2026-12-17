@@ -93,7 +93,7 @@ impl Ledger {
     /// A stream of `stream_account` took the connection: its record is refunded (the stream paid its own when its accept was posted) and
     /// its buffers become the stream's. With `prepaid` the stream paid nothing when its accept was posted (the pool had no room, and the
     /// connection it was to take was already waiting): the connection's record stays, as the stream's own. `false`, with nothing changed, when the stream's account cannot take the buffers: the caller aborts
-    /// the connection, and `released` gives everything back.
+    /// the connection, and `released` gives everything back (`Err`, saying whether the pool or the account refused).
     pub fn accepted(
         &mut self,
         accounts: &mut Accounts,
@@ -101,14 +101,19 @@ impl Ledger {
         conn: u32,
         stream_account: AccountId,
         prepaid: bool,
-    ) -> bool {
+    ) -> Result<(), Refused> {
         let Some(c) = self.charged.get(&conn) else {
-            return true;
+            return Ok(());
         };
         let (old, buffers, record) = (c.account, c.buffers, c.held_over);
         if old != stream_account {
             if accounts.charge_stream(stream_account, buffers).is_err() {
-                return false;
+                // (the pool's own room says which: a refusal the pool's room would cure, or the account's own limit)
+                return Err(if buffers > accounts.stream_left(svc::ROOT) {
+                    Refused::Pool
+                } else {
+                    Refused::Quota
+                });
             }
             release(accounts, pressure, old, buffers);
         }
@@ -127,7 +132,7 @@ impl Ledger {
             // (the listener's account may have been waiting only for this)
             let _ = accounts.close(old);
         }
-        true
+        Ok(())
     }
 
     /// The connection left the core's table: everything it held goes back. Returns the account it was charged to, for the caller to close
@@ -142,6 +147,15 @@ impl Ledger {
         release(accounts, pressure, c.account, c.buffers + c.held_over);
         Some(c.account)
     }
+}
+
+/// Why a stream could not take the buffers of the connection it accepted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The pool has not that much left: `ROOM` will say when it has.
+    Pool,
+    /// The stream's own account is at its limit: nothing the pool does cures it.
+    Quota,
 }
 
 /// Does a connection waiting in the queue pay for the accept that takes it? A post refused by the pool (`NO_BUFFERS`) or by its account's own
@@ -183,7 +197,7 @@ impl Starved {
     /// A listener that is not in the queue is gone, or an entry was popped for one that was: its room goes.
     pub fn release(&mut self) {
         self.reserved = self.reserved.saturating_sub(1);
-        if self.q.is_empty() {
+        if self.q.is_empty() && self.q.capacity() > 2 * self.reserved.max(1) {
             self.q.shrink_to(self.reserved);
         }
     }

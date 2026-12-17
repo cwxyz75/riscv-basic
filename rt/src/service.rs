@@ -576,18 +576,15 @@ impl<C> Core<C> {
         // (ends the closed ones first if the account is full)
         self.admit(account)?;
         // (the room for the state of the connection when it ends, taken now: a close allocates nothing)
-        let want = self.closed.len() + self.conns.len() + 1;
-        if self.closed.capacity() < want {
-            // (grown by doubling, so that this runs once in many admissions and keeps its capacity across the loop's pops)
-            let target = want.max(2 * self.closed.capacity());
-            let Some(want_bytes) = target.checked_mul(core::mem::size_of::<C>()) else {
-                return Err(svc::Refuse::NoMemory);
-            };
-            if !HeapRoom.room(want_bytes)
-                || self
-                    .closed
-                    .try_reserve_exact(target - self.closed.len())
-                    .is_err()
+        if !self.room_for_closed_state() {
+            return Err(svc::Refuse::NoMemory);
+        }
+        if self.closed.capacity() < self.closed.len() + self.conns.len() + 1 {
+            let target = (self.closed.len() + self.conns.len() + 1).max(2 * self.closed.capacity());
+            if self
+                .closed
+                .try_reserve_exact(target - self.closed.len())
+                .is_err()
             {
                 return Err(svc::Refuse::NoMemory);
             }
@@ -807,6 +804,11 @@ impl<C> Core<C> {
         Unheld::Watching
     }
 
+    /// Is a reply held for `key` (for a client with no room)?
+    pub fn is_held(&self, key: u64) -> bool {
+        self.conns.is_held(key)
+    }
+
     /// Has a held reply that was asked about been delivered, and not yet taken (`take_unheld`)? Work for the next pass.
     pub fn has_unheld(&self) -> bool {
         !self.unheld.is_empty()
@@ -814,7 +816,20 @@ impl<C> Core<C> {
 
     /// Is there room in the heap for what admitting one more connection allocates (what `try_add_conn` asks)?
     pub fn room_for_conn(&self) -> bool {
-        svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len())
+        self.room_for_closed_state() && svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len())
+    }
+
+    /// Is there room for the vector of ended connections' states to hold one more (it grows by doubling, and the room is asked before it does)?
+    /// What `try_add_conn` asks first, so that the probe of `room_for_conn` and the admission cannot differ.
+    fn room_for_closed_state(&self) -> bool {
+        let want = self.closed.len() + self.conns.len() + 1;
+        if self.closed.capacity() >= want {
+            return true;
+        }
+        let target = want.max(2 * self.closed.capacity());
+        target
+            .checked_mul(core::mem::size_of::<C>())
+            .is_some_and(|bytes| HeapRoom.room(bytes))
     }
 
     /// A connection whose held reply was delivered and that asked (`notify_unheld`), one at a time; one that ended is not among them. When
