@@ -269,15 +269,15 @@ pub fn decode_claim_pci(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
     }
 }
 
-/// The most DMA VMOs a claim hands out.
-pub const MAX_CLAIM_DMA: usize = 8;
-/// The most interrupt handles a claim hands out.
-pub const MAX_CLAIM_IRQS: usize = 16;
+/// (A claim reply has no count of DMA VMOs or interrupts of its own: the handles it carries, 2 + DMA + interrupts, are bounded by what one
+/// message may carry, `abi::limits::MAX_MSG_HANDLES`; IOL4.)
 /// A `ClaimPci` reply without its lists: `txid u32 | status i32 | vendor u16 | device u16 | bar_bytes u64 | common (offset u32,
 /// length u32) | notify (offset u32, length u32) | notify_multiplier u32 | isr (offset u32, length u32) | device configuration
 /// (offset u32, length u32: 0 if none) | dma_count u32`, then `dma_count` page counts (u32), one per DMA VMO in handle order, then
 /// `irq_count u32` and `irq_count` [`PciIrq`] records of 4 bytes (`entry u16 | what u16`), one per interrupt handle in handle order.
 pub const PCI_CLAIM_FIXED_LEN: usize = 60;
+/// The longest `ClaimPci` reply: the fixed part, both counts and a 4-byte record for each of the most handles one message carries.
+pub const MAX_CLAIM_REPLY: usize = PCI_CLAIM_FIXED_LEN + 4 + 4 * abi::limits::MAX_MSG_HANDLES;
 /// `PciIrq::what` for the configuration-change interrupt; any other value is a queue's index.
 pub const IRQ_CONFIG: u16 = 0xffff;
 
@@ -342,12 +342,10 @@ impl PciClaim {
     }
 }
 
-/// `None` if the claim names more than [`MAX_CLAIM_DMA`] DMA VMOs or [`MAX_CLAIM_IRQS`] interrupts.
+/// `None` if the claim's handles (the BAR, the domain, the DMA VMOs and the interrupts: [`PciClaim::handles`]) are more than one message
+/// carries (`abi::limits::MAX_MSG_HANDLES`), or its interrupts are not consistent.
 pub fn encode_claim_pci_reply(txid: u32, c: &PciClaim) -> Option<Vec<u8>> {
-    if c.dma_pages.len() > MAX_CLAIM_DMA
-        || c.irqs.len() > MAX_CLAIM_IRQS
-        || !irqs_consistent(&c.irqs)
-    {
+    if c.handles() > abi::limits::MAX_MSG_HANDLES || !irqs_consistent(&c.irqs) {
         return None;
     }
     let mut b =
@@ -385,12 +383,16 @@ pub fn decode_claim_pci_reply(b: &[u8]) -> Option<(u32, Status, Option<PciClaim>
         return (s != Status::Ok).then_some((t, s, None));
     }
     let n = rd_u32(b, 56)? as usize;
-    if n > MAX_CLAIM_DMA {
+    // (the counts are checked against the handles one message carries before anything is sized from them)
+    if n > abi::limits::MAX_MSG_HANDLES {
         return None;
     }
     let at_irqs = PCI_CLAIM_FIXED_LEN + 4 * n;
     let m = rd_u32(b, at_irqs)? as usize;
-    if m > MAX_CLAIM_IRQS || b.len() != at_irqs + 4 + 4 * m {
+    if m > abi::limits::MAX_MSG_HANDLES
+        || 2 + n + m > abi::limits::MAX_MSG_HANDLES
+        || b.len() != at_irqs + 4 + 4 * m
+    {
         return None;
     }
     let pair = |at: usize| Some((rd_u32(b, at)?, rd_u32(b, at + 4)?));

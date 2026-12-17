@@ -61,14 +61,12 @@ struct Owner {
 /// What a node costs against `max_meta` beyond its name.
 const NODE_OVERHEAD: usize = 96;
 
-/// Longest attribute name and value (FS-SPEC 9.1), longest indexable value, most indexes, most results of one query and
-/// longest symlink target.
+/// Longest attribute name and value (FS-SPEC 9.1), longest indexable value, most indexes, most results of one query.
 pub const MAX_ATTR_NAME: usize = 255;
 pub const MAX_ATTR_VALUE: usize = 1024;
 pub const MAX_INDEX_VALUE: usize = 255;
 pub const MAX_INDEXES: usize = 16;
 pub const MAX_QUERY: usize = 1000;
-pub const MAX_LINK_TARGET: usize = 1024;
 /// What an attribute costs against `max_meta` beyond its name and value, and an index beyond its name.
 const ATTR_OVERHEAD: usize = 32;
 const INDEX_OVERHEAD: usize = 64;

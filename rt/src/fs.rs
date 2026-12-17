@@ -53,6 +53,15 @@ struct Tagged {
     answer: Answer,
 }
 
+/// Whether `op`'s payload is a path or a pair of paths (not data), so one that does not fit a request is a name too long.
+fn carries_path(op: u16) -> bool {
+    use file::op;
+    matches!(
+        op,
+        op::OPEN | op::STAT | op::READLINK | op::SYMLINK | op::RENAME | op::MKDIR | op::UNLINK
+    )
+}
+
 /// Why a path operation did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stopped {
@@ -193,7 +202,18 @@ impl Fs {
                 payload,
             }
             .encode_into(&mut buffers.req)
-            .map_err(|_| abi::status::Status::TooBig.code())?;
+            .map_err(|_| {
+                // nothing was sent: the endpoint we meant to send is still ours (closed here, as for any refusal before the send)
+                if let Some(h) = send {
+                    sys::handle_close(h);
+                }
+                if carries_path(op) {
+                    // a path (or a pair) that does not fit one request: an over-long expansion reaches the caller as ENAMETOOLONG (IOL1)
+                    file::status::NAME_TOO_LONG
+                } else {
+                    abi::status::Status::TooBig.code()
+                }
+            })?;
             buffers.rep.resize(file::MAX_MESSAGE, 0);
             let Buffers { req, rep } = buffers;
             // One `channel_call` (the kernel picks the reply with this request's transaction id out of the channel and leaves any other for its

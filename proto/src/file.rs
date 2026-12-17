@@ -12,8 +12,9 @@ pub const MAX_IO: usize = 32 * 1024;
 /// Largest whole message: 33 KiB (S4-SPEC section 7), header plus payload of at most 32 KiB.
 pub const MAX_MESSAGE: usize = 33 * 1024;
 pub const MAX_COMPONENT: usize = 255;
-pub const MAX_COMPONENTS: usize = 32;
-pub const MAX_PATH: usize = 1024;
+/// Linux's `PATH_MAX`, NUL counted: the C library refuses a path of this many bytes or more (IOL1, OD410). It is not a wire
+/// bound: on the wire a path is bounded only by the message ([`MAX_IO`]).
+pub const PATH_MAX: usize = 4096;
 
 /// The most bytes of entries a `READDIR` reply may carry: what the request names in `b` (0: [`MAX_IO`]), never under one entry
 /// of the longest name, so that a page is empty only at the directory's end.
@@ -442,7 +443,6 @@ pub enum PathError {
     /// `.` or `..`.
     Dots,
     TooLong,
-    TooDeep,
     /// A name that is not valid UTF-8 or contains a control character (FS-SPEC F6, `names`): `EILSEQ` in the C library.
     BadEncoding,
 }
@@ -465,18 +465,20 @@ pub fn valid_text(n: &[u8]) -> Result<(), PathError> {
     names::validate_text(n).map_err(|_| PathError::BadEncoding)
 }
 
-/// The reply status for a path or name the rule refuses: `BAD_NAME` for a bad encoding, `BAD_REQUEST` for the rest.
+/// The reply status for a path or name the rule refuses: `NAME_TOO_LONG` for a component over [`MAX_COMPONENT`], `BAD_NAME` for a
+/// bad encoding, `BAD_REQUEST` for the rest.
 pub fn path_status(e: PathError) -> i32 {
     match e {
+        PathError::TooLong => status::NAME_TOO_LONG,
         PathError::BadEncoding => status::BAD_NAME,
         _ => status::BAD_REQUEST,
     }
 }
 
-/// Longest symlink target.
-pub const MAX_LINK_TARGET: usize = 1024;
+/// Longest symlink target: Linux's `symlink(2)` limit, [`PATH_MAX`] less the NUL.
+pub const MAX_LINK_TARGET: usize = PATH_MAX - 1;
 
-/// Check a symlink target (FS-SPEC 9.1): 1 to 1024 bytes, no NUL, not absolute, components separated by single `/` with none
+/// Check a symlink target (FS-SPEC 9.1): 1 to 4095 bytes, no NUL, not absolute, components separated by single `/` with none
 /// empty, each a valid name, `.` or `..`; and, counting a name as one level down and `..` as one up from the link's directory
 /// (`depth` levels below the connection root it is created through), never above the root. The same rule is the client's
 /// guard when it resolves a link it finds: a target that fails it is not followed.
@@ -507,23 +509,17 @@ pub fn check_link_target(target: &[u8], depth: usize) -> Result<(), PathError> {
 }
 
 /// Split a relative path into validated components. `..` can never appear, so a directory
-/// connection is a sandbox boundary. An *empty* path is `Malformed` here: the server treats an
+/// connection is a sandbox boundary. There is no count of components and no length of the whole: the request's payload is bounded by
+/// [`MAX_IO`], which is the only bound on a path on the wire (IOL1). An *empty* path is `Malformed` here: the server treats an
 /// empty `Open` path as `Clone` (S4-SPEC section 7) before calling this.
 pub fn split_path(p: &[u8]) -> Result<Vec<&[u8]>, PathError> {
-    if p.is_empty() || p.len() > MAX_PATH {
-        return Err(if p.is_empty() {
-            PathError::Malformed
-        } else {
-            PathError::TooLong
-        });
+    if p.is_empty() {
+        return Err(PathError::Malformed);
     }
     let mut out = Vec::new();
     for c in p.split(|&b| b == b'/') {
         valid_name(c)?;
         out.push(c);
-        if out.len() > MAX_COMPONENTS {
-            return Err(PathError::TooDeep);
-        }
     }
     Ok(out)
 }

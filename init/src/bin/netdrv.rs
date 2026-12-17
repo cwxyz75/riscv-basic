@@ -8,7 +8,7 @@
 //! Handles (startup message, all from its supervisor `netsup`, which claimed the function from `devmgr`): `NetMmio` (a VMO over the
 //! BAR with the virtio structures; their layout is the second argument, `proto::devmgr::encode_claim_arg`), `DeviceDomain` (the
 //! device's domain with IO_MAP and IO_UNMAP only), `NetRxDma` (DMA, READ, WRITE), `NetTxDma` (DMA and READ, **no WRITE**),
-//! `NetQueueDma` (DMA, READ, WRITE, MAP), the interrupts `DeviceIrqConfig`, `DeviceIrqQueue0` (receive) and `DeviceIrqQueue1`
+//! `NetQueueDma` (DMA, READ, WRITE, MAP), the interrupts `DeviceIrqConfig`, `DeviceIrqQueue(0)` (receive) and `DeviceIrqQueue(1)`
 //! (transmit), `NetRing`, the two doorbell events and the control channel `NetCtl`. It holds no physical address, no control right
 //! on its domain, no MSI-X table and no configuration space.
 //!
@@ -34,6 +34,8 @@ extern crate alloc;
 #[path = "../netshm.rs"]
 mod netshm;
 
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use netring::{
     ctl, msg, must_signal, stat, validate, Entry, Pool, Ring, RingId, Slot, FRAME_MAX, HDR_LEN,
     SLOTS, SLOT_SIZE,
@@ -68,12 +70,15 @@ const F_MAC: u64 = 1 << 5;
 /// How long a reset may take to read back 0 (ticks).
 const RESET_MS: u64 = 1000;
 
-// virtqueue layout inside each queue's page
-const QSIZE: u16 = 128;
+// virtqueue layout inside each queue's page. The size we would like (equal to the pool, `SLOTS`); a device that offers fewer is driven with
+// its own (IOL4): the descriptors are then not tied to slots, a slot that is not on the device's ring waits in the pool until one is free.
+const QSIZE: u16 = SLOTS as u16;
 const DESC: usize = 0;
 const AVAIL: usize = 2048;
 const USED: usize = 2560;
 const DESC_WRITE: u16 = 2;
+/// A descriptor that carries no slot.
+const NO_SLOT: u32 = u32::MAX;
 
 /// Exit codes the supervisor understands: 20 to 24 say the device cannot be used (do not restart).
 const EXIT_NO_DEVICE: i32 = 20;
@@ -183,12 +188,23 @@ struct Drv {
     port: u64,
     generation: u64,
     attached: bool,
+    /// The negotiated size of both queues (a power of two, at most `QSIZE`).
+    qsize: u16,
+    rx_io: u64,
     rx_avail: u16,
     rx_seen: u16,
     tx_avail: u16,
     tx_seen: u16,
     rx: Pool,
     tx: Pool,
+    /// Receive: the slot each descriptor carries (`NO_SLOT` when it is free), the free descriptors, and the slots waiting for one.
+    rx_slot_of: [u32; SLOTS],
+    rx_free: Vec<u16>,
+    rx_wait: VecDeque<u32>,
+    /// Transmit: the same, a waiting slot with its frame's length.
+    tx_slot_of: [u32; SLOTS],
+    tx_free: Vec<u16>,
+    tx_wait: VecDeque<(u32, u16)>,
     txid: u32,
     /// Negative control (`FAULT=bad-slot`, first generation only): publish a slot number out of range, once.
     fault_bad_slot: bool,
@@ -206,13 +222,62 @@ impl Drv {
         EXIT_VIOLATION
     }
 
-    /// Hand a receive slot to the device.
+    /// Hand a receive slot to the device: now when the ring has a free descriptor, else when one is freed (`fill_rx`).
     fn post_rx(&mut self, slot: u32) {
-        let i = usize::from(self.rx_avail % QSIZE);
-        w16(qbase(0) + AVAIL + 4 + 2 * i, slot as u16);
-        fence();
-        self.rx_avail = self.rx_avail.wrapping_add(1);
-        w16(qbase(0) + AVAIL + 2, self.rx_avail);
+        self.rx_wait.push_back(slot);
+        self.fill_rx();
+    }
+
+    /// Put waiting receive slots on the ring while it has free descriptors.
+    fn fill_rx(&mut self) {
+        while !self.rx_wait.is_empty() {
+            let Some(d) = self.rx_free.pop() else { break };
+            let Some(slot) = self.rx_wait.pop_front() else {
+                self.rx_free.push(d);
+                break;
+            };
+            let at = qbase(0) + DESC + 16 * usize::from(d);
+            w64(at, self.rx_io + u64::from(slot) * SLOT_SIZE as u64);
+            w32(at + 8, SLOT_SIZE as u32);
+            w16(at + 12, DESC_WRITE);
+            w16(at + 14, 0);
+            if let Some(x) = self.rx_slot_of.get_mut(usize::from(d)) {
+                *x = slot;
+            }
+            let i = usize::from(self.rx_avail % self.qsize);
+            w16(qbase(0) + AVAIL + 4 + 2 * i, d);
+            fence();
+            self.rx_avail = self.rx_avail.wrapping_add(1);
+            w16(qbase(0) + AVAIL + 2, self.rx_avail);
+        }
+    }
+
+    /// Put waiting transmit frames on the ring while it has free descriptors; whether any went.
+    fn fill_tx(&mut self) -> bool {
+        let mut sent = false;
+        while !self.tx_wait.is_empty() {
+            let Some(d) = self.tx_free.pop() else { break };
+            let Some((slot, len)) = self.tx_wait.pop_front() else {
+                self.tx_free.push(d);
+                break;
+            };
+            let at = qbase(1) + DESC + 16 * usize::from(d);
+            w64(at, self.tx_io + u64::from(slot) * SLOT_SIZE as u64);
+            w32(at + 8, (HDR_LEN + usize::from(len)) as u32);
+            w16(at + 12, 0);
+            w16(at + 14, 0);
+            if let Some(x) = self.tx_slot_of.get_mut(usize::from(d)) {
+                *x = slot;
+            }
+            let i = usize::from(self.tx_avail % self.qsize);
+            w16(qbase(1) + AVAIL + 4 + 2 * i, d);
+            fence();
+            self.tx_avail = self.tx_avail.wrapping_add(1);
+            w16(qbase(1) + AVAIL + 2, self.tx_avail);
+            self.shm.count(stat::TX_FRAMES);
+            sent = true;
+        }
+        sent
     }
 
     fn kick(&mut self, q: u16) {
@@ -228,14 +293,21 @@ impl Drv {
         // the device's completed receives
         fence();
         while q16(qbase(0) + USED + 2) != self.rx_seen {
-            let at = usize::from(self.rx_seen % QSIZE);
-            let id = q32(qbase(0) + USED + 4 + 8 * at);
+            let at = usize::from(self.rx_seen % self.qsize);
+            let desc = q32(qbase(0) + USED + 4 + 8 * at);
             let len = q32(qbase(0) + USED + 4 + 8 * at + 4) as usize;
             self.rx_seen = self.rx_seen.wrapping_add(1);
             moved = true;
-            if id as usize >= SLOTS {
-                return Err(self.violation("the device used a descriptor out of range"));
-            }
+            // the device's id is a descriptor: it must be one of ours, in flight
+            let id = match self.rx_slot_of.get_mut(desc as usize) {
+                Some(x) if desc < u32::from(self.qsize) && *x != NO_SLOT => {
+                    let slot = *x;
+                    *x = NO_SLOT;
+                    self.rx_free.push(desc as u16);
+                    slot
+                }
+                _ => return Err(self.violation("the device used a descriptor out of range")),
+            };
             self.rx
                 .mv(id, Slot::DeviceHas, Slot::DriverHas)
                 .map_err(|_| self.violation("a receive slot used twice"))?;
@@ -274,13 +346,19 @@ impl Drv {
         }
         // the device's completed transmits
         while q16(qbase(1) + USED + 2) != self.tx_seen {
-            let at = usize::from(self.tx_seen % QSIZE);
-            let id = q32(qbase(1) + USED + 4 + 8 * at);
+            let at = usize::from(self.tx_seen % self.qsize);
+            let desc = q32(qbase(1) + USED + 4 + 8 * at);
             self.tx_seen = self.tx_seen.wrapping_add(1);
             moved = true;
-            if id as usize >= SLOTS {
-                return Err(self.violation("the device completed a transmit out of range"));
-            }
+            let id = match self.tx_slot_of.get_mut(desc as usize) {
+                Some(x) if desc < u32::from(self.qsize) && *x != NO_SLOT => {
+                    let slot = *x;
+                    *x = NO_SLOT;
+                    self.tx_free.push(desc as u16);
+                    slot
+                }
+                _ => return Err(self.violation("the device completed a transmit out of range")),
+            };
             self.tx
                 .mv(id, Slot::DeviceHas, Slot::StackFree)
                 .map_err(|_| self.violation("a transmit slot completed twice"))?;
@@ -292,6 +370,23 @@ impl Drv {
                 return Err(self.violation("tx_done overflowed"));
             }
             published = true;
+        }
+        // frames that waited for a descriptor go now that completions freed some
+        let mut sent_waiting = false;
+        if !self.tx_wait.is_empty() && self.fill_tx() {
+            sent_waiting = true;
+            moved = true;
+        }
+        if sent_waiting {
+            self.kick(1);
+        }
+        // receive slots that waited for a descriptor go on the ring now that the used ones freed some
+        if !self.rx_wait.is_empty() {
+            let before = self.rx_avail;
+            self.fill_rx();
+            if self.rx_avail != before {
+                posted = true;
+            }
         }
         if self.attached {
             // receive slots the stack is finished with go back to the device
@@ -323,20 +418,11 @@ impl Drv {
                 self.tx
                     .mv(e.slot, Slot::StackFree, Slot::DeviceHas)
                     .map_err(|_| self.violation("tx_ready named a slot the stack did not own"))?;
-                let d = qbase(1) + DESC + 16 * e.slot as usize;
-                w64(d, self.tx_io + u64::from(e.slot) * SLOT_SIZE as u64);
-                w32(d + 8, (HDR_LEN + usize::from(e.len)) as u32);
-                w16(d + 12, 0);
-                w16(d + 14, 0);
-                let i = usize::from(self.tx_avail % QSIZE);
-                w16(qbase(1) + AVAIL + 4 + 2 * i, e.slot as u16);
-                fence();
-                self.tx_avail = self.tx_avail.wrapping_add(1);
-                w16(qbase(1) + AVAIL + 2, self.tx_avail);
-                self.shm.count(stat::TX_FRAMES);
-                sent = true;
+                // (on the ring now if a descriptor is free, else when a completion frees one)
+                self.tx_wait.push_back((e.slot, e.len));
                 moved = true;
             }
+            sent |= self.fill_tx();
             if sent {
                 self.kick(1);
             }
@@ -489,7 +575,7 @@ fn device_init(
     t: &mut virtio::PciTransport<Bar>,
     claim: &PciClaim,
     q_io: u64,
-) -> Result<[u8; 6], i32> {
+) -> Result<([u8; 6], u16), i32> {
     let entry = |what: u16| claim.irq(what).map(|(_, e)| e).ok_or(3);
     let (config, rx, tx) = (entry(devmgr::IRQ_CONFIG)?, entry(0)?, entry(1)?);
     let accepted = t.negotiate(F_MAC).map_err(|e| match e {
@@ -501,14 +587,14 @@ fn device_init(
         return Err(EXIT_FEATURES);
     }
     t.set_config_vector(config).map_err(|_| EXIT_QUEUE)?;
+    // both queues have one size: the smaller of what the two devices' queues offer, at most ours (IOL4)
+    let size =
+        virtio::queue_size(QSIZE, t.queue_max(0).min(t.queue_max(1)), 1).ok_or(EXIT_QUEUE)?;
     for (q, vector) in [(0u16, rx), (1, tx)] {
-        if t.queue_max(q) < QSIZE {
-            return Err(EXIT_QUEUE);
-        }
         let base = q_io + qbase(usize::from(q)) as u64;
         t.setup_queue(
             q,
-            QSIZE,
+            size,
             (base + DESC as u64, base + AVAIL as u64, base + USED as u64),
             vector,
         )
@@ -519,7 +605,7 @@ fn device_init(
     for (i, m) in mac.iter_mut().enumerate() {
         *m = t.config_read8(i as u64).ok_or(EXIT_FEATURES)?;
     }
-    Ok(mac)
+    Ok((mac, size))
 }
 
 fn reset(t: &mut virtio::PciTransport<Bar>) -> Result<(), i32> {
@@ -564,8 +650,8 @@ pub fn app_main() -> i32 {
         h(Role::NetTxDma),
         h(Role::NetQueueDma),
         h(Role::DeviceIrqConfig),
-        h(Role::DeviceIrqQueue0),
-        h(Role::DeviceIrqQueue1),
+        h(Role::DeviceIrqQueue(0)),
+        h(Role::DeviceIrqQueue(1)),
         h(Role::NetRing),
         h(Role::NetEventToStack),
         h(Role::NetEventToDriver),
@@ -661,18 +747,11 @@ fn run(
     irqs: [u64; 3],
     (ev_stack, ev_me, ctl_ch): (u64, u64, u64),
 ) -> i32 {
-    let mac = match device_init(&mut t, claim, io.q) {
+    let (mac, qsize) = match device_init(&mut t, claim, io.q) {
         Ok(m) => m,
         Err(code) => return code,
     };
-    // static descriptors: every receive slot is posted with its fixed buffer
-    for i in 0..SLOTS {
-        let d = qbase(0) + DESC + 16 * i;
-        w64(d, io.rx + (i * SLOT_SIZE) as u64);
-        w32(d + 8, SLOT_SIZE as u32);
-        w16(d + 12, DESC_WRITE);
-        w16(d + 14, 0);
-    }
+    // (the descriptors are written when a slot is put on a ring: `fill_rx` and `fill_tx`)
     for id in RingId::ALL {
         Ring::new(&shm, id).reset();
     }
@@ -707,6 +786,14 @@ fn run(
         port,
         generation,
         attached: false,
+        qsize,
+        rx_io: io.rx,
+        rx_slot_of: [NO_SLOT; SLOTS],
+        rx_free: (0..qsize).rev().collect(),
+        rx_wait: VecDeque::new(),
+        tx_slot_of: [NO_SLOT; SLOTS],
+        tx_free: (0..qsize).rev().collect(),
+        tx_wait: VecDeque::new(),
         rx_avail: 0,
         rx_seen: 0,
         tx_avail: 0,

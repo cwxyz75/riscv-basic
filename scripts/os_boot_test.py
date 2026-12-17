@@ -156,11 +156,14 @@ IOMMU_TEST_DEV = "00:04.0"
 # test machine (IOMMU-SPEC amendment 2026-11-27 part 2, L7; OD175): `refused_devices.refuse` turns away a command line that names one. The
 # network function is `netdrv`'s (IOMMU11); it is on QEMU's user network when the boot has the network (`pci_devices`), else it has no
 # backend (the suite's PCI tests still list and claim it). The disks (IOMMU10) are the scratch disk and the
-# second disk, writable, which `blkd` drives through `devmgr`'s claim; OS_DISK=0 leaves both off (`pci_devices`).
+# second disk, writable, which `blkd` drives through `devmgr`'s claim; OS_DISK=0 leaves both off (`pci_devices`). The second disk has a
+# queue of 4 entries (`queue-size=4`; QEMU takes a power of two, and `blkd` asks for 8): IOL4, a driver takes the device's size when it is
+# smaller than its own, so every suite test on that disk (`DiskRig`, which opens device 1) runs `blkd` on the smallest queue one request
+# (three descriptors) fits.
 PCI_DEVICES = [
     (4, "virtio-rng-pci", "1af4:1044", "", True),
     (5, "virtio-blk-pci", "1af4:1042", ",drive=pd0,num-queues=1", True),
-    (6, "virtio-blk-pci", "1af4:1042", ",drive=pd1,num-queues=1", True),
+    (6, "virtio-blk-pci", "1af4:1042", ",drive=pd1,num-queues=1,queue-size=4", True),
     (7, "virtio-net-pci", "1af4:1041", ",mac=52:54:00:12:34:57,romfile=", True),
 ]
 PCI_DISK_SLOTS = (5, 6)
