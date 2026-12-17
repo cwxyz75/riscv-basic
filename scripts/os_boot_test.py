@@ -58,7 +58,7 @@ REQUIRED = [
     "direct_map_does_not_alias_the_image", "ram_matches_the_machine", "the_console_is_where_the_boot_line_says", "the_image_is_where_the_loader_put_it", "kaslr_choice_follows_the_seed", "the_entropy_pool_is_seeded_as_the_tree_says", "heap_works", "frame_database_is_sane", "kernel_windows_hold_what_their_formulas_say",
     "lazy_commit_on_read", "kernel_fault_keeps_its_path", "lazy_commit_on_write", "unmapped_region_is_gone",
     "fault_outside_region_is_refused", "write_to_read_only_region_is_refused",
-    "shared_vmo_is_one_memory", "churn_does_not_leak",
+    "shared_vmo_is_one_memory", "churn_does_not_leak", "a_stale_uid_opens_the_void_in_the_kernels_session", "a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it",
     # S2: threads, timer, scheduler
     "the_boot_thread_is_not_charged_for_boot", "timer_ticks_advance", "a_large_allocation_is_a_frame_run_that_comes_back_exactly", "a_large_table_asks_for_no_run_above_the_stated_order", "the_early_boot_arena_kept_its_margin", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "a_frame_is_taken_under_the_memory_locks_and_the_heap", "slabs_refill_inline_without_a_pool", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "a_pager_need_is_taken_only_by_its_thread", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "user_mode_ticks_take_no_timer_ticks", "user_clock_get_and_yield_take_no_timer_ticks", "threads_start_run_and_finish", "many_threads_do_not_leak",
     "sleep_wakes_on_time", "idle_runs_when_nothing_else_does",
