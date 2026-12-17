@@ -518,7 +518,7 @@ fn msi_window_and_file_numbers() {
     assert_eq!(w.file_number((1 << 40) + 7 * 4096), 7);
     assert_eq!(w.file_number((1 << 40) + 255 * 4096 + 4), 255);
     assert!(MsiWindow::new((1 << 40) + 4096, 8).is_err());
-    assert!(MsiWindow::new(1 << 40, 9).is_err());
+    assert!(MsiWindow::new(1 << 40, iommucore::msi::MAX_FILES_LOG2 + 1).is_err());
 }
 
 #[test]

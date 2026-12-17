@@ -15,6 +15,7 @@ use abi::rights::{DomainRights, Rights, VmoRights};
 use abi::status::Status;
 use abi::Handle;
 use iommucore::iopt::Access;
+use iommucore::iova::Spare;
 use iommucore::{PhysMem64, Regs, TableFrames};
 use kcore::aspace::{IoHoldError, VmoError, VmoKind, Vmos};
 use kcore::frame::{FrameDb, Pfn};
@@ -561,6 +562,10 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
         release(e, rel);
         e.relax();
     }
+    // (the allocator's chunks, a slice at a time, with no lock held: a domain that mapped a great deal has made many)
+    while !det.iova_step(IOVA_FREE_SLICE) {
+        e.relax();
+    }
     // (and the vectors cleared `DISABLE_SLICE` a hold: each hold does a step of both, and the interrupt window follows)
     while !e.frame(|db, _, p| {
         let tables = det.step(p, &mut DbFrames { db, mem: p });
@@ -591,6 +596,9 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     });
     ended(e, x.domain(), tag);
 }
+
+/// The allocator's chunks one slice of a destruction frees (each a heap free, with no lock held).
+const IOVA_FREE_SLICE: u32 = 64;
 
 /// A destruction whose fence did not complete (6.4): the domain is leaked with its vectors (IO8: their identities are never retired, an entry may stay
 /// cached), and it is ended all the same: nothing more will be done for it, and no route of it is left to wait for. A frame of its own (KT13).
@@ -1039,7 +1047,7 @@ pub fn iodomain_map<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         Err(s) => return err(s),
     };
     let first = offset / 4096;
-    let r = map_in(e, d, vmo, first, pages, access, charge);
+    let r = map_in(e, (d, job), vmo, (first, pages), access, charge);
     release_job(e, job);
     r
 }
@@ -1161,13 +1169,11 @@ fn dma_vmo<M: PhysMem>(
     Ok(id)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn map_in<E: IoEnv>(
     e: &mut E,
-    d: DomainId,
+    (d, job): (DomainId, JobId),
     vmo: kcore::aspace::VmoRef,
-    first: u64,
-    pages: u64,
+    (first, pages): (u64, u64),
     access: u64,
     charge: iod::MapCharge,
 ) -> Reply {
@@ -1182,19 +1188,95 @@ fn map_in<E: IoEnv>(
         undo_hold(e, (vmo, first, pages), charge);
         return err(Status::NoMemory);
     };
-    let cur = match e.iommu(|s, _, _| s.map_begin(d, rec)) {
+    let cur = match map_begin(e, (d, job), rec, pages) {
         Ok(c) => c,
-        Err(f) => {
-            let s = match f {
-                MapFailed::Refused(x, _) => io_status(x),
-                _ => Status::BadState, // (not reached: nothing is written before the first step)
-            };
+        Err(s) => {
             undo_hold(e, (vmo, first, pages), charge);
             return err(s);
         }
     };
     let step = map_run(e, vmo, cur);
     map_end(e, (d, vmo, first, pages), step, charge)
+}
+
+/// One hold of `IODOM` for a map's start (the only `IOMMU` site of it, so the second try is the same one). A map that fails here wrote nothing: the status to
+/// refuse with, or the record back for the chunks' detour (`MapFailed` is large: it does not leave this frame).
+#[inline(never)]
+fn map_start<E: IoEnv>(
+    e: &mut E,
+    d: DomainId,
+    rec: Record,
+    spare: &mut Spare,
+) -> Result<iod::MapCursor, Start> {
+    match e.iommu(|s, _, _| s.map_begin_with(d, rec, spare)) {
+        Ok(c) => Ok(c),
+        Err(MapFailed::NeedChunks(back)) => Err(Start::Chunks(back)),
+        Err(MapFailed::Refused(x, _)) => Err(Start::Refused(io_status(x))),
+        Err(_) => Err(Start::Refused(Status::BadState)), // (not reached: nothing is written before the first step)
+    }
+}
+
+enum Start {
+    Chunks(Record),
+    Refused(Status),
+}
+
+/// The chunks' charge and the spare made for them, with no lock held; a refusal gives the charge back.
+#[inline(never)]
+fn map_charge<E: IoEnv>(
+    e: &mut E,
+    job: JobId,
+    pages: u64,
+    spare: &mut Spare,
+) -> Result<iod::ChunkCharge, Status> {
+    let need = iod::chunk_need(pages);
+    let cc = e
+        .mem(|m, _| iod::charge_chunks(m.jobs(), job, need))
+        .map_err(|x| x.status())?;
+    if spare.fill(need.0, need.1).is_err() {
+        e.mem(|m, _| cc.settle(m.jobs(), (0, 0)));
+        return Err(Status::NoMemory);
+    }
+    Ok(cc)
+}
+
+/// The second hold is over: what it took stays charged, the rest is credited and freed.
+#[inline(never)]
+fn map_settle<E: IoEnv>(e: &mut E, cc: iod::ChunkCharge, spare: &mut Spare) {
+    e.mem(|m, _| cc.settle(m.jobs(), spare.used()));
+    drop(core::mem::replace(spare, Spare::empty()));
+}
+
+/// `map_in`'s first hold (`IODOM`, nothing allocated), and, when the range goes into chunks of the domain's allocator that are not made (IOL6), a second
+/// one after the chunks' detour: `IODOM` is let go; the chunks and groups any such range needs (`iod::chunk_need`) are charged to the domain's job in
+/// kernel bytes (QUOTA or NO_MEMORY like any map's) and made with no lock held; the hold is taken again (`map_start`: the one site) and takes from them what
+/// the range needs (a range that fits the chunks made by now takes none, and the rest is credited and freed). The second hold cannot answer for want of
+/// chunks, whatever other maps did in between (`Iova::spare_need`); it fails only as the window is exhausted (NO_MEMORY). Gives the cursor, or the status
+/// to refuse with (nothing was written). A frame of its own (KT13).
+#[inline(never)]
+fn map_begin<E: IoEnv>(
+    e: &mut E,
+    (d, job): (DomainId, JobId),
+    rec: Record,
+    pages: u64,
+) -> Result<iod::MapCursor, Status> {
+    let mut spare = Spare::empty();
+    let back = match map_start(e, d, rec, &mut spare) {
+        Ok(c) => return Ok(c),
+        Err(Start::Refused(x)) => return Err(x),
+        Err(Start::Chunks(back)) => back,
+    };
+    let cc = map_charge(e, job, pages, &mut spare)?;
+    let step = map_start(e, d, back, &mut spare);
+    map_settle(e, cc, &mut spare); // (the spare's rest freed there with no lock held)
+    match step {
+        Ok(c) => Ok(c),
+        Err(Start::Refused(x)) => Err(x),
+        Err(Start::Chunks(_)) => {
+            debug_assert!(false, "a spare of chunk_need is enough");
+            Err(Status::NoMemory)
+        }
+    }
 }
 
 /// `map_in`'s steps, to the last (`More` is never returned).
@@ -1295,10 +1377,10 @@ fn map_end<E: IoEnv>(
             e.mem(|m, _| charge.settle(m.jobs(), tables));
             err(Status::BadState)
         }
-        MapStep::Failed(MapFailed::Refused(x, _)) => {
-            // (not reached: a refusal comes from `map_begin`)
+        MapStep::Failed(MapFailed::Refused(..) | MapFailed::NeedChunks(_)) => {
+            // (not reached: a refusal, or the need for chunks, comes from `map_begin`)
             undo_hold(e, (vmo, first, pages), charge);
-            err(io_status(x))
+            err(Status::NoMemory)
         }
         MapStep::More(_) => err(Status::BadState), // (not reached: the loop runs until the map ends)
     }

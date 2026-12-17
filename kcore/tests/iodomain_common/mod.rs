@@ -11,6 +11,7 @@ use iommucore::ddt::{Ddt, Format, Levels};
 use iommucore::faultq::FaultQueue;
 use iommucore::iopt::Access;
 use iommucore::iopt::{Iopt, PtMode};
+use iommucore::iova::Spare;
 use iommucore::regs::{self, Ddtp};
 use iommucore::sim::{Sim, SimConfig, POISON};
 use iommucore::{PhysMem64, Regs, TableFrames};
@@ -442,7 +443,17 @@ impl<'m> World<'m> {
             counts,
             fail,
         };
-        match store.map(*mem, sim, &mut f, d, rec, &pfns) {
+        let mut r = store.map(*mem, sim, &mut f, d, rec, &pfns);
+        // (a range above the allocator's chunks: the chunks charged to the job and made outside the store, as `ksys` does, then the map again)
+        if let Err(MapFailed::NeedChunks(rec)) = r {
+            let need = chunk_need(pages);
+            let cc = charge_chunks(&self.jobs, job, need).expect("the chunk charge");
+            let mut spare = Spare::empty();
+            spare.fill(need.0, need.1).unwrap();
+            r = store.map_with(*mem, sim, &mut f, d, rec, &pfns, &mut spare);
+            cc.settle(&self.jobs, spare.used());
+        }
+        match r {
             Ok(m) => {
                 charge.settle(&self.jobs, m.tables);
                 MapStart::Wait(m)

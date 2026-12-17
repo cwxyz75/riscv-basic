@@ -1085,8 +1085,10 @@ fn a_domain_takes_far_more_than_64_mappings_and_returns_every_record() {
     assert_eq!(kernel_bytes(&w, bufs), 0);
 }
 
+/// A pending range is not handed out again before its fence completes, and every address is in the window. (The window's own bound,
+/// 2^28 pages, is the allocator's: `iommucore/tests/iova_chunks.rs` fills it, which a host test cannot do by mapping: 2^28 leaves.)
 #[test]
-fn the_window_bounds_a_domain_and_a_pending_range_is_not_reused_before_its_fence() {
+fn a_pending_range_is_not_reused_before_its_fence() {
     let mem = IoMem::new();
     let mut w = World::new(&mem, false);
     let base = w.mm.db.free_count();
@@ -1096,45 +1098,19 @@ fn the_window_bounds_a_domain_and_a_pending_range_is_not_reused_before_its_fence
         .vmos
         .create_dma_in(&mut w.mm, &mut w.jobs, 64, job, w.vmos.host_uids(1))
         .unwrap();
-    let n = IO_DMA_PAGES / 64;
-    assert_eq!(n * 64, IO_DMA_PAGES);
-    let mut first = 0;
-    for i in 0..n {
-        let iova = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
-        if i == 0 {
-            first = iova;
-        }
-    }
+    let first = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
     assert_eq!(
-        w.store.usage(d).unwrap().1,
-        IO_DMA_PAGES,
-        "the whole DMA part of the window is mapped"
+        first,
+        IO_BASE + IO_VECTOR_PAGES * PAGE,
+        "the lowest address of the DMA part"
     );
-    let io = w.jobs.io_usage(job, IoResource::MappedPages);
-    let kb = kernel_bytes(&w, job);
-    assert!(matches!(
-        w.map(d, v.id, 0, 1, Access::Read, None),
-        MapStart::Refused(IoError::NoMemory)
-    ));
-    assert_eq!(
-        (
-            w.jobs.io_usage(job, IoResource::MappedPages),
-            kernel_bytes(&w, job)
-        ),
-        (io, kb),
-        "refused: nothing charged"
-    );
-    assert_eq!(
-        w.vmos.refs(v.id),
-        Some(1 + n as u32),
-        "refused: no hold left"
-    );
+    let second = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
+    assert_eq!(second, first + 64 * PAGE);
+    assert!(second + 64 * PAGE <= IO_BASE + IO_WINDOW_PAGES * PAGE);
     // an unmap whose fence has not completed: the range is not handed out again
     let p = w.unmap(d, first, 64).unwrap();
-    assert!(matches!(
-        w.map(d, v.id, 0, 64, Access::Read, None),
-        MapStart::Refused(IoError::NoMemory)
-    ));
+    let third = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
+    assert_eq!(third, second + 64 * PAGE, "the pending range is skipped");
     w.sim.process_commands();
     assert_eq!(w.store.poll(&mut w.sim, p.ticket()), Fence::Done);
     let rel = w.store.complete(&p).unwrap().unwrap();
@@ -1144,10 +1120,104 @@ fn the_window_bounds_a_domain_and_a_pending_range_is_not_reused_before_its_fence
         first,
         "after its fence it is free again"
     );
-    assert_eq!(destroy_ok(&mut w, d).len() as u64, n);
+    assert_eq!(destroy_ok(&mut w, d).len() as u64, 3);
     w.close_vmo(v.id);
     assert_eq!(w.mm.db.free_count(), base, "M3");
     assert_eq!(kernel_bytes(&w, job), 0);
+}
+
+/// IOL6: a domain maps past the old 1 GiB window (page 2^18 of it), the runs cross the edges of the allocator's chunks (2^15 pages), the
+/// chunks a map needs are charged to the job and credited with the domain, and IO3 holds across the edges: a frame a pending range names
+/// is not freed (the device still reaches it) until its fence, and the range's addresses fault afterwards.
+#[test]
+fn a_domain_maps_past_the_old_window_across_chunk_edges_and_no_frame_is_freed_before_its_fence() {
+    const RUN: u64 = 1 << 15; // a chunk's pages
+    let mem = IoMem::new();
+    let mut w = World::with_frames(&mem, false, 40_000, false);
+    let base = w.mm.db.free_count();
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 0, job);
+    w.vmos.set_dma_total_cap(40_000);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, RUN, job, w.vmos.host_uids(1))
+        .unwrap();
+    let kb0 = kernel_bytes(&w, job);
+    let at: Vec<u64> = (0..9)
+        .map(|_| map_ok(&mut w, d, v.id, 0, RUN, Access::Read))
+        .collect();
+    // 9 runs of 2^15 pages after the 2048-page vector window: the first starts at page 2048, and every run crosses an edge
+    for (i, a) in at.iter().enumerate() {
+        assert_eq!(
+            *a,
+            IO_BASE + (IO_VECTOR_PAGES + i as u64 * RUN) * PAGE,
+            "run {i}: lowest fit"
+        );
+    }
+    let last = at[8] + (RUN - 1) * PAGE;
+    assert!(
+        last >= IO_BASE + (1 << 18) * PAGE,
+        "the last address is beyond the old window"
+    );
+    assert!(last < IO_BASE + IO_WINDOW_PAGES * PAGE);
+    // the chunks the maps made (a run of 9 chunks' worth above the vectors: chunks 1 to 9) are charged with the domain's bytes
+    let made = 9;
+    assert_eq!(
+        kernel_bytes(&w, job) - kb0,
+        9 * MAPPING_BYTES + made * IOVA_CHUNK_BYTES + w.counts.tables * PAGE,
+        "the chunks are charged beside the mappings and the tables"
+    );
+    // the device reaches each run's frames across the edges
+    for (i, a) in at.iter().enumerate() {
+        for off in [0, RUN - 1] {
+            let pa = w
+                .sim
+                .read(0, a + off * PAGE)
+                .unwrap_or_else(|c| panic!("run {i} offset {off}: cause {c}"));
+            assert_eq!(
+                pa >> 12,
+                w.vmos.frame(v.id, off).unwrap(),
+                "run {i} offset {off}"
+            );
+        }
+    }
+    // the VMO is closed while it is mapped: its frames are held by the mappings
+    let held = w.mm.db.free_count();
+    w.close_vmo(v.id);
+    assert_eq!(
+        w.mm.db.free_count(),
+        held,
+        "IO3: the frames stay while a mapping names them"
+    );
+    // an unmap whose fence has not been processed: the range is pending, the device may reach the frames, and they are not free
+    let p = w.unmap(d, at[1], RUN).unwrap();
+    let pa = w.sim.read(0, at[1]).map(|pa| pa >> 12);
+    if let Ok(pfn) = pa {
+        assert!(
+            w.mm.db.refs(pfn).is_some(),
+            "IO3: the device reaches frame {pfn:#x} before the fence, and it is free"
+        );
+    }
+    assert_eq!(
+        w.mm.db.free_count(),
+        held,
+        "no frame is freed before the fence"
+    );
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, p.ticket()), Fence::Done);
+    assert!(
+        w.sim.read(0, at[1]).is_err(),
+        "after the fence the range faults"
+    );
+    let rel = w.store.complete(&p).unwrap().unwrap();
+    w.settle(rel);
+    assert_eq!(destroy_ok(&mut w, d).len(), 8);
+    assert_eq!(w.mm.db.free_count(), base, "M3: every frame came back");
+    assert_eq!(
+        kernel_bytes(&w, job),
+        0,
+        "the chunks are credited with the domain"
+    );
 }
 
 #[test]

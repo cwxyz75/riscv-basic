@@ -54,7 +54,7 @@ use iommucore::cmdq::{CmdQueue, Command};
 use iommucore::ddt::{device_id_bits, Ddt, DeviceContext, TableRoot};
 use iommucore::faultq::FaultRecord;
 use iommucore::iopt::{Access, Iopt, PtMode};
-use iommucore::iova::Iova;
+use iommucore::iova::{AllocError, Iova, Spare};
 use iommucore::msi::{Mrif, MsiPte, MsiTable, MsiWindow, MRIF_BYTES};
 use iommucore::regs::{self, Cqcsr};
 use iommucore::{PhysMem64, Regs, TableFrames, PAGE_SHIFT, PAGE_SIZE};
@@ -62,8 +62,10 @@ use iommucore::{PhysMem64, Regs, TableFrames, PAGE_SHIFT, PAGE_SIZE};
 /// The first I/O address of every domain's window (IOMMU-SPEC 3.3): 2^40, above every physical address of the machine. (Constants of
 /// the ABI when IOMMU6 adds the calls.)
 pub const IO_BASE: u64 = 1 << 40;
-/// The pages of the window: 1 GiB.
-pub const IO_WINDOW_PAGES: u64 = 1 << 18;
+/// The pages of the window: 2^28, 1 TiB, every address from `IO_BASE` to 2^41 - 1 (the top half of Sv39x4: hardware, IOL6, OD410 (5)). What
+/// a domain holds of it follows use: the allocator makes a chunk of 2^15 pages (128 MiB) only when a run goes into it
+/// (`iommucore::iova`), and the call that needs one is charged it.
+pub const IO_WINDOW_PAGES: u64 = 1 << 28;
 /// The interrupt window at the bottom of the window: page `k` is vector `k` (IOMMU-SPEC 3.3, 8.2). Never a DMA mapping.
 pub const IO_VECTOR_PAGES: u64 = 2048;
 /// The DMA part of the window.
@@ -613,14 +615,23 @@ pub enum VectorState {
 }
 
 /// The kernel bytes a domain is charged at creation (IOMMU-SPEC 5.3): its body with the fault ring, the root table, the MSI page table
-/// and the I/O address allocator's two bitmaps; each block of the heap at the allocator's size for it (`job::charged_bytes`, T254).
+/// and the I/O address allocator's table, first chunk and first group; each block of the heap at the allocator's size for it (`job::charged_bytes`, T254).
 pub const DOMAIN_BYTES: u64 = charged_bytes(core::mem::size_of::<Domain>() as u64)
     + charged_bytes((FAULT_RING * core::mem::size_of::<FaultRecord>()) as u64)
     + charged_bytes(((FILE_FRAMES + 2 * VECTOR_WORDS) * 8) as u64)
     + ROOT_FRAMES * PAGE_SIZE
     + MSI_FRAMES * PAGE_SIZE
-    + 2 * charged_bytes(IO_WINDOW_PAGES.div_ceil(64) * 8)
+    + charged_bytes(Iova::table_bytes(IO_WINDOW_PAGES).0 as u64)
+    + charged_bytes(Iova::table_bytes(IO_WINDOW_PAGES).1 as u64)
+    + IOVA_CHUNK_BYTES
+    + IOVA_GROUP_BYTES
     + charged_bytes(IO_VECTOR_PAGES * core::mem::size_of::<VSlot>() as u64);
+
+/// The kernel bytes of one chunk of a domain's I/O address allocator (two 4 KiB bitmaps) and of one group of 64 chunk records. A domain's
+/// creation makes the first of each (the interrupt window is in the first chunk: `DOMAIN_BYTES` has them); a map that has to go above the
+/// chunks made is charged the others (`charge_chunks`), and `Detached::finish` credits them with the domain's.
+pub const IOVA_CHUNK_BYTES: u64 = charged_bytes(iommucore::iova::CHUNK_BYTES as u64);
+pub const IOVA_GROUP_BYTES: u64 = charged_bytes(iommucore::iova::GROUP_BYTES as u64);
 
 /// The frames of a domain's charge (T255, OD216): its second-stage root (`ROOT_FRAMES`) and its MSI page table, charged with
 /// `Jobs::charge_io_frames` (kernel bytes and the machine's commit), the rest of `DOMAIN_BYTES` as kernel bytes alone (`DOMAIN_RECORD_BYTES`).
@@ -930,6 +941,11 @@ pub struct Mapped {
 pub enum MapFailed {
     /// Nothing was written: the record comes back, the caller drops the hold and refunds the charge.
     Refused(IoError, Record),
+    /// The lowest free run goes into chunks of the domain's I/O address allocator that are not made, and the spare had too few (none
+    /// was given, at the first try): nothing changed, the record comes back. The caller makes a spare (`chunk_need` of the
+    /// record's pages), outside every lock and charged to the domain's job (`charge_chunks`),
+    /// and begins again with `map_begin_with`.
+    NeedChunks(Record),
     /// Leaves were written and are cleared again: the roll-back is an unmap (4.3), to be waited for and completed like one; `tables`
     /// settles the prepayment; `error` is the map's (NO_MEMORY for a table frame, BAD_STATE for a destruction that began meanwhile).
     RolledBack {
@@ -1181,6 +1197,12 @@ impl Detached {
         next_set(self.dom.granted(), at).is_none()
     }
 
+    /// Free up to `max` of the allocator's chunks (`Iova::free_chunks`): the destroyer calls it with no lock held, between interrupt windows, until it says
+    /// it is done, so that `finish` frees none in its section.
+    pub fn iova_step(&mut self, max: u32) -> bool {
+        self.dom.iova.free_chunks(max)
+    }
+
     /// Free what is left of the page table (call `step` first to keep each call bounded), the root and the MSI page table, credit the
     /// job the domain's kernel bytes and its tables', and drop the domain's use of its job, unless a fence of the domain was abandoned
     /// (the leaked charges stay, and so does the use that keeps the job record: J2). Call after every record was taken. Allocates
@@ -1217,7 +1239,16 @@ impl Detached {
                 .saturating_add(finish_vectors(&mut self.dom, mem, frames));
         let files_freed = files_before.saturating_sub(file_frames(&self.dom));
         let job = self.dom.job;
-        jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
+        // (the chunks and groups the maps made beyond the first of each, which `charge_chunks` charged)
+        let (chunks, groups) = self.dom.iova.made();
+        let more = IOVA_CHUNK_BYTES
+            .saturating_mul(u64::from(chunks.saturating_sub(1)))
+            .saturating_add(IOVA_GROUP_BYTES.saturating_mul(u64::from(groups.saturating_sub(1))));
+        jobs.credit(
+            job,
+            Resource::KernelBytes,
+            DOMAIN_RECORD_BYTES.saturating_add(more),
+        );
         jobs.credit_io_frames(job, DOMAIN_FRAMES.saturating_add(self.freed));
         if !self.dom.leaks {
             jobs.release(job);
@@ -1503,12 +1534,16 @@ fn domain_parts<M: PhysMem64, F: IoFrames>(
     Ok((iova, iopt, msi, lists, root, msi_pa))
 }
 
-/// A new domain's I/O address allocator, with the vector window taken (`domain_parts`). `None`: no memory. A frame of its own (KT13).
+/// A new domain's I/O address allocator, with the vector window taken (`domain_parts`): the table, and the first chunk and group the window
+/// goes in (made here, with no lock: `DOMAIN_BYTES` has them). `None`: no memory. A frame of its own (KT13).
 #[inline(never)]
 fn domain_iova() -> Option<Iova> {
     let mut iova = Iova::new(IO_BASE >> PAGE_SHIFT, IO_WINDOW_PAGES).ok()?;
-    if iova.alloc(IO_VECTOR_PAGES) != Some(IO_BASE >> PAGE_SHIFT) {
-        return None; // (not reached: a fresh allocator's lowest fit is the window's start)
+    let (chunks, groups) = iova.spare_need(IO_VECTOR_PAGES);
+    let mut spare = Spare::empty();
+    spare.fill(chunks, groups).ok()?;
+    if iova.alloc_with(IO_VECTOR_PAGES, &mut spare) != Ok(IO_BASE >> PAGE_SHIFT) {
+        return None; // (not reached: a fresh allocator's lowest fit is the window's start, and the spare was sized for it)
     }
     Some(iova)
 }
@@ -2743,8 +2778,31 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
     // ---- map ------------------------------------------------------------------------------------------------------------
 
     /// The first hold of a map (OD168 point a): reserve the lowest free range of the record's length in the domain's window. The range stays reserved (never
-    /// handed out) through the steps; the record is not published until the last one. One hold of `IODOM`; allocates nothing.
+    /// handed out) through the steps; the record is not published until the last one. One hold of `IODOM`; allocates nothing. A range that goes into chunks
+    /// of the allocator not made yet answers `MapFailed::NeedChunks` (nothing changed): see [`Io::map_begin_with`].
     pub fn map_begin(&mut self, d: DomainId, rec: Record) -> Result<MapCursor, MapFailed> {
+        self.map_begin_in(d, rec, &mut Spare::empty())
+    }
+
+    /// `map_begin` with the chunks and groups the range may need made ahead (`Iova::spare_need`, made outside every lock by the caller that was told `NeedChunks`): the
+    /// hold takes what the range needs from `spare` and allocates nothing. A range that now fits the chunks made (another map's in between) takes none. What was
+    /// taken is `spare.used()`; the rest is freed by the caller after the hold. It answers `NeedChunks` again only for a spare smaller than `spare_need`
+    /// (`debug_assert`ed: nothing another call does in between makes the run need more chunks than `spare_need` of its length).
+    pub fn map_begin_with(
+        &mut self,
+        d: DomainId,
+        rec: Record,
+        spare: &mut Spare,
+    ) -> Result<MapCursor, MapFailed> {
+        self.map_begin_in(d, rec, spare)
+    }
+
+    fn map_begin_in(
+        &mut self,
+        d: DomainId,
+        rec: Record,
+        spare: &mut Spare,
+    ) -> Result<MapCursor, MapFailed> {
         let rec = rec.0;
         if rec.pages == 0 {
             return Err(MapFailed::Refused(IoError::InvalidArgs, Record(rec)));
@@ -2754,8 +2812,10 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             if dom.state != State::Attached || dom.iopt.is_none() {
                 return Err(MapFailed::Refused(IoError::BadState, Record(rec)));
             }
-            let Some(page) = dom.iova.alloc(rec.pages) else {
-                return Err(MapFailed::Refused(IoError::NoMemory, Record(rec)));
+            let page = match dom.iova.alloc_with(rec.pages, spare) {
+                Ok(page) => page,
+                Err(AllocError::NeedChunks) => return Err(MapFailed::NeedChunks(Record(rec))),
+                Err(_) => return Err(MapFailed::Refused(IoError::NoMemory, Record(rec))),
             };
             rec.page = page;
             rec.cleared = 0;
@@ -4071,11 +4131,26 @@ impl IoDomains {
         rec: Record,
         pfns: &[Pfn],
     ) -> Result<Mapped, MapFailed> {
+        self.map_with(mem, regs, frames, d, rec, pfns, &mut Spare::empty())
+    }
+
+    /// [`IoDomains::map`] with the chunks a range above the allocator's made chunks needs made ahead (`map_begin_with`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_with<M: PhysMem64, R: Regs, F: TableFrames>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        frames: &mut F,
+        d: DomainId,
+        rec: Record,
+        pfns: &[Pfn],
+        spare: &mut Spare,
+    ) -> Result<Mapped, MapFailed> {
         if rec.0.pages == 0 || pfns.len() as u64 != rec.0.pages {
             return Err(MapFailed::Refused(IoError::InvalidArgs, rec));
         }
         self.with_io(regs, |io| {
-            let mut cur = io.map_begin(d, rec)?;
+            let mut cur = io.map_begin_with(d, rec, spare)?;
             loop {
                 let chunk = cur.chunk_of(pfns);
                 match io.map_step(mem, frames, cur, chunk) {
@@ -4090,6 +4165,16 @@ impl IoDomains {
     /// See [`Io::map_begin`].
     pub fn map_begin(&mut self, d: DomainId, rec: Record) -> Result<MapCursor, MapFailed> {
         self.io0(|io| io.map_begin(d, rec))
+    }
+
+    /// See [`Io::map_begin_with`].
+    pub fn map_begin_with(
+        &mut self,
+        d: DomainId,
+        rec: Record,
+        spare: &mut Spare,
+    ) -> Result<MapCursor, MapFailed> {
+        self.io0(|io| io.map_begin_with(d, rec, spare))
     }
 
     /// One more step of a map (OD168 points a and c): write the leaves of the next `RANGE_STEP` pages, whose frames are `pfns` (`MapCursor::next_frames` says
@@ -4514,6 +4599,58 @@ pub fn charge_map(jobs: &Jobs, job: JobId, pages: u64) -> Result<MapCharge, JobE
         pages,
         prepaid,
     })
+}
+
+/// The chunks and groups a map of `pages` pages may make in a domain's allocator (`Iova::spare_need` for the window): what its spare holds, and what
+/// `charge_chunks` charges.
+pub fn chunk_need(pages: u64) -> (usize, usize) {
+    Iova::spare_need_in(IO_WINDOW_PAGES, pages)
+}
+
+/// What a map that was told `MapFailed::NeedChunks` charged its domain's job before it made its spare, outside every lock: the kernel bytes of every
+/// chunk and group the spare holds. What the map took stays charged (credited with the domain, `Detached::finish`); the rest is credited (`settle`).
+#[derive(Debug)]
+#[must_use = "a chunk charge is settled or refunded"]
+pub struct ChunkCharge {
+    job: JobId,
+    chunks: u64,
+    groups: u64,
+}
+
+fn chunk_bytes(chunks: u64, groups: u64) -> u64 {
+    IOVA_CHUNK_BYTES
+        .saturating_mul(chunks)
+        .saturating_add(IOVA_GROUP_BYTES.saturating_mul(groups))
+}
+
+/// Charge `job` the kernel bytes of `need` chunks and groups (`chunk_need`), all or nothing.
+pub fn charge_chunks(
+    jobs: &Jobs,
+    job: JobId,
+    need: (usize, usize),
+) -> Result<ChunkCharge, JobError> {
+    let (chunks, groups) = (need.0 as u64, need.1 as u64);
+    jobs.charge(job, Resource::KernelBytes, chunk_bytes(chunks, groups))?;
+    Ok(ChunkCharge {
+        job,
+        chunks,
+        groups,
+    })
+}
+
+impl ChunkCharge {
+    /// The map's second hold is over: the chunks and groups it took (`Spare::used`) stay charged, the others are credited.
+    pub fn settle(self, jobs: &Jobs, used: (u32, u32)) {
+        let (c, g) = (
+            u64::from(used.0).min(self.chunks),
+            u64::from(used.1).min(self.groups),
+        );
+        jobs.credit(
+            self.job,
+            Resource::KernelBytes,
+            chunk_bytes(self.chunks.saturating_sub(c), self.groups.saturating_sub(g)),
+        );
+    }
 }
 
 impl MapCharge {
