@@ -180,6 +180,18 @@ pub struct Host<'m> {
     pub fence_every: Option<u64>,
 }
 
+thread_local! {
+    /// Whether this thread is inside a memory or frame section of the host (a lock held in the kernel): a test's allocator may look at it.
+    pub static IN_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn section<T>(f: impl FnOnce() -> T) -> T {
+    IN_SECTION.with(|c| c.set(true));
+    let r = f();
+    IN_SECTION.with(|c| c.set(false));
+    r
+}
+
 impl<'m> IoEnv for Host<'m> {
     type M = FakeMem;
     type P = IoMem;
@@ -280,13 +292,15 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(&mut dyn kcore::vmofam::MemAccess<FakeMem>, &IoMem) -> T,
     ) -> T {
-        f(
-            &mut kcore::vmofam::Single::new(&mut self.w.mm, &mut self.w.vmos, &mut self.w.jobs),
-            self.io,
-        )
+        section(|| {
+            f(
+                &mut kcore::vmofam::Single::new(&mut self.w.mm, &mut self.w.vmos, &mut self.w.jobs),
+                self.io,
+            )
+        })
     }
     fn frame<T>(&mut self, f: impl FnOnce(&mut FrameDb, &mut FakeMem, &IoMem) -> T) -> T {
-        f(&mut self.w.mm.db, &mut self.w.mm.mem, self.io)
+        section(|| f(&mut self.w.mm.db, &mut self.w.mm.mem, self.io))
     }
     fn iommu<T>(
         &mut self,

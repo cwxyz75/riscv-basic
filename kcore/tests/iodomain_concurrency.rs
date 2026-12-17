@@ -81,17 +81,23 @@ struct Setup {
 
 /// A domain for `DID`, a four-page DMA VMO with one handle, and a live mapping of its first two pages.
 fn setup() -> Setup {
+    setup_with(512, 4, 2)
+}
+
+/// `setup` on a machine of `frames` frames, a DMA VMO of `vmo_pages` pages, and the live mapping of its first `map_pages`.
+fn setup_with(frames: usize, vmo_pages: u64, map_pages: u64) -> Setup {
     let mem = memory();
-    let mut w = World::with_frames(mem, false, 512, false);
+    let mut w = World::with_frames(mem, false, frames, false);
+    w.vmos.set_dma_total_cap(vmo_pages);
     let base_free = w.mm.db.free_count();
     let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let d = ready(&mut w, DID, job);
     let vmo = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 4, job, w.vmos.host_uids(1))
+        .create_dma_in(&mut w.mm, &mut w.jobs, vmo_pages, job, w.vmos.host_uids(1))
         .unwrap()
         .id;
-    let iova = map_ok(&mut w, d, vmo, 0, 2, Access::ReadWrite);
+    let iova = map_ok(&mut w, d, vmo, 0, map_pages, Access::ReadWrite);
     let World {
         sim,
         store,
@@ -259,11 +265,19 @@ fn destroy(k: &Kernel, d: DomainId) -> bool {
         settle(k, rel);
         thread::yield_now();
     }
+    free_chunks_in_slices(&mut det);
     let mut j = k.jobs.lock().unwrap();
     let mut f = k.frames.lock().unwrap();
     let mut fr = frames(k.mem, &mut f);
     det.finish(k.mem, &mut fr, &mut j);
     true
+}
+
+/// IOL6: the allocator's chunks, one a hold of nothing (the destroyer's own, no lock), a yield between: the other threads run against the teardown.
+fn free_chunks_in_slices(det: &mut Detached) {
+    while !det.iova_step(1) {
+        thread::yield_now();
+    }
 }
 
 /// The device: run the queue now and then, and between runs touch every page of the window it might reach. A frame it reaches is
@@ -358,6 +372,7 @@ fn spawn_device(s: &Setup) -> thread::JoinHandle<()> {
 // the scenarios
 
 const SCHEDULES: usize = 1500;
+const SCHEDULES_BIG: usize = 30;
 
 #[test]
 fn shuttle_unmap_against_a_map_of_the_same_vmo() {
@@ -428,6 +443,7 @@ fn finish_destruction(k: &Kernel, x: &Destroying) {
     while let Some(rel) = det.next_record() {
         settle(k, rel);
     }
+    free_chunks_in_slices(&mut det);
     let mut j = k.jobs.lock().unwrap();
     let mut f = k.frames.lock().unwrap();
     let mut fr = frames(k.mem, &mut f);
@@ -500,6 +516,57 @@ fn shuttle_a_destroy_in_holds_against_the_worker_and_a_second_destroy() {
             finish(s, dev, true);
         },
         SCHEDULES,
+    );
+}
+
+/// IOL6: a domain whose allocator made a second chunk (a live mapping of 30,721 pages goes into it): its destruction frees the chunks a slice at a time with
+/// a yield between, against a second destroyer and a map of the same VMO from another thread; at the end both chunks' charges are credited (the job's
+/// kernel bytes are 0) and every frame is back. The schedules are few: each runs a 30,721-page destruction.
+#[test]
+fn shuttle_a_destroy_frees_a_many_chunked_allocator_in_slices_against_a_second_destroyer_and_a_map()
+{
+    shuttle::check_random(
+        || {
+            let s = setup_with(40_000, 30_721, 30_721);
+            let kb =
+                s.k.jobs
+                    .lock()
+                    .unwrap()
+                    .usage(s.job)
+                    .unwrap()
+                    .get(kcore::job::Resource::KernelBytes);
+            assert!(
+                kb >= DOMAIN_BYTES + IOVA_CHUNK_BYTES,
+                "the second chunk is charged: {kb}"
+            );
+            let dev = spawn_device(&s);
+            let (k, d) = (s.k.clone(), s.d);
+            let begun = Arc::new(AtomicBool::new(false));
+            let b = begun.clone();
+            let t = thread::spawn(move || assert!(destroy_in_holds(&k, d, &b, true)));
+            let k = s.k.clone();
+            while !begun.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            for _ in 0..2 {
+                thread::yield_now();
+                let mut g = k.iommu.lock().unwrap();
+                let Iommu { sim, store } = &mut *g;
+                assert!(
+                    !store.destroy_begin(sim, s.d, false),
+                    "a second destroyer begins"
+                );
+            }
+            assert_eq!(
+                map(&k, s.d, s.vmo, 0, 1),
+                None,
+                "a map of a domain being destroyed is refused"
+            );
+            t.join().unwrap();
+            assert_eq!(k.iommu.lock().unwrap().store.job_of(s.d), None);
+            finish(s, dev, true);
+        },
+        SCHEDULES_BIG,
     );
 }
 
