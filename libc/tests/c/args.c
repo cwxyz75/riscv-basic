@@ -274,6 +274,16 @@ int args_test(int argc, char **argv) {
     if (argc > 2 && strcmp(argv[2], "env") == 0) return env_test();
     const char *self = argv[0];
     setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef STANDALONE
+    /* Linux's limit on the arguments is a quarter of RLIMIT_STACK (at most 6 MiB, at least 128 KiB): a runner's own stack limit is whatever it
+     * is, so the 8 MiB the OS gives (and 2 MiB of arguments) is set here, and the children inherit it */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+        rl.rlim_cur = 8u * 1024 * 1024;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < rl.rlim_cur) rl.rlim_max = rl.rlim_cur;
+        if (setrlimit(RLIMIT_STACK, &rl) != 0) printf("FAIL: could not set the stack limit to 8 MiB\n");
+    }
+#endif
     printf("sysconf(_SC_ARG_MAX) >= 2097152: %d\n", sysconf(_SC_ARG_MAX) >= 2097152);
     case_a(self);
     case_b(self);
