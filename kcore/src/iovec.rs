@@ -2113,9 +2113,9 @@ impl Vectors {
             return false;
         };
         let valid = |v: &Vectors, n: u32| {
-            v.routes
-                .get(n as usize)
-                .is_some_and(|r| r.domain == d.raw() && !matches!(r.state, RState::Free))
+            v.routes.get(n as usize).is_some_and(|r| {
+                r.domain == d.raw() && !matches!(r.state, RState::Free | RState::Leaked)
+            })
         };
         let mut cur = if c.started && c.next != NONE && valid(self, c.next) {
             c.next
@@ -2125,13 +2125,15 @@ impl Vectors {
             e.head
         };
         c.started = true;
-        let mut done = 0usize;
+        let (mut done, mut looked) = (0usize, 0usize);
         while let Some(r) = self.routes.get(cur as usize).filter(|_| cur != NONE) {
-            if done >= ROUTE_SLICE {
+            // (a hold is bounded by the routes it acts on and by the routes it looks at: those ended already, or those it passes after a restart, are looks)
+            if done >= ROUTE_SLICE || looked >= 4 * ROUTE_SLICE {
                 c.next = cur;
                 return true;
             }
             step();
+            looked = looked.saturating_add(1);
             let (next, gen, state) = (r.dnext, r.gen, r.state);
             if act(self, cur, gen, state) {
                 done = done.saturating_add(1);

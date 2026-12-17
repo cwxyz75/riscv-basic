@@ -110,6 +110,106 @@ fn teardown(harts: u16, num_ids: u32) -> (u64, u64, u64, u64) {
 }
 
 /// The negative control: `places_of` a route that is not a vector's is a scan of every identity, and the counter sees it.
+fn a_sliced_walk_survives_its_cursor_route_leaving_and_is_bounded() {
+    let (mut ids, mut vecs) = table(8, 255);
+    let mut h = H { harts: 8 };
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let e = DomainId::from_raw(2 << 32 | 2);
+    let mine: Vec<_> = (0..200u16)
+        .map(|k| {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap()
+        })
+        .collect();
+    let others: Vec<_> = (0..200u16)
+        .map(|k| {
+            vecs.grant_begin(&mut ids, &mut h, e, k, JobId::ROOT)
+                .unwrap()
+        })
+        .collect();
+    let mut c = kcore::iovec::DomainCursor::default();
+    let bound = 4 * kcore::iovec::ROUTE_SLICE as u64 + 4;
+    let before = kcore::iovec::steps();
+    assert!(vecs.domain_gone_step(&mut ids, &mut h, d, &mut c));
+    assert!(
+        kcore::iovec::steps() - before <= bound,
+        "a hold looked at too much"
+    );
+    // (the list is last grant first: the 64 last are ended, and the cursor is at the 65th from the last, index 135: it is cancelled, retired and given back)
+    let cursor = mine[135];
+    assert_eq!(vecs.state(cursor), Some(RState::Granting));
+    vecs.grant_cancel(&mut ids, &mut h, cursor);
+    for (p, s) in ids.places_of(Route::Vector(cursor.n)).collect::<Vec<_>>() {
+        if matches!(s, Slot::Opening { .. }) {
+            ids.opened(p).unwrap();
+        }
+    }
+    vecs.domain_released(d, [1, 2]);
+    for (p, s) in ids.places_of(Route::Vector(cursor.n)).collect::<Vec<_>>() {
+        assert!(matches!(s, Slot::Retiring { .. }), "{s:?}");
+        ids.retired(p).unwrap();
+        vecs.retired(&ids, cursor.n);
+    }
+    assert!(
+        vecs.take_spent_term().is_some(),
+        "the cursor's route is given back"
+    );
+    vecs.credited();
+    loop {
+        let before = kcore::iovec::steps();
+        let more = vecs.domain_gone_step(&mut ids, &mut h, d, &mut c);
+        assert!(
+            kcore::iovec::steps() - before <= bound,
+            "a hold looked at too much"
+        );
+        if !more {
+            break;
+        }
+    }
+    for (k, v) in mine.iter().enumerate() {
+        if k != 135 {
+            assert_eq!(
+                vecs.state(*v),
+                Some(RState::Dead),
+                "route {k} of the domain ended"
+            );
+        }
+    }
+    for v in &others {
+        assert_eq!(
+            vecs.state(*v),
+            Some(RState::Granting),
+            "the other domain's routes are untouched"
+        );
+    }
+    // (leaks, the same walk)
+    let mut c = kcore::iovec::DomainCursor::default();
+    struct M;
+    impl iommucore::PhysMem64 for M {
+        fn read(&self, _: u64) -> u64 {
+            0
+        }
+        fn write(&self, _: u64, _: u64) {}
+        fn fetch_or(&self, _: u64, _: u64) -> u64 {
+            0
+        }
+        fn fetch_and(&self, _: u64, _: u64) -> u64 {
+            0
+        }
+    }
+    let mut steps = 0;
+    while vecs.domain_leaked_step(&M, e, &mut c) {
+        steps += 1;
+        assert!(steps < 10, "the walk does not end");
+    }
+    assert!(steps >= 2, "200 routes take more than one hold");
+    for v in &others {
+        assert_ne!(vecs.state(*v), Some(RState::Granting));
+    }
+    vecs.audit().unwrap();
+    ids.audit().unwrap();
+}
+
 fn a_scan_of_the_table_is_counted() {
     let (ids, _) = table(64, 2047);
     let before = kcore::msiid::steps();
@@ -212,6 +312,7 @@ fn a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits() {
 #[test]
 fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
     a_scan_of_the_table_is_counted();
+    a_sliced_walk_survives_its_cursor_route_leaving_and_is_bounded();
     a_domains_teardown_visits_its_own_routes_whatever_the_table();
     an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
     a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();
