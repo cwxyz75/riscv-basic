@@ -20429,6 +20429,21 @@ const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
 
+/// `pager_supply`, again while it answers RETRY (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
+/// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
+/// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
+fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
+    let mut r = sys::pager_supply(pager, vmo, off, len, src, soff);
+    for _ in 0..1_000_000 {
+        if st(r) != Some(S::Retry) {
+            break;
+        }
+        sys::thread_yield();
+        r = sys::pager_supply(pager, vmo, off, len, src, soff);
+    }
+    r
+}
+
 /// A pager thread: serves each request on the channel by filling a page with `page + 1` and moving it in with `pager_supply`.
 extern "C" fn pg_server(_arg: usize) -> ! {
     while PG_STOP.load(Ordering::SeqCst) == 0 {
@@ -20457,7 +20472,7 @@ extern "C" fn pg_server(_arg: usize) -> ! {
         let src = sys::vmo_create(1).a1 as u64;
         let fill = [(off / 4096 + 1) as u8; 4096];
         sys::vmo_write(src, 0, fill.as_ptr(), 4096);
-        let r = sys::pager_supply(
+        let r = pager_supply_again(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
@@ -20469,6 +20484,12 @@ extern "C" fn pg_server(_arg: usize) -> ! {
         if r.status == 0 {
             PG_SERVED.fetch_add(1, Ordering::SeqCst);
         } else {
+            // (the reader of this page waits for it: say why it will not come)
+            println!(
+                "pg_server: pager_supply of page {} answered {}",
+                off / 4096,
+                r.status
+            );
             PG_BAD.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -20515,7 +20536,7 @@ extern "C" fn pg_busy_server(_arg: usize) -> ! {
         let src = sys::vmo_create(1).a1 as u64;
         let fill = [(off / 4096 + 1) as u8; 4096];
         sys::vmo_write(src, 0, fill.as_ptr(), 4096);
-        let r = sys::pager_supply(
+        let r = pager_supply_again(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
@@ -21860,7 +21881,14 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
             );
         }
         ensure_eq!(
-            st(sys::pager_supply(r.pager, r.v, at * 4096, n * 4096, src, 0)),
+            st(pager_supply_again(
+                r.pager,
+                r.v,
+                at * 4096,
+                n * 4096,
+                src,
+                0
+            )),
             Some(S::Ok),
             "supply {n} pages at {at}"
         );
