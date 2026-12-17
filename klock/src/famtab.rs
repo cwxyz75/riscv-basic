@@ -2,8 +2,10 @@
 //! VMO id, pinned, unpinned and queued for the background consumers, with no lock on any of it.
 //!
 //! * **The table.** A slot per family: the address of its cell, a generation and a link word for the pool of free slots. A tag is the slot's index
-//!   (plus one) and its generation ([`Famtab::tag_of`]; the split between them is chosen when the table is made); a family's death moves the generation on, so a tag (and every VMO id it is the high half of) is
-//!   never valid again (CNT1), and a slot at the end of its generations is retired, never reused. The free slots are a [`SlotPool`]: a family's tag
+//!   (plus one) and its generation ([`Famtab::tag_of`]; the split between them is chosen when the table is made); a family's death moves the generation on, and the generation **wraps** (VID2, OD415): a slot is always reused, and after
+//!   its last generation it shows its first again, so a tag can name a later family of the same slot. A tag is a place, not an identifier: a lookup of a
+//!   stale tag may find and pin that later family, and that is correct, because every holder of a VMO holds its uid (`VmoRef`, VID1) and the caller's
+//!   resolution then finds no VMO with that uid in the family (CNT1). The free slots are a [`SlotPool`]: a family's tag
 //!   comes from the hart's own cache, refilled in batches, so a create takes no shared lock but once a batch.
 //! * **A lookup** ([`Famtab::lookup`]) reads the slot inside an epoch read section ([`Epoch::read`]), checks that the cell found has the tag asked for,
 //!   and **pins** it by a compare-and-swap on the cell's state word, which fails once the family is dead. The pin is what keeps the cell after the
@@ -163,8 +165,6 @@ pub struct Famtab<M: Machine> {
     pool: SlotPool<M>,
     /// Families published and not yet removed.
     live: AtomicUsize,
-    /// Slots retired at the end of their generations (CNT1).
-    retired: AtomicUsize,
 }
 
 impl<M: Machine> Links for Famtab<M> {
@@ -206,7 +206,6 @@ impl<M: Machine> Famtab<M> {
                 },
             ),
             live: AtomicUsize::new(0),
-            retired: AtomicUsize::new(0),
         }
     }
 
@@ -220,7 +219,7 @@ impl<M: Machine> Famtab<M> {
         self.max_slots
     }
 
-    /// The last generation of a slot: it is retired after it (CNT1).
+    /// The last generation of a slot: the one after it is the first (the generation wraps, VID2).
     pub fn gen_max(&self) -> u32 {
         tag_gen_max(self.index_bits)
     }
@@ -249,6 +248,16 @@ impl<M: Machine> Famtab<M> {
     pub fn set_first_generation(&self, gen: u32) {
         self.first_gen
             .store(gen.min(self.gen_max()), Ordering::Relaxed);
+    }
+
+    /// **A model hook, never called by the kernel** (VID2): the next tag slot `i` hands out has generation `gen` (at most the last), so a model that would
+    /// need 2^6 to 2^12 families to bring a tag round gives a later family of the slot an earlier one's tag at once. Call it only while no family is
+    /// reserved or published in the slot.
+    #[doc(hidden)]
+    pub fn force_generation(&self, i: u32, gen: u32) {
+        if let Some(s) = self.slot(i) {
+            s.gen.store(gen.min(self.gen_max()), Ordering::Relaxed);
+        }
     }
 
     /// Slot `i`, if its chunk is made.
@@ -337,8 +346,9 @@ impl<M: Machine> Famtab<M> {
         }
     }
 
-    /// The family of `c` has gone (it is empty, and its section holds its lock): no lookup finds it from now on, its tag is never valid again, and the cell
-    /// takes one more pin, for the caller to give back with [`Famtab::release`] when it has let the family's lock go.
+    /// The family of `c` has gone (it is empty, and its section holds its lock): no lookup finds it from now on, its slot goes back to the pool with the next
+    /// generation (the first one after the last: the tag wraps, and a later family may have this one's tag; a lookup of the old tag then finds *that*
+    /// family, which the caller's uid check turns into "gone", VID2), and the cell takes one more pin, for the caller to give back with [`Famtab::release`] when it has let the family's lock go.
     pub fn remove_family<T: Fam>(&self, c: &T) {
         c.hdr().kill();
         let Some(i) = self.index_of(c.hdr().tag()) else {
@@ -350,13 +360,15 @@ impl<M: Machine> Famtab<M> {
         s.cell.store(0, Ordering::Release);
         self.live.fetch_sub(1, Ordering::Relaxed);
         let gen = s.gen.load(Ordering::Relaxed);
-        if gen >= self.gen_max() {
-            // (retired: its tags stay invalid for ever)
-            self.retired.fetch_add(1, Ordering::Relaxed);
-        } else {
-            s.gen.store(gen.saturating_add(1), Ordering::Relaxed);
-            self.pool.give(self, i);
-        }
+        s.gen.store(
+            if gen >= self.gen_max() {
+                0
+            } else {
+                gen.saturating_add(1)
+            },
+            Ordering::Relaxed,
+        );
+        self.pool.give(self, i);
     }
 
     /// Chunks of slots made.
@@ -367,11 +379,6 @@ impl<M: Machine> Famtab<M> {
     /// Families alive.
     pub fn live(&self) -> usize {
         self.live.load(Ordering::Relaxed)
-    }
-
-    /// Slots retired at the end of their generations.
-    pub fn retired(&self) -> usize {
-        self.retired.load(Ordering::Relaxed)
     }
 
     /// For each family in turn, pinned for the length of `f` (a family made or gone meanwhile may be missed or seen once, never twice).

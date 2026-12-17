@@ -2441,13 +2441,17 @@ impl Caught for std::thread::Result<Result<(), String>> {
     }
 }
 
-/// The cost of a walk over a family of 65,533 nodes (the most one family holds, less the root's own and two spare): `k` of the root's children are
+/// The nodes the huge family has: 65,535 less the root's own and two spare (what one family held before VID2 made its ids 24 bits of index: `FAMILY_MAX_VMOS` is 2^24 - 1 now,
+/// far more than a host test needs to build to be over the descent's 64 nodes).
+const HUGE_FAMILY: u64 = 0xffff;
+
+/// The cost of a walk over a family of 65,533 nodes (the most one family held before VID2, less the root's own and two spare): `k` of the root's children are
 /// mapped, each by a space of its own, and one more space maps the root. The subtree is far over the descent's 64 nodes, so the walk scans the slots.
 /// Returns `(visits, steps, the most one step looked at, the walk's whole work, the work `new` did)`.
 fn huge_family(k: u64) -> (usize, u64, u64, u64, u64) {
     let mut w = W::new(3);
     commit_root(&mut w);
-    let kids = kcore::aspace::FAMILY_MAX_VMOS as u64 - 3;
+    let kids = HUGE_FAMILY - 3;
     let every = kids / k;
     for i in 0..kids {
         w.vmos.reserve_n(2).unwrap();
@@ -2501,7 +2505,7 @@ fn a_walk_over_a_family_of_65535_nodes_does_bounded_work_a_step_and_each_node_on
         "`new` looked at {begun} nodes, over the 64 a bound reads"
     );
     // (O(slots + mappings): every slot once, and for each mapped node its links; no slot is looked at twice)
-    let slots = kcore::aspace::FAMILY_MAX_VMOS as u64;
+    let slots = HUGE_FAMILY;
     assert!(
         total <= slots + 4 * v as u64 + 64,
         "whole walk {total}, for {slots} slots and {v} visits"

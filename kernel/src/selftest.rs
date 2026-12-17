@@ -150,6 +150,133 @@ fn a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it() -> 
     })
 }
 
+/// VID2 (CNT1, OD415): a family's tag comes round (its slot's generations wrapped), so the family made after one has gone has **its tag**, and its VMO, the first
+/// of a fresh store, has its id. A ref of the earlier VMO then opens the void (the uid is the later one's), the later ref opens the family, `family_of` (by tag)
+/// opens the later family for either, and the earlier family's pin finds the later cell. The kernel's table with its real cells, on whatever hart this runs.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone() -> Outcome {
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        for _ in 0..16 {
+            let a = family_vmo(&mut m)?;
+            let f = m.fam(a);
+            f.vmos
+                .release(f.mm, f.jobs, a.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            ensure(
+                crate::vmofam::FamPin::of(a).is_none(),
+                "the family went: its tag opens nothing",
+            )?;
+            crate::vmofam::bring_tag_round(u32::try_from(a.id >> 32).unwrap_or(0));
+            let b = family_vmo(&mut m)?;
+            if b.id >> 32 != a.id >> 32 {
+                // (another hart took the slot in between: try again)
+                let f = m.fam(b);
+                f.vmos
+                    .release(f.mm, f.jobs, b.id)
+                    .map_err(|e| format!("release: {e:?}"))?;
+                m.end();
+                continue;
+            }
+            ensure(a.uid != b.uid, "the later VMO has another uid")?;
+            ensure_eq(a.id, b.id, "and the same id: the place is the same")?;
+            ensure_eq(
+                m.fam(a).vmos.pages(a.id),
+                None,
+                "the earlier ref finds its VMO gone",
+            )?;
+            ensure_eq(
+                m.fam(b).vmos.pages(b.id),
+                Some(2),
+                "the later ref finds its own",
+            )?;
+            ensure_eq(
+                m.family_of(a).vmos.pages(b.id),
+                Some(2),
+                "by the tag alone the later family opens",
+            )?;
+            m.end();
+            let pin = crate::vmofam::FamPin::of(a);
+            ensure(
+                pin.is_some(),
+                "a pin by the old ref's id finds the later family's cell (the caller's uid check is what refuses it)",
+            )?;
+            // (the fence's join: the walker is read by ref, so a walk of the later VMO is not the earlier ref's, and the join links nothing)
+            if let Some(pin) = &pin {
+                let f = m.fam_pinned(pin);
+                f.vmos.set_walker(b.id, 5);
+                ensure_eq(f.vmos.walker(a), None, "the earlier ref has no walker")?;
+                ensure_eq(f.vmos.walker(b), Some(5), "the later ref has its own")?;
+                f.vmos.clear_walker(b, 5);
+                m.end();
+            }
+            drop(pin);
+            let f = m.fam(b);
+            f.vmos
+                .release(f.mm, f.jobs, b.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            return Ok(());
+        }
+        Err(String::from("the tag did not come round in 16 tries"))
+    })
+}
+
+/// VID2: a session holding a **dead** family's cell open (a fence sleeper's pin, `fam_pinned`, after the family went) does not take it for the later family that
+/// has its tag when it opens that family's VMO: `fam` and `family_of` ignore the "same family" shortcut for a dead cell.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag() -> Outcome {
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        for _ in 0..16 {
+            let a = family_vmo(&mut m)?;
+            let Some(pin) = crate::vmofam::FamPin::of(a) else {
+                return Err(String::from("no pin on a live family"));
+            };
+            let f = m.fam(a);
+            f.vmos
+                .release(f.mm, f.jobs, a.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end(); // (the family goes; the pin keeps its cell)
+            crate::vmofam::bring_tag_round(u32::try_from(a.id >> 32).unwrap_or(0));
+            let b = family_vmo(&mut m)?;
+            if b.id >> 32 != a.id >> 32 {
+                let f = m.fam(b);
+                f.vmos
+                    .release(f.mm, f.jobs, b.id)
+                    .map_err(|e| format!("release: {e:?}"))?;
+                m.end();
+                drop(pin);
+                continue;
+            }
+            let _ = m.fam_pinned(&pin); // (the dead cell of A is open)
+            ensure_eq(
+                m.fam(b).vmos.pages(b.id),
+                Some(2),
+                "fam of the later ref, from a section on the dead cell",
+            )?;
+            let _ = m.fam_pinned(&pin);
+            ensure_eq(
+                m.family_of(b).vmos.pages(b.id),
+                Some(2),
+                "family_of by the tag, from a section on the dead cell",
+            )?;
+            m.end();
+            drop(pin);
+            let f = m.fam(b);
+            f.vmos
+                .release(f.mm, f.jobs, b.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            return Ok(());
+        }
+        Err(String::from("the tag did not come round in 16 tries"))
+    })
+}
+
 const PAGE: u64 = 4096;
 const MIB2: u64 = 2 * 1024 * 1024;
 
@@ -1360,5 +1487,13 @@ pub const TESTS: &[Test] = &[
     (
         "a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it",
         a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it,
+    ),
+    (
+        "a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone",
+        a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone,
+    ),
+    (
+        "a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag",
+        a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag,
     ),
 ];

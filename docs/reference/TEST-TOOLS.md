@@ -50,7 +50,7 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 |---|---|
 | `make os-boot-test-smoke-a`, `-b`, `-c` | one shard of the whole suite at four harts (`os-boot-test-smoke`: all three, one after the other) |
 | `make os-ktest-small` | the kernel-only boot at one hart under `aslr=off`, without the tests marked `slow` (and `kaslr_check.py`) |
-| `make os-ktest-2` | the kernel-only boot at two harts with every counter started 16 below 2^32 (AB3), without the tests marked `slow` (CI: a step of the job `kernel (home computer)`, when the OS changed) |
+| `make os-ktest-2` | the kernel-only boot at two harts with every counter started 16 below 2^32 (AB3) and every VMO family slot and family tag slot at its last generation (`ff=vmogen:0xff,vmotag:0xffffffff`, VID2), so each place wraps at its first reuse and the whole kernel suite runs with places reused all the time, without the tests marked `slow` (CI: a step of the job `kernel (home computer)`, when the OS changed) |
 | `make os-ktest-4` | the kernel-only boot at four harts, every Kernel test but the heavy swap and lifecycle tests, which `make os-ktest-4-swap` runs (`SWAP_HEAVY`, `LIFECYCLE_HEAVY`) |
 | `make os-ktest-release` | the kernel-only boot of the optimised build at four harts (CI: the job `kernel (ktest release)`; `os-ktest-release-content` is its own job, `kernel (ktest release content)`, since the two in one job took over 10 minutes, 2026-12-03) |
 | `scripts/check_ecall.py DIR [--self-test]` | AB7: no embedded user program has an `ecall` instruction (every call goes through `libsys`); only `crash` is exempt (its AB8 test makes a call from outside the library on purpose); run by `os-ktest-release-content` |

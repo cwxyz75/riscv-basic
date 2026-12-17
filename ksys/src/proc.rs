@@ -4206,8 +4206,8 @@ fn map_info_record(space: &kcore::aspace::AddressSpace, vaddr: u64, call: &mut M
 }
 
 /// One slice of the count of committed pages: at most `MAP_INFO_SLICE_LEAVES` leaves of the VMO's page index (under the VMO family's lock alone), added to
-/// the record. Whether the count is done. The VMO may have been freed since the last slice (its mapping was unmapped meanwhile): its id is never valid again
-/// (CNT1), and the count ends with what it had. A frame of its own (KT13).
+/// the record. Whether the count is done. The VMO may have been freed since the last slice (its mapping was unmapped meanwhile): its id names no VMO of its uid again
+/// (CNT1, VID2), and the count ends with what it had. A frame of its own (KT13).
 #[inline(never)]
 pub fn map_info_count<M: PhysMem>(c: &mut impl crate::WithMem<M>, call: &mut MapInfoCall) -> bool {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)

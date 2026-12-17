@@ -1146,8 +1146,6 @@ struct DyingVmo {
     leaf_floor: u64,
     /// A DMA VMO's: its frames leave the DMA backstop (`Vmos::dma`'s pages) as they are freed, not before.
     dma: bool,
-    /// The slot's generation was exhausted: it is retired, not reused (CNT1).
-    retire: bool,
 }
 
 /// The slots of the VMOs, in fixed chunks. A VMO's slot is a third of a KiB, so a table of them in one `Vec` doubles to megabytes of contiguous
@@ -1191,16 +1189,19 @@ impl SlotTable {
         self.len
     }
 
-    /// The slot and generation an id names (`None`: not an id of this store). A family's ids are `tag << 32 | gen << 16 | index + 1`; a store of
-    /// every VMO's are `gen << 32 | index + 1`.
+    /// The slot and generation an id names (`None`: not an id of this store). A family's ids are `tag << 32 | gen << 24 | index + 1` (8 bits of
+    /// generation, 24 of index, VID2); a store of every VMO's are `gen << 32 | index + 1`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the low bits are at least 1 when checked_sub passes
     fn id_parts(&self, id: u64) -> Option<(usize, u32)> {
         if self.tag != 0 {
             if (id >> 32) as u32 != self.tag {
                 return None;
             }
-            let index = (id & 0xffff).checked_sub(1)? as usize;
-            Some((index, ((id >> 16) & 0xffff) as u32))
+            let index = (id & FAMILY_MAX_VMOS as u64).checked_sub(1)? as usize;
+            Some((
+                index,
+                ((id >> FAMILY_GEN_SHIFT) & u64::from(FAMILY_GEN_MAX)) as u32,
+            ))
         } else {
             let index = (id & 0xffff_ffff).checked_sub(1)? as usize;
             Some((index, (id >> 32) as u32))
@@ -1364,12 +1365,12 @@ pub(crate) static HOST_UIDS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 /// All memory objects, by id.
 #[derive(Default)]
 pub struct Vmos {
-    /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is never valid again. A slab, not a `BTreeMap`,
+    /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is not valid again until its generation wraps (a store of every VMO: 2^32 reuses of one slot; a family's: VID2), and no holder takes it for another VMO (the uid). A slab, not a `BTreeMap`,
     /// because creating a VMO must be able to report that it has no memory (KT9): `reserve_one` makes the room, and `create` then cannot fail.
     slots: SlotTable,
     /// The first free slot (index + 1, 0 for none); each free slot names the next (`VmoSlot::free_next`). Threaded through the slots, not a `Vec` of
     /// indices, so that the free list asks the heap for nothing however many VMOs come and go (T305 A, after OD203: a `Vec` of 4 bytes a slot
-    /// doubled as the table once did). A slot retired at the end of its generation (CNT1) is never put on it.
+    /// doubled as the table once did). A slot is put on it whatever its generation (VID2).
     free_head: u32,
     live: u32,
     /// The DMA pages this store's VMOs hold, and the machine's budget they are reserved in.
@@ -1574,10 +1575,15 @@ struct SubtreeNext {
     best: Option<(usize, u64, u64)>,
 }
 
-/// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`). An encoding
-/// figure, the low half of a VMO id that only the kernel sees (KLIM3: it stays; a family's VMOs are bounded by `MAX_FAMILY_DEPTH` and the job's quota).
-pub const FAMILY_MAX_VMOS: usize = 0xffff;
-const FAMILY_GEN_MAX: u32 = 0xffff;
+/// The most VMOs one family holds at once (24 bits of index: `index + 1` is at most this) and the last generation of a family's slot (8 bits; the generation
+/// after it is 0: a slot is reused for ever, VID2, OD415). Encodings of the low half of a family's VMO id, `tag << 32 | gen << 24 | index + 1`, which only
+/// the kernel sees. The most VMOs is a bound of the encoding, not a limit anyone meets: the job's quotas (OD406) are reached first, long before 2^24 - 1 records
+/// (more than 60 GiB of heap) exist. The generation is a fast path only: it rejects most stale ids before the uid compare, and the uid is what makes reuse
+/// correct (VID1, CNT1).
+pub const FAMILY_MAX_VMOS: usize = 0xff_ffff;
+const FAMILY_GEN_MAX: u32 = 0xff;
+/// Where a family's id keeps its generation: above the 24 bits of index.
+const FAMILY_GEN_SHIFT: u32 = 24;
 
 /// `Vmos::copy_state`'s flags and the shift of its count of walks under way.
 const OWE_LOGGED: u32 = 1;
@@ -1920,7 +1926,9 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < FAMILY_MAX_VMOS in a family (reserve_n refuses more), < 2^32 otherwise; gen <= FAMILY_GEN_MAX in a family
     fn id_at(&self, i: usize, gen: u32) -> u64 {
         if self.is_family() {
-            (u64::from(self.slots.tag) << 32) | (u64::from(gen) << 16) | (i as u64 + 1)
+            (u64::from(self.slots.tag) << 32)
+                | (u64::from(gen) << FAMILY_GEN_SHIFT)
+                | (i as u64 + 1)
         } else {
             (u64::from(gen) << 32) | (i as u64 + 1)
         }
@@ -1934,7 +1942,7 @@ impl Vmos {
         }
     }
 
-    /// The last generation a slot has before it is retired (CNT1).
+    /// The last generation a slot has: the next is 0 (the generation wraps, VID2).
     fn gen_max(&self) -> u32 {
         if self.is_family() {
             FAMILY_GEN_MAX
@@ -1953,8 +1961,10 @@ impl Vmos {
     /// The free list needs no room (it is threaded through the free slots), so the slot table's chunk ahead is all there is to make.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slots.len() <= FAMILY_MAX_VMOS in a family; n is 1 or 2
     pub fn reserve_n(&mut self, n: usize) -> Result<(), abi::status::Status> {
-        // (a family's ids have 16 bits for the slot: a family that would need a slot past them is refused, unless a free slot is there)
-        if self.is_family() && self.free_head == 0 && self.slots.len() + n > FAMILY_MAX_VMOS {
+        // (a family's ids have 24 bits for the slot: a family that would need a slot past them is refused, unless a free slot is there)
+        // (the free slots count: `place` takes one before it grows the table, so a table at the bound with one free slot still has no room for two)
+        let free = usize::from(self.free_head != 0);
+        if self.is_family() && self.slots.len() + n > FAMILY_MAX_VMOS + free {
             return Err(abi::status::Status::NoMemory);
         }
         self.slots.try_reserve(n)
@@ -1988,8 +1998,8 @@ impl Vmos {
         self.slots.len() - 1
     }
 
-    /// For tests (CNT1; `ff=vmogen` in the kernel): slots made from now on start at generation `gen` (at most the store's last, 16 bits in a
-    /// family's), so the retirement of an exhausted slot is reached in a few reuses.
+    /// For tests (CNT1; `ff=vmogen` in the kernel): slots made from now on start at generation `gen` (at most the store's last, 8 bits in a
+    /// family's), so the wrap of an exhausted slot is reached at its first reuse.
     pub fn set_first_generation(&mut self, gen: u32) {
         self.first_gen = gen.min(self.gen_max());
     }
@@ -2085,37 +2095,32 @@ impl Vmos {
         committed
     }
 
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index came from `slot_index`; a slot whose generation is exhausted is retired
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index came from `slot_index`
     fn take(&mut self, id: u64) -> Option<Vmo> {
-        let (i, retire) = self.end_slot(id)?;
+        let i = self.end_slot(id)?;
         let v = self.slots.get_mut(i).and_then(|s| s.vmo.take());
-        self.free_slot(i, retire);
+        self.free_slot(i);
         v
     }
 
     /// Make the id of the VMO in `id`'s slot invalid (its generation moves on) and count it gone; the VMO is still in the slot, for the caller to
-    /// take, and the slot is not free yet (`free_slot`). The slot's index, and whether its generation is exhausted. (No VMO is moved here: a frame
-    /// holds a copy of a VMO at most once, KT13.)
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index came from `slot_index`; a slot whose generation is exhausted is retired
-    fn end_slot(&mut self, id: u64) -> Option<(usize, bool)> {
+    /// take, and the slot is not free yet (`free_slot`). The slot's index. The generation wraps to 0 after its last (VID2: a place is reused, and the
+    /// uid of every holder's `VmoRef` is what tells the VMO that was here from the one that is). (No VMO is moved here: a frame holds a copy of a VMO at
+    /// most once, KT13.)
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index came from `slot_index`; the generation is below gen_max when incremented
+    fn end_slot(&mut self, id: u64) -> Option<usize> {
         let i = self.slot_index(id)?;
         let gen_max = self.gen_max();
         let slot = &mut self.slots[i];
-        // (CNT1: a slot whose generation is exhausted (32 bits; 16 in a family's store) is retired, not wrapped: its ids stay invalid for ever)
-        let retire = slot.gen == gen_max;
-        if !retire {
-            slot.gen += 1;
-        }
+        // (VID2, OD415: a slot at the end of its generations (32 bits; 8 in a family's store) goes on to the first, and is reused like any other)
+        slot.gen = if slot.gen >= gen_max { 0 } else { slot.gen + 1 };
         self.live = self.live.saturating_sub(1);
-        Some((i, retire))
+        Some(i)
     }
 
-    /// Put slot `i` (empty, not dying) on the free list, unless it is retired (CNT1: its generation is exhausted, so it is never handed out again).
+    /// Put slot `i` (empty, not dying) on the free list: always, whatever its generation (VID2).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices fit u32 with one to spare (bounded by the object quota)
-    fn free_slot(&mut self, i: usize, retire: bool) {
-        if retire {
-            return;
-        }
+    fn free_slot(&mut self, i: usize) {
         let head = self.free_head;
         if let Some(slot) = self.slots.get_mut(i) {
             debug_assert!(
@@ -5800,7 +5805,7 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         cur: u64,
     ) -> Result<Option<u64>, VmoGone> {
-        let Some((slot_i, retire)) = self.end_slot(cur) else {
+        let Some(slot_i) = self.end_slot(cur) else {
             return Err(VmoGone);
         };
         // (the VMO is not moved out of its slot: what is needed of it is taken, and the rest is dropped in place, KT13)
@@ -5820,7 +5825,7 @@ impl Vmos {
             self.free_zero(mm);
         }
         if kind == VmoKind::Device {
-            self.release_device(jobs, job, (slot_i, retire));
+            self.release_device(jobs, job, slot_i);
             return Ok(None);
         }
         debug_assert!(unlisted, "ML1: a VMO went with a region still listed on it");
@@ -5836,32 +5841,20 @@ impl Vmos {
         }
         if batched {
             // a big one: its pages go back in batches (`drain_dying`), with the credits; nothing of it is reachable by id any more
-            self.stash_dying(
-                slot_i,
-                retire,
-                job,
-                kind != VmoKind::Device,
-                dma,
-                (charge, floor),
-            );
+            self.stash_dying(slot_i, job, kind != VmoKind::Device, dma, (charge, floor));
         } else {
             self.free_committed(mm, jobs, job, slot_i, (charge, floor));
-            self.free_slot(slot_i, retire);
+            self.free_slot(slot_i);
         }
         Ok(self.leave_parent(parent, cur))
     }
 
     /// A device VMO goes (`release_last`): its frames are not ours, so nothing was charged and nothing is freed. A frame of its own (KT13).
     #[inline(never)]
-    fn release_device(
-        &mut self,
-        jobs: &mut dyn JobsAt,
-        job: JobId,
-        (slot_i, retire): (usize, bool),
-    ) {
+    fn release_device(&mut self, jobs: &mut dyn JobsAt, job: JobId, slot_i: usize) {
         jobs.ledger().release(job);
         drop(self.take_index(slot_i));
-        self.free_slot(slot_i, retire);
+        self.free_slot(slot_i);
     }
 
     /// VMO `child` is gone: its parent (if it had one) no longer lists it. The parent, which loses the reference the child held on it.
@@ -5905,7 +5898,6 @@ impl Vmos {
     fn stash_dying(
         &mut self,
         slot_i: usize,
-        retire: bool,
         job: JobId,
         charged: bool,
         dma: bool,
@@ -5921,7 +5913,6 @@ impl Vmos {
             charge,
             leaf_floor: floor,
             dma,
-            retire,
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
@@ -6006,12 +5997,11 @@ impl Vmos {
                 );
             }
             ledger.release(d.job);
-            let retire = d.retire;
             note_drained();
             slot.dying = None;
             slot.dying_next = 0;
             self.dying_head = next;
-            self.free_slot(i, retire);
+            self.free_slot(i);
         }
         let more = self.dying_head != 0;
         if !more {
@@ -6784,8 +6774,8 @@ impl Vmos {
 
     /// The pages of VMO `id`'s own index that have a frame in `first .. end`, from at most `max_leaves` leaves, and the page to go on from (`end` when the range
     /// is done): one slice of a count a caller makes with the locks let go between slices (T208, `process_map_info`'s committed pages; KW1). The VMO's own
-    /// pages, as the VMO topic's `committed_pages` counts them: a page a child sees through an ancestor is the ancestor's. `None`: the VMO is gone (its id is
-    /// never valid again: CNT1), so a count that began while it was mapped ends with what it had.
+    /// pages, as the VMO topic's `committed_pages` counts them: a page a child sees through an ancestor is the ancestor's. `None`: the VMO is gone (its id names no
+    /// VMO of this uid again: CNT1, VID2), so a count that began while it was mapped ends with what it had.
     pub fn committed_slice(
         &self,
         id: u64,

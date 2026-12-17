@@ -462,7 +462,7 @@ fn a_dying_vmo_counts_one_range_queued_and_done() {
 }
 
 #[test]
-fn a_dying_vmos_slot_is_not_reused_until_it_is_empty_and_an_exhausted_one_is_retired() {
+fn a_dying_vmos_slot_is_not_reused_until_it_is_empty_and_an_exhausted_one_wraps() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.set_first_generation(u32::MAX);
@@ -480,12 +480,14 @@ fn a_dying_vmos_slot_is_not_reused_until_it_is_empty_and_an_exhausted_one_is_ret
         .unwrap();
     assert_ne!(other.id & 0xffff_ffff, big.id & 0xffff_ffff);
     vmos.drain_all(&mut mm, &mut jobs);
-    // the exhausted slot is retired, not wrapped: the next one is still not it
+    // the exhausted slot wraps (VID2): the next VMO takes it, at generation 0, and the old id stays gone
     let third = vmos
         .create_in(&mut jobs, 1, job, vmos.host_uids(1))
         .unwrap();
-    assert_ne!(third.id & 0xffff_ffff, big.id & 0xffff_ffff);
+    assert_eq!(third.id & 0xffff_ffff, big.id & 0xffff_ffff);
+    assert_eq!(third.id >> 32, 0, "generation 0 after the last");
     assert!(!vmos.exists(big.id));
+    assert_eq!(vmos.uid(third.id), Some(third.uid));
 }
 
 #[test]

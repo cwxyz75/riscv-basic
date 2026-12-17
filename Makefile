@@ -645,7 +645,7 @@ os-models-shuttle-runs-hot:
 # shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
-MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls job_walk_cost pager_calls place_anywhere narrow_calls rights_table fence_lend stale_ends
+MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls job_walk_cost pager_calls place_anywhere narrow_calls rights_table fence_lend stale_ends tag_reuse
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
 MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
@@ -705,11 +705,12 @@ os-ktest-small: kernel-main
 	python3 scripts/kaslr_check.py $(OS_ELF)
 
 # two harts, without the tests marked `slow`. AB3 (CNT1): every counter started 16 below 2^32, so the whole shard runs across the old 32-bit boundaries (counters
-# from zero run at one and four harts). One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849). It was the second boot
+# from zero run at one and four harts). VID2: and every VMO family's slot and every family tag's slot starts at its last generation (`vmogen:0xff,vmotag:0xffffffff`,
+# both clamped), so each place wraps at its first reuse and the whole shard runs with places reused all the time. One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849). It was the second boot
 # of `os-ktest-small` until the obj0-memory epic's smokes ran that job into its 10 minutes, then the second step of the swap job until the obj0-lifecycle
 # epic's gate cancelled that one (TESTING.md, Budgets): CI runs it in `kernel (home computer)`.
 os-ktest-2: kernel-main
-	OS_BOOT_ARGS="ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
+	OS_BOOT_ARGS="ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0,vmogen:0xff,vmotag:0xffffffff" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # four harts, every Kernel test between this target and `os-ktest-4-swap`
 # (in two boots, as the 4 GiB one is: the one boot ran at the edge of its 10-minute job, red smoke 47617627701; TESTING.md, Budgets)
@@ -797,7 +798,7 @@ os-ktest-exhaust-neg: os-user
 # `counters_refuse_at_their_end` (FP and vector state past the token end, VMOs across the generation ends, user threads to their refusal,
 # objects to the koid's end), the kernel's leak checks and `counters_stop_at_the_end`. A soak target: the owner runs it.
 os-ktest-counters-end: kernel-main
-	OS_BOOT_ARGS="ff=tid:0x3fffffffffffe800,koid:0xffffffffffffbfff,objgen:0xffffffffffffffef,handlegen:0xffffffffef,fptoken:0xfffffffffffffffe,vmogen:0xfff0,vmotag:4090" OS_SHARD=e OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
+	OS_BOOT_ARGS="ff=tid:0x3fffffffffffe800,koid:0xffffffffffffbfff,objgen:0xffffffffffffffef,handlegen:0xffffffffef,fptoken:0xfffffffffffffffe,vmogen:0xf0,vmotag:4090" OS_SHARD=e OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # `make os-repeat TARGET=<target> N=<n>`: run a target N times with SOAK_JOBS=1 and print `pass/N` (KT2, OD140); the serial log of
 # every failing run is saved under target/repeat/. Over a soak target this is a soak run, which only the owner starts (OD142).

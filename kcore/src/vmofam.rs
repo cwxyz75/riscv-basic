@@ -20,7 +20,7 @@
 //! is gone. A holder that outlives its VMO thereby finds it gone, never another VMO in its place. Inside a section the store's own methods take the bare
 //! `id` (one check at the open holds for the whole section: nothing else can free and reuse the place while the family's lock is held).
 //!
-//! [`FamSlots`] hands out the families' tags (generations, and slots retired at the end of theirs, CNT1), for the kernel and [`Families`] alike.
+//! [`FamSlots`] hands out the families' tags (generations that wrap: a slot is always reused, VID2, CNT1), for the kernel and [`Families`] alike.
 //! [`supply`] is `pager_supply` in two phases over a [`MemAccess`], one family at a time.
 
 use crate::aspace::{VmoError, VmoRef, VmoTotals, Vmos, RANGE_STEP};
@@ -66,9 +66,13 @@ pub trait MemAccess<M: PhysMem> {
     ///
     /// Anything else that opens by tag and then reads or changes one VMO by its id is a bug (a place made again would answer for the wrong VMO).
     ///
-    /// **What a stale tag can do** (each pinned by a test): *nothing*. (1) **A family tag is never given twice**: a slot whose tag generation is the last is
-    /// retired when its family goes (`FamSlots::free`), so the tag of a family that has gone opens the void, whatever families are made after it
-    /// (`counters_cnt1::the_tag_of_a_family_that_went_never_opens_a_new_family`; VID2 reuses VMO places inside a family, not family tags). (2) **A family
+    /// **What a stale tag can do** (each pinned by a test): *nothing that a uid check does not turn into "gone"*. (1) **A family tag is given again after
+    /// its slot's generations wrap** (VID2: `FamSlots::free` and `Famtab::remove_family` take the slot's generation to 0 after the last and always reuse the
+    /// slot), so the tag of a family that has gone may open a *later* family of the same slot (`counters_cnt1::the_tag_of_a_family_that_went_opens_a_later_family_after_the_wrap`).
+    /// That is why no path may act on a VMO it finds by tag alone: a stale `VmoRef`'s uid is compared by `fam` (and by `snapshot_unfence`, `collect` and
+    /// `Vmos::walker`, which compare it themselves), and a later family does not hold that uid, so the section is the empty one. The by-tag uses above are right
+    /// when the tag is reused: a walk's end and the copy-sync count act on a family that cannot have gone while the walk lives (see (2)), a copy-log entry is
+    /// found by the thread's own id, and a fence sleeper is picked by its `VmoRef`. (2) **A family
     /// is not retired while anything keyed by its tag is still to be done in it**: a copy walk under way (`copies_pending`) keeps `Vmos::is_empty`
     /// false, and a fence sleeper linked (the cell's list is not empty) keeps the kernel's `Session::end` from retiring the family, so the end that opens
     /// the family by tag finds it
@@ -365,7 +369,7 @@ pub const fn max_families(index_bits: u32) -> usize {
     (1usize << index_bits) - 1
 }
 
-/// The last generation of a family slot in a table of `index_bits` bits of slot: the slot is retired after it (CNT1).
+/// The last generation of a family slot in a table of `index_bits` bits of slot: the generation after it is 0 (a tag's generation wraps, VID2).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `index_bits` is MIN_INDEX_BITS to MAX_INDEX_BITS, so 32 - index_bits is 6 to 12 and the power is at least 1
 pub const fn tag_gen_max(index_bits: u32) -> u32 {
     ((1u64 << (32 - index_bits)) - 1) as u32
@@ -459,8 +463,9 @@ impl Default for UidCounter {
     }
 }
 
-/// The families' tags: a slot per family alive, a generation per slot so that a tag (and every id it is the high half of) is never valid again
-/// once its family has gone, and a slot whose generation is exhausted retired, never reused (CNT1). The free slots are a list threaded through a
+/// The families' tags: a slot per family alive and a generation per slot, which moves on when the family goes and **wraps** after its last (VID2): a slot
+/// is always reused, so a tag is a place and not an identifier (a later family of the slot may have the tag of an earlier one; every holder of a VMO holds
+/// its uid and every resolution checks it, CNT1, VID1). The free slots are a list threaded through a
 /// vector kept as long as the slots, so freeing never allocates; `reserve` makes the room a new slot needs before anything changes (KT9).
 pub struct FamSlots {
     /// Bits of a tag that name the slot (`index_bits_for`).
@@ -473,8 +478,6 @@ pub struct FamSlots {
     live: usize,
     /// The generation a slot made from now on starts at (0, except in a test that reaches the end of the generations: `set_first_generation`).
     first_gen: u32,
-    /// Slots retired at the end of their generations (CNT1; never reused).
-    retired: usize,
 }
 
 impl FamSlots {
@@ -487,7 +490,6 @@ impl FamSlots {
             free_head: 0,
             live: 0,
             first_gen: 0,
-            retired: 0,
         }
     }
 
@@ -501,7 +503,7 @@ impl FamSlots {
         max_families(self.index_bits)
     }
 
-    /// The last generation of a slot: it is retired after it.
+    /// The last generation of a slot: the one after it is 0.
     pub fn gen_max(&self) -> u32 {
         tag_gen_max(self.index_bits)
     }
@@ -539,7 +541,7 @@ impl FamSlots {
         self.tag(i, self.gens[i].0)
     }
 
-    /// The family of `tag` has gone: its slot's generation moves on (or the slot is retired) and the slot is free again.
+    /// The family of `tag` has gone: its slot's generation moves on (to 0 after the last) and the slot is free again, whatever its generation.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: index_of checked the slot; the generation is below gen_max() when incremented
     pub fn free(&mut self, tag: u32) {
         let Some(i) = self.index_of(tag) else {
@@ -548,11 +550,11 @@ impl FamSlots {
         let g = &mut self.gens[i];
         g.1 = false;
         self.live -= 1;
-        if g.0 == tag_gen_max(self.index_bits) {
-            self.retired += 1;
-            return; // (retired: its tags stay invalid for ever)
-        }
-        g.0 += 1;
+        g.0 = if g.0 >= tag_gen_max(self.index_bits) {
+            0
+        } else {
+            g.0 + 1
+        };
         self.next[i] = self.free_head;
         self.free_head = i as u32 + 1;
     }
@@ -580,18 +582,13 @@ impl FamSlots {
         self.live
     }
 
-    /// Slots retired at the end of their generations (CNT1).
-    pub fn retired(&self) -> usize {
-        self.retired
-    }
-
-    /// For test builds (`ff=vmotag:<n>`, CNT1): slots made from now on start at generation `gen` (at most the last one), so the retirement
+    /// For test builds (`ff=vmotag:<n>`, CNT1): slots made from now on start at generation `gen` (at most the last one), so the wrap
     /// of an exhausted slot is reached in a few reuses.
     pub fn set_first_generation(&mut self, gen: u32) {
         self.first_gen = gen.min(self.gen_max());
     }
 
-    /// For tests (CNT1): the slots made from now on start at generation `gen` (the retirement of an exhausted slot is reached in a few reuses).
+    /// For tests (CNT1): the slots made from now on start at generation `gen` (the wrap of an exhausted slot is reached in a few reuses).
     pub fn age_all(&mut self, gen: u32) {
         let max = self.gen_max();
         for g in self.gens.iter_mut() {
@@ -723,7 +720,7 @@ impl Families {
         self.fams.iter_mut().flatten().find_map(|f| f.take_need())
     }
 
-    /// Let every empty family go (its tag is never valid again).
+    /// Let every empty family go (its tag names no family until its slot's generation wraps round, VID2).
     #[allow(clippy::indexing_slicing)] // INVARIANT: i < fams.len()
     fn sweep(&mut self) {
         for i in 0..self.fams.len() {
