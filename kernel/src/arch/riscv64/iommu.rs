@@ -1162,11 +1162,10 @@ pub fn vector_route(
     crate::aia::vector_route_of(v?)
 }
 
-/// The last handle of a device domain went (the object's cleanup): 6.3 step 1, which allocates nothing and does
-/// not wait; `drain` completes it.
+/// The last handle of a device domain went (the object's cleanup, with no lock held): 6.3 step 1, in holds of the domain's `IODOM` (`IOMMU` inside the last, once: ODV4),
+/// which allocate nothing and do not wait, a preemption point between two (IOL5); `drain` completes it.
 pub fn closed(domain: u64) {
-    // (the domain's `IODOM`, `IOMMU` inside it once: ODV4)
-    with_io(|io| ksys::iodomain::iodomain_closed(io, &Direct, domain));
+    ksys::iodomain::iodomain_closed(&mut Kenv::none(), domain);
     // (the rest of the destruction is the device worker's: ODV1)
     crate::deferred::queue_device_unit();
 }

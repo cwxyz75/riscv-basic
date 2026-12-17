@@ -221,7 +221,9 @@ impl<'m> M<'m> {
                 }
             }
             None => {
-                if self.doms.contains_key(&did) && (IO_BASE..IO_BASE + 256 * 4096).contains(&addr) {
+                if self.doms.contains_key(&did)
+                    && (IO_BASE..IO_BASE + IO_VECTOR_PAGES * 4096).contains(&addr)
+                {
                     assert_eq!(
                         res,
                         Err(MSI_INVALID),
@@ -451,7 +453,7 @@ impl<'m> M<'m> {
             assert_eq!(self.take(None), 0, "a revoked vector never fires");
         }
         let d = self.doms[&r.did];
-        assert_eq!(self.vecs.next_revoking(0), Some(r.v));
+        assert_eq!(self.vecs.next_revoking(), Some(r.v));
         self.fence(d, r.k);
         let e = {
             let M {
@@ -567,6 +569,20 @@ impl<'m> M<'m> {
 
     /// What must hold between steps.
     fn check(&self) {
+        // (IOL5: every list and count of the route table and of the identities is what a full scan finds)
+        self.ids
+            .audit()
+            .expect("the identities' indexes are what a scan finds");
+        self.vecs
+            .audit()
+            .expect("the routes' indexes are what a scan finds");
+        // (IOL5: every domain's bitmaps and counts of vectors are what a scan of its slots finds)
+        for &d in self.doms.values() {
+            self.w
+                .store
+                .audit_vectors(d)
+                .expect("the domain's vector bitmaps and counts are what a scan finds");
+        }
         // IO10: no identity is Free while an MSI entry names it, in the tables or the IOMMU's cache
         let mut named = BTreeSet::new();
         let decode = |p: [u64; 2]| -> Option<(u64, u16)> {
@@ -578,7 +594,7 @@ impl<'m> M<'m> {
         };
         for &d in self.doms.values() {
             let root = self.w.store.msi_root(d).unwrap();
-            for k in 0..256u64 {
+            for k in 0..IO_VECTOR_PAGES {
                 let p = [
                     self.w.mem.read(root + k * 16),
                     self.w.mem.read(root + k * 16 + 8),
@@ -670,7 +686,12 @@ fn run(seed: u64, steps: usize) -> [u64; 3] {
     for i in 0..steps {
         let pick = m.rng.below(100);
         let did = m.rng.below(u64::from(DEVICES)) as u32;
-        let k = m.rng.below(u64::from(INDICES)) as u16;
+        // (mostly the first few indexes, so a vector is granted again and again; sometimes one far up the window, up to the last: IOL5)
+        let k = match m.rng.below(6) {
+            0 => (IO_VECTOR_PAGES - 1 - m.rng.below(3)) as u16,
+            1 => (255 + m.rng.below(4)) as u16,
+            _ => m.rng.below(u64::from(INDICES)) as u16,
+        };
         let vs: Vec<u32> = m.refs.keys().copied().collect();
         let n = (!vs.is_empty()).then(|| vs[m.rng.below(vs.len() as u64) as usize]);
         m.harts.here = loop {

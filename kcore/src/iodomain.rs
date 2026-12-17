@@ -65,12 +65,21 @@ pub const IO_BASE: u64 = 1 << 40;
 /// The pages of the window: 1 GiB.
 pub const IO_WINDOW_PAGES: u64 = 1 << 18;
 /// The interrupt window at the bottom of the window: page `k` is vector `k` (IOMMU-SPEC 3.3, 8.2). Never a DMA mapping.
-pub const IO_VECTOR_PAGES: u64 = 256;
+pub const IO_VECTOR_PAGES: u64 = 2048;
 /// The DMA part of the window.
 pub const IO_DMA_PAGES: u64 = IO_WINDOW_PAGES - IO_VECTOR_PAGES;
 /// Interrupt files to a frame (512 bytes each, IOMMU-SPEC 5.3), and the file frames a domain may hold.
 pub const FILES_PER_FRAME: u64 = PAGE_SIZE / MRIF_BYTES;
 const FILE_FRAMES: usize = (IO_VECTOR_PAGES / FILES_PER_FRAME) as usize;
+/// The words of a bitmap with a bit per vector of a domain (`Domain::granted`, `Domain::vleaked`).
+const VECTOR_WORDS: usize = (IO_VECTOR_PAGES / 64) as usize;
+/// The MSI page table's frames (IOMMU-SPEC 8.2, IOL5): 2048 entries of 16 bytes, one order-3 block aligned to its 32 KiB (the flat table's rule: entry `k` at the
+/// table's base plus 16 `k`, the base in `msiptp.PPN`).
+pub const MSI_FRAMES: u64 = IO_VECTOR_PAGES * 16 / PAGE_SIZE;
+/// The `log2` of the interrupt window's pages (the MSI address mask's bits).
+const IO_VECTOR_LOG2: u32 = IO_VECTOR_PAGES.trailing_zeros();
+/// The vectors a hold of `IODOM` disables or revokes at most in a destruction's first step (`Io::disable_step`, IOL5).
+pub const DISABLE_SLICE: u32 = 64;
 /// The kernel bytes a granted vector's interrupt file is charged (IOMMU-SPEC 5.3: "512 bytes, eight to a frame").
 pub const VECTOR_FILE_BYTES: u64 = MRIF_BYTES;
 /// The only identity the kernel ever enables in a vector's file, and so the data word of the vector's MSI-X entry (IOMMU-SPEC 8.2).
@@ -100,6 +109,10 @@ const QUARANTINE_GSCID: u16 = 0;
 pub trait IoFrames: TableFrames {
     fn alloc_root(&mut self) -> Option<u64>;
     fn free_root(&mut self, pa: u64);
+    /// A domain's MSI page table: `MSI_FRAMES` contiguous zeroed frames aligned to their size (an order-3 block, 32 KiB).
+    fn alloc_msi(&mut self) -> Option<u64>;
+    /// Give back a block `alloc_msi` made.
+    fn free_msi(&mut self, pa: u64);
 }
 
 /// A domain: (generation << 32) | (slot + 1). A destroyed domain's id never names a later one.
@@ -163,7 +176,7 @@ pub enum DeviceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Attached,
-    /// `destroy` has run: the device is quarantined and the fence is outstanding; maps and unmaps are refused.
+    /// `destroy` has begun (IOL5: in holds): maps, grants and moves are refused; once `quarantined` the device is quarantined and the fence outstanding, and unmaps are refused too.
     Detaching,
 }
 
@@ -527,6 +540,11 @@ struct Domain {
     /// Its destruction is one a call began and finishes itself (`iodomain_destroy`: ODV1): the device worker's drain leaves it alone, so a call that returns
     /// has released the mappings it was asked to.
     claimed: bool,
+    /// The destruction's last hold of step 1 is done (`destroy_quarantine`: the device's context is quarantined, the fence queued or to be queued again). Until then a
+    /// `Detaching` domain is in the middle of its destroyer's holds and is nobody else's to finish (IOL5).
+    quarantined: bool,
+    /// The stray bits of the files of the vectors `Detached::vectors_step` has cleared.
+    stray_total: u64,
     /// Table frames in the page table (the root not counted).
     tables: u64,
     /// Pages of the live and pending mappings (charged to the job as I/O-mapped pages).
@@ -545,8 +563,13 @@ struct Domain {
     destroy_ticket: u64,
     /// The vector table (IOMMU7, IOMMU-SPEC 8.3): one slot per MSI page-table entry, sized at creation.
     vectors: Vec<VSlot>,
+    /// The set bits of `granted`, and of them the vectors being revoked.
+    granted_n: u32,
+    revoking_n: u32,
     /// The frames of the vectors' interrupt files: file `k` is at `files[k / 8] + (k % 8) * 512` (0: no frame yet).
-    /// (`FILE_FRAMES` entries, a boxed slice allocated with the domain, like the fault ring: KT13)
+    /// (a boxed slice allocated with the domain, like the fault ring: KT13.) After the `FILE_FRAMES` entries come two bitmaps of a bit per vector, kept with the
+    /// slot's state under `IODOM` (`vset`, the one place a slot's state changes): the granted vectors (granting, live, moving or revoking) and the leaked ones (IO8). A
+    /// walk of a domain's vectors iterates the set bits, not the table (IOL5).
     files: alloc::boxed::Box<[u64]>,
     /// The state of the generator of the treap's priorities (ODV4: the domain's own, seeded from the unit's at creation; secret, so no caller can choose
     /// addresses that unbalance it).
@@ -593,58 +616,158 @@ pub enum VectorState {
 /// and the I/O address allocator's two bitmaps; each block of the heap at the allocator's size for it (`job::charged_bytes`, T254).
 pub const DOMAIN_BYTES: u64 = charged_bytes(core::mem::size_of::<Domain>() as u64)
     + charged_bytes((FAULT_RING * core::mem::size_of::<FaultRecord>()) as u64)
-    + charged_bytes((FILE_FRAMES * 8) as u64)
+    + charged_bytes(((FILE_FRAMES + 2 * VECTOR_WORDS) * 8) as u64)
     + ROOT_FRAMES * PAGE_SIZE
-    + PAGE_SIZE
+    + MSI_FRAMES * PAGE_SIZE
     + 2 * charged_bytes(IO_WINDOW_PAGES.div_ceil(64) * 8)
     + charged_bytes(IO_VECTOR_PAGES * core::mem::size_of::<VSlot>() as u64);
 
 /// The frames of a domain's charge (T255, OD216): its second-stage root (`ROOT_FRAMES`) and its MSI page table, charged with
 /// `Jobs::charge_io_frames` (kernel bytes and the machine's commit), the rest of `DOMAIN_BYTES` as kernel bytes alone (`DOMAIN_RECORD_BYTES`).
-pub const DOMAIN_FRAMES: u64 = ROOT_FRAMES + 1;
+pub const DOMAIN_FRAMES: u64 = ROOT_FRAMES + MSI_FRAMES;
 /// `DOMAIN_BYTES` less its frames: the heap the domain's records hold.
 pub const DOMAIN_RECORD_BYTES: u64 = DOMAIN_BYTES - DOMAIN_FRAMES * PAGE_SIZE;
 
 /// The interrupt file of vector `index` of `dom` (its frame must have been taken).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: index < 256, so the offset is below a frame
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: index < 2048, so the offset is below a frame
 fn file_of(dom: &Domain, index: u16) -> Option<u64> {
     let frame = *dom
-        .files
+        .file_frames()
         .get(usize::from(index) / FILES_PER_FRAME as usize)?;
     (frame != 0).then(|| frame + (u64::from(index) % FILES_PER_FRAME) * MRIF_BYTES)
 }
 
-/// Free the frame of vector `index`'s file if no index of its eight is granted any more (free, every one: a leaked one keeps it).
-/// The vectors whose files share a frame with vector `index`'s.
-fn file_group(dom: &Domain, index: u16) -> impl Iterator<Item = &VSlot> {
-    let per = FILES_PER_FRAME as usize;
-    let first = usize::from(index)
-        .checked_div(per)
-        .unwrap_or(0)
-        .saturating_mul(per);
-    dom.vectors.iter().skip(first).take(per)
+/// The eight bits of the vectors whose files share a frame with vector `index`'s, in `bits` (a bitmap of `Domain`'s): a byte test.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: index < 2048, so the word is below VECTOR_WORDS and the shift below 64
+fn group_bits(bits: &[u64], index: u16) -> u64 {
+    (bits[usize::from(index) / 64] >> ((usize::from(index) % 64) / 8 * 8)) & 0xff
 }
 
 /// The interrupt-file frames `dom` holds.
 fn file_frames(dom: &Domain) -> u64 {
-    dom.files.iter().filter(|&&f| f != 0).count() as u64
+    dom.file_frames().iter().filter(|&&f| f != 0).count() as u64
 }
 
+/// Free the frame of vector `index`'s file if no index of its eight is granted any more (free, every one: a leaked one keeps it): two byte tests (IOL5).
 fn free_file_frame<F: TableFrames>(dom: &mut Domain, index: u16, frames: &mut F) {
-    let per = FILES_PER_FRAME as usize;
-    let group = usize::from(index).checked_div(per).unwrap_or(0);
-    let first = group.saturating_mul(per);
-    let empty = dom
-        .vectors
-        .get(first..first.saturating_add(per))
-        .is_some_and(|g| g.iter().all(|v| v.state == VState::Free));
-    if let Some(f) = dom.files.get_mut(group).filter(|f| **f != 0 && empty) {
+    let group = usize::from(index)
+        .checked_div(FILES_PER_FRAME as usize)
+        .unwrap_or(0);
+    let empty = group_bits(dom.granted(), index) == 0 && group_bits(dom.vleaked(), index) == 0;
+    if let Some(f) = dom
+        .file_frames_mut()
+        .get_mut(group)
+        .filter(|f| **f != 0 && empty)
+    {
         frames.free(*f);
         *f = 0;
     }
 }
 
+/// The vector slots a walk of a domain has looked at since the process began (feature `count-visits`, host tests): a destruction looks at its granted
+/// vectors and no others (IOL5).
+#[cfg(feature = "count-visits")]
+static SLOT_VISITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// See [`SLOT_VISITS`].
+#[cfg(feature = "count-visits")]
+pub fn slot_visits() -> u64 {
+    SLOT_VISITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline(always)]
+fn slot_visit() {
+    #[cfg(feature = "count-visits")]
+    SLOT_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The next set bit of `bits` at or after `from` (a vector index), `None` past the end: a word at a time.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: from / 64 < VECTOR_WORDS in the loop, and the shift is below 64
+fn next_set(bits: &[u64], from: u32) -> Option<u32> {
+    let mut w = (from / 64) as usize;
+    if w >= VECTOR_WORDS {
+        return None;
+    }
+    let mut word = bits[w] & (u64::MAX << (from % 64));
+    loop {
+        if word != 0 {
+            return Some(w as u32 * 64 + word.trailing_zeros());
+        }
+        w += 1;
+        if w >= VECTOR_WORDS {
+            return None;
+        }
+        word = bits[w];
+    }
+}
+
 impl Domain {
+    /// The frames of the vectors' interrupt files (the first `FILE_FRAMES` words of `files`).
+    fn file_frames(&self) -> &[u64] {
+        self.files.get(..FILE_FRAMES).unwrap_or(&[])
+    }
+
+    fn file_frames_mut(&mut self) -> &mut [u64] {
+        self.files.get_mut(..FILE_FRAMES).unwrap_or(&mut [])
+    }
+
+    /// The bitmap of the granted vectors (granting, live, moving or revoking).
+    fn granted(&self) -> &[u64] {
+        self.files
+            .get(FILE_FRAMES..FILE_FRAMES + VECTOR_WORDS)
+            .unwrap_or(&[])
+    }
+
+    /// The bitmap of the leaked vectors.
+    fn vleaked(&self) -> &[u64] {
+        self.files.get(FILE_FRAMES + VECTOR_WORDS..).unwrap_or(&[])
+    }
+
+    /// Word `w` of the granted vectors' bitmap (or of the leaked ones') made `f` of itself.
+    fn bit_word(&mut self, w: usize, leaked: bool, f: impl Fn(u64) -> u64) {
+        let at =
+            FILE_FRAMES
+                .saturating_add(w)
+                .saturating_add(if leaked { VECTOR_WORDS } else { 0 });
+        if let Some(x) = self.files.get_mut(at) {
+            *x = f(*x);
+        }
+    }
+
+    /// Change vector `index`'s state, with the bitmaps and counts (the one place a slot's state changes, under `IODOM`: IOL5). False if there is no such slot.
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: the counts follow the bits: a vector leaves a count it joined (`was`, `from`), so none is taken below zero; the slot exists, so the word is in the bitmap
+    fn vset(&mut self, index: u16, to: VState) -> bool {
+        let Some(v) = self.vectors.get_mut(usize::from(index)) else {
+            return false;
+        };
+        let from = core::mem::replace(&mut v.state, to);
+        let (w, bit) = (usize::from(index) / 64, 1u64 << (index % 64));
+        let was = !matches!(from, VState::Free | VState::Leaked);
+        let is = !matches!(to, VState::Free | VState::Leaked);
+        if was && !is {
+            self.bit_word(w, false, |x| x & !bit);
+            self.granted_n -= 1;
+        } else if is && !was {
+            self.bit_word(w, false, |x| x | bit);
+            self.granted_n += 1;
+        }
+        match (
+            matches!(from, VState::Revoking(_)),
+            matches!(to, VState::Revoking(_)),
+        ) {
+            (true, false) => self.revoking_n -= 1,
+            (false, true) => self.revoking_n += 1,
+            _ => {}
+        }
+        match (from == VState::Leaked, to == VState::Leaked) {
+            (true, false) => self.bit_word(w, true, |x| x & !bit),
+            (false, true) => self.bit_word(w, true, |x| x | bit),
+            _ => {}
+        }
+        true
+    }
+
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the counts are of the list's records and their chained frames
     fn push_pending(&mut self, rec: FBox<Mapping>) {
         self.pending_n += 1;
@@ -1036,6 +1159,28 @@ impl Detached {
         done
     }
 
+    /// Clear the next `DISABLE_SLICE` granted vectors (their stray bits counted, their slots freed); true when none is left (IOL5: a destruction of 2048 vectors in
+    /// slices, with an interrupt window between two). The files' frames are freed by `finish`.
+    pub fn vectors_step<M: PhysMem64>(&mut self, mem: &M) -> bool {
+        let mut at = 0u32;
+        let mut n = 0u32;
+        while n < DISABLE_SLICE {
+            let Some(k) = next_set(self.dom.granted(), at) else {
+                return true;
+            };
+            slot_visit();
+            at = k.saturating_add(1);
+            let Ok(k) = u16::try_from(k) else { return true };
+            self.dom.stray_total = self
+                .dom
+                .stray_total
+                .saturating_add(stray_bits(&self.dom, mem, k));
+            self.dom.vset(k, VState::Free);
+            n = n.saturating_add(1);
+        }
+        next_set(self.dom.granted(), at).is_none()
+    }
+
     /// Free what is left of the page table (call `step` first to keep each call bounded), the root and the MSI page table, credit the
     /// job the domain's kernel bytes and its tables', and drop the domain's use of its job, unless a fence of the domain was abandoned
     /// (the leaked charges stay, and so does the use that keeps the job record: J2). Call after every record was taken. Allocates
@@ -1064,9 +1209,12 @@ impl Detached {
         if let Some(iopt) = self.dom.iopt.take() {
             frames.free_root(iopt.root());
         }
-        frames.free(self.dom.msi.root());
+        frames.free_msi(self.dom.msi.root());
         let files_before = file_frames(&self.dom);
-        let strays = finish_vectors(&mut self.dom, mem, frames);
+        let strays =
+            self.dom
+                .stray_total
+                .saturating_add(finish_vectors(&mut self.dom, mem, frames));
         let files_freed = files_before.saturating_sub(file_frames(&self.dom));
         let job = self.dom.job;
         jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
@@ -1084,15 +1232,13 @@ impl Detached {
 #[inline(never)]
 fn finish_vectors<M: PhysMem64, F: IoFrames>(dom: &mut Domain, mem: &M, frames: &mut F) -> u64 {
     let mut strays = 0u64;
-    for k in 0..IO_VECTOR_PAGES as u16 {
-        let st = dom.vectors.get(usize::from(k)).map(|v| v.state);
-        if matches!(st, Some(VState::Free | VState::Leaked) | None) {
-            continue;
-        }
+    let mut at = 0u32;
+    while let Some(k) = next_set(dom.granted(), at) {
+        slot_visit();
+        at = k.saturating_add(1);
+        let Ok(k) = u16::try_from(k) else { break };
         strays = strays.saturating_add(stray_bits(dom, mem, k));
-        if let Some(v) = dom.vectors.get_mut(usize::from(k)) {
-            v.state = VState::Free;
-        }
+        dom.vset(k, VState::Free);
     }
     for k in (0..IO_VECTOR_PAGES as u16).step_by(FILES_PER_FRAME as usize) {
         free_file_frame(dom, k, frames);
@@ -1219,23 +1365,30 @@ fn unmap_leaves<M: PhysMem64>(
     Err((cur, dom.gscid))
 }
 
-/// `IoDomains::destroy`'s clear of the enable bit of every vector of `dom` that is granted (10.6 step 2).
+/// `Io::disable_step`'s clear of the enable bit of the granted vectors of `dom` from `*cursor` on (10.6 step 2): the next `DISABLE_SLICE` set bits of `granted`
+/// (a revoking one's enable bit is clear already). The cursor moves past them; whether a granted vector is left at or after it.
 #[inline(never)]
-fn disable_vectors<M: PhysMem64>(dom: &Domain, mem: &M) {
-    for (k, v) in dom.vectors.iter().enumerate() {
+fn disable_vectors<M: PhysMem64>(dom: &Domain, mem: &M, cursor: &mut u32) -> bool {
+    let mut n = 0u32;
+    while n < DISABLE_SLICE {
+        let Some(k) = next_set(dom.granted(), *cursor) else {
+            *cursor = IO_VECTOR_PAGES as u32;
+            return false;
+        };
+        slot_visit();
+        n = n.saturating_add(1);
+        *cursor = k.saturating_add(1);
+        let Ok(k) = u16::try_from(k) else { continue };
         if matches!(
-            v.state,
-            VState::Granting(_) | VState::Live | VState::Moving(_)
+            dom.vectors.get(usize::from(k)).map(|v| v.state),
+            Some(VState::Granting(_) | VState::Live | VState::Moving(_))
         ) {
-            if let Some(f) = u16::try_from(k)
-                .ok()
-                .and_then(|k| file_of(dom, k))
-                .and_then(|f| Mrif::new(f).ok())
-            {
+            if let Some(f) = file_of(dom, k).and_then(|f| Mrif::new(f).ok()) {
                 let _ = f.disable(mem, VECTOR_DATA);
             }
         }
     }
+    next_set(dom.granted(), *cursor).is_some()
 }
 
 /// One hold of an unmap of the pending record at `page` (`IoDomains::unmap_step`): clear its next `RANGE_STEP` leaves. `None`: no such record
@@ -1283,15 +1436,9 @@ fn unmap_rec_step<M: PhysMem64>(
     Some(Some(inval_for(*gscid, rec)))
 }
 
-/// A domain's granted vectors (granting, live, moving or revoking) and, of them, the ones being revoked.
+/// A domain's granted vectors (granting, live, moving or revoking) and, of them, the ones being revoked: two counts, kept with the slots (`Domain::vset`).
 fn vector_counts(dom: &Domain) -> (u64, u64) {
-    dom.vectors
-        .iter()
-        .fold((0u64, 0u64), |(g, r), v| match v.state {
-            VState::Free | VState::Leaked => (g, r),
-            VState::Revoking(_) => (g.saturating_add(1), r.saturating_add(1)),
-            _ => (g.saturating_add(1), r),
-        })
+    (u64::from(dom.granted_n), u64::from(dom.revoking_n))
 }
 
 /// The commands that invalidate what an unmap (or a map's roll-back) of `rec` changed: page by page for a short range that emptied no
@@ -1328,8 +1475,10 @@ fn domain_lists() -> Option<DomainLists> {
     ring.try_reserve_exact(FAULT_RING).ok()?;
     ring.resize(FAULT_RING, NO_FAULT);
     let mut files = Vec::new();
-    files.try_reserve_exact(FILE_FRAMES).ok()?;
-    files.resize(FILE_FRAMES, 0u64);
+    files
+        .try_reserve_exact(FILE_FRAMES + 2 * VECTOR_WORDS)
+        .ok()?;
+    files.resize(FILE_FRAMES + 2 * VECTOR_WORDS, 0u64);
     Some((vectors, ring.into_boxed_slice(), files.into_boxed_slice()))
 }
 
@@ -1347,7 +1496,7 @@ fn domain_parts<M: PhysMem64, F: IoFrames>(
         return Err(IoError::NoMemory);
     };
     let Some(lists) = domain_lists() else {
-        frames.free(msi_pa);
+        frames.free_msi(msi_pa);
         frames.free_root(root);
         return Err(IoError::NoMemory);
     };
@@ -1371,9 +1520,9 @@ fn domain_tables<M: PhysMem64, F: IoFrames>(
     mem: &M,
     frames: &mut F,
 ) -> Option<(Iopt, MsiTable, u64, u64)> {
-    let window = MsiWindow::new(IO_BASE, 8).ok()?;
+    let window = MsiWindow::new(IO_BASE, IO_VECTOR_LOG2).ok()?;
     let root = frames.alloc_root()?;
-    let Some(msi_pa) = frames.alloc() else {
+    let Some(msi_pa) = frames.alloc_msi() else {
         frames.free_root(root);
         return None;
     };
@@ -1381,7 +1530,7 @@ fn domain_tables<M: PhysMem64, F: IoFrames>(
         Iopt::new(mem, root, PtMode::Sv39x4),
         MsiTable::new(mem, msi_pa, window),
     ) else {
-        frames.free(msi_pa);
+        frames.free_msi(msi_pa);
         frames.free_root(root);
         return None;
     };
@@ -2526,7 +2675,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
         let Some(cell) = dir.cell(s) else {
             // (not reached: the reservation published the slot's chunk)
             drop(dom);
-            frames.free(msi_pa);
+            frames.free_msi(msi_pa);
             frames.free_root(root);
             self.unit_step(|u, _, _| u.unreserve(device_id, id, s, gscid));
             return Err(IoError::NoMemory);
@@ -2545,7 +2694,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             }
             Err(e) => {
                 drop(failed);
-                frames.free(msi_pa);
+                frames.free_msi(msi_pa);
                 frames.free_root(root);
                 Err(e)
             }
@@ -2755,7 +2904,8 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             return Fence::Waiting;
         }
         self.with(x.domain, x, |dom, cx, x| {
-            if dom.state != State::Detaching || dom.destroy_ticket != NO_TICKET {
+            if dom.state != State::Detaching || !dom.quarantined || dom.destroy_ticket != NO_TICKET
+            {
                 return Fence::Done;
             }
             let cmds = [
@@ -2815,7 +2965,8 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
     /// as it is (`Taken`, OD170). Allocates nothing.
     pub fn unmap_step<M: PhysMem64>(&mut self, mem: &M, u: Unmapping) -> UnmapStep {
         self.with(u.domain, u, |dom, cx, u| {
-            if dom.state != State::Attached {
+            // (a destruction in the middle of its holds, not yet quarantined, takes nothing: the unmap goes on, its record is the destruction's to release as any pending one)
+            if dom.state == State::Detaching && dom.quarantined {
                 return UnmapStep::Taken;
             }
             match unmap_rec_step(dom, mem, u.page) {
@@ -2876,25 +3027,64 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
 
     // ---- destroy --------------------------------------------------------------------------------------------------------
 
-    /// 6.3 step 1, one hold of `IODOM(d)` with `IOMMU` inside it once: refuse new maps (the state `Detaching`), clear every vector's file enable, write the device's
-    /// context to the quarantine state, queue the directory invalidation, the invalidation of the domain's whole soft context (its translations and MSI entries)
-    /// and a fence; the slot joins the device worker's set (unless `claim`: the call that began it finishes it, `iodomain_destroy`). `None` if the domain is
-    /// already being destroyed or gone. Allocates nothing.
+    /// 6.3 step 1, in holds (IOL5: IOMMU-SPEC 10.6 orders the steps, the enable bits cleared before the fence, and does not ask for one hold): [`Io::destroy_begin`]
+    /// (the state becomes `Detaching`), [`Io::disable_step`] until no granted vector is left (at most `DISABLE_SLICE` vectors a hold; the lock is let go between
+    /// holds), then [`Io::destroy_quarantine`] (the device's context to the quarantine state, the invalidations and a fence; the slot joins the device worker's
+    /// set unless `claim`: the call that began it finishes it, `iodomain_destroy`). `None` if the domain is already being destroyed or gone. Allocates nothing.
     pub fn destroy<M: PhysMem64>(
         &mut self,
         mem: &M,
         d: DomainId,
         claim: bool,
     ) -> Option<Destroying> {
-        let s = u32::try_from((d.0 & 0xffff_ffff).checked_sub(1)?).ok()?;
-        self.with(d, (), |dom, cx, ()| {
+        if !self.destroy_begin(d, claim) {
+            return None;
+        }
+        let mut cursor = 0u32;
+        while self.disable_step(mem, d, &mut cursor) {}
+        self.destroy_quarantine(mem, d)
+    }
+
+    /// Step 1's first hold (one hold of `IODOM(d)`, no `IOMMU`): the state becomes `Detaching`, so maps, grants and moves are refused from here on, and `claim` is
+    /// recorded. False if the domain is already being destroyed or gone.
+    pub fn destroy_begin(&mut self, d: DomainId, claim: bool) -> bool {
+        self.with(d, (), |dom, _, ()| {
             if dom.state != State::Attached {
-                return None;
+                return false;
             }
             dom.state = State::Detaching;
             dom.claimed |= claim;
-            // 10.6 step 2: every vector's enable bit is cleared (nothing more is noticed); the whole-context invalidation drops its entries
-            disable_vectors(dom, mem);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Step 1's holds in the middle (one hold of `IODOM(d)`, no `IOMMU`): clear the enable bits of the next `DISABLE_SLICE` granted vectors at or after `*cursor`
+    /// (10.6 step 2), and move the cursor past them. Whether a granted vector is left. (A revoking vector's enable bit is clear already, and its revoke cannot end while the domain is not attached.)
+    pub fn disable_step<M: PhysMem64>(&mut self, mem: &M, d: DomainId, cursor: &mut u32) -> bool {
+        let at = *cursor;
+        let mut moved = at;
+        let more = self
+            .with(d, (), |dom, _, ()| {
+                if dom.state != State::Detaching || dom.quarantined {
+                    return false;
+                }
+                disable_vectors(dom, mem, &mut moved)
+            })
+            .unwrap_or(false);
+        *cursor = moved;
+        more
+    }
+
+    /// Step 1's last hold (one hold of `IODOM(d)` with `IOMMU` inside it once): write the device's context to the quarantine state, queue the directory invalidation,
+    /// the invalidation of the domain's whole soft context (its translations and MSI entries) and a fence. `None` if the domain is not in the middle of a
+    /// destruction that has no fence yet.
+    pub fn destroy_quarantine<M: PhysMem64>(&mut self, mem: &M, d: DomainId) -> Option<Destroying> {
+        let s = u32::try_from((d.0 & 0xffff_ffff).checked_sub(1)?).ok()?;
+        self.with(d, (), |dom, cx, ()| {
+            if dom.state != State::Detaching || dom.quarantined {
+                return None;
+            }
             let (device, gscid) = (dom.device, dom.gscid);
             let (u, r) = cx.unit.get();
             u.quarantine_device(mem, device);
@@ -2905,6 +3095,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             ];
             let ticket = u.submit(mem, r, &cmds, cx.sh);
             dom.destroy_ticket = ticket.0;
+            dom.quarantined = true;
             add(&cx.sh.detaching, 1);
             if !dom.claimed {
                 // (a bit already set is a stale one of an earlier domain of the slot: harmless, `next_detaching` looks under the lock)
@@ -3037,9 +3228,11 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             let g = cell.dom.lock();
             let gen = cell.gen.load(Ordering::Relaxed);
             let found = g.0.as_deref().and_then(|dom| {
-                (dom.state == State::Detaching && !dom.claimed).then(|| Destroying {
-                    domain: DomainId((u64::from(gen) << 32) | (u64::from(s) + 1)),
-                    ticket: Ticket(dom.destroy_ticket),
+                (dom.state == State::Detaching && dom.quarantined && !dom.claimed).then(|| {
+                    Destroying {
+                        domain: DomainId((u64::from(gen) << 32) | (u64::from(s) + 1)),
+                        ticket: Ticket(dom.destroy_ticket),
+                    }
                 })
             });
             drop(g);
@@ -3061,7 +3254,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
         };
         let sh = self.sh;
         self.with(d, (), |dom, _, ()| {
-            let keep = dom.state == State::Detaching && !dom.claimed;
+            let keep = dom.state == State::Detaching && dom.quarantined && !dom.claimed;
             if keep {
                 sh.dying.set(s);
             }
@@ -3102,9 +3295,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             }
             let file = grant_entry(dom, mem, frames, index, (notice_page, notice_id))?;
             let ticket = cx.submit(mem, &vector_cmds(dom.gscid, index));
-            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
-                v.state = VState::Granting(ticket.0);
-            }
+            dom.vset(index, VState::Granting(ticket.0));
             add(&cx.sh.vectors, 1);
             Ok((ticket, file))
         })
@@ -3133,9 +3324,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
                 return Err(IoError::InvalidArgs);
             }
             let ticket = cx.submit(mem, &vector_cmds(dom.gscid, index));
-            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
-                v.state = VState::Moving(ticket.0);
-            }
+            dom.vset(index, VState::Moving(ticket.0));
             Ok(ticket)
         })
         .unwrap_or(Err(IoError::BadState))
@@ -3155,12 +3344,12 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             if dom.state != State::Attached {
                 return Ok(false);
             }
-            let Some(v) = dom.vectors.get_mut(usize::from(index)) else {
+            let Some(state) = dom.vectors.get(usize::from(index)).map(|v| v.state) else {
                 return Ok(false);
             };
-            match (v.state, done) {
+            match (state, done) {
                 (VState::Granting(_) | VState::Moving(_), Some(true)) => {
-                    v.state = VState::Live;
+                    dom.vset(index, VState::Live);
                     Ok(true)
                 }
                 (VState::Granting(_) | VState::Moving(_), _) => Err(IoError::NotDone),
@@ -3190,9 +3379,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             }
             let _ = dom.msi.clear(mem, u64::from(index));
             let ticket = cx.submit(mem, &vector_cmds(dom.gscid, index));
-            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
-                v.state = VState::Revoking(ticket.0);
-            }
+            dom.vset(index, VState::Revoking(ticket.0));
             add(&cx.sh.revoking, 1);
             Some(ticket)
         })
@@ -3221,13 +3408,14 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
             if n.0 == NO_TICKET {
                 return Fence::Unqueued;
             }
-            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
-                v.state = match v.state {
+            if let Some(v) = dom.vectors.get(usize::from(index)).map(|v| v.state) {
+                let to = match v {
                     VState::Granting(_) => VState::Granting(n.0),
                     VState::Moving(_) => VState::Moving(n.0),
                     VState::Revoking(_) => VState::Revoking(n.0),
                     other => other,
                 };
+                dom.vset(index, to);
             }
             *t = n;
             Fence::Waiting
@@ -3258,9 +3446,7 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
                 .and_then(|f| Mrif::new(f).ok())
                 .and_then(|f| f.stray(mem, VECTOR_DATA).ok())
                 .map_or(0, |w| w.iter().map(|x| u64::from(x.count_ones())).sum());
-            if let Some(v) = dom.vectors.get_mut(usize::from(index)) {
-                v.state = VState::Free;
-            }
+            dom.vset(index, VState::Free);
             free_file_frame(dom, index, frames);
             let s = cx.sh;
             sub(&s.revoking, 1);
@@ -3278,16 +3464,16 @@ impl<'a, D: DomDir, R: Regs> Io<'a, D, R> {
                 return false;
             }
             // (the frame that holds this vector's file is never freed from now on: counted in `tables_leaked` with its first leaked file)
-            let frame_leaks = !file_group(dom, index).any(|v| v.state == VState::Leaked);
-            let Some(v) = dom.vectors.get_mut(usize::from(index)) else {
+            let frame_leaks = group_bits(dom.vleaked(), index) == 0;
+            let Some(state) = dom.vectors.get(usize::from(index)).map(|v| v.state) else {
                 return false;
             };
-            let revoking = match v.state {
+            let revoking = match state {
                 VState::Granting(_) | VState::Moving(_) => false,
                 VState::Revoking(_) => true,
                 _ => return false,
             };
-            v.state = VState::Leaked;
+            dom.vset(index, VState::Leaked);
             dom.leaks = true;
             let s = cx.sh;
             if revoking {
@@ -3376,22 +3562,18 @@ fn abandon_counts(dom: &mut Domain, sh: &IoShared) {
     let pages = dom.io_pages.saturating_sub(dom.leaked_pages);
     // (a frame that holds a leaked vector's file was counted when that vector leaked)
     let files = dom
-        .files
+        .file_frames()
         .iter()
         .enumerate()
         .filter(|&(gi, &f)| {
             f != 0
-                && !dom
-                    .vectors
-                    .iter()
-                    .skip(gi.saturating_mul(FILES_PER_FRAME as usize))
-                    .take(FILES_PER_FRAME as usize)
-                    .any(|v| v.state == VState::Leaked)
+                && u16::try_from(gi.saturating_mul(FILES_PER_FRAME as usize))
+                    .is_ok_and(|k| group_bits(dom.vleaked(), k) == 0)
         })
         .count() as u64;
     let tables = dom
         .tables
-        .saturating_add(ROOT_FRAMES + 1)
+        .saturating_add(ROOT_FRAMES + MSI_FRAMES)
         .saturating_add(dom.pending_tables)
         .saturating_add(files);
     let (granted, revoking) = vector_counts(dom);
@@ -3467,10 +3649,14 @@ fn grant_entry<M: PhysMem64, F: TableFrames>(
     let group = usize::from(index)
         .checked_div(FILES_PER_FRAME as usize)
         .unwrap_or(usize::MAX);
-    let frame = dom.files.get(group).copied().ok_or(IoError::InvalidArgs)?;
+    let frame = dom
+        .file_frames()
+        .get(group)
+        .copied()
+        .ok_or(IoError::InvalidArgs)?;
     if frame == 0 {
         let pa = frames.alloc().ok_or(IoError::NoMemory)?;
-        if let Some(f) = dom.files.get_mut(group) {
+        if let Some(f) = dom.file_frames_mut().get_mut(group) {
             *f = pa;
         }
     }
@@ -3610,7 +3796,7 @@ fn box_domain<F: IoFrames>(
 ) -> Result<(FBox<Domain>, TableRoot, u64, u64), IoError> {
     let (root, msi_pa) = (parts.4, parts.5);
     let undo_frames = |frames: &mut F| {
-        frames.free(msi_pa);
+        frames.free_msi(msi_pa);
         frames.free_root(root);
     };
     let Some(ctx_root) = parts.1.context_root(u32::from(gscid)) else {
@@ -3637,6 +3823,8 @@ fn box_domain<F: IoFrames>(
             leaked_pages: 0,
             tag: [0; 2],
             claimed: false,
+            quarantined: false,
+            stray_total: 0,
             tables: 0,
             io_pages: 0,
             leaks: false,
@@ -3647,6 +3835,8 @@ fn box_domain<F: IoFrames>(
             added: 0,
             destroy_ticket: NO_TICKET,
             vectors,
+            granted_n: 0,
+            revoking_n: 0,
             files,
             prio_state: seed,
             stored_detached: 0,
@@ -4014,6 +4204,30 @@ impl IoDomains {
         self.with_io(regs, |io| io.destroy(mem, d, false))
     }
 
+    /// [`Io::destroy_begin`], [`Io::disable_step`] and [`Io::destroy_quarantine`]: step 1 in holds, as the kernel runs them (the host models put their own steps between).
+    pub fn destroy_begin<R: Regs>(&mut self, regs: &mut R, d: DomainId, claim: bool) -> bool {
+        self.with_io(regs, |io| io.destroy_begin(d, claim))
+    }
+
+    pub fn disable_step<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        d: DomainId,
+        cursor: &mut u32,
+    ) -> bool {
+        self.with_io(regs, |io| io.disable_step(mem, d, cursor))
+    }
+
+    pub fn destroy_quarantine<M: PhysMem64, R: Regs>(
+        &mut self,
+        mem: &M,
+        regs: &mut R,
+        d: DomainId,
+    ) -> Option<Destroying> {
+        self.with_io(regs, |io| io.destroy_quarantine(mem, d))
+    }
+
     pub fn destroy_complete<M: PhysMem64>(
         &mut self,
         _mem: &M,
@@ -4043,10 +4257,49 @@ impl IoDomains {
         self.peek(d, |dom| vfile_of(dom, index)).flatten()
     }
 
+    /// The bitmaps and counts of domain `d`'s vectors against a full scan of its slots (IOL5; the models call it after every operation): `Err` says what differs, `Ok(false)` if
+    /// there is no such domain.
+    #[cfg(feature = "count-visits")]
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a host test's oracle, `count-visits`)
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: a host test's oracle (`count-visits`, never built into the kernel): a full scan, whose panic is the test failing
+    pub fn audit_vectors(&self, d: DomainId) -> Result<bool, alloc::string::String> {
+        let Some(r) = self.peek(d, |dom| {
+            let (mut granted, mut revoking) = (0u32, 0u32);
+            for k in 0..IO_VECTOR_PAGES as usize {
+                let (w, bit) = (k / 64, 1u64 << (k % 64));
+                let state = dom.vectors[k].state;
+                let is_granted = !matches!(state, VState::Free | VState::Leaked);
+                if is_granted != (dom.granted()[w] & bit != 0) {
+                    return Err(alloc::format!(
+                        "vector {k} is {state:?}, granted bit {}",
+                        !is_granted
+                    ));
+                }
+                if (state == VState::Leaked) != (dom.vleaked()[w] & bit != 0) {
+                    return Err(alloc::format!("vector {k} is {state:?}, leaked bit wrong"));
+                }
+                granted += u32::from(is_granted);
+                revoking += u32::from(matches!(state, VState::Revoking(_)));
+            }
+            if (granted, revoking) != (dom.granted_n, dom.revoking_n) {
+                return Err(alloc::format!(
+                    "counts ({}, {}), scan ({granted}, {revoking})",
+                    dom.granted_n,
+                    dom.revoking_n
+                ));
+            }
+            Ok(())
+        }) else {
+            return Ok(false);
+        };
+        r.map(|()| true)
+    }
+
     /// 8.3: grant vector `index` of attached domain `d`: its interrupt file (a frame of eight files is taken with `frames` if this is its first), reset with
     /// every enable bit clear, the MRIF entry naming the file and the notice target (`notice_page`, the target hart's interrupt-file page, and `notice_id`), the
     /// entry's invalidation and a fence queued. Returns the fence's ticket and the file's address; the vector is `Granting` until `vector_fenced`.
-    /// `InvalidArgs`: `index` is 256 or more. `BadState`: the domain is gone or being destroyed, or the index is not free. `NoMemory`: no frame for the file.
+    /// `InvalidArgs`: `index` is 2048 or more. `BadState`: the domain is gone or being destroyed, or the index is not free. `NoMemory`: no frame for the file.
     #[allow(clippy::too_many_arguments)]
     pub fn vector_grant<M: PhysMem64, R: Regs, F: TableFrames>(
         &mut self,

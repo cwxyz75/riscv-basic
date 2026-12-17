@@ -89,7 +89,8 @@ fn setup() -> Setup {
     let vmo = w
         .vmos
         .create_dma_in(&mut w.mm, &mut w.jobs, 4, job, w.vmos.host_uids(1))
-        .unwrap();
+        .unwrap()
+        .id;
     let iova = map_ok(&mut w, d, vmo, 0, 2, Access::ReadWrite);
     let World {
         sim,
@@ -131,7 +132,7 @@ fn release_vmo(k: &Kernel, vmo: u64) {
 
 /// 6.1 step 4, with no store lock held across: the hold (VMO, then the VMO store's own release), then the record (the ledger, FRAME).
 fn settle(k: &Kernel, rel: Released) {
-    release_vmo(k, rel.vmo());
+    release_vmo(k, rel.vmo().id);
     let mut j = k.jobs.lock().unwrap();
     let mut f = k.frames.lock().unwrap();
     let mut fr = frames(k.mem, &mut f);
@@ -204,7 +205,13 @@ fn map(k: &Kernel, d: DomainId, vmo: u64, first: u64, pages: u64) -> Option<u64>
     }
     thread::yield_now();
     let charge = charge_map(&mut k.jobs.lock().unwrap(), job, pages).unwrap();
-    let rec = Record::new(vmo, first, pages, Access::ReadWrite).unwrap();
+    let rec = Record::new(
+        k.vmos.lock().unwrap().vr(vmo),
+        first,
+        pages,
+        Access::ReadWrite,
+    )
+    .unwrap();
     thread::yield_now();
     let r = {
         let mut g = k.iommu.lock().unwrap();
@@ -222,7 +229,7 @@ fn map(k: &Kernel, d: DomainId, vmo: u64, first: u64, pages: u64) -> Option<u64>
         Err(MapFailed::Refused(e, rec)) => {
             assert_eq!(e, IoError::BadState);
             charge.refund(&mut k.jobs.lock().unwrap());
-            release_vmo(k, rec.vmo());
+            release_vmo(k, rec.vmo().id);
             None
         }
         Err(e) => panic!("no table allocation fails here: {e:?}"),
@@ -401,6 +408,127 @@ fn shuttle_destroy_against_a_map() {
                 Some(0),
                 "J2"
             );
+            finish(s, dev, true);
+        },
+        SCHEDULES,
+    );
+}
+
+/// The wait for the fence, the completion and the release of what the destruction took.
+fn finish_destruction(k: &Kernel, x: &Destroying) {
+    wait(k, x.ticket());
+    let mut det = k
+        .iommu
+        .lock()
+        .unwrap()
+        .store
+        .destroy_complete(k.mem, x)
+        .unwrap()
+        .expect("completes once");
+    while let Some(rel) = det.next_record() {
+        settle(k, rel);
+    }
+    let mut j = k.jobs.lock().unwrap();
+    let mut f = k.frames.lock().unwrap();
+    let mut fr = frames(k.mem, &mut f);
+    det.finish(k.mem, &mut fr, &mut j);
+}
+
+/// IOL5: step 1 in holds, a yield (the kernel's preemption point) between every two. The device worker's `next_detaching` and a second destroyer run against it:
+/// the worker is offered the domain only once it is quarantined (the destroyer's own fence is to be waited for: it claims), and a second destroyer is refused.
+fn destroy_in_holds(k: &Kernel, d: DomainId, begun: &AtomicBool, claim: bool) -> bool {
+    let began = {
+        let mut g = k.iommu.lock().unwrap();
+        let Iommu { sim, store } = &mut *g;
+        store.destroy_begin(sim, d, claim)
+    };
+    if !began {
+        return false;
+    }
+    begun.store(true, Ordering::SeqCst);
+    let mut cursor = 0;
+    loop {
+        thread::yield_now();
+        let mut g = k.iommu.lock().unwrap();
+        let Iommu { sim, store } = &mut *g;
+        if !store.disable_step(k.mem, sim, d, &mut cursor) {
+            let x = store
+                .destroy_quarantine(k.mem, sim, d)
+                .expect("the first destroyer quarantines");
+            drop(g);
+            if !claim {
+                // (a close's: the worker finishes it)
+                return true;
+            }
+            finish_destruction(k, &x);
+            return true;
+        }
+    }
+}
+
+#[test]
+fn shuttle_a_destroy_in_holds_against_the_worker_and_a_second_destroy() {
+    shuttle::check_random(
+        || {
+            let s = setup();
+            let dev = spawn_device(&s);
+            let (k, d) = (s.k.clone(), s.d);
+            let begun = Arc::new(AtomicBool::new(false));
+            let b = begun.clone();
+            let t = thread::spawn(move || assert!(destroy_in_holds(&k, d, &b, true)));
+            let k = s.k.clone();
+            while !begun.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            for _ in 0..3 {
+                thread::yield_now();
+                let mut g = k.iommu.lock().unwrap();
+                let Iommu { sim, store } = &mut *g;
+                // (a claimed destruction is the destroyer's: the worker is offered nothing, between its holds or after)
+                assert!(
+                    store.next_detaching().is_none(),
+                    "the worker was offered a destruction a call claimed"
+                );
+                // (a second destroyer is refused while the first is in its holds, or after)
+                assert!(
+                    !store.destroy_begin(sim, d, false),
+                    "a second destroyer begins"
+                );
+            }
+            t.join().unwrap();
+            assert_eq!(k.iommu.lock().unwrap().store.job_of(s.d), None);
+            finish(s, dev, true);
+        },
+        SCHEDULES,
+    );
+}
+
+/// The same with a close's destruction (not claimed): the worker is offered the domain only after its quarantine (a ticket), and then finishes it.
+#[test]
+fn shuttle_a_closes_destroy_in_holds_is_the_workers_only_once_quarantined() {
+    shuttle::check_random(
+        || {
+            let s = setup();
+            let dev = spawn_device(&s);
+            let (k, d) = (s.k.clone(), s.d);
+            let begun = Arc::new(AtomicBool::new(false));
+            let b = begun.clone();
+            let t = thread::spawn(move || assert!(destroy_in_holds(&k, d, &b, false)));
+            let k = s.k.clone();
+            let x = loop {
+                thread::yield_now();
+                if let Some(x) = k.iommu.lock().unwrap().store.next_detaching() {
+                    break x;
+                }
+            };
+            assert!(
+                begun.load(Ordering::SeqCst),
+                "the worker was offered a destruction that had not begun"
+            );
+            // (the destroyer is done with it when the domain is quarantined: its fence is the ticket the worker was given)
+            finish_destruction(&k, &x);
+            t.join().unwrap();
+            assert_eq!(k.iommu.lock().unwrap().store.job_of(s.d), None);
             finish(s, dev, true);
         },
         SCHEDULES,

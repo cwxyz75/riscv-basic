@@ -28,6 +28,9 @@ pub const fn pext(val: u64, mask: u64) -> u64 {
     ret
 }
 
+/// The most files of a window: `2^11` = 2048, MSI-X's largest table (IOMMU-SPEC 8.2).
+pub const MAX_FILES_LOG2: u32 = 11;
+
 /// The MSI window of a device context: `msi_addr_mask` and `msi_addr_pattern`, both in page-number units. An address whose page
 /// number agrees with the pattern outside the mask is an MSI; the mask's bits of the page number select the interrupt file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +43,7 @@ pub struct MsiWindow {
 pub enum MsiError {
     /// An address is not aligned as the format needs (the window's base to its size, a table to its page, a file to 512 bytes).
     Misaligned,
-    /// The window has more files than one table page holds (256), or an index is outside the table.
+    /// The window has more files than a table holds (2048: 32 KiB), or an index is outside the table.
     OutOfRange,
     /// A notice identity of 0 or above 2047.
     BadIdentity,
@@ -48,9 +51,9 @@ pub enum MsiError {
 
 impl MsiWindow {
     /// The window of `2^files_log2` consecutive pages starting at `base_pa`, which must be aligned to the window's size: page `k`
-    /// of it selects file `k` (IOMMU-SPEC 3.3, 8.2: `IO_BASE`, 256 pages).
+    /// of it selects file `k` (IOMMU-SPEC 3.3, 8.2: `IO_BASE`, 2048 pages).
     pub const fn new(base_pa: u64, files_log2: u32) -> Result<MsiWindow, MsiError> {
-        if files_log2 > 8 {
+        if files_log2 > MAX_FILES_LOG2 {
             return Err(MsiError::OutOfRange);
         }
         let mask = (1u64 << files_log2).wrapping_sub(1);
@@ -157,7 +160,8 @@ impl MsiPte {
     }
 }
 
-/// A flat MSI page table: one page, one 16-byte entry per interrupt file of its window.
+/// A flat MSI page table: one 16-byte entry per interrupt file of its window, in one block of physically contiguous pages aligned to its size
+/// (a page for up to 256 files, 32 KiB for 2048).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsiTable {
     root: u64,
@@ -165,13 +169,14 @@ pub struct MsiTable {
 }
 
 impl MsiTable {
-    /// A table in the page at `root_pa` for `window`; every entry is made invalid.
+    /// A table in the block at `root_pa` for `window`, which must be aligned to the table's size (at least a page); every entry is made invalid.
     pub fn new<M: PhysMem64>(
         mem: &M,
         root_pa: u64,
         window: MsiWindow,
     ) -> Result<MsiTable, MsiError> {
-        if root_pa & (PAGE_SIZE - 1) != 0 || root_pa >> 56 != 0 {
+        let bytes = window.files().wrapping_mul(16).max(PAGE_SIZE);
+        if root_pa & bytes.wrapping_sub(1) != 0 || root_pa >> 56 != 0 {
             return Err(MsiError::Misaligned);
         }
         let t = MsiTable {
@@ -190,7 +195,7 @@ impl MsiTable {
         self.window
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: callers check index < files <= 256, so the offset is below 4 KiB
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: callers check index < files <= 2048, so the offset is below 32 KiB
     const fn entry_addr(&self, index: u64) -> u64 {
         self.root + index * 16
     }

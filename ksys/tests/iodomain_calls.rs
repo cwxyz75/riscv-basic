@@ -945,11 +945,11 @@ fn iodomain_grant_vector_rows() {
         Rights(Rights::IODOMAIN.0 & !DomainRights::IO_GRANT.bits()),
     );
     assert_eq!(h.err(g, [all_but, 0, 0, 0, 0, 0]), Status::AccessDenied);
-    for bad in [256, 1 << 16, 1 << 32, u64::MAX] {
+    for bad in [2048, 1 << 16, 1 << 32, u64::MAX] {
         assert_eq!(h.err(g, [d, bad, 0, 0, 0, 0]), Status::InvalidArgs, "{bad}");
     }
     assert_eq!(
-        h.err(g, [drv, 256, 0, 0, 0, 0]),
+        h.err(g, [drv, 2048, 0, 0, 0, 0]),
         Status::AccessDenied,
         "ACCESS_DENIED before INVALID_ARGS"
     );
@@ -970,16 +970,21 @@ fn iodomain_grant_vector_rows() {
         "granted and live"
     );
     assert_eq!(
-        h.err(g, [d, 256, 0, 0, 0, 0]),
+        h.err(g, [d, 2048, 0, 0, 0, 0]),
         Status::InvalidArgs,
         "INVALID_ARGS before BAD_STATE"
     );
-    let (y, _) = h.grant(d, 255);
+    // (a device has MSI-X's 2048 vectors, IOL5: the last one, and one past the old 256)
+    let (z, addr) = h.grant(d, 300);
+    assert_eq!(addr, kcore::iodomain::IoDomains::vector_address(300));
+    let (y, addr) = h.grant(d, 2047);
+    assert_eq!(addr, kcore::iodomain::IoDomains::vector_address(2047));
     assert_ne!(x, y);
+    assert_ne!(x, z);
     // a destroyed domain grants nothing
     h.ok(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
     assert_eq!(h.err(g, [d, 4, 0, 0, 0, 0]), Status::BadState);
-    assert_eq!(h.err(g, [d, 256, 0, 0, 0, 0]), Status::InvalidArgs);
+    assert_eq!(h.err(g, [d, 2048, 0, 0, 0, 0]), Status::InvalidArgs);
     // its vectors are dead: acknowledgement is BAD_STATE, and they never fire
     assert_eq!(
         h.err(nr::INTERRUPT_ACK, [x, 0, 0, 0, 0, 0]),
@@ -2527,5 +2532,38 @@ fn a_close_of_the_payers_job_handle_during_a_domain_or_dma_creation_leaves_its_r
             "call {n}: the record goes with it"
         );
     }
+    assert!(h.timeouts.is_empty());
+}
+
+/// IOL5: the last handle of a domain with 130 granted vectors: the destruction's first step clears the enable bits 64 a hold with an interrupt window between (three holds,
+/// and a window after each but the last, at least two), the windows find the domain refusing a second destroyer and offering the device worker nothing, and everything
+/// comes back.
+#[test]
+fn closing_a_domain_with_many_vectors_takes_its_holds_in_windows_and_leaves_nothing() {
+    let mem = IoMem::default();
+    // (a handle table for 130 interrupt objects)
+    let mut h = Host::with_world(&mem, common::world_with_frames(256, 2048));
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let d = h.ok(nr::IODOMAIN_CREATE, [res, 7, job, 0, 0, 0]).0.unwrap();
+    let mut irqs = vec![];
+    for k in 0..130 {
+        irqs.push(h.grant(d, k).0);
+    }
+    assert_eq!(h.store.stats().vectors, 130);
+    let before = h.probes;
+    h.close(d);
+    assert!(
+        h.probes - before >= 2,
+        "{} windows for 130 vectors",
+        h.probes - before
+    );
+    for i in irqs {
+        h.close(i);
+    }
+    assert_eq!(h.store.stats().vectors, 0, "no vector is left counted");
+    // (the device can be claimed again)
+    let d2 = h.domain(res, 7);
+    h.close(d2);
     assert!(h.timeouts.is_empty());
 }

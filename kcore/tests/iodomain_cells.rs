@@ -70,6 +70,11 @@ impl IoFrames for &Frames {
         Some(f.div_ceil(4) * 4 << 12)
     }
     fn free_root(&mut self, _pa: u64) {}
+    fn alloc_msi(&mut self) -> Option<u64> {
+        let f = self.0.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+        Some(f.div_ceil(8) * 8 << 12)
+    }
+    fn free_msi(&mut self, _pa: u64) {}
 }
 
 /// The IOMMU's registers as the model needs them: a head that never moves (nothing is consumed), a tail written.
@@ -254,7 +259,13 @@ enum Map {
 }
 
 fn map(k: &K, d: DomainId, pages: u64) -> Map {
-    let rec = Record::new(1, 0, pages, Access::ReadWrite).unwrap();
+    let rec = Record::new(
+        kcore::aspace::VmoRef { id: 1, uid: 1 },
+        0,
+        pages,
+        Access::ReadWrite,
+    )
+    .unwrap();
     let pfns: Vec<u64> = (0..pages).map(|i| 0x9_0000 + i).collect();
     let mut cur = match k.io(|io| io.map_begin(d, rec)) {
         Ok(c) => c,

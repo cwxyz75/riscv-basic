@@ -45069,6 +45069,150 @@ fn msi_granted_vector_is_delivered() -> Outcome {
     })
 }
 
+/// IOL5 (OD410 (4)): a device has MSI-X's 2048 vectors, not 256. Vectors 300 and 2047 are granted: their MSI-X addresses are pages 300 and 2047 of the interrupt
+/// window (`IO_BASE`, 2^40), a message to vector 2047's address fires its own interrupt object and no other, and index 2048 is INVALID_ARGS. No IOMMU fault, and
+/// the leak oracle afterwards.
+fn iodomain_grants_vectors_to_2047() -> Outcome {
+    const IO_BASE: u64 = 1 << 40;
+    let _ = device_worker_idle(2000); // (ODV1: the baseline after the last test's teardown)
+    let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+    let r = with_domain(|_, f, d, _| {
+        let faults = iommu_faults();
+        let a = ok(sys::iodomain_grant_vector(d.sup, 300), "grant vector 300")?;
+        let (irq300, addr300) = (a.a1 as u64, a.a2 as u64);
+        let r = (|| {
+            let b = ok(sys::iodomain_grant_vector(d.sup, 2047), "grant vector 2047")?;
+            let (irq, addr) = (b.a1 as u64, b.a2 as u64);
+            let r = (|| {
+                ensure_eq!(
+                    addr300,
+                    IO_BASE + 300 * 4096,
+                    "vector 300 is page 300 of the window"
+                );
+                ensure_eq!(
+                    addr,
+                    IO_BASE + 2047 * 4096,
+                    "vector 2047 is page 2047 of the window"
+                );
+                ensure_eq!(
+                    st(sys::iodomain_grant_vector(d.sup, 2048)),
+                    Some(S::InvalidArgs),
+                    "a device has 2048 vectors"
+                );
+                ensure_eq!(
+                    st(sys::iodomain_grant_vector(d.sup, 2047)),
+                    Some(S::BadState),
+                    "vector 2047 is granted and live"
+                );
+                msi_send(f, d, addr, 1)?;
+                ensure_eq!(
+                    st(sys::object_wait(
+                        irq,
+                        sig::INTERRUPT,
+                        sys::clock_get() + 2000
+                    )),
+                    Some(S::Ok),
+                    "a message to vector 2047's address fires vector 2047's object"
+                );
+                ensure_eq!(
+                    st(sys::object_wait(
+                        irq300,
+                        sig::INTERRUPT,
+                        sys::clock_get() + 50
+                    )),
+                    Some(S::TimedOut),
+                    "and not vector 300's"
+                );
+                ok(sys::interrupt_ack(irq), "acknowledge")?;
+                msi_settle();
+                ensure_eq!(iommu_faults(), faults, "no IOMMU fault");
+                Ok(())
+            })();
+            sys::handle_close(irq);
+            r
+        })();
+        sys::handle_close(irq300);
+        r
+    });
+    r.and(vectors_at_baseline(live, ids))
+}
+
+/// IOL5 (OD410 (4)): a destruction clears the enable bits of a domain's granted vectors 64 at a time, a preemption point between two (`sliced(vectors, 64)`,
+/// SYSCALLS.md's Work column). The preemption points of an `iodomain_destroy` of a domain with `n` granted vectors, less those of one with none (the release of its
+/// mappings has its own), are at least `n / 64 - 1`. `n` is 512 or, on a machine whose interrupt files hold fewer free identities, what they hold less a few.
+fn iodomain_destroy_takes_windows_in_slices() -> Outcome {
+    let _ = device_worker_idle(2000);
+    let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+    let n = 512.min(ids.saturating_sub(8));
+    ensure!(
+        n >= 192,
+        "{ids} free interrupt identities: too few to grant the vectors a slicing test needs"
+    );
+    // (a domain with no vector: what the rest of a destruction costs in preemption points)
+    let mut none = 0;
+    with_domain(|_, _, d, _| {
+        ensure_eq!(st(sys::iodomain_destroy(d.sup)), Some(S::Ok), "destroy");
+        none = windows_of_last_call();
+        Ok(())
+    })?;
+    let r = with_domain(|_, _, d, _| {
+        let mut irqs = Vec::new();
+        let r = (|| {
+            for k in 0..n {
+                irqs.push(ok(sys::iodomain_grant_vector(d.sup, k), "grant a vector")?.a1 as u64);
+            }
+            ensure_eq!(st(sys::iodomain_destroy(d.sup)), Some(S::Ok), "destroy");
+            let got = windows_of_last_call();
+            println!(
+                "iol5: iodomain_destroy of {n} vectors: {got} preemption points, {none} with none"
+            );
+            at_least_between_slices("iodomain_destroy", got.saturating_sub(none), n, 64)
+        })();
+        for i in irqs {
+            sys::handle_close(i);
+        }
+        r
+    });
+    r?;
+    // (the same for the last handle's close, `handle_close`: sliced(vectors, 64) as well)
+    let mut close_none = 0;
+    with_test_function(|res, _, _| {
+        let sup = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        sys::handle_close(sup);
+        close_none = windows_of_last_call();
+        Ok(())
+    })?;
+    let r = with_test_function(|res, _, _| {
+        let sup = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        let mut irqs = Vec::new();
+        let r = (|| {
+            for k in 0..n {
+                irqs.push(ok(sys::iodomain_grant_vector(sup, k), "grant a vector")?.a1 as u64);
+            }
+            Ok(())
+        })();
+        sys::handle_close(sup);
+        let got = windows_of_last_call();
+        for i in irqs {
+            sys::handle_close(i);
+        }
+        r?;
+        println!(
+            "iol5: handle_close of {n} vectors: {got} preemption points, {close_none} with none"
+        );
+        at_least_between_slices("handle_close", got.saturating_sub(close_none), n, 64)
+    });
+    r.and(vectors_at_baseline(live, ids))
+}
+
 // ---- ODV2: the interrupt path takes no global lock ---------------------------------------------------------------------------
 
 /// The census path of a device interrupt (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 1).
@@ -45315,9 +45459,9 @@ fn vector_calls_check_handles_rights_and_arguments() -> Outcome {
                 "grant: an interrupt"
             );
             ensure_eq!(
-                st(sys::iodomain_grant_vector(d.sup, 256)),
+                st(sys::iodomain_grant_vector(d.sup, 2048)),
                 Some(S::InvalidArgs),
-                "grant: index 256"
+                "grant: index 2048 (a device has 2048 vectors, IOL5)"
             );
             ensure_eq!(
                 st(sys::interrupt_deliver_here(BAD)),
@@ -58211,6 +58355,14 @@ pub fn app_main() -> i32 {
         (
             "msi_granted_vector_is_delivered",
             msi_granted_vector_is_delivered,
+        ),
+        (
+            "iodomain_grants_vectors_to_2047",
+            iodomain_grants_vectors_to_2047,
+        ),
+        (
+            "iodomain_destroy_takes_windows_in_slices",
+            iodomain_destroy_takes_windows_in_slices,
         ),
         (
             "interrupt_path_takes_no_global_lock",
