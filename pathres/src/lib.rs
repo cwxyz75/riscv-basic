@@ -19,6 +19,11 @@ use alloc::vec::Vec;
 /// Links followed in one resolution before giving up (`ELOOP`).
 pub const MAX_LINKS: usize = 40;
 
+/// Linux's `PATH_MAX`, NUL counted: a path of this many bytes or more is `ENAMETOOLONG` (IOL1). Equal to `proto::file::PATH_MAX` (a `libc`
+/// host test holds the two together; this crate has no dependencies). Only the path given is bounded here, as Linux does; an expansion by
+/// links is bounded by the wire (one request, 32 KiB).
+pub const PATH_MAX: usize = 4096;
+
 pub type Comps = Vec<Vec<u8>>;
 
 /// Split `path` into components, dropping empty ones and `.`; `..` is kept (it is [`clamp`]'s business).
@@ -173,6 +178,8 @@ pub enum Fail {
     NoMount,
     /// More than [`MAX_LINKS`] links.
     Loop,
+    /// The path given is [`PATH_MAX`] bytes or more.
+    TooLong,
 }
 
 /// Resolve and open `path`, following links. `open` is called with a handle and a relative path and either succeeds or says
@@ -185,6 +192,9 @@ pub fn open_following<T>(
     // POSIX: the empty path names nothing (`open("")` is ENOENT, not the cwd)
     if path.is_empty() {
         return Err(Fail::NoMount);
+    }
+    if path.len() >= PATH_MAX {
+        return Err(Fail::TooLong);
     }
     let mut place = table.place(path).ok_or(Fail::NoMount)?;
     for _ in 0..=MAX_LINKS {

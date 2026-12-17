@@ -406,6 +406,19 @@ pub struct Layout {
 /// The largest queue size the specification allows.
 pub const MAX_QUEUE: u16 = 32768;
 
+/// The size a driver gives a queue (IOL4): the largest power of two no larger than both `wanted` (what the driver would like) and
+/// `device_max` (what the device offers, `queue_max`), or `None` when that is below `least` (what one request needs, at least 1). A
+/// device whose legal queue is smaller than the driver's wish is driven with the smaller one, not refused.
+pub fn queue_size(wanted: u16, device_max: u16, least: u16) -> Option<u16> {
+    let m = wanted.min(device_max);
+    if m == 0 {
+        return None;
+    }
+    // the highest set bit of `m`: at most `MAX_QUEUE`
+    let p = 0x8000u16.checked_shr(m.leading_zeros()).unwrap_or(0);
+    (p >= least.max(1) && p != 0).then_some(p)
+}
+
 fn align(v: u64, a: u64) -> u64 {
     v.div_ceil(a).saturating_mul(a)
 }

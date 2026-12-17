@@ -325,6 +325,15 @@ sem_unlink/4-1: exit 0
 Test passed
 sem_unlink/4-2: exit 0
 [??:??:??]
+PATH_MAX: 4096
+[??:??:??]
+Creation of the semaphore failed with error 36: File name too long
+[??:??:??]
+NAME_MAX: 255
+[??:??:??]
+Creation of the semaphore failed with error 36: File name too long
+sem_unlink/5-1: exit 0
+[??:??:??]
 Test passed
 sem_unlink/6-1: exit 0
 [??:??:??]
@@ -333,4 +342,4 @@ sem_unlink/7-1: exit 0
 [??:??:??]
 Test passed
 sem_unlink/9-1: exit 0
-pts: 76 of 76 passed
+pts: 77 of 77 passed

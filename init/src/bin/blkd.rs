@@ -4,7 +4,7 @@
 //! Authority, all of it handed over in the startup message by its supervisor (`devmgr`, which claimed the function for this driver's
 //! job): a VMO over the BAR that holds the virtio structures (`BlkMmio`), a duplicate of the device's domain handle with IO_MAP and
 //! IO_UNMAP only (`DeviceDomain`), its queue memory and its data buffer (`BlkQueueDma`, `BlkDma`: DMA VMOs with the `DMA` right,
-//! charged to its job), the interrupt of the configuration change and of the request queue (`DeviceIrqConfig`, `DeviceIrqQueue0`:
+//! charged to its job), the interrupt of the configuration change and of the request queue (`DeviceIrqConfig`, `DeviceIrqQueue(0)`:
 //! wait and acknowledge, nothing else), and the channel it serves (`ServiceBlk`). Its second argument is the claim
 //! (`proto::devmgr::encode_claim_arg`): where the virtio structures are inside the BAR and what each interrupt is for. No address
 //! travels: the driver maps its two buffers into the domain itself and programs the device with the I/O addresses `iodomain_map`
@@ -58,7 +58,10 @@ const DATA: u64 = 4096;
 /// The data buffer must hold the header page and the largest request.
 const DMA_PAGES_MIN: u64 = 1 + (blk::MAX_IO_SECTORS as u64 * blk::SECTOR as u64).div_ceil(4096);
 
+/// The queue size we would like; the device's own is taken when it is smaller (IOL4).
 const QUEUE_SIZE: u16 = 8;
+/// The least queue that serves one request (it takes three descriptors: 4 is the smallest power of two above three).
+const QUEUE_LEAST: u16 = 4;
 const PAGE: u64 = 4096;
 
 /// VIRTIO_BLK_F_RO and VIRTIO_BLK_F_FLUSH (VIRTIO 1.x 5.2.3).
@@ -618,11 +621,10 @@ fn bring_up(
     }
     let features = t.negotiate(F_RO | F_FLUSH).map_err(|_| 21)?;
     t.set_config_vector(config_entry).map_err(|_| 22)?;
-    let q = virtio::SplitQueue::new(QUEUE_SIZE, rings_io, PAGE).map_err(|_| 23)?;
-    if t.queue_max(0) < QUEUE_SIZE {
-        return Err(23);
-    }
-    t.setup_queue(0, QUEUE_SIZE, q.addresses(), queue_entry)
+    // the device's size when it is smaller than ours (IOL4); one request takes three descriptors, so four is the least
+    let size = virtio::queue_size(QUEUE_SIZE, t.queue_max(0), QUEUE_LEAST).ok_or(23)?;
+    let q = virtio::SplitQueue::new(size, rings_io, PAGE).map_err(|_| 23)?;
+    t.setup_queue(0, size, q.addresses(), queue_entry)
         .map_err(|_| 23)?;
     t.driver_ok();
     let sectors = capacity(&t);
@@ -669,7 +671,7 @@ pub fn app_main() -> i32 {
         h(Role::BlkQueueDma),
         h(Role::BlkDma),
         h(Role::DeviceIrqConfig),
-        h(Role::DeviceIrqQueue0),
+        h(Role::DeviceIrqQueue(0)),
         h(Role::ServiceBlk),
     )
     else {

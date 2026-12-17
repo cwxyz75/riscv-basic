@@ -29616,20 +29616,22 @@ fn memfsd_paths_cannot_escape_a_directory_handle() -> Outcome {
         b"home/../etc",
         b"./home",
         b"home/",
-        &[b'x'; 256][..],
         b"a\0b",
     ] {
         let c = code(root.open(bad, 0, prt::READ));
-        ensure!(
-            c == Some(pst::BAD_REQUEST) || c == Some(pst::NAME_TOO_LONG),
-            "{bad:?} gave {c:?}"
-        );
+        ensure_eq!(c, Some(pst::BAD_REQUEST), "{bad:?}");
     }
-    let deep = vec!["a"; 33].join("/");
+    // IOL1: a component over 255 bytes is NAME_TOO_LONG; a path has no count of components (this one is walked and not found)
+    ensure_eq!(
+        code(root.open(&[b'x'; 256], 0, prt::READ)),
+        Some(pst::NAME_TOO_LONG),
+        "a 256-byte name"
+    );
+    let deep = vec!["a"; 2000].join("/");
     ensure_eq!(
         code(root.open(deep.as_bytes(), 0, prt::READ)),
-        Some(pst::BAD_REQUEST),
-        "too deep"
+        Some(pst::NOT_FOUND),
+        "2000 components are not refused for their number"
     );
     // from a directory handle nothing outside it can be named
     let mut home = root

@@ -40,8 +40,6 @@ use rt::blk::BlkDevice;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
-/// Most devices looked at (the device manager lists them in slot order).
-const MAX_DEVICES: u16 = 16;
 /// A volume server is restarted this many times, then left down.
 const MAX_RESTARTS: u32 = 5;
 
@@ -380,22 +378,24 @@ pub fn app_main() -> i32 {
     let mut clock_view = reg.view(&[&b"clock"[..]], proto::file::rights::READ).ok();
     // ---- discovery
     let mut txid = 0u32;
-    let mut found: Vec<Found> = Vec::new();
     let mut chans: Vec<u64> = Vec::new();
-    for index in 0..MAX_DEVICES {
-        match discover(dm, &mut txid, index) {
-            Discovered::Volume(sb, ch) => {
-                found.push(Found {
-                    device: index,
-                    uuid: sb.uuid,
-                    label: String::from(sb.label_str()),
-                });
-                chans.push(ch);
-            }
-            Discovered::Ignored => {}
-            Discovered::End | Discovered::Lost => break,
+    // every device the device manager lists, until it says there are no more (no count of our own, IOL4)
+    let found: Vec<Found> = mounts::discover_all(|index| match discover(dm, &mut txid, index) {
+        Discovered::Volume(sb, ch) => {
+            chans.push(ch);
+            mounts::Probe::Volume(Found {
+                device: index,
+                uuid: sb.uuid,
+                label: String::from(sb.label_str()),
+            })
         }
-    }
+        Discovered::Ignored => mounts::Probe::Ignored,
+        Discovered::End => mounts::Probe::End,
+        Discovered::Lost => mounts::Probe::Lost,
+    })
+    .into_iter()
+    .map(|(_, f)| f)
+    .collect();
     // ---- naming and serving
     let mut volumes: Vec<Volume> = Vec::new();
     for ((f, d), ch) in mounts::plan(&table, &found).into_iter().zip(chans) {

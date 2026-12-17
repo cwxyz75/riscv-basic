@@ -282,3 +282,39 @@ fn the_empty_path_names_nothing() {
     let (m, t) = (model(), root_table());
     assert_eq!(run(&m, &t, "").unwrap_err(), Fail::NoMount);
 }
+
+/// IOL1: Linux's `PATH_MAX`, NUL counted: 4095 bytes are placed, 4096 are `Fail::TooLong` (the path given only; an expansion by links is the wire's business).
+#[test]
+fn a_path_of_path_max_bytes_is_too_long() {
+    let t = Table {
+        mounts: vec![(c("/"), 1)],
+        cwd: None,
+        cwd_handle: None,
+    };
+    let path = |n: usize| {
+        let mut p = String::from("/");
+        while p.len() < n {
+            p.push(if p.len() % 2 == 1 { 'a' } else { '/' });
+        }
+        p.truncate(n);
+        if p.ends_with('/') {
+            p.pop();
+            p.push('a');
+        }
+        p
+    };
+    let ok = path(PATH_MAX - 1);
+    assert_eq!(ok.len(), PATH_MAX - 1);
+    let seen = std::cell::Cell::new(0usize);
+    let r = open_following(&t, ok.as_bytes(), |_, rel| -> Result<(), Stop> {
+        seen.set(rel.len());
+        Ok(())
+    });
+    assert!(r.is_ok() && seen.get() > 4000, "4095 bytes are placed");
+    let long = path(PATH_MAX);
+    assert_eq!(long.len(), PATH_MAX);
+    let r = open_following(&t, long.as_bytes(), |_, _| -> Result<(), Stop> {
+        panic!("a path of PATH_MAX bytes must not be sent")
+    });
+    assert_eq!(r.unwrap_err(), Fail::TooLong);
+}

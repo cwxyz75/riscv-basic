@@ -7,7 +7,7 @@ typedef struct FILE FILE;
 extern FILE *stdin, *stdout, *stderr;
 #define EOF (-1)
 #define BUFSIZ 4096
-#define FILENAME_MAX 1024
+#define FILENAME_MAX 4096
 #define FOPEN_MAX 16
 #define L_tmpnam 64
 #define TMP_MAX 1000000

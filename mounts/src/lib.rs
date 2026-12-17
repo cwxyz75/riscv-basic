@@ -153,6 +153,39 @@ pub fn parse(text: &[u8]) -> Result<Vec<Entry>, ParseError> {
     Ok(out)
 }
 
+/// What probing one device gave `volmgr` (see [`discover_all`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// A volume was recognised on the device.
+    Volume(Found),
+    /// The device is there but is not served (not a volume, or refused).
+    Ignored,
+    /// There is no such device: the list has ended.
+    End,
+    /// The device manager did not answer: nothing more can be asked.
+    Lost,
+}
+
+/// The discovery loop of `volmgr` (IOL4): ask `probe(index)` for index 0, 1, 2, ... until it says [`Probe::End`] or [`Probe::Lost`], or
+/// the next index would not fit the wire's `u16` (bus 0 never gets there). There is no count of devices of our own. The volumes found are
+/// returned with their device numbers, in order.
+pub fn discover_all(mut probe: impl FnMut(u16) -> Probe) -> Vec<(u16, Found)> {
+    let mut out = Vec::new();
+    let mut index: u16 = 0;
+    loop {
+        match probe(index) {
+            Probe::Volume(f) => out.push((index, f)),
+            Probe::Ignored => {}
+            Probe::End | Probe::Lost => break,
+        }
+        index = match index.checked_add(1) {
+            Some(i) => i,
+            None => break,
+        };
+    }
+    out
+}
+
 /// A volume `volmgr` recognised on some device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {

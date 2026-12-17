@@ -79,6 +79,15 @@ int ttyname_r(int fd, char *buf, size_t n);
 int getpagesize(void);
 long gethostid(void);
 long sysconf(int name);
+long pathconf(const char *path, int name);
+long fpathconf(int fd, int name);
+#define _PC_LINK_MAX 0
+#define _PC_MAX_CANON 1
+#define _PC_MAX_INPUT 2
+#define _PC_NAME_MAX 3
+#define _PC_PATH_MAX 4
+#define _PC_PIPE_BUF 5
+#define _PC_SYMLINK_MAX 19
 #define _SC_ARG_MAX 0
 #define _SC_CLK_TCK 2
 #define _SC_NGROUPS_MAX 3

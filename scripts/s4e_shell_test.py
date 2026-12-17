@@ -957,6 +957,11 @@ def main():
     fl = [l.encode() for l in posix_tests.files_c_expected()]
     for where in ("/mnt/store", "/tmp"):
         step(f"ctest files {where}\n".encode(), [f"$ ctest files {where}".encode()] + fl, f"two processes and one file in {where}: writes seen at once, appends whole, truncation, mtime, open modes")
+    # paths are Linux's (IOL1, OD410): 100 nested directories of 39-byte names, a 4095-byte link target, an expansion of 6000 bytes, ENAMETOOLONG, pathconf;
+    # in memfsd's /tmp and on the disk volume (doofs); a Linux host's transcript (`paths.expected`)
+    pa = [l.encode() for l in posix_tests.wait_c_expected("paths", "paths")]
+    for where in ("/tmp", "/mnt/store"):
+        step(f"ctest paths {where}\n".encode(), [f"$ ctest paths {where}".encode()] + pa, f"paths in {where}: PATH_MAX 4096, no count of components, links of 4095 bytes, ENAMETOOLONG, pathconf")
     # who has a read-write lock next (LSC3): writers are preferred unless the attribute says readers; a Linux host's transcript (`rwlock.expected`)
     rw = [l.encode() for l in posix_tests.rwlock_c_expected()]
     step(b"ctest rwlock\n", [b"$ ctest rwlock"] + rw, "read-write locks: writer preference, reader preference, the wakes of an unlock and of a writer that gives up")

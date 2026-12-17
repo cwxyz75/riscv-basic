@@ -5,7 +5,6 @@
 # test        why
 sem_open/3-1 deferred: libc lacks setpwent/getpwent/endpwent (the test does not compile)
 sem_unlink/3-1 deferred: libc lacks setpwent/getpwent/endpwent (the test does not compile)
-sem_unlink/5-1 deferred: libc lacks pathconf and _PC_PATH_MAX/_PC_NAME_MAX (the test does not compile)
 sem_init/7-1 needs a limit the OS refuses by design: it tests the SEM_NSEMS_MAX-th sem_init, and sysconf(_SC_SEM_NSEMS_MAX) is -1 here (no limit: semaphores are caller memory), so the test ends UNTESTED; its output carries its own source path besides, which differs per build tree
 sem_unlink/2-2 deferred: the transcript is not comparable with a host's: a child execs /bin/ls and prints a listing of the working directory, which differs per host and interleaves with the case's output (the case itself passes on the OS); the group runner needs a way to hold a case's children's output apart
 pthread_cond_broadcast/1-1 deferred: libc has no pthread_cancel (cancellation is not supported) (the test does not compile)
