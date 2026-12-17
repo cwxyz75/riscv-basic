@@ -643,3 +643,19 @@ Line numbers are those of this file as it stood on 2026-11-25.
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
 
 1. **Section 1 (line ~20), "messages up to 64 KiB and 64 handles; 128 queued messages and a byte cap per endpoint"**: messages carry up to 64 KiB and 253 handles. Each endpoint's queue is a byte capacity its reader sets (`channel_set_capacity`, default 212,992 bytes), counting each message's bytes, handles and overhead. There is no message count.
+
+## Amendment 2026-12-17: clients do not retry to reach a service, and a refusal for room is answered at once (OD420) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose the Fuchsia-style open ("we go the Fuschia way here ... a "blessed" list of system services can be baked into rt so that it knows what to wait forever for"), and answered "Amend all five" to the request to amend SD-SPEC, NET-SPEC, NET-DESIGN, FS-SPEC and S9-SPEC for it. An agent may not amend a spec without such approval.
+
+For the second change the owner answered "Yes, amend it" to amending the backpressure line under the same decision.
+
+1. **"A dead service leaves a stale entry and clients see `UNAVAILABLE` and retry (OD78)"** (section 2) and the client library's "reconnect on `UNAVAILABLE`" (section 7) now read under SD-SPEC's amendment of 2026-12-17:
+   - an open of a system service waits in the registry until the service publishes;
+   - clients do not retry;
+   - in the failure table's `netd dies` row, "`UNAVAILABLE` from the registry until it returns" becomes "opens made meanwhile are held in the registry until it returns".
+2. **The backpressure rule** (section 2) "hold the reply, poll on a timer, cut off after a timeout" becomes:
+   - hold the reply while the peer's queue is full and send it when the peer is WRITABLE;
+   - cut off after the hold timeout, as now;
+   - a reply the kernel refuses for want of quota or memory is not held. The server answers the request at once with that status in a header-only reply, and the connection stays usable. If even that is refused, the connection is closed.
+   - No timer stands in for an event.

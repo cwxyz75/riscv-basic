@@ -874,3 +874,16 @@ stub that returns NOT_SUPPORTED" reads "there is no `vmo_phys_addr`", and **item
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-17: "You may edit NET-SPEC for these specific amendments", for the two added `SendFailed` details); an agent may not amend a spec without it.**
 
 1. **Section 7.2 (line ~464), "`SendFailed` (detail = status `NoRoute`/`TooBig`/`NotConfigured`)"**: the detail is also `NoBuffers` (the neighbour table holds only entries that are still resolving, so a send to a new neighbour is refused and its packet is dropped) or `NoMemory` (the heap has no room to queue the packet; status 17, the same `NO_MEMORY` the stack answers a client with). Before this amendment a send refused for either reason was dropped without a notice.
+
+## Amendment 2026-12-17 (second): `rt::net` does not retry to reach the stack, and a call's deadline may be "none" (OD420) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose the Fuchsia-style open ("we go the Fuschia way here ... a "blessed" list of system services can be baked into rt so that it knows what to wait forever for"), and answered "Amend all five" to the request to amend SD-SPEC, NET-SPEC, NET-DESIGN, FS-SPEC and S9-SPEC for it. An agent may not amend a spec without such approval.
+
+The owner on deadlines, the same day: "network communications are not reliable; timeouts are a fact of life. We are specifically trying to avoid retries just to connect to the network service, but timeouts on network calls need to be allowed", and "These shouldn't require any special handling behind the scenes in rt (or libc) because the general form of syscalls (like POSIX) will already be build around the possibility of timeouts".
+
+Section 7.5 changes in two places:
+1. **"It reconnects on `UNAVAILABLE` with a bounded retry (first retry after 100 ms, doubling to 1 s, giving up at 10 s)" is replaced.** `Net::connect` opens its name with the registry's wait (SD-SPEC, amendment of 2026-12-17) and returns at once. If the stack is not there yet, the first call waits for it, under that call's deadline. A stack that dies peer-closes its clients' channels, and a client that wants to go on connects again the same way. There is no back-off loop.
+2. **"A mandatory deadline (no forever form; the default helper uses 5 s)" is replaced.**
+   - Every call still takes a deadline, and the network's timeouts are real outcomes that callers handle.
+   - The deadline may be "none" (`u64::MAX`). Then the call waits for the stack's answer, which carries the network's own timeouts (a TCP connect's, a retransmission's).
+   - There is no default deadline that `rt` or libc supply on the program's behalf.

@@ -299,3 +299,12 @@ anyway; the exact `INDEX` right name and where it is granted; whether step 0 sho
 4. **Section 9.1, Symlinks (line ~203), "A symlink node holds a target of 1 to 1024 bytes"**: a symlink node holds a target of 1 to 4095 bytes (Linux's `PATH_MAX` less its NUL); the other rules of the target are unchanged.
 5. **Section 12 (line ~265), "Name 255 bytes, attribute name 255, inline attribute 1 KiB, ... query result 1000 entries per reply"**: name 255 bytes, attribute name 255, attribute value 4 KiB, index value 255 bytes, symlink target 4095 bytes, query result 1000 entries per reply (a page: the `after` cursor continues it). A volume's nodes, metadata and indexes are bounded by its space and the metadata quota, not by counts, and a directory tree has no fixed depth (a parent chain longer than the volume's node count is a cycle on a damaged volume).
 6. **Section 13 (line ~270), "cache charged to `fsd` not clients"**, and the amendment of 2026-12-01 (`fsd`'s cache is one pager VMO per file): the page cache has no ceiling of its own: it is bounded by `fsd`'s job, by `memd`'s trims and by the kernel's reclaim of clean pager pages; a supply the job refuses first drops the cache's oldest clean pages. There is no count of files with a VMO. The block cache's ceiling is derived from the machine's RAM (1/128 of it, at least 512 blocks) and `memd`'s trims shrink it.
+
+## Amendment 2026-12-17: while `fsd` is down, a configured volume's open waits in the registry (OD420) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose the Fuchsia-style open ("we go the Fuschia way here ... a "blessed" list of system services can be baked into rt so that it knows what to wait forever for"), and answered "Amend all five" to the request to amend SD-SPEC, NET-SPEC, NET-DESIGN, FS-SPEC and S9-SPEC for it. An agent may not amend a spec without such approval.
+
+"While `fsd` is down, clients see `UNAVAILABLE` and retry (SD semantics)" in section 2, and `rt::fs` "reconnecting on `UNAVAILABLE`" in steps 5b and 11, now read under SD-SPEC's amendment of 2026-12-17.
+- An open of a volume named in `/etc/mounts` asks to wait, and is held in the registry until that volume's `fsd` publishes again.
+- `rt::fs` has no retry loop: `Fs::open_retry` goes.
+- The restart test of step 11 checks that a client's open made while `fsd` is down succeeds once it is back, with no client-side retry.
