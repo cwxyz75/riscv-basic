@@ -205,7 +205,7 @@ fn check_chain(
     mover: &dyn Fn(&mut W, &[VmoRef]),
     mover_name: &str,
     depth: usize,
-) {
+) -> Result<(), kcore::aspace::VmoError> {
     let (mut w, nodes) = chain();
     let bottom = *nodes.last().unwrap();
     let ns = nodes.clone();
@@ -213,7 +213,7 @@ fn check_chain(
     let got = sliced(&mut w, op, bottom, stop, &mut |w| mover(w, &ns));
     // (a call that ended before the slice the mover waits for was not moved under: nothing to compare)
     if matches!(got, Ok((_, _, false))) {
-        return;
+        return Ok(());
     }
     let (mut c, cn) = chain();
     mover(&mut c, &cn);
@@ -231,6 +231,7 @@ fn check_chain(
     );
     assert_eq!(w.vmos.audit_families(true), Ok(()), "{mover_name}");
     w.mm.db.audit().unwrap();
+    want
 }
 
 #[test]
@@ -239,7 +240,7 @@ fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_co
         for stop in STOPS {
             for d in depths(stop) {
                 for q in [0u64, 1, 2] {
-                    check_chain(
+                    let _ = check_chain(
                         op,
                         stop,
                         &move |w, nodes| w.write(nodes[N - d], q, 9),
@@ -258,7 +259,7 @@ fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_de
         for stop in STOPS {
             for d in depths(stop) {
                 for q in [0u64, 1, 2] {
-                    check_chain(
+                    let _ = check_chain(
                         op,
                         stop,
                         &move |w, nodes| {
@@ -280,7 +281,7 @@ fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_sn
     for op in [Op::Write, Op::Commit, Op::Partial] {
         for stop in STOPS {
             for d in depths(stop) {
-                check_chain(
+                let _ = check_chain(
                     op,
                     stop,
                     &move |w, nodes| {
@@ -711,5 +712,25 @@ fn a_write_planned_in_slices_is_refused_by_a_fence_raised_meanwhile() {
             },
             "fence",
         );
+    }
+}
+
+/// A SNAPSHOT fence raised on the VMO at the bottom of a chain between two slices: a write and a commit are refused as the unsliced ones are (`Busy`), nothing changed
+/// (the fence check of the apply: `plan_make`, `commit_page`).
+#[test]
+fn a_write_or_commit_planned_in_slices_on_a_chain_is_refused_by_a_fence_raised_meanwhile() {
+    for op in [Op::Write, Op::Commit, Op::Partial] {
+        for stop in [1u64, 2] {
+            let r = check_chain(
+                op,
+                stop,
+                &|w, nodes| {
+                    w.vmos.snapshot_fence(nodes[N].id, nodes[N - 1].id);
+                },
+                "fence",
+                0,
+            );
+            assert_eq!(r, Err(kcore::aspace::VmoError::Busy), "{op:?} stop {stop}");
+        }
     }
 }

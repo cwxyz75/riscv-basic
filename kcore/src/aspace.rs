@@ -703,6 +703,9 @@ pub struct StepPlan {
 /// The plan of a step that needs none (`Vmos::range_needs_plan`).
 static NO_PLAN: StepPlan = StepPlan::EMPTY;
 
+/// What a grow-down batch is: the VMO (slot and uid), its first page and its pages.
+type GrowKey = (u64, u64, u64, u64);
+
 impl StepPlan {
     /// A plan that has not begun.
     pub const EMPTY: StepPlan = StepPlan {
@@ -9712,7 +9715,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     replaced: u64,
     /// The plan of a grow-down fault's batch commit, kept between the slices of the fault (VID4, OD419; empty, or one: the key of the batch it is for and the plan). The
     /// fault holds the address space throughout, so no other fault uses it; a plan for another batch is thrown away.
-    grow_plan: alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+    grow_plan: alloc::vec::Vec<(GrowKey, PlanAt)>,
     /// Most regions this space may hold: the job's quota as the caller last set it (`set_region_limit`), never above `MAX_REGIONS` (PL8).
     region_limit: u32,
     /// The id the VMOs' lists of mappings know this space by (T207 ML1): unique among spaces, never reused (a counter), so a walker that has gone
@@ -11975,6 +11978,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // a pager wait must (MM9, KERNEL-V1-SPEC 4.5), asks `fault_map` whether the region is still the one it looked up. **One hold of the family too**: the climb that finds the
         // page is not sliced here (`Resume::one_hold`); the faults of user threads are, `handle_fault_mapped_in`)
         let mut rs = Resume::one_hold();
+        self.grow_plan.clear();
         loop {
             if let Some(m) = self.handle_fault_sliced(mm, vmos, jobs, va, access, &mut rs)? {
                 return Ok(m);
@@ -12054,6 +12058,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         access: Access,
     ) -> Result<MappedPages, FaultError> {
         let mut rs = Resume::NEW;
+        // (a grow-down plan is kept between the rounds of one fault only)
+        self.grow_plan.clear();
         loop {
             let (vmo, key) = self
                 .family_at(va & !(PAGE_SIZE - 1))
@@ -12080,6 +12086,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         flush: &mut dyn FnMut(&crate::unmapbatch::UnmapBatch),
     ) -> Result<MappedPages, FaultError> {
         let mut rs = Resume::NEW;
+        // (a grow-down plan is kept between the rounds of one fault only)
+        self.grow_plan.clear();
         loop {
             let (vmo, key) = self
                 .family_at(va & !(PAGE_SIZE - 1))
@@ -12163,7 +12171,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         plan: &FaultPlan,
         fetch_page: u64,
         rs: &mut Resume,
-        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+        grow: &mut alloc::vec::Vec<(GrowKey, PlanAt)>,
     ) -> Result<Pg, FaultError> {
         let fetch_vmo = plan.vmo.id;
         let flags = (plan.write, true, false);
@@ -12174,8 +12182,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
         match vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, rs) {
             // (KLIM4, OD407 (4)) a page of a grow-down mapping that was never committed: the batch that holds it is committed here, in this section (the family's
             // lock, the ledger and the frames, as `vmo_commit` takes them), and the page found again; a refusal is final
+            // (the climb that found the page uncommitted was this section's budget: the plan of the batch begins in the next)
             Err(FaultError::Uncommitted) if plan.grows => {
-                Self::grow_slice(mm, vmos, jobs, plan, fetch_page, rs, grow)
+                Self::grow_plan_for(grow, Self::grow_key(plan), rs.holds())?;
+                // (a fault that holds the family's lock throughout has no section to end)
+                if rs.holds() {
+                    Self::grow_slice(mm, vmos, jobs, plan, fetch_page, rs, grow)
+                } else {
+                    Ok(Pg::More)
+                }
             }
             other => other,
         }
@@ -12219,25 +12234,32 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
-        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+        grow: &mut alloc::vec::Vec<(GrowKey, PlanAt)>,
+        hold: bool,
     ) -> Result<bool, FaultError> {
-        let g = abi::user::STACK_GROW_PAGES;
-        let (lo, hi) = (plan.vmo_page, plan.vmo_page + plan.pages);
-        let aligned = (plan.vmo_page + plan.page) / g * g;
-        let first = aligned.max(lo);
-        let end = (aligned + g).min(hi);
-        let key = (plan.vmo.id, first, end - first);
-        Self::grow_plan_for(grow, key)?;
+        let key = Self::grow_key(plan);
+        Self::grow_plan_for(grow, key, hold)?;
         let Some((_, at)) = grow.first_mut() else {
             return Err(FaultError::StackNoMemory);
         };
         let mark = jobs.growth_begin();
-        let r = vmos.commit_step(mm, jobs, key.0, (key.1, key.2), true, at);
+        let r = vmos.commit_step(mm, jobs, key.0, (key.2, key.3), true, at);
         jobs.growth_end(mark);
         if r != Ok(false) {
             grow.clear();
         }
         r.map_err(Self::grow_error)
+    }
+
+    /// The batch a grow-down fault commits: the `STACK_GROW_PAGES` pages that hold the faulting page, aligned down, clipped to the region.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the plan's page is below the region's pages, and the region lies inside its VMO
+    fn grow_key(plan: &FaultPlan) -> GrowKey {
+        let g = abi::user::STACK_GROW_PAGES;
+        let (lo, hi) = (plan.vmo_page, plan.vmo_page + plan.pages);
+        let aligned = (plan.vmo_page + plan.page) / g * g;
+        let first = aligned.max(lo);
+        let end = (aligned + g).min(hi);
+        (plan.vmo.id, plan.vmo.uid, first, end - first)
     }
 
     /// What a refused grow-down batch is to the fault: final at once (CONCURRENCY rule 4); a walk that holds the VMO off is the fault's own wait for it.
@@ -12252,14 +12274,22 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// The plan kept for the batch `key` (made, empty, when there is none, or one for another batch: that is no use). A frame of its own (KT13).
     #[inline(never)]
     fn grow_plan_for(
-        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
-        key: (u64, u64, u64),
+        grow: &mut alloc::vec::Vec<(GrowKey, PlanAt)>,
+        key: GrowKey,
+        hold: bool,
     ) -> Result<(), FaultError> {
         if grow.first().is_none_or(|(k, _)| *k != key) {
             grow.clear();
             grow.try_reserve_exact(1)
                 .map_err(|_| FaultError::StackNoMemory)?;
-            grow.push((key, PlanAt::NEW));
+            grow.push((
+                key,
+                if hold {
+                    PlanAt::one_hold()
+                } else {
+                    PlanAt::NEW
+                },
+            ));
         }
         Ok(())
     }
@@ -12274,9 +12304,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         plan: &FaultPlan,
         fetch_page: u64,
         rs: &mut Resume,
-        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+        grow: &mut alloc::vec::Vec<(GrowKey, PlanAt)>,
     ) -> Result<Pg, FaultError> {
-        if !Self::grow_stack(mm, vmos, jobs, plan, grow)? {
+        if !Self::grow_stack(mm, vmos, jobs, plan, grow, rs.holds())? {
             return Ok(Pg::More);
         }
         vmos.page_for(

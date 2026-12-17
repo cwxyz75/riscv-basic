@@ -371,7 +371,7 @@ fn an_idle_main_stacks_extra_page_tables_are_three_or_four_frames() {
 
 /// VID4 (OD419): the batch commit of a grow-down fault on a stack that is 300 links deep (forked 300 times) is planned a slice at a time: the fault returns `None` to
 /// its caller (who ends the family's section) between the slices, and ends as the one-hold fault does (the batch committed, 16 pages charged once).
-/// Mutation: `grow_stack` calling `commit_step` with `PlanAt::one_hold()` (the one-hold plan) makes the fault finish in the first call and the rounds count fail.
+/// Mutation: `grow_stack` calling `commit_step` with `PlanAt::one_hold()` (the one-hold plan) makes one round do the 16 climbs of the chain: the bound on a round's units fails.
 #[test]
 fn a_grow_down_batch_on_a_deep_stack_is_planned_a_slice_at_a_time() {
     use kcore::aspace::{ChildMode, Resume};
@@ -429,9 +429,9 @@ fn a_grow_down_batch_on_a_deep_stack_is_planned_a_slice_at_a_time() {
         }
     }
     assert!(rounds >= 3, "the plan of the batch took {rounds} rounds");
-    // (a round's section: the climb that found the page uncommitted, or a slice of the plan, each at most `WALK_BUDGET` units; the one-hold plan is 16 climbs of the chain)
+    // (a round's section: the climb that found the page uncommitted, or a slice of the plan, one budget a round (and the lookups of the apply's round); the one-hold plan is 16 climbs of the chain)
     assert!(
-        most <= 2 * kcore::mapwalk::WALK_BUDGET,
+        most <= kcore::mapwalk::WALK_BUDGET + 32,
         "a round did {most} units"
     );
     assert_eq!(w.usage() - before - charged, 16, "the batch charged once");
