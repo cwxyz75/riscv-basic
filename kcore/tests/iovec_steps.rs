@@ -31,6 +31,21 @@ impl Harts for H {
     }
 }
 
+/// A memory that holds nothing: the leaks of routes read no file.
+struct M;
+impl iommucore::PhysMem64 for M {
+    fn read(&self, _: u64) -> u64 {
+        0
+    }
+    fn write(&self, _: u64, _: u64) {}
+    fn fetch_or(&self, _: u64, _: u64) -> u64 {
+        0
+    }
+    fn fetch_and(&self, _: u64, _: u64) -> u64 {
+        0
+    }
+}
+
 /// The visits of both tables so far.
 fn visits() -> u64 {
     kcore::iovec::steps() + kcore::msiid::steps()
@@ -184,19 +199,6 @@ fn a_sliced_walk_survives_its_cursor_route_leaving_and_is_bounded() {
     }
     // (leaks, the same walk)
     let mut c = kcore::iovec::DomainCursor::default();
-    struct M;
-    impl iommucore::PhysMem64 for M {
-        fn read(&self, _: u64) -> u64 {
-            0
-        }
-        fn write(&self, _: u64, _: u64) {}
-        fn fetch_or(&self, _: u64, _: u64) -> u64 {
-            0
-        }
-        fn fetch_and(&self, _: u64, _: u64) -> u64 {
-            0
-        }
-    }
     let mut steps = 0;
     while vecs.domain_leaked_step(&M, e, &mut c) {
         steps += 1;
@@ -307,6 +309,37 @@ fn a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits() {
     ids.audit().unwrap();
 }
 
+/// The route a sliced walk of the ending stopped at leaks (a walk of the leaks, a hold, took it off the domain's list, its domain still named): the next hold of the
+/// ending starts again at the head, and ends the routes after it (a cursor on a leaked route would read its cleared link, and end the walk with them granting).
+fn a_sliced_walk_survives_its_cursor_route_leaking() {
+    let (mut ids, mut vecs) = table(8, 255);
+    let mut h = H { harts: 8 };
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let mine: Vec<_> = (0..200u16)
+        .map(|k| {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap()
+        })
+        .collect();
+    let mut c = kcore::iovec::DomainCursor::default();
+    assert!(vecs.domain_gone_step(&mut ids, &mut h, d, &mut c));
+    // (the list is last grant first: the 64 last are ended; the next hold of the leaks leaks the 64 before them, the cursor's route among them)
+    let mut l = kcore::iovec::DomainCursor::default();
+    assert!(vecs.domain_leaked_step(&M, d, &mut l));
+    assert_eq!(vecs.state(mine[135]), Some(RState::Leaked));
+    assert_eq!(vecs.state(mine[71]), Some(RState::Granting));
+    while vecs.domain_gone_step(&mut ids, &mut h, d, &mut c) {}
+    for (k, v) in mine.iter().enumerate().take(72) {
+        assert_eq!(
+            vecs.state(*v),
+            Some(RState::Dead),
+            "route {k}, after the cursor's leaked, ended"
+        );
+    }
+    vecs.audit().unwrap();
+    ids.audit().unwrap();
+}
+
 /// The settle of the moves a hart's evacuation owes (`next_to_settle`) pops the routes the evacuation named, and reads no table: on a table of 1,000 routes and on one
 /// of 100,000 (the same eight granted), the visits are the entries pushed, and an idle call visits none.
 fn the_settle_of_moves_visits_what_was_pushed_not_the_table() {
@@ -366,6 +399,7 @@ fn the_settle_of_moves_visits_what_was_pushed_not_the_table() {
 fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
     a_scan_of_the_table_is_counted();
     a_sliced_walk_survives_its_cursor_route_leaving_and_is_bounded();
+    a_sliced_walk_survives_its_cursor_route_leaking();
     a_domains_teardown_visits_its_own_routes_whatever_the_table();
     an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
     a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();
