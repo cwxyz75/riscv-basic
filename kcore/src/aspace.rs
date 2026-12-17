@@ -1982,14 +1982,6 @@ impl CopyLog {
                     .flat_map(|m| m.iter().map(|(&t, r)| (t, r))),
             )
     }
-
-    fn runs_mut(&mut self) -> impl Iterator<Item = &mut CopyRun> + '_ {
-        self.one
-            .iter_mut()
-            .filter(|o| !o.run.is_empty())
-            .map(|o| &mut o.run)
-            .chain(self.more.iter_mut().flat_map(|m| m.values_mut()))
-    }
 }
 
 /// How many walks over a VMO's mappings have ended (T335 slice C: `snapshot_unfence`, `protect_end`, `supply_end`): a thread that a walk held off
@@ -5954,23 +5946,6 @@ impl Vmos {
     /// The shared zero frame a read of a page nobody committed maps, if there is one (a model test tells such a translation from a stale one).
     pub fn zero_pfn(&self) -> Option<Pfn> {
         self.zero
-    }
-
-    /// **A model hook, never called by the kernel**: the entries naming node `from` name node `to` from now on. `cow_rmap_model`'s negative control
-    /// of a merge that would rename a node a pending entry names (a merge keeps the child's id: none does, OD285 (5)). Because nothing in the kernel calls it, it
-    /// scans the runs, and the log keeps no index from a node to the threads that name it (VID3: such an index would be paid on every copy-on-write fault for a
-    /// rewrite no merge makes).
-    #[doc(hidden)]
-    pub fn copy_log_retarget(&mut self, from: u64, to: u64) {
-        let uid = self.uid(to).unwrap_or(0);
-        for run in self.copy_log.runs_mut() {
-            for e in core::iter::once(&mut run.head).chain(run.rest.iter_mut()) {
-                if e.node == from {
-                    e.node = to;
-                    e.uid = uid;
-                }
-            }
-        }
     }
 
     /// Is a dirty notice owed to some pager (`take_notice`)?
@@ -11131,3 +11106,45 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
 /// The pages a `commit` took frames for, each with whether it was an explicit hole before (an undo restores that).
 type Committed = alloc::vec::Vec<(u64, bool)>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{Jobs, Limits};
+
+    /// The audit refuses a copy-log entry that names a hidden node (OD285 (5): a logged node is a writer's, never hidden): the entry is planted here, where the
+    /// log is reachable, since no call of the store can make one (`kcore/tests/subtree_cursor.rs` runs the calls that must never make one).
+    #[test]
+    fn the_audit_refuses_an_entry_that_names_a_hidden_node() {
+        let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        vmos.reserve_n(2).unwrap();
+        let src = vmos
+            .create_in(&mut jobs, 4, job, vmos.host_uids(1))
+            .unwrap();
+        let child = vmos
+            .child_prepare(
+                &mut jobs,
+                src.id,
+                0,
+                4,
+                job,
+                ChildMode::Snapshot,
+                vmos.host_uids(2),
+            )
+            .unwrap();
+        vmos.child_attach(&mut jobs, child.id, src.id, 0, 4, ChildMode::Snapshot);
+        let hidden = vmos
+            .parent_of(src.id)
+            .expect("a hidden node over the source");
+        assert!(vmos.is_hidden(hidden));
+        assert_eq!(vmos.audit_families(true), Ok(()));
+        let uid = vmos.uid(hidden).unwrap();
+        vmos.copy_log.reserve(7).unwrap();
+        vmos.copy_log.log(7, (hidden, uid), 0);
+        assert_eq!(
+            vmos.audit_families(true),
+            Err("a copy-log entry names a hidden node")
+        );
+    }
+}

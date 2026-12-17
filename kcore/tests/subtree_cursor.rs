@@ -336,8 +336,7 @@ fn a_walk_whose_cursor_node_dies_after_every_visit_ends_without_a_restart() {
 
 /// OD285 (5): a copy-log entry names a node a fault or a write was made in, and **a logged node is never hidden**: a SNAPSHOT puts a new hidden node above its
 /// source, the source keeps its id, and a merge folds the hidden node into its child, so the node an entry names is the same node, live and not hidden, through
-/// every SNAPSHOT and merge. Checked by `audit_families` (which looks at each entry), after each step. The control retargets the entry at a hidden node by the model
-/// hook, and the audit must say so.
+/// every SNAPSHOT and merge. Checked by `audit_families` (which looks at each entry) after each step; that the audit refuses such an entry is `aspace.rs`'s own unit test.
 #[test]
 fn a_logged_node_is_never_hidden_through_snapshots_and_merges() {
     use kcore::aspace::Access;
@@ -386,19 +385,4 @@ fn a_logged_node_is_never_hidden_through_snapshots_and_merges() {
         node,
         "the entry names its node still"
     );
-    // (the control: an entry at a hidden node is what the audit refuses)
-    let s3 = w.child(c, ChildMode::Snapshot);
-    let hidden = w
-        .vmos
-        .parent_of(c.id)
-        .expect("a hidden node above the source");
-    assert!(w.vmos.is_hidden(hidden));
-    w.vmos.copy_log_retarget(node, hidden);
-    assert_eq!(
-        w.vmos.audit_families(true),
-        Err("a copy-log entry names a hidden node")
-    );
-    w.vmos.copy_log_retarget(hidden, node);
-    w.vmos.release(&mut w.mm, &mut w.jobs, s3.id).unwrap();
-    check(&w, "restored");
 }
