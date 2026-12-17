@@ -3074,7 +3074,6 @@ fn child_prepare<M: PhysMem, X: Machine>(
         .map_err(|x| match x {
             VmoError::Gone => Status::BadHandle,
             VmoError::JobMismatch => Status::AccessDenied,
-            VmoError::TooDeep => Status::BadState,
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
@@ -3235,7 +3234,6 @@ fn child_attach_in<M: PhysMem>(
             | kcore::aspace::VmoError::Device
             | kcore::aspace::VmoError::Fixed
             | kcore::aspace::VmoError::NotResizable
-            | kcore::aspace::VmoError::TooDeep
             | kcore::aspace::VmoError::JobMismatch
             | kcore::aspace::VmoError::HasChildren
             | kcore::aspace::VmoError::NeedPager
@@ -3530,6 +3528,26 @@ struct CloneCall {
     snapshot: bool,
 }
 
+/// The pages at the start of `(from, pages)` of VMO `vmo` that nothing in its chain holds (`Vmos::uncommitted_prefix_step`), a slice at a time (VID4): a slice
+/// that spends its budget ends the section (`MemAccess::end`: `fam` goes on with a section of the family that is still open, so asking again is not enough) and the next
+/// opens by the VMO's `VmoRef`; a family that changed meanwhile makes the walk begin again, and after two such restarts it finishes in one hold. The gap is used in
+/// later sections of the clone (`clone_grown` makes the lower part's VMO in one of its own, `clone_part` opens the source again): the source's address space is held, and
+/// the clone checks what it maps against the VMO then.
+pub fn uncommitted_gap<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (from, pages): (u64, u64),
+) -> u64 {
+    let mut rs = kcore::aspace::Resume::NEW;
+    loop {
+        let f = mem.fam(vmo);
+        if let Some(gap) = f.vmos.uncommitted_prefix_step(vmo.id, from, pages, &mut rs) {
+            return gap;
+        }
+        mem.end();
+    }
+}
+
 /// `process_clone_region` after its checks: the page-table charge, the VMO to map (`clone_source`), the mapping (`clone_map`) and a SNAPSHOT
 /// child's attach (`clone_attach`). A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the page-table estimate is pages / 512 + 4
@@ -3551,11 +3569,13 @@ fn clone_do<M: PhysMem, X: Machine>(
     // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
     // grows by the fault as the parent's did, and costs nothing to make: a fork does not pay for 8 MiB of stack, only for the pages the parent has)
     if cl.snapshot && cl.region.grows {
-        let gap = {
-            let f = c.mem.fam(cl.region.vmo);
-            f.vmos
-                .uncommitted_prefix(cl.region.vmo.id, cl.region.vmo_page, cl.region.pages)
-        };
+        // (the walk up the region's chain is sliced, VID4: each slice is a section, and a slice that ends the walk's budget ends its section and opens the next by the
+        // VMO's `VmoRef`; a family that changed meanwhile makes it begin again, and after two such restarts it finishes in one hold)
+        let gap = uncommitted_gap(
+            &mut *c.mem,
+            cl.region.vmo,
+            (cl.region.vmo_page, cl.region.pages),
+        );
         if gap > 0 {
             return clone_grown(c, cl, gap, prebuilt);
         }
@@ -3998,7 +4018,6 @@ fn clone_source(
     ) {
         Ok(c) => Ok((c, 0, Some(c))),
         Err(x) => Err(match x {
-            VmoError::TooDeep => Status::BadState,
             VmoError::JobMismatch => Status::AccessDenied,
             VmoError::Gone => Status::BadHandle,
             VmoError::NotCopyable => Status::NotSupported,

@@ -988,6 +988,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         // (OMM4) 376: 1 while a drain of dying VMOs is pending (`DRAIN_PENDING`), 377 the units of the drain begun since boot (by the memory worker, a helper or an idle
         // hart's scrub), 378 the items the memory worker has run since boot
         376..=378 => Some(drain_stat(a[1])),
+        // (VID4, OD418 (3)) 395: the walks up a chain that finished in one hold of the family's lock after two restarts (a run that leans on them shows up here)
+        395 => Some(kcore::aspace::CHAIN_ONE_HOLDS.load(Ordering::Relaxed)),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)

@@ -9,7 +9,7 @@
 //! the limit). At the end everything is released and no frame, VMO or charge is left.
 mod common;
 use common::{FakeMem, Rng};
-use kcore::aspace::{Access, AddressSpace, ChildMode, VmoError, Vmos, MAX_FAMILY_DEPTH};
+use kcore::aspace::{Access, AddressSpace, ChildMode, VmoError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
@@ -53,15 +53,6 @@ impl Model {
                 _ => return 0,
             }
         }
-    }
-
-    fn depth(&self, mut n: usize) -> usize {
-        let mut d = 0;
-        while let Some((up, _)) = self.nodes[n].parent {
-            n = up;
-            d += 1;
-        }
-        d
     }
 
     /// Does the node still exist in the kernel: a member whose handle is open, or one with something that exists below it?
@@ -436,45 +427,12 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     let len = 1 + rng.below(pages - off);
                     let job = w.m.nodes[i].job;
                     let r = w.child(id, off, len, job, ChildMode::Snapshot);
-                    // the reference mirrors the structure: the same reuse rule, the same limit on the longest chain
+                    // the reference mirrors the structure: the same reuse rule (VID4: there is no limit on the longest chain)
                     let src = &w.m.nodes[i];
                     let reuse = src.parent.is_some_and(|(h, _)| w.m.nodes[h].id.is_none())
                         && src.own.iter().all(Option::is_none)
                         && off + len <= src.inherit;
-                    let deepest_below = {
-                        let mut d = 0;
-                        for k in 0..w.m.nodes.len() {
-                            if w.m.exists(k) {
-                                let mut x = k;
-                                let mut hops = 0;
-                                while x != i {
-                                    match w.m.nodes[x].parent {
-                                        Some((up, _)) => {
-                                            x = up;
-                                            hops += 1;
-                                        }
-                                        None => {
-                                            hops = usize::MAX;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if hops != usize::MAX {
-                                    d = d.max(hops);
-                                }
-                            }
-                        }
-                        d
-                    };
-                    let up = w.m.depth(i);
-                    let longest = if reuse {
-                        up
-                    } else {
-                        (up + 1 + deepest_below).max(up + 2)
-                    };
-                    if longest > MAX_FAMILY_DEPTH {
-                        assert_eq!(r, Err(VmoError::TooDeep), "{ctx}");
-                    } else {
+                    {
                         let child = r.unwrap();
                         let (hn, old_parent) = if reuse {
                             let (h, o) = w.m.nodes[i].parent.unwrap();
@@ -522,9 +480,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     let len = 1 + rng.below(pages - off);
                     let job = rng.below(2) as usize;
                     let r = w.child(id, off, len, job, ChildMode::Private);
-                    if w.m.depth(i) + 1 > MAX_FAMILY_DEPTH {
-                        assert_eq!(r, Err(VmoError::TooDeep), "{ctx}");
-                    } else {
+                    {
                         let child = r.unwrap();
                         w.add_member(Node {
                             own: vec![None; len as usize],
@@ -697,9 +653,6 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     // (charged its whole size). Its writes copy into it and never reach `r` or the member (COW1, COW2); the reference sees `x`
                     // as a PRIVATE child of the member
                     let i = pick(&mut rng);
-                    if w.m.depth(i) + 2 > MAX_FAMILY_DEPTH {
-                        continue;
-                    }
                     let id = w.m.nodes[i].id.unwrap();
                     let pages = w.m.nodes[i].own.len() as u64;
                     let off = rng.below(pages);
@@ -845,8 +798,10 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
     }
 }
 
+/// VID4: a chain of children has no depth limit (the climb that reads through it is sliced, `chain_slices.rs`), a SNAPSHOT of its root is not refused, and every read
+/// finds the root's byte.
 #[test]
-fn a_chain_of_children_is_at_most_64_deep_and_a_refusal_changes_nothing() {
+fn a_chain_of_children_has_no_depth_limit() {
     let mut mm = Mm {
         db: FrameDb::new(400, 100),
         mem: FakeMem::default(),
@@ -860,53 +815,43 @@ fn a_chain_of_children_is_at_most_64_deep_and_a_refusal_changes_nothing() {
         .unwrap();
     vmos.write(&mut mm, &mut jobs, cur.id, 0, &[7]).unwrap();
     let mut made = vec![cur];
-    let mut refused = false;
-    for _ in 0..(MAX_FAMILY_DEPTH + 4) {
+    for _ in 0..300 {
         vmos.reserve_n(2).unwrap();
-        let before = vmos.count();
-        match vmos.child_prepare(
-            &mut jobs,
-            cur.id,
-            0,
-            2,
-            job,
-            ChildMode::Private,
-            vmos.host_uids(2),
-        ) {
-            Ok(c) => {
-                vmos.child_attach(&mut jobs, c.id, cur.id, 0, 2, ChildMode::Private);
-                cur = c;
-                made.push(c);
-            }
-            Err(e) => {
-                assert_eq!(e, VmoError::TooDeep);
-                assert_eq!(vmos.count(), before, "a refusal makes no VMO");
-                refused = true;
-                break;
-            }
-        }
+        let c = vmos
+            .child_prepare(
+                &mut jobs,
+                cur.id,
+                0,
+                2,
+                job,
+                ChildMode::Private,
+                vmos.host_uids(2),
+            )
+            .unwrap();
+        vmos.child_attach(&mut jobs, c.id, cur.id, 0, 2, ChildMode::Private);
+        cur = c;
+        made.push(c);
     }
-    assert!(refused, "the 65th link is refused");
     let mut b = [0u8; 1];
     vmos.read(&mut mm, cur.id, 0, &mut b).unwrap();
     assert_eq!(b[0], 7);
-    // a SNAPSHOT of the root now would push every leaf one level down: refused, and the leaf still reads 7 (the limit covers descendants)
+    // a SNAPSHOT of the root pushes every leaf one level down: it is not refused, and the leaf still reads 7
     vmos.reserve_n(2).unwrap();
-    assert_eq!(
-        vmos.child_prepare(
+    let snap = vmos
+        .child_prepare(
             &mut jobs,
             made[0].id,
             0,
             2,
             job,
             ChildMode::Snapshot,
-            vmos.host_uids(2)
-        ),
-        Err(VmoError::TooDeep),
-        "the descendants count"
-    );
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, snap.id, made[0].id, 0, 2, ChildMode::Snapshot);
     vmos.read(&mut mm, cur.id, 0, &mut b).unwrap();
     assert_eq!(b[0], 7);
+    vmos.release(&mut mm, &mut jobs, snap.id).unwrap();
     for id in made.into_iter().rev() {
         vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     }

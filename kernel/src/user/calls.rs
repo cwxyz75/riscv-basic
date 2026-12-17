@@ -839,16 +839,18 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
 /// (K5). Returns the pages whose write was queued, `None` when no family is due. A frame of its own (KT13).
 #[inline(never)]
 fn swap_step(between: Between) -> Option<u64> {
-    let mut step = match pass_section(|c| ksys::swap::swap_pick(c)) {
+    // (the step stays where `pick` put it: a copy of it is a quarter of a KiB of this frame)
+    let mut picked = pass_section(|c| ksys::swap::swap_pick(c));
+    let step = match &mut picked {
         ksys::reclaim::Picked::Nothing => return None,
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
     loop {
-        match pass_section(|c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+        match pass_section(|c| ksys::reclaim::reclaim_age_next(c, step)) {
             WalkStep::Visit(v) => {
                 visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
-                    ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
+                    ksys::reclaim::reclaim_age_in(owners, mem, machine, step, v)
                 });
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held)
@@ -856,7 +858,7 @@ fn swap_step(between: Between) -> Option<u64> {
             WalkStep::Done => break,
         }
     }
-    let Some((first, end)) = pass_section(|c| ksys::swap::swap_settle(c, &step)) else {
+    let Some((first, end)) = pass_section(|c| ksys::swap::swap_settle(c, step)) else {
         return Some(0);
     };
     let vmo = step.pick.vmo;
@@ -1632,6 +1634,38 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
     Ok((Some(p), Some(c)))
 }
 
+/// The first section of `pager_supply`: everything checked and the source marked, in `call`. The walker (this thread) is set in the hold that marks the source
+/// (`Vmos::supply_hold`, OMM2; a thread its fence holds off lends to this one, OD284). A frame of its own (KT13).
+#[inline(never)]
+fn supply_begin(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+    call: &mut ksys::pager::SupplyCall,
+) -> Result<(), Status> {
+    call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        ksys::pager::pager_supply_begin(caller, &mut **mem, a, call)
+    })
+}
+
+/// The last section of `pager_supply`, and what follows it: the frames moved, then the waits for them end and the source's mark is down. A frame of its own (KT13).
+#[inline(never)]
+fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
+    let (ending, r) = mem_section(false, |m| {
+        ksys::pager::pager_supply_finish(&mut *m.mem, call)
+    });
+    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
+        ksys::pager::end_waits(&mut env, &ending);
+    }
+    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
+    super::fence::ended(&[call.source()]);
+    r
+}
+
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
 ///
 /// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
@@ -1640,28 +1674,11 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let mut call = ksys::pager::SupplyCall::EMPTY;
-    // (the walker, this thread, is set in the hold that marks the source: `Vmos::supply_hold`, OMM2; a thread its fence holds off lends to this one, OD284)
-    let begun = call_section(cx, (false, Sp::None), |c| {
-        let ksys::CallCtx {
-            objs, handles, mem, ..
-        } = c;
-        let caller = pager_caller(objs, *handles)?;
-        ksys::pager::pager_supply_begin(caller, &mut **mem, a, &mut call)
-    });
-    if let Err(e) = begun {
+    if let Err(e) = supply_begin(cx, a, &mut call) {
         return bad(e);
     }
     walk_run(call.walk);
-    let (ending, r) = mem_section(false, |m| {
-        ksys::pager::pager_supply_finish(&mut *m.mem, &call)
-    });
-    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
-    if let Some(mut env) = super::pagers::KernelEnv::new() {
-        ksys::pager::end_waits(&mut env, &ending);
-    }
-    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
-    super::fence::ended(&[call.source()]);
-    match r {
+    match supply_finish(&call) {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }

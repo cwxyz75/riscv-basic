@@ -26,8 +26,12 @@
 //!   hidden node over the source **in the source's seat** (the source keeps its own seat among the node's children), so a node the cursor has not reached is after it
 //!   whichever of these happens under a paused walk, and one it has passed was visited; a node that dies had no mapping left. A node *the cursor stands on* that
 //!   dies had no mapping and no child left: the cursor goes on from its parent (the next sibling after its seat) or, the parent being a hidden node that merges into its
-//!   other child, from its grandparent at the parent's seat (`Vmos::pre_recover`: the merged child is looked at again, which every apply tolerates), and
-//!   begins again from the VMO (`Pre::restarts`) only when that ancestor has gone too, which takes two node deaths each time; it skips none;
+//!   other child, from its grandparent at the parent's seat (`Vmos::pre_recover`); **what it passed is not walked again** (VID4): a node that took the dead node's seat
+//!   is a survivor of a merge only when the dead node was a hidden one whose walk had not begun, or the hidden parent's other child when one followed the dead node,
+//!   and those are walked, while a node at the seat of a plain node was made since the walk began and shows the changed state (`Anc::after`: a repeated SNAPSHOT and close of
+//!   the node the cursor stands on walked its subtree again every round; `ksys/tests/family_walk_cost.rs` counts the same work after 10 rounds and after 40). It
+//!   begins again from the VMO (`Pre::restarts`) only when the parent and the grandparent have both gone, which takes the death of two more nodes of the cursor's
+//!   path each time; it skips none;
 //! * `S`'s entries on `n` that hold the page still meet the walk's pages however its regions are split, merged or rekeyed, and an unmap of them
 //!   removes the translation with its own shootdown;
 //! * a node made after `t0` (visited or not), an owner below the cursor that maps `n` afresh, an owner above `bound`: all are mappings
@@ -248,6 +252,12 @@ impl MapperWalk {
     /// The greatest owner the walk visits.
     pub fn bound(&self) -> u64 {
         self.bound
+    }
+
+    /// **For the tests only**: the node the cursor stands on (0: it has not begun).
+    #[doc(hidden)]
+    pub fn cursor_node(&self) -> u64 {
+        self.pre.at_node().0
     }
 
     /// What the walk has looked at so far: moves of the subtree cursor and entries (the cost check).
