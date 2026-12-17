@@ -28939,8 +28939,9 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
         proto::file::status::BAD_REQUEST,
         "garbage is BAD_REQUEST"
     );
-    // a message larger than the launcher reads is a protocol violation: it drops the client
-    let big = alloc::vec![0u8; 20 * 1024];
+    // (LLIM3: the launcher reads a request of up to one channel message, so no message is larger than it reads: the one of the greatest size is a request like any
+    // other, and garbage is BAD_REQUEST; the launcher's own buffer is the channel's limit, which this case holds it to)
+    let big = alloc::vec![0u8; MAX_MSG_BYTES];
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -28950,17 +28951,25 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
             0
         )),
         Some(S::Ok),
-        "send an oversized request"
+        "send a request of the greatest size"
     );
+    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "the launcher answers it");
+    let r = sys::channel_read(ch, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "a reply to it");
+    let (_, status) = launch::decode_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(
+        status,
+        proto::file::status::BAD_REQUEST,
+        "a request of the greatest size that is not one is BAD_REQUEST"
+    );
+    // our end closed: the launcher has no client left and ends cleanly
+    sys::handle_close(ch);
     wait_ended(lp, 5000)?;
     ensure_eq!(
         sys::process_exit_code(lp).a1 as i64,
         0,
         "the launcher ended cleanly"
-    );
-    ensure!(
-        sys::object_signals(ch).a1 as u32 & sig::PEER_CLOSED != 0,
-        "and our channel to it is closed"
     );
     Ok(())
 }
@@ -30911,15 +30920,19 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
 /// always allowed; a limit no account could hold, and a payload that is not a limit, are refused.
 fn account_file_bytes_above_the_parents_are_bad_request() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
-    // from a root connection: the server's pool is 8 MiB of file bytes, and no account can be made with more
+    // from a root connection: the server's pool has no file-bytes limit of its own since QDEF1/QDEF2 (OD409: memfs's own `max_bytes` is the one ceiling on all
+    // files together), so an account may name any limit a limit can be (a limit above what memfs can hold never binds, as any limit above the free memory);
+    // what no account could hold, a number that is not a limit, is still refused (below)
+    for limit in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1, 1 << 30] {
+        root.account(2, 2, 1024, limit, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?
+            .close();
+    }
     ensure_eq!(
-        code(root.account(2, 2, 1024, 8 * 1024 * 1024 + 1, RW_DIR)),
+        code(root.account(2, 2, 1024, 1 << 33, RW_DIR)),
         Some(pst::BAD_REQUEST),
-        "a limit over the server's pool"
+        "a limit no account could hold, from the root too"
     );
-    root.account(2, 2, 1024, 8 * 1024 * 1024, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?
-        .close();
     let mut parent = root
         .account(8, 8, 32 * 1024, 64 * 1024, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;

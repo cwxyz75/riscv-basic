@@ -424,16 +424,24 @@ int mapfull_test(void) {
     if (errno != ENOMEM) return 3;
     for (int i = 0; i < made; i++)
         if (munmap(maps[i], 4096) != 0) return 5;
-    /* the room is all back: as many mappings again as the first time */
+    /* the room is all back: as many mappings again as the first time. Each mapping is a VMO of its own, and an unmapped VMO's pages and bytes stay charged until
+     * its drain has returned them (INVARIANTS J1: "a dying VMO's frames stay charged until its drain returns them"): on a machine of several harts the drain runs a
+     * moment after the `munmap`, and a mapping asked for in that moment is refused one early. So a round that finds less is undone and made again, for up to two
+     * seconds; what is required is the whole of the room back, and a program that never gets it fails. */
     int again = 0;
-    for (; again < MANY; again++) {
-        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) break;
-        maps[again] = p;
+    for (int attempt = 0; attempt < 200; attempt++) {
+        again = 0;
+        for (; again < MANY; again++) {
+            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) break;
+            maps[again] = p;
+        }
+        for (int i = 0; i < again; i++) munmap(maps[i], 4096);
+        if (again >= made) break;
+        usleep(10000);
     }
     if (again == 0) return 4;
     if (again < made) return 6;
-    for (int i = 0; i < again; i++) munmap(maps[i], 4096);
     return 0;
 }
 
