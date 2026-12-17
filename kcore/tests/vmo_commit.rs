@@ -130,7 +130,7 @@ fn range_and_kind_errors() {
     let mut mm = mm(100);
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, id, 3, 2),
         Err(VmoError::OutOfRange)

@@ -41,7 +41,7 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
             .unwrap();
         let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         a.set_meter(job);
-        let v = vmos.create(&mut jobs, PAGES);
+        let v = vmos.create(&mut jobs, PAGES).id;
         let perms = |w: bool| Perms {
             read: true,
             write: w,
@@ -156,7 +156,7 @@ fn an_unmetered_space_charges_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     let base = used(&jobs, JobId::ROOT); // (the VMO's own record)
     a.reserve_regions(&mut jobs, 5).unwrap();
     let vr_7297 = vmos.vr(v);
@@ -178,7 +178,7 @@ fn a_dying_spaces_tables_go_in_bounded_slices() {
     let mut jobs = Jobs::new();
     let all = mm.db.free_count();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     // one page in each of 60 far-apart places, 1 GiB apart: tables for each walk (two a gigabyte beyond the first, and more as the walks diverge)
     for i in 0..60u64 {
         let at = LO + (i << 30);
@@ -232,7 +232,7 @@ fn a_teardown_credits_the_records_the_space_had_paid_exactly_once() {
     let base = used(&jobs, job);
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     a.set_meter(job);
-    let v = vmos.create(&mut jobs, 4);
+    let v = vmos.create(&mut jobs, 4).id;
     for i in 0..10u64 {
         a.reserve_regions(&mut jobs, 1).unwrap();
         // (alternating permissions: nothing merges, ten records)
@@ -282,7 +282,7 @@ fn a_fault_that_would_build_an_uncharged_table_stops_a_debug_kernel() {
     let mut jobs = Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     a.set_meter(JobId::ROOT);
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     a.reserve_regions(&mut jobs, 1).unwrap();
     let vr_12185 = vmos.vr(v);
     a.map_region(&mut vmos, LO, 1, vr_12185, 0, Perms::RW.user())

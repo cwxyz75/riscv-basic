@@ -23,7 +23,7 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace) {
 #[test]
 fn lookup_finds_the_page_to_fetch_and_a_mapped_page_is_a_spurious_fault() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let vr_id = vmos.vr(id);
     a.map_region(&mut vmos, BASE, 4, vr_id, 0, Perms::RW)
         .unwrap();
@@ -48,7 +48,7 @@ fn lookup_finds_the_page_to_fetch_and_a_mapped_page_is_a_spurious_fault() {
 #[test]
 fn a_region_unmapped_between_the_lookup_and_the_map_is_not_mapped_into() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let vr_1956 = vmos.vr(id);
     a.map_region(&mut vmos, BASE, 4, vr_1956, 0, Perms::RW)
         .unwrap();
@@ -78,8 +78,8 @@ fn a_region_unmapped_between_the_lookup_and_the_map_is_not_mapped_into() {
 #[test]
 fn a_region_replaced_at_the_same_address_is_not_the_one_the_fault_looked_up() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let one = vmos.create(&mut jobs, 4);
-    let two = vmos.create(&mut jobs, 4);
+    let one = vmos.create(&mut jobs, 4).id;
+    let two = vmos.create(&mut jobs, 4).id;
     let vr_3058 = vmos.vr(one);
     a.map_region(&mut vmos, BASE, 4, vr_3058, 0, Perms::RW)
         .unwrap();

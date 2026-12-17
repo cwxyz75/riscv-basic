@@ -1194,6 +1194,10 @@ pub fn visit_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
         return 0;
     }
     let (cell, space) = spaces.parts(visit.owner);
+    // (`fam` checks the uid: a node that went, or whose place was made again, opens the void, whose section has no family to publish frame operations to
+    // (`kernel::vmofam::frames_moved`). `apply` then frees no frame: it acts on the regions that map `visit.node`, compared as a `VmoRef`, and a region
+    // holds a reference on its VMO, so there is none for a node that is not the live one; the walk (`MapperWalk::in_node`) does not offer a node whose uid
+    // is not its place's either)
     let mm = mem.fam(visit.node).mm;
     let changed = apply(space, mm);
     if changed != 0 {
@@ -3725,23 +3729,34 @@ fn clone_attach<M: PhysMem, X: Machine>(
     ch: kcore::aspace::VmoRef,
     region: &kcore::aspace::RegionInfo,
 ) {
-    {
-        // (opened by the child, which this call holds: the source need not be alive for the section to be the family's)
-        let f = c.mem.fam(ch);
-        let (mm, vmos, jobs) = (f.mm, f.vmos, f.jobs);
-        vmos.child_attach(
-            jobs,
-            ch.id,
-            region.vmo.id,
-            region.vmo_page,
-            region.pages,
-            kcore::aspace::ChildMode::Snapshot,
-        );
-        let _ = vmos.release(mm, jobs, ch.id);
-        // (the fence goes up in the hold that attached the child, as `child_publish`'s)
-        vmos.snapshot_fence(region.vmo.id, ch.id);
-    }
+    attach_clone_child(&mut *c.mem, ch, region);
     crate::walks::snapshot_walk(c, region.vmo, ch);
+}
+
+/// `clone_attach`'s section: the child attached under the source, the call's own reference on it given up (the region's stays), and the fence up on both,
+/// all in one hold. **Opened by the child, which the call holds** (`MemAccess::fam(ch)`): the source need not be alive for the section to be the
+/// family's, and a `fam(region.vmo)` for a source that went is the void, where the release finds nothing and the child stays for good (VID1 review).
+/// Public only for the test that pins it (`#[doc(hidden)]`). A frame of its own (KT13).
+#[doc(hidden)]
+#[inline(never)]
+pub fn attach_clone_child<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    ch: kcore::aspace::VmoRef,
+    region: &kcore::aspace::RegionInfo,
+) {
+    let f = mem.fam(ch);
+    let (mm, vmos, jobs) = (f.mm, f.vmos, f.jobs);
+    vmos.child_attach(
+        jobs,
+        ch.id,
+        region.vmo.id,
+        region.vmo_page,
+        region.pages,
+        kcore::aspace::ChildMode::Snapshot,
+    );
+    let _ = vmos.release(mm, jobs, ch.id);
+    // (the fence goes up in the hold that attached the child, as `child_publish`'s)
+    vmos.snapshot_fence(region.vmo.id, ch.id);
 }
 
 /// `process_clone_region`'s checks, before anything is charged: the source's region that starts at `a[2]` (the target has no region in its

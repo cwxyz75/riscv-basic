@@ -43,7 +43,7 @@ fn a_frame_its_vmo_let_go_of_is_held_by_the_mappings_that_remain() {
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let mut frames = [0; 3];
     for (space, pages) in [(&mut a, 3u64), (&mut b, 2)] {
         let vr_1781 = vmos.vr(id);
@@ -96,7 +96,7 @@ fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
     };
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
     let mut stale = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let src = vmos.create(&mut jobs, 4);
+    let src = vmos.create(&mut jobs, 4).id;
     vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
     vmos.reserve_n(2).unwrap();
     let child = vmos
@@ -156,7 +156,7 @@ fn the_frames_a_merge_kept_go_back_in_slices() {
     };
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
     let n = MERGED_HELD_SLICE as u64 + 16;
-    let src = vmos.create(&mut jobs, n);
+    let src = vmos.create(&mut jobs, n).id;
     for p in 0..n {
         vmos.write(&mut mm, &mut jobs, src, p * 4096, &[1]).unwrap();
     }
@@ -208,7 +208,7 @@ fn a_sole_holders_copy_keeps_a_merge_from_freeing_the_frame_it_replaced() {
         mem: FakeMem::default(),
     };
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
-    let src = vmos.create(&mut jobs, 4);
+    let src = vmos.create(&mut jobs, 4).id;
     vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
     vmos.reserve_n(2).unwrap();
     let child = vmos
@@ -266,7 +266,7 @@ fn a_sole_holders_cow_fault_flushes_in_the_fault_and_logs_nothing() {
     let mut acc = fams.access(&mut mm, &mut jobs);
     let f = acc.fresh().unwrap();
     f.vmos.reserve_n(3).unwrap();
-    let src = f.vmos.create(f.jobs, 4);
+    let src = f.vmos.create(f.jobs, 4).id;
     f.vmos.write(f.mm, f.jobs, src, 0, &[1]).unwrap();
     let child = f
         .vmos

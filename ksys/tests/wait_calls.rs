@@ -224,7 +224,7 @@ fn world() -> W {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
-    let v = vmos.create(&mut jobs, 4);
+    let v = vmos.create(&mut jobs, 4).id;
     let vr_6720 = vmos.vr(v);
     aspace
         .map_region(&mut vmos, MEM, 4, vr_6720, 0, Perms::RW.user())
@@ -827,7 +827,7 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() {
         "a VMO with children"
     );
     // a plain mapping of a VMO of its own is fine; the refusal is made before the page is read
-    let v2 = w.vmos.create(&mut w.jobs, 1);
+    let v2 = w.vmos.create(&mut w.jobs, 1).id;
     let space = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
     let vr_26378 = w.vmos.vr(v2);
     space

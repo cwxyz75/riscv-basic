@@ -2679,7 +2679,7 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
     w.ok(nr::PROCESS_MAP, [ph, v, LO - pg, 0, pg, R]);
     w.ok(nr::PROCESS_MAP, [ph, v, HI, 0, pg, R]);
     // a stack the kernel put there (as `thread_spawn` does) cannot be unmapped, whole or by range, nor by a range that reaches into the arena
-    let stack = w.vmos.create(&mut w.jobs, 4);
+    let stack = w.vmos.create(&mut w.jobs, 4).id;
     let at = LO + 0x20_0000;
     w.procs
         .get(&2)
@@ -5763,6 +5763,43 @@ fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
             r.expect_err("the source went").0,
             Status::BadHandle,
             "flags {flags}, second SNAPSHOT {twice}"
+        );
+    }
+}
+
+/// VID1 review: `vmo_create_child` whose child's object is refused (the caller's table is full) after the source went releases **the child**, not the
+/// source's place: a prepared child holds no reference on its source, so the family is found through the child (`child_object`). Opened through the
+/// source it was the void, the release found nothing, and the child stayed alive with no handle and no holder for good.
+#[test]
+fn a_child_whose_object_is_refused_after_its_source_went_is_released() {
+    for flags in [abi::child_flags::SNAPSHOT, abi::child_flags::PRIVATE] {
+        let (mut w, _) = world();
+        let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+        w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &[1]).unwrap();
+        let e = event(&mut w);
+        let a = [v, 0, 4 * 4096, 0, flags, 0];
+        let before = w.vmos.totals().live;
+        // (the table is full: the child's object has no room, whichever step looks first)
+        fill_slots(&mut w, e, 64);
+        let vr = w.vmos.vr(id);
+        let mut rel = common::Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr);
+        rel.skip = 1;
+        let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            objs: w.objs.cx(),
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut rel,
+            machine: &mut w.tlb,
+        };
+        let r = proc_call(nr::VMO_CREATE_CHILD, a, &mut c).expect("handled");
+        assert!(r.is_err(), "flags {flags}: refused");
+        drop(rel);
+        // (the source went at the section's end, the child was released by the refusal: no VMO is left of the two)
+        assert_eq!(
+            w.vmos.totals().live,
+            before - 1,
+            "flags {flags}: the source went and the child with nothing holding it went too"
         );
     }
 }

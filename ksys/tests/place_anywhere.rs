@@ -78,7 +78,7 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
         );
     }
     // an arena with room for 2 GiB only at its top end: the random tries and the search find that room, never the window above the stack arena
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     let gib2 = 2u64 << 30;
     let hole = STACK_ARENA_BASE - gib2;
     let mut at = MAP_ARENA_BASE;
@@ -174,7 +174,7 @@ fn anywhere_keeps_its_gap_from_the_main_stack_on_both_sides() {
     // a space whose only free room is flush against the stack, on either side, is full as far as ANYWHERE goes: the room inside the gap is not a place
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     let mut full = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     // (one page every 1 GiB less a page: no gap of a GiB anywhere in the arena, except the stack's two gaps, which are 1 MiB each: too small for the 2 MiB asked)
     let mut at = MAP_ARENA_BASE;
@@ -206,7 +206,7 @@ fn anywhere_keeps_its_gap_from_a_main_stack_the_spawner_put_in_the_arena() {
     };
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let v = vmos.create(&mut jobs, STACK_RESERVE_PAGES);
+    let v = vmos.create(&mut jobs, STACK_RESERVE_PAGES).id;
     let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let lo = 0x15_0000_0000u64;
     let end = lo + STACK_RESERVE_PAGES * 4096;

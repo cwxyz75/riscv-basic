@@ -195,7 +195,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                 }
                 _ => {
                     // a non-resizable VMO refuses to resize (checked on a fresh one)
-                    let plain = vmos.create(&mut jobs, 2);
+                    let plain = vmos.create(&mut jobs, 2).id;
                     assert_eq!(
                         vmos.set_size(&mut mm, &mut jobs, plain, 4),
                         Err(kcore::aspace::VmoError::NotResizable)

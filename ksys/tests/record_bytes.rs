@@ -134,7 +134,7 @@ fn a_threads_record_pays_for_what_it_holds() {
     ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
-    let code = vmos.create(&mut jobs, 1);
+    let code = vmos.create(&mut jobs, 1).id;
     {
         let p2 = us.shared.procs.get(&2).unwrap();
         let s = p2.aspace.held_mut();
@@ -144,7 +144,7 @@ fn a_threads_record_pays_for_what_it_holds() {
         s.map_region(&mut vmos, CODE, 1, vr_5599, 0, Perms::RX.user())
             .unwrap();
     }
-    let rec = vmos.create(&mut jobs, 1);
+    let rec = vmos.create(&mut jobs, 1).id;
     let vr_5844 = vmos.vr(rec);
     us.shared
         .procs
@@ -248,7 +248,7 @@ fn a_processs_record_pays_for_what_it_holds() {
     ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
     // (a process's id is its object's koid: the processes made below get koids, which must not meet the id this world gave process 1 by hand)
     us.reg.fast_forward_koid(1000);
-    let code = vmos.create(&mut jobs, 1);
+    let code = vmos.create(&mut jobs, 1).id;
     // (the first round warms the process table and the pools every kernel has from boot; it is not measured)
     for (n, measured) in [
         (1u64, false),

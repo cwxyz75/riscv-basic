@@ -99,7 +99,7 @@ fn random_model<F: PageTableFormat>() {
             match rng.below(8) {
                 0 => {
                     let pages = 1 + rng.below(SLOT_PAGES * 2);
-                    let id = vmos.create(&mut jobs, pages);
+                    let id = vmos.create(&mut jobs, pages).id;
                     model_vmos.insert(id, pages);
                     creator.insert(id);
                 }
@@ -349,7 +349,7 @@ fn a_lazy_page_is_zero_and_faults_in_exactly_once() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let vr_16075 = vmos.vr(id);
     aspace
         .map_region(&mut vmos, BASE, 4, vr_16075, 0, Perms::RW)
@@ -393,7 +393,7 @@ fn a_mapping_keeps_its_vmo_and_frames_alive_after_the_creator_goes() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 1);
+    let id = vmos.create(&mut jobs, 1).id;
     assert_eq!(vmos.refs(id), Some(1), "the creator's reference");
     let vr_17512 = vmos.vr(id);
     aspace
@@ -432,7 +432,7 @@ fn a_vmo_closed_before_a_region_of_it_faults_still_serves_the_fault() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 2);
+    let id = vmos.create(&mut jobs, 2).id;
     let vr_18948 = vmos.vr(id);
     aspace
         .map_region(&mut vmos, BASE, 2, vr_18948, 0, Perms::RW)
@@ -461,7 +461,7 @@ fn region_arguments_are_checked_with_specific_errors() {
     use kcore::aspace::RegionError;
     let (mut mm, mut vmos, mut a) = setup(40);
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 8);
+    let id = vmos.create(&mut jobs, 8).id;
     let rid = vmos.vr(id);
     let mut r = |a: &mut AddressSpace, start, pages, vmo, off, p| {
         a.map_region(&mut vmos, start, pages, vmo, off, p)
@@ -563,7 +563,7 @@ fn a_fault_the_translation_cannot_satisfy_but_the_region_allows_maps_the_page_af
     // refused nor retried forever; it replaces the stale translation with one the region allows)
     let (mut mm, mut vmos, mut a) = setup(40);
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 2);
+    let id = vmos.create(&mut jobs, 2).id;
     let rx = Perms {
         exec: true,
         ..Perms::R
@@ -582,7 +582,7 @@ fn a_fault_the_translation_cannot_satisfy_but_the_region_allows_maps_the_page_af
     assert!(a.table().translate(&mm, BASE).unwrap().perms.exec);
     // an access the region itself refuses stays refused
     let ro = Perms::R;
-    let id2 = vmos.create(&mut jobs, 1);
+    let id2 = vmos.create(&mut jobs, 1).id;
     let vr_23660 = vmos.vr(id2);
     a.map_region(&mut vmos, BASE + 0x10_0000, 1, vr_23660, 0, ro)
         .unwrap();
@@ -605,7 +605,7 @@ fn running_out_of_frames_changes_nothing_and_leaks_nothing() {
     // fault runs out part-way, and check every kind of state after each attempt.
     let (mut mm, mut vmos, mut a) = setup(3);
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let vr_24361 = vmos.vr(id);
     a.map_region(&mut vmos, BASE, 4, vr_24361, 0, Perms::RW)
         .unwrap();
@@ -670,7 +670,7 @@ fn a_vmo_is_charged_whole_when_made_and_credited_back_when_it_goes() {
         .create_in(&mut jobs, 3, job, vmos.host_uids(1))
         .unwrap();
     assert_eq!(jobs.usage(job).unwrap().pages, 8);
-    let free_root = vmos.create(&mut jobs, 1);
+    let free_root = vmos.create(&mut jobs, 1).id;
     assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 9);
     aspace
         .map_region(&mut vmos, BASE, 5, id, 0, Perms::RW)
@@ -847,7 +847,7 @@ fn running_out_of_frames_cannot_happen_to_committed_memory() {
 fn touch_in_order(committed_first: bool) -> usize {
     let (mut mm, mut vmos, mut aspace) = setup(400);
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 64);
+    let id = vmos.create(&mut jobs, 64).id;
     if committed_first {
         vmos.commit(&mut mm, &mut jobs, id, 0, 64).unwrap();
     }
@@ -886,7 +886,7 @@ fn fault_around_maps_committed_neighbours_and_never_commits_one() {
 fn fault_around_stays_inside_the_region_and_the_window() {
     let (mut mm, mut vmos, mut aspace) = setup(400);
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 64);
+    let id = vmos.create(&mut jobs, 64).id;
     vmos.commit(&mut mm, &mut jobs, id, 0, 64).unwrap();
     let vr_34523 = vmos.vr(id);
     // a region of 5 pages that starts 3 pages into a 64 KiB window and runs to the window's end: BASE is 64 KiB aligned

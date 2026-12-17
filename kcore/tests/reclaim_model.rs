@@ -60,7 +60,7 @@ fn world() -> W {
     let mine = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let pv = vmos.create_pager_in(&mut jobs, N, mine, (7, None), 0x77, vmos.host_uids(1));
     a.map_region(&mut vmos, BASE, N, pv, 0, Perms::RW).unwrap();
-    let src = vmos.create(&mut jobs, N);
+    let src = vmos.create(&mut jobs, N).id;
     let frames0 = mm.db.free_count() as i64 + a.table().table_frames(&mm.mem, false) as i64;
     W {
         mm,

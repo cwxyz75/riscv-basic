@@ -231,7 +231,7 @@ impl W {
     }
     /// An anonymous VMO of `pages` committed pages that hold `fill`.
     fn source(&mut self, pages: u64, fill: u8) -> (u64, u64) {
-        let id = self.vmos.create(&mut self.jobs, pages);
+        let id = self.vmos.create(&mut self.jobs, pages).id;
         self.vmos
             .write(
                 &mut self.mm,
@@ -725,7 +725,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         }
     }
     // the caller's buffer for the query: a page of its own
-    let buf = w.vmos.create(&mut w.jobs, 1);
+    let buf = w.vmos.create(&mut w.jobs, 1).id;
     let vr_buf = w.vmos.vr(buf);
     {
         let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();

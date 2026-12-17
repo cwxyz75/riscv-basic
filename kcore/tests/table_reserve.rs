@@ -74,7 +74,7 @@ fn random_model<F: PageTableFormat>() {
                         want as usize,
                         "{ctx}: and no more frames"
                     );
-                    let vmo = vmos.create(&mut jobs, n);
+                    let vmo = vmos.create(&mut jobs, n).id;
                     let vr_3530 = vmos.vr(vmo);
                     a.map_region(&mut vmos, start, n, vr_3530, 0, Perms::RW)
                         .unwrap();

@@ -22,7 +22,7 @@ fn find_gap_agrees_with_a_scan() {
         let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         let hi = LO + PAGES * 4096;
         let mut used = [false; PAGES as usize];
-        let v = vmos.create(&mut jobs, 8);
+        let v = vmos.create(&mut jobs, 8).id;
         let perms = Perms {
             read: true,
             write: true,

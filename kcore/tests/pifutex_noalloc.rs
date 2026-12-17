@@ -198,11 +198,11 @@ fn the_owner_death_finds_its_word_without_allocating() {
     let mut a = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
     let (mut vmos, mut jobs) = (Vmos::new(), kcore::job::Jobs::new());
     let base = abi::user::BASE;
-    let rw = vmos.create(&mut jobs, 2);
+    let rw = vmos.create(&mut jobs, 2).id;
     let vr_8104 = vmos.vr(rw);
     a.map_region(&mut vmos, base, 2, vr_8104, 0, Perms::RW.user())
         .unwrap();
-    let ro = vmos.create(&mut jobs, 1);
+    let ro = vmos.create(&mut jobs, 1).id;
     let vr_8245 = vmos.vr(ro);
     a.map_region(&mut vmos, base + 0x10_000, 1, vr_8245, 0, Perms::R.user())
         .unwrap();

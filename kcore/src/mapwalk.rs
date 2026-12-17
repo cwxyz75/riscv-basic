@@ -117,6 +117,9 @@ pub struct MapperWalk {
     bound: u64,
     /// The node being walked (0: none yet, or the last one is done) and its base.
     node: u64,
+    /// The uid the node had when the walk reached it (OD415): the walk is kept across sections, and a node's id may come back for another VMO (VID2), so
+    /// every read of the node's list checks that the id still names the same VMO, and a node that does not is a node with no mapping left.
+    node_uid: u64,
     base: u64,
     /// The last entry of `node` looked at, `(owner, base)`; an owner visited has its whole run passed (`None`: none yet).
     after: Option<(u64, u64)>,
@@ -155,6 +158,7 @@ impl MapperWalk {
         pages: 0,
         bound: 0,
         node: 0,
+        node_uid: 0,
         base: 0,
         after: None,
         slot: 0,
@@ -187,6 +191,19 @@ impl MapperWalk {
         }
     }
 
+    /// `new` for a VMO named by a `VmoRef` kept from an earlier section (a copy-log entry): when the id no longer names that VMO it has gone, and with it
+    /// every translation of its pages, so the walk is empty (and still keeps the ref, for the one that ends it).
+    pub fn new_of(vmos: &Vmos, vmo: crate::aspace::VmoRef, first: u64, pages: u64) -> MapperWalk {
+        if vmos.uid(vmo.id) == Some(vmo.uid) {
+            return MapperWalk::new(vmos, vmo.id, first, pages);
+        }
+        MapperWalk {
+            vmo: vmo.id,
+            uid: vmo.uid,
+            ..MapperWalk::EMPTY
+        }
+    }
+
     /// A walk over the mappings of VMO `vmo`'s own node only, not the nodes below it (T335 slice C): a SNAPSHOT's write-protect of its source, whose
     /// children's translations of the pages it moved are read-only already (COW1: a translation of a page a VMO does not own is never writable), and a
     /// writeback's or a supply's of a VMO that has no child. Called, as `new`, in the hold that made the change.
@@ -197,6 +214,7 @@ impl MapperWalk {
         }
         MapperWalk {
             node: vmo,
+            node_uid: w.uid,
             base: 0,
             after: None,
             alone: true,
@@ -295,6 +313,9 @@ impl MapperWalk {
     #[inline(never)]
     fn in_node(&mut self, vmos: &Vmos) -> InNode {
         use core::ops::Bound::{Excluded, Unbounded};
+        if vmos.uid(self.node) != Some(self.node_uid) {
+            return InNode::End;
+        }
         let Some(maps) = vmos.maps_of(self.node) else {
             return InNode::End;
         };
@@ -314,7 +335,7 @@ impl MapperWalk {
             if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
                 // (the owner's other entries in this node are passed: one visit of an owner for each node)
                 self.after = Some((o, u64::MAX));
-                return InNode::Found(self.visit(vmos, o));
+                return InNode::Found(self.visit(o));
             }
             self.after = Some((o, b));
             if self.spent >= self.budget {
@@ -323,7 +344,7 @@ impl MapperWalk {
                 // whether or not an entry passed met the pages: a visit covers all the owner's regions of the node, and is idempotent. The run's rest is
                 // passed)
                 self.after = Some((o, u64::MAX));
-                return InNode::Found(self.visit(vmos, o));
+                return InNode::Found(self.visit(o));
             }
         }
         InNode::End
@@ -331,10 +352,13 @@ impl MapperWalk {
 
     /// The visit of owner `o` in the node the walk is in. A frame of its own (KT13).
     #[inline(never)]
-    fn visit(&self, vmos: &Vmos, o: u64) -> Visit {
+    fn visit(&self, o: u64) -> Visit {
         Visit {
             owner: o,
-            node: vmos.vr(self.node),
+            node: crate::aspace::VmoRef {
+                id: self.node,
+                uid: self.node_uid,
+            },
             base: self.base,
             first: self.first,
             pages: self.pages,
@@ -348,7 +372,7 @@ impl MapperWalk {
         // (the first look: a VMO with no child is the only node below itself, whatever the family holds, so a leaf's walk costs its own list)
         if self.slot == 0 && !self.alone && vmos.childless(self.vmo) {
             self.alone = true;
-            (self.node, self.base, self.after) = (self.vmo, 0, None);
+            (self.node, self.node_uid, self.base, self.after) = (self.vmo, self.uid, 0, None);
             return;
         }
         let before = self.work;
@@ -363,7 +387,8 @@ impl MapperWalk {
         match step {
             NodeStep::Found(slot, node, base) => {
                 self.slot = slot.saturating_add(1);
-                (self.node, self.base, self.after) = (node, base, None);
+                (self.node, self.node_uid, self.base, self.after) =
+                    (node, vmos.uid(node).unwrap_or(0), base, None);
             }
             NodeStep::More(slot) => self.slot = slot,
             NodeStep::End => self.done = true,

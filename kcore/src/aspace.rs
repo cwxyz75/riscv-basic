@@ -1356,8 +1356,10 @@ fn note_drained() {
     DRAINS_DONE.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
 }
 
-/// The host's counter of VMO uids (`Vmos::host_uids`).
-static HOST_UIDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The host's counter of VMO uids, **the one counter of the process** (CNT1): the next uid to give, from 1 (0 is `VmoRef::NONE`'s). `Vmos::host_uids`
+/// takes from it directly, and `vmofam::UidCounter` (`Families`' accessor) takes blocks of it as the kernel's harts do, so a test that mixes a bare `Vmos`
+/// with a `Families` never sees one uid twice.
+pub(crate) static HOST_UIDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// All memory objects, by id.
 #[derive(Default)]
@@ -1596,6 +1598,9 @@ const F_HOLDER_FLUSHES: u32 = 64;
 pub struct CopyEntry {
     pub tid: u64,
     pub node: u64,
+    /// The node's uid when the entry was logged (OD415): the entry outlives the section, and a node's id may name another VMO by the time it is taken
+    /// (VID2), in which case the entry's pages are gone with the node and its walk is empty (`copy_walk_begin`).
+    pub uid: u64,
     pub first: u64,
     pub count: u64,
 }
@@ -1603,8 +1608,8 @@ pub struct CopyEntry {
 /// What `Vmos::take_copy_within` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyTake {
-    /// An entry of the thread: `(node, first, count)`.
-    Entry(u64, u64, u64),
+    /// An entry of the thread: `(node, first, count)`; the node is as the entry logged it (it may be gone).
+    Entry(VmoRef, u64, u64),
     /// The budget ended: ask again from the cursor, after the caller's point.
     More,
     /// The thread has no entry left in this family.
@@ -1861,9 +1866,16 @@ impl Vmos {
     /// family (CNT1), never from here. (A static, not a field: the store's record stays within its size class, OD285 (12).)
     pub fn host_uids(&self, n: u64) -> u64 {
         // (`&self`: a test writes `vmos.create_in(jobs, pages, job, vmos.host_uids(1))`)
-        HOST_UIDS
-            .fetch_add(n, core::sync::atomic::Ordering::Relaxed)
-            .saturating_add(1)
+        HOST_UIDS.fetch_add(n, core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// **A model hook, never called by the kernel**: VMO `id` has uid `uid` from now on, as a VMO made in its place will once places are made again (VID2). The
+    /// tests of what a walk or a log keeps across sections use it to put a different VMO where the one they kept was.
+    #[doc(hidden)]
+    pub fn reissue_uid(&mut self, id: u64, uid: u64) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.uid = uid;
+        }
     }
 
     /// The uid of VMO `id` (`None`: gone).
@@ -2863,11 +2875,10 @@ impl Vmos {
     /// # Panics
     /// When the machine's commit limit is spent: the kernel's own VMOs are made at boot and at a program's start through `create_in`, which says so.
     #[allow(clippy::expect_used)] // INVARIANT: the root job has no limit and the commit limit is only set by the kernel, after its own VMOs
-    pub fn create(&mut self, jobs: &mut dyn JobsAt, pages: u64) -> u64 {
+    pub fn create(&mut self, jobs: &mut dyn JobsAt, pages: u64) -> VmoRef {
         let uid = self.host_uids(1);
         self.create_in(jobs, pages, JobId::ROOT, uid)
             .expect("the root job can commit")
-            .id
     }
 
     /// A new ordinary VMO of `pages` pages charged to `job` **now**, whole (OD192 point 2): the job's page limit and the machine's commit limit are
@@ -4242,13 +4253,17 @@ impl Vmos {
     }
 
     /// The thread that walks VMO `id`'s mappings (`None`: no walk fences it, or the VMO went).
-    pub fn walker(&self, id: u64) -> Option<crate::sched::Tid> {
-        self.vmo(id).map(|v| v.walker).filter(|&t| t != 0)
+    /// A `VmoRef` whose id names another VMO now (the place was reused) has no walker: the walk it meant ended with its VMO.
+    pub fn walker(&self, r: VmoRef) -> Option<crate::sched::Tid> {
+        self.vmo(r.id)
+            .filter(|v| v.uid == r.uid)
+            .map(|v| v.walker)
+            .filter(|&t| t != 0)
     }
 
     /// The walk thread `tid` ran over VMO `id` has ended and its sleepers were woken: the walker goes, unless a later walk took the VMO over.
-    pub fn clear_walker(&mut self, id: u64, tid: crate::sched::Tid) {
-        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+    pub fn clear_walker(&mut self, r: VmoRef, tid: crate::sched::Tid) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, r.id).filter(|v| v.uid == r.uid) {
             if v.walker == tid {
                 v.walker = 0;
             }
@@ -5488,12 +5503,13 @@ impl Vmos {
     }
 
     /// Take one of thread `tid`'s entries out of the log, `(node, first, count)`; `None` when it has none left. Another thread's entries stay for it.
-    /// **The whole log in one go** (the host tests' and models' form): the kernel's sync takes its entries with `take_copy_within`, a bounded look a
+    /// **The whole log in one go** (the host tests' and models' form; the node comes back as a bare id, so the kernel's sync takes `take_copy_within`'s `VmoRef`): the kernel's sync takes its entries with `take_copy_within`, a bounded look a
     /// section.
+    #[doc(hidden)]
     pub fn take_copy_of(&mut self, tid: u64) -> Option<(u64, u64, u64)> {
         let mut cursor = usize::MAX;
         match self.take_copy_within(tid, &mut cursor, usize::MAX) {
-            CopyTake::Entry(n, f, c) => Some((n, f, c)),
+            CopyTake::Entry(n, f, c) => Some((n.id, f, c)),
             CopyTake::More | CopyTake::None => None,
         }
     }
@@ -5516,7 +5532,14 @@ impl Vmos {
             if self.copy_log.get(i).is_some_and(|e| e.tid == tid) {
                 let e = self.copy_log.swap_remove(i);
                 *cursor = i;
-                return CopyTake::Entry(e.node, e.first, e.count);
+                return CopyTake::Entry(
+                    VmoRef {
+                        id: e.node,
+                        uid: e.uid,
+                    },
+                    e.first,
+                    e.count,
+                );
             }
         }
         *cursor = 0;
@@ -5542,17 +5565,26 @@ impl Vmos {
     /// Take one of thread `tid`'s entries and begin, in this same hold, its walk over the mappings of the node and every node below it (the bound read
     /// now, after the change the entry records was committed: T335 (5)). `None`: the thread has nothing left to sync in this family.
     pub fn copy_sync_begin(&mut self, tid: u64) -> Option<crate::mapwalk::MapperWalk> {
-        let (node, first, count) = self.take_copy_of(tid)?;
-        Some(self.copy_walk_begin(node, first, count))
+        let mut cursor = usize::MAX;
+        match self.take_copy_within(tid, &mut cursor, usize::MAX) {
+            CopyTake::Entry(node, first, count) => Some(self.copy_walk_begin(node, first, count)),
+            CopyTake::More | CopyTake::None => None,
+        }
     }
 
     /// The walk of an entry taken (`copy_sync_begin`'s second half).
-    fn copy_walk_begin(&mut self, node: u64, first: u64, count: u64) -> crate::mapwalk::MapperWalk {
+    fn copy_walk_begin(
+        &mut self,
+        node: VmoRef,
+        first: u64,
+        count: u64,
+    ) -> crate::mapwalk::MapperWalk {
         // (until `copy_sync_end`: the walk is under way, and the family keeps a pending invalidation)
         if self.syncing() < u32::MAX >> SYNCING_SHIFT {
             self.copy_state = self.copy_state.saturating_add(1 << SYNCING_SHIFT);
         }
-        crate::mapwalk::MapperWalk::new(self, node, first, count)
+        // (a node that is not the one the entry logged has gone, and its pages with it: the walk is empty but still ends as a copy walk does)
+        crate::mapwalk::MapperWalk::new_of(self, node, first, count)
     }
 
     /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
@@ -5589,7 +5621,7 @@ impl Vmos {
 
     /// Is a copy invalidation pending in this family: an entry in the log, or one taken whose walk is under way (a space it has not reached may
     /// still read the frame the copy replaced). A takeover waits for neither (COW1, OD285 (10)).
-    fn copies_pending(&self) -> bool {
+    pub fn copies_pending(&self) -> bool {
         !self.copy_log.is_empty() || self.syncing() > 0
     }
 
@@ -7540,13 +7572,20 @@ impl Vmos {
     #[inline(never)]
     fn log_copy(&mut self, id: u64, page: u64) {
         let tid = self.logger;
+        let uid = self.uid(id).unwrap_or(0);
         match self.copy_log.last_mut() {
-            Some(l) if l.tid == tid && l.node == id && l.first.saturating_add(l.count) == page => {
+            Some(l)
+                if l.tid == tid
+                    && l.node == id
+                    && l.uid == uid
+                    && l.first.saturating_add(l.count) == page =>
+            {
                 l.count = l.count.saturating_add(1);
             }
             _ => self.copy_log.push(CopyEntry {
                 tid,
                 node: id,
+                uid,
                 first: page,
                 count: 1,
             }),

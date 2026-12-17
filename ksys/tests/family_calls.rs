@@ -43,7 +43,7 @@ fn fworld() -> FW {
     let buffer = {
         let mut acc = fams.access(&mut mm, &mut jobs);
         let f = acc.fresh().unwrap();
-        let rw = f.vmos.create(f.jobs, 16);
+        let rw = f.vmos.create(f.jobs, 16).id;
         let vr_rw = f.vmos.vr(rw);
         aspace
             .map_region(f.vmos, BASE, 16, vr_rw, 0, Perms::RW.user())

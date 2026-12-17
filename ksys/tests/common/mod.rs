@@ -96,12 +96,12 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
     let mut jobs = kcore::job::Jobs::new();
     // (the heads made now, in setup: the ledger makes them at the first reach, and no call under test may be the one that allocates them)
     let _ = jobs.heads_shared();
-    let rw = vmos.create(&mut jobs, 16);
+    let rw = vmos.create(&mut jobs, 16).id;
     let vr_rw = vmos.vr(rw);
     aspace
         .map_region(&mut vmos, BASE, 16, vr_rw, 0, Perms::RW.user())
         .unwrap();
-    let ro = vmos.create(&mut jobs, 1);
+    let ro = vmos.create(&mut jobs, 1).id;
     let vr_ro = vmos.vr(ro);
     aspace
         .map_region(&mut vmos, RO, 1, vr_ro, 0, Perms::R.user())
