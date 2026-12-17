@@ -2862,6 +2862,21 @@ fn mem_want(what: &str, r: Ret) -> Result<(), String> {
     }
 }
 
+/// A call of `MemRig::round` on the pager's VMO, which must succeed once the conflict that answers RETRY has ended: the kernel's own reclaim pass (the other thread's forced
+/// `vmo_commit` refusal runs one) holds a pager's VMO with a range call of its own for a step, and `vmo_decommit`, `pager_supply` and the like then answer RETRY, "nothing
+/// changed; call again now" (SYSCALLS, "RETRY": the conflict is another call that is itself bounded). The caller's loop is the documented use, with a yield between
+/// two calls; a status other than RETRY ends it, and so does a million calls (a conflict that does not end is a failure).
+fn mem_want_again(what: &str, call: impl Fn() -> Ret) -> Result<(), String> {
+    for _ in 0..1_000_000 {
+        let r = call();
+        if st(r) != Some(S::Retry) {
+            return mem_want(what, r);
+        }
+        sys::thread_yield();
+    }
+    Err(format!("{what}: RETRY for a million calls"))
+}
+
 /// What one thread of `memory_calls_take_no_global_lock` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
 /// a pager with a VMO of its own, a page to supply from, and the address it maps at (each thread its own).
 struct MemRig {
@@ -2959,14 +2974,12 @@ impl MemRig {
             "fill the source",
             sys::vmo_write(self.src, 0, fill.as_ptr(), 4096),
         )?;
-        want(
-            "pager_supply",
-            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0),
-        )?;
-        want(
-            "vmo_decommit (the pager's)",
-            sys::vmo_decommit(self.pv, 0, 4096),
-        )?;
+        mem_want_again("pager_supply", || {
+            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0)
+        })?;
+        mem_want_again("vmo_decommit (the pager's)", || {
+            sys::vmo_decommit(self.pv, 0, 4096)
+        })?;
         want(
             "pager_fail",
             sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
@@ -2976,10 +2989,9 @@ impl MemRig {
             "pager_query_dirty",
             sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
         )?;
-        want(
-            "pager_writeback_begin",
-            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096),
-        )?;
+        mem_want_again("pager_writeback_begin", || {
+            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096)
+        })?;
         want(
             "pager_writeback_done",
             sys::pager_writeback_done(self.pager, self.pv, 0, 4 * 4096),
