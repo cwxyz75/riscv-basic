@@ -424,24 +424,19 @@ int mapfull_test(void) {
     if (errno != ENOMEM) return 3;
     for (int i = 0; i < made; i++)
         if (munmap(maps[i], 4096) != 0) return 5;
-    /* the room is all back: as many mappings again as the first time. Each mapping is a VMO of its own, and an unmapped VMO's pages and bytes stay charged until
-     * its drain has returned them (INVARIANTS J1: "a dying VMO's frames stay charged until its drain returns them"): on a machine of several harts the drain runs a
-     * moment after the `munmap`, and a mapping asked for in that moment is refused one early. So a round that finds less is undone and made again, for up to two
-     * seconds; what is required is the whole of the room back, and a program that never gets it fails. */
-    int again = 0;
-    for (int attempt = 0; attempt < 200; attempt++) {
-        again = 0;
-        for (; again < MANY; again++) {
-            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) break;
-            maps[again] = p;
-        }
-        for (int i = 0; i < again; i++) munmap(maps[i], 4096);
-        if (again >= made) break;
-        usleep(10000);
+    /* the room is all back: the same mappings again, at the same addresses. (Not "as many again at addresses of the kernel's choosing": the kernel places a mapping at
+     * random, and what a mapping costs in kernel bytes depends on where it falls (a mapping in a 2 MiB span that has a page table costs a region's record, one in a new
+     * span costs a table frame as well), so the count of single pages that fit under the limit differs from one round to the next by a table or two: measured at four
+     * harts, 28 and then 27, with no drain pending (`DRAINS_QUEUED` equal to `DRAINS_DONE`) at every refusal.) The same addresses cost the same. */
+    for (int i = 0; i < made; i++) {
+        void *p = mmap(maps[i], 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (p == MAP_FAILED || p != maps[i]) return 6;
     }
-    if (again == 0) return 4;
-    if (again < made) return 6;
+    for (int i = 0; i < made; i++) munmap(maps[i], 4096);
+    /* and a mapping still works where there was room (the first round's refused address, anywhere: nothing is left half done) */
+    void *last = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (last == MAP_FAILED) return 4;
+    munmap(last, 4096);
     return 0;
 }
 
