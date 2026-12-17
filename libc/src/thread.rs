@@ -1324,6 +1324,44 @@ pub unsafe extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
 
 // ---- time and scheduling helpers ----
 
+/// `prctl`'s options this library has (Linux's numbers): the calling thread's timer slack (T363, VID6).
+const PR_SET_TIMERSLACK: c_int = 29;
+const PR_GET_TIMERSLACK: c_int = 30;
+
+/// `prctl(PR_SET_TIMERSLACK, ns)` sets the calling thread's timer slack, in nanoseconds with no maximum (as Linux's); a sleep or a timer wait of the thread may be
+/// late by up to it so that nearby wakes share one interrupt. 0 sets the slack the thread was made with (its creator's, 50 us for the first thread); a thread in the
+/// real-time band sleeps with none whatever it has set. `prctl(PR_GET_TIMERSLACK)` returns it (as a `long`, so a slack over 2 s is not cut to an `int` as Linux's is).
+/// Any other option is `EINVAL`. The arguments are the registers a variadic call passes them in.
+#[no_mangle]
+pub extern "C" fn prctl(option: c_int, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> c_long {
+    match option {
+        PR_SET_TIMERSLACK => {
+            let r = rt::sys::thread_set_slack(0, arg2);
+            if r.status == 0 {
+                return 0;
+            }
+            crate::errno::set(if r.status == -4 {
+                EINVAL
+            } else {
+                crate::fd::errno_of(r.status)
+            });
+            -1
+        }
+        PR_GET_TIMERSLACK => {
+            let r = rt::sys::thread_slack(0);
+            if r.status == 0 {
+                return r.a1 as c_long;
+            }
+            crate::errno::set(crate::fd::errno_of(r.status));
+            -1
+        }
+        _ => {
+            crate::errno::set(EINVAL);
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sched_yield() -> c_int {
     rt::sys::thread_yield();

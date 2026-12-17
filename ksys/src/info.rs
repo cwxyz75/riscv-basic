@@ -23,11 +23,13 @@ use kcore::pagetable::PhysMem;
 use kcore::vmofam::MemAccess;
 
 /// A live thread's scheduling state, as the machine's scheduler holds it (the THREAD topic's priorities and flags).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SchedReading {
     pub base: u8,
     pub effective: u8,
     pub flags: u8,
+    /// The slack the thread sleeps with in the normal band, as set (nanoseconds).
+    pub timer_slack: u64,
 }
 
 /// What the call reads: the caller's handles, the objects, the process table (a process's state and live
@@ -347,11 +349,12 @@ fn current_thread<X: Machine>(m: &X, w: &mut Words<'_>) {
     sched(m.thread_sched(tid), w);
 }
 
-/// The THREAD topic's last three words: base priority, effective priority, flags (0 for a thread the scheduler does not hold).
+/// The THREAD topic's last four words: base priority, effective priority, flags, timer slack (0 for a thread the scheduler does not hold).
 fn sched(s: Option<SchedReading>, w: &mut Words<'_>) {
     w.push(s.map_or(0, |s| u64::from(s.base)));
     w.push(s.map_or(0, |s| u64::from(s.effective)));
     w.push(s.map_or(0, |s| u64::from(s.flags)));
+    w.push(s.map_or(0, |s| s.timer_slack));
 }
 
 /// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id` (a destroyed object's credit

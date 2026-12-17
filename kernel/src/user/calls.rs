@@ -83,7 +83,9 @@ pub(super) struct KernelMachine {
     current: u64,
     current_tid: kcore::sched::Tid,
     /// The scheduling state of the one thread the THREAD topic asks about (the caller's own for handle 0), read with the CPU times (AC5).
-    sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
+    /// (Not an `Option`: its tag would grow the record, which every call's frame holds, KT13, by the 8 bytes the slack's word added; `sched_live` is a flag beside the other two.)
+    sched: (kcore::sched::Tid, ksys::SchedReading),
+    sched_live: bool,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
     /// The call runs with no object lock (ORG4), so a thread's name is read and written in its record directly, and the caller's own thread is `current_tid`.
@@ -183,7 +185,8 @@ impl KernelMachine {
                 let tid = thread::current();
                 self.current = thread::cpu_ns(tid);
                 self.current_tid = tid;
-                self.sched = sched_of(s, tid).map(|r| (tid, r));
+                (self.sched, self.sched_live) =
+                    sched_of(s, tid).map_or_else(Default::default, |r| ((tid, r), true));
             }
             abi::info::THREAD => self.read_thread(s, &caller.handles, h),
             abi::info::PROCESS => self.read_process(s, &caller.handles, h),
@@ -207,7 +210,8 @@ impl KernelMachine {
                 return;
             }
             self.cpu.push((t, thread::cpu_ns(t)));
-            self.sched = sched_of(s, t).map(|r| (t, r));
+            (self.sched, self.sched_live) =
+                sched_of(s, t).map_or_else(Default::default, |r| ((t, r), true));
         }
     }
 
@@ -276,6 +280,7 @@ fn sched_of(s: &ksys::Shared, tid: kcore::sched::Tid) -> Option<ksys::SchedReadi
                 p.sched_flags.load(core::sync::atomic::Ordering::Relaxed)
             })
             .unwrap_or(0),
+        timer_slack: thread::timer_slack_of(tid).unwrap_or(0),
     })
 }
 
@@ -356,7 +361,7 @@ impl ksys::Machine for KernelMachine {
         true
     }
     fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
-        self.sched.filter(|(t, _)| *t == tid).map(|(_, r)| r)
+        (self.sched_live && self.sched.0 == tid).then_some(self.sched.1)
     }
     fn harts_online(&self) -> u64 {
         crate::smp::online() as u64

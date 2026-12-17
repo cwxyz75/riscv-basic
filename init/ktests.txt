@@ -52,6 +52,7 @@ wait_with_deadline_zero_polls
 wait_times_out_at_the_deadline
 clock_get_is_nanoseconds
 sleep_never_wakes_early
+timer_slack_is_not_capped
 wait_is_woken_by_a_message
 channel_call_round_trip
 channel_call_skips_unrelated_messages

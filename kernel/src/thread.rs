@@ -31,7 +31,7 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::kwindow::BootKthread;
 use kcore::sched::{Prio, State, Tid};
-use kcore::sched2::{HartRq, Home, SchedAttr, MS};
+use kcore::sched2::{HartRq, Home, SchedAttr, DEFAULT_SLACK, MS};
 use kcore::sched_smp::{Rqs, Sched2};
 use klock::ptab::KernelRetire;
 use klock::ttab::{NodeBox, Table};
@@ -1408,7 +1408,7 @@ pub fn spawn_boot(
     arg: usize,
 ) -> Tid {
     let thread = new_boot_kthread(kind, name, entry, arg);
-    register_kthread(thread, prio, default_affinity(), 0)
+    register_kthread(thread, prio, default_affinity(), 0, DEFAULT_SLACK)
 }
 
 /// `spawn_boot` for a thread born with its process's CPU clock (OF2): the first thread of a program the boot loader starts.
@@ -1426,7 +1426,7 @@ pub fn spawn_boot_clocked(
         USER_PARTS.fetch_add(1, Ordering::AcqRel);
     }
     thread.part = part;
-    register_kthread(thread, prio, None, clock)
+    register_kthread(thread, prio, None, clock, DEFAULT_SLACK)
 }
 
 /// (self-test; the boot's kernel threads come through `spawn_boot`) Create a thread that may run on any hart, whatever the default is.
@@ -1445,7 +1445,7 @@ pub fn spawn_free_clocked(
     clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, false);
-    register_kthread(thread, prio, None, clock)
+    register_kthread(thread, prio, None, clock, DEFAULT_SLACK)
 }
 
 /// (self-test) Create a thread that runs only on hart `hart`.
@@ -1479,7 +1479,7 @@ fn spawn_with_affinity(
     affinity: Option<usize>,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, detached);
-    register_kthread(thread, prio, affinity, 0)
+    register_kthread(thread, prio, affinity, 0, DEFAULT_SLACK)
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the priority passed by kernel code is valid (it was chosen in this crate)
@@ -1488,11 +1488,13 @@ fn register_kthread(
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
+    slack: u64,
 ) -> Tid {
     // (class N: the scheduler's queues, timers and maps grow here, and a thread that has been made cannot be refused; `prepare_user_thread` made the
     // room that can be refused: the stack. The one refusal left is a pin to a hart that is offline or going offline, which the kernel's own threads
     // and the test-only pin do not ask for)
-    register_kthread_inner(thread, prio, affinity, clock).expect("valid priority, an online hart")
+    register_kthread_inner(thread, prio, affinity, clock, slack)
+        .expect("valid priority, an online hart")
 }
 
 fn register_kthread_inner(
@@ -1500,6 +1502,7 @@ fn register_kthread_inner(
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
+    slack: u64,
 ) -> Option<Tid> {
     irq::off(|| {
         heap::nofail(|| {
@@ -1517,6 +1520,7 @@ fn register_kthread_inner(
                     SchedAttr { prio, rr: false },
                     affinity,
                     clock,
+                    slack,
                     &home,
                     |tid| {
                         if let Some(mut n) = node.take() {
@@ -1524,6 +1528,7 @@ fn register_kthread_inner(
                             pi_reset(&mut n.value_mut().pi, tid, prio);
                             if let Some(p) = n.value_mut().part.as_deref_mut() {
                                 p.published(tid);
+                                p.set_slack_default(slack);
                             }
                             table.insert(tid, n);
                         }
@@ -1575,7 +1580,7 @@ pub fn start_pin_probe(h: usize) -> bool {
     }
     PIN_PROBE_END.store(false, Ordering::SeqCst);
     let thread = new_kthread("pin_probe", pin_probe, 0, false);
-    match register_kthread_inner(thread, 20, Some(h), 0) {
+    match register_kthread_inner(thread, 20, Some(h), 0, DEFAULT_SLACK) {
         Some(tid) => {
             PIN_PROBE.store(tid, Ordering::SeqCst);
             true
@@ -1625,7 +1630,9 @@ pub fn spawn_prepared(
             USER_PARTS.fetch_add(1, Ordering::AcqRel);
         }
         thread.part = part;
-        register_kthread(thread, prio, pin, clock)
+        // (a thread made by another has its creator's timer slack, as Linux's; the creator is the thread running here, in `thread_spawn` or `process_start`)
+        let slack = irq::off(|| sched().timer_slack_of(running_here())).unwrap_or(DEFAULT_SLACK);
+        register_kthread(thread, prio, pin, clock, slack)
     })
 }
 
@@ -2734,6 +2741,27 @@ pub fn each_user_part_in(shard: usize, mut f: impl FnMut(Tid, &ksys::UserPart)) 
 /// A thread's current priority (its base: nothing donates yet).
 pub fn priority_of(tid: Tid) -> Option<Prio> {
     irq::off(|| sched().priority(tid))
+}
+
+/// A thread's timer slack as set (nanoseconds; the THREAD topic's `timer_slack`).
+pub fn timer_slack_of(tid: Tid) -> Option<u64> {
+    irq::off(|| sched().timer_slack_of(tid))
+}
+
+/// `thread_set_sched`'s SLACK (T363, VID6): a thread's timer slack, applied from its next sleep; 0 sets what it was made with (its creator's, Linux's rule). The thread's
+/// home hart's run-queue lock, as a change of priority takes it, and nothing else.
+pub fn set_timer_slack(tid: Tid, slack: u64) {
+    // (0 is the slack the thread was made with, which its user part keeps, a kernel thread's being the default: read with no lock, under the epoch)
+    let slack = if slack == 0 {
+        with_rec(tid, |r| r.part.as_deref().map(|p| p.slack_default()))
+            .flatten()
+            .unwrap_or(DEFAULT_SLACK)
+    } else {
+        slack
+    };
+    irq::off(|| {
+        let _ = sched().set_timer_slack(tid, slack);
+    });
 }
 
 pub fn set_priority(tid: Tid, prio: Prio) {

@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <time.h>
 #include <search.h>
+#include <sys/prctl.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -413,6 +414,21 @@ static void misc(void) {
     printf("handler saw %d\n", got_signal);
     signal(SIGTERM, SIG_IGN);
     printf("ignored raise %d\n", raise(SIGTERM));
+}
+
+/* T363, VID6: a thread's timer slack through `prctl`, the same lines on a Linux host (the oracle): no maximum (2 s is more than the 1 ms the OS capped it at, and
+ * under the 2^31 ns an `int` return keeps), and 0 sets back the slack the thread was made with. An option that is not known is EINVAL. */
+static void timer_slack(void) {
+    section("timer slack");
+    long made_with = (long)prctl(PR_GET_TIMERSLACK);
+    printf("set 1 s: %d\n", (int)prctl(PR_SET_TIMERSLACK, 1000000000UL));
+    printf("get: %ld\n", (long)prctl(PR_GET_TIMERSLACK));
+    printf("set 2 s: %d\n", (int)prctl(PR_SET_TIMERSLACK, 2000000000UL));
+    printf("get: %ld\n", (long)prctl(PR_GET_TIMERSLACK));
+    printf("set 0: %d\n", (int)prctl(PR_SET_TIMERSLACK, 0UL));
+    printf("back to what it was made with: %d\n", (long)prctl(PR_GET_TIMERSLACK) == made_with);
+    errno = 0;
+    printf("unknown option: %d errno %d\n", (int)prctl(0x7ffe), errno);
 }
 
 static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -961,6 +977,7 @@ int main(int argc, char **argv) {
     files();
     times();
     misc();
+    timer_slack();
     rva23();
     searching();
     threads();

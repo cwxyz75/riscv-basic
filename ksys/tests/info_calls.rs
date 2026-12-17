@@ -80,6 +80,7 @@ impl Machine for Sched {
             base: (tid % 60) as u8 + 1,
             effective: (tid % 60) as u8 + 2,
             flags: 1,
+            timer_slack: tid * 7,
         })
     }
     fn harts_online(&self) -> u64 {
@@ -453,6 +454,7 @@ fn handle_zero_is_the_calling_thread_for_the_thread_topic_only() {
             base_priority: ME % 60 + 1,
             effective_priority: ME % 60 + 2,
             sched_flags: 1,
+            timer_slack: ME * 7,
         }
     );
     for topic in [
@@ -743,6 +745,7 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
             base_priority: 10,
             effective_priority: 11,
             sched_flags: 1,
+            timer_slack: 63,
         }
     );
     ipc::thread_set_suspended(&mut w.objs.cx(), o, true);
@@ -762,6 +765,7 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
             base_priority: 0,
             effective_priority: 0,
             sched_flags: 0,
+            timer_slack: 0,
         }
     );
 }
