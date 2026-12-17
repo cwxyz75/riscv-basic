@@ -1329,7 +1329,7 @@ const PR_SET_TIMERSLACK: c_int = 29;
 const PR_GET_TIMERSLACK: c_int = 30;
 
 /// `prctl(PR_SET_TIMERSLACK, ns)` sets the calling thread's timer slack, in nanoseconds with no maximum (as Linux's); a sleep or a timer wait of the thread may be
-/// late by up to it so that nearby wakes share one interrupt. 0 sets the slack the thread was made with (its creator's, 50 us for the first thread); a thread in the
+/// late by up to it so that nearby wakes share one interrupt. 0 sets the slack the thread was made with (its creator's, 50 us for a thread the kernel made); a thread in the
 /// real-time band sleeps with none whatever it has set. `prctl(PR_GET_TIMERSLACK)` returns it (as a `long`, so a slack over 2 s is not cut to an `int` as Linux's is).
 /// Any other option is `EINVAL`. The arguments are the registers a variadic call passes them in.
 #[no_mangle]

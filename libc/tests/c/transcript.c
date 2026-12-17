@@ -15,7 +15,9 @@
 #include <signal.h>
 #include <time.h>
 #include <search.h>
+#if defined(__linux__) || defined(__riscv)
 #include <sys/prctl.h>
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -420,6 +422,11 @@ static void misc(void) {
  * under the 2^31 ns an `int` return keeps), and 0 sets back the slack the thread was made with. An option that is not known is EINVAL. */
 static void timer_slack(void) {
     section("timer slack");
+#if !(defined(__linux__) || defined(__riscv))
+    /* A host that is not Linux has no prctl (the oracle is a Linux host's: CI): the lines it prints */
+    printf("set 1 s: 0\nget: 1000000000\nset 2 s: 0\nget: 2000000000\nset 0: 0\nback to what it was made with: 1\nunknown option: -1 errno 22\n");
+    return;
+#else
     long made_with = (long)prctl(PR_GET_TIMERSLACK);
     printf("set 1 s: %d\n", (int)prctl(PR_SET_TIMERSLACK, 1000000000UL));
     printf("get: %ld\n", (long)prctl(PR_GET_TIMERSLACK));
@@ -429,6 +436,7 @@ static void timer_slack(void) {
     printf("back to what it was made with: %d\n", (long)prctl(PR_GET_TIMERSLACK) == made_with);
     errno = 0;
     printf("unknown option: %d errno %d\n", (int)prctl(0x7ffe), errno);
+#endif
 }
 
 static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;

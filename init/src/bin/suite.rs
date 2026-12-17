@@ -23508,7 +23508,7 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         "priority 64"
     );
     ensure_eq!(
-        st(sys::thread_set_sched(0, 10, 2)),
+        st(sys::thread_set_sched(0, 10, 4)),
         Some(S::InvalidArgs),
         "a reserved flag"
     );
@@ -48130,6 +48130,34 @@ fn timer_slack_is_not_capped() -> Outcome {
         sys::thread_slack(0).a1 as u64,
         before,
         "the refused calls changed nothing"
+    );
+    // priority 0 with SLACK keeps the priority and the round-robin bit; a priority with SLACK sets all three (the caller's own thread, restored after)
+    let rec = |_what: &str| -> Result<(u64, u64), Detail> {
+        let r = rt::sys::thread_record(0).map_err(|e| detail_of("THREAD", e))?;
+        Ok((r.base_priority, r.sched_flags))
+    };
+    let (prio0, flags0) = rec("start")?;
+    let p = if prio0 > 3 { prio0 - 1 } else { prio0 };
+    ensure_eq!(call(p, 1, 0), Some(S::Ok), "priority and ROUND_ROBIN");
+    ensure_eq!(call(0, 2, 123_456), Some(S::Ok), "slack alone");
+    ensure_eq!(
+        rec("slack alone")?,
+        (p, 1),
+        "slack alone kept the priority and the round-robin bit"
+    );
+    ensure_eq!(sys::thread_slack(0).a1 as u64, 123_456, "and set the slack");
+    ensure_eq!(
+        call(p, 3, 654_321),
+        Some(S::Ok),
+        "priority, ROUND_ROBIN and SLACK"
+    );
+    ensure_eq!(rec("both")?, (p, 1), "both: the priority and the flag");
+    ensure_eq!(sys::thread_slack(0).a1 as u64, 654_321, "both: the slack");
+    ensure_eq!(call(0, 2, before), Some(S::Ok), "the slack put back");
+    ensure_eq!(
+        call(prio0, flags0, 0),
+        Some(S::Ok),
+        "the priority and flags put back"
     );
     // the thread that sleeps with 1 s
     let mut woke = [0u64; 5];
