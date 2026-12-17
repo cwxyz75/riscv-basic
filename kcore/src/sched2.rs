@@ -25,9 +25,8 @@ pub type Prio = u8;
 pub type Time = u64;
 
 pub const MS: Time = 1_000_000;
-/// The default timer slack of a thread in the normal band (SCHED-SMP-SPEC 4.11): 50 microseconds; 0 in the real-time band; at most `MAX_SLACK`.
+/// The default timer slack of a thread in the normal band (SCHED-SMP-SPEC 4.11): 50 microseconds; 0 in the real-time band. A slack has no maximum (T363, VID6: Linux's rule).
 pub const DEFAULT_SLACK: Time = 50_000;
-pub const MAX_SLACK: Time = MS;
 /// The normal band's round robin slice (OD33's 10 ticks, now in nanoseconds).
 pub const TIMESLICE: Time = 10 * MS;
 /// RT window and limits (SCHED-SMP-SPEC 4.5); accounted, not enforced yet.
@@ -1246,7 +1245,7 @@ impl<N: Class> HartRq<N> {
         self.threads.get(&tid)
     }
 
-    fn fresh(&mut self, attr: SchedAttr, state: State) -> Result<Tid, Error> {
+    fn fresh(&mut self, attr: SchedAttr, state: State, slack: Time) -> Result<Tid, Error> {
         if attr.prio > PRIO_MAX {
             return Err(Error::BadPriority);
         }
@@ -1270,7 +1269,7 @@ impl<N: Class> HartRq<N> {
                 slice_left: TIMESLICE,
                 deadline: None,
                 timer_hard: 0,
-                timer_slack: DEFAULT_SLACK,
+                timer_slack: slack,
                 runnable_since: self.now,
                 started: self.now,
                 cpu: 0,
@@ -1288,7 +1287,11 @@ impl<N: Class> HartRq<N> {
     #[allow(clippy::expect_used)] // INVARIANT: the idle thread was just created
     pub fn adopt_idle(&mut self) -> Tid {
         let tid = self
-            .fresh(SchedAttr { prio: 0, rr: false }, State::Running)
+            .fresh(
+                SchedAttr { prio: 0, rr: false },
+                State::Running,
+                DEFAULT_SLACK,
+            )
             .expect("priority 0 is valid");
         self.idle = Some(tid);
         self.cur = Some(tid);
@@ -1394,7 +1397,12 @@ impl<N: Class> HartRq<N> {
     }
 
     pub fn spawn(&mut self, attr: SchedAttr) -> Result<Tid, Error> {
-        let tid = self.fresh(attr, State::Runnable)?;
+        // (a thread made by another has its creator's slack, as Linux's: the one running now; the idle thread's is the default)
+        let slack = self
+            .cur
+            .and_then(|c| self.threads.get(&c))
+            .map_or(DEFAULT_SLACK, |t| t.timer_slack);
+        let tid = self.fresh(attr, State::Runnable, slack)?;
         self.class_enqueue(tid, Enq::New);
         self.reschedule();
         Ok(tid)
@@ -1495,7 +1503,7 @@ impl<N: Class> HartRq<N> {
         let slack = if band(t.eff) == Band::Rt {
             0
         } else {
-            t.timer_slack.min(MAX_SLACK)
+            t.timer_slack
         };
         t.timer_hard = deadline.saturating_add(slack);
         self.timers.insert((deadline, c));
@@ -1748,12 +1756,12 @@ impl<N: Class> HartRq<N> {
         }
     }
 
-    /// Set a thread's timer slack (nanoseconds, clamped to `MAX_SLACK`); it applies to its next sleep.
+    /// Set a thread's timer slack (nanoseconds, no maximum); it applies to its next sleep.
     pub fn set_timer_slack(&mut self, tid: Tid, slack: Time) -> Result<(), Error> {
         self.threads
             .get_mut(&tid)
             .ok_or(Error::NoSuchThread)?
-            .timer_slack = slack.min(MAX_SLACK);
+            .timer_slack = slack;
         Ok(())
     }
 

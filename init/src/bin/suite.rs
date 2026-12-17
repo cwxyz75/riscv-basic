@@ -8626,7 +8626,7 @@ fn timer_set_errors() -> Outcome {
             "a CPU timer is armed"
         );
         ensure_eq!(st(sys::timer_cancel(t)), Some(S::Ok), "cancel a CPU timer");
-        // the slack: keep (u64::MAX) leaves it, a value is clamped to 1 ms
+        // the slack: keep (u64::MAX) leaves it, any other value is the slack (no maximum, T363)
         arm(t, good[1], 0, 250_000)?;
         arm(t, good[1], 0, rt::abi::timer::SLACK_KEEP)?;
         ensure_eq!(
@@ -8641,8 +8641,16 @@ fn timer_set_errors() -> Outcome {
             sys::timer_record(t)
                 .map_err(|r| detail_of("TIMER", r))?
                 .slack,
-            1_000_000,
-            "a slack above 1 ms is clamped"
+            1_000_000_000,
+            "a slack above 1 ms is not clamped (T363)"
+        );
+        arm(t, good[1], 0, u64::MAX - 1)?;
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .slack,
+            u64::MAX - 1,
+            "the largest slack a timer can be given"
         );
         Ok(())
     })();
@@ -23500,7 +23508,7 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         "priority 64"
     );
     ensure_eq!(
-        st(sys::thread_set_sched(0, 10, 2)),
+        st(sys::thread_set_sched(0, 10, 4)),
         Some(S::InvalidArgs),
         "a reserved flag"
     );
@@ -48006,6 +48014,219 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
     Ok(())
 }
 
+// --- Timer slack has no maximum, and a thread sets its own (T363, VID6, OD406) ---------------------------------------------------------
+
+/// What the slack workers found: the slack read back after it was set, the time the 100 ms sleep took (ns), the status of every call, and what a thread the worker made found.
+static SLACK_READ: AtomicU64 = AtomicU64::new(0);
+static SLACK_SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+static SLACK_BAD: AtomicU64 = AtomicU64::new(0);
+static SLACK_CHILD: AtomicU64 = AtomicU64::new(0);
+static SLACK_CHILD_RESET: AtomicU64 = AtomicU64::new(0);
+static SLACK_CHILD_SET: AtomicU64 = AtomicU64::new(0);
+
+const SLACK_1S: u64 = 1_000_000_000;
+
+/// A thread made by the worker: its own slack as it began (its creator's), then after it asked for 0 (what it was made with), then after it set 7 ms.
+extern "C" fn slack_child(_: usize) -> ! {
+    SLACK_CHILD.store(sys::thread_slack(0).a1 as u64, Ordering::SeqCst);
+    let ok1 = sys::thread_set_slack(0, 7_000_000).status == 0;
+    SLACK_CHILD_SET.store(sys::thread_slack(0).a1 as u64, Ordering::SeqCst);
+    let ok2 = sys::thread_set_slack(0, 0).status == 0;
+    SLACK_CHILD_RESET.store(sys::thread_slack(0).a1 as u64, Ordering::SeqCst);
+    sys::thread_exit(if ok1 && ok2 { 0 } else { 1 })
+}
+
+/// `arg` 0: a thread of the normal band; 1: one of the real-time band (priority 40). Each sets 1 s of slack (`PR_SET_TIMERSLACK`'s call), reads it back, makes a thread, and sleeps
+/// 100 ms on an event nobody signals.
+extern "C" fn slack_worker(arg: usize) -> ! {
+    let mut bad = 0;
+    if arg == 1 && sys::thread_set_sched(0, 40, 0).status != 0 {
+        bad |= 1;
+    }
+    if sys::thread_set_slack(0, SLACK_1S).status != 0 {
+        bad |= 2;
+    }
+    SLACK_READ.store(sys::thread_slack(0).a1 as u64, Ordering::SeqCst);
+    if arg == 0 {
+        match new_thread(slack_child, 0) {
+            Ok(c) => {
+                let r = sys::object_wait(c, sig::TERMINATED, sys::clock_get() + 5_000);
+                if r.status != 0 || sys::thread_exit_code(c).a1 != 0 {
+                    bad |= 4;
+                }
+                sys::handle_close(c);
+            }
+            Err(_) => bad |= 8,
+        }
+    }
+    SLACK_BAD.store(bad, Ordering::SeqCst);
+    let gate = sys::event_create().a1 as u64;
+    let start = sys::clock_ns();
+    sys::object_wait_ns(gate, 1 << 24, start + 100_000_000);
+    SLACK_SLEPT_NS.store(sys::clock_ns() - start, Ordering::SeqCst);
+    sys::handle_close(gate);
+    sys::thread_exit(0)
+}
+
+/// Run one slack worker to its end; the time its sleep took (ns).
+fn run_slack_worker(arg: usize) -> Result<u64, Detail> {
+    SLACK_BAD.store(0, Ordering::SeqCst);
+    let w = new_thread(slack_worker, arg)?;
+    let r = sys::object_wait(w, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(w);
+    ensure_eq!(r.status, 0, "the slack worker ended");
+    ensure_eq!(
+        SLACK_BAD.load(Ordering::SeqCst),
+        0,
+        "every call of the worker was answered OK"
+    );
+    Ok(SLACK_SLEPT_NS.load(Ordering::SeqCst))
+}
+
+/// A thread's slack has no maximum, it sets its own with `thread_set_sched`'s SLACK flag (what `prctl(PR_SET_TIMERSLACK)` calls), and a thread it makes has it. On an otherwise
+/// idle hart, 1 s of slack and a 100 ms sleep wake no earlier than 100 ms and no later than 1.1 s (plus the lateness the other timing tests allow); and not at 100 ms: of
+/// five tries one wakes after 300 ms (an interrupt for another reason can end one early, so one is enough; a slack clamped to 1 ms wakes every try at about 100 ms). A thread in the
+/// real-time band with the same slack wakes at its deadline (its slack is 0).
+fn timer_slack_is_not_capped() -> Outcome {
+    // the calls' arguments, on the caller's own thread (nothing is set: every one is refused)
+    let call = |prio: u64, flags: u64, slack: u64| {
+        st(rt::syscall(
+            rt::abi::syscall::THREAD_SET_SCHED,
+            [0, prio as usize, flags as usize, slack as usize, 0, 0],
+        ))
+    };
+    let before = sys::thread_slack(0).a1 as u64;
+    ensure_eq!(
+        call(0, 2, u64::MAX),
+        Some(S::InvalidArgs),
+        "u64::MAX is no slack"
+    );
+    ensure_eq!(
+        call(10, 2, u64::MAX),
+        Some(S::InvalidArgs),
+        "u64::MAX with a priority too"
+    );
+    ensure_eq!(
+        call(0, 0, 5),
+        Some(S::InvalidArgs),
+        "priority 0 without SLACK"
+    );
+    ensure_eq!(
+        call(0, 1, 5),
+        Some(S::InvalidArgs),
+        "priority 0 with ROUND_ROBIN"
+    );
+    ensure_eq!(
+        call(0, 3, 5),
+        Some(S::InvalidArgs),
+        "priority 0 with ROUND_ROBIN and SLACK"
+    );
+    ensure_eq!(
+        call(0, 4, 5),
+        Some(S::InvalidArgs),
+        "a flag that is not defined"
+    );
+    ensure_eq!(
+        sys::thread_slack(0).a1 as u64,
+        before,
+        "the refused calls changed nothing"
+    );
+    // priority 0 with SLACK keeps the priority and the round-robin bit; a priority with SLACK sets all three (the caller's own thread, restored after)
+    let rec = |_what: &str| -> Result<(u64, u64), Detail> {
+        let r = rt::sys::thread_record(0).map_err(|e| detail_of("THREAD", e))?;
+        Ok((r.base_priority, r.sched_flags))
+    };
+    let (prio0, flags0) = rec("start")?;
+    let p = if prio0 > 3 { prio0 - 1 } else { prio0 };
+    ensure_eq!(call(p, 1, 0), Some(S::Ok), "priority and ROUND_ROBIN");
+    ensure_eq!(call(0, 2, 123_456), Some(S::Ok), "slack alone");
+    ensure_eq!(
+        rec("slack alone")?,
+        (p, 1),
+        "slack alone kept the priority and the round-robin bit"
+    );
+    ensure_eq!(sys::thread_slack(0).a1 as u64, 123_456, "and set the slack");
+    ensure_eq!(
+        call(p, 3, 654_321),
+        Some(S::Ok),
+        "priority, ROUND_ROBIN and SLACK"
+    );
+    ensure_eq!(rec("both")?, (p, 1), "both: the priority and the flag");
+    ensure_eq!(sys::thread_slack(0).a1 as u64, 654_321, "both: the slack");
+    ensure_eq!(call(0, 2, before), Some(S::Ok), "the slack put back");
+    ensure_eq!(
+        call(prio0, flags0, 0),
+        Some(S::Ok),
+        "the priority and flags put back"
+    );
+    // the thread that sleeps with 1 s
+    let mut woke = [0u64; 5];
+    let mut long = false;
+    for slot in woke.iter_mut() {
+        let slept = run_slack_worker(0)?;
+        *slot = slept;
+        ensure_eq!(
+            SLACK_READ.load(Ordering::SeqCst),
+            SLACK_1S,
+            "the slack reads back as set (PR_GET_TIMERSLACK)"
+        );
+        ensure!(
+            slept >= 100_000_000,
+            "a sleep of 100 ms ended after {slept} ns, early"
+        );
+        ensure!(
+            loose() || slept <= SLACK_1S + 100_000_000 + 250_000_000,
+            "a sleep of 100 ms with 1 s of slack took {slept} ns"
+        );
+        if slept >= 300_000_000 {
+            long = true;
+            break;
+        }
+    }
+    ensure!(long, "five sleeps of 100 ms with 1 s of slack all ended within 300 ms: {woke:?} ns (the slack is capped)");
+    // a thread it made began with the 1 s, set 7 ms, and asked for 0: what it was made with
+    ensure_eq!(
+        SLACK_CHILD.load(Ordering::SeqCst),
+        SLACK_1S,
+        "a new thread has its creator's slack"
+    );
+    ensure_eq!(
+        SLACK_CHILD_SET.load(Ordering::SeqCst),
+        7_000_000,
+        "and sets its own"
+    );
+    ensure_eq!(
+        SLACK_CHILD_RESET.load(Ordering::SeqCst),
+        SLACK_1S,
+        "0 sets the slack it was made with"
+    );
+    // the real-time thread: slack 0 whatever it set, so it wakes at its deadline (the bound of the real-time probe, a few times over: no hogs run here)
+    let mut late = [0u64; 3];
+    let mut punctual = false;
+    for slot in late.iter_mut() {
+        let slept = run_slack_worker(1)?;
+        ensure_eq!(
+            SLACK_READ.load(Ordering::SeqCst),
+            SLACK_1S,
+            "a real-time thread's slack reads as set"
+        );
+        ensure!(
+            slept >= 100_000_000,
+            "a real-time sleep of 100 ms ended after {slept} ns, early"
+        );
+        *slot = slept - 100_000_000;
+        if *slot <= 30_000_000 {
+            punctual = true;
+            break;
+        }
+    }
+    ensure!(
+        punctual,
+        "a real-time thread with 1 s of slack woke {late:?} ns late three times (its slack is 0)"
+    );
+    Ok(())
+}
+
 // --- The priority-inheritance futex (L23, SCHED-SMP-SPEC 4.8 and 6.2) ---------------------------------------------------------------
 //
 // The lock word is 64 bits and 8-byte aligned (OD289): 0 (free) or the owner's tid (bits 0-61, so every thread id fits, the `ff=tid` boots' above 2^32
@@ -57947,6 +58168,7 @@ pub fn app_main() -> i32 {
         ),
         ("clock_get_is_nanoseconds", clock_get_is_nanoseconds),
         ("sleep_never_wakes_early", sleep_never_wakes_early),
+        ("timer_slack_is_not_capped", timer_slack_is_not_capped),
         ("wait_is_woken_by_a_message", wait_is_woken_by_a_message),
         ("channel_call_round_trip", channel_call_round_trip),
         (

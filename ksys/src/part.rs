@@ -120,6 +120,9 @@ pub struct UserPart {
     /// The thread is on a page fault's path (OMM3, X7): set and cleared by the thread itself around its full fault, read by itself (its waits' copy sync and
     /// drain take switch points, never a preemption window, while it is set). `Relaxed`: the thread's own.
     pub in_fault: AtomicBool,
+    /// The timer slack the thread was made with (its creator's: Linux's `default_timer_slack_ns`): what a `thread_set_sched` of slack 0 sets back. Set once, when the
+    /// record is published, before anyone else can see it.
+    slack_default: u64,
     state: Spin<UThread, HookMachine>,
 }
 
@@ -146,6 +149,7 @@ impl UserPart {
             sched_flags: AtomicU8::new(sched_flags),
             ended: AtomicBool::new(false),
             in_fault: AtomicBool::new(false),
+            slack_default: kcore::sched2::DEFAULT_SLACK,
             state: Spin::new(Class::Thread, 0, t),
         }
     }
@@ -168,6 +172,16 @@ impl UserPart {
 
     pub fn pid(&self) -> u64 {
         self.pid
+    }
+
+    /// The thread is made with timer slack `slack` (its creator's): what a `thread_set_sched` of slack 0 sets back. Before the record is published.
+    pub fn set_slack_default(&mut self, slack: u64) {
+        self.slack_default = slack;
+    }
+
+    /// The timer slack the thread was made with.
+    pub fn slack_default(&self) -> u64 {
+        self.slack_default
     }
 
     /// Take the thread's lock.

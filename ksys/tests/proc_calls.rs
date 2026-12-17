@@ -1072,14 +1072,67 @@ fn thread_target_and_set_sched_rows() {
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 2)),
-        Err(Status::InvalidArgs)
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 4)),
+        Err(Status::InvalidArgs),
+        "a flag that is not defined"
     );
     assert_eq!(
         ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 1))
-            .map(|t| (t.tid, t.prio, t.flags)),
-        Ok((other, 5, 1))
+            .map(|t| (t.tid, t.prio, t.flags, t.slack)),
+        Ok((other, 5, 1, None))
     );
+    // T363, VID6: the SLACK flag (`a3` is the slack, nanoseconds; priority 0 keeps the priority and the round-robin bit; `u64::MAX` is refused)
+    let sl = |prio, flags, slack| [th.0, prio, flags, slack, 0, 0];
+    let tgt = |w: &mut W, args| {
+        ksys::thread_set_sched_target(&w.objs, &w.procs, &mut w.jobs, 1, &dir, me_tid, args)
+            .map(|t| (t.tid, t.prio, t.flags, t.slack))
+    };
+    assert_eq!(
+        tgt(&mut w, sl(0, 2, 2_000_000_000)),
+        Ok((other, 0, 0, Some(2_000_000_000))),
+        "slack alone: no priority, so the base priority and the round-robin bit are kept"
+    );
+    assert_eq!(tgt(&mut w, sl(7, 3, 5)), Ok((other, 7, 1, Some(5))), "both");
+    assert_eq!(
+        tgt(&mut w, sl(7, 2, 0)),
+        Ok((other, 7, 0, Some(0))),
+        "0: the slack it was made with"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 2, u64::MAX - 1)),
+        Ok((other, 0, 0, Some(u64::MAX - 1)))
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 2, u64::MAX)),
+        Err(Status::InvalidArgs),
+        "u64::MAX is not a slack"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(7, 2, u64::MAX)),
+        Err(Status::InvalidArgs),
+        "with a priority too"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 0, 5)),
+        Err(Status::InvalidArgs),
+        "priority 0 without SLACK"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 1, 5)),
+        Err(Status::InvalidArgs),
+        "priority 0 with ROUND_ROBIN alone"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 3, 5)),
+        Err(Status::InvalidArgs),
+        "priority 0 with ROUND_ROBIN and SLACK"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(7, 0, u64::MAX)),
+        Ok((other, 7, 0, None)),
+        "a3 is read only with SLACK"
+    );
+    assert_eq!(tgt(&mut w, sl(64, 2, 5)), Err(Status::InvalidArgs));
     let low = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.jobs
         .set_sched(

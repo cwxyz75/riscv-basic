@@ -1333,6 +1333,25 @@ pub mod sys {
             [thread as usize, priority as usize, flags as usize, 0, 0, 0],
         )
     }
+    /// Set a thread's timer slack alone (`thread_set_sched` with `SLACK` and priority 0: the base priority and the round-robin bit are kept), in nanoseconds with no
+    /// maximum, applied from its next sleep; 0 sets what the thread was made with (its creator's slack); `u64::MAX` is INVALID_ARGS. `thread` 0 is the caller.
+    pub fn thread_set_slack(thread: u64, slack: u64) -> Ret {
+        syscall(
+            THREAD_SET_SCHED,
+            [
+                thread as usize,
+                0,
+                abi::sched_flags::SLACK as usize,
+                slack as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// A thread's timer slack as set (`a1`, nanoseconds; 0 once it has ended); handle 0 names the calling thread: the THREAD topic.
+    pub fn thread_slack(thread: u64) -> Ret {
+        thread_record(thread).map_or_else(|e| e, |r| ok(r.timer_slack, 0))
+    }
     pub fn job_kill(job: u64, code: i32) -> Ret {
         syscall(JOB_KILL, [job as usize, code as usize, 0, 0, 0, 0])
     }

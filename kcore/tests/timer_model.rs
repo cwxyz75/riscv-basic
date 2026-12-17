@@ -59,7 +59,11 @@ impl M {
         self.armed() && !self.signaled && self.next().is_some() && self.flying.is_none()
     }
     fn hard(&self) -> u64 {
-        self.next().unwrap().saturating_add(self.slack)
+        // (T363: a slack has no maximum; the sum saturates, and stays below NEVER, which means "not waiting")
+        self.next()
+            .unwrap()
+            .saturating_add(self.slack)
+            .min(NEVER - 1)
     }
     /// The instants not taken that are at or before `now`, by enumeration.
     fn count(&self, now: u64) -> u64 {
@@ -113,7 +117,7 @@ impl World {
             hart,
             d0: NEVER,
             period: 0,
-            slack: slack.min(kcore::timer::MAX_SLACK),
+            slack,
             taken: 0,
             signaled: false,
             flying: None,
@@ -130,7 +134,7 @@ impl World {
         m.d0 = spec.deadline;
         m.period = spec.period;
         if let Some(sl) = spec.slack {
-            m.slack = sl.min(kcore::timer::MAX_SLACK);
+            m.slack = sl;
         }
         m.taken = 0;
         m.signaled = false;
@@ -337,6 +341,16 @@ fn raise_blind(t: &mut Tab, p: Popped, _now: u64) -> bool {
     true
 }
 
+/// A slack: mostly the small figures of the model's time scale, and sometimes 10 s, a random figure up to 10 s, or the largest a timer can be given (T363: no maximum).
+fn slack(rng: &mut Rng) -> u64 {
+    match rng.below(10) {
+        0 => 10_000_000_000,
+        1 => rng.below(10_000_000_000),
+        2 => u64::MAX - 1,
+        _ => rng.below(120),
+    }
+}
+
 fn spec(rng: &mut Rng, now: u64) -> Spec {
     let deadline = match rng.below(10) {
         0 => NEVER,
@@ -351,7 +365,7 @@ fn spec(rng: &mut Rng, now: u64) -> Spec {
         slack: if rng.chance(30) {
             None
         } else {
-            Some(rng.below(120))
+            Some(slack(rng))
         },
     }
 }
@@ -366,7 +380,7 @@ fn random_sequences_agree_with_the_reference() {
             let pick = |rng: &mut Rng| live[rng.below(live.len() as u64) as usize];
             match rng.below(16) {
                 0 | 1 if w.t.live() < 40 => {
-                    w.create(rng.below(HARTS as u64) as usize, rng.below(80))
+                    w.create(rng.below(HARTS as u64) as usize, slack(&mut rng))
                 }
                 2..=4 if !live.is_empty() => {
                     let i = pick(&mut rng);
@@ -588,6 +602,73 @@ fn slack_coalesces_a_timer_that_is_due_with_one_that_is_not_yet_hard() {
     assert_eq!(t.expire(0, 120, &mut out), 2);
     assert_eq!(out[0], Some(id(b)));
     assert_eq!(out[1], Some(id(a)));
+}
+
+/// T363, VID6: a timer's slack has no maximum. At the clock's real scale (seconds), a timer with 5 s of slack and a deadline 1 s away has a hard expiry 6 s away, and the
+/// hardware timer is armed for it; with the largest slack a timer can be given (`u64::MAX - 1`) the hard expiry saturates below `NEVER` (which means "not waiting"), the timer is
+/// still in the queue, and it fires when another interrupt finds its deadline passed, never before the deadline.
+#[test]
+fn a_slack_has_no_maximum_and_a_hard_expiry_saturates() {
+    const S: u64 = 1_000_000_000;
+    let (mut t, h) = set_with_hints();
+    let (a, b) = (t.alloc(0, 5 * S).unwrap(), t.alloc(0, 0).unwrap());
+    let spec = |deadline, slack| Spec {
+        clock: 0,
+        deadline,
+        period: 0,
+        slack,
+    };
+    t.set(a, 0, 0, spec(S, None)); // created with 5 s: soft 1 s, hard 6 s
+    assert_eq!(h.hard(0), Some(6 * S), "5 s of slack is 5 s, not 1 ms");
+    let mut out = [None; BATCH];
+    assert_eq!(t.expire(0, S - 1, &mut out), 0, "never before the deadline");
+    t.set(a, 0, 0, spec(S, Some(u64::MAX - 1)));
+    assert_eq!(h.hard(0), Some(u64::MAX - 1), "saturated, below NEVER");
+    t.audit().unwrap();
+    assert_eq!(t.expire(0, S - 1, &mut out), 0, "never before the deadline");
+    // another timer's hard expiry makes one: the first timer's deadline has passed, so it fires with it
+    t.set(b, 0, 0, spec(50 * S, Some(0)));
+    assert_eq!(h.hard(0), Some(50 * S));
+    assert_eq!(t.expire(0, 50 * S, &mut out), 2);
+    assert_eq!(out[0], Some(id(b)));
+    assert_eq!(out[1], Some(id(a)));
+}
+
+/// The same on a CPU clock's timer (`Timer::set_cpu`): a slack of 5 s is read back as 5 s, and `u64::MAX - 1` as itself.
+#[test]
+fn a_cpu_clock_timer_keeps_any_slack_too() {
+    use kcore::timer::{CpuSource, CpuSubject, Timer, TimerSet};
+    struct Src;
+    impl CpuSource for Src {
+        fn sync(&self) {}
+        fn thread_cpu(&self, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn process_cpu(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn thread_alarm(&self, _: u64, _: u64) {}
+        fn process_alarm(&self, _: u32, _: u64) {}
+    }
+    static SRC: Src = Src;
+    let mut ts = TimerSet::new();
+    ts.set_cpu_source(&SRC);
+    let qs = ts.queues().unwrap().clone();
+    ts.reserve().unwrap();
+    let mut t = Timer::new(0, 5_000_000_000);
+    assert_eq!(t.reading(0).slack, 5_000_000_000, "made with 5 s");
+    t.enter(&qs, id(0));
+    for slack in [5_000_000_000, u64::MAX - 1] {
+        let spec = Spec {
+            clock: abi::timer::CLOCK_THREAD_CPU,
+            deadline: 100,
+            period: 0,
+            slack: Some(slack),
+        };
+        let plan = ts.cpu_plan(id(0), spec, CpuSubject::Thread(1)).unwrap();
+        t.set_cpu(&qs, id(0), spec, plan);
+        assert_eq!(t.reading(0).slack, slack);
+    }
 }
 
 #[test]

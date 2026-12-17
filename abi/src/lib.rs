@@ -807,6 +807,9 @@ pub mod info {
             effective_priority,
             /// Its scheduling flags (`thread_set_sched`: bit 0 round robin; 0 once it has ended).
             sched_flags,
+            /// Its timer slack in nanoseconds, as set (`thread_set_sched`'s `SLACK`; a thread in the real-time band sleeps with 0 whatever this says); 0 once it has ended
+            /// (ABI 25.6).
+            timer_slack,
         }
     }
 
@@ -1598,6 +1601,14 @@ pub mod user {
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
+}
+
+/// `thread_set_sched`'s flags (SYSCALLS.md).
+pub mod sched_flags {
+    /// Round robin within the priority level.
+    pub const ROUND_ROBIN: u64 = 1;
+    /// `a3` is the thread's new timer slack in nanoseconds (T363, ABI 25.6). Not `u64::MAX`; 0 sets the slack the thread was made with.
+    pub const SLACK: u64 = 2;
 }
 
 /// `thread_spawn` (SYSCALLS.md): the argument record and its limits.
