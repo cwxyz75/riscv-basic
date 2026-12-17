@@ -444,3 +444,39 @@ fn a_walk_paused_on_a_hidden_node_under_a_hidden_node_visits_the_survivor_both_m
     assert!(done, "the cursor stood on the hidden node");
     assert_eq!(visited, vec![11], "C1's mapper is visited");
 }
+
+/// VID4 re-review (M1): the other way round: the survivor of both merges is the hidden parent's other child that the walk has already walked (it is before the node in
+/// the parent), and it is not walked again. Together with the test above: the survivor is walked if it was not, and skipped if it was (identified by its uid).
+#[test]
+fn a_walk_paused_on_a_hidden_node_does_not_walk_the_walked_sibling_that_takes_the_grandparents_seat(
+) {
+    let _serial = serial();
+    let (mut w, root) = W::new(4);
+    let s = w.child(root, 4, ChildMode::Private);
+    let c1 = w.child(s, 4, ChildMode::Snapshot);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, c1.id, 0, &[5])
+        .unwrap();
+    let c2 = w.child(c1, 4, ChildMode::Snapshot);
+    w.map(22, s, 4, Perms::R);
+    let nodes = w.vmos.subtree_nodes(root.id);
+    assert_eq!(nodes[2].0, s.id);
+    let h2 = nodes[3].0;
+    let mut walk = MapperWalk::new_of(&w.vmos, root, 0, 4).with_budget(1);
+    let mut visited = Vec::new();
+    let mut done = false;
+    for _ in 0..10_000 {
+        match walk.next(&w.vmos) {
+            WalkStep::Visit(v) => visited.push(v.owner),
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
+        if !done && walk.cursor_node() == h2 {
+            w.vmos.release(&mut w.mm, &mut w.jobs, c2.id).unwrap();
+            w.vmos.release(&mut w.mm, &mut w.jobs, c1.id).unwrap();
+            done = true;
+        }
+    }
+    assert!(done);
+    assert_eq!(visited, vec![22], "S walked once");
+}

@@ -1740,6 +1740,9 @@ pub struct Pre {
     /// For a node whose parent is a hidden node (VID4: it may merge away into its other child, when `anchor` is the grandparent at the parent's seat): the parent's uid
     /// (0: the parent is not hidden) and the node's own seat in it, so that a parent that is still there is gone on from inside, after the node's seat, and never from its start.
     via: (u64, u64),
+    /// With `via`: the uid of the first child of the hidden parent when it was seated before the node (a node the cursor has walked; 0: none), so that the survivor that takes the
+    /// parent's seat in the grandparent is skipped if it is that one and walked if it is not (VID4 review: the walked side may be the one that survives).
+    walked: u64,
     /// The node's children are done: the next move is to a sibling or up.
     up: bool,
     /// The walk goes on from the first child of `anchor` **after** its seat (the nodes at and before it were visited or are the dead node's own place), else from the first at
@@ -1783,6 +1786,7 @@ impl Pre {
         base: 0,
         anchor: Anc::NONE,
         via: (0, 0),
+        walked: 0,
         up: false,
         after: [true; 2],
         restarts: 0,
@@ -1796,6 +1800,7 @@ impl Pre {
             base: 0,
             anchor: Anc::NONE,
             via: (0, 0),
+            walked: 0,
             up: false,
             after: [true; 2],
             restarts: 0,
@@ -3107,7 +3112,8 @@ impl Vmos {
     #[inline(never)]
     fn pre_recover(&self, root: VmoRef, end: u64, cur: &mut Pre, left: &mut u64) -> Recovered {
         let a = cur.anchor;
-        let Some(next) = self.child_from(a.id, a.uid, a.seat, cur.after[0]) else {
+        let after = self.anchor_after(cur);
+        let Some(next) = self.child_from(a.id, a.uid, a.seat, after) else {
             return Recovered::Restart;
         };
         // (a hidden parent that is still there: on from inside it, after the dead node's seat, never from its start)
@@ -3144,6 +3150,22 @@ impl Vmos {
         }
     }
 
+    /// Goes the walk on **after** the anchor's seat (`Pre::after`)? For a node under a hidden parent that has merged away, the node at the grandparent's seat is the survivor:
+    /// the walked one (`Pre::walked`) is skipped, any other is walked.
+    fn anchor_after(&self, cur: &Pre) -> bool {
+        if cur.via.0 == 0 {
+            return cur.after[0];
+        }
+        let a = cur.anchor;
+        let at_seat = self
+            .child_from(a.id, a.uid, a.seat, false)
+            .flatten()
+            .filter(|&(seat, _)| seat == a.seat)
+            .and_then(|(_, id)| self.vmo(id))
+            .map(|n| n.uid);
+        cur.walked != 0 && at_seat == Some(cur.walked)
+    }
+
     /// The hidden parent `via.0` (uid) of the dead node, if it is still the child of the grandparent `a` at the seat it had: its id, its base, and the first of its children
     /// after the dead node's seat `via.1`. A frame of its own (KT13).
     #[inline(never)]
@@ -3174,6 +3196,7 @@ impl Vmos {
         cur.base = base;
         cur.anchor = Anc::NONE;
         cur.via = (0, 0);
+        cur.walked = 0;
         cur.after = [true; 2];
         cur.up = up;
         let Some(v) = self.vmo(id) else {
@@ -3216,6 +3239,12 @@ impl Vmos {
                     base: par_base.saturating_sub(gl.offset),
                     seat: pv.place,
                 };
+                cur.walked = pv
+                    .children
+                    .from(0, false)
+                    .filter(|&(seat, _)| seat < v.place)
+                    .and_then(|(_, id)| self.vmo(id))
+                    .map_or(0, |n| n.uid);
                 cur.after[0] = !rest && cur.after[1];
             }
         }

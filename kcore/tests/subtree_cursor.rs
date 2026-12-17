@@ -172,7 +172,7 @@ fn a_child_merged_into_its_hidden_nodes_place_leaves_the_siblings_after_it_to_vi
 }
 
 /// A cursor whose node has gone (freed, or its id naming another VMO now) goes on from the node's parent, to the siblings after its seat: nothing is visited
-/// again, nothing is missed, and no restart is counted. (A cursor that took the id for the node it stood on would go on from another VMO's seat.)
+/// again, nothing is missed, and no restart is counted (a node put in the seat since the walk began shows the changed state). (A cursor that took the id for the node it stood on would go on from another VMO's seat.)
 #[test]
 fn a_cursor_whose_node_went_goes_on_from_its_parent() {
     for reissue in [false, true] {
@@ -195,21 +195,16 @@ fn a_cursor_whose_node_went_goes_on_from_its_parent() {
             w.vmos.release(&mut w.mm, &mut w.jobs, p[1].id).unwrap();
         }
         let after = w.rest(&mut walk);
-        // (a node gone leaves its seat empty: the siblings after it. A node put in its place, the same id and seat with another uid, takes the seat and is walked
-        // again, counted)
-        if reissue {
-            assert_eq!(after, set(&[51, 52, 53]), "reissue");
-            assert_eq!(walk.restarts(), 1, "reissue: the revisit is counted");
-        } else {
-            assert_eq!(after, set(&[52, 53]), "gone");
-            assert_eq!(walk.restarts(), 0, "gone: no restart");
-        }
+        // (a node gone leaves its seat empty: the siblings after it. A node put in its place, the same id and seat with another uid, was made after the walk began
+        // and shows the changed state: it is not walked, VID4 (the walk goes on after the seat), and no restart is counted either way)
+        assert_eq!(after, set(&[52, 53]), "reissue: {reissue}");
+        assert_eq!(walk.restarts(), 0, "no restart, reissue: {reissue}");
         assert!(walk.is_done());
     }
 }
 
 /// The cursor is on the child of a hidden node, and that child goes: the hidden node merges into the other child (which takes its seat), so the parent has gone
-/// too. The walk goes on from the grandparent at the parent's seat, which finds the merged child (looked at again) and the siblings after it. No restart.
+/// too. The walk goes on from the grandparent at the parent's seat, which finds the siblings after it; the merged child was walked before the cursor came and is not walked again (VID4). No restart.
 #[test]
 fn a_cursor_whose_node_and_parent_went_goes_on_from_the_grandparent() {
     let (mut w, root) = W::new();
@@ -233,12 +228,12 @@ fn a_cursor_whose_node_and_parent_went_goes_on_from_the_grandparent() {
     assert_eq!(w.vmos.parent_of(q.id), Some(root.id), "the merge happened");
     assert_eq!(w.vmos.audit_families(true), Ok(()));
     let after = w.rest(&mut walk);
-    assert_eq!(after, set(&[43, 41, 42]), "q again, then the siblings");
     assert_eq!(
-        walk.restarts(),
-        1,
-        "q, which took h's seat, is walked again: counted"
+        after,
+        set(&[41, 42]),
+        "q, which took h's seat, was walked before it (VID4: not walked again); then the siblings"
     );
+    assert_eq!(walk.restarts(), 0, "no restart");
 }
 
 /// Only when the node and its anchor have both gone does the walk begin again from the VMO (counted), and it then visits what is left.
@@ -269,7 +264,7 @@ fn a_cursor_with_no_ancestor_left_begins_again() {
 }
 
 /// The cursor stands on a hidden node H (none of its children visited) and one of H's children goes: H merges into the other, which takes H's seat. The walk goes
-/// on from H's parent at H's seat and finds the survivor: its owner is visited, and the recovery is counted (a node that took the seat is walked again).
+/// on from H's parent at H's seat and finds the survivor: its owner is visited, and the recovery is counted (the survivor that took the seat was not walked, and is).
 #[test]
 fn a_cursor_on_a_hidden_node_that_merges_finds_the_child_that_took_its_seat() {
     let (mut w, root) = W::new();
@@ -302,7 +297,11 @@ fn a_cursor_on_a_hidden_node_that_merges_finds_the_child_that_took_its_seat() {
         "the child that took h's seat was missed: {after:?}"
     );
     assert!(after.contains(&41));
-    assert_eq!(walk.restarts(), 1, "the revisit is counted");
+    assert_eq!(
+        walk.restarts(),
+        0,
+        "no restart: the survivor is simply walked"
+    );
 }
 
 /// A node the cursor stands on dies after every visit (the fork-and-exit churn): the walk still ends, visits every owner once, and counts no restart.

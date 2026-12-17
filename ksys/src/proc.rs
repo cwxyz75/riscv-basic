@@ -3530,8 +3530,9 @@ struct CloneCall {
 
 /// The pages at the start of `(from, pages)` of VMO `vmo` that nothing in its chain holds (`Vmos::uncommitted_prefix_step`), a slice at a time (VID4): a slice
 /// that spends its budget ends the section (`MemAccess::end`: `fam` goes on with a section of the family that is still open, so asking again is not enough) and the next
-/// opens by the VMO's `VmoRef`; a family that changed meanwhile makes the walk begin again, and after two such restarts it finishes in one hold. The section the last
-/// slice leaves open is the one the caller acts on the gap in (`clone_grown`).
+/// opens by the VMO's `VmoRef`; a family that changed meanwhile makes the walk begin again, and after two such restarts it finishes in one hold. The gap is used in
+/// later sections of the clone (`clone_grown` makes the lower part's VMO in one of its own, `clone_part` opens the source again): the source's address space is held, and
+/// the clone checks what it maps against the VMO then.
 pub fn uncommitted_gap<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,

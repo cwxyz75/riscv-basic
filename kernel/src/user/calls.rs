@@ -1646,6 +1646,21 @@ fn supply_begin(
     })
 }
 
+/// The last section of `pager_supply`, and what follows it: the frames moved, then the waits for them end and the source's mark is down. A frame of its own (KT13).
+#[inline(never)]
+fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
+    let (ending, r) = mem_section(false, |m| {
+        ksys::pager::pager_supply_finish(&mut *m.mem, call)
+    });
+    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
+        ksys::pager::end_waits(&mut env, &ending);
+    }
+    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
+    super::fence::ended(&[call.source()]);
+    r
+}
+
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
 ///
 /// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
@@ -1658,16 +1673,7 @@ pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
         return bad(e);
     }
     walk_run(call.walk);
-    let (ending, r) = mem_section(false, |m| {
-        ksys::pager::pager_supply_finish(&mut *m.mem, &call)
-    });
-    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
-    if let Some(mut env) = super::pagers::KernelEnv::new() {
-        ksys::pager::end_waits(&mut env, &ending);
-    }
-    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
-    super::fence::ended(&[call.source()]);
-    match r {
+    match supply_finish(&call) {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
