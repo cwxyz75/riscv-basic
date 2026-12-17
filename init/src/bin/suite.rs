@@ -50815,20 +50815,47 @@ fn started_run_in(
         ..Startup::default()
     };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-        d
-    })?;
-    // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-    let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine))?;
-    sys::handle_close(spawn_mine);
-    let got = read_to_end(out_mine)?;
-    wait_ended(p, 30_000_000_000)?;
-    sys::handle_close(sig_mine);
-    let code = sys::process_exit_code(p).a1 as i64;
-    sys::handle_close(p);
-    sys::handle_close(out_mine);
+    // (a failure anywhere in the run ends both jobs, and so the program and every child it started, closes what the run still held and waits for the teardown: a
+    // test that failed and left them alive kept the machine's memory, and every test after it met a full machine. `a_c_program_waits_for_200_children_by_events`
+    // had 170 children running when the room (about 33,000 pages of 50,000 at the start of the suite) ran out)
+    let mut p = 0u64;
+    let mut run = || -> Result<(u32, Vec<u8>, i64), Detail> {
+        p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+        // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
+        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine));
+        sys::handle_close(spawn_mine);
+        let spawned = spawned?;
+        let got = read_to_end(out_mine)?;
+        wait_ended(p, 30_000_000_000)?;
+        sys::handle_close(sig_mine);
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        sys::handle_close(out_mine);
+        Ok((spawned, got, code))
+    };
+    let (spawned, got, code) = match run() {
+        Ok(r) => r,
+        Err(e) => {
+            sys::job_kill(j, -1);
+            sys::job_kill(kids, -1);
+            // (the handles the run did not close: `p` and the two ends of ours that only its last steps close)
+            if p != 0 {
+                sys::handle_close(p);
+            }
+            sys::handle_close(out_mine);
+            sys::handle_close(sig_mine);
+            let _ = job_settled_within(j, R::Processes, 0, 30_000);
+            let _ = job_settled_within(kids, R::Processes, 0, 30_000);
+            sys::handle_close(j);
+            sys::handle_close(kids);
+            sys::handle_close(root);
+            return Err(e);
+        }
+    };
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
@@ -57491,6 +57518,40 @@ pub fn app_main() -> i32 {
             process_start_argument_checks,
         ),
         ("fetch_the_program_image", fetch_the_program_image),
+        // (the tests that need the most room at once: a 128 MiB stack is 32,768 pages, a LARGE VMO needs its frames in runs. The machine has about 50,000 pages of room at the
+        // start of the suite and 32,600 after the tests before these have left what they leave (kernel objects' slabs, the servers each one started), a few hundred pages
+        // short of a stack of 128 MiB, so they run with the 200 children and the 63 forks below, while the room is there)
+        (
+            "thread_spawn_takes_a_128_mib_stack",
+            thread_spawn_takes_a_128_mib_stack,
+        ),
+        (
+            "a_stack_longer_than_a_slice_is_built_and_freed_in_slices",
+            a_stack_longer_than_a_slice_is_built_and_freed_in_slices,
+        ),
+        (
+            "thread_spawn_takes_windows_in_slices",
+            thread_spawn_takes_windows_in_slices,
+        ),
+        (
+            "fenced_writers_wake_at_the_walks_end_on_four_harts",
+            fenced_writers_wake_at_the_walks_end_on_four_harts,
+        ),
+        (
+            "a_large_vmo_maps_with_no_level_zero_tables",
+            a_large_vmo_maps_with_no_level_zero_tables,
+        ),
+        // (these two hold the most live processes of the suite at once, 200 children of about 205 pages (800 KiB) each and 63 forks of about 580 pages: more than the
+        // 256 MiB machine has room for once the tests before them have left their servers' and the kernel's own growth (about 33,000 pages of room of 50,000 at the
+        // start of the suite). They run while the machine is fresh: at 33,000 pages the first got 170 children and the second 58 forks)
+        (
+            "a_c_program_waits_for_200_children_by_events",
+            a_c_program_waits_for_200_children_by_events,
+        ),
+        (
+            "a_fork_bomb_stops_at_the_allowance",
+            a_fork_bomb_stops_at_the_allowance,
+        ),
         (
             "child_exit_code_and_terminated_signal",
             child_exit_code_and_terminated_signal,
@@ -58361,10 +58422,6 @@ pub fn app_main() -> i32 {
             a_program_lowered_to_one_process_gets_eagain_from_fork,
         ),
         (
-            "a_fork_bomb_stops_at_the_allowance",
-            a_fork_bomb_stops_at_the_allowance,
-        ),
-        (
             "a_c_programs_mmap_rounds_leak_no_objects",
             a_c_programs_mmap_rounds_leak_no_objects,
         ),
@@ -58443,10 +58500,6 @@ pub fn app_main() -> i32 {
         (
             "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
             a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
-        ),
-        (
-            "fenced_writers_wake_at_the_walks_end_on_four_harts",
-            fenced_writers_wake_at_the_walks_end_on_four_harts,
         ),
         (
             "killed_fence_sleeper_leaves_the_family_list",
@@ -58529,18 +58582,6 @@ pub fn app_main() -> i32 {
             "a_program_with_a_64_mib_data_segment_runs",
             a_program_with_a_64_mib_data_segment_runs,
         ),
-        (
-            "thread_spawn_takes_a_128_mib_stack",
-            thread_spawn_takes_a_128_mib_stack,
-        ),
-        (
-            "a_stack_longer_than_a_slice_is_built_and_freed_in_slices",
-            a_stack_longer_than_a_slice_is_built_and_freed_in_slices,
-        ),
-        (
-            "thread_spawn_takes_windows_in_slices",
-            thread_spawn_takes_windows_in_slices,
-        ),
         ("prot_none_is_a_guard_page", prot_none_is_a_guard_page),
         ("map_fixed_replace_is_atomic", map_fixed_replace_is_atomic),
         (
@@ -58571,10 +58612,6 @@ pub fn app_main() -> i32 {
         (
             "fork_in_a_threaded_process_is_refused",
             fork_in_a_threaded_process_is_refused,
-        ),
-        (
-            "a_c_program_waits_for_200_children_by_events",
-            a_c_program_waits_for_200_children_by_events,
         ),
         (
             "a_c_program_passes_linux_sized_arguments",
@@ -58684,10 +58721,6 @@ pub fn app_main() -> i32 {
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
             a_two_gib_sparse_vmo_is_mapped_touched_and_given_back,
-        ),
-        (
-            "a_large_vmo_maps_with_no_level_zero_tables",
-            a_large_vmo_maps_with_no_level_zero_tables,
         ),
         (
             "a_large_vmo_refuses_children_and_partial_protect",
