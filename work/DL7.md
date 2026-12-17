@@ -1,0 +1,52 @@
+---
+id: DL7
+kind: slice
+title: "dlopen, dlsym, dladdr and dlclose (which never unloads), with dynamic TLS for loaded modules; Lua's C modules and SQLite's extensions are switched on as the oracles"
+area: libc
+horizon: long
+complexity: M
+change_risk: M
+epic: dynlink
+blocked_by: [DL1]
+refs: [DL0, DL1, DL5, OD423, USER-VIEW-SPEC, S7-SPEC, T147]
+---
+
+**The owner's rulings (2026-12-17, OD423):** `dlopen` is built now, and **`dlclose` never unloads** (musl's rule).
+
+## Today (research of 2026-12-17)
+
+- Nothing uses `dlopen`.
+  - Lua is built with `#undef LUA_USE_DLOPEN` (`third_party/lua/os_lua.h:8`).
+  - SQLite is built with `-DSQLITE_OMIT_LOAD_EXTENSION` (`init/build.rs` ~:327).
+  - S7-SPEC says "no `dlopen`" (:21, :304, :320), and T147 lists it as not built.
+- USER-VIEW-SPEC's tier D needs ELF TLS and `dlopen` for rustc's proc macros (:49).
+
+## The change
+
+1. **`dlopen(name, flags)`.**
+   - Loads through the process's loader service (DL1), with the same resolution, versions, relocation and RELRO sealing.
+   - Runs the new modules' `init_array`.
+   - `RTLD_NOW` is the only mode: `RTLD_LAZY` is accepted and treated as NOW.
+   - `RTLD_GLOBAL` adds the module's symbols to the global scope; `RTLD_LOCAL`, the default, does not.
+   - A module already loaded returns its handle.
+   - Loading takes the loader's lock, a `libos` mutex held only across the load, never across a wait on anything but the loader service's reply.
+2. **`dlsym(handle, name)`.** It looks in the handle's module and its dependencies, `RTLD_DEFAULT` in the global scope, and `RTLD_NEXT` from the caller's module. `dlvsym` handles a version.
+3. **`dladdr(addr)`.** It finds the module and the nearest symbol at or below `addr`. This also serves panic symbolisation.
+   - Keep the modules sorted by base in an `FMap` (falloc), so the lookup is O(log modules), not a scan.
+4. **`dlclose(handle)`** decrements a count and returns 0. **The module stays mapped** for the life of the process, its `fini_array` running at exit like any other module's. Document this in `dlfcn.h`.
+5. **`dlerror()`.** Per-thread, in the TCB (DL5).
+6. **Dynamic TLS** for a module loaded after start: a new DTV entry, with blocks made lazily by `__tls_get_addr` (DL5). The generation counter is bumped under the loader's lock.
+7. **The oracles:**
+   - Lua with `LUA_USE_DLOPEN` and a small C module in the boot image (`lib/lua/hello.so`);
+   - SQLite with load-extension enabled and a small extension (a SQL function).
+   - S7-SPEC's "no `dlopen`" needs amending; it is in DL0's drafts.
+
+## Acceptance
+
+- **Suite:**
+  - `dlopen_dlsym_dladdr_and_dlclose`: a module with a function, a global and a `_Thread_local` used from two threads;
+  - `lua_requires_a_c_module`;
+  - `sqlite_loads_an_extension`;
+  - `a_module_with_a_missing_dependency_fails_dlopen_with_dlerror`;
+  - `dlclose_keeps_the_module_mapped`.
+- **Host:** the scope rules (GLOBAL, LOCAL, NEXT) on the resolver from DL1.
