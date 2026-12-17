@@ -283,9 +283,10 @@ fn the_empty_path_names_nothing() {
     assert_eq!(run(&m, &t, "").unwrap_err(), Fail::NoMount);
 }
 
-/// IOL1: Linux's `PATH_MAX`, NUL counted: 4095 bytes are placed, 4096 are `Fail::TooLong` (the path given only; an expansion by links is the wire's business).
+/// IOL1/IOL2: `PATH_MAX` bounds the path a program gives (the C library's check), not what resolution is handed: a directory's remembered path
+/// joined with a short name (the `*at` calls, `openat`) is placed however long it is, and the wire's message is its only bound.
 #[test]
-fn a_path_of_path_max_bytes_is_too_long() {
+fn a_joined_path_longer_than_path_max_is_placed() {
     let t = Table {
         mounts: vec![(c("/"), 1)],
         cwd: None,
@@ -303,18 +304,13 @@ fn a_path_of_path_max_bytes_is_too_long() {
         }
         p
     };
-    let ok = path(PATH_MAX - 1);
-    assert_eq!(ok.len(), PATH_MAX - 1);
-    let seen = std::cell::Cell::new(0usize);
-    let r = open_following(&t, ok.as_bytes(), |_, rel| -> Result<(), Stop> {
-        seen.set(rel.len());
-        Ok(())
-    });
-    assert!(r.is_ok() && seen.get() > 4000, "4095 bytes are placed");
-    let long = path(PATH_MAX);
-    assert_eq!(long.len(), PATH_MAX);
-    let r = open_following(&t, long.as_bytes(), |_, _| -> Result<(), Stop> {
-        panic!("a path of PATH_MAX bytes must not be sent")
-    });
-    assert_eq!(r.unwrap_err(), Fail::TooLong);
+    for n in [PATH_MAX - 1, PATH_MAX, PATH_MAX + 5000] {
+        let p = path(n);
+        let seen = std::cell::Cell::new(0usize);
+        let r = open_following(&t, p.as_bytes(), |_, rel| -> Result<(), Stop> {
+            seen.set(rel.len());
+            Ok(())
+        });
+        assert!(r.is_ok() && seen.get() >= n - 1, "{n} bytes are placed");
+    }
 }

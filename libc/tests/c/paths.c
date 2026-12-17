@@ -7,6 +7,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -65,7 +66,7 @@ static int write_file(const char *path, const char *text) {
 
 int paths_test(int argc, char **argv) {
     const char *dir = argc > 2 ? argv[2] : "/tmp";
-    static char p[8192], q[8192], target[8192], text[64];
+    static char p[8192], q[8192], target[8192], text[64], got_small[8];
     memset(nest_name, 'd', NAME);
     snprintf(root, sizeof root, "%s/pt%d", dir, (int)getpid());
     if (mkdir(root, 0755) != 0) {
@@ -110,6 +111,7 @@ int paths_test(int argc, char **argv) {
         check(open(p, O_RDONLY) < 0 && errno == ENAMETOOLONG, "and so is opening it");
         check(open(p, O_CREAT | O_RDWR, 0644) < 0 && errno == ENAMETOOLONG, "and creating it");
         check(mkdir(p, 0755) != 0 && errno == ENAMETOOLONG, "and making a directory of that path");
+        check(opendir(p) == NULL && errno == ENAMETOOLONG, "and opening it as a directory");
     }
 
     /* names: 255 work, 256 do not */
@@ -141,6 +143,26 @@ int paths_test(int argc, char **argv) {
     for (int i = 0; deeper && i < MORE; i++) deeper = mkdir(nest_name, 0755) == 0 && chdir(nest_name) == 0;
     check(deeper, "fifty more directories, made by relative names below the bottom");
     check(write_file("f", "deep") == 0, "a file at the 150th level");
+
+    /* the `*at` calls from a descriptor whose remembered path is about 6000 bytes: only the name given is bounded, not the join (Linux) */
+    int dfd = open(".", O_RDONLY | O_DIRECTORY);
+    check(dfd >= 0, "a directory descriptor at the 150th level");
+    check(fstatat(dfd, "f", &st, 0) == 0 && st.st_size == 4, "fstatat of a short name under a descriptor of about 6000 bytes");
+    check(faccessat(dfd, "f", F_OK, 0) == 0, "faccessat");
+    int ffd = openat(dfd, "f", O_RDONLY);
+    n = ffd >= 0 ? read(ffd, text, sizeof text) : -1;
+    check(n == 4 && memcmp(text, "deep", 4) == 0, "openat reads the file");
+    if (ffd >= 0) close(ffd);
+    check(renameat(dfd, "f", dfd, "g") == 0 && fstatat(dfd, "g", &st, 0) == 0, "renameat");
+    check(renameat(dfd, "g", dfd, "f") == 0, "and back");
+    check(symlinkat("f", dfd, "sl") == 0 && readlinkat(dfd, "sl", got_small, sizeof got_small) == 1, "symlinkat and readlinkat");
+    check(unlinkat(dfd, "sl", 0) == 0 && fstatat(dfd, "sl", &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT, "unlinkat");
+    check(mkdirat(dfd, "sub", 0755) == 0 && unlinkat(dfd, "sub", AT_REMOVEDIR) == 0, "mkdirat and unlinkat of a directory");
+    memset(q, 'x', 4096);
+    q[4096] = 0;
+    errno = 0;
+    check(fstatat(dfd, q, &st, 0) != 0 && errno == ENAMETOOLONG, "but a name of PATH_MAX bytes is still ENAMETOOLONG");
+    if (dfd >= 0) close(dfd);
     check(chdir(root) == 0, "back to the root by its path");
 
     /* two chained links: an expansion of about 6000 bytes opens the file at the bottom */

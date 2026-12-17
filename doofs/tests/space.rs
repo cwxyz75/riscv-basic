@@ -140,8 +140,8 @@ fn an_open_unlinked_file_is_reaped_at_the_next_mount() {
     let mut vol = f.into_volume();
     let v = verify_all(&mut vol.pool, vol.last.root, vol.last.gen).unwrap();
     assert_eq!(
-        v.entries, 3,
-        "the root inode, the counters and the next-id record: {v:?}"
+        v.entries, 4,
+        "the root inode, the counters, the next-id record and the next-index record: {v:?}"
     );
 }
 
@@ -180,4 +180,27 @@ fn the_byte_and_file_limits_are_exact() {
     assert_eq!(f.set_size(b, 2_001), Err(FsError::Fs(Error::Quota)));
     f.set_size(a, 7_999).unwrap();
     assert_eq!(f.write(b, 2_000, &[2]), Ok(1), "a freed byte is usable");
+}
+
+/// IOL2 (OD410 (2)): a volume's ceilings are the volume's own space: no count of nodes (it was a million, whatever the size), and data, one
+/// file and bookkeeping may each fill the volume (it was 64 MiB of metadata).
+#[test]
+fn a_volumes_ceilings_come_from_the_volume() {
+    let l = doofs::limits_for_volume(1 << 28);
+    let bytes = (1usize << 28) * fsfmt::BLOCK;
+    assert_eq!(l.max_nodes, usize::MAX);
+    assert_eq!((l.max_bytes, l.max_file, l.max_meta), (bytes, bytes, bytes));
+    // a small volume has small ceilings, and a huge one does not overflow
+    let s = doofs::limits_for_volume(300);
+    assert_eq!(
+        (s.max_bytes, s.max_meta),
+        (300 * fsfmt::BLOCK, 300 * fsfmt::BLOCK)
+    );
+    let h = doofs::limits_for_volume(u64::MAX);
+    assert_eq!(h.max_bytes, usize::MAX / 2);
+    // and it serves a filesystem
+    let mut d = MemDevice::new(300);
+    mkfs(&mut d, [9; 16], "ceil").unwrap();
+    let mut f = Fs::open(mount(d).unwrap(), s).unwrap();
+    f.create_file(0, b"a").unwrap();
 }

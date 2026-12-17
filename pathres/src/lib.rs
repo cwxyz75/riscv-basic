@@ -178,12 +178,14 @@ pub enum Fail {
     NoMount,
     /// More than [`MAX_LINKS`] links.
     Loop,
-    /// The path given is [`PATH_MAX`] bytes or more.
-    TooLong,
 }
 
 /// Resolve and open `path`, following links. `open` is called with a handle and a relative path and either succeeds or says
 /// what stopped it. Returns what `open` returned, with the absolute components that were finally opened.
+///
+/// `PATH_MAX` bounds the path a program *gives* (the C library checks it at the call, `ENAMETOOLONG`), not the path this function is
+/// handed: the `*at` calls and `openat` join a directory's remembered path with a short name, and Linux resolves that against the
+/// descriptor without a length of its own. What the wire carries is bounded by the message (the server's `NAME_TOO_LONG`).
 pub fn open_following<T>(
     table: &Table,
     path: &[u8],
@@ -192,9 +194,6 @@ pub fn open_following<T>(
     // POSIX: the empty path names nothing (`open("")` is ENOENT, not the cwd)
     if path.is_empty() {
         return Err(Fail::NoMount);
-    }
-    if path.len() >= PATH_MAX {
-        return Err(Fail::TooLong);
     }
     let mut place = table.place(path).ok_or(Fail::NoMount)?;
     for _ in 0..=MAX_LINKS {

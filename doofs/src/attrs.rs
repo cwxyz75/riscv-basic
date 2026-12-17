@@ -1,20 +1,30 @@
 //! Attributes, indexes and queries (FS-SPEC 9.1) on the disk: the same operations, errors and results as `memfs`.
 //!
-//! * An attribute is the record `08 id name -> type, value`. A user index is the definition `09 name -> type, number` and one
-//!   entry `0a number key id` per node that has an attribute of that name and type; the built-in indexes (number 0 name, 1
-//!   size, 2 mtime) have entries for every linked node but the root, kept up to date by `put_inode` and `set_name`.
+//! * An attribute is the record `08 id name -> type, first part of the value` (at most `PART` bytes of it), and a value longer than
+//!   that has the rest in the records `0c id name 00 part` (parts 1, 2, 3). A user index is the definition `09 name -> type,
+//!   number:u32` and one entry `0a number:u32 key id` per node that has an attribute of that name and type; the number comes from
+//!   the counter record `0d` (never reused); the built-in indexes (number 0 name, 1 size, 2 mtime) have entries for every linked
+//!   node but the root, kept up to date by `put_inode` and `set_name`.
 //! * The index key in an entry is the **escaped** key (a zero byte becomes `00 ff`, the end is `00 01`), so that the entries
 //!   sort by `(key, id)` whatever the keys' lengths.
 //! * A query is a range scan over one index, filtered to the nodes strictly below the directory.
 
-use crate::{k_id, u64_of, Fs, FsError, Inode, K_ATTR, K_IDXDEF, K_INDEX, K_NAMEOF, R, ROOT};
+use crate::{
+    k_id, prefix_end, u64_of, Fs, FsError, Inode, K_ATTR, K_ATTRMORE, K_IDXDEF, K_IDXNEXT, K_INDEX,
+    K_NAMEOF, PART, R, ROOT,
+};
 use alloc::vec::Vec;
 use fsfmt::{Device, Tree};
 pub use memfs::{AttrType, Term};
 use memfs::{
     Error, Kind, BUILTIN_MTIME, BUILTIN_NAME, BUILTIN_SIZE, MAX_ATTR_NAME, MAX_ATTR_VALUE,
-    MAX_INDEXES, MAX_INDEX_VALUE, MAX_QUERY,
+    MAX_INDEX_VALUE, MAX_QUERY,
 };
+
+/// The most work one `query` call does: index entries examined plus parent-walk steps (16 pages' worth of `MAX_QUERY`), and, so
+/// that a call always makes progress, the rest of its first entry's walk (at most the depth of the tree). A call that
+/// spends it answers the hits so far with a resume cursor. A bound on one call's work, not a count of anything on the volume.
+pub const QUERY_BUDGET: usize = 16 * MAX_QUERY;
 
 /// One query result: the node, its key, and its path relative to the directory queried.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,15 +37,20 @@ pub struct Hit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryResult {
     pub hits: Vec<Hit>,
-    /// There were more matches than `max`.
+    /// There were more matches than `max`, or the call's work budget ran out.
     pub more: bool,
+    /// Set only when the budget stopped the call: the `(key, id)` of the last index entry examined, to ask again `after`. (When `max`
+    /// stopped it, the last hit is the cursor.)
+    pub resume: Option<(Vec<u8>, u64)>,
 }
 
-pub const IDX_NAME: u8 = 0;
-pub const IDX_SIZE: u8 = 1;
-pub const IDX_MTIME: u8 = 2;
-/// The first number a user index gets.
-const FIRST_USER: u8 = 3;
+pub const IDX_NAME: u32 = 0;
+pub const IDX_SIZE: u32 = 1;
+pub const IDX_MTIME: u32 = 2;
+/// The first number a user index gets (the counter record starts here).
+pub(crate) const FIRST_USER: u32 = 3;
+/// The bytes before an entry's escaped key: `0a` and the 4-byte index number.
+pub(crate) const ENTRY_HEAD: usize = 5;
 /// What an attribute costs against the metadata quota beyond its name and value, and an index beyond its name.
 pub(crate) const ATTR_OVERHEAD: usize = 32;
 pub(crate) const INDEX_OVERHEAD: usize = 64;
@@ -53,13 +68,13 @@ pub fn esc(key: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The key and id of an index entry's tree key `0a idx escaped id`.
+/// The key and id of an index entry's tree key `0a idx:u32 escaped id`.
 pub(crate) fn parse_entry(k: &[u8]) -> Option<(Vec<u8>, u64)> {
-    if k.len() < 2 + 2 + 8 {
+    if k.len() < ENTRY_HEAD + 2 + 8 {
         return None;
     }
     let id = u64::from_be_bytes(k[k.len() - 8..].try_into().ok()?);
-    let body = &k[2..k.len() - 8];
+    let body = &k[ENTRY_HEAD..k.len() - 8];
     let mut key = Vec::new();
     let mut i = 0;
     while i < body.len() {
@@ -80,8 +95,9 @@ pub(crate) fn parse_entry(k: &[u8]) -> Option<(Vec<u8>, u64)> {
     None
 }
 
-pub fn k_index(idx: u8, key: &[u8], id: u64) -> Vec<u8> {
-    let mut k = alloc::vec![K_INDEX, idx];
+pub fn k_index(idx: u32, key: &[u8], id: u64) -> Vec<u8> {
+    let mut k = alloc::vec![K_INDEX];
+    k.extend_from_slice(&idx.to_be_bytes());
     k.extend_from_slice(&esc(key));
     k.extend_from_slice(&id.to_be_bytes());
     k
@@ -94,6 +110,15 @@ pub(crate) fn k_attr(id: u64, name: &[u8]) -> Vec<u8> {
     k
 }
 
+/// The prefix of the parts after the first of attribute `name` of `id`: `0c id name 00` (a name has no NUL, so it is prefix-free).
+fn k_attrmore(id: u64, name: &[u8]) -> Vec<u8> {
+    let mut k = alloc::vec![K_ATTRMORE];
+    k.extend_from_slice(&id.to_be_bytes());
+    k.extend_from_slice(name);
+    k.push(0);
+    k
+}
+
 fn k_idxdef(name: &[u8]) -> Vec<u8> {
     let mut k = alloc::vec![K_IDXDEF];
     k.extend_from_slice(name);
@@ -101,7 +126,7 @@ fn k_idxdef(name: &[u8]) -> Vec<u8> {
 }
 
 /// The built-in index entries a node has (size and mtime; the name has its own record): none unless it is linked.
-pub(crate) fn builtin_keys(n: &Inode) -> Vec<(u8, Vec<u8>)> {
+pub(crate) fn builtin_keys(n: &Inode) -> Vec<(u32, Vec<u8>)> {
     if n.links != 1 {
         return Vec::new();
     }
@@ -131,7 +156,7 @@ fn ty_of(code: u8) -> R<AttrType> {
 
 impl<D: Device> Fs<D> {
     /// The user indexes: name to (type, number).
-    fn index_defs(&mut self) -> R<Vec<(Vec<u8>, AttrType, u8)>> {
+    fn index_defs(&mut self) -> R<Vec<(Vec<u8>, AttrType, u32)>> {
         let root = self.vol.tree.root();
         let ents = Tree::range_at(
             &mut self.vol.pool,
@@ -141,10 +166,14 @@ impl<D: Device> Fs<D> {
         )?;
         let mut out = Vec::new();
         for (k, v) in ents {
-            if v.len() != 2 {
+            if v.len() != 5 {
                 return Err(FsError::Corrupt);
             }
-            out.push((k[1..].to_vec(), ty_of(v[0])?, v[1]));
+            out.push((
+                k[1..].to_vec(),
+                ty_of(v[0])?,
+                u32::from_be_bytes(v[1..5].try_into().map_err(|_| FsError::Corrupt)?),
+            ));
         }
         Ok(out)
     }
@@ -158,20 +187,45 @@ impl<D: Device> Fs<D> {
             .collect())
     }
 
-    fn index_def(&mut self, name: &[u8]) -> R<Option<(AttrType, u8)>> {
+    fn index_def(&mut self, name: &[u8]) -> R<Option<(AttrType, u32)>> {
         match self.get(&k_idxdef(name))? {
-            Some(v) if v.len() == 2 => Ok(Some((ty_of(v[0])?, v[1]))),
+            Some(v) if v.len() == 5 => Ok(Some((
+                ty_of(v[0])?,
+                u32::from_be_bytes(v[1..5].try_into().map_err(|_| FsError::Corrupt)?),
+            ))),
             Some(_) => Err(FsError::Corrupt),
             None => Ok(None),
         }
     }
 
-    fn attr_record(&mut self, id: u64, name: &[u8]) -> R<Option<(AttrType, Vec<u8>)>> {
+    /// The record `08 id name`: the type and the first part of the value.
+    fn attr_first(&mut self, id: u64, name: &[u8]) -> R<Option<(AttrType, Vec<u8>)>> {
         match self.get(&k_attr(id, name))? {
-            Some(v) if !v.is_empty() => Ok(Some((ty_of(v[0])?, v[1..].to_vec()))),
+            Some(v) if !v.is_empty() && v.len() <= 1 + PART => {
+                Ok(Some((ty_of(v[0])?, v[1..].to_vec())))
+            }
             Some(_) => Err(FsError::Corrupt),
             None => Ok(None),
         }
+    }
+
+    /// The whole attribute: the first record and the parts after it.
+    fn attr_record(&mut self, id: u64, name: &[u8]) -> R<Option<(AttrType, Vec<u8>)>> {
+        let Some((ty, mut value)) = self.attr_first(id, name)? else {
+            return Ok(None);
+        };
+        // (only a value that filled its first record has more)
+        if value.len() == PART {
+            if let Some(rest) = self.get_parts(&k_attrmore(id, name), 1)? {
+                value.extend_from_slice(&rest);
+            }
+        } else if self.get_parts(&k_attrmore(id, name), 1)?.is_some() {
+            return Err(FsError::Corrupt);
+        }
+        if value.len() > MAX_ATTR_VALUE {
+            return Err(FsError::Corrupt);
+        }
+        Ok(Some((ty, value)))
     }
 
     /// Set (replace) attribute `name` of `id`.
@@ -202,9 +256,13 @@ impl<D: Device> Fs<D> {
             return Err(Error::Quota.into());
         }
         self.txn(|fs| {
+            // the old value's parts first, then the new value: the first part with the type, the rest in `0c` records
+            fs.del_parts(&k_attrmore(id, name))?;
+            let (head, rest) = value.split_at(value.len().min(PART));
             let mut rec = alloc::vec![ty as u8];
-            rec.extend_from_slice(value);
+            rec.extend_from_slice(head);
             fs.put(&k_attr(id, name), &rec)?;
+            fs.put_parts(&k_attrmore(id, name), 1, rest)?;
             if let Some((it, idx)) = def {
                 if let Some((ot, ov)) = &old {
                     if *ot == it {
@@ -244,6 +302,7 @@ impl<D: Device> Fs<D> {
         let cost = name.len() + v.len() + ATTR_OVERHEAD;
         self.txn_reserve(|fs| {
             fs.del(&k_attr(id, name))?;
+            fs.del_parts(&k_attrmore(id, name))?;
             if let Some((it, idx)) = def {
                 if it == ty {
                     fs.del(&k_index(
@@ -281,90 +340,113 @@ impl<D: Device> Fs<D> {
         for (k, v) in ents {
             let name = &k[9..];
             if let Some((it, idx)) = self.index_def(name)? {
+                // (an indexed value is at most `MAX_INDEX_VALUE`: it is all in the first record)
                 if v.first().copied() == Some(it as u8) {
                     let key = it.key(&v[1..]).map_err(|_| FsError::Corrupt)?;
                     self.del(&k_index(idx, &key, id))?;
                 }
             }
+            self.del_parts(&k_attrmore(id, name))?;
             self.del(&k)?;
         }
         Ok(())
     }
 
     /// Create an index on attribute `name` of type `ty` and back-fill it. Nothing changes on error.
+    ///
+    /// The number is the counter record's (`0d`), read and advanced in the transaction, so nothing counts the definitions; indexes have
+    /// no count of their own (the metadata quota bounds them). The back-fill reads the attributes of the volume in chunks of 256 and puts
+    /// each entry as it goes: its memory is one chunk, whatever the volume's size.
     pub fn make_index(&mut self, name: &[u8], ty: AttrType) -> R<()> {
         check_attr_name(name)?;
         if self.index_def(name)?.is_some() {
             return Err(Error::Exists.into());
         }
-        let defs = self.index_defs()?;
-        if defs.len() >= MAX_INDEXES {
-            return Err(Error::Quota.into());
-        }
-        // the back-fill: every value of that type, on any node, must be indexable
-        let root = self.vol.tree.root();
-        let attrs = Tree::range_at(
-            &mut self.vol.pool,
-            root,
-            Some(&[K_ATTR]),
-            Some(&[K_ATTR + 1]),
-        )?;
-        let mut fill: Vec<(Vec<u8>, u64)> = Vec::new();
-        for (k, v) in &attrs {
-            if k.len() > 9 && &k[9..] == name && v.first().copied() == Some(ty as u8) {
-                if v.len() - 1 > MAX_INDEX_VALUE {
-                    return Err(Error::TooBig.into());
-                }
-                fill.push((
-                    ty.key(&v[1..]).map_err(|_| FsError::Corrupt)?,
-                    u64_of(&k[1..9])?,
-                ));
-            }
-        }
         let cost = name.len() + INDEX_OVERHEAD;
-        if self.counters.meta + cost as u64 > self.limits.max_meta as u64 {
-            return Err(Error::Quota.into());
-        }
-        let number = FIRST_USER + defs.len() as u8;
         self.txn(|fs| {
-            fs.put(&k_idxdef(name), &[ty as u8, number])?;
-            for (key, id) in &fill {
-                fs.put(&k_index(number, key, *id), b"")?;
+            let number = u32::from_be_bytes(
+                fs.get(&[K_IDXNEXT])?
+                    .ok_or(FsError::Corrupt)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| FsError::Corrupt)?,
+            );
+            // (a number is never reused: the counter has no way back)
+            let next = number.checked_add(1).ok_or(Error::Quota)?;
+            fs.put(&[K_IDXNEXT], &next.to_be_bytes())?;
+            // the back-fill: every value of that type, on any node, must be indexable
+            let mut start = alloc::vec![K_ATTR];
+            let end = alloc::vec![K_ATTR + 1];
+            loop {
+                let root = fs.vol.tree.root();
+                let chunk =
+                    Tree::range_limited(&mut fs.vol.pool, root, Some(&start), Some(&end), 256)?;
+                let Some((last, _)) = chunk.last() else {
+                    break;
+                };
+                let mut next_start = last.clone();
+                next_start.push(0);
+                for (k, v) in &chunk {
+                    if k.len() > 9 && &k[9..] == name && v.first().copied() == Some(ty as u8) {
+                        if v.len() - 1 > MAX_INDEX_VALUE {
+                            return Err(Error::TooBig.into());
+                        }
+                        let key = ty.key(&v[1..]).map_err(|_| FsError::Corrupt)?;
+                        fs.put(&k_index(number, &key, u64_of(&k[1..9])?), b"")?;
+                    }
+                }
+                start = next_start;
             }
+            if fs.counters.meta + cost as u64 > fs.limits.max_meta as u64 {
+                return Err(Error::Quota.into());
+            }
+            fs.put(&k_idxdef(name), &index_def_value(ty, number))?;
             fs.counters.meta += cost as u64;
             Ok(())
         })
     }
 
-    /// The path of `id` relative to `below`, if `id` is strictly below it and linked all the way.
-    fn path_below(&mut self, id: u64, below: u64) -> R<Option<Vec<u8>>> {
+    /// The path of `id` relative to `below`, if `id` is strictly below it and linked all the way. `left` is the call's remaining budget
+    /// of steps: a walk that would spend more than it gives up (`Err(Spent)` as `None` in the outer option), except when `first` (a call
+    /// always finishes its first walk, so that it makes progress). Steps taken are subtracted.
+    fn path_below(&mut self, id: u64, below: u64, left: &mut usize, first: bool) -> R<Walk> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut at = id;
-        let mut steps = 0;
+        let mut steps = 0u64;
         while at != below {
             steps += 1;
-            if steps > crate::MAX_DEPTH {
-                return Err(FsError::Corrupt);
+            if steps > self.walk_bound().saturating_add(1) {
+                return Err(FsError::Corrupt); // more steps than live nodes: a parent cycle on a damaged volume
+            }
+            if !first && *left == 0 {
+                return Ok(Walk::OutOfBudget);
+            }
+            *left = left.saturating_sub(1);
+            #[cfg(any(test, feature = "model"))]
+            {
+                self.steps += 1;
             }
             let n = self.inode(at)?;
             if n.links == 0 || at == ROOT {
-                return Ok(None);
+                return Ok(Walk::Outside);
             }
             match self.get(&k_id(K_NAMEOF, at))? {
                 Some(name) => parts.push(name),
-                None => return Ok(None),
+                None => return Ok(Walk::Outside),
             }
             at = n.parent;
         }
         if parts.is_empty() {
-            return Ok(None);
+            return Ok(Walk::Outside);
         }
         parts.reverse();
-        Ok(Some(parts.join(&b'/')))
+        Ok(Walk::Below(parts.join(&b'/')))
     }
 
     /// The live, linked nodes strictly below `dir` whose key in `index` matches `term`, ordered by `(key, id)`, strictly after
-    /// `after` when given, at most `min(max, MAX_QUERY)` of them (FS-SPEC 9.1).
+    /// `after` when given, at most `min(max, MAX_QUERY)` of them (FS-SPEC 9.1). One call does at most [`QUERY_BUDGET`] steps (entries
+    /// examined and parent-walk steps; the first entry's walk is always finished): spent, it answers the hits so far with `more` and
+    /// `resume`, the cursor to ask again `after`.
     pub fn query(
         &mut self,
         dir: u64,
@@ -394,16 +476,16 @@ impl<D: Device> Fs<D> {
             ),
         };
         // the scan bounds in tree keys
-        let prefix = [K_INDEX, idx];
+        let prefix = [&[K_INDEX][..], &idx.to_be_bytes()].concat();
         let mut start = match (&eq, &lo) {
             (Some(e), _) => [&prefix[..], &esc(e)].concat(),
             (None, Some(l)) => [&prefix[..], &esc(l)].concat(),
-            (None, None) => prefix.to_vec(),
+            (None, None) => prefix.clone(),
         };
         let end = match (&eq, &hi) {
             (Some(e), _) => [&prefix[..], &esc(e), &[0xff; 9]].concat(),
             (None, Some(h)) => [&prefix[..], &esc(h)].concat(),
-            (None, None) => alloc::vec![K_INDEX, idx + 1],
+            (None, None) => prefix_end(&prefix),
         };
         if let Some((ak, aid)) = after {
             // the first key after the pair (ak, aid): the entry's own bytes with a zero appended
@@ -416,6 +498,10 @@ impl<D: Device> Fs<D> {
         let max = max.min(MAX_QUERY);
         let mut hits: Vec<Hit> = Vec::new();
         let mut more = false;
+        let mut spent = false;
+        let mut resume: Option<(Vec<u8>, u64)> = None;
+        let mut left = QUERY_BUDGET;
+        let mut examined = false;
         'scan: loop {
             let root = self.vol.tree.root();
             let chunk =
@@ -425,22 +511,79 @@ impl<D: Device> Fs<D> {
             }
             for (k, _) in &chunk {
                 let (key, id) = parse_entry(k).ok_or(FsError::Corrupt)?;
-                if id == ROOT || id == dir {
-                    continue;
-                }
-                let Some(path) = self.path_below(id, dir)? else {
-                    continue;
-                };
-                if hits.len() == max {
+                if left == 0 {
+                    // the budget is spent: stop where the last examined entry was (it is in `resume`)
                     more = true;
+                    spent = true;
                     break 'scan;
                 }
-                hits.push(Hit { id, key, path });
+                left -= 1;
+                #[cfg(any(test, feature = "model"))]
+                {
+                    self.steps += 1;
+                }
+                if id == ROOT || id == dir {
+                    resume = Some((key, id));
+                    examined = true;
+                    continue;
+                }
+                match self.path_below(id, dir, &mut left, !examined)? {
+                    Walk::OutOfBudget => {
+                        // not examined: the cursor stays at the entry before it
+                        more = true;
+                        spent = true;
+                        break 'scan;
+                    }
+                    Walk::Outside => {}
+                    Walk::Below(path) => {
+                        if hits.len() == max {
+                            more = true;
+                            break 'scan;
+                        }
+                        hits.push(Hit {
+                            id,
+                            key: key.clone(),
+                            path,
+                        });
+                    }
+                }
+                resume = Some((key, id));
+                examined = true;
             }
             let mut next = chunk[chunk.len() - 1].0.clone();
             next.push(0);
             start = next;
         }
-        Ok(QueryResult { hits, more })
+        // (`resume` is for the budget only: when `max` stopped the call, the last hit is the cursor)
+        let resume = if spent { resume } else { None };
+        Ok(QueryResult { hits, more, resume })
     }
+}
+
+/// The number of user index `name` (test hook: the tests read the number a definition holds).
+#[cfg(any(test, feature = "model"))]
+pub fn index_def_number_for_tests<D: Device>(fs: &mut Fs<D>, name: &[u8]) -> u32 {
+    fs.index_def(name).unwrap().unwrap().1
+}
+
+/// The first number a user index gets (test hook for the counter record's start).
+#[cfg(any(test, feature = "model"))]
+pub const FIRST_USER_NUMBER: u32 = FIRST_USER;
+
+/// How a parent walk ended.
+enum Walk {
+    /// The node is strictly below, at this path.
+    Below(Vec<u8>),
+    /// It is not (or is not linked all the way).
+    Outside,
+    /// The call's budget ran out before the walk did.
+    OutOfBudget,
+}
+
+/// The value of an index definition: the type and the 32-bit number.
+pub(crate) fn index_def_value(ty: AttrType, number: u32) -> [u8; 5] {
+    let mut v = [0u8; 5];
+    v[0] = ty as u8;
+    v[1..].copy_from_slice(&number.to_be_bytes());
+    v
 }

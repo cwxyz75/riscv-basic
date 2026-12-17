@@ -39338,7 +39338,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
         after: None,
         max: 100,
     };
-    let (hits, more) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
+    let (hits, more, _) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
     let found: Vec<(Vec<u8>, Vec<u8>)> = hits
         .iter()
         .map(|h| (h.key.clone(), h.path.clone()))
@@ -39392,7 +39392,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     let (p2, mut root) = spawn_fsd(blk)?;
     servers.0.push(p2);
     let top = root.read_dir().map_err(|e| msg_e(e, line!()))?;
-    let (hits, _) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
+    let (hits, _, _) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
     let late_tag = hits
         .iter()
         .any(|h| h.key == b"late" && h.path == b"docs/b.txt");
@@ -40491,7 +40491,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         after: None,
         max: 100,
     };
-    let (hits, _) = data.query(&since).map_err(|e| msg_e(e, line!()))?;
+    let (hits, _, _) = data.query(&since).map_err(|e| msg_e(e, line!()))?;
     let paths: Vec<Vec<u8>> = hits.iter().map(|h| h.path.clone()).collect();
     ensure!(
         paths.contains(&b"kept/note".to_vec()) && paths.contains(&b"kept".to_vec()),
@@ -40506,7 +40506,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         after: None,
         max: 100,
     };
-    let (old, _) = data.query(&before).map_err(|e| msg_e(e, line!()))?;
+    let (old, _, _) = data.query(&before).map_err(|e| msg_e(e, line!()))?;
     ensure!(
         old.is_empty(),
         "nothing is older than the clock's base: {} hits",
