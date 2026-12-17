@@ -192,8 +192,7 @@ pub struct Core<C> {
     /// The port keys of the back-end channels (`watch_backend`).
     backends: BTreeSet<u64>,
     /// Connections whose held reply the server wants to hear of when it is delivered (`notify_unheld`), and those delivered since (`take_unheld`).
-    unheld_pending: usize,
-    unheld: Vec<u64>,
+    unheld: svc::DeliveryWatch,
 }
 
 /// What `Core::notify_unheld` found.
@@ -262,8 +261,7 @@ impl<C> Core<C> {
             pending: None,
             defer: false,
             backends: BTreeSet::new(),
-            unheld_pending: 0,
-            unheld: Vec::new(),
+            unheld: svc::DeliveryWatch::new(),
         }
     }
 
@@ -617,7 +615,7 @@ impl<C> Core<C> {
     /// queue its state for `pop_closed`.
     pub fn close_conn(&mut self, key: u64) {
         if self.conns.take_watch(key) {
-            self.unheld_pending -= 1;
+            self.unheld.cancel();
         }
         // (a reply sent before the close reaches the client before the end of the channel does)
         if self.keeps_reply_for(key) {
@@ -792,16 +790,26 @@ impl<C> Core<C> {
         if !self.conns.is_held(key) {
             return Unheld::NotHeld;
         }
-        let need = self.unheld.len() + self.unheld_pending + 1;
-        if self.unheld.capacity() < need
-            && self.unheld.try_reserve(need - self.unheld.len()).is_err()
-        {
+        // (a listener kept the room for its answer when it was made, `reserve_delivery_slot`: a connection that did not has none)
+        if !self.unheld.ask() {
             return Unheld::NoRoom;
         }
-        if self.conns.watch_unheld(key) {
-            self.unheld_pending += 1;
+        if !self.conns.watch_unheld(key) {
+            // (already asked: the earlier ask answers both)
+            self.unheld.cancel();
         }
         Unheld::Watching
+    }
+
+    /// Keep the room, before a listener is made, for the answers of its asks to hear a held refusal delivered (`notify_unheld`). `false`: the
+    /// heap has none, and the listener is refused NO_MEMORY. With it an ask never lacks room for its answer.
+    pub fn reserve_delivery_slot(&mut self) -> bool {
+        self.unheld.reserve_slot()
+    }
+
+    /// A listener that reserved is gone.
+    pub fn release_delivery_slot(&mut self) {
+        self.unheld.release_slot();
     }
 
     /// Is a reply held for `key` (for a client with no room)?
@@ -811,7 +819,7 @@ impl<C> Core<C> {
 
     /// Has a held reply that was asked about been delivered, and not yet taken (`take_unheld`)? Work for the next pass.
     pub fn has_unheld(&self) -> bool {
-        !self.unheld.is_empty()
+        self.unheld.has_done()
     }
 
     /// Is there room in the heap for what admitting one more connection allocates (what `try_add_conn` asks)?
@@ -835,11 +843,7 @@ impl<C> Core<C> {
     /// A connection whose held reply was delivered and that asked (`notify_unheld`), one at a time; one that ended is not among them. When
     /// none is left and none is watched, the room reserved for them goes back.
     pub fn pop_unheld(&mut self) -> Option<u64> {
-        let k = self.unheld.pop();
-        if k.is_none() && self.unheld_pending == 0 {
-            self.unheld.shrink_to_fit();
-        }
-        k
+        self.unheld.pop()
     }
 
     /// A reply to `key` is kept back.
@@ -948,8 +952,7 @@ impl<C> Core<C> {
                 self.refused_remove(key);
                 if self.conns.take_watch(key) {
                     // (room was reserved when the ask was made: this allocates nothing)
-                    self.unheld_pending -= 1;
-                    self.unheld.push(key);
+                    self.unheld.delivered(key);
                 }
                 if !self.bind(key, ch, Watch::Requests) {
                     // (a connection the port cannot watch cannot be served)

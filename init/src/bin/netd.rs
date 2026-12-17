@@ -261,6 +261,24 @@ impl Admission for Gate<'_> {
     }
 }
 
+/// `Box::new` that reports a refused allocation: the value comes back.
+fn try_box<T>(v: T) -> Result<Box<T>, T> {
+    let layout = core::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(v));
+    }
+    // SAFETY: the layout has a non-zero size; on success the block is written once with `v` and handed to `Box::from_raw`, which owns it and
+    // frees it with the same layout (the global allocator's, as `Box::new` uses).
+    unsafe {
+        let p = alloc::alloc::alloc(layout) as *mut T;
+        if p.is_null() {
+            return Err(v);
+        }
+        p.write(v);
+        Ok(Box::from_raw(p))
+    }
+}
+
 /// The core's probe of the heap before a table grows (netd's own `HeapRoom`).
 fn heap_room(size: usize, count: usize) -> bool {
     svc::Room::room_blocks(&mut service::HeapRoom, size, count)
@@ -1217,10 +1235,13 @@ impl Netd {
                     sys::handle_close(ch);
                     return self.reply(key, txid, status, &[]);
                 }
-                match self
-                    .core
-                    .try_add_conn(ch, account, Conn::Stream(Box::new(st)))
-                {
+                let Ok(boxed) = try_box(st) else {
+                    // (the stream's state is a block of the heap, asked for before anything is charged to stay: a plain refusal)
+                    self.refund(account, CONN_BYTES);
+                    sys::handle_close(ch);
+                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                };
+                match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
                     Ok(k) => {
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
@@ -1266,7 +1287,14 @@ impl Netd {
                 }
                 // (the room for this listener's place in the queue of those to tell `ROOM` is kept now, so that a refusal for want of memory
                 // can be recorded when the heap has none)
-                if !self.starved.reserve() {
+                let kept = self.starved.reserve() && {
+                    let ok = self.core.reserve_delivery_slot();
+                    if !ok {
+                        self.starved.release();
+                    }
+                    ok
+                };
+                if !kept {
                     self.refund(account, CONN_BYTES);
                     self.net.tcp_close_listener(lid);
                     sys::handle_close(ch);
@@ -1292,6 +1320,7 @@ impl Netd {
                     }
                     Err(e) => {
                         self.starved.release();
+                        self.core.release_delivery_slot();
                         self.refund(account, CONN_BYTES);
                         self.net.tcp_close_listener(lid);
                         sys::handle_close(ch);
@@ -1494,10 +1523,20 @@ impl Netd {
                 return refuse(self, status);
             }
         }
-        let skey = match self
-            .core
-            .try_add_conn(ch, account, Conn::Stream(Box::new(st)))
-        {
+        // (the stream's state and its row in the table of accepts are asked of the heap before either is made: a refusal, not an abort)
+        let boxed = if svc::tree_ask(&mut service::HeapRoom, 16, self.accepts.len()) {
+            try_box(st).ok()
+        } else {
+            None
+        };
+        let Some(boxed) = boxed else {
+            if charged_own {
+                self.refund(account, CONN_BYTES);
+            }
+            self.forget_socket(sock);
+            return refuse(self, pn::status::NO_MEMORY);
+        };
+        let skey = match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
             Ok(k) => k,
             Err(e) => {
                 if charged_own {
@@ -1610,6 +1649,7 @@ impl Netd {
         if !starved {
             self.starved.release();
         }
+        self.core.release_delivery_slot();
         // (what the core has admitted for this listener's connections is charged to it while it is known: the events say so)
         self.drain_tcp();
         self.net.tcp_close_listener(lid);
