@@ -108,8 +108,9 @@ pub mod limits {
     pub const UDP_MAX: usize = 1472;
     /// The lowest port a normal connection may bind.
     pub const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
-    /// The most ARP entries `GetArp` returns.
-    pub const ARP_MAX: usize = 64;
+    /// The most ARP entries `GetArp` returns: the neighbour table's size (`netcore::NEIGH_MAX`, Linux's `gc_thresh3`; a unit test asserts they
+    /// are equal). The reply is `4 + 16 * ARP_MAX` bytes, inside `MAX_MSG_BYTES`.
+    pub const ARP_MAX: usize = 1024;
     /// Stream buffers, as Linux's sysctls: the send buffer's default (`tcp_wmem[1]`) and the receive buffer's (`tcp_rmem[1]`), the least a
     /// buffer is (`tcp_*mem[0]`), the most an explicit size gets (`wmem_max`, `rmem_max`), and what autotuning may grow a buffer to
     /// (`tcp_wmem[2]`, `tcp_rmem[2]`).
@@ -280,6 +281,9 @@ pub struct Budget {
     /// Most connections kept as orphans, and most TIME-WAIT records: `ehash / 2`.
     pub max_orphans: u64,
     pub max_tw: u64,
+    /// What the core may hold in frames (queued packets, the transmit queue, the loopback queues): an eighth of the pool, which the stack
+    /// charges to the pool at start, so that the pool's arithmetic stays exact and a datagram storm cannot grow it past its budget (NLIM4).
+    pub frames: u64,
 }
 
 impl Budget {
@@ -293,6 +297,7 @@ impl Budget {
             ehash,
             max_orphans: (ehash / 2).max(1),
             max_tw: (ehash / 2).max(1),
+            frames: pool / 8,
         }
     }
 
@@ -1176,6 +1181,40 @@ mod tests {
     }
 
     #[test]
+    fn a_full_arp_table_round_trips_and_one_more_is_refused() {
+        use super::limits::ARP_MAX;
+        assert_eq!(
+            ARP_MAX,
+            netcore::NEIGH_MAX,
+            "GetArp can say the whole neighbour table"
+        );
+        let rows: Vec<ArpRow> = (0..ARP_MAX as u32)
+            .map(|i| {
+                (
+                    [10, 0, (i >> 8) as u8, i as u8],
+                    [2, 0, 0, 0, 0, i as u8],
+                    i,
+                )
+            })
+            .collect();
+        let b = encode_arp(&rows);
+        assert_eq!(b.len(), 4 + 16 * ARP_MAX, "16,388 bytes");
+        assert!(b.len() <= abi::limits::MAX_MSG_BYTES);
+        assert_eq!(decode_arp(&b), Some(rows.clone()));
+        // a count of 1,025 is refused, whatever follows it
+        let mut over = vec![0u8; 4 + 16 * (ARP_MAX + 1)];
+        over[..4].copy_from_slice(&(ARP_MAX as u32 + 1).to_le_bytes());
+        assert_eq!(decode_arp(&over), None);
+        // and an encoder given more than the table holds says only the table's worth
+        let mut more = rows;
+        more.push(([9; 4], [9; 6], 9));
+        assert_eq!(
+            decode_arp(&encode_arp(&more)).map(|r| r.len()),
+            Some(ARP_MAX)
+        );
+    }
+
+    #[test]
     fn tables_round_trip() {
         let arp = vec![
             ([10, 0, 2, 2], [1, 2, 3, 4, 5, 6], 1234u32),
@@ -1183,7 +1222,11 @@ mod tests {
         ];
         assert_eq!(decode_arp(&encode_arp(&arp)), Some(arp));
         assert_eq!(decode_arp(&[1, 0, 0, 0]), None, "a count with no entries");
-        assert_eq!(decode_arp(&[65, 0, 0, 0]), None, "more than the bound");
+        assert_eq!(
+            decode_arp(&[65, 0, 0, 0]),
+            None,
+            "a count with no rows behind it"
+        );
         let st = vec![(0u16, 5u64), (7, u64::MAX)];
         assert_eq!(decode_stats(&encode_stats(&st)), Some(st));
         assert_eq!(decode_stats(&[2, 0, 0, 0, 0]), None);

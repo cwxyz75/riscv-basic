@@ -9,3 +9,7 @@ abi = { path = "../abi" }
 names = { path = "../names" }
 console = { path = "../home/console" }
 svc = { path = "../svc" }
+
+[dev-dependencies]
+# (a unit test asserts that `GetArp`'s bound is the neighbour table's size)
+netcore = { path = "../netcore" }

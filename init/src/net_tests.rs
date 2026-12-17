@@ -4020,8 +4020,8 @@ pub fn net_dropped_streams_give_their_reservations_back() -> Outcome {
         let server = f.connect(b"net")?;
         let client = f.connect(b"net")?;
         // as many 128 KiB-buffer accepts as fit the pool, about (an accepted side is charged two 256 KiB chunks and its ranges)
-        let n =
-            (netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)? / 560_000).max(1) as usize;
+        let n = (netd_counter(&mut cfg, proto::net::netd_stat::POOL_BYTES)? / 8 * 7 / 560_000)
+            .max(1) as usize; // (an eighth of the pool is the frame budget)
         for round in 0..6u16 {
             // (the listener's backlog holds the connections: 128 KiB buffers each, none accepted)
             let l = server

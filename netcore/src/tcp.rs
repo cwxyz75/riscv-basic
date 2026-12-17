@@ -101,7 +101,7 @@ pub const fn tcp_record_bytes() -> usize {
 }
 
 pub const ORPHAN_LIFE: Instant = 20 * SEC;
-pub const LOOPBACK_QUEUE: usize = 32;
+pub const LOOPBACK_QUEUE: usize = 1000;
 /// Segments one connection may emit per `poll`, so a bulk sender cannot take every transmit slot.
 pub const SEGMENTS_PER_CONN: usize = 8;
 const AMOUNT_RST_PER_SEC: u32 = 100;
@@ -356,7 +356,7 @@ pub struct Tcp {
     /// What the owner charges for a passive connection's record (its half-open SYN: what `Admission::admit` is asked at the SYN).
     conn_bytes: usize,
     /// The probe of the heap asked before a table grows (none: the host tests that do not exercise memory).
-    room: Option<NodeRoom>,
+    pub(crate) room: Option<NodeRoom>,
 }
 
 impl Tcp {
@@ -1511,7 +1511,10 @@ impl Core {
         if is_loopback(dst) || dst == c.addr {
             if self.tcp.loopback.len() >= LOOPBACK_QUEUE {
                 self.counters.tcp_loopback_dropped += 1;
+            } else if !self.frame_room(bytes.len()) {
+                self.counters.frame_budget_drops += 1;
             } else {
+                self.frame_bytes += bytes.len();
                 self.tcp.loopback.push_back((src, dst, bytes));
             }
             return;
@@ -1525,7 +1528,8 @@ impl Core {
             return;
         };
         let packet = self.ip_packet(src, dst, ipv4::PROTO_TCP, 64, &bytes);
-        self.route(next_hop, packet, None, now);
+        // (a refusal is a segment the peer's retransmission sends again)
+        let _ = self.route(next_hop, packet, None, now);
     }
 
     /// Translate what a connection reported into events for the application, and free it if it is over.
@@ -1724,6 +1728,7 @@ impl Core {
             let Some((src, dst, bytes)) = self.tcp.udp_loop.pop_front() else {
                 break;
             };
+            self.frame_bytes -= bytes.len();
             let h = ipv4::Header {
                 tos: 0,
                 id: 0,
@@ -1745,11 +1750,19 @@ impl Core {
             let Some((src, dst, bytes)) = self.tcp.loopback.pop_front() else {
                 break;
             };
+            self.frame_bytes -= bytes.len();
             match netwire::tcp::parse(&bytes, src, dst) {
                 Ok(seg) => self.tcp_input(src, dst, &seg, now, adm),
                 Err(netwire::WireError::BadChecksum) => self.counters.tcp_checksum += 1,
                 Err(_) => self.counters.tcp_bad_header += 1,
             }
+        }
+        // (the loopback queues give their room back when they have been emptied)
+        if self.tcp.loopback.is_empty() && self.tcp.loopback.capacity() > 64 {
+            self.tcp.loopback = VecDeque::new();
+        }
+        if self.tcp.udp_loop.is_empty() && self.tcp.udp_loop.capacity() > 64 {
+            self.tcp.udp_loop = VecDeque::new();
         }
         // TIME-WAIT expiry
         while let Some(&(t, key)) = self.tcp.time_wait_timers.first() {
@@ -1789,8 +1802,14 @@ impl Core {
             }
             self.tcp_touch(id);
         }
-        // each connection that was touched: up to 8 segments while the transmit queue has room; one with more to send goes to the back
-        for _ in 0..self.tcp.work.items.len() {
+        // each connection that was touched, while there is room for what it sends: up to 8 segments; one with more to send goes to the back.
+        // The room is looked for before a connection is taken: with none, the rest stay queued, in order, unvisited.
+        let mut left = self.tcp.work.items.len();
+        while left > 0 {
+            if !self.tcp_room() {
+                break;
+            }
+            left -= 1;
             let Some(id) = self.tcp.work.items.pop_front() else {
                 break;
             };
@@ -1809,7 +1828,7 @@ impl Core {
             }
             let mut more = true;
             for _ in 0..SEGMENTS_PER_CONN {
-                if self.outq.len() >= TX_QUEUE_MAX || self.tcp.loopback.len() >= LOOPBACK_QUEUE {
+                if !self.tcp_room() {
                     self.counters.tx_queue_full += 1;
                     break;
                 }
@@ -1834,6 +1853,20 @@ impl Core {
         events
     }
 
+    /// Is there room for a connection to send a frame: the transmit queue and the loopback queue each have a place, and the frame budget
+    /// has room for the largest thing a segment becomes (a frame, or a packet queued for a neighbour with its overhead)?
+    fn tcp_room(&self) -> bool {
+        self.outq.len() < TX_QUEUE_MAX
+            && self.tcp.loopback.len() < LOOPBACK_QUEUE
+            && self.frame_room(netwire::eth::FRAME_MAX.max(MTU + PENDING_OVERHEAD))
+    }
+
+    /// The bytes of the two loopback queues, by a scan (the frame counts' oracle).
+    pub(crate) fn tcp_loopback_bytes(&self) -> usize {
+        let sum = |q: &VecDeque<(Ip, Ip, Vec<u8>)>| q.iter().map(|e| e.2.len()).sum::<usize>();
+        sum(&self.tcp.loopback) + sum(&self.tcp.udp_loop)
+    }
+
     fn tcp_forget_time_wait(&mut self, key: &Four) {
         if let Some(r) = self.tcp.time_wait.remove(key) {
             self.tcp.time_wait_timers.remove(&(r.until, *key));
@@ -1845,7 +1878,7 @@ impl Core {
     pub(crate) fn tcp_next_deadline(&self) -> Option<Instant> {
         if !self.tcp.loopback.is_empty()
             || !self.tcp.udp_loop.is_empty()
-            || (self.tcp.work.flagged > 0 && self.outq.len() < TX_QUEUE_MAX)
+            || (self.tcp.work.flagged > 0 && self.tcp_room())
         {
             return Some(0);
         }

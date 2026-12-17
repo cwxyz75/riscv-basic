@@ -225,25 +225,85 @@ fn three_unanswered_arp_requests_end_in_noroute() {
     assert_eq!(c.next_deadline(), None);
 }
 
-#[test]
-fn the_pending_queues_are_bounded() {
-    let mut c = up();
-    let (ep, _) = c.open_udp(0, None, false).unwrap();
-    for i in 0..6 {
-        c.send_udp(ep, PEER, 9, &[i], i as u32, 0).unwrap();
-    }
-    assert_eq!(c.pending_len(), 4, "four per entry");
-    assert_eq!(
-        c.counters().arp_queue_dropped,
-        2,
-        "the oldest were dropped and counted"
+// ---- the neighbour table and the frame queues at Linux's figures (NLIM4) ----
+
+/// The same machine on a /20: 4,096 addresses on the link, so a table of 1,024 neighbours fits on it.
+fn up20() -> Core {
+    let mut c = Core::new(ME);
+    c.link(true);
+    c.configure(
+        Config {
+            addr: MY_IP,
+            mask: [255, 255, 240, 0],
+            gateway: GW,
+            dns: [10, 0, 2, 3],
+        },
+        0,
     );
-    // sixteen in all across entries
-    for h in 30..60u8 {
-        c.send_udp(ep, [10, 0, 2, h], 9, b"y", 0, 0).unwrap();
+    c.egress(&mut Dev::default(), 0, 100);
+    c
+}
+
+/// The address of the `i`th neighbour of the /20: 10.0.4.1 upward, clear of ours, the gateway's and the peer's (i below 2,500).
+fn host(i: usize) -> [u8; 4] {
+    [10, 0, 4 + (i / 250) as u8, 1 + (i % 250) as u8]
+}
+
+fn mac_of(ip: [u8; 4]) -> [u8; 6] {
+    [0x52, 0x55, ip[0], ip[1], ip[2], ip[3]]
+}
+
+fn learn_host(c: &mut Core, ip: [u8; 4], now: Instant) {
+    let a = arp::Arp {
+        op: 2,
+        sha: mac_of(ip),
+        spa: ip,
+        tha: ME,
+        tpa: MY_IP,
+    };
+    c.ingress(&arp_frame(ME, a), now);
+}
+
+#[test]
+fn the_neighbour_table_holds_1024_and_evicts_the_soonest_to_expire() {
+    assert_eq!(NEIGH_MAX, 1024);
+    let mut c = up20();
+    for i in 0..NEIGH_MAX {
+        learn_host(&mut c, host(i), i as u64 * MS); // a millisecond apart: host(0) expires first
     }
-    assert!(c.pending_len() <= 16, "{}", c.pending_len());
-    // the oldest dropped is gone: when the first entry is answered only the newest four of its queue appear
+    assert_eq!(c.arp_len(), NEIGH_MAX, "all 1,024 are held");
+    assert_eq!(c.counters().arp_evictions, 0);
+    learn_host(&mut c, host(NEIGH_MAX), 2000 * MS);
+    assert_eq!(c.arp_len(), NEIGH_MAX, "never above the bound");
+    assert_eq!(c.counters().arp_evictions, 1);
+    let table = c.arp_table(2000 * MS);
+    assert_eq!(table.len(), NEIGH_MAX);
+    assert!(
+        !table.iter().any(|e| e.0 == host(0)),
+        "the entry closest to expiry was the one evicted"
+    );
+    assert!(table.iter().any(|e| e.0 == host(1)) && table.iter().any(|e| e.0 == host(NEIGH_MAX)));
+    c.check_frame_bytes().unwrap();
+}
+
+#[test]
+fn an_unresolved_neighbour_queues_212992_bytes_and_drops_the_oldest() {
+    assert_eq!(UNRES_QLEN_BYTES, 212_992);
+    let mut c = up();
+    let (ep, port) = c.open_udp(0, None, false).unwrap();
+    // each datagram is 20 + 8 + 1000 bytes of IP packet: 207 of them fit in 212,992
+    let per = 20 + 8 + 1000;
+    let fit = UNRES_QLEN_BYTES / per;
+    assert_eq!(fit, 207);
+    for i in 0..300u16 {
+        let mut payload = vec![7u8; 1000];
+        payload[..2].copy_from_slice(&i.to_be_bytes());
+        c.send_udp(ep, PEER, 9, &payload, u32::from(i), 0).unwrap();
+    }
+    assert_eq!(c.pending_len(), fit, "as many as fit in the byte bound");
+    assert_eq!(c.counters().arp_queue_dropped, (300 - fit) as u64);
+    c.check_frame_bytes().unwrap();
+    // answered: the newest `fit` go out, in order, and nothing is left over
     let reply = arp::Arp {
         op: 2,
         sha: PEER_MAC,
@@ -252,42 +312,240 @@ fn the_pending_queues_are_bounded() {
         tpa: MY_IP,
     };
     c.ingress(&arp_frame(ME, reply), 1);
-    let _ = drain(&mut c, 1);
-    assert!(c.pending_len() <= 16);
+    let out = drain(&mut c, 1);
+    let sent: Vec<u16> = out
+        .iter()
+        .filter(|f| eth::parse(f).unwrap().ethertype == eth::ETHERTYPE_IPV4)
+        .map(|f| {
+            let (_, ip) = parse_ip(f);
+            let u = udp::parse(ip.payload, MY_IP, PEER).unwrap();
+            assert_eq!(u.src_port, port);
+            u16::from_be_bytes([u.payload[0], u.payload[1]])
+        })
+        .collect();
+    assert_eq!(sent, (300 - fit as u16..300).collect::<Vec<_>>());
+    assert_eq!(c.pending_len(), 0);
+    assert_eq!(c.frame_bytes(), 0);
+    c.check_frame_bytes().unwrap();
 }
 
 #[test]
-fn a_full_cache_evicts_the_entry_closest_to_expiry() {
-    let mut c = up();
-    for i in 0..ARP_CACHE_MAX as u8 {
-        let a = arp::Arp {
-            op: 2,
-            sha: [0x52, 0x55, 10, 0, 2, 100 + i],
-            spa: [10, 0, 2, 100 + i],
-            tha: ME,
-            tpa: MY_IP,
-        };
-        c.ingress(&arp_frame(ME, a), u64::from(i) * MS); // learned a millisecond apart: .100 expires first
+fn a_table_full_of_resolving_entries_refuses_a_new_one() {
+    let mut c = up20();
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    for i in 0..NEIGH_MAX {
+        c.send_udp(ep, host(i), 9, b"x", i as u32, 0).unwrap();
+        if i % 256 == 255 {
+            drain(&mut c, 0); // (the requests leave: the transmit queue is not what this checks)
+        }
     }
-    assert_eq!(c.arp_len(), ARP_CACHE_MAX);
-    let a = arp::Arp {
-        op: 2,
-        sha: [0x52, 0x55, 10, 0, 2, 99],
-        spa: [10, 0, 2, 99],
-        tha: ME,
-        tpa: MY_IP,
-    };
-    c.ingress(&arp_frame(ME, a), 100 * MS);
-    assert_eq!(c.arp_len(), ARP_CACHE_MAX, "never above the bound");
-    assert_eq!(c.counters().arp_evictions, 1);
-    let table = c.arp_table(100 * MS);
-    assert!(
-        !table.iter().any(|e| e.0 == [10, 0, 2, 100]),
-        "the entry closest to expiry was the one evicted"
+    assert_eq!(c.pending_len(), NEIGH_MAX);
+    assert_eq!(c.counters().arp_table_full, 0);
+    let before = c.frame_bytes();
+    assert_eq!(
+        c.send_udp(ep, host(NEIGH_MAX), 9, b"x", 0, 0),
+        Err(SendError::NoBuffers),
+        "a plain refusal"
     );
-    assert!(
-        table.iter().any(|e| e.0 == [10, 0, 2, 101]) && table.iter().any(|e| e.0 == [10, 0, 2, 99])
+    assert_eq!(c.counters().arp_table_full, 1);
+    assert_eq!(c.pending_len(), NEIGH_MAX, "its packet was not kept");
+    assert_eq!(c.frame_bytes(), before);
+    // a neighbour already being resolved still takes packets
+    c.send_udp(ep, host(5), 9, b"y", 0, 0).unwrap();
+    assert_eq!(c.pending_len(), NEIGH_MAX + 1);
+    // an answer turns a resolving entry into a resolved one: the count of neighbours stays
+    learn_host(&mut c, host(7), SEC / 2);
+    assert_eq!(c.arp_len(), 1);
+    assert_eq!(c.pending_len(), NEIGH_MAX);
+    // (and the table is full of resolving ones still: a stranger's answer is not kept)
+    learn_host(&mut c, host(NEIGH_MAX + 1), SEC / 2);
+    assert_eq!(c.arp_len(), 1);
+    // the others give up after three requests (at 3 s): room has come back, and a new one resolves
+    for t in [SEC, 2 * SEC, 3 * SEC] {
+        drain(&mut c, t);
+    }
+    assert_eq!(c.pending_len(), 0);
+    c.send_udp(ep, host(NEIGH_MAX), 9, b"x", 0, 3 * SEC)
+        .unwrap();
+    assert_eq!(c.pending_len(), 1);
+    c.check_frame_bytes().unwrap();
+}
+
+/// What the heap says to `set_node_room`'s probe (a plain function cannot capture).
+static HEAP_HAS_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn heap_probe(_size: usize, _count: usize) -> bool {
+    HEAP_HAS_ROOM.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn a_heap_with_no_room_refuses_a_send_and_an_answer_and_changes_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut c = up();
+    c.set_node_room(Some(heap_probe));
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    HEAP_HAS_ROOM.store(false, SeqCst);
+    assert_eq!(
+        c.send_udp(ep, PEER, 9, b"x", 1, 0),
+        Err(SendError::NoMemory),
+        "ENOMEM, not an abort"
     );
+    assert_eq!(c.counters().arp_no_memory, 1);
+    assert_eq!(
+        (c.pending_len(), c.resolving_len(), c.frame_bytes()),
+        (0, 0, 0)
+    );
+    HEAP_HAS_ROOM.store(true, SeqCst);
+    c.send_udp(ep, PEER, 9, b"x", 1, 0).unwrap();
+    drain(&mut c, 0);
+    // the answer comes while the heap has no room for its row: not learned, the packet still waits, and nothing is lost
+    HEAP_HAS_ROOM.store(false, SeqCst);
+    learn_host(&mut c, PEER, 10);
+    assert_eq!((c.arp_len(), c.resolving_len(), c.pending_len()), (0, 1, 1));
+    c.check_frame_bytes().unwrap();
+    HEAP_HAS_ROOM.store(true, SeqCst);
+    learn_host(&mut c, PEER, 20);
+    assert_eq!((c.arp_len(), c.resolving_len(), c.pending_len()), (1, 0, 0));
+    assert_eq!(drain(&mut c, 20).len(), 1, "the packet went out");
+    c.check_frame_bytes().unwrap();
+}
+
+#[test]
+fn the_tx_queue_holds_1000_frames() {
+    assert_eq!(TX_QUEUE_MAX, 1000);
+    let mut c = up();
+    learn_host(&mut c, PEER, 0);
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    for i in 0..1100u32 {
+        c.send_udp(ep, PEER, 9, &[1; 100], i, 0).unwrap();
+    }
+    assert_eq!(c.tx_queue_len(), 1000);
+    assert_eq!(c.counters().tx_queue_full, 100);
+    assert_eq!(c.frame_bytes(), 1000 * (14 + 20 + 8 + 100));
+    c.check_frame_bytes().unwrap();
+    let mut d = Dev::default();
+    c.egress(&mut d, 0, 2000);
+    assert_eq!(d.sent.len(), 1000);
+    assert_eq!(c.frame_bytes(), 0);
+}
+
+#[test]
+fn the_frame_budget_drops_and_counts() {
+    let mut c = up();
+    learn_host(&mut c, PEER, 0);
+    // a frame of a 1,000-byte datagram is 14 + 20 + 8 + 1000 = 1042 bytes: nine fit in 10,000
+    c.set_frame_budget(10_000);
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    for i in 0..12u32 {
+        c.send_udp(ep, PEER, 9, &[1; 1000], i, 0).unwrap();
+    }
+    assert_eq!(c.tx_queue_len(), 9);
+    assert_eq!(c.counters().frame_budget_drops, 3);
+    assert_eq!(c.frame_bytes(), 9 * 1042);
+    c.check_frame_bytes().unwrap();
+    // an unresolved neighbour's packets count, each with its overhead
+    let far = [10, 0, 2, 90];
+    c.send_udp(ep, far, 9, &[2; 100], 0, 0).unwrap();
+    let kept = c.frame_bytes();
+    // (its ARP request is a 60-byte frame, and the datagram's packet is 20 + 8 + 100 bytes)
+    assert_eq!(kept, 9 * 1042 + 60 + 128 + PENDING_OVERHEAD);
+    assert_eq!(c.pending_len(), 1);
+    // frames leave: the room comes back
+    let mut d = Dev::default();
+    c.egress(&mut d, 0, 100);
+    assert_eq!(d.sent.len(), 10);
+    assert_eq!(c.frame_bytes(), 128 + PENDING_OVERHEAD);
+    c.send_udp(ep, PEER, 9, &[1; 1000], 0, 1).unwrap();
+    assert_eq!(
+        c.counters().frame_budget_drops,
+        3,
+        "room again: no new drop"
+    );
+    c.check_frame_bytes().unwrap();
+}
+
+#[test]
+fn a_lookup_examines_one_entry() {
+    let mut c = up20();
+    for i in 0..NEIGH_MAX {
+        learn_host(&mut c, host(i), i as u64 * MS);
+    }
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    let before = c.neigh_visits();
+    for i in 0..1000usize {
+        c.send_udp(ep, host(i), 9, b"z", 0, 2 * SEC).unwrap();
+        c.egress(&mut Dev::default(), 2 * SEC, 10);
+    }
+    let visits = c.neigh_visits() - before;
+    assert!(
+        visits <= 1000 + 1000,
+        "1,000 lookups among 1,024 entries examined {visits}: one each, and the expired ones (none here)"
+    );
+    // (for the same lookups with a table a sixteenth the size, the same)
+    let mut small = up20();
+    for i in 0..64 {
+        learn_host(&mut small, host(i), i as u64 * MS);
+    }
+    let (sep, _) = small.open_udp(0, None, false).unwrap();
+    let before = small.neigh_visits();
+    for i in 0..1000usize {
+        small
+            .send_udp(sep, host(i % 64), 9, b"z", 0, 2 * SEC)
+            .unwrap();
+        small.egress(&mut Dev::default(), 2 * SEC, 10);
+    }
+    assert_eq!(small.neigh_visits() - before, visits, "as at 1,024 entries");
+}
+
+/// Close endpoint B (one packet each to `n` neighbours, and 50 of A's to each); returns what the close read, and checks what it left.
+fn close_reads(neighbours: usize) -> (u64, u64) {
+    let mut c = up20();
+    let (a, _) = c.open_udp(0, None, false).unwrap();
+    let (b, _) = c.open_udp(0, None, false).unwrap();
+    for n in 0..neighbours {
+        for k in 0..50u8 {
+            c.send_udp(a, host(n), 9, &[k, (n % 250) as u8], 1, 0)
+                .unwrap();
+        }
+        c.send_udp(b, host(n), 9, b"b", 2, 0).unwrap();
+        if n % 200 == 199 {
+            c.egress(&mut Dev::default(), 0, 1000); // (the ARP requests leave)
+        }
+    }
+    assert_eq!(c.pending_len(), 51 * neighbours);
+    let bytes_before = c.frame_bytes();
+    let b_bytes = neighbours * (20 + 8 + 1 + PENDING_OVERHEAD);
+    let visits = c.neigh_visits();
+    c.close(b);
+    let read = c.neigh_visits() - visits;
+    assert_eq!(c.pending_len(), 50 * neighbours, "only B's packets went");
+    assert_eq!(
+        bytes_before - c.frame_bytes(),
+        b_bytes,
+        "the frame total fell by exactly B's packets"
+    );
+    c.check_frame_bytes().unwrap();
+    // every A packet is still queued, in order: an answer sends them oldest first
+    learn_host(&mut c, host(0), SEC / 2);
+    let out = drain(&mut c, SEC / 2);
+    let firsts: Vec<u8> = out
+        .iter()
+        .filter(|f| eth::parse(f).unwrap().ethertype == eth::ETHERTYPE_IPV4)
+        .map(|f| {
+            let (_, ip) = parse_ip(f);
+            udp::parse(ip.payload, MY_IP, host(0)).unwrap().payload[0]
+        })
+        .collect();
+    assert_eq!(firsts, (0..50u8).collect::<Vec<_>>());
+    (read, neighbours as u64)
+}
+
+#[test]
+fn closing_an_endpoint_reads_only_its_packets() {
+    let (few, n_few) = close_reads(10);
+    let (many, n_many) = close_reads(1000);
+    assert!(few > 0, "the counter counts");
+    assert!(few <= 2 * n_few, "{few} reads for {n_few} packets");
+    assert!(many <= 2 * n_many, "{many} reads for {n_many} packets");
 }
 
 #[test]
