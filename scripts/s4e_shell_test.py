@@ -710,10 +710,13 @@ def main():
 
     # a pipeline has no count of stages (it was refused above 16: "too many commands in pipeline"), and a canonical line may be 4095 bytes
     # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left
-    twenty = b" | ".join([b"busybox cat"] * 20)
+    # (the first stage reads nothing from the terminal: a Ctrl-C that comes while the stages are still being started, as it does on a slow machine, is then left
+    # on the terminal for the shell to find when the job is registered (T31), and is not read by a stage that is already running as input. The stages after it read
+    # a pipe. So the Ctrl-C is typed at once, with no wait for the stages: whichever of the two things it meets, the job's registration or the shell's look at the
+    # terminal after it, it ends all twenty)
+    twenty = b" | ".join([b"busybox sleep 100000"] + [b"busybox cat"] * 19)
     step(twenty + b"\n", [b"$ " + twenty], "a 20-stage pipeline")
     s.wait_for_prompt = False
-    time.sleep(3.0)  # (every stage is started and registered with the console server, as a typed command and Ctrl-C together would race)
     step(b"\x03", [b"^C"] + [b"[exit -130]"] * 20, "Ctrl-C ends every one of the twenty stages")
     s.wait_for_prompt = True
     step_re(b"ps\n", [b"$ ps", b"PID STATE COMMAND", re.compile(rb"\d+ R ps")], "none of the twenty is left")
