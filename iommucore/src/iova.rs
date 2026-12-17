@@ -14,11 +14,13 @@
 //! The allocator does not bound the number of mappings: a mapping's own record lives in `kcore` (IOMMU3).
 //!
 //! **No scan from page 0.** Each chunk keeps `free` (pages neither live nor pending), `lead` and `tail` (the free runs at its start
-//! and end, exact) and `longest` (an upper bound on its longest free run, tightened by every search that fails in the chunk). The
+//! and end, exact) and `longest` (its longest free run: exact, made so by the one alloc that cuts a run out of the chunk, which looks at the words on either side of the cut). The
 //! allocator keeps `room`, a bit per chunk that has a free page, and `lowest`, below which no chunk has one. A lowest-fit search
 //! walks the set bits of `room` from `lowest`, skips a chunk whose summaries say no run of `n` can start in it, and looks at the
 //! bitmap words of only the chunk the run is in (and of the chunks it crosses, which are told apart by their summaries alone).
-//! `release` and `complete` touch only the words of their range and its two neighbours. Everything works a word at a time.
+//! `release` touches only the words of its range; `complete` those of its range and of the free runs next to it (none, when a neighbour is
+//! live or is the chunk's first or last run, which `lead` and `tail` give at once). One call looks at the words of at most one chunk besides
+//! the range's own (at most 2 x 512 for the neighbours of a `complete`, 512 for an alloc's recompute). Everything works a word at a time.
 //! `steps` counts the words and summaries looked at, for the tests.
 //!
 //! Lowest fit and determinism (IOMMU-SPEC 4.6) are those of a page-by-page scan: the tests compare every answer with one.
@@ -54,7 +56,7 @@ struct Chunk {
     bits: Option<Box<Bits>>,
     /// Pages neither live nor pending.
     free: u32,
-    /// An upper bound on the longest run of free pages (exact after a search failed in the chunk).
+    /// The longest run of free pages (exact).
     longest: u32,
     /// The free run at the chunk's start, and at its end (exact).
     lead: u32,
@@ -204,6 +206,8 @@ struct State {
     free: u64,
     /// Words and summaries looked at by the calls so far (for the tests).
     steps: u64,
+    /// The chunks below this have had their bitmaps freed by `free_chunks`.
+    freed_to: u32,
 }
 
 /// Everything but the step count, which is a measurement and not a state.
@@ -248,6 +252,7 @@ impl Iova {
             lowest: 0,
             free: pages,
             steps: 0,
+            freed_to: 0,
         };
         let mut t: Vec<State> = Vec::new();
         t.try_reserve_exact(1).map_err(|_| IovaError::NoMemory)?;
@@ -277,6 +282,21 @@ impl Iova {
     pub const fn made(&self) -> (u32, u32) {
         (self.t[0].made, self.t[0].groups_made)
     }
+    /// Free the bitmaps of up to `max` more chunks (the teardown of a domain, a slice at a time: the caller holds no lock, and a hold of a few dozen frees
+    /// is what a slice is). The allocator is not to be used after the first call. `true` when none is left (the groups and the table go with the value).
+    pub fn free_chunks(&mut self, max: u32) -> bool {
+        let mut left = max;
+        while self.t[0].freed_to < self.t[0].made && left > 0 {
+            let c = self.t[0].freed_to;
+            if let Some(ch) = self.chunk_mut(c) {
+                ch.bits = None;
+            }
+            self.t[0].freed_to = c + 1;
+            left -= 1;
+        }
+        self.t[0].freed_to >= self.t[0].made
+    }
+
     /// The bytes of the two tables `new` allocates for a window of `pages` pages: the groups' pointers and the state block with the `room` bitmap (each charged at its own size).
     pub const fn table_bytes(pages: u64) -> (usize, usize) {
         (
@@ -421,7 +441,7 @@ impl Iova {
         if n == 0 || n > self.pages {
             return Err(AllocError::NoSpace);
         }
-        let start = self.plan(n)?;
+        let (start, before) = self.plan(n)?;
         let end = start + n;
         // the chunks above the highest made that the run reaches, and the groups they start
         let want = end.div_ceil(CHUNK_PAGES) as u32;
@@ -438,7 +458,7 @@ impl Iova {
                 self.make_chunk(c, spare);
             }
         }
-        self.take(start, n);
+        self.take(start, n, before);
         self.t[0].free -= n;
         self.raise_lowest();
         Ok(self.first + start)
@@ -476,9 +496,8 @@ impl Iova {
         }
     }
 
-    /// The window-relative start of the lowest run of `n` free pages, changing nothing but the step count and the `longest` bounds
-    /// (tightened by a search that failed). `NoSpace` if there is none; the run may reach chunks not made (the caller checks).
-    fn plan(&mut self, n: u64) -> Result<u64, AllocError> {
+    /// The window-relative start of the lowest run of `n` free pages, changing nothing but the step count. `NoSpace` if there is none; the run may reach chunks not made (the caller checks).
+    fn plan(&mut self, n: u64) -> Result<(u64, Option<u32>), AllocError> {
         let mut c = self.t[0].lowest;
         'chunks: while let Some(cc) = self.next_room(c) {
             c = cc;
@@ -486,8 +505,8 @@ impl Iova {
             let ch = self.chunk(c);
             let (free, longest, tail, cap) = (ch.free, ch.longest, ch.tail, self.cap(c));
             if u64::from(longest.min(free)) >= n {
-                if let Some(off) = self.find_in_chunk(c, n) {
-                    return Ok(u64::from(c) * CHUNK_PAGES + u64::from(off));
+                if let Some((off, before)) = self.find_in_chunk(c, n) {
+                    return Ok((u64::from(c) * CHUNK_PAGES + u64::from(off), Some(before)));
                 }
             }
             if tail > 0 {
@@ -497,13 +516,13 @@ impl Iova {
                 let mut d = c + 1;
                 loop {
                     if have >= n {
-                        return Ok(start);
+                        return Ok((start, None));
                     }
                     let rem = n - have;
                     if d >= self.t[0].made {
                         // the rest goes into chunks not made: it must fit the window
                         return if u64::from(d) * CHUNK_PAGES + rem <= self.pages {
-                            Ok(start)
+                            Ok((start, None))
                         } else {
                             Err(AllocError::NoSpace)
                         };
@@ -515,7 +534,7 @@ impl Iova {
                         have += u64::from(dcap);
                         d += 1;
                     } else if u64::from(dc.lead) >= rem {
-                        return Ok(start);
+                        return Ok((start, None));
                     } else {
                         // no start in the chunks c+1..d can do better (each has less of the run before d): go on from d
                         c = d;
@@ -528,17 +547,19 @@ impl Iova {
         // no made chunk has a run: it starts at the first page of the first chunk not made
         let start = u64::from(self.t[0].made) * CHUNK_PAGES;
         if start + n <= self.pages {
-            Ok(start)
+            Ok((start, None))
         } else {
             Err(AllocError::NoSpace)
         }
     }
 
-    /// The offset of the first run of `n` free pages inside chunk `c`, a word at a time. If there is none the chunk's `longest` is
-    /// now exact.
-    fn find_in_chunk(&mut self, c: u32, n: u64) -> Option<u32> {
+    /// The offset of the first run of `n` free pages inside chunk `c`, a word at a time. A chunk whose `longest` allows the run and has none
+    /// is searched whole (this cannot happen: `longest` is exact; the search is the check).
+    /// With the offset, the longest free run that lies wholly before it (exact: the page before the found run is live).
+    fn find_in_chunk(&mut self, c: u32, n: u64) -> Option<(u32, u32)> {
         let mut steps = 0u64;
         let mut best = 0u64;
+        let mut before = 0u64;
         let found = {
             let bits = self.chunk(c).bits.as_ref()?;
             let (live, pend) = bits.split_at(CHUNK_WORDS);
@@ -604,6 +625,9 @@ impl Iova {
                     i += ones;
                 }
             }
+            if found.is_some() {
+                before = best;
+            }
             best = best.max(run_len);
             found
         };
@@ -613,14 +637,15 @@ impl Iova {
                 ch.longest = best as u32;
             }
         }
-        found.map(|s| s as u32)
+        found.map(|s| (s as u32, before as u32))
     }
 
     /// Make `n` pages from window-relative page `start` live, and update the summaries of the chunks it touches (the run is the
     /// prefix of a maximal free run in each chunk it begins in or crosses, so each summary changes without a rescan).
-    fn take(&mut self, start: u64, n: u64) {
+    fn take(&mut self, start: u64, n: u64, before: Option<u32>) {
         let mut at = start;
         let end = start + n;
+        let mut before = before;
         while at < end {
             let c = (at / CHUNK_PAGES) as u32;
             let a = (at % CHUNK_PAGES) as u32;
@@ -629,6 +654,15 @@ impl Iova {
             let mut steps = 0;
             let mut emptied = false;
             if let Some(ch) = self.chunk_mut(c) {
+                // (the page before `a` is live or `a` is 0: the runs on either side of the cut are maximal, so the chunk's longest is exact again)
+                #[cfg(debug_assertions)]
+                if let Some(bits) = ch.bits.as_ref() {
+                    debug_assert!(
+                        all_bits_zero(&bits[..CHUNK_WORDS], a, b - a)
+                            && all_bits_zero(&bits[CHUNK_WORDS..], a, b - a),
+                        "a run is taken only from free pages (IO3)"
+                    );
+                }
                 if let Some(bits) = ch.bits.as_mut() {
                     steps += set_bits(&mut bits[..CHUNK_WORDS], a, b - a, true);
                 }
@@ -640,7 +674,18 @@ impl Iova {
                     ch.tail = cap - b;
                 }
                 ch.free -= b - a;
-                ch.longest = ch.longest.min(ch.free);
+                if ch.free == 0 {
+                    ch.longest = 0;
+                } else if let Some(bits) = ch.bits.as_ref() {
+                    let (pre, s1) = match before.take() {
+                        Some(x) if at == start => (x, 0),
+                        _ if a == 0 => (0, 0),
+                        _ => best_run(bits, 0, a),
+                    };
+                    let (post, s2) = best_run(bits, b, cap);
+                    steps += s1 + s2;
+                    ch.longest = pre.max(post);
+                }
                 emptied = ch.free == 0;
             }
             self.t[0].steps += steps;
@@ -720,8 +765,21 @@ impl Iova {
                 if let Some(bits) = ch.bits.as_mut() {
                     steps += set_bits(&mut bits[CHUNK_WORDS..], a, b - a, false);
                     // the freed pages join the free runs on either side of them
-                    let (l, s1) = run_before(bits, a);
-                    let (r, s2) = run_after(bits, b, cap);
+                    // (the chunk's exact `lead` and `tail` say at once when a neighbour is the chunk's first or last run)
+                    let (l, s1) = if a == 0 {
+                        (0, 0)
+                    } else if ch.lead == a {
+                        (a, 0)
+                    } else {
+                        run_before(bits, a)
+                    };
+                    let (r, s2) = if b == cap {
+                        (0, 0)
+                    } else if ch.tail > 0 && ch.tail == cap - b {
+                        (ch.tail, 0)
+                    } else {
+                        run_after(bits, b, cap)
+                    };
                     steps += s1 + s2;
                     let whole = l + (b - a) + r;
                     ch.longest = ch.longest.max(whole);
@@ -744,7 +802,7 @@ impl Iova {
     }
 
     /// Every summary recomputed from the bitmaps and compared with the stored one, and the dense, `room` and `lowest` rules
-    /// checked: the tests' oracle for the bookkeeping (`longest` must be an upper bound, the rest exact).
+    /// checked: the tests' oracle for the bookkeeping (all exact).
     #[doc(hidden)]
     pub fn audit(&self) -> Result<(), &'static str> {
         let mut free_total = self.pages;
@@ -793,8 +851,8 @@ impl Iova {
             if ch.free != free || ch.lead != lead || ch.tail != tail {
                 return Err("free, lead or tail differs from the bitmaps");
             }
-            if ch.longest < longest {
-                return Err("longest is below the longest run");
+            if ch.longest != longest {
+                return Err("longest is not the longest run");
             }
             if self.room_bit(c) != (free > 0) {
                 return Err("room bit differs from free > 0");
@@ -857,6 +915,56 @@ fn all_bits(words: &[u64], i: u32, n: u32) -> (bool, u64) {
         at = (w as u32 + 1) * 64;
     }
     (true, steps)
+}
+
+/// Whether bits `a .. a + n` of the bitmap are all clear (the debug check of `take`).
+#[cfg(debug_assertions)]
+fn all_bits_zero(words: &[u64], a: u32, n: u32) -> bool {
+    (a..a + n).all(|i| words[i as usize / 64] >> (i % 64) & 1 == 0)
+}
+
+/// The longest run of free pages (neither live nor pending) that lies inside bits `lo .. hi` of a chunk, and the words looked at. The runs are clipped at
+/// both ends: exact where the page outside is not free.
+fn best_run(bits: &Bits, lo: u32, hi: u32) -> (u32, u64) {
+    let (mut best, mut run, mut steps) = (0u32, 0u32, 0u64);
+    let mut pos = lo;
+    while pos < hi {
+        let w = (pos / 64) as usize;
+        let off = pos % 64;
+        let take = (64 - off).min(hi - pos);
+        let mask = if take == 64 {
+            u64::MAX
+        } else {
+            (1u64 << take) - 1
+        };
+        let x = (!(bits[w] | bits[CHUNK_WORDS + w]) >> off) & mask;
+        steps += 1;
+        if x == mask {
+            run += take;
+        } else {
+            let lead = x.trailing_ones();
+            run += lead;
+            best = best.max(run);
+            run = 0;
+            let mut i = lead;
+            while i < take {
+                let rest = x >> i;
+                if rest == 0 {
+                    break;
+                }
+                i += rest.trailing_zeros();
+                let ones = (x >> i).trailing_ones();
+                if i + ones == take {
+                    run = ones;
+                    break;
+                }
+                best = best.max(ones);
+                i += ones;
+            }
+        }
+        pos += take;
+    }
+    (best.max(run), steps)
 }
 
 /// The free pages (neither live nor pending) directly before bit `a` of a chunk, and the words looked at.

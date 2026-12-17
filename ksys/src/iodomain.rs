@@ -562,6 +562,10 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
         release(e, rel);
         e.relax();
     }
+    // (the allocator's chunks, a slice at a time, with no lock held: a domain that mapped a great deal has made many)
+    while !det.iova_step(IOVA_FREE_SLICE) {
+        e.relax();
+    }
     // (and the vectors cleared `DISABLE_SLICE` a hold: each hold does a step of both, and the interrupt window follows)
     while !e.frame(|db, _, p| {
         let tables = det.step(p, &mut DbFrames { db, mem: p });
@@ -592,6 +596,9 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     });
     ended(e, x.domain(), tag);
 }
+
+/// The allocator's chunks one slice of a destruction frees (each a heap free, with no lock held).
+const IOVA_FREE_SLICE: u32 = 64;
 
 /// A destruction whose fence did not complete (6.4): the domain is leaked with its vectors (IO8: their identities are never retired, an entry may stay
 /// cached), and it is ended all the same: nothing more will be done for it, and no route of it is left to wait for. A frame of its own (KT13).

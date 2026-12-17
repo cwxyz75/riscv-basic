@@ -305,6 +305,28 @@ fn the_allocator_holds_memory_only_for_the_chunks_touched() {
     assert_eq!(live(), before, "everything comes back with the allocator");
 }
 
+/// The teardown frees the chunks a slice at a time (review of IOL6, F3): `free_chunks(k)` gives back the bitmaps of k chunks and no more.
+#[test]
+fn chunks_are_freed_in_slices() {
+    let chunks = sized(150u64, 12);
+    let mut a = Iova::new(BASE, WINDOW).unwrap();
+    for _ in 0..chunks {
+        a.alloc_growing(CHUNK_PAGES).unwrap();
+    }
+    let before = live();
+    let mut calls = 0;
+    let mut last = before;
+    while !a.free_chunks(5) {
+        let now = live();
+        assert_eq!(last - now, 5 * 8192, "a slice of 5 chunks frees exactly 5");
+        last = now;
+        calls += 1;
+    }
+    assert_eq!(calls, (chunks - 1) / 5, "{chunks} chunks in slices of 5");
+    assert_eq!(last - live(), (chunks as i64 - 5 * calls as i64) * 8192);
+    assert!(a.free_chunks(5), "nothing is left");
+}
+
 #[test]
 fn release_and_complete_allocate_nothing_and_alloc_needs_chunks_only_beyond_the_made() {
     let mut a = real();
@@ -467,6 +489,34 @@ fn release_and_complete_cost_a_few_words() {
     }
 }
 
+/// The most common unmap, the highest of the live ranges (review of IOL6, F1): a neighbour that is the chunk's free tail (or lead) costs nothing to find.
+#[test]
+fn complete_next_to_the_free_tail_or_lead_costs_a_few_words() {
+    let mut a = real();
+    let _vectors = a.alloc_growing(2048).unwrap();
+    let r1 = a.alloc(64).unwrap();
+    let r2 = a.alloc(64).unwrap();
+    let r3 = a.alloc(64).unwrap();
+    let ((), s) = steps_of(&mut a, |a| a.release(r3, 64).unwrap());
+    assert!(s <= 4, "{s}");
+    let ((), s) = steps_of(&mut a, |a| a.complete(r3, 64).unwrap());
+    assert!(s <= 4, "complete beside the free tail of the chunk: {s}");
+    let _ = (r1, r2);
+    assert_eq!(a.audit(), Ok(()));
+    // beside the chunk's free lead (the first range freed, then the next: no vectors range below)
+    let mut a = Iova::new(BASE, WINDOW).unwrap();
+    let big = a.alloc_growing(8192).unwrap();
+    let next = a.alloc(64).unwrap();
+    let _live = a.alloc(64).unwrap();
+    a.release(big, 8192).unwrap();
+    a.complete(big, 8192).unwrap();
+    a.release(next, 64).unwrap();
+    // (a lead of 128 words: found by the chunk's summary, not by walking it)
+    let ((), s) = steps_of(&mut a, |a| a.complete(next, 64).unwrap());
+    assert!(s <= 6, "complete beside the chunk's free lead: {s}");
+    assert_eq!(a.audit(), Ok(()));
+}
+
 /// A run across many chunks costs the chunks it crosses (one summary each), not their words; a run that does not fit is skipped by
 /// the summaries and the search does not start over at each chunk of a long free stretch.
 #[test]
@@ -520,31 +570,36 @@ fn chunks_with_room_but_no_long_enough_run_are_skipped_by_their_summaries() {
     }
 }
 
-/// A search that fails in a chunk makes its `longest` exact, so the next one for such a run skips the chunk at the cost of its summary.
+/// A chunk's `longest` is exact after every call, so no call looks at the words of more than the one chunk it cuts a run from (review of IOL6, F2): in each of
+/// K chunks, a hole of 4 + 2i pages and 100 single free pages; a run of 3 + 2i pages goes into chunk i's hole and leaves the chunk's longest run at 1. A run of 2
+/// afterwards skips every chunk by its summary, at the same cost whatever K.
 #[test]
-fn a_failed_search_tightens_the_chunks_bound() {
-    let mut a = Iova::new(BASE, WINDOW).unwrap();
-    let c = a.alloc_growing(CHUNK_PAGES).unwrap();
-    // free runs of 300, 500 and 200 pages; take the 500: the chunk's bound is still 500, its longest run is 300
-    for (at, n) in [(0, 300), (400, 500), (1000, 200)] {
-        a.release(c + at, n).unwrap();
-        a.complete(c + at, n).unwrap();
+fn every_alloc_looks_at_one_chunk_and_the_next_skips_the_rest_by_summary() {
+    let mut costs = Vec::new();
+    for k in [sized(8, 4), sized(32, 8)] {
+        let mut a = Iova::new(BASE, k * CHUNK_PAGES).unwrap();
+        let all = a.alloc_growing(k * CHUNK_PAGES).unwrap();
+        for i in 0..k {
+            let c = all + i * CHUNK_PAGES;
+            for j in 0..100 {
+                a.release(c + 1000 + 2 * j, 1).unwrap();
+                a.complete(c + 1000 + 2 * j, 1).unwrap();
+            }
+            let s = 4 + 2 * i;
+            a.release(c + 5000, s).unwrap();
+            a.complete(c + 5000, s).unwrap();
+        }
+        for i in 0..k {
+            let (r, s) = steps_of(&mut a, |a| a.alloc(3 + 2 * i));
+            assert_eq!(r, Ok(all + i * CHUNK_PAGES + 5000));
+            assert!(s < 600, "the alloc into chunk {i}: {s} words");
+            assert_eq!(a.audit(), Ok(()));
+        }
+        // chunk i now has no run of 2 beyond its single pages and the leftover of its hole (1): skipped by summaries, except the single page runs of 1 do not fit 2
+        let (r, s) = steps_of(&mut a, |a| a.alloc(2));
+        assert_eq!(r, Err(AllocError::NoSpace));
+        assert!(s <= 2 * k + 10, "{k} chunks: {s} steps");
+        costs.push(s);
     }
-    assert_eq!(a.alloc(500), Ok(c + 400));
-    // 400 pages: the bound says it may fit; looking at the chunk's words says it does not (and it goes above the chunk)
-    let (r, first) = steps_of(&mut a, |a| a.alloc_growing(400));
-    assert_eq!(r, Ok(c + CHUNK_PAGES));
-    assert!(
-        first >= 400,
-        "the first failing search looked at the chunk's words: {first}"
-    );
-    a.release(c + CHUNK_PAGES, 400).unwrap();
-    a.complete(c + CHUNK_PAGES, 400).unwrap();
-    let (r, second) = steps_of(&mut a, |a| a.alloc_growing(400));
-    assert_eq!(r, Ok(c + CHUNK_PAGES));
-    assert!(
-        second < 60,
-        "the second search skips the chunk by its summary: {second} steps after {first}"
-    );
-    assert_eq!(a.audit(), Ok(()));
+    assert!(costs[1] <= costs[0] * 8, "{costs:?}");
 }

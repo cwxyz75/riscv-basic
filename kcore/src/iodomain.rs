@@ -1197,6 +1197,12 @@ impl Detached {
         next_set(self.dom.granted(), at).is_none()
     }
 
+    /// Free up to `max` of the allocator's chunks (`Iova::free_chunks`): the destroyer calls it with no lock held, between interrupt windows, until it says
+    /// it is done, so that `finish` frees none in its section.
+    pub fn iova_step(&mut self, max: u32) -> bool {
+        self.dom.iova.free_chunks(max)
+    }
+
     /// Free what is left of the page table (call `step` first to keep each call bounded), the root and the MSI page table, credit the
     /// job the domain's kernel bytes and its tables', and drop the domain's use of its job, unless a fence of the domain was abandoned
     /// (the leaked charges stay, and so does the use that keeps the job record: J2). Call after every record was taken. Allocates

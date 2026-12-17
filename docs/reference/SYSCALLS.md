@@ -1063,8 +1063,9 @@ I/O addresses. The kernel chooses every I/O address (lowest fit, never reused be
 Sv39x4) from `IO_BASE` (2^40)**, the first 2048 pages of which are the interrupt window (IOL5). What a domain holds of the window follows use (IOL6, OD410 (5)): its
 allocator keeps a bitmap pair of 8 KiB for every 128 MiB (2^15 pages) of the window up to the highest address it has handed out, made by the map that first needs
 it (outside every lock, charged to the domain's job in kernel bytes, credited when the domain is destroyed), and a map whose range fits what is made allocates nothing;
-a map, an unmap and a fence's completion look at the words of their own range (a 64th of its pages) and the summaries of the 128 MiB chunks they touch, and never at the
-rest of the window. A mapping holds its VMO until its
+a map, an unmap and a fence's completion look at the words of their own range (a 64th of its pages), the summaries of the chunks they touch or cross and, at most, the
+words of one more chunk (an unmap's fence completion: the free runs beside the range, none when a neighbour is live or is the chunk's first or last run; a map: the words of the chunk it
+cuts its run from, to keep the chunk's longest free run exact), and never at the rest of the window. A destruction frees the chunks 64 to a hold, with no lock. A mapping holds its VMO until its
 removal's fence has completed. Each call takes the domain's own lock (`IODOM`, ODV4), the IOMMU unit's (`IOMMU`) and the
 memory locks in separate sections in the order of IOMMU-SPEC 11.2 and waits for its fences with no lock held (a look at the commands the unit
 published and the IOMMU's head, ODV4), bounded by `IOMMU_FENCE_BOUND` (100 ms); large maps, unmaps and destructions go `RANGE_STEP` (64) pages
@@ -1092,7 +1093,8 @@ is charged. Errors, in order: BAD_HANDLE; WRONG_TYPE (`domain` not a domain, `vm
 `vmo_create_dma_in`); ACCESS_DENIED; INVALID_ARGS (`pages` 0, `vmo_offset` not page aligned, the range not inside
 the VMO, a bit of `access` other than READ and WRITE, or READ missing); BAD_STATE (the domain was destroyed, also when its destruction
 begins while a large map is under way: the map gives way and is rolled back); QUOTA (the job's I/O-mapped pages, its kernel bytes
-for the record, the tables or the allocator's chunks, IOL6); NO_MEMORY (the machine's commit cannot back the tables the map may need, which are the job's kernel frames with
+for the record, the tables or the allocator's chunks, IOL6: a map that goes above the made chunks is charged the most any such run could need, `ceil(pages / 2^15)` chunks and their
+groups, and is credited what it did not take); NO_MEMORY (the machine's commit cannot back the tables the map may need, which are the job's kernel frames with
 their commit, T255, checked before anything is mapped; no free run of `pages` I/O pages in the window's 2^28; the chunks could not be allocated; a fence that did not complete). A failed map is rolled back as an unmap: nothing is
 left mapped and nothing freed before its fence.
 
