@@ -69,3 +69,7 @@ the code in each ticket, as usual.
 
 - OD141's "DL1 after the freeze" is superseded by OD423.
 - OD242 (3) and (11): file servers grant EXECUTE through the exec form, and libc's hand-narrowing of children becomes unnecessary once a child inherits EXECUTE only from its source.
+
+**Applied (2026-12-17).** The owner approved every draft above with "Approve as written". Each was appended, unchanged, as a dated
+user-approved amendment to its spec. The two decision-record notes at the end are recorded by OD423 itself; the decision log is
+append-only, so the earlier rows OD141 and OD242 are not edited.

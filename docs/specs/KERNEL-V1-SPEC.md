@@ -1043,3 +1043,39 @@ The rule itself is the owner's of 2026-12-12 (CONCURRENCY.md rule 1, T354). An a
 - **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).
 
 In the syscall table: `channel_read` also returns the reply id; `channel_reply` and `channel_call_resume` are added; `channel_read_txid` is removed; `channel_reply_wait`'s record gains the reply id of the message it writes.
+
+## Amendment 2026-12-17 (third): executable memory, sealed children, image charging, relocations and dynamic programs (dynlink, OD423) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17:** the owner answered "Approve as written" to the drafts in `docs/records/dynlink-spec-drafts-2026-12-17.md`, whose content they had agreed the same day (OD423). An agent may not amend a spec without such approval.
+
+**Making executable memory is a job's policy; receiving it is not.**
+- A process may always map executable a VMO through a handle that carries EXECUTE, whatever it received the handle from.
+- Making executable memory is governed by its job's **code-creation policy**. Making means:
+  - a VMO the process creates getting EXECUTE;
+  - a writable copy-on-write child getting EXECUTE;
+  - a mapping that was writable being raised to execute;
+  - one VMO mapped writable in one place and executable in another.
+- The policy is **on by default**. A job may turn it off for itself and every job below it, through its creation policy (P5). Once off, no job below can turn it on.
+- EXECUTE is given only when an object is created, by the creating call or the authority that made the object, and is never added to a handle later.
+- **A child of a VMO has EXECUTE only if the handle it was made from had it.**
+- The kernel's boot-image VMO carries EXECUTE: the kernel is the authority for its own image.
+- Section 3.5's "this is how a JIT turns a page from writable to executable" holds where the policy is on.
+
+**A private child can be sealed.**
+- `vmo_seal` makes a PRIVATE child read-only for the rest of its life: every write, commit, decommit and resize is refused, and its writable mappings become read-only.
+- A sealed child is charged exactly the frames it owns, as a read-only child is. The rest of the whole-size charge a writable child pays at creation (the amendment of 2026-11-29, OD192) is returned.
+- Sealed children are exempt from V1 as read-only children are (OD234).
+
+**Image pages are charged to the image's owner.**
+- A program's or library's read-only segments are mapped from its file's VMO and charged once, to that VMO's owner.
+- Its relocated and writable segments are private children, charged to the process's job as they are made, and exactly once sealed.
+- No program needs to know how its image is backed.
+
+**Relocations belong in writable or RELRO segments (HD2 amended).**
+- The amendment that let the loader relocate words "in any segment" is replaced: a relocation's target must lie in a writable segment or in the PT_GNU_RELRO range, and `DT_TEXTREL` is refused.
+- Text and plain read-only data are never relocated, so they are the same at any base and can be shared.
+
+**Dynamic programs (3.1 and AC1b amended).**
+- The kernel still loads only static position-independent executables (`init`, and the system library's interpreter `libos.so`) and maps the system library itself.
+- A dynamically linked program names `libos.so` as its interpreter. The spawner starts `libos.so`, which loads the program and its libraries in user space.
+- Static programs and `libos.so` carry the `.note.sysabi` kernel ABI note, checked as before. A dynamic program instead depends on `libos.so`'s symbol versions, which the loader checks; it needs no ABI note.

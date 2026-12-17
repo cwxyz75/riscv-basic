@@ -416,3 +416,9 @@ do not need it.
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
 
 1. **Section on the Lua tests (line ~355), "a program's heap 128 MiB"**: a program's heap has no ceiling of its own (S4-SPEC section 9 as amended 2026-12-15): it grows until its job's page limit or the machine's commit refuses, and the refusal is a failed allocation. (The job's figure in the same sentence is OD409's amendment.)
+
+## Amendment 2026-12-17: dlopen for ports (OD423) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17:** the owner answered "Approve as written" to the drafts in `docs/records/dynlink-spec-drafts-2026-12-17.md`, whose content they had agreed the same day (OD423). An agent may not amend a spec without such approval.
+
+**`dlopen`.** "No `dlopen`" (sections 1 and 7) is replaced: ports may use `dlopen` through `libos.so`. Lua's C modules and SQLite's extensions are enabled.
