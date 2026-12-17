@@ -868,3 +868,9 @@ stub that returns NOT_SUPPORTED" reads "there is no `vmo_phys_addr`", and **item
 2. **Section 10, the row "ARP cache, pending packets" (line ~602), "64 entries; 4 per entry, 16 total"**: at most 1024 neighbours, resolving ones included (Linux's `gc_thresh3`), the one that expires soonest evicted; while a neighbour resolves, at most 212,992 bytes of packets wait for it (Linux's `unres_qlen_bytes`), the oldest dropped; there is no total of its own. Every frame the core holds (waiting for a neighbour, for the transmit ring, on loopback) is bounded together by a **frame budget** of one eighth of the pool, charged to the pool.
 3. **Section 10, the row "Endpoints" (line ~603), "32 connections per account, 256 in the pool"**: charged in bytes to the account, bounded by the pool (7.4).
 4. **Section 10, new row "Transmit queue, loopback queue"**: 1000 frames each (Linux's `txqueuelen` and `netdev_max_backlog`), within the frame budget.
+
+## Amendment 2026-12-17: a send can also fail with `NoBuffers` or `NoMemory` (NLIM4) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-17: "You may edit NET-SPEC for these specific amendments", for the two added `SendFailed` details); an agent may not amend a spec without it.**
+
+1. **Section 6 (line ~464), "`SendFailed` (detail = status `NoRoute`/`TooBig`/`NotConfigured`)"**: the detail is also `NoBuffers` (the neighbour table holds only entries that are still resolving, so a send to a new neighbour is refused and its packet is dropped) or `NoMemory` (the heap has no room to queue the packet; status 17, the same `NO_MEMORY` the stack answers a client with). Before this amendment a send refused for either reason was dropped without a notice.
