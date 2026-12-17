@@ -235,7 +235,7 @@ fn a_decommit_of_a_node_the_walk_passed_is_seen() {
 
 /// A shrink of a node on the chain cuts the window it inherits through (`inherit`): the walk that passed it, or stands on it, goes by the new window. The bottom is
 /// the node shrunk here (a leaf: a node with children cannot be), at every slice boundary, and what the walk says must be what a fresh one says of the shrunk node.
-/// The one mover that changes nothing but a link or window (no node made or freed, no entry changed): the mutation that leaves out `Vmo::link_changed` in the
+/// The one mover that changes nothing but a link or window (no node made or freed, no entry changed): the mutation that leaves out the `note_changed` of `Vmo::set_inherit` in the
 /// shrink fails it.
 #[test]
 fn a_shrink_of_the_bottom_that_cuts_its_window_is_seen() {
@@ -488,4 +488,127 @@ fn a_fault_that_scans_the_children_a_slice_at_a_time_sees_a_decommit_of_the_fram
     assert_eq!(r, want);
     assert_eq!(s.w.byte(s.r, 0), c.w.byte(c.r, 0));
     s.w.mm.db.audit().unwrap();
+}
+
+/// VID4 (review M1): the fault's slices end the family's section between them (`MemAccess::end`; the kernel's session goes on with a section of the same family that is
+/// still open, so a loop that only asks again holds the lock throughout). `Gapped` counts sections asked for while one was open: the takeover scan's slices make
+/// no such ask, and both forms of the fault (`handle_fault_mapped_in`, `handle_fault_flushed_in`) end a section for each slice but the last.
+#[test]
+fn the_faults_slices_end_the_section_between_them() {
+    for flushed in [false, true] {
+        let mut s = scan_family();
+        let (w, space) = (&mut s.w, &mut s.space);
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let r = if flushed {
+            space
+                .handle_fault_flushed_in(&mut mem, BASE, Access::Write, &mut |_| {})
+                .map(|_| ())
+        } else {
+            space
+                .handle_fault_mapped_in(&mut mem, BASE, Access::Write)
+                .map(|_| ())
+        };
+        r.unwrap();
+        assert_eq!(mem.held_over, 0, "flushed: {flushed}");
+        assert!(
+            mem.ends >= 2,
+            "the 300 children are three slices: the sections ended between them ({} ends), flushed: {flushed}",
+            mem.ends
+        );
+    }
+}
+
+/// VID4 (review S1): freeing a chain (`Vmos::release`) is not a climb of a lookup and is one hold, with no depth limit: every handle but the bottom's closed, and the
+/// bottom's close frees all 300 nodes (a node freed a step, the object quota the bound; KW1 names it).
+#[test]
+fn closing_the_bottom_of_a_chain_frees_every_node_with_no_depth_limit() {
+    let (mut w, nodes) = private_chain();
+    for n in &nodes[..N] {
+        w.vmos.release(&mut w.mm, &mut w.jobs, n.id).unwrap();
+    }
+    assert_eq!(w.vmos.count(), N + 1, "each node is held by its child");
+    w.vmos.release(&mut w.mm, &mut w.jobs, nodes[N].id).unwrap();
+    assert_eq!(w.vmos.count(), 0, "the bottom's close frees the chain");
+}
+
+/// VID4 (review S2): the restarts are counted for each page of a read, not for the whole read. A family that changes after every slice makes the first page's climb
+/// start over twice and finish in one hold (three slices); the second and third pages' are three slices each, not one hold each from the start (nine slices in all).
+/// Mutation (by hand): leave `at.rs` as it is between pages in `read_step`, and the later pages take one slice each.
+#[test]
+fn a_read_counts_its_restarts_for_each_page() {
+    let (mut w, nodes) = private_chain();
+    let bottom = *nodes.last().unwrap();
+    let mut at = kcore::aspace::ReadAt::NEW;
+    let mut buf = vec![0xffu8; 3 * PAGE as usize];
+    let mut slices = 0u32;
+    loop {
+        slices += 1;
+        assert!(slices < 64, "a read that does not end");
+        if w.vmos
+            .read_step(&mut w.mm, bottom.id, 0, &mut buf, &mut at)
+            .unwrap()
+        {
+            break;
+        }
+        // (a change behind the cursor after every slice that did not end the read: a node made)
+        let _ = w.child(bottom, 4, ChildMode::Private);
+    }
+    assert_eq!(slices, 9, "three slices for each of the three pages");
+    assert_eq!(buf[0], 7, "page 0 is the root's");
+    assert!(buf[PAGE as usize..].iter().all(|&b| b == 0));
+}
+
+/// VID4 (review S5): the other sliced walks of the primitive meet the same movers: a **read** (`read_step`) and the fork's **gap look** (`uncommitted_prefix_step`)
+/// stopped after each of the first two slices, a COW insert in a node the walk passed, and the answer is what a fresh walk says of the family as it was left.
+#[test]
+fn a_sliced_read_and_a_gap_look_see_a_change_made_between_slices() {
+    for stop in STOPS {
+        for d in depths(stop) {
+            // the read
+            let (mut w, nodes) = private_chain();
+            let bottom = *nodes.last().unwrap();
+            let node = nodes[N - d];
+            let mut at = kcore::aspace::ReadAt::NEW;
+            let mut buf = [0u8; 4];
+            let mut slices = 0u64;
+            loop {
+                slices += 1;
+                if w.vmos
+                    .read_step(&mut w.mm, bottom.id, 0, &mut buf, &mut at)
+                    .unwrap()
+                {
+                    break;
+                }
+                if slices == stop {
+                    w.write(node, 0, 9);
+                }
+            }
+            assert_eq!(buf[0], 9, "the read: stop {stop}, depth {d}");
+            assert_eq!(buf[0], w.byte(bottom, 0));
+            // the gap look at pages 1 and 2: the chain has nothing there until the mover writes page 1 of a node the walk passed
+            let (mut w, nodes) = private_chain();
+            let bottom = *nodes.last().unwrap();
+            let node = nodes[N - d];
+            let mut rs = Resume::NEW;
+            let mut slices = 0u64;
+            let gap = loop {
+                slices += 1;
+                if let Some(g) = w.vmos.uncommitted_prefix_step(bottom.id, 1, 2, &mut rs) {
+                    break g;
+                }
+                if slices == stop {
+                    w.write(node, 1, 9);
+                }
+            };
+            assert_eq!(
+                gap, 0,
+                "the gap look sees page 1 held: stop {stop}, depth {d}"
+            );
+            assert_eq!(
+                gap,
+                w.vmos.uncommitted_prefix(bottom.id, 1, 2),
+                "the gap look: stop {stop}, depth {d}"
+            );
+        }
+    }
 }

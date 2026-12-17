@@ -3528,6 +3528,25 @@ struct CloneCall {
     snapshot: bool,
 }
 
+/// The pages at the start of `(from, pages)` of VMO `vmo` that nothing in its chain holds (`Vmos::uncommitted_prefix_step`), a slice at a time (VID4): a slice
+/// that spends its budget ends the section (`MemAccess::end`: `fam` goes on with a section of the family that is still open, so asking again is not enough) and the next
+/// opens by the VMO's `VmoRef`; a family that changed meanwhile makes the walk begin again, and after two such restarts it finishes in one hold. The section the last
+/// slice leaves open is the one the caller acts on the gap in (`clone_grown`).
+pub fn uncommitted_gap<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (from, pages): (u64, u64),
+) -> u64 {
+    let mut rs = kcore::aspace::Resume::NEW;
+    loop {
+        let f = mem.fam(vmo);
+        if let Some(gap) = f.vmos.uncommitted_prefix_step(vmo.id, from, pages, &mut rs) {
+            return gap;
+        }
+        mem.end();
+    }
+}
+
 /// `process_clone_region` after its checks: the page-table charge, the VMO to map (`clone_source`), the mapping (`clone_map`) and a SNAPSHOT
 /// child's attach (`clone_attach`). A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the page-table estimate is pages / 512 + 4
@@ -3551,18 +3570,11 @@ fn clone_do<M: PhysMem, X: Machine>(
     if cl.snapshot && cl.region.grows {
         // (the walk up the region's chain is sliced, VID4: each slice is a section, and a slice that ends the walk's budget ends its section and opens the next by the
         // VMO's `VmoRef`; a family that changed meanwhile makes it begin again, and after two such restarts it finishes in one hold)
-        let mut rs = kcore::aspace::Resume::NEW;
-        let gap = loop {
-            let f = c.mem.fam(cl.region.vmo);
-            if let Some(gap) = f.vmos.uncommitted_prefix_step(
-                cl.region.vmo.id,
-                cl.region.vmo_page,
-                cl.region.pages,
-                &mut rs,
-            ) {
-                break gap;
-            }
-        };
+        let gap = uncommitted_gap(
+            &mut *c.mem,
+            cl.region.vmo,
+            (cl.region.vmo_page, cl.region.pages),
+        );
         if gap > 0 {
             return clone_grown(c, cl, gap, prebuilt);
         }

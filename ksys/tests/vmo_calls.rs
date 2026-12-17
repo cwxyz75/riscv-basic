@@ -526,3 +526,95 @@ fn a_vmo_that_goes_between_the_lookup_and_the_copy_answers_bad_handle() {
         );
     }
 }
+
+/// VID4: a `vmo_read` of a page up a chain of 300 links is sliced (128 links a slice), and **the family's section ends between the slices** (`MemAccess::end`; the
+/// kernel's session goes on with a section of the same family that is still open, so a loop that only asks again holds the lock throughout): `Gapped` counts the
+/// sections asked for while one was open. The count is that of a read of a page one link up (the copy out after the last slice asks for one, as it always did);
+/// without the `end` in `vmo_read_out` the long read's count is the slices after the first more.
+#[test]
+fn a_vmo_read_up_a_long_chain_ends_its_section_between_the_slices() {
+    use kcore::aspace::ChildMode;
+    let mut held = Vec::new();
+    for links in [1usize, 300] {
+        let mut w = world();
+        let root = w.vmos.create(&mut w.jobs, 1);
+        w.vmos
+            .write(&mut w.mm, &mut w.jobs, root.id, 0, b"chain!")
+            .unwrap();
+        let mut at = root;
+        for _ in 0..links {
+            w.vmos.reserve_n(2).unwrap();
+            let c = w
+                .vmos
+                .child_prepare(
+                    &mut w.jobs,
+                    at.id,
+                    0,
+                    1,
+                    JobId::ROOT,
+                    ChildMode::Private,
+                    w.vmos.host_uids(2),
+                )
+                .unwrap();
+            w.vmos
+                .child_attach(&mut w.jobs, c.id, at.id, 0, 1, ChildMode::Private);
+            at = c;
+        }
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let r = ksys::vmo_rw_resolved(false, &mut w.aspace, &mut mem, at, [0, 0, BASE, 6, 0, 0]);
+        assert!(r.is_ok(), "the read of {links} links: {r:?}");
+        held.push((mem.held_over, mem.ends));
+        assert_eq!(&w.peek(BASE, 6)[..], b"chain!");
+    }
+    assert_eq!(
+        held[1].0, held[0].0,
+        "no slice asked for a section while one was open"
+    );
+    assert!(
+        held[1].1 >= held[0].1 + 2,
+        "the sections ended between the slices: {held:?}"
+    );
+}
+
+/// VID4: the fork's scan for the pages nothing holds (`uncommitted_gap`, `clone_do`) is sliced the same way: a chain of 300 links is three slices, and its section ends
+/// between them (`held_over` is that of a chain of one link, and two ends more).
+#[test]
+fn the_forks_gap_scan_up_a_long_chain_ends_its_section_between_the_slices() {
+    use kcore::aspace::ChildMode;
+    let mut held = Vec::new();
+    for links in [1usize, 300] {
+        let mut w = world();
+        let root = w.vmos.create(&mut w.jobs, 4);
+        let mut at = root;
+        for _ in 0..links {
+            w.vmos.reserve_n(2).unwrap();
+            let c = w
+                .vmos
+                .child_prepare(
+                    &mut w.jobs,
+                    at.id,
+                    0,
+                    4,
+                    JobId::ROOT,
+                    ChildMode::Private,
+                    w.vmos.host_uids(2),
+                )
+                .unwrap();
+            w.vmos
+                .child_attach(&mut w.jobs, c.id, at.id, 0, 4, ChildMode::Private);
+            at = c;
+        }
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let gap = ksys::uncommitted_gap(&mut mem, at, (0, 4));
+        assert_eq!(gap, 4, "nothing in the chain holds a page");
+        held.push((mem.held_over, mem.ends));
+    }
+    assert_eq!(
+        held[1].0, held[0].0,
+        "no slice asked for a section while one was open"
+    );
+    assert!(
+        held[1].1 >= held[0].1 + 2,
+        "the sections ended between the slices: {held:?}"
+    );
+}

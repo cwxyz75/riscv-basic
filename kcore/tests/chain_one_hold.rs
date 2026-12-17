@@ -1,6 +1,5 @@
 //! VID4 (OD418 (3)): the walks that finished in one hold are counted (`CHAIN_ONE_HOLDS`, `debug_stat` 395). In a process of its own: the counter is global. A walk
-//! that no change interrupts is a count of 0 holds of its own (the slices' ends are not holds); one that is interrupted twice is one hold; and the fresh climb
-//! that `Vmos::shows` makes is one more.
+//! that no change interrupts is a count of 0 holds of its own (the slices' ends are not holds); one that is interrupted twice is one hold; and a caller that never slices (`Vmos::shows`, `Vmos::read`) is not counted.
 mod common;
 use common::FakeMem;
 use kcore::aspace::{ChildMode, Resume, Vmos, CHAIN_ONE_HOLDS};
@@ -75,5 +74,15 @@ fn only_a_walk_that_restarted_twice_is_counted_as_a_hold() {
         CHAIN_ONE_HOLDS.load(Relaxed),
         before + 1,
         "the interrupted walk is one hold"
+    );
+    // (review S3: the callers that never slice, a read in one hold and a fresh `shows`, are not the count of walks the family's changes made hold)
+    let mid = CHAIN_ONE_HOLDS.load(Relaxed);
+    let _ = vmos.shows(bottom.id, 0);
+    let mut out = [0u8; 1];
+    vmos.read(&mut mm, bottom.id, 0, &mut out).unwrap();
+    assert_eq!(
+        CHAIN_ONE_HOLDS.load(Relaxed),
+        mid,
+        "an unsliced caller is no hold of the count"
     );
 }

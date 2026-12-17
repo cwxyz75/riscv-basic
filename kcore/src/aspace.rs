@@ -529,7 +529,7 @@ impl Resume {
     /// A walk that finishes in one hold at once: the caller cannot end its section (the form of the unsliced callers, and of a walk that is not to be sliced).
     pub const fn one_hold() -> Resume {
         Resume {
-            restarts: RESTARTS_BEFORE_ONE_HOLD,
+            restarts: ONE_HOLD_FORM,
             ..Resume::NEW
         }
     }
@@ -585,6 +585,8 @@ pub enum Shows {
 pub struct ReadAt {
     done: usize,
     rs: Resume,
+    /// Begun as a one-hold read (`one_hold`): the restart count is not reset between pages.
+    one: bool,
 }
 
 impl ReadAt {
@@ -592,6 +594,7 @@ impl ReadAt {
     pub const NEW: ReadAt = ReadAt {
         done: 0,
         rs: Resume::NEW,
+        one: false,
     };
 
     /// A read that is done in one hold (the walk's budget is the family's nodes).
@@ -599,6 +602,7 @@ impl ReadAt {
         ReadAt {
             done: 0,
             rs: Resume::one_hold(),
+            one: true,
         }
     }
 }
@@ -631,9 +635,17 @@ struct VmoMut<'a> {
 }
 
 impl Vmo {
-    /// The node's link or window changed (`parent`, `inherit`): say so, and the guard (`VmoMut`) counts it when it ends (through the node's `PageMap::changed` flag, the one word it looks at). **Every write to either goes with a call to
-    /// this** (`child_attach`, `hang_under`, `place_hidden`, a merge, a shrink and its undo): a climb that passed the node reads both.
-    fn link_changed(&mut self) {
+    /// Set the node's link (`parent`): **every write to `parent` and `inherit` goes through `set_parent` and `set_inherit`**, which say so (through the node's `PageMap::changed` flag, the one word
+    /// the guard looks at), so that the guard (`VmoMut`) counts it when it ends: a climb that passed the node reads both (`child_attach`, `hang_under`, `place_hidden`, a merge, a
+    /// shrink and its undo).
+    fn set_parent(&mut self, parent: Option<Link>) {
+        self.parent = parent;
+        self.committed.note_changed();
+    }
+
+    /// Set the node's window (`inherit`): see `set_parent`.
+    fn set_inherit(&mut self, inherit: u64) {
+        self.inherit = inherit;
         self.committed.note_changed();
     }
 }
@@ -1663,6 +1675,9 @@ pub struct Vmos {
 /// How many times a stranger look starts again (a cursor whose node, parent and grandparent have all gone, or a climb it cannot decide) before a walk that can finish in one hold of the family's lock does
 /// (OD418 (3)).
 pub const RESTARTS_BEFORE_ONE_HOLD: u8 = 2;
+
+/// The restart count of a walk made for a caller that never slices (`Resume::one_hold`): in one hold from the start, and not counted in `CHAIN_ONE_HOLDS`.
+const ONE_HOLD_FORM: u8 = u8::MAX;
 
 /// The units one `Vmos::strangers_check` looks at (KW1): moves of the subtree cursor (a node entered, a link climbed) and entries.
 pub const STRANGER_BUDGET: usize = 128;
@@ -3201,7 +3216,7 @@ impl Vmos {
                     base: par_base.saturating_sub(gl.offset),
                     seat: pv.place,
                 };
-                cur.after[0] = !rest;
+                cur.after[0] = !rest && cur.after[1];
             }
         }
     }
@@ -4320,7 +4335,8 @@ impl Vmos {
             rs.shape = self.slots.shape;
             return None;
         }
-        if rs.holds() {
+        // (counted: a walk that the family's changes made hold, not the callers that never slice, `ONE_HOLD_FORM`)
+        if rs.holds() && rs.restarts != ONE_HOLD_FORM {
             CHAIN_ONE_HOLDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         if resumed {
@@ -5915,11 +5931,10 @@ impl Vmos {
                 .vmo(source)
                 .is_some_and(|v| v.pager.is_some() || v.pager_above);
         if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
-            c.parent = Some(link);
+            c.set_parent(Some(link));
             c.had_parent = true;
-            c.inherit = pages;
+            c.set_inherit(pages);
             c.pager_above = pager_above;
-            c.link_changed();
         }
     }
 
@@ -5975,13 +5990,12 @@ impl Vmos {
             }
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
-            v.parent = Some(Link {
+            v.set_parent(Some(Link {
                 id: hidden,
                 offset: 0,
-            });
+            }));
             v.had_parent = true;
-            v.inherit = pages;
-            v.link_changed();
+            v.set_inherit(pages);
         }
     }
 
@@ -6054,13 +6068,12 @@ impl Vmos {
             .id;
         if let Some(mut h) = Self::vmo_in(&mut self.slots, id) {
             h.refs = 2;
-            h.parent = parent;
+            h.set_parent(parent);
             h.place = seat;
             h.children = children;
             h.hidden = true;
             h.had_parent = parent.is_some();
-            h.inherit = inherit;
-            h.link_changed();
+            h.set_inherit(inherit);
         }
         id
     }
@@ -6240,12 +6253,11 @@ impl Vmos {
         // finds the next sibling after the seat, `kids`)
         let seat = self.vmo(p).map_or(0, |v| v.place);
         if let Some(mut cvm) = Self::vmo_in(&mut self.slots, c) {
-            cvm.parent = new_parent;
+            cvm.set_parent(new_parent);
             cvm.place = seat;
             if pparent.is_some() {
-                cvm.inherit = c_inherit.min(pinherit.saturating_sub(off_c));
+                cvm.set_inherit(c_inherit.min(pinherit.saturating_sub(off_c)));
             }
-            cvm.link_changed();
         }
         if let Some(l) = pparent {
             if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id) {
@@ -7015,6 +7027,15 @@ impl Vmos {
                 return Ok(false);
             }
             at.done += n;
+            if !at.one {
+                // (each page's climb has its own restarts, VID4: a read whose first page was started over twice is not in one hold for every page after it; a page that
+                // finished in one hold ends the slice, so that the next begins with a section of its own)
+                let held = at.rs.holds();
+                at.rs = Resume::NEW;
+                if held && at.done < len {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }
@@ -7808,8 +7829,7 @@ impl Vmos {
                 v.restore = Restore::of(v.pages, v.inherit);
             }
             v.pages = new;
-            v.inherit = v.inherit.min(new);
-            v.link_changed();
+            v.set_inherit(v.inherit.min(new));
         }
         if first < end {
             v.kept = false;
@@ -8117,8 +8137,7 @@ impl Vmos {
             if let Some((pages, inherit)) = v.restore.take() {
                 if !finished {
                     v.pages = pages;
-                    v.inherit = inherit;
-                    v.link_changed();
+                    v.set_inherit(inherit);
                 } else {
                     // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for: the leaves a removal
                     // kept, empty, past the new end go (counted before, so each is credited), and the floor is cut to the leaves the VMO can
@@ -11344,6 +11363,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             if let Some(m) = self.handle_fault_sliced(s.mm, s.vmos, s.jobs, va, access, &mut rs)? {
                 return Ok(m);
             }
+            // (the slice is spent and nothing was changed: the family's lock is let go before the next slice takes it again, VID4; `fam_keyed` goes on with an open section
+            // of the same family, so this is what makes the gap)
+            mem.end();
         }
     }
 
@@ -11373,7 +11395,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
             match r {
                 Ok(Some(m)) => return Ok(m),
-                Ok(None) => {}
+                Ok(None) => mem.end(),
                 Err(e) => return Err(e),
             }
         }

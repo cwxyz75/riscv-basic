@@ -321,7 +321,7 @@ impl PageMap {
         }
     }
 
-    /// Say that something a climb reads changed in the node that owns this map but not in the map (its link or window): `take_changed` answers `true` next (`Vmo::link_changed`).
+    /// Say that something a climb reads changed in the node that owns this map but not in the map (its link or window): `take_changed` answers `true` next (`Vmo::set_parent`, `Vmo::set_inherit`).
     pub fn note_changed(&mut self) {
         self.len |= CHANGED;
     }

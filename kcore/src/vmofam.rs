@@ -262,6 +262,85 @@ impl<'a, M: PhysMem> Single<'a, M> {
     }
 }
 
+/// A `Single` that models what the kernel's session does with a section of the family that is open already (`Session::fam_keyed`: the same family's section goes on,
+/// and only `end` lets it go), and counts what a sliced walk (VID4) must do between slices: `ends` sections ended, and `held_over` family sections asked for while one was
+/// still open (a slice that did not end its section). A host test of a loop that "opens the section again" asserts `held_over == 0`.
+pub struct Gapped<'a, M: PhysMem> {
+    inner: Single<'a, M>,
+    open: bool,
+    /// Sections ended (`end`) with one open.
+    pub ends: u32,
+    /// Family sections asked for while one was open.
+    pub held_over: u32,
+}
+
+impl<'a, M: PhysMem> Gapped<'a, M> {
+    pub fn new(mm: &'a mut Mm<M>, vmos: &'a mut Vmos, jobs: &'a mut dyn JobsAt) -> Gapped<'a, M> {
+        Gapped {
+            inner: Single::new(mm, vmos, jobs),
+            open: false,
+            ends: 0,
+            held_over: 0,
+        }
+    }
+
+    fn opened(&mut self) {
+        if self.open {
+            self.held_over = self.held_over.saturating_add(1);
+        }
+        self.open = true;
+    }
+}
+
+impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
+    fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M> {
+        self.opened();
+        self.inner.fam_keyed(r, key)
+    }
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, M> {
+        self.opened();
+        self.inner.family_of(r)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        self.inner.uids(n)
+    }
+    fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
+        self.opened();
+        self.inner.fresh()
+    }
+    fn jobs(&mut self) -> &Jobs {
+        self.inner.jobs()
+    }
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        self.inner.ledger()
+    }
+    fn end(&mut self) {
+        if self.open {
+            self.ends = self.ends.saturating_add(1);
+        }
+        self.open = false;
+        self.inner.end();
+    }
+    fn mm(&mut self) -> &mut Mm<M> {
+        self.inner.mm()
+    }
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
+        self.inner.jobs_mm()
+    }
+    fn transit(&mut self, delta: i64) {
+        self.inner.transit(delta)
+    }
+    fn notices(&mut self) -> Option<Sec<'_, M>> {
+        self.inner.notices()
+    }
+    fn reclaimable(&mut self) -> Option<Sec<'_, M>> {
+        self.inner.reclaimable()
+    }
+    fn swappable(&mut self) -> Option<Sec<'_, M>> {
+        self.inner.swappable()
+    }
+}
+
 impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         // (the host's order oracle: a section's family is held to its end, as the kernel's is)

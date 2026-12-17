@@ -787,6 +787,8 @@ fn vmo_read_out<M: PhysMem>(
         {
             break;
         }
+        // (the section ends between slices: `fam` goes on with an open section of the same family, VID4)
+        mem.end();
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
 }
