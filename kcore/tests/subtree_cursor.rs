@@ -385,3 +385,93 @@ fn a_logged_node_is_never_hidden_through_snapshots_and_merges() {
         "the entry names its node still"
     );
 }
+
+/// One tree of the adversary (VID4, OD418 (3)): under a node `s` of the root, a SNAPSHOT child `y` (a hidden node `G` over `s` and `y`), then a SNAPSHOT child `c` of `s`
+/// (a hidden node `P` over `s` and `c`, in `s`'s seat in `G`). Pre-order: `G`, `P`, `s`, `c`, `y`. `a`, `b` and `cc` are the owners of `s`, `y` and `c`.
+struct Trio {
+    y: VmoRef,
+    c: VmoRef,
+    owners: (u64, u64, u64),
+}
+
+/// The adversary kills `y` (the hidden node over `s` and `y` merges into `P`) and then `c`, the node the cursor stands on (`P` merges into `s`): the cursor's node, its
+/// parent `P` and its grandparent `G` are all gone, so the walk must begin again from the root.
+fn kill_under_the_cursor(w: &mut W, t: &Trio, idx: (usize, usize)) {
+    for (i, n) in [(idx.0, t.y), (idx.1, t.c)] {
+        let (_, sp) = &mut w.spaces[i];
+        sp.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+            .unwrap();
+        w.vmos.release(&mut w.mm, &mut w.jobs, n.id).unwrap();
+    }
+}
+
+fn trio(w: &mut W, root: VmoRef, base_owner: u64) -> Trio {
+    let s = w.child(root, ChildMode::Private);
+    let y = w.child(s, ChildMode::Snapshot);
+    // (a write to `s`, so that the second SNAPSHOT puts a hidden node of its own over it)
+    w.vmos.write(&mut w.mm, &mut w.jobs, s.id, 0, &[1]).unwrap();
+    let c = w.child(s, ChildMode::Snapshot);
+    let owners = (base_owner, base_owner + 1, base_owner + 2);
+    w.map(owners.0, s);
+    w.map(owners.1, y);
+    w.map(owners.2, c);
+    Trio { y, c, owners }
+}
+
+/// The walk's cursor, its node and both its anchors gone again and again: after two restarts from the VMO the walk goes by the scan of the family's slots, which no
+/// change moves, so it ends with every owner that maps a live node visited, whatever the adversary does next, and its work is linear in the family: at two sizes
+/// (`fill` mapped children of the root, 40 and 160) the work of the whole walk grows in proportion, not with the restarts it would have taken.
+/// Mutation (by hand): never switch to the scan (`RESTARTS_BEFORE_ONE_HOLD` high in `MapperWalk::next_node`) and the walk restarts a third time.
+#[test]
+fn a_walk_restarted_twice_from_the_vmo_goes_by_the_slots_and_ends_with_every_owner() {
+    let mut works = Vec::new();
+    for fill in [40u64, 160] {
+        let (mut w, root) = W::new();
+        let t1 = trio(&mut w, root, 10);
+        let t2 = trio(&mut w, root, 20);
+        let t3 = trio(&mut w, root, 30);
+        let filler: Vec<VmoRef> = (0..fill)
+            .map(|_| w.child(root, ChildMode::Private))
+            .collect();
+        for (i, n) in filler.iter().enumerate() {
+            w.map(1000 + i as u64, *n);
+        }
+        let mut walk = MapperWalk::new(&w.vmos, root.id, 0, PAGES).with_budget(1);
+        let mut seen = w.until(&mut walk, t1.owners.2);
+        // (spaces: 3 for each trio in order s, y, c: indices 0,1,2 for t1, 3,4,5 for t2, 6,7,8 for t3)
+        kill_under_the_cursor(&mut w, &t1, (1, 2));
+        assert_eq!(w.vmos.audit_families(true), Ok(()));
+        seen.extend(w.until(&mut walk, t2.owners.2));
+        assert_eq!(walk.restarts(), 1, "the first restart from the VMO");
+        assert!(!walk.is_scanning());
+        kill_under_the_cursor(&mut w, &t2, (4, 5));
+        assert_eq!(w.vmos.audit_families(true), Ok(()));
+        seen.extend(w.rest(&mut walk));
+        assert_eq!(walk.restarts(), 2, "the second restart, then the slots");
+        assert!(
+            walk.is_scanning(),
+            "the walk goes by the slots after two restarts"
+        );
+        assert!(walk.is_done());
+        // (everything that maps a live node: the owners of what the adversary left, and the filler)
+        let mut live: BTreeSet<u64> = set(&[
+            t1.owners.0,
+            t2.owners.0,
+            t3.owners.0,
+            t3.owners.1,
+            t3.owners.2,
+        ]);
+        live.extend((0..fill).map(|i| 1000 + i));
+        assert!(
+            live.is_subset(&seen),
+            "missed: {:?}",
+            live.difference(&seen).collect::<Vec<_>>()
+        );
+        works.push(walk.work());
+    }
+    // (a walk four times the size does about four times the work: the passes before the scan are bounded by the restarts, the scan by the slots and their links)
+    assert!(
+        works[1] < works[0] * 6,
+        "the work grew faster than the family: {works:?}"
+    );
+}

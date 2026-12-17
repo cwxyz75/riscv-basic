@@ -607,6 +607,20 @@ impl ReadAt {
     }
 }
 
+/// The units of work the climbs and scans that run **in one hold** have done (a link climbed, a child looked at): what a call's all-or-nothing step costs the family's lock
+/// (`write_plan`, `commit_plan`, the merge's lookup). Debug builds only (the host tests and the test kernel); `kcore/tests/chain_hold_units.rs` pins what a hold of 16 pages costs.
+#[cfg(debug_assertions)]
+pub static HOLD_UNITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Count `n` units of a one-hold climb or scan (a no-op in a release build).
+#[inline]
+fn hold_units(n: usize) {
+    #[cfg(debug_assertions)]
+    HOLD_UNITS.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    let _ = n;
+}
+
 /// The walks that finished in one hold of the family's lock after two restarts (VID4, OD418 (3)): `debug_stat` 395. A run that leans on them shows up here.
 pub static CHAIN_ONE_HOLDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1807,6 +1821,17 @@ impl Pre {
         }
     }
 
+    /// The cursor put on node `node` (uid `uid`) at `base` under the root, before its children, with its restarts kept (the scan of the family's slots stands it on the nodes it finds).
+    pub(crate) fn put_on(&mut self, node: u64, uid: u64, base: u64) {
+        *self = Pre {
+            node,
+            uid,
+            base,
+            restarts: self.restarts,
+            ..Pre::START
+        };
+    }
+
     /// The node the cursor stands on, its uid and its base under the root.
     pub(crate) const fn at_node(&self) -> (u64, u64, u64) {
         (self.node, self.uid, self.base)
@@ -1843,6 +1868,17 @@ pub(crate) enum PreStep {
     End,
     /// The budget was spent before a move: the cursor is kept.
     More,
+}
+
+/// What `Vmos::scan_next` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanStep {
+    /// A mapped node below the root that shows the walk's pages: its slot, id, uid and base.
+    Found(usize, u64, u64, u64),
+    /// The budget was spent: the slot to go on from.
+    More(usize),
+    /// No slot is left.
+    End,
 }
 
 /// What `Vmos::climb_base` found.
@@ -2960,6 +2996,41 @@ impl Vmos {
             self.chain_find(&mut at, ChainGoal::Node(0), &mut left),
             ChainStep::More
         )
+    }
+
+    /// **The scan of the family's slots** (VID4, OD418 (3)): the walk that restarted from the root twice (`RESTARTS_BEFORE_ONE_HOLD`) goes on in the order of the slots, which
+    /// no change to the family moves: the first node at slot `from` or after that is not hidden, has a mapping and is `root` or below it, with its base, its uid and its slot.
+    /// A slot passed is a unit of `left` and so is the work of its climb; the climb of one node is done in one hold (the family's nodes bound it, as for every climb after two
+    /// restarts), so a call does at most `left` units and the one climb it is in the middle of. A node that dies is passed (it had no mapping left), a node made in a slot
+    /// already passed was made after the walk began and shows the changed state, so **nothing is walked twice and nothing is missed whatever the family does**. Allocates nothing.
+    pub(crate) fn scan_next(&self, root: u64, end: u64, from: usize, left: &mut u64) -> ScanStep {
+        for i in from..self.slots.len() {
+            if *left == 0 {
+                return ScanStep::More(i);
+            }
+            *left = left.saturating_sub(1);
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            let Some(v) = slot
+                .vmo
+                .as_ref()
+                .filter(|v| !v.hidden && !v.maps.is_empty())
+            else {
+                continue;
+            };
+            let (id, uid) = (self.id_at(i, slot.gen), v.uid);
+            let mut big = u64::from(self.live).saturating_add(1);
+            let before = big;
+            let climb = self.climb_base(root, id, &mut big);
+            *left = left.saturating_sub(before.saturating_sub(big));
+            if let Climb::Below(base) = climb {
+                if base < end {
+                    return ScanStep::Found(i, id, uid, base);
+                }
+            }
+        }
+        ScanStep::End
     }
 
     /// The base of node `id` under `root`: its links climbed, each a unit of `left` (`Climb::Spent` when the budget ends first, whatever the depth: KW1). The
@@ -4309,7 +4380,10 @@ impl Vmos {
     pub(crate) fn chain_all(&self, at: ChainAt, goal: ChainGoal) -> ChainStep {
         let mut at = at;
         let mut budget = self.slots.len().saturating_add(1);
-        match self.chain_find(&mut at, goal, &mut budget) {
+        let before = budget;
+        let step = self.chain_find(&mut at, goal, &mut budget);
+        hold_units(before.saturating_sub(budget));
+        match step {
             ChainStep::More => {
                 debug_assert!(false, "a chain longer than its family's table: a cycle");
                 Self::chain_end(&at, Entry::None)
@@ -5524,8 +5598,12 @@ impl Vmos {
         } else {
             crate::mapwalk::WALK_BUDGET as usize
         };
+        let one_hold = rs.restarts == ONE_HOLD_FORM;
         let mut at = rs.scan.take().unwrap_or(0);
         while let Some((seat, c)) = o.children.from(at, false) {
+            if one_hold {
+                hold_units(1);
+            }
             if budget == 0 {
                 rs.scan = Some(seat);
                 rs.shape = self.slots.shape;

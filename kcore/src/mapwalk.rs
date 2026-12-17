@@ -8,14 +8,15 @@
 //! a switch point. The walker is the pure half: which `(node, owner)` comes next, read from the lists of mappings (ML1, `Vmos::maps`) under the family's
 //! lock, with nothing held between two calls.
 //!
-//! **Node-major.** The cursor is `(node, owner)`: the nodes below the VMO (the VMO included) in **pre-order** (VID3, OD418 (1): the node, then its children in
-//! the order of their seats), and in each node the owners in ascending order whose window meets the walk's pages. The next node is found by a subtree cursor
-//! (`Vmos::pre_next`) that holds only the node it stands on, its uid and its base under the VMO: the first child, else the next sibling after the node's seat
-//! (one search of the parent's set of children), else the parent's next sibling, and so on up, never above the VMO. A node is below the VMO because the
-//! cursor got to it from there, so nothing climbs per node, and nothing scans the family's slots: a whole walk is O(nodes below + links + mappings) whatever
-//! the family holds. A node whose base is at or past the end of the walk's pages shows none of them, nor does anything below it, so its children are passed
-//! over. A PRIVATE parent with a thousand mapped children is a thousand visits, not a descent over a thousand children for each of a thousand owners (the
-//! owner-major walk this replaced). An owner that maps two nodes is visited twice: every apply is idempotent.
+//! **Node-major.** The cursor is `(node, owner)`: the nodes below the VMO (the VMO included) in **pre-order over the children's seats** (`Vmos::pre_next`, VID3: a node, then its
+//! children by `Vmo::place`; a move of the cursor is a unit, and nothing climbs per node), and in each node the owners in ascending order whose window meets the walk's pages.
+//! Each call costs what it looks at. The cursor holds its node as a `VmoRef` and no stack; a node freed under it costs nothing (it goes on from the parent, or for a hidden
+//! parent that merged away from the grandparent at the parent's seat, never to a node it has passed), and only when its node and both anchors have gone does it begin again
+//! from the VMO (`restarts`). **After two such restarts the walk goes by the scan of the family's slots** (VID4, OD418 (3): `Vmos::scan_next`), from the first: a slot is a node's
+//! place for its life, no change to the family moves the slots a scan has passed, so the rest of the walk is monotone and ends whatever the family does (a node walked before
+//! the restart is walked again once, which a visit allows: it is idempotent); a slot is a unit and so is each link climbed to see whether the node is below the VMO (one node's climb
+//! is done in one hold, bounded by the family's nodes, as every climb after two restarts is). A whole walk is at most three passes of the subtree and one scan of the slots, so
+//! O(subtree x 3 + slots + mapped nodes x depth + mappings), whatever the adversary does. An owner that maps two nodes is visited twice: every apply is idempotent.
 //!
 //! **Why nothing is missed** (the reference is "every owner of every node", `kcore/tests/cow_rmap_model.rs`). Let the change be made at `t0`. A stale
 //! translation of a changed page in space `S` was installed before `t0`, under `S`'s lock and the family's, inside a region of `S` on some node `n`
@@ -47,7 +48,7 @@
 //!
 //! The walker allocates nothing and is `Copy`, so a caller keeps it in the record that carries the walk from one section to the next.
 
-use crate::aspace::{PreStep, Vmos};
+use crate::aspace::{PreStep, ScanStep, Vmos};
 
 /// The work one `MapperWalk::next` does before it answers `WalkStep::NotYet` (KW1): moves of the subtree cursor (a node entered, a link climbed) and entries
 /// looked at. A kernel constant; the cost of a hold of the family's lock in a walk, not the size of the family.
@@ -137,6 +138,10 @@ pub struct MapperWalk {
     has_after: bool,
     /// The walked VMO's own node is the only one (`own`): the walk ends with it.
     alone: bool,
+    /// The walk restarted from the VMO twice (`Pre::restarts`) and now goes on by the scan of the family's slots (`Vmos::scan_next`), which no change moves (VID4, OD418 (3)).
+    scan: bool,
+    /// The slot the scan goes on from.
+    slot: u32,
     done: bool,
     /// The work one `next` does (`WALK_BUDGET`; the model tests run tiny ones) and what the current call has done.
     budget: u32,
@@ -176,6 +181,8 @@ impl MapperWalk {
         after: (0, 0),
         has_after: false,
         alone: false,
+        scan: false,
+        slot: 0,
         done: true,
         budget: WALK_BUDGET as u32,
         spent: 0,
@@ -247,6 +254,18 @@ impl MapperWalk {
     pub fn ignoring_budget(mut self) -> MapperWalk {
         self.budget = u32::MAX;
         self
+    }
+
+    /// **For the model tests only**: the same walk, going by the scan of the family's slots from its first step (as after two restarts).
+    #[doc(hidden)]
+    pub fn scanning(mut self) -> MapperWalk {
+        self.scan = true;
+        self
+    }
+
+    /// Does the walk go by the scan of the family's slots (it restarted from the VMO twice)?
+    pub fn is_scanning(&self) -> bool {
+        self.scan
     }
 
     /// The greatest owner the walk visits.
@@ -398,6 +417,9 @@ impl MapperWalk {
     fn next_node(&mut self, vmos: &Vmos) {
         let end = self.first.saturating_add(self.pages);
         let mut left = u64::from(self.budget.saturating_sub(self.spent));
+        if self.scan {
+            return self.next_scanned(vmos, end, &mut left);
+        }
         loop {
             let before = left;
             let step = vmos.pre_next(self.vmo(), end, &mut self.pre, &mut left);
@@ -405,6 +427,13 @@ impl MapperWalk {
             let used32 = u32::try_from(used).unwrap_or(u32::MAX);
             self.work = self.work.saturating_add(used32);
             self.spent = self.spent.saturating_add(used32);
+            if self.pre.restarts() >= crate::aspace::RESTARTS_BEFORE_ONE_HOLD {
+                // (the cursor's node and both its anchors went twice: every further restart would walk what was walked again; the slots do not move, so the rest of the
+                // walk goes by them, from the first, and a node walked already is walked again once, which a visit allows)
+                self.scan = true;
+                self.slot = 0;
+                return;
+            }
             match step {
                 PreStep::Node(id, uid, base) => {
                     // (a hidden node is never mapped; a node with an empty list has nothing to visit; one that starts past the pages shows none of them)
@@ -423,6 +452,26 @@ impl MapperWalk {
                 }
                 PreStep::More => return,
             }
+        }
+    }
+
+    /// `next_node` by the scan of the family's slots: the next mapped node below the VMO at a slot after the last one, within the budget left (a frame of its own: KT13).
+    #[inline(never)]
+    fn next_scanned(&mut self, vmos: &Vmos, end: u64, left: &mut u64) {
+        let before = *left;
+        let step = vmos.scan_next(self.vmo, end, self.slot as usize, left);
+        let used = u32::try_from(before.saturating_sub(*left)).unwrap_or(u32::MAX);
+        self.work = self.work.saturating_add(used);
+        self.spent = self.spent.saturating_add(used);
+        match step {
+            ScanStep::Found(i, id, uid, base) => {
+                self.slot = u32::try_from(i.saturating_add(1)).unwrap_or(u32::MAX);
+                self.pre.put_on(id, uid, base);
+                self.active = true;
+                self.has_after = false;
+            }
+            ScanStep::More(i) => self.slot = u32::try_from(i).unwrap_or(u32::MAX),
+            ScanStep::End => self.done = true,
         }
     }
 }
