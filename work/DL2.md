@@ -6,7 +6,7 @@ area: platform
 horizon: long
 complexity: M
 change_risk: M
-epic: dynlink
+epic: dynlink-base
 blocked_by: []
 refs: [DL0, OD423, OD405, T187, HD2, AC1b, KERNEL-V1-SPEC]
 ---

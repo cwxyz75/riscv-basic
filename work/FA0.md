@@ -38,8 +38,8 @@ find the next one added, so the rule is enforced by structure, not by reading co
   daemon running.
 - **scrypt is replaced by our own ROMix** in `auth`, over a buffer authd reserves at startup. The `scrypt` crate allocates about 16 MiB
   infallibly on every password check, whatever its features.
-- **A "not yet covered" list** lets the check go in early. It lives on the epic branch, shrinks with every ticket, and is empty before
-  the epic merges. If the epic is ever merged in halves, it may go to `main` with what is left (the owner allowed it).
+- **A "not yet covered" list** lets the check go in early. It shrinks with every ticket. The work runs as **two epics in sequence**
+  (below), so the list goes to `main` with `falloc-core` (the owner allowed it) and is emptied by `falloc`.
 
 ## Rules for every ticket
 
@@ -82,9 +82,17 @@ find the next one added, so the rule is enforced by structure, not by reading co
 | FA12 | `netcore`: every table on falloc with reserve-then-commit across its indexes, a frame slab, event sinks instead of returned `Vec`s | FA11 |
 | FA13 | netd, netdrv, dhcpc and netsup's network parts; the not-yet list emptied; the D20 mutant made a repeatable negative control | FA12, FA8, FA9 |
 
-**Order.** FA1 first. FA2, FA3 and FA4 can then run in parallel. FA5 needs FA3 and FA4. After FA5 the fs, daemon and supervisor
-tickets (FA6-FA9) can run in parallel with the network chain (FA10-FA12). FA13 closes the epic.
+**Two epics, run in sequence (2026-12-17, `docs/records/epic-sequence-2026-12-17.md`):**
+- **`falloc-core`** holds FA1-FA5, the crate, the package, the check, and `svc`, `proto` and `rt`. It runs after `no-retry` and
+  `dynlink-base`:
+  - FA2 waits for DL2, so the `daemons/` package is made once, on the new toolchain;
+  - FA4 and FA5 wait for no-retry's deletions (CALL4, NR9, NR12, NR13), so falloc never converts code that is about to go.
+- **`falloc`** holds FA0 and FA6-FA13: the filesystems, the daemons, the supervisors and the network.
+
+**Order inside them.**
+- `falloc-core`: FA1 first; FA2, FA3 and FA4 then in parallel; FA5 last.
+- `falloc`: the fs, daemon and supervisor tickets (FA6-FA9) in parallel with the network chain (FA10-FA12); FA13 closes it.
 
 **Done when** the not-yet list is empty, the dependency check passes strictly in the feature gate, every daemon's out-of-memory suite
-test passes, and the always-yes heap mutant shows every daemon refusing and surviving. T379 closes with this epic (`work.py done` in
-the closing commit).
+test passes, and the always-yes heap mutant shows every daemon refusing and surviving. FA1-FA5 close in `falloc-core`'s closing commit,
+FA0 and FA6-FA13 and T379 in `falloc`'s.

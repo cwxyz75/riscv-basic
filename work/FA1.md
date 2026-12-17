@@ -6,7 +6,7 @@ area: libc
 horizon: long
 complexity: M
 change_risk: M
-epic: falloc
+epic: falloc-core
 blocked_by: []
 refs: [FA0, OD422, T177, KT9, T271, HP1, T254]
 ---

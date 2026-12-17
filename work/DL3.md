@@ -6,8 +6,8 @@ area: kernel
 horizon: long
 complexity: H
 change_risk: H
-epic: dynlink
-blocked_by: []
+epic: dynlink-base
+blocked_by: [NR7]
 refs: [DL0, OD423, OD242, OD192, OD213, OD234, P5, H3, M2, M9, J5, J10, V1, COW2, KERNEL-V1-SPEC, SYSCALLS, INVARIANTS, CONCURRENCY]
 ---
 

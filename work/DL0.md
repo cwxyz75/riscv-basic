@@ -77,4 +77,12 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 | DL8 | Every program but `init` linked dynamically; the `proto` rule and its dependency check; the boot image carries `libos.so` | DL1, FA2 |
 | DL9 | The acceptance run: a dynamic binary survives a change to a protocol it never sees, and N instances share their images; D21 and the epic close | DL7, DL8 |
 
-**Order.** DL2 and DL3 start at once, then DL4 and DL5. DL6 needs FA5 from the falloc epic. DL1, then DL7 and DL8, then DL9.
+**Two epics, run in sequence (2026-12-17, `docs/records/epic-sequence-2026-12-17.md`):**
+- **`dynlink-base`** holds DL2 (the toolchain) and DL3 (the kernel's code-creation policy and the child EXECUTE fix). It runs right after
+  `no-retry`: DL3 needs NR7, and the security fix should not wait for the rest. DL2 goes before `falloc-core`, so that falloc's packages
+  are made once, on the new toolchain.
+- **`dynlink`** holds DL0, DL1 and DL4-DL9, and runs last, after `falloc`. DL6 builds on FA5, and DL8 on FA2.
+
+**Order inside them.**
+- `dynlink-base`: DL2 and DL3 in parallel.
+- `dynlink`: DL4 and DL5, then DL6, DL1, then DL7 and DL8, then DL9.
