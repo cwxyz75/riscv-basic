@@ -119,9 +119,12 @@ pub unsafe extern "C" fn renameat(
     newdirfd: c_int,
     new: *const c_char,
 ) -> c_int {
-    let (Ok(a), Ok(b)) = (fd::resolve_at(olddirfd, old), fd::resolve_at(newdirfd, new)) else {
-        errno::set(9);
-        return -1;
+    let (a, b) = match (fd::resolve_at(olddirfd, old), fd::resolve_at(newdirfd, new)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            errno::set(e);
+            return -1;
+        }
     };
     fd::rename(a.as_ptr() as *const c_char, b.as_ptr() as *const c_char)
 }

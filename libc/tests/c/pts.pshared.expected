@@ -332,6 +332,8 @@ Creation of the semaphore failed with error 36: File name too long
 NAME_MAX: 255
 [??:??:??]
 Creation of the semaphore failed with error 36: File name too long
+[??:??:??]
+Test passed
 sem_unlink/5-1: exit 0
 [??:??:??]
 Test passed
