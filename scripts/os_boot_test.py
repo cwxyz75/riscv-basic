@@ -822,8 +822,12 @@ def host_httpd_client(tcp_port, emit):
         results.append(status(l) == 200 and hashlib.sha256(b.partition(b"\r\n\r\n")[2]).hexdigest() == want_sha)
 
     ts = [threading.Thread(target=dl, args=(i,), daemon=True) for i in range(32)]
-    # (they start one by one: slirp listens for the forward with a backlog of one, and a burst of 32 connects was seen to be reset by the
-    # host before the guest saw a SYN for four of them; each is given time to be connected and accepted by slirp before the next)
+    # (they start one by one, and this is not to be removed: libslirp listens on a host-forwarded port with a backlog of ONE unless the
+    # embedder sets `hostfwd_listen_backlog` (src/slirp.c: `slirp->hostfwd_listen_backlog = 1`, used by `listen()` in src/socket.c
+    # `tcpx_listen`; QEMU does not set it), so a burst of 32 simultaneous connects overflows the host kernel's accept queue and some are
+    # reset on the host before the guest sees a SYN (a pcap of the guest's link showed 4 of 32 never produced one, and 2 more were reset
+    # after their request, with no overflow, drop or refusal in the guest's stack). Each is given time to be connected and accepted by
+    # slirp before the next.)
     for i, t in enumerate(ts):
         t.start()
         give_up = time.time() + 5
