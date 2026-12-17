@@ -1,7 +1,7 @@
 //! T305 A: the free list of the VMO table (threaded through the free slots) against a reference model. Random makes and frees: no slot is handed
-//! out twice (no two live VMOs share a slot), a freed slot is reused before the table grows, and a slot retired at the end of its 32-bit generation
-//! (CNT1) is never handed out again. Large VMOs go through the dying list (their slot is freed by `drain_dying`, not by the release): such a
-//! slot is never handed out before a drain has run, nor ever when it is retired.
+//! out twice (no two live VMOs share a slot), a freed slot is reused before the table grows, and a slot at the end of its 32-bit generation (CNT1) **wraps**
+//! to generation 0 and is reused like any other (VID2). Large VMOs go through the dying list (their slot is freed by `drain_dying`, not by the release):
+//! such a slot is never handed out before a drain has run.
 mod common;
 use common::FakeMem;
 use kcore::aspace::{Vmos, RANGE_STEP};
@@ -42,12 +42,11 @@ fn run(seed: u64, first_gen: u32, steps: usize) {
     let mut vmos = Vmos::new();
     vmos.set_first_generation(first_gen);
     let mut rng = Rng(seed);
-    // the reference: live slot -> (id, large); the free slots; the retired slots; the dying slots (-> retired at the end, and whether a drain has
-    // run since it was stashed: only then may its slot be free again); every id ever handed out; the table's size
+    // the reference: live slot -> (id, large); the free slots; the dying slots (whether a drain has run since it was stashed: only then may its slot be
+    // free again); every id ever handed out; the table's size
     let mut live: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
     let mut free: BTreeSet<u64> = BTreeSet::new();
-    let mut retired: BTreeSet<u64> = BTreeSet::new();
-    let mut dying: BTreeMap<u64, (bool, bool)> = BTreeMap::new();
+    let mut dying: BTreeMap<u64, bool> = BTreeMap::new();
     let mut ids: BTreeSet<u64> = BTreeSet::new();
     let mut table = 0u64;
     let mut stashed = 0u32;
@@ -58,15 +57,11 @@ fn run(seed: u64, first_gen: u32, steps: usize) {
             let more = vmos.drain_dying(&mut mm, &mut jobs, rng.below(2 * RANGE_STEP) + 1);
             if more {
                 for d in dying.values_mut() {
-                    d.1 = true;
+                    *d = true;
                 }
             } else {
-                for (s, (retire, _)) in core::mem::take(&mut dying) {
-                    if retire {
-                        retired.insert(s);
-                    } else {
-                        free.insert(s);
-                    }
+                for (s, _) in core::mem::take(&mut dying) {
+                    free.insert(s);
                 }
             }
             continue;
@@ -90,14 +85,10 @@ fn run(seed: u64, first_gen: u32, steps: usize) {
                 !live.contains_key(&s),
                 "seed {seed:#x} step {step}: slot {s} handed out twice"
             );
-            assert!(
-                !retired.contains(&s),
-                "seed {seed:#x} step {step}: retired slot {s} reused"
-            );
-            if let Some((retire, drained)) = dying.remove(&s) {
+            if let Some(drained) = dying.remove(&s) {
                 assert!(
-                    drained && !retire,
-                    "seed {seed:#x} step {step}: slot {s} reused while its VMO is dying (retired: {retire})"
+                    drained,
+                    "seed {seed:#x} step {step}: slot {s} reused while its VMO is dying"
                 );
             } else if s == table {
                 assert!(
@@ -121,12 +112,9 @@ fn run(seed: u64, first_gen: u32, steps: usize) {
                 !vmos.exists(id),
                 "seed {seed:#x} step {step}: the id of a freed VMO is invalid"
             );
-            let retire = id >> 32 == u64::from(u32::MAX);
             if large {
-                dying.insert(k, (retire, false));
+                dying.insert(k, false);
                 stashed += 1;
-            } else if retire {
-                retired.insert(k);
             } else {
                 free.insert(k);
             }
@@ -155,8 +143,8 @@ fn no_slot_twice_and_freed_slots_reused_first() {
 }
 
 #[test]
-fn a_retired_slot_is_never_handed_out_again() {
-    // generations start three short of the end: a slot retires after its fourth VMO, so most slots retire in the run
+fn a_slot_at_the_end_of_its_generations_wraps_and_is_reused() {
+    // generations start three short of the end: a slot wraps to generation 0 after its fourth VMO, so most slots wrap in the run, and none is lost
     for seed in 1..=16u64 {
         run(seed.wrapping_mul(0xbf58_476d_1ce4_e5b9), u32::MAX - 3, 4000);
     }

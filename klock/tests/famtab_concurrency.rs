@@ -6,6 +6,8 @@
 //!   removes the family and gives its pins back, each hart's retired cells are reclaimed at the end, and the cell is freed exactly once, only after every
 //!   reader that could hold it has left its section (`Cell::hdr` panics on a freed cell). A tag the family's slot was given to a later family is never
 //!   found by the old tag.
+//! * **A tag that came round** (VID2: the generation wraps, so a later family of the slot can have an earlier one's tag): a lookup of it racing the
+//!   removal and the later family's publish finds nothing, the old family (pinned before it died) or the later one, never a freed cell.
 //! * **A family pushed on a queue from two harts is on it once and served**: two harts push the same family (one push says so, the other finds the flag);
 //!   a consumer that serves it clears the flag, so a push after it is a new entry, and pushes and pops balance (each queue pin is given back).
 //! * **A family that dies while it is queued is freed only after the consumer that pops it has given the queue's pin back.**
@@ -202,6 +204,61 @@ fn lookup_model() {
     w.tab.release::<Cell, _>(&*w, b);
     let frees_before = w.frees.load(Ordering::SeqCst);
     assert!(frees_before <= 2);
+    finish(w.clone(), &[a, b]);
+    assert_eq!(w.frees.load(Ordering::SeqCst), 2, "each cell is freed once");
+}
+
+/// VID2: **a tag that came round.** The slot's generation wraps, so the family made after A's removal can have A's tag (`force_generation` brings it round at
+/// once). Hart 1 looks A's tag up while hart 0 removes A, gives its pins back and publishes B (the slot's next family, with the same tag). The outcomes are
+/// exactly: nothing; A, pinned before it was dead (its cell is whole for as long as the pin is held, whatever hart 0 does); B (the caller's uid check, not the
+/// table, tells it from A). Never a freed cell, never a cell of another tag. The cells are freed once each, through the epoch.
+fn reused_tag_model() {
+    let w = world();
+    be(0);
+    let (tag, a) = make(&w);
+    let reader = {
+        let w = w.clone();
+        thread::spawn(move || {
+            be(1);
+            let found = w.tab.lookup::<Cell, _>(&*w, tag);
+            if let Some(got) = found {
+                let c = cell(got);
+                assert_eq!(c.hdr().tag(), tag, "a lookup found a cell of another tag");
+                assert!(c.hdr().pins() >= 1, "a pinned cell has a pin");
+                thread::yield_now();
+                // (held: the pin keeps the cell, A's or B's, whatever the other hart does)
+                assert_eq!(c.hdr().tag(), tag);
+                w.tab.release::<Cell, _>(&*w, got);
+            }
+            w.domain.advance();
+            reclaim(&w);
+            found
+        })
+    };
+    w.tab.remove_family(cell(a));
+    w.tab.release::<Cell, _>(&*w, a); // (the removal's pin)
+    w.tab.release::<Cell, _>(&*w, a); // (the creator's)
+    w.domain.advance();
+    reclaim(&w);
+    // (the slot is the one A had; its next generation is A's: the wrap, brought round)
+    let i = w.tab.index_of(tag).expect("A's slot");
+    w.tab.force_generation(i, tag >> w.tab.index_bits());
+    let (tag_b, b) = make(&w);
+    assert_eq!(tag_b, tag, "B has A's tag");
+    assert_ne!(a, b);
+    let found = reader.join().unwrap();
+    assert!(
+        matches!(found, None) || found == Some(a) || found == Some(b),
+        "a lookup of the tag found a cell that is neither A nor B"
+    );
+    // (after the reader: the tag finds B, and only B)
+    let got = w.tab.lookup::<Cell, _>(&*w, tag).expect("B");
+    assert_eq!(got, b, "A is gone: the tag opens B");
+    w.tab.release::<Cell, _>(&*w, got);
+    be(0);
+    w.tab.remove_family(cell(b));
+    w.tab.release::<Cell, _>(&*w, b);
+    w.tab.release::<Cell, _>(&*w, b);
     finish(w.clone(), &[a, b]);
     assert_eq!(w.frees.load(Ordering::SeqCst), 2, "each cell is freed once");
 }
@@ -492,6 +549,11 @@ fn explore(f: fn(), seeds: &[u64]) {
 #[test]
 fn a_lookup_racing_a_death_and_the_last_unpin_never_yields_a_freed_cell() {
     explore(lookup_model, &[8380693570377688510, 12737802279321710169]); // (`fault-famtab-free-early`)
+}
+
+#[test]
+fn a_lookup_of_a_tag_that_came_round_finds_nothing_a_or_b() {
+    explore(reused_tag_model, &[]); // (`fault-famtab-free-early`)
 }
 
 #[test]
