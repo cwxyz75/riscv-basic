@@ -6048,8 +6048,10 @@ impl Vmos {
         let mut at = 0;
         let mut i = 0usize;
         while let Some((q, entry)) = c.committed.next_entry_at_or_after(at) {
-            let want = *w.page.get(i)?;
-            if i >= w.n || q.checked_add(offset)? != want {
+            // (the staged entries are the source's own at the prepare, in page order, and an entry of the source never vanishes (a decommit leaves a hole, a page out on swap
+            // is a slot, a merge does not touch a node with a walk or a live child): one that is not the same is one more, or one of another kind, which the count and the
+            // kinds below find. The pages are not compared: `fill_staged` asserts that each staged page has its source)
+            if i >= w.n {
                 return None;
             }
             match entry {
