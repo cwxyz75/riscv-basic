@@ -195,8 +195,15 @@ fn a_cursor_whose_node_went_goes_on_from_its_parent() {
             w.vmos.release(&mut w.mm, &mut w.jobs, p[1].id).unwrap();
         }
         let after = w.rest(&mut walk);
-        assert_eq!(after, set(&[52, 53]), "reissue {reissue}");
-        assert_eq!(walk.restarts(), 0, "reissue {reissue}: no restart");
+        // (a node gone leaves its seat empty: the siblings after it. A node put in its place, the same id and seat with another uid, takes the seat and is walked
+        // again, counted)
+        if reissue {
+            assert_eq!(after, set(&[51, 52, 53]), "reissue");
+            assert_eq!(walk.restarts(), 1, "reissue: the revisit is counted");
+        } else {
+            assert_eq!(after, set(&[52, 53]), "gone");
+            assert_eq!(walk.restarts(), 0, "gone: no restart");
+        }
         assert!(walk.is_done());
     }
 }
@@ -227,7 +234,11 @@ fn a_cursor_whose_node_and_parent_went_goes_on_from_the_grandparent() {
     assert_eq!(w.vmos.audit_families(true), Ok(()));
     let after = w.rest(&mut walk);
     assert_eq!(after, set(&[43, 41, 42]), "q again, then the siblings");
-    assert_eq!(walk.restarts(), 0);
+    assert_eq!(
+        walk.restarts(),
+        1,
+        "q, which took h's seat, is walked again: counted"
+    );
 }
 
 /// Only when the node and its anchor have both gone does the walk begin again from the VMO (counted), and it then visits what is left.
@@ -255,6 +266,43 @@ fn a_cursor_with_no_ancestor_left_begins_again() {
     let after = w.rest(&mut walk);
     assert_eq!(after, set(&[70]));
     assert_eq!(walk.restarts(), 1);
+}
+
+/// The cursor stands on a hidden node H (none of its children visited) and one of H's children goes: H merges into the other, which takes H's seat. The walk goes
+/// on from H's parent at H's seat and finds the survivor: its owner is visited, and the recovery is counted (a node that took the seat is walked again).
+#[test]
+fn a_cursor_on_a_hidden_node_that_merges_finds_the_child_that_took_its_seat() {
+    let (mut w, root) = W::new();
+    let q = w.child(root, ChildMode::Private);
+    let w1 = w.child(root, ChildMode::Private);
+    let c = w.child(q, ChildMode::Snapshot);
+    w.map(50, root);
+    w.map(43, q);
+    w.map(40, c);
+    w.map(41, w1);
+    let h = w.vmos.parent_of(q.id).expect("a hidden node over q");
+    assert!(w.vmos.is_hidden(h));
+    // (pre-order: root, h, q, c, w1; the walk is paused on h: the root's owner is visited, then the cursor enters h, which has no mapping)
+    let mut walk = MapperWalk::new(&w.vmos, root.id, 0, PAGES).with_budget(1);
+    let before = w.until(&mut walk, 50);
+    assert_eq!(before, set(&[50]));
+    assert_eq!(
+        walk.next(&w.vmos),
+        WalkStep::NotYet,
+        "the cursor is on h now"
+    );
+    let (_, sp) = &mut w.spaces[2];
+    sp.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+        .unwrap();
+    w.vmos.release(&mut w.mm, &mut w.jobs, c.id).unwrap();
+    assert_eq!(w.vmos.parent_of(q.id), Some(root.id), "h merged into q");
+    let after = w.rest(&mut walk);
+    assert!(
+        after.contains(&43),
+        "the child that took h's seat was missed: {after:?}"
+    );
+    assert!(after.contains(&41));
+    assert_eq!(walk.restarts(), 1, "the revisit is counted");
 }
 
 /// A node the cursor stands on dies after every visit (the fork-and-exit churn): the walk still ends, visits every owner once, and counts no restart.

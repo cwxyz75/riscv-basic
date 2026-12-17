@@ -1500,13 +1500,12 @@ pub struct Pre {
     uid: u64,
     base: u64,
     /// Where the walk goes on if the node goes: an ancestor as it was when the cursor came to the node (id 0: none), and the seat in its set the walk
-    /// goes on from (`Vmos::pre_recover`): the node's parent at the node's own seat, strictly after it, or, the parent being a hidden node (which merges away
-    /// when a child goes), the grandparent at the parent's seat, from it on.
+    /// goes on from, inclusive (`Vmos::pre_recover`): the node's parent at the node's own seat (the node cannot be there once gone: a child found at the seat is a
+    /// node that took it, and one after it is a sibling), or, the parent being a hidden node (which merges away when a child goes), the grandparent at the parent's seat.
+    /// A node that is hidden and merges while the cursor stands on it is found at its seat in the same way.
     anchor: Anc,
     /// The node's children are done: the next move is to a sibling or up.
     up: bool,
-    /// The anchor's search is strictly after its seat (the node's own seat), not from it (a hidden parent's, which a merge hands to its surviving child).
-    after_seat: bool,
     /// How many times the walk began again from the root: the cursor's node and its anchor had both gone.
     restarts: u8,
 }
@@ -1537,7 +1536,6 @@ impl Pre {
         base: 0,
         anchor: Anc::NONE,
         up: false,
-        after_seat: false,
         restarts: 0,
     };
 
@@ -1549,7 +1547,6 @@ impl Pre {
             base: 0,
             anchor: Anc::NONE,
             up: false,
-            after_seat: false,
             restarts: 0,
         }
     }
@@ -2853,7 +2850,7 @@ impl Vmos {
         if id == 0 {
             return Recovered::Restart;
         }
-        let Some(next) = self.child_from(id, uid, at, cur.after_seat) else {
+        let Some(next) = self.child_from(id, uid, at) else {
             return Recovered::Restart;
         };
         if *left == 0 {
@@ -2861,7 +2858,14 @@ impl Vmos {
         }
         *left = left.saturating_sub(1);
         match next.filter(|_| base < end) {
-            Some(c) => Recovered::Step(self.pre_enter(root, cur, c, base)),
+            Some((seat, c)) => {
+                // (a child at the very seat is not a node after the dead one: it took the seat, a hidden node's merge survivor or a node put over it, and its subtree is
+                // walked again. That is counted like a restart, so that a look that can finish in one hold does after two)
+                if seat == at {
+                    cur.restarts = cur.restarts.saturating_add(1);
+                }
+                Recovered::Step(self.pre_enter(root, cur, c, base))
+            }
             None => {
                 self.stand(root, cur, id, base, true);
                 Recovered::Moved
@@ -2869,11 +2873,11 @@ impl Vmos {
         }
     }
 
-    /// Node `id` (if it is live with `uid`: else `None`) and its first child whose seat is at least `at` (after it, if `strict`). A frame of its own (KT13).
+    /// Node `id` (if it is live with `uid`: else `None`) and its first child whose seat is at least `at`, with that seat. A frame of its own (KT13).
     #[inline(never)]
-    fn child_from(&self, id: u64, uid: u64, at: u64, strict: bool) -> Option<Option<u64>> {
+    fn child_from(&self, id: u64, uid: u64, at: u64) -> Option<Option<(u64, u64)>> {
         let v = self.vmo(id).filter(|v| v.uid == uid)?;
-        Some(v.children.from(at, strict).map(|(_, c)| c))
+        Some(v.children.from(at, false))
     }
 
     /// The cursor `cur` put on node `id` at `base` (live), with the anchor it will go on from if the node goes; its restarts stay. A frame of its own (KT13).
@@ -2883,7 +2887,6 @@ impl Vmos {
         cur.uid = 0;
         cur.base = base;
         cur.anchor = Anc::NONE;
-        cur.after_seat = true;
         cur.up = up;
         let Some(v) = self.vmo(id) else {
             return;
@@ -2910,7 +2913,6 @@ impl Vmos {
         }
         // (a hidden parent merges into its other child when this one goes, and the child takes its seat: go on from the grandparent at the parent's seat)
         cur.anchor = Anc::NONE;
-        cur.after_seat = false;
         if let Some(gl) = pv.parent {
             if let Some(gv) = self.vmo(gl.id) {
                 cur.anchor = Anc {
