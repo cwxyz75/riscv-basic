@@ -2581,6 +2581,10 @@ pub fn app_main() -> i32 {
     d.net
         .set_frame_budget(usize::try_from(budget.frames).unwrap_or(usize::MAX));
     d.note_pool();
+    rt::println!(
+        "netd: frame budget {} bytes (an eighth of the pool)",
+        budget.frames
+    );
     d.net.set_conn_bytes(CONN_BYTES as usize);
     d.net.set_node_room(Some(heap_room));
     rt::println!(
