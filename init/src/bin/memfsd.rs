@@ -174,6 +174,8 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::IsDirectory => status::IS_DIRECTORY,
         Error::NotDirectory => status::NOT_DIRECTORY,
         Error::Quota => status::QUOTA,
+        // the heap's (or the job's) refusal of memory, not a figure of `Limits` (OD409 (7)): the C library says `ENOMEM`
+        Error::NoMemory => Status::NoMemory.code(),
         Error::TooBig => Status::TooBig.code(),
         Error::ReadOnly => Status::AccessDenied.code(),
         Error::BadName if name_len > file::MAX_COMPONENT => status::NAME_TOO_LONG,
@@ -1041,7 +1043,27 @@ pub fn app_main() -> i32 {
     let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
         return 5;
     };
-    let mut fs = Fs::with_store(Limits::default(), PagedStore::new(SysVmos));
+    // tmpfs's ceilings (OD410): half of the machine's RAM for data, and half of its pages for nodes (the heap and the server's job refuse
+    // first if the files have used the memory). The size of the machine is read once, here.
+    let Ok(machine) = sys::machine() else {
+        return 8;
+    };
+    let mut limits = Limits::for_ram(machine.ram_pages);
+    // (test settings, as fsd's `CACHE_PAGES`: the suite starts the server with the small figures its quota tests pin; a boot sets none)
+    let setting = |name: &[u8], to: &mut usize| {
+        if let Some(v) = env
+            .var(name)
+            .and_then(|v| core::str::from_utf8(v).ok())
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            *to = v;
+        }
+    };
+    setting(b"TMP_NODES", &mut limits.max_nodes);
+    setting(b"TMP_BYTES", &mut limits.max_bytes);
+    setting(b"TMP_FILE", &mut limits.max_file);
+    setting(b"TMP_META", &mut limits.max_meta);
+    let mut fs = Fs::with_store(limits, PagedStore::new(SysVmos));
     // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
     fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)

@@ -31,9 +31,15 @@
 //!   says BAD_STATE: it keeps its pages until a later change finds it free to, and the pages the cut touches are dropped as for any change. A request for a page wholly past the end of the file is failed (a mapper's
 //!   PAGER fault, as Linux's SIGBUS past the end of a truncated file); a page that holds the end of the file is zero past it, which a growth
 //!   keeps true by invalidating the page that held the old tail.
-//! * **The cache is within its cap** in pages after every request, but for the pages that cannot be dropped: the oldest supplied pages are
-//!   decommitted (a later touch is a request), a dirty page is skipped (the next writeback cleans it). The cap and the number of files are
-//!   `fsd`'s own limits, since the pages are charged to `fsd`'s job (OD212: the creator pays, as NT's system cache belongs to no client).
+//! * **The cache has no cap of its own** (IOL3, OD410; Linux's page cache, and the creator pays, OD212): the pages are charged to `fsd`'s job, so what
+//!   bounds the cache is the job's limit (whatever its ancestors allow), `memd`'s trims ([`Cache::trim_to`]) and the kernel's reclaim of clean pager
+//!   pages. A cap is a test setting (`Cache::new(Some(n))`): the oldest supplied pages are decommitted after every request to stay within it (a
+//!   later touch is a request), a dirty page is skipped (the next writeback cleans it). There is no count of files either.
+//! * **A supply the job refuses drops clean pages and is tried once more** (`QUOTA` or `NO_MEMORY`): the oldest clean pages of the files that were
+//!   never given out with WRITE (`ro_lru`: they cannot be dirty), then the rest (`lru`), at most `n + `[`RETRY_TRIM`]` tries (a bound on one
+//!   fault's work, however many dirty pages the cache holds), never the pages asked for; no wait, no loop.
+//! * **The commit writes back the files that may be dirty** (`maybe_dirty`: a notice, a read of a writable file, a protocol write), not every
+//!   file with a writable VMO; a lost notice is covered by a sweep of all of them ([`Cache::sweep_all`]).
 //! * **What is resident is a subset of what this table says**: whatever the kernel holds, the table lists, so an invalidation reaches every
 //!   page that could be stale.
 
@@ -48,6 +54,13 @@ pub const PAGE: u64 = 4096;
 
 /// The most pages one supply moves.
 pub const MAX_SUPPLY: u64 = 32;
+
+/// The tries a refused supply's trim may make beyond the pages it asked for (IOL3): a bound on one fault's work, not on anything the cache holds.
+pub const RETRY_TRIM: usize = 64;
+
+/// The kernel's `QUOTA` and `NO_MEMORY`: a supply refused for the job's limit or the machine's memory.
+pub const QUOTA: i32 = -15;
+pub const NO_MEMORY: i32 = -5;
 
 /// A [`Source`]'s answer for bytes that are not here yet: not a failure, the request is made again.
 pub const PENDING: i32 = i32::MIN;
@@ -192,39 +205,67 @@ impl Patch<'_> {
     }
 }
 
+/// Stamp to (file, page): the oldest first.
+type Lru = BTreeMap<u64, (NodeId, u64)>;
+
+/// The list a page of `node` is on: the pages of a file that was given out with WRITE are on `rw`, every other file's on `ro`.
+fn lru_pick<'a>(
+    writable: &BTreeSet<NodeId>,
+    ro: &'a mut Lru,
+    rw: &'a mut Lru,
+    node: NodeId,
+) -> &'a mut Lru {
+    if writable.contains(&node) {
+        rw
+    } else {
+        ro
+    }
+}
+
 pub struct Cache {
-    cap: usize,
-    max_files: usize,
+    /// The most resident pages, if there is a cap (a test setting): none is the usual.
+    cap: Option<usize>,
     read_ahead: u64,
     tick: u64,
     resident: usize,
     files: BTreeMap<NodeId, Entry>,
     /// The files whose VMO has been given out with WRITE: the only ones that can have a dirty page.
     writable: BTreeSet<NodeId>,
-    /// Stamp to (file, page): the oldest first.
-    lru: BTreeMap<u64, (NodeId, u64)>,
+    /// The pages of the files that were never given out with WRITE (they cannot be dirty), oldest first.
+    ro_lru: Lru,
+    /// The pages of the files in `writable`, oldest first. A page is on exactly one of the two.
+    lru: Lru,
+    /// The writable files that may have a dirty page: the only ones a writeback looks at. A node is put in by a notice, a read of the file, or a
+    /// change by the server's own write ([`Self::note_dirty`]); a writeback that finds no dirty page takes it out.
+    maybe_dirty: BTreeSet<NodeId>,
+    /// A notice may have been lost: the next `writeback_all` looks at every writable file once.
+    sweep: bool,
     stats: Stats,
 }
 
 impl Cache {
-    /// A cache of at most `cap` resident pages over at most `max_files` files.
-    pub fn new(cap: usize, max_files: usize) -> Cache {
+    /// A cache with no cap of its own (`None`: the job, `memd` and the kernel bound it), or one of at most `cap` resident pages.
+    pub fn new(cap: Option<usize>) -> Cache {
         Cache {
             cap,
-            max_files,
             read_ahead: 0,
             tick: 0,
             resident: 0,
             files: BTreeMap::new(),
             writable: BTreeSet::new(),
+            ro_lru: BTreeMap::new(),
             lru: BTreeMap::new(),
+            maybe_dirty: BTreeSet::new(),
+            sweep: false,
             stats: Stats::default(),
         }
     }
 
-    /// Read `pages` ahead of a mapper that goes through a file in order (at most a quarter of the cap).
+    /// Read `pages` ahead of a mapper that goes through a file in order (at most a quarter of the cap, if there is one).
     pub fn with_read_ahead(mut self, pages: u64) -> Cache {
-        self.read_ahead = pages.min(self.cap as u64 / 4).min(MAX_SUPPLY);
+        self.read_ahead = pages
+            .min(self.cap.map_or(u64::MAX, |c| c as u64 / 4))
+            .min(MAX_SUPPLY);
         self
     }
 
@@ -237,13 +278,13 @@ impl Cache {
         self.resident
     }
 
-    pub fn cap(&self) -> usize {
+    pub fn cap(&self) -> Option<usize> {
         self.cap
     }
 
-    /// Is the cache over its cap (dirty pages cannot be dropped: a writeback makes them droppable)?
+    /// Is the cache over its cap (dirty pages cannot be dropped: a writeback makes them droppable)? Never, with no cap.
     pub fn over_cap(&self) -> bool {
-        self.resident > self.cap
+        self.cap.is_some_and(|c| self.resident > c)
     }
 
     pub fn files(&self) -> usize {
@@ -252,9 +293,32 @@ impl Cache {
 
     /// A handle of `node`'s VMO that may write has been (or is about to be) given out: its pages can go dirty, so a writeback looks at them.
     pub fn set_writable(&mut self, node: NodeId) {
-        if self.files.contains_key(&node) {
-            self.writable.insert(node);
+        if !self.files.contains_key(&node) {
+            return;
         }
+        if self.writable.insert(node) {
+            // (its resident pages can be dirty from now on: they go to the list of the files that may have dirty pages, keeping their stamps. They
+            // come back only when the VMO is closed)
+            if let Some(e) = self.files.get(&node) {
+                for (&page, &stamp) in &e.held {
+                    self.ro_lru.remove(&stamp);
+                    self.lru.insert(stamp, (node, page));
+                }
+            }
+        }
+    }
+
+    /// `node`'s VMO may have a dirty page (a WRITEBACK notice for it, a read of it by a client, a change the server itself made to it): the next
+    /// writeback looks. Nothing for a file whose VMO was never given out with WRITE.
+    pub fn note_dirty(&mut self, node: NodeId) {
+        if self.writable.contains(&node) {
+            self.maybe_dirty.insert(node);
+        }
+    }
+
+    /// A notice may have been lost (the pager's channel was full): the next `writeback_all` looks at every file whose VMO can be dirty, once.
+    pub fn sweep_all(&mut self) {
+        self.sweep = true;
     }
 
     /// Can `node`'s VMO have a dirty page?
@@ -285,20 +349,11 @@ impl Cache {
             .unwrap_or_default()
     }
 
-    /// Make `node`'s VMO if it has none, for a file of `len` bytes. `Err` with nothing made when the cache already holds its most files
-    /// (`quota`), or the kernel refuses.
-    pub fn open<P: Pages>(
-        &mut self,
-        p: &mut P,
-        node: NodeId,
-        len: u64,
-        quota: i32,
-    ) -> Result<(), PagerError> {
+    /// Make `node`'s VMO if it has none, for a file of `len` bytes. `Err` with nothing made when the kernel refuses (the job's objects or kernel
+    /// bytes: there is no count of files of the cache's own).
+    pub fn open<P: Pages>(&mut self, p: &mut P, node: NodeId, len: u64) -> Result<(), PagerError> {
         if self.files.contains_key(&node) {
             return Ok(());
-        }
-        if self.files.len() >= self.max_files {
-            return Err(PagerError(quota));
         }
         let vmo_pages = pages_for(len).max(1);
         p.create(node, vmo_pages)?;
@@ -342,7 +397,7 @@ impl Cache {
         let gone: Vec<u64> = e.held.range(1..).map(|(&pg, _)| pg).collect();
         for pg in gone {
             if let Some(stamp) = e.held.remove(&pg) {
-                self.lru.remove(&stamp);
+                lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
                 self.resident -= 1;
             }
         }
@@ -354,11 +409,12 @@ impl Cache {
             return false;
         }
         if let Some(stamp) = e.held.remove(&0) {
-            self.lru.remove(&stamp);
+            lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
             self.resident -= 1;
         }
         self.files.remove(&node);
         self.writable.remove(&node);
+        self.maybe_dirty.remove(&node);
         true
     }
 
@@ -388,6 +444,10 @@ impl Cache {
         let Some(e) = self.files.get_mut(&node) else {
             return Ok(());
         };
+        if self.writable.contains(&node) {
+            // (a page the kernel kept, dirty, is given the new bytes and stays dirty: the next writeback looks)
+            self.maybe_dirty.insert(node);
+        }
         e.pages = pages_for(new_len);
         let want = e.pages.max(1);
         let mut result = Ok(());
@@ -402,7 +462,8 @@ impl Cache {
                     let cut: Vec<u64> = e.held.range(want..).map(|(&pg, _)| pg).collect();
                     for q in cut {
                         if let Some(stamp) = e.held.remove(&q) {
-                            self.lru.remove(&stamp);
+                            lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node)
+                                .remove(&stamp);
                             self.resident -= 1;
                             self.stats.invalidations += 1;
                         }
@@ -445,7 +506,7 @@ impl Cache {
             };
             for q in dropped {
                 if let Some(stamp) = e.held.remove(&q) {
-                    self.lru.remove(&stamp);
+                    lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
                     self.resident -= 1;
                     self.stats.invalidations += 1;
                 }
@@ -577,7 +638,24 @@ impl Cache {
                 return Served::Done;
             }
         }
-        if let Err(err) = p.supply(node, page, &buf) {
+        let mut supplied = p.supply(node, page, &buf);
+        if let (Err(PagerError(QUOTA | NO_MEMORY)), false) = (supplied, ahead) {
+            // (the job's limit, or the machine's memory: drop the oldest clean pages the cache holds and try once more. Pages that did move stay
+            // moved: make sure none is left that the table does not list. A run that reaches past what was asked does not: what was asked is tried
+            // alone first, below, and that one drops pages if it must)
+            let _ = p.decommit(node, page, n);
+            let before = self.resident;
+            self.trim_down(
+                p,
+                Some((node, page, page + n)),
+                self.resident.saturating_sub(n as usize),
+                n as usize + RETRY_TRIM,
+            );
+            if self.resident < before {
+                supplied = p.supply(node, page, &buf);
+            }
+        }
+        if let Err(err) = supplied {
             // (pages that did move stay moved: make sure none is left that the table does not list)
             let _ = p.decommit(node, page, n);
             if ahead {
@@ -592,64 +670,79 @@ impl Cache {
         for q in page..page + n {
             self.stats.supplies += 1;
             self.tick += 1;
+            let list = lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node);
             if let Some(old) = e.held.insert(q, self.tick) {
                 // (the kernel had dropped it)
-                self.lru.remove(&old);
+                list.remove(&old);
             } else {
                 self.resident += 1;
             }
-            self.lru.insert(self.tick, (node, q));
+            list.insert(self.tick, (node, q));
         }
-        self.trim(p, Some((node, page)));
+        self.trim(p, Some((node, page, page + n)));
         Served::Done
     }
 
-    /// Decommit the oldest pages until the cache is within its cap, never `keep` (the page just supplied: dropping it would leave its reader to ask
-    /// again for ever when the rest are dirty). A page the kernel keeps (dirty, or in transit) is skipped and counts as the newest: the next
-    /// writeback makes it clean, and a later trim drops it. Any other refusal also skips the page. The cache can stay over its cap by the dirty pages
-    /// (`over_cap`: the server writes them back).
-    pub fn trim<P: Pages>(&mut self, p: &mut P, keep: Option<(NodeId, u64)>) {
-        self.trim_down(p, keep, self.cap);
+    /// Decommit the oldest pages until the cache is within its cap (nothing with no cap), never `keep` (the pages just supplied: dropping them would
+    /// leave their reader to ask again for ever when the rest are dirty). A page the kernel keeps (dirty, or in transit) is skipped and counts as the
+    /// newest: the next writeback makes it clean, and a later trim drops it. Any other refusal also skips the page. The cache can stay over its cap by
+    /// the dirty pages (`over_cap`: the server writes them back). At most one supply's worth and [`RETRY_TRIM`] tries.
+    pub fn trim<P: Pages>(&mut self, p: &mut P, keep: Option<(NodeId, u64, u64)>) {
+        if let Some(cap) = self.cap {
+            self.trim_down(p, keep, cap, MAX_SUPPLY as usize + RETRY_TRIM);
+        }
     }
 
     /// Decommit the oldest clean pages until at most `target` are resident (T322: `memd` asks a pager to trim when memory is short; the cap is not
-    /// changed). The pages the kernel keeps (dirty, or in transit) stay, so the cache can be above `target` by them. Returns the pages released.
+    /// changed). The pages the kernel keeps (dirty, or in transit) stay, so the cache can be above `target` by them. Returns the pages released. There is
+    /// no bound on the tries: the caller has written the dirty pages back, and the work is the pages released.
     pub fn trim_to<P: Pages>(&mut self, p: &mut P, target: usize) -> usize {
         let before = self.resident;
-        self.trim_down(p, None, target);
+        self.trim_down(p, None, target, usize::MAX);
         before - self.resident
     }
 
-    fn trim_down<P: Pages>(&mut self, p: &mut P, keep: Option<(NodeId, u64)>, target: usize) {
-        let mut tries = self.lru.len();
+    /// Decommit pages, the oldest of the files that cannot have a dirty page first, then the oldest of the rest, until at most `target` are resident or
+    /// `budget` pages were tried (a page tried and not dropped goes to the newest end of its list, and each page is tried once at most). `keep`: the
+    /// pages `first..end` of a file, which are not dropped.
+    fn trim_down<P: Pages>(
+        &mut self,
+        p: &mut P,
+        keep: Option<(NodeId, u64, u64)>,
+        target: usize,
+        budget: usize,
+    ) {
+        // (a page tried and not dropped goes to the newest end with a stamp past `start`: it is not tried again in this call)
+        let start = self.tick;
+        let mut tries = budget;
         while self.resident > target && tries > 0 {
             tries -= 1;
-            let Some((&stamp, &(node, page))) = self.lru.iter().next() else {
+            let old = |l: &Lru| l.first_key_value().is_some_and(|(&st, _)| st <= start);
+            let ro = old(&self.ro_lru);
+            if !ro && !old(&self.lru) {
+                break;
+            }
+            let list = if ro { &mut self.ro_lru } else { &mut self.lru };
+            let Some((&stamp, &(node, page))) = list.iter().next() else {
                 break;
             };
-            self.lru.remove(&stamp);
-            if Some((node, page)) == keep {
+            list.remove(&stamp);
+            let kept = keep.is_some_and(|(n, a, b)| n == node && page >= a && page < b);
+            if kept || p.decommit(node, page, 1).is_err() {
+                // (it stays in the table: dropping it would let a stale page hide from the next invalidation)
                 self.tick += 1;
-                self.lru.insert(self.tick, (node, page));
+                let list = if ro { &mut self.ro_lru } else { &mut self.lru };
+                list.insert(self.tick, (node, page));
                 if let Some(e) = self.files.get_mut(&node) {
                     e.held.insert(page, self.tick);
                 }
                 continue;
             }
-            if p.decommit(node, page, 1).is_ok() {
-                if let Some(e) = self.files.get_mut(&node) {
-                    e.held.remove(&page);
-                }
-                self.resident -= 1;
-                self.stats.evictions += 1;
-            } else {
-                // (it stays in the table: dropping it would let a stale page hide from the next invalidation)
-                self.tick += 1;
-                self.lru.insert(self.tick, (node, page));
-                if let Some(e) = self.files.get_mut(&node) {
-                    e.held.insert(page, self.tick);
-                }
+            if let Some(e) = self.files.get_mut(&node) {
+                e.held.remove(&page);
             }
+            self.resident -= 1;
+            self.stats.evictions += 1;
         }
     }
 
@@ -668,6 +761,8 @@ impl Cache {
         };
         let runs = p.dirty_runs(node, 0, e.vmo_pages).map_err(OpError::Pager)?;
         if runs.is_empty() {
+            // (nothing dirty, and the look reached the VMO's end, which makes the kernel announce the next page to go dirty: the file leaves the set)
+            self.maybe_dirty.remove(&node);
             return Ok(0);
         }
         let len = fs.size(node).map_err(OpError::Fs)?;
@@ -710,7 +805,8 @@ impl Cache {
                 if p.decommit(node, pg, 1).is_ok() {
                     if let Some(stamp) = self.files.get_mut(&node).and_then(|e| e.held.remove(&pg))
                     {
-                        self.lru.remove(&stamp);
+                        lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node)
+                            .remove(&stamp);
                         self.resident -= 1;
                     }
                 }
@@ -748,13 +844,18 @@ impl Cache {
         Err(err)
     }
 
-    /// `writeback` for every file whose VMO may have dirty pages (the commit interval, `Sync`, the end). The first error, after every file was tried.
+    /// `writeback` for every file whose VMO may have dirty pages (the commit interval, `Sync`, the end): the files of `maybe_dirty`, or every file
+    /// that can be dirty once after [`Self::sweep_all`]. The first error, after every file was tried.
     pub fn writeback_all<D: Device, P: Pages>(
         &mut self,
         p: &mut P,
         fs: &mut Fs<D>,
     ) -> Result<u64, OpError> {
-        let nodes: Vec<NodeId> = self.writable.iter().copied().collect();
+        let nodes: Vec<NodeId> = if core::mem::take(&mut self.sweep) {
+            self.writable.iter().copied().collect()
+        } else {
+            self.maybe_dirty.iter().copied().collect()
+        };
         let mut cleaned = 0;
         let mut failure = None;
         for node in nodes {

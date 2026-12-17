@@ -435,3 +435,43 @@ fn a_request_run_too_often_waits() {
     c.read(3000, &mut buf).unwrap();
     assert!(c.end(doofs::bcache::MAX_RESTARTS).is_none());
 }
+
+/// IOL3: `trim_to` drops the least recently used blocks and no others, and leaves alone a block that is being read (it is not cached yet).
+#[test]
+fn trim_to_drops_the_oldest_blocks_and_none_being_read() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 8), 64);
+    let mut buf = [0; BLOCK];
+    for addr in 3000..3010u64 {
+        c.read(addr, &mut buf).unwrap();
+    }
+    // 3000 is used again: it is the newest now, 3001 the oldest
+    c.read(3000, &mut buf).unwrap();
+    assert_eq!(c.resident(), 10);
+    // a read under way, held back
+    c.disk_mut().hold = true;
+    c.begin(0);
+    assert!(c.read(3500, &mut buf).is_err());
+    assert!(c.end(0).is_some());
+    assert_eq!(c.reading(), 1);
+    assert_eq!(c.trim_to(7), 3, "three went");
+    assert_eq!(c.resident(), 7);
+    assert_eq!(c.reading(), 1, "the read under way is not touched");
+    // 3001, 3002 and 3003 were the oldest: reading them goes to the disk again, the newer ones do not
+    let before = c.disk().waits;
+    c.disk_mut().hold = false;
+    for addr in [3000, 3004, 3009] {
+        c.read(addr, &mut buf).unwrap();
+    }
+    assert_eq!(c.disk().waits, before, "the newer blocks are still cached");
+    c.read(3001, &mut buf).unwrap();
+    assert!(c.disk().waits > before, "the oldest were dropped");
+    assert_eq!(
+        c.trim_to(100),
+        0,
+        "a target above what is cached drops nothing"
+    );
+    let held = c.resident();
+    assert_eq!(c.trim_to(0), held, "all of them");
+    assert_eq!(c.resident(), 0);
+}

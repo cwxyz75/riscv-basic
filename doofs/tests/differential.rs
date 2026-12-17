@@ -174,7 +174,12 @@ impl Pair {
         let c = self.d.counters();
         assert_eq!(c.nodes as usize, self.m.node_count(), "node count");
         assert_eq!(c.bytes as usize, self.m.bytes_used(), "bytes");
-        assert_eq!(c.meta as usize, self.m.meta_used(), "meta");
+        // (memfs also counts the memory of its own structures, the links of its owner lists and its index entries: a volume has them on the disk)
+        assert_eq!(
+            c.meta as usize,
+            self.m.meta_used() - self.m.structure_meta(),
+            "meta"
+        );
         for id in self.ids.clone() {
             self.compare_node(id);
             let did = self.did(id);

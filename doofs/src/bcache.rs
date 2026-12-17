@@ -131,6 +131,21 @@ impl<D: Disk> CachedDevice<D> {
         self.pending.len()
     }
 
+    /// Drop the least recently used blocks until at most `target` are cached, and say how many went (memory is short, IOL3: every cached block is
+    /// a copy of the disk, so any can go; a block being read is not cached yet, and is not touched).
+    pub fn trim_to(&mut self, target: usize) -> usize {
+        let mut dropped = 0;
+        while self.blocks.len() > target {
+            let Some((_, victim)) = self.lru.pop_first() else {
+                break;
+            };
+            if self.blocks.remove(&victim).is_some() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// Drop every cached block (memory is short: they are all copies of the disk).
     pub fn drop_cache(&mut self) {
         self.blocks.clear();
