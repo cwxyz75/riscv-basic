@@ -29144,6 +29144,20 @@ fn start_memfsd() -> Result<(u64, Fs, u64), Detail> {
 
 /// `start_memfsd`, in the job `job` if one is given (as a session starts it: a job of its own, with limits).
 fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
+    // (the small figures the quota tests of this section pin; memfsd's own are tmpfs's, half of RAM: IOL7)
+    start_memfsd_env(
+        job,
+        &[
+            "TMP_NODES=8192",
+            "TMP_BYTES=8388608",
+            "TMP_FILE=4194304",
+            "TMP_META=2097152",
+        ],
+    )
+}
+
+/// `start_memfsd_in` with `env` in the startup message: none is the server as a boot starts it, with its ceilings from the machine's RAM.
+fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/memfsd")?;
     let image = rt::spawn::ImageRef {
@@ -29155,6 +29169,7 @@ fn start_memfsd_in(job: Option<u64>) -> Result<(u64, Fs, u64), Detail> {
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
     let s = Startup {
         args: vec![b"memfsd".to_vec()],
+        env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
         roles: vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
         ..Startup::default()
     };
@@ -30562,6 +30577,52 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         rt::io::nap(10);
     }
     ensure!(back, "room again after they close");
+    Ok(())
+}
+
+/// IOL7 (OD410): `memfsd`'s ceilings are tmpfs's, half of the machine's RAM (a boot sets no test setting). On the default 256 MiB machine `/tmp` may hold 128 MiB and
+/// 32,768 nodes (it was 8 MiB, 4 MiB a file and 8192 nodes): a 32 MiB file is written and read back, and 20,000 empty files are made and removed.
+fn memfsd_tmp_is_sized_from_the_ram_of_the_machine() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd_env(None, &[])?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut big = tmp
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    const CHUNK: usize = 32 * 1024;
+    let chunks = 32 * 1024 * 1024 / CHUNK;
+    for i in 0..chunks {
+        let data = alloc::vec![(i % 251) as u8 + 1; CHUNK];
+        ensure_eq!(
+            big.write((i * CHUNK) as u64, &data),
+            Ok(CHUNK),
+            "write chunk {i} of 32 MiB"
+        );
+    }
+    ensure_eq!(big.size(), Ok(32 * 1024 * 1024), "the file's size");
+    for i in 0..chunks {
+        let got = big
+            .read((i * CHUNK) as u64, CHUNK)
+            .map_err(|e| msg_e(e, line!()))?;
+        ensure!(
+            got.len() == CHUNK && got.iter().all(|&b| b == (i % 251) as u8 + 1),
+            "chunk {i} reads back"
+        );
+    }
+    big.close();
+    ensure_eq!(tmp.unlink(b"big"), Ok(()), "the 32 MiB file goes");
+    for i in 0..20_000u32 {
+        let name = alloc::format!("n{i}");
+        let f = tmp
+            .open(name.as_bytes(), pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        f.close();
+    }
+    for i in 0..20_000u32 {
+        let name = alloc::format!("n{i}");
+        ensure_eq!(tmp.unlink(name.as_bytes()), Ok(()), "unlink {i}");
+    }
     Ok(())
 }
 
@@ -39212,6 +39273,85 @@ fn fsd_cache_stays_within_its_limit() -> Outcome {
     );
     sys::handle_close(v);
     f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// IOL3 (OD410): the page cache has no cap of its own; the job's limit bounds it. `fsd` runs with no `CACHE_PAGES`; a file of 48 pages is written, and the
+/// job's page limit is set to its usage plus 16; the file is read twice through its VMO, a page at a time, and every read returns the file's bytes (a supply
+/// the job refuses drops the oldest clean pages and is tried once more, where the 4096-page cap never trimmed and the read faulted), and the job never
+/// holds more than its limit.
+fn fsd_cache_is_bounded_by_its_job() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdjob")? else {
+        return Ok(());
+    };
+    const PAGES: usize = 48;
+    const ROOM: u64 = 16;
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(PAGES * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    // (the file's blocks are in the block cache before the limit: a read by the protocol, so that the passes below grow the cache of pages and nothing else)
+    ensure_eq!(f.read_all(), Ok(data.clone()), "the file reads back");
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let base = job_use(fj, R::Pages)?.0;
+    let mut limits = OPEN_LIMITS;
+    limits[2] = base + ROOM;
+    ok(sys::job_set_limits(fj, &limits), "the job's page limit")?;
+    let mut high = 0;
+    for pass in 0..2 {
+        for page in 0..PAGES {
+            let got = vmo_bytes(v, (page * 4096) as u64, 4096)?;
+            ensure_eq!(
+                got,
+                data[page * 4096..(page + 1) * 4096],
+                "pass {pass} page {page}"
+            );
+            high = high.max(job_use(fj, R::Pages)?.0);
+        }
+    }
+    ensure!(
+        high <= base + ROOM,
+        "fsd's job held {high} pages with a limit of {} and a file of {PAGES}",
+        base + ROOM
+    );
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// IOL3 (OD410): the files that have a VMO have no count of their own (it was 1024: the 1025th `GetVmo` was QUOTA). 1100 one-block files are each given a
+/// VMO and read through it, all held at once, and read again.
+fn fsd_maps_more_than_1024_files() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdmany")? else {
+        return Ok(());
+    };
+    const FILES: usize = 1100;
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let bytes = |i: usize| -> Vec<u8> { (0..4096).map(|j| (i * 7 + j) as u8).collect() };
+    let mut held = Vec::new();
+    for i in 0..FILES {
+        let name = alloc::format!("f{i}");
+        let mut f = root
+            .open(name.as_bytes(), pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        f.write_all(0, &bytes(i)).map_err(|e| msg_e(e, line!()))?;
+        let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(vmo_bytes(v, 0, 4096)?, bytes(i), "file {i} through its VMO");
+        held.push((f, v));
+    }
+    for (i, (_, v)) in held.iter().enumerate() {
+        ensure_eq!(vmo_bytes(*v, 0, 4096)?, bytes(i), "file {i} again");
+    }
+    for (f, v) in held {
+        sys::handle_close(v);
+        f.close();
+    }
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -58382,6 +58522,10 @@ pub fn app_main() -> i32 {
             memfsd_takes_more_than_200_connections_from_one_client,
         ),
         (
+            "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
+            memfsd_tmp_is_sized_from_the_ram_of_the_machine,
+        ),
+        (
             "a_server_out_of_memory_refuses_and_lives",
             a_server_out_of_memory_refuses_and_lives,
         ),
@@ -59503,6 +59647,14 @@ pub fn app_main() -> i32 {
         (
             "fsd_cache_stays_within_its_limit",
             fsd_cache_stays_within_its_limit,
+        ),
+        (
+            "fsd_cache_is_bounded_by_its_job",
+            fsd_cache_is_bounded_by_its_job,
+        ),
+        (
+            "fsd_maps_more_than_1024_files",
+            fsd_maps_more_than_1024_files,
         ),
         (
             "killing_fsd_fails_the_mapped_reader_with_a_pager_fault",

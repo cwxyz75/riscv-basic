@@ -55,9 +55,17 @@ struct Kernel {
     race_after_read: Option<(NodeId, u64, usize, u8)>,
     /// A store that lands just before the next decommit of that page (after the writeback, before the invalidation).
     race_before_decommit: Option<(NodeId, u64, usize, u8)>,
+    /// The files a page of which went dirty by a store since the pager last heard: the kernel's WRITEBACK notices (IOL3: the server notes the file when it
+    /// reads them off its channel, `Cache::note_dirty`).
+    notices: BTreeSet<NodeId>,
     /// The race that happened, for the model.
     fired: Option<(NodeId, u64, usize, u8)>,
     begins: u64,
+    /// IOL3: the calls the visit counts are taken from.
+    decommits: u64,
+    dirty_queries: u64,
+    /// The next supplies the job refuses, each with this status (nothing moves).
+    refuse_supplies: Vec<i32>,
     /// A child of the VMO exists (a private mapping): the kernel refuses to shrink it.
     has_child: bool,
     /// A child has existed at some time (the VMO may be longer than the file until a change finds it free to shrink).
@@ -99,6 +107,7 @@ impl Kernel {
             .get_mut(&page)
             .expect("a store to a page that is there")[off] = byte;
         v.state.insert(page, St::Dirty);
+        self.notices.insert(node);
     }
     fn state(&self, node: NodeId, page: u64) -> Option<St> {
         self.vmos[&node].state.get(&page).copied()
@@ -138,6 +147,9 @@ impl Pages for Kernel {
         Ok(())
     }
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError> {
+        if !self.refuse_supplies.is_empty() {
+            return Err(PagerError(self.refuse_supplies.remove(0)));
+        }
         assert!(!data.is_empty() && (data.len() as u64).is_multiple_of(PAGE));
         let v = self.vmos.get_mut(&node).unwrap();
         for (page, data) in (page..).zip(data.chunks(PAGE as usize)) {
@@ -159,6 +171,7 @@ impl Pages for Kernel {
         self.failed.push((node, page, status));
     }
     fn decommit(&mut self, node: NodeId, page: u64, count: u64) -> Result<(), PagerError> {
+        self.decommits += 1;
         if self.refuse_decommit {
             return Err(PagerError(-1));
         }
@@ -192,6 +205,7 @@ impl Pages for Kernel {
         page: u64,
         count: u64,
     ) -> Result<Vec<(u64, u64)>, PagerError> {
+        self.dirty_queries += 1;
         assert!(page + count <= self.vmos[&node].pages, "inside the VMO");
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for p in page..page + count {
@@ -259,6 +273,18 @@ impl Pages for Kernel {
     }
 }
 
+/// The server's commit: it has read the kernel's notices off the pager's channel (`note_dirty` for each), then `writeback_all`.
+fn hear_and_writeback_all(
+    c: &mut Cache,
+    k: &mut Kernel,
+    f: &mut Fs<MemDevice>,
+) -> Result<u64, OpError> {
+    for n in std::mem::take(&mut k.notices) {
+        c.note_dirty(n);
+    }
+    c.writeback_all(k, f)
+}
+
 /// A reader of `page`: touches, lets the cache serve what was asked, touches again.
 fn read_page(
     c: &mut Cache,
@@ -314,8 +340,8 @@ fn all(f: &mut Fs<MemDevice>, id: NodeId) -> Vec<u8> {
 fn a_page_is_supplied_once_per_request_with_the_files_bytes() {
     let (mut f, id, data) = setup(10_000);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 10_000, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 10_000).unwrap();
     assert_eq!(c.pages(id), Some(3), "the length rounded up");
     for page in 0..3 {
         assert_eq!(
@@ -342,8 +368,8 @@ fn a_page_is_supplied_once_per_request_with_the_files_bytes() {
 fn many_readers_of_a_page_make_one_request() {
     let (mut f, id, _) = setup(4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(8, 4);
-    c.open(&mut k, id, 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(8));
+    c.open(&mut k, id, 4096).unwrap();
     for _ in 0..5 {
         assert_eq!(k.touch(id, 0), None);
     }
@@ -359,8 +385,8 @@ fn an_empty_file_has_no_page_until_it_has_bytes() {
     let mut f = fs(100);
     let id = f.create_file(ROOT, b"e").unwrap();
     let mut k = Kernel::default();
-    let mut c = Cache::new(8, 4);
-    c.open(&mut k, id, 0, QUOTA).unwrap();
+    let mut c = Cache::new(Some(8));
+    c.open(&mut k, id, 0).unwrap();
     assert_eq!(k.vmos[&id].pages, 1, "a VMO has a page at least");
     assert_eq!(c.pages(id), Some(0));
     // a touch of page 0 of an empty file is a fault (a PAGER fault in the toucher), not a page of zeros
@@ -379,8 +405,8 @@ fn an_empty_file_has_no_page_until_it_has_bytes() {
 fn a_read_after_a_write_sees_the_new_bytes_through_the_mapping() {
     let (mut f, id, mut data) = setup(12_000);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 12_000, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 12_000).unwrap();
     for page in 0..3 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -432,8 +458,8 @@ fn a_read_after_a_write_sees_the_new_bytes_through_the_mapping() {
 fn a_write_drops_exactly_the_pages_it_touches() {
     let (mut f, id, _) = setup(5 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 5 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 5 * 4096).unwrap();
     for page in 0..5 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -455,8 +481,8 @@ fn a_write_drops_exactly_the_pages_it_touches() {
 fn a_shrink_inside_a_page_drops_its_tail_and_a_growth_reads_zeros() {
     let (mut f, id, mut data) = setup(10_000);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 10_000, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 10_000).unwrap();
     for page in 0..3 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -499,8 +525,8 @@ fn a_shrink_inside_a_page_drops_its_tail_and_a_growth_reads_zeros() {
 fn the_vmo_follows_the_files_size_whatever_the_file_does() {
     let (mut f, id, _) = setup(10_000);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 10_000, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 10_000).unwrap();
     assert_eq!(k.vmos[&id].pages, 3);
     for (len, pages, vmo) in [
         (100u64, 1u64, 1u64),
@@ -517,7 +543,7 @@ fn the_vmo_follows_the_files_size_whatever_the_file_does() {
     // a file longer than any before has a VMO as long as it needs: there is no capacity
     let big = f.create_file(ROOT, b"big").unwrap();
     f.set_size(big, 1000 * PAGE).unwrap();
-    assert_eq!(c.open(&mut k, big, 1000 * PAGE, QUOTA), Ok(()));
+    assert_eq!(c.open(&mut k, big, 1000 * PAGE), Ok(()));
     assert_eq!(k.vmos[&big].pages, 1000);
 }
 
@@ -525,8 +551,8 @@ fn the_vmo_follows_the_files_size_whatever_the_file_does() {
 fn a_truncate_under_a_child_keeps_the_vmo_and_a_later_change_shrinks_it() {
     let (mut f, id, mut data) = setup(5 * 4096 + 100);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, data.len() as u64).unwrap();
     for page in 0..6 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -578,8 +604,8 @@ fn a_write_the_file_system_refuses_changes_nothing() {
     let id = f.create_file(ROOT, b"f").unwrap();
     f.write(id, 0, &[1; 100]).unwrap();
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 100, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 100).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     // far more than the disk holds
     let r = c.write(&mut k, &mut f, id, 0, &vec![2u8; 1 << 20]);
@@ -597,8 +623,8 @@ fn a_write_the_file_system_refuses_changes_nothing() {
 fn only_the_oldest_pages_are_dropped_to_stay_within_the_cap() {
     let (mut f, id, data) = setup(40 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(5, 10);
-    c.open(&mut k, id, 40 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(5));
+    c.open(&mut k, id, 40 * 4096).unwrap();
     for page in 0..40 {
         assert_eq!(
             read_page(&mut c, &mut k, &mut f, id, page),
@@ -626,8 +652,8 @@ fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
     // T322: `memd` asks a pager to trim; the pager drops down to a target, never below what the kernel keeps
     let (mut f, id, data) = setup(20 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 20 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 20 * 4096).unwrap();
     for page in 0..20 {
         assert_eq!(
             read_page(&mut c, &mut k, &mut f, id, page),
@@ -650,7 +676,7 @@ fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
     assert_eq!(c.resident(), 1);
     assert_eq!(k.state(id, 15), Some(St::Dirty));
     // the cap itself is untouched, and what was dropped is asked for again
-    assert_eq!(c.cap(), 100);
+    assert_eq!(c.cap(), Some(100));
     assert_eq!(
         read_page(&mut c, &mut k, &mut f, id, 3),
         Some(expect(&data, 3))
@@ -661,13 +687,13 @@ fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
 fn the_cap_is_shared_by_every_file() {
     let mut f = fs(2000);
     let mut k = Kernel::default();
-    let mut c = Cache::new(6, 10);
+    let mut c = Cache::new(Some(6));
     let mut files = Vec::new();
     for (i, name) in [&b"a"[..], b"b", b"c"].iter().enumerate() {
         let id = f.create_file(ROOT, name).unwrap();
         let d = pattern(5 * 4096, i as u8);
         f.write(id, 0, &d).unwrap();
-        c.open(&mut k, id, d.len() as u64, QUOTA).unwrap();
+        c.open(&mut k, id, d.len() as u64).unwrap();
         files.push((id, d));
     }
     for round in 0..3 {
@@ -689,8 +715,8 @@ fn the_cap_is_shared_by_every_file() {
 fn a_page_the_kernel_dropped_is_asked_for_again_and_supplied_again() {
     let (mut f, id, data) = setup(8192);
     let mut k = Kernel::default();
-    let mut c = Cache::new(10, 10);
-    c.open(&mut k, id, 8192, QUOTA).unwrap();
+    let mut c = Cache::new(Some(10));
+    c.open(&mut k, id, 8192).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     k.drop_page(id, 0); // under pressure the kernel drops it (OD236)
     assert_eq!(
@@ -711,33 +737,27 @@ fn a_page_the_kernel_dropped_is_asked_for_again_and_supplied_again() {
 }
 
 #[test]
-fn the_files_with_a_vmo_are_limited() {
+fn the_files_with_a_vmo_have_no_count_of_their_own() {
     let mut f = fs(200);
     let mut k = Kernel::default();
-    let mut c = Cache::new(8, 2);
-    let ids: Vec<_> = (0..3u8)
-        .map(|i| f.create_file(ROOT, &[b'a' + i]).unwrap())
+    let mut c = Cache::new(Some(8));
+    let ids: Vec<_> = (0..40u32)
+        .map(|i| f.create_file(ROOT, format!("f{i}").as_bytes()).unwrap())
         .collect();
-    assert_eq!(c.open(&mut k, ids[0], 0, QUOTA), Ok(()));
-    assert_eq!(c.open(&mut k, ids[1], 0, QUOTA), Ok(()));
-    assert_eq!(
-        c.open(&mut k, ids[0], 0, QUOTA),
-        Ok(()),
-        "again is not a new one"
-    );
-    assert_eq!(c.open(&mut k, ids[2], 0, QUOTA), Err(PagerError(QUOTA)));
-    assert!(
-        !c.has(ids[2]) && !k.vmos.contains_key(&ids[2]),
-        "and nothing was made"
-    );
+    for &id in &ids {
+        assert_eq!(c.open(&mut k, id, 0), Ok(()));
+    }
+    assert_eq!(c.files(), 40, "every one has its VMO");
+    assert_eq!(c.open(&mut k, ids[0], 0), Ok(()), "again is not a new one");
+    assert_eq!(c.files(), 40);
 }
 
 #[test]
 fn a_request_past_the_vmo_or_a_file_that_cannot_be_read_fails_its_waiters() {
     let (mut f, id, _) = setup(4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(8, 2);
-    c.open(&mut k, id, 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(8));
+    c.open(&mut k, id, 4096).unwrap();
     c.serve(&mut k, &mut f, id, 5);
     assert_eq!(k.failed, vec![(id, 5, OUT_OF_RANGE)]);
     // a source that fails
@@ -758,8 +778,8 @@ fn a_request_past_the_vmo_or_a_file_that_cannot_be_read_fails_its_waiters() {
 fn a_file_read_in_order_is_supplied_ahead_in_runs() {
     let (mut f, id, data) = setup(100 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(256, 10).with_read_ahead(16);
-    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    let mut c = Cache::new(Some(256)).with_read_ahead(16);
+    c.open(&mut k, id, data.len() as u64).unwrap();
     c.serve(&mut k, &mut f, id, 0);
     assert_eq!(c.held(id), vec![0], "the first page is not yet a sequence");
     c.serve(&mut k, &mut f, id, 1);
@@ -789,8 +809,8 @@ fn a_file_read_in_order_is_supplied_ahead_in_runs() {
 fn a_failure_ahead_of_what_was_asked_fails_nothing_that_was_asked() {
     let (mut f, id, data) = setup(40 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(256, 2).with_read_ahead(16);
-    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    let mut c = Cache::new(Some(256)).with_read_ahead(16);
+    c.open(&mut k, id, data.len() as u64).unwrap();
     /// Reads of more than one page fail.
     struct OnePage<'a>(&'a mut Fs<MemDevice>);
     impl Source for OnePage<'_> {
@@ -811,8 +831,8 @@ fn a_failure_ahead_of_what_was_asked_fails_nothing_that_was_asked() {
 fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
     let (mut f, id, _) = setup(4 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(8, 2);
-    c.open(&mut k, id, 4 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(8));
+    c.open(&mut k, id, 4 * 4096).unwrap();
     struct NotYet;
     impl Source for NotYet {
         fn read(&mut self, _: NodeId, _: u64, _: usize) -> Result<Vec<u8>, i32> {
@@ -831,8 +851,8 @@ fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
 fn a_store_through_a_mapping_reaches_the_file_on_writeback_and_not_before() {
     let (mut f, id, mut data) = setup(10_000);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 10_000, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 10_000).unwrap();
     for page in 0..3 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -869,8 +889,8 @@ fn a_store_through_a_mapping_reaches_the_file_on_writeback_and_not_before() {
 fn a_store_during_a_writeback_is_written_again() {
     let (mut f, id, mut data) = setup(3 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 3 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 3 * 4096).unwrap();
     for page in 0..3 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -901,8 +921,8 @@ fn a_store_during_a_writeback_is_written_again() {
 fn a_dirty_page_is_never_evicted_and_a_writeback_makes_it_evictable() {
     let (mut f, id, data) = setup(10 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(3, 10);
-    c.open(&mut k, id, 10 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(3));
+    c.open(&mut k, id, 10 * 4096).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     k.store(id, 0, 1, 0x99);
     for page in 1..10 {
@@ -935,8 +955,8 @@ fn a_dirty_page_is_never_evicted_and_a_writeback_makes_it_evictable() {
 fn a_protocol_write_keeps_what_a_mapping_stored_elsewhere_in_the_page() {
     let (mut f, id, mut data) = setup(2 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 2 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 2 * 4096).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     k.store(id, 0, 100, 0x77);
     data[100] = 0x77;
@@ -962,8 +982,8 @@ fn a_protocol_write_keeps_what_a_mapping_stored_elsewhere_in_the_page() {
 fn a_store_that_lands_between_the_writeback_and_the_invalidation_is_kept_with_the_write() {
     let (mut f, id, mut data) = setup(2 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 2 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 2 * 4096).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     // the store is outside the written range: it survives, and the write is in the page too
     k.race_before_decommit = Some((id, 0, 3000, 0x31));
@@ -995,8 +1015,8 @@ fn a_store_that_lands_between_the_writeback_and_the_invalidation_is_kept_with_th
 fn a_shrink_discards_the_stores_past_the_new_end_and_a_growth_reads_zeros_there() {
     let (mut f, id, mut data) = setup(3 * 4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 3 * 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 3 * 4096).unwrap();
     for page in 0..3 {
         read_page(&mut c, &mut k, &mut f, id, page).unwrap();
     }
@@ -1030,8 +1050,8 @@ fn a_shrink_discards_the_stores_past_the_new_end_and_a_growth_reads_zeros_there(
 fn a_store_past_the_end_of_the_file_does_not_show_after_the_file_grows() {
     let (mut f, id, mut data) = setup(100);
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 100, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 100).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     k.store(id, 0, 2000, 0x66); // past the end of the file, in its last page
     assert_eq!(c.set_size(&mut k, &mut f, id, 3000), Ok(()));
@@ -1051,8 +1071,8 @@ fn a_page_the_file_system_will_not_take_stays_dirty_and_the_rest_are_written() {
     let id = f.create_file(ROOT, b"f").unwrap();
     f.set_size(id, 150 * PAGE).unwrap();
     let mut k = Kernel::default();
-    let mut c = Cache::new(100, 10);
-    c.open(&mut k, id, 150 * PAGE, QUOTA).unwrap();
+    let mut c = Cache::new(Some(100));
+    c.open(&mut k, id, 150 * PAGE).unwrap();
     for page in 0..150 {
         read_page(&mut c, &mut k, &mut f, id, page)
             .unwrap_or_else(|| panic!("page {page}: {:?}", k.failed));
@@ -1192,7 +1212,7 @@ fn check(
     }
     assert_eq!(c.resident(), resident, "{ctx}: the count is the table's");
     assert!(
-        c.resident() <= c.cap() + dirty,
+        c.resident() <= c.cap().unwrap() + dirty,
         "{ctx}: over the cap by more than the dirty pages"
     );
     assert_eq!(
@@ -1208,7 +1228,7 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
         let mut f = fs(4000);
         let mut k = Kernel::default();
         let cap = 3 + rng.below(8) as usize;
-        let mut c = Cache::new(cap, 8);
+        let mut c = Cache::new(Some(cap));
         let mut view: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
         let mut nodes = Vec::new();
         for i in 0..3u8 {
@@ -1339,7 +1359,7 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
                     }
                 }
                 11 => {
-                    let r = c.writeback_all(&mut k, &mut f);
+                    let r = hear_and_writeback_all(&mut c, &mut k, &mut f);
                     assert!(r.is_ok(), "{ctx}: {r:?}");
                     // (no race here: after it, every page is clean or was never dirty)
                     for (&n, v) in &view {
@@ -1355,7 +1375,7 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
                     k.ever_child |= k.has_child;
                 }
                 12 if !c.has(node) => {
-                    c.open(&mut k, node, len, QUOTA).unwrap();
+                    c.open(&mut k, node, len).unwrap();
                     c.set_writable(node);
                 }
                 _ => {}
@@ -1363,7 +1383,7 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
             check(&c, &k, &mut f, &view, &ctx);
         }
         // at the end a writeback makes the file the view, and the file system is whole
-        c.writeback_all(&mut k, &mut f).unwrap();
+        hear_and_writeback_all(&mut c, &mut k, &mut f).unwrap();
         for (&node, r) in &view {
             assert_eq!(&all(&mut f, node), r, "seed {seed}");
         }
@@ -1379,8 +1399,8 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
 fn a_failed_invalidation_is_reported_and_leaves_the_page_listed() {
     let (mut f, id, _) = setup(4096);
     let mut k = Kernel::default();
-    let mut c = Cache::new(8, 2);
-    c.open(&mut k, id, 4096, QUOTA).unwrap();
+    let mut c = Cache::new(Some(8));
+    c.open(&mut k, id, 4096).unwrap();
     read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     k.refuse_decommit = true;
     let r = c.write(&mut k, &mut f, id, 0, b"x");
@@ -1399,8 +1419,8 @@ fn a_failed_invalidation_is_reported_and_leaves_the_page_listed() {
 #[test]
 fn closing_a_file_drops_its_pages_and_frees_its_place() {
     let (mut fs, id, _) = setup(3 * PAGE as usize);
-    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 1));
-    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    let (mut k, mut c) = (Kernel::default(), Cache::new(Some(64)));
+    c.open(&mut k, id, 3 * PAGE).unwrap();
     for page in 0..3 {
         assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
     }
@@ -1414,11 +1434,7 @@ fn closing_a_file_drops_its_pages_and_frees_its_place() {
         k.vmos[&id].data.is_empty(),
         "somebody who kept a handle keeps nothing"
     );
-    assert_eq!(
-        c.open(&mut k, id, 3 * PAGE, QUOTA),
-        Ok(()),
-        "the place is free"
-    );
+    assert_eq!(c.open(&mut k, id, 3 * PAGE), Ok(()), "the place is free");
     c.close(&mut k, id);
     c.close(&mut k, id);
 }
@@ -1428,8 +1444,8 @@ fn closing_a_file_drops_its_pages_and_frees_its_place() {
 fn closing_a_file_with_a_child_keeps_it() {
     for pages in [1, 3] {
         let (mut fs, id, _) = setup((pages * PAGE) as usize);
-        let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
-        c.open(&mut k, id, pages * PAGE, QUOTA).unwrap();
+        let (mut k, mut c) = (Kernel::default(), Cache::new(Some(64)));
+        c.open(&mut k, id, pages * PAGE).unwrap();
         for page in 0..pages {
             assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
         }
@@ -1448,8 +1464,8 @@ fn closing_a_file_with_a_child_keeps_it() {
 #[test]
 fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
     let (mut fs, id, _) = setup(3 * PAGE as usize);
-    let (mut k, mut c) = (Kernel::default(), Cache::new(64, 4));
-    c.open(&mut k, id, 3 * PAGE, QUOTA).unwrap();
+    let (mut k, mut c) = (Kernel::default(), Cache::new(Some(64)));
+    c.open(&mut k, id, 3 * PAGE).unwrap();
     c.set_writable(id);
     assert_eq!(c.serve(&mut k, &mut fs, id, 0), Served::Done);
     for page in [0, 1] {
@@ -1462,6 +1478,268 @@ fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
         c.discard(&mut k, id);
         assert!(c.close(&mut k, id));
         assert!(k.vmos[&id].data.is_empty());
-        assert_eq!(c.open(&mut k, id, 3 * PAGE, QUOTA), Ok(()));
+        assert_eq!(c.open(&mut k, id, 3 * PAGE), Ok(()));
     }
+}
+
+// ------------------------------------------------------------------------------------------------ IOL3: no cap, a refused supply, the files that may be dirty
+
+/// Serve `pages` pages of `node` from page 0, in runs of one supply.
+fn fill(c: &mut Cache, k: &mut Kernel, f: &mut Fs<MemDevice>, node: NodeId, pages: u64) {
+    let mut at = 0;
+    while at < pages {
+        let n = (pages - at).min(32);
+        assert_eq!(c.serve_run(k, f, node, at, n), Served::Done);
+        at += n;
+    }
+}
+
+/// A file of `pages` pages (a hole: the cache reads zeros).
+fn sparse(f: &mut Fs<MemDevice>, name: &str, pages: u64) -> NodeId {
+    let id = f.create_file(ROOT, name.as_bytes()).unwrap();
+    f.set_size(id, pages * PAGE).unwrap();
+    id
+}
+
+const NO_MEMORY: i32 = -5;
+
+#[test]
+fn with_no_cap_nothing_is_dropped_by_the_cache_itself() {
+    let mut f = fs(400);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(None);
+    let id = sparse(&mut f, "a", 300);
+    c.open(&mut k, id, 300 * PAGE).unwrap();
+    fill(&mut c, &mut k, &mut f, id, 300);
+    assert_eq!((c.resident(), c.cap(), c.over_cap()), (300, None, false));
+    assert_eq!(c.stats().evictions, 0);
+    assert_eq!(k.decommits, 0);
+}
+
+#[test]
+fn a_refused_supply_drops_the_oldest_clean_page_and_is_served() {
+    for status in [QUOTA, NO_MEMORY] {
+        let mut f = fs(400);
+        let mut k = Kernel::default();
+        let mut c = Cache::new(None);
+        let (a, b) = (sparse(&mut f, "a", 8), sparse(&mut f, "b", 8));
+        c.open(&mut k, a, 8 * PAGE).unwrap();
+        c.open(&mut k, b, 8 * PAGE).unwrap();
+        fill(&mut c, &mut k, &mut f, a, 8);
+        fill(&mut c, &mut k, &mut f, b, 2);
+        assert_eq!(c.resident(), 10);
+        // the job refuses the next supply once
+        k.refuse_supplies = vec![status];
+        assert_eq!(c.serve(&mut k, &mut f, b, 5), Served::Done);
+        assert!(
+            k.failed.is_empty(),
+            "the request was served, not failed ({status})"
+        );
+        assert!(k.vmos[&b].data.contains_key(&5), "the page is there");
+        assert!(
+            !k.vmos[&a].data.contains_key(&0),
+            "the oldest clean page went"
+        );
+        assert_eq!(c.held(a), (1..8).collect::<Vec<_>>());
+        assert_eq!(c.resident(), 10, "one out, one in");
+        // a refusal that comes again is a failure: one retry, no loop
+        k.refuse_supplies = vec![status, status];
+        assert_eq!(c.serve(&mut k, &mut f, b, 6), Served::Done);
+        assert_eq!(
+            k.failed,
+            vec![(b, 6, status)],
+            "the second refusal fails the page"
+        );
+        assert!(
+            k.refuse_supplies.is_empty(),
+            "two supplies were made, no more"
+        );
+    }
+}
+
+#[test]
+fn a_refused_supply_with_dirty_pages_only_fails_the_request_and_drops_no_dirty_page() {
+    let mut f = fs(400);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(None);
+    let (a, b) = (sparse(&mut f, "a", 8), sparse(&mut f, "b", 8));
+    c.open(&mut k, a, 8 * PAGE).unwrap();
+    c.open(&mut k, b, 8 * PAGE).unwrap();
+    fill(&mut c, &mut k, &mut f, a, 8);
+    c.set_writable(a);
+    for p in 0..8 {
+        k.store(a, p, 0, 1);
+    }
+    k.refuse_supplies = vec![QUOTA];
+    assert_eq!(c.serve(&mut k, &mut f, b, 0), Served::Done);
+    assert_eq!(k.failed, vec![(b, 0, QUOTA)], "the request fails");
+    assert_eq!(c.resident(), 8);
+    assert_eq!(k.dirty_pages(a).len(), 8, "no dirty page was dropped");
+    // the commit interval cleans them, and the next request is served by the retry
+    hear_and_writeback_all(&mut c, &mut k, &mut f).unwrap();
+    k.failed.clear();
+    k.refuse_supplies = vec![QUOTA];
+    assert_eq!(c.serve(&mut k, &mut f, b, 0), Served::Done);
+    assert!(k.failed.is_empty() && k.vmos[&b].data.contains_key(&0));
+}
+
+/// The visit count at two sizes: a refused supply makes at most `n + RETRY_TRIM` decommits however many dirty pages the cache holds, and the clean
+/// page of a read-only file is the one dropped, so the request is served.
+#[test]
+fn a_refused_supply_tries_a_bounded_number_of_pages_at_any_size() {
+    let mut counts = Vec::new();
+    for dirty in [1_000u64, 10_000] {
+        let mut f = fs(dirty * 2 + 400);
+        let mut k = Kernel::default();
+        let mut c = Cache::new(None);
+        let (w, ro, other) = (
+            sparse(&mut f, "w", dirty),
+            sparse(&mut f, "ro", 4),
+            sparse(&mut f, "other", 4),
+        );
+        for (id, pages) in [(w, dirty), (ro, 4), (other, 4)] {
+            c.open(&mut k, id, pages * PAGE).unwrap();
+        }
+        c.set_writable(other); // (its clean pages are on the list with the dirty ones)
+        fill(&mut c, &mut k, &mut f, w, dirty);
+        c.set_writable(w);
+        for p in 0..dirty {
+            k.store(w, p, 0, 1);
+        }
+        // the read-only file's page is the newest of them all
+        fill(&mut c, &mut k, &mut f, ro, 1);
+        k.refuse_supplies = vec![QUOTA];
+        let before = k.decommits;
+        assert_eq!(c.serve(&mut k, &mut f, other, 0), Served::Done);
+        let made = k.decommits - before;
+        assert!(k.failed.is_empty(), "served at {dirty} dirty pages");
+        assert!(
+            !k.vmos[&ro].data.contains_key(&0),
+            "the read-only file's page went"
+        );
+        assert!(
+            // (n + RETRY_TRIM tries of the trim, and the decommits that give back pages a refused supply moved before it was refused)
+            made <= 1 + doofs::cache::RETRY_TRIM as u64 + 2,
+            "{made} decommits at {dirty}"
+        );
+        // with the read-only page gone, only dirty pages are left: the request fails at once, after at most n + 64 tries
+        k.refuse_supplies = vec![QUOTA];
+        let before = k.decommits;
+        assert_eq!(c.serve(&mut k, &mut f, other, 1), Served::Done);
+        let made = k.decommits - before;
+        assert_eq!(k.failed.len(), 1, "the page fails at {dirty} dirty pages");
+        assert!(
+            // (n + RETRY_TRIM tries of the trim, and the decommits that give back pages a refused supply moved before it was refused)
+            made <= 1 + doofs::cache::RETRY_TRIM as u64 + 2,
+            "{made} decommits at {dirty}"
+        );
+        counts.push(made);
+    }
+    assert_eq!(
+        counts[0], counts[1],
+        "the same work at both sizes: {counts:?}"
+    );
+}
+
+#[test]
+fn a_file_given_out_with_write_moves_its_pages_to_the_list_that_may_be_dirty() {
+    let mut f = fs(100);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(None);
+    let (a, b) = (sparse(&mut f, "a", 4), sparse(&mut f, "b", 4));
+    c.open(&mut k, a, 4 * PAGE).unwrap();
+    c.open(&mut k, b, 4 * PAGE).unwrap();
+    fill(&mut c, &mut k, &mut f, a, 4);
+    fill(&mut c, &mut k, &mut f, b, 4);
+    c.set_writable(a); // (its handle may store from now on)
+    c.set_writable(a); // (and again: once)
+    k.store(a, 0, 0, 1);
+    // memd's trim: the read-only file's pages first, whatever their age, then the rest; the dirty page stays
+    assert_eq!(c.trim_to(&mut k, 2), 6, "two are left");
+    assert_eq!(c.held(b), Vec::<u64>::new());
+    // (the dirty page 0 is tried first, is kept, and goes to the newest end; the clean 1 and 2 go)
+    assert_eq!(c.held(a), vec![0, 3]);
+    assert_eq!(k.dirty_pages(a), vec![0]);
+}
+
+#[test]
+fn writeback_all_looks_only_at_the_files_that_may_be_dirty() {
+    let mut counts = Vec::new();
+    for files in [110u32, 1_100] {
+        let mut f = fs(200);
+        let mut k = Kernel::default();
+        let mut c = Cache::new(None);
+        let real = f.create_file(ROOT, b"real").unwrap();
+        f.write(real, 0, &pattern(2 * PAGE as usize, 1)).unwrap();
+        c.open(&mut k, real, 2 * PAGE).unwrap();
+        c.set_writable(real);
+        // many more files whose VMOs may be written and have never been
+        for i in 0..files as u64 {
+            let node = 100_000 + i;
+            c.open(&mut k, node, PAGE).unwrap();
+            c.set_writable(node);
+        }
+        // nothing is noted: nothing is looked at
+        let before = k.dirty_queries;
+        c.writeback_all(&mut k, &mut f).unwrap();
+        assert_eq!(k.dirty_queries - before, 0, "no file may be dirty");
+        // a notice for one
+        fill(&mut c, &mut k, &mut f, real, 2);
+        k.store(real, 1, 3, 0xaa);
+        let before = k.dirty_queries;
+        assert_eq!(hear_and_writeback_all(&mut c, &mut k, &mut f), Ok(1));
+        let one = k.dirty_queries - before;
+        assert_eq!(one, 1, "one look at {files} files");
+        assert_eq!(all(&mut f, real)[PAGE as usize + 3], 0xaa);
+        // (it found dirty pages, so it stays; the next look finds none and takes it out)
+        let before = k.dirty_queries;
+        c.writeback_all(&mut k, &mut f).unwrap();
+        assert_eq!(k.dirty_queries - before, 1);
+        let before = k.dirty_queries;
+        c.writeback_all(&mut k, &mut f).unwrap();
+        assert_eq!(
+            k.dirty_queries - before,
+            0,
+            "it left the set once it was clean"
+        );
+        // a lost notice: the sweep looks at every file once
+        k.store(real, 0, 0, 0xbb);
+        k.notices.clear(); // (lost)
+        c.sweep_all();
+        let before = k.dirty_queries;
+        assert_eq!(c.writeback_all(&mut k, &mut f), Ok(1), "the sweep found it");
+        assert_eq!(
+            k.dirty_queries - before,
+            files as u64 + 1,
+            "every writable file, once"
+        );
+        // and not again
+        k.store(real, 0, 0, 0xcc);
+        c.note_dirty(real);
+        let before = k.dirty_queries;
+        c.writeback_all(&mut k, &mut f).unwrap();
+        assert_eq!(k.dirty_queries - before, 1, "back to the one");
+        counts.push(one);
+    }
+    assert_eq!(counts[0], counts[1]);
+}
+
+#[test]
+fn a_refused_read_ahead_run_is_served_without_its_ahead_and_drops_nothing() {
+    let mut f = fs(400);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(None).with_read_ahead(16);
+    let id = sparse(&mut f, "a", 40);
+    c.open(&mut k, id, 40 * PAGE).unwrap();
+    assert_eq!(c.serve(&mut k, &mut f, id, 0), Served::Done);
+    // page 1 goes on from page 0: a run of 17 pages; the job refuses it, and the page asked for alone is supplied
+    k.refuse_supplies = vec![QUOTA];
+    assert_eq!(c.serve(&mut k, &mut f, id, 1), Served::Done);
+    assert!(k.failed.is_empty(), "served");
+    assert_eq!(c.held(id), vec![0, 1], "the page asked for, and none ahead");
+    assert_eq!(
+        c.stats().evictions,
+        0,
+        "nothing was dropped for a read ahead"
+    );
 }

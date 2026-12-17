@@ -329,19 +329,16 @@ fn an_owner_with_no_limit_of_its_own_can_fill_its_parents_room_shared_with_the_p
 }
 
 #[test]
-fn the_table_of_owners_is_bounded_and_a_gone_owner_has_no_room() {
-    let mut fs = small();
-    let mut made = 0;
-    loop {
-        match fs.owner_open(ROOT_OWNER, 0) {
-            Ok(_) => made += 1,
-            Err(e) => {
-                assert_eq!(e, Error::Quota);
-                break;
-            }
-        }
+fn the_table_of_owners_has_no_count_of_its_own_and_a_gone_owner_has_no_room() {
+    // (IOL7: more owners than the node limit, and than the old table's `max_nodes + 1024`)
+    let mut fs = Fs::new(Limits {
+        max_nodes: 100,
+        ..Limits::default()
+    });
+    for _ in 0..2000 {
+        fs.owner_open(ROOT_OWNER, 0).expect("an owner is made");
     }
-    assert_eq!(made, fs.owner_cap() - 1, "the root is one of them");
+    assert_eq!(fs.owner_count(), 2001, "the root is one of them");
     // an actor that is gone owns what it makes and has no room to write it
     fs.set_actor(u32::MAX - 7);
     let f = fs.create_file(ROOT, b"f").unwrap();

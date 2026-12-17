@@ -6,3 +6,11 @@ description = "OS track: the pure tree of the memory filesystem (S4c): nodes, na
 
 [dependencies]
 proto = { path = "../proto" }
+
+[features]
+# `Fs::steps()` and `Fs::query_by_scan` (the independent reading of a query), for the tests of the step bounds and the model (the tests turn it on
+# through the dev-dependency below)
+model = []
+
+[dev-dependencies]
+memfs = { path = ".", features = ["model"] }
