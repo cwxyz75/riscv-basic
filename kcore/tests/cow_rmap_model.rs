@@ -646,10 +646,17 @@ thread_local! {
     static BUDGET: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
     /// The steps that answered `NotYet` on this thread.
     static NOT_YET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The walks of this test thread go by the scan of the family's slots from their first step (VID4: what a walk does after two restarts from the VMO).
+    static SCANNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `w` with the budget this test thread asked for.
 fn budgeted(w: MapperWalk) -> MapperWalk {
+    let w = if SCANNING.with(|s| s.get()) {
+        w.scanning()
+    } else {
+        w
+    };
     match BUDGET.with(|b| b.get()) {
         (0, _) => w,
         (n, false) => w.with_budget(n),
@@ -664,6 +671,12 @@ fn step(walk: &mut MapperWalk, vmos: &Vmos) -> WalkStep {
     let r = walk.next(vmos);
     let asked = BUDGET.with(|b| b.get()).0;
     let limit = if asked == 0 { WALK_BUDGET } else { asked } + STEP_SLACK;
+    // (the scan of the slots adds the one node's climb it is in, up to the family's nodes, in one hold: B2 of the VID4 re-review)
+    let limit = if SCANNING.with(|s| s.get()) {
+        limit + vmos.count() as u64 + 1
+    } else {
+        limit
+    };
     let did = walk.work() - before;
     assert!(
         did <= limit,
@@ -2365,6 +2378,18 @@ fn every_walk_with_a_budget_of_one_visits_every_owner_and_leaves_nothing_stale()
 #[test]
 fn every_walk_with_a_budget_of_two_visits_every_owner_and_leaves_nothing_stale() {
     if let Err(e) = run_tiny(2, false) {
+        panic!("{e}");
+    }
+}
+
+/// VID4 (OD418 (3)): every walk of the model, by the scan of the family's slots (what a walk does once it restarted from the VMO twice), with a budget of 1 and of 2,
+/// visits every owner and leaves nothing stale.
+#[test]
+fn every_walk_by_the_scan_of_the_slots_visits_every_owner_and_leaves_nothing_stale() {
+    SCANNING.with(|s| s.set(true));
+    let r = run_tiny(1, false).and_then(|()| run_tiny(2, false));
+    SCANNING.with(|s| s.set(false));
+    if let Err(e) = r {
         panic!("{e}");
     }
 }

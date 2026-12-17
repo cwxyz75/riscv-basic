@@ -607,6 +607,21 @@ impl ReadAt {
     }
 }
 
+/// The units of work the climbs of `chain_all` and the takeover scans of `Resume::one_hold` have done (a link climbed, a child looked at): what a call's all-or-nothing step costs
+/// the family's lock (`write_plan`, `commit_plan`, the merge's lookup); a resumed walk's debug oracle counts too. Not the climbs of a walk that held after two restarts, nor the
+/// scan of the slots (`MapperWalk::work` counts those). Debug builds only (the host tests and the test kernel); `kcore/tests/chain_hold_units.rs` pins what a hold of 16 pages costs.
+#[cfg(debug_assertions)]
+pub static HOLD_UNITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Count `n` units of a one-hold climb or scan (a no-op in a release build).
+#[inline]
+fn hold_units(n: usize) {
+    #[cfg(debug_assertions)]
+    HOLD_UNITS.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    let _ = n;
+}
+
 /// The walks that finished in one hold of the family's lock after two restarts (VID4, OD418 (3)): `debug_stat` 395. A run that leans on them shows up here.
 pub static CHAIN_ONE_HOLDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1807,6 +1822,17 @@ impl Pre {
         }
     }
 
+    /// The cursor put on node `node` (uid `uid`) at `base` under the root, before its children, with its restarts kept (the scan of the family's slots stands it on the nodes it finds).
+    pub(crate) fn put_on(&mut self, node: u64, uid: u64, base: u64) {
+        *self = Pre {
+            node,
+            uid,
+            base,
+            restarts: self.restarts,
+            ..Pre::START
+        };
+    }
+
     /// The node the cursor stands on, its uid and its base under the root.
     pub(crate) const fn at_node(&self) -> (u64, u64, u64) {
         (self.node, self.uid, self.base)
@@ -1843,6 +1869,17 @@ pub(crate) enum PreStep {
     End,
     /// The budget was spent before a move: the cursor is kept.
     More,
+}
+
+/// What `Vmos::scan_next` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanStep {
+    /// A mapped node below the root that shows the walk's pages: its slot, id, uid and base.
+    Found(usize, u64, u64, u64),
+    /// The budget was spent: the slot to go on from.
+    More(usize),
+    /// No slot is left.
+    End,
 }
 
 /// What `Vmos::climb_base` found.
@@ -2962,6 +2999,53 @@ impl Vmos {
         )
     }
 
+    /// **The scan of the family's slots** (VID4, OD418 (3)): the walk that restarted from the root twice (`RESTARTS_BEFORE_ONE_HOLD`) goes on in the order of the slots, which
+    /// no change to the family moves: the first node at slot `from` or after that is not hidden, has a mapping and is `root` or below it, with its base, its uid and its slot.
+    /// A slot passed is a unit of `left` and so is the work of its climb; the climb of one node is done in one hold (the family's nodes bound it, as for every climb after two
+    /// restarts), so a call does at most `left` units and the one climb it is in the middle of. A node that dies is passed (it had no mapping left), a node made in a slot
+    /// already passed was made after the walk began and shows the changed state, so **nothing the scan passed is walked again and nothing is missed whatever the family does**. Allocates nothing.
+    pub(crate) fn scan_next(
+        &self,
+        root: VmoRef,
+        end: u64,
+        from: usize,
+        (left, climbed): (&mut u64, &mut u64),
+    ) -> ScanStep {
+        // (the root gone, or its id given to another VMO: nothing is below it, as `pre_next` ends the walk)
+        if self.uid(root.id) != Some(root.uid) {
+            return ScanStep::End;
+        }
+        let root = root.id;
+        for i in from..self.slots.len() {
+            if *left == 0 {
+                return ScanStep::More(i);
+            }
+            *left = left.saturating_sub(1);
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            let Some(v) = slot
+                .vmo
+                .as_ref()
+                .filter(|v| !v.hidden && !v.maps.is_empty())
+            else {
+                continue;
+            };
+            let (id, uid) = (self.id_at(i, slot.gen), v.uid);
+            let mut big = u64::from(self.live).saturating_add(1);
+            let before = big;
+            let climb = self.climb_base(root, id, &mut big);
+            *left = left.saturating_sub(before.saturating_sub(big));
+            *climbed = climbed.saturating_add(before.saturating_sub(big));
+            if let Climb::Below(base) = climb {
+                if base < end {
+                    return ScanStep::Found(i, id, uid, base);
+                }
+            }
+        }
+        ScanStep::End
+    }
+
     /// The base of node `id` under `root`: its links climbed, each a unit of `left` (`Climb::Spent` when the budget ends first, whatever the depth: KW1). The
     /// climb the stranger look's `look_note` and `owner_still_shows` make (**the one climb**, `chain_find`'s `ChainGoal::Node`); the walks over a subtree make none (`pre_next`).
     #[inline(never)]
@@ -3107,7 +3191,7 @@ impl Vmos {
 
     /// The cursor's node has gone (a node with a mapping or a child cannot, so nothing is left below it): go on from the anchor the cursor remembered: its
     /// parent, to the next sibling after the node's seat; or, the parent being a hidden node (merged into its other child, which took its seat), the grandparent
-    /// from the parent's seat, which finds the merged child (nodes already looked at are looked at again: every use of a walk tolerates it). Only when the
+    /// from the parent's seat, which finds the merged child (a node the cursor passed is not walked again but for the case `anchor_after` counts). Only when the
     /// anchor has gone too does the walk begin again, which takes the deaths of two nodes each time (finite: the limits on VMOs). A unit of `left` for the move, as any other. A frame of its own (KT13).
     #[inline(never)]
     fn pre_recover(&self, root: VmoRef, end: u64, cur: &mut Pre, left: &mut u64) -> Recovered {
@@ -3150,10 +3234,13 @@ impl Vmos {
         }
     }
 
-    /// Goes the walk on **after** the anchor's seat (`Pre::after`)? For a node under a hidden parent that has merged away, the node at the grandparent's seat is the survivor:
-    /// the walked one (`Pre::walked`) is skipped, any other is walked.
-    fn anchor_after(&self, cur: &Pre) -> bool {
-        if cur.via.0 == 0 {
+    /// Goes the walk on **after** the anchor's seat (`Pre::after`)? For a node under a hidden parent that has merged away, the node at the grandparent's seat is the survivor.
+    /// When the node had no unwalked sibling after it and its own walk was done (`Pre::after[0]`), every survivor is a walked one or a node made since the walk began: skip it.
+    /// Otherwise the walked sibling (`Pre::walked`, by uid) is skipped and any other node is walked; **when a walked sibling was there to be taken for it the walk is counted as
+    /// restarted** (`Pre::restarts`: a node that is not the walked sibling may be a SNAPSHOT's hidden node over it, whose subtree is walked again, and a walk that is made to do that
+    /// again and again reaches the scan of the family's slots, VID4 re-review A1).
+    fn anchor_after(&self, cur: &mut Pre) -> bool {
+        if cur.via.0 == 0 || cur.after[0] {
             return cur.after[0];
         }
         let a = cur.anchor;
@@ -3163,7 +3250,13 @@ impl Vmos {
             .filter(|&(seat, _)| seat == a.seat)
             .and_then(|(_, id)| self.vmo(id))
             .map(|n| n.uid);
-        cur.walked != 0 && at_seat == Some(cur.walked)
+        if cur.walked != 0 && at_seat == Some(cur.walked) {
+            return true;
+        }
+        if cur.walked != 0 && at_seat.is_some() {
+            cur.restarts = cur.restarts.saturating_add(1);
+        }
+        false
     }
 
     /// The hidden parent `via.0` (uid) of the dead node, if it is still the child of the grandparent `a` at the seat it had: its id, its base, and the first of its children
@@ -4309,7 +4402,10 @@ impl Vmos {
     pub(crate) fn chain_all(&self, at: ChainAt, goal: ChainGoal) -> ChainStep {
         let mut at = at;
         let mut budget = self.slots.len().saturating_add(1);
-        match self.chain_find(&mut at, goal, &mut budget) {
+        let before = budget;
+        let step = self.chain_find(&mut at, goal, &mut budget);
+        hold_units(before.saturating_sub(budget));
+        match step {
             ChainStep::More => {
                 debug_assert!(false, "a chain longer than its family's table: a cycle");
                 Self::chain_end(&at, Entry::None)
@@ -5524,8 +5620,12 @@ impl Vmos {
         } else {
             crate::mapwalk::WALK_BUDGET as usize
         };
+        let one_hold = rs.restarts == ONE_HOLD_FORM;
         let mut at = rs.scan.take().unwrap_or(0);
         while let Some((seat, c)) = o.children.from(at, false) {
+            if one_hold {
+                hold_units(1);
+            }
             if budget == 0 {
                 rs.scan = Some(seat);
                 rs.shape = self.slots.shape;
