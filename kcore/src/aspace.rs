@@ -6048,10 +6048,10 @@ impl Vmos {
         let mut at = 0;
         let mut i = 0usize;
         while let Some((q, entry)) = c.committed.next_entry_at_or_after(at) {
-            // (the staged entries are the source's own at the prepare, in page order, and an entry of the source never vanishes (a decommit leaves a hole, a page out on swap
-            // is a slot, a merge does not touch a node with a walk or a live child): one that is not the same is one more, or one of another kind, which the count and the
-            // kinds below find. The pages are not compared: `fill_staged` asserts that each staged page has its source)
-            if i >= w.n {
+            // (the staged entries must be the source's own entries now, page for page: a SNAPSHOT that took the source's pages over into a new hidden node between the prepare
+            // and now, and a later write to another page, leave the same count and kinds at other pages)
+            let want = *w.page.get(i)?;
+            if i >= w.n || q.checked_add(offset)? != want {
                 return None;
             }
             match entry {
@@ -6338,6 +6338,12 @@ impl Vmos {
         // a SNAPSHOT that would reuse the source's node would answer BUSY for a source no retry can find)
         if self.vmo(source).is_none() {
             return Err(VmoError::Gone);
+        }
+        // (a walk over the source's mappings began in the window, another SNAPSHOT's fence or a supply's: `child_check` refused one at the prepare. The shallow plan relies on
+        // there being one SNAPSHOT's fence on a source and on the source's pages staying where the prepare saw them, and a hidden node made now would take them away from
+        // the copy the walk owes: nothing is attached, the need is posted and the call is made again once the walk has ended, VID5 review)
+        if self.vmo(source).is_some_and(Self::walking) {
+            return Err(self.walk_refused(source));
         }
         if mode == ChildMode::Snapshot {
             let prepared_new = self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0);

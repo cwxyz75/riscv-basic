@@ -3785,6 +3785,11 @@ pub fn attach_clone_child<M: PhysMem>(
         (ch.id, region.vmo.id),
         (region.vmo_page, region.pages),
     );
+    // (the prepare and this attach are one hold of the family's lock, so no walk began between them: `child_attach_paid`'s refusal of a walking source is not needed here)
+    debug_assert!(
+        !vmos.is_busy(region.vmo.id),
+        "a clone's source began a walk between its prepare and its attach"
+    );
     vmos.child_attach(
         jobs,
         ch.id,
