@@ -242,7 +242,7 @@ jobs:
         run: make os-models-shuttle-runs-hot
 
   # The object split's model checks: OSP5's slot pool and process table (loom), OSP6's in-flight collector (loom, shuttle) and their negative
-  # controls (the other model jobs were at their 10 minutes), in three jobs since the OSP7 follow-up (one job met its 10 minutes).
+  # controls (the other model jobs were at their 10 minutes), in four jobs: three since the OSP7 follow-up (one job met its 10 minutes), and the in-flight one split again (2026-12-17: it ran out of 10 minutes on the libc-limits epic's gate).
   models-objects-slots:
     name: models (objects, slots)
     needs: changes
@@ -284,6 +284,20 @@ jobs:
         run: rustup toolchain install
       - name: OSP6's in-flight collector under loom and shuttle, and its negative controls
         run: make os-models-objects-inflight
+
+  models-objects-sweep:
+    name: models (objects, sweep)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The whole-graph sweep under shuttle and the negative controls of the in-flight oracle, the sweep's slices and the grant attach
+        run: make os-models-objects-sweep
 
   # LGS1's ledger model (OD340): the model against today's ledger and the concurrency models under loom and shuttle, with their negative controls
   # (the other model jobs are near their 10 minutes).
