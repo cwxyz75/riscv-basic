@@ -50802,17 +50802,20 @@ fn started_run_in(
         ..Startup::default()
     };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    // (a failure anywhere in the run ends both jobs, and so the program and every child it started: a test that failed and left them alive kept the machine's
-    // memory, and every test after it met a full machine: the 200 children of `a_c_program_waits_for_200_children_by_events` that held 33,000 pages)
-    let run = || -> Result<(u32, Vec<u8>, i64), Detail> {
-        let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+    // (a failure anywhere in the run ends both jobs, and so the program and every child it started, closes what the run still held and waits for the teardown: a
+    // test that failed and left them alive kept the machine's memory, and every test after it met a full machine. `a_c_program_waits_for_200_children_by_events`
+    // had 170 children running when the room (about 33,000 pages of 50,000 at the start of the suite) ran out)
+    let mut p = 0u64;
+    let mut run = || -> Result<(u32, Vec<u8>, i64), Detail> {
+        p = image.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
             d
         })?;
         // (its output is a few kilobytes at most, which the socket holds while the spawns are served)
-        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine))?;
+        let spawned = serve_spawns(spawn_mine, kid, kids, fdkinds.then_some(sig_mine));
         sys::handle_close(spawn_mine);
+        let spawned = spawned?;
         let got = read_to_end(out_mine)?;
         wait_ended(p, 30_000_000_000)?;
         sys::handle_close(sig_mine);
@@ -50826,6 +50829,14 @@ fn started_run_in(
         Err(e) => {
             sys::job_kill(j, -1);
             sys::job_kill(kids, -1);
+            // (the handles the run did not close: `p` and the two ends of ours that only its last steps close)
+            if p != 0 {
+                sys::handle_close(p);
+            }
+            sys::handle_close(out_mine);
+            sys::handle_close(sig_mine);
+            let _ = job_settled_within(j, R::Processes, 0, 30_000);
+            let _ = job_settled_within(kids, R::Processes, 0, 30_000);
             sys::handle_close(j);
             sys::handle_close(kids);
             sys::handle_close(root);
