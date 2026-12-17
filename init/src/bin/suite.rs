@@ -15807,6 +15807,16 @@ fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome
     let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
+    // (the boot image's copy, about 4,000 pages (16 MiB) now, is fetched once per boot and kept: a test that fetched it first inside the rig took it from the hog's room, which
+    // the pad leaves at 5,000 pages, and the 4,000 slots the area adds beyond the pad were then not enough for `ceiling + SW_OVER`; it is taken before the room is measured)
+    let _ = boot_image_vmo()?;
+    reclaim_settle();
+    // (the last test's pad and hog are still being given back: a close only starts the destruction of a VMO of tens of thousands of pages, which goes on in slices and at the tails
+    // of calls, so a level that has not changed for a few naps may be a destruction waiting for its next slice: the room is waited for, up to 20 s)
+    let until = sys::clock_get() + 20_000;
+    while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
+        rt::io::nap(2);
+    }
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
