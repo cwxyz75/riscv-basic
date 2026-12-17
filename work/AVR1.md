@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: async-vmo
-blocked_by: [LLIM0, QDEF0, VID0]
+blocked_by: [VID0]
 refs: [AVR0, AVR6, OD416, OD417, OD415, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, T354, T370]
 ---
 

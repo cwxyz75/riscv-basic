@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: io-limits
-blocked_by: [LLIM1, QDEF1, IOL2]
+blocked_by: [IOL2]
 refs: [IOL0, OD406, OD410, S4-SPEC, OD191, OD197, T294, OD394]
 ---
 
