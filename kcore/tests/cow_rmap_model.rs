@@ -671,6 +671,12 @@ fn step(walk: &mut MapperWalk, vmos: &Vmos) -> WalkStep {
     let r = walk.next(vmos);
     let asked = BUDGET.with(|b| b.get()).0;
     let limit = if asked == 0 { WALK_BUDGET } else { asked } + STEP_SLACK;
+    // (the scan of the slots adds the one node's climb it is in, up to the family's nodes, in one hold: B2 of the VID4 re-review)
+    let limit = if SCANNING.with(|s| s.get()) {
+        limit + vmos.count() as u64 + 1
+    } else {
+        limit
+    };
     let did = walk.work() - before;
     assert!(
         did <= limit,

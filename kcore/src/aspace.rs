@@ -607,8 +607,9 @@ impl ReadAt {
     }
 }
 
-/// The units of work the climbs and scans that run **in one hold** have done (a link climbed, a child looked at): what a call's all-or-nothing step costs the family's lock
-/// (`write_plan`, `commit_plan`, the merge's lookup). Debug builds only (the host tests and the test kernel); `kcore/tests/chain_hold_units.rs` pins what a hold of 16 pages costs.
+/// The units of work the climbs of `chain_all` and the takeover scans of `Resume::one_hold` have done (a link climbed, a child looked at): what a call's all-or-nothing step costs
+/// the family's lock (`write_plan`, `commit_plan`, the merge's lookup); a resumed walk's debug oracle counts too. Not the climbs of a walk that held after two restarts, nor the
+/// scan of the slots (`MapperWalk::work` counts those). Debug builds only (the host tests and the test kernel); `kcore/tests/chain_hold_units.rs` pins what a hold of 16 pages costs.
 #[cfg(debug_assertions)]
 pub static HOLD_UNITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -3002,8 +3003,19 @@ impl Vmos {
     /// no change to the family moves: the first node at slot `from` or after that is not hidden, has a mapping and is `root` or below it, with its base, its uid and its slot.
     /// A slot passed is a unit of `left` and so is the work of its climb; the climb of one node is done in one hold (the family's nodes bound it, as for every climb after two
     /// restarts), so a call does at most `left` units and the one climb it is in the middle of. A node that dies is passed (it had no mapping left), a node made in a slot
-    /// already passed was made after the walk began and shows the changed state, so **nothing is walked twice and nothing is missed whatever the family does**. Allocates nothing.
-    pub(crate) fn scan_next(&self, root: u64, end: u64, from: usize, left: &mut u64) -> ScanStep {
+    /// already passed was made after the walk began and shows the changed state, so **nothing the scan passed is walked again and nothing is missed whatever the family does**. Allocates nothing.
+    pub(crate) fn scan_next(
+        &self,
+        root: VmoRef,
+        end: u64,
+        from: usize,
+        (left, climbed): (&mut u64, &mut u64),
+    ) -> ScanStep {
+        // (the root gone, or its id given to another VMO: nothing is below it, as `pre_next` ends the walk)
+        if self.uid(root.id) != Some(root.uid) {
+            return ScanStep::End;
+        }
+        let root = root.id;
         for i in from..self.slots.len() {
             if *left == 0 {
                 return ScanStep::More(i);
@@ -3024,6 +3036,7 @@ impl Vmos {
             let before = big;
             let climb = self.climb_base(root, id, &mut big);
             *left = left.saturating_sub(before.saturating_sub(big));
+            *climbed = climbed.saturating_add(before.saturating_sub(big));
             if let Climb::Below(base) = climb {
                 if base < end {
                     return ScanStep::Found(i, id, uid, base);
@@ -3178,7 +3191,7 @@ impl Vmos {
 
     /// The cursor's node has gone (a node with a mapping or a child cannot, so nothing is left below it): go on from the anchor the cursor remembered: its
     /// parent, to the next sibling after the node's seat; or, the parent being a hidden node (merged into its other child, which took its seat), the grandparent
-    /// from the parent's seat, which finds the merged child (nodes already looked at are looked at again: every use of a walk tolerates it). Only when the
+    /// from the parent's seat, which finds the merged child (a node the cursor passed is not walked again but for the case `anchor_after` counts). Only when the
     /// anchor has gone too does the walk begin again, which takes the deaths of two nodes each time (finite: the limits on VMOs). A unit of `left` for the move, as any other. A frame of its own (KT13).
     #[inline(never)]
     fn pre_recover(&self, root: VmoRef, end: u64, cur: &mut Pre, left: &mut u64) -> Recovered {
@@ -3221,10 +3234,13 @@ impl Vmos {
         }
     }
 
-    /// Goes the walk on **after** the anchor's seat (`Pre::after`)? For a node under a hidden parent that has merged away, the node at the grandparent's seat is the survivor:
-    /// the walked one (`Pre::walked`) is skipped, any other is walked.
-    fn anchor_after(&self, cur: &Pre) -> bool {
-        if cur.via.0 == 0 {
+    /// Goes the walk on **after** the anchor's seat (`Pre::after`)? For a node under a hidden parent that has merged away, the node at the grandparent's seat is the survivor.
+    /// When the node had no unwalked sibling after it and its own walk was done (`Pre::after[0]`), every survivor is a walked one or a node made since the walk began: skip it.
+    /// Otherwise the walked sibling (`Pre::walked`, by uid) is skipped and any other node is walked; **when a walked sibling was there to be taken for it the walk is counted as
+    /// restarted** (`Pre::restarts`: a node that is not the walked sibling may be a SNAPSHOT's hidden node over it, whose subtree is walked again, and a walk that is made to do that
+    /// again and again reaches the scan of the family's slots, VID4 re-review A1).
+    fn anchor_after(&self, cur: &mut Pre) -> bool {
+        if cur.via.0 == 0 || cur.after[0] {
             return cur.after[0];
         }
         let a = cur.anchor;
@@ -3234,7 +3250,13 @@ impl Vmos {
             .filter(|&(seat, _)| seat == a.seat)
             .and_then(|(_, id)| self.vmo(id))
             .map(|n| n.uid);
-        cur.walked != 0 && at_seat == Some(cur.walked)
+        if cur.walked != 0 && at_seat == Some(cur.walked) {
+            return true;
+        }
+        if cur.walked != 0 && at_seat.is_some() {
+            cur.restarts = cur.restarts.saturating_add(1);
+        }
+        false
     }
 
     /// The hidden parent `via.0` (uid) of the dead node, if it is still the child of the grandparent `a` at the seat it had: its id, its base, and the first of its children

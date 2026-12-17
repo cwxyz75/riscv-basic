@@ -16,7 +16,8 @@
 //! place for its life, no change to the family moves the slots a scan has passed, so the rest of the walk is monotone and ends whatever the family does (a node walked before
 //! the restart is walked again once, which a visit allows: it is idempotent); a slot is a unit and so is each link climbed to see whether the node is below the VMO (one node's climb
 //! is done in one hold, bounded by the family's nodes, as every climb after two restarts is). A whole walk is at most three passes of the subtree and one scan of the slots, so
-//! O(subtree x 3 + slots + mapped nodes x depth + mappings), whatever the adversary does. An owner that maps two nodes is visited twice: every apply is idempotent.
+//! O(subtree x 3 + slots + mapped nodes x depth + mappings), whatever the adversary does; a step of the scan does at most `WALK_BUDGET` units and the one climb it is in
+//! the middle of, which is at most the family's nodes (one hold, as after two restarts every climb is). An owner that maps two nodes is visited twice: every apply is idempotent.
 //!
 //! **Why nothing is missed** (the reference is "every owner of every node", `kcore/tests/cow_rmap_model.rs`). Let the change be made at `t0`. A stale
 //! translation of a changed page in space `S` was installed before `t0`, under `S`'s lock and the family's, inside a region of `S` on some node `n`
@@ -459,9 +460,12 @@ impl MapperWalk {
     #[inline(never)]
     fn next_scanned(&mut self, vmos: &Vmos, end: u64, left: &mut u64) {
         let before = *left;
-        let step = vmos.scan_next(self.vmo, end, self.slot as usize, left);
+        let mut climbed = 0u64;
+        let step = vmos.scan_next(self.vmo(), end, self.slot as usize, (left, &mut climbed));
         let used = u32::try_from(before.saturating_sub(*left)).unwrap_or(u32::MAX);
-        self.work = self.work.saturating_add(used);
+        // (what the climbs looked at is work whether or not the budget had it: one node's climb is done in one hold)
+        let looked = u32::try_from(climbed.max(u64::from(used))).unwrap_or(u32::MAX);
+        self.work = self.work.saturating_add(looked);
         self.spent = self.spent.saturating_add(used);
         match step {
             ScanStep::Found(i, id, uid, base) => {
