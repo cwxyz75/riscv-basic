@@ -405,3 +405,69 @@ fn a_dma_builds_family_tag_is_not_given_again_while_it_is_built() {
     let g = until_tag(&mut acc, id >> 32);
     assert_eq!(g.id >> 32, id >> 32, "after the build the tag came round");
 }
+
+/// VID2 review: a family kept **only by its copy log** (no VMO left: `live` is 0) is not empty, so its tag is not given again: `Vmos::is_empty` has a
+/// `copies_pending` term of its own. A write to a SNAPSHOT's source is logged for the thread to sync, then the mapping, the child and the source all go.
+#[test]
+fn a_family_with_only_a_pending_copy_is_not_empty() {
+    let (mut mm, mut jobs) = (mm(), Jobs::new());
+    let mut vmos = kcore::aspace::Vmos::new();
+    let mut other =
+        kcore::aspace::AddressSpace::new(kcore::pagetable::PageTable::new(&mut mm).unwrap());
+    let src = vmos.create(&mut jobs, 4);
+    vmos.reserve_n(2).unwrap();
+    let uids = vmos.host_uids(2);
+    let child = vmos
+        .child_prepare_as(
+            &mut jobs,
+            src.id,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            uids,
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, child.id, src.id, 0, 4, ChildMode::Snapshot);
+    let rw = Perms {
+        read: true,
+        write: true,
+        exec: false,
+        user: true,
+    };
+    other
+        .map_region(&mut vmos, 0x4000_0000, 4, src, 0, rw)
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[2]).unwrap();
+    assert!(vmos.copies_pending(), "the write was logged");
+    other
+        .unmap_region(&mut mm, &mut vmos, &mut jobs, 0x4000_0000)
+        .unwrap();
+    vmos.release(&mut mm, &mut jobs, child.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
+    vmos.drain_all(&mut mm, &mut jobs);
+    let t = vmos.totals();
+    assert_eq!(
+        (t.live, t.frames),
+        (0, 0),
+        "no VMO and no frame is left: only the log"
+    );
+    assert!(vmos.copies_pending(), "the entry is still owed");
+    let mut w = ksys::walks::VmoWalk::EMPTY;
+    let mut cursor = usize::MAX;
+    assert!(
+        !vmos.is_empty(),
+        "a family whose only claim is a logged copy is not empty"
+    );
+    // (the entry taken by a walk that is under way: the count of walks holds it the same)
+    assert_eq!(
+        w.begin_copy(&mut vmos, 0, &mut cursor),
+        ksys::walks::CopyNext::Begun
+    );
+    assert!(vmos.copy_entries().is_empty());
+    assert!(
+        !vmos.is_empty(),
+        "a family whose only claim is a copy walk under way is not empty"
+    );
+}

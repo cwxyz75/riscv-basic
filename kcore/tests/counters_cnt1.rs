@@ -484,3 +484,48 @@ fn the_tag_of_a_family_that_went_opens_a_later_family_after_the_wrap() {
         "the later family is as it was"
     );
 }
+
+/// VID2 review: a family's table at the bound of its ids with one free slot has no room for a SNAPSHOT child's two VMOs (`reserve_n(2)`): `place` takes the
+/// free slot and then grows the table past the bound (an index that does not fit the 24 bits and breaks the generation field). The bound is brought down with
+/// the model hook `set_slot_bound`.
+#[test]
+fn a_family_at_the_bound_of_its_ids_with_one_free_slot_refuses_two_vmos() {
+    use abi::status::Status;
+    use kcore::frame::FrameDb;
+    use kcore::job::Jobs;
+    use kcore::Mm;
+    let mut mm = Mm {
+        db: FrameDb::new(100, 10),
+        mem: common::FakeMem::default(),
+    };
+    let mut jobs = Jobs::new();
+    let mut v = kcore::aspace::Vmos::new_family(9, 0, None);
+    v.set_slot_bound(4);
+    let mut refs = Vec::new();
+    for _ in 0..4 {
+        v.reserve_one().unwrap();
+        refs.push(v.create(&mut jobs, 1));
+    }
+    assert_eq!(
+        v.reserve_one(),
+        Err(Status::NoMemory),
+        "no free slot, at the bound"
+    );
+    assert_eq!(v.reserve_n(2), Err(Status::NoMemory));
+    v.release(&mut mm, &mut jobs, refs[1].id).unwrap();
+    assert!(v.reserve_n(1).is_ok(), "one VMO fits in the free slot");
+    assert_eq!(
+        v.reserve_n(2),
+        Err(Status::NoMemory),
+        "two VMOs need a slot past the bound: refused, nothing changed"
+    );
+    // below the bound by one, a free slot makes room for two
+    v.release(&mut mm, &mut jobs, refs[3].id).unwrap();
+    v.release(&mut mm, &mut jobs, refs[2].id).unwrap();
+    assert!(v.reserve_n(2).is_ok());
+    let (a, b) = (v.create(&mut jobs, 1), v.create(&mut jobs, 1));
+    for r in [a, b] {
+        assert!(r.id & 0xff_ffff <= 4, "the index stays within the bound");
+        assert_eq!(v.uid(r.id), Some(r.uid));
+    }
+}

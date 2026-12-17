@@ -1159,13 +1159,15 @@ struct SlotTable {
     len: usize,
     /// Slots a chunk holds: `SLOT_CHUNK` (0 reads as it) for a store of every VMO, `FAMILY_CHUNK` for one family's (T305 B: a family of one VMO
     /// must not hold a 27 KiB chunk).
-    chunk: usize,
+    chunk: u32,
     /// The family's tag (T305 B: the high 32 bits of every id the store makes; 0 for a store of every VMO), kept here so that a lookup by id needs only
     /// the table (`Vmos::vmo_in`); the store's only copy (OD285 (12)).
     tag: u32,
     /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
     /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
     dirty_head: u32,
+    /// A family's bound on its slots (0: `FAMILY_MAX_VMOS`): only `Vmos::set_slot_bound`, a model hook, sets it.
+    bound: u32,
     /// The running totals over every slot, as of the last settle: frames held, pages charged and index promised (`VmoSlot::counted`, summed).
     frames: u64,
     charged: u64,
@@ -1208,11 +1210,20 @@ impl SlotTable {
         }
     }
 
+    /// The most slots a family's table has (`FAMILY_MAX_VMOS` unless a model hook made it smaller).
+    fn bound(&self) -> usize {
+        if self.bound == 0 {
+            FAMILY_MAX_VMOS
+        } else {
+            self.bound as usize
+        }
+    }
+
     fn chunk(&self) -> usize {
         if self.chunk == 0 {
             SLOT_CHUNK
         } else {
-            self.chunk
+            self.chunk as usize
         }
     }
 
@@ -1842,7 +1853,7 @@ impl Vmos {
         debug_assert!(tag != 0, "a family's tag is never 0");
         Vmos {
             slots: SlotTable {
-                chunk: FAMILY_CHUNK,
+                chunk: FAMILY_CHUNK as u32,
                 tag,
                 ..SlotTable::default()
             },
@@ -1963,8 +1974,12 @@ impl Vmos {
     pub fn reserve_n(&mut self, n: usize) -> Result<(), abi::status::Status> {
         // (a family's ids have 24 bits for the slot: a family that would need a slot past them is refused, unless a free slot is there)
         // (the free slots count: `place` takes one before it grows the table, so a table at the bound with one free slot still has no room for two)
-        let free = usize::from(self.free_head != 0);
-        if self.is_family() && self.slots.len() + n > FAMILY_MAX_VMOS + free {
+        // (`n` is 1 or 2: the first two free slots are all that is looked at)
+        let free = match (self.free_head as usize).checked_sub(1) {
+            None => 0,
+            Some(i) => 1 + usize::from(self.slots.get(i).is_some_and(|s| s.free_next != 0)),
+        };
+        if self.is_family() && self.slots.len() + n > self.slots.bound() + free {
             return Err(abi::status::Status::NoMemory);
         }
         self.slots.try_reserve(n)
@@ -1996,6 +2011,13 @@ impl Vmos {
     fn new_slot(&mut self) -> usize {
         self.slots.push_vacant(self.first_gen);
         self.slots.len() - 1
+    }
+
+    /// **A model hook, never called by the kernel** (VID2 review): a family's table holds at most `n` slots (at most `FAMILY_MAX_VMOS`), so the refusal at the
+    /// bound of the ids (`reserve_n`) is reached with a few VMOs and not 2^24.
+    #[doc(hidden)]
+    pub fn set_slot_bound(&mut self, n: usize) {
+        self.slots.bound = u32::try_from(n.min(FAMILY_MAX_VMOS)).unwrap_or(0);
     }
 
     /// For tests (CNT1; `ff=vmogen` in the kernel): slots made from now on start at generation `gen` (at most the store's last, 8 bits in a
