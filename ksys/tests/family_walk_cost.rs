@@ -335,6 +335,117 @@ fn a_walk_whose_node_is_snapshotted_and_closed_again_and_again_does_not_walk_wha
     );
 }
 
+impl W {
+    /// A SNAPSHOT of all of `src` as the kernel makes it (VID5): the prepare, the frames of the copies staged when `stage` (the shallow plan), the attach, the fence, and
+    /// the fence's end, which makes the copies. Without `stage` the plan is the hidden node's, whatever the source holds.
+    fn snapshot(&mut self, src: VmoRef, pages: u64, stage: bool) -> VmoRef {
+        self.vmos.reserve_n(2).unwrap();
+        let c = self
+            .vmos
+            .child_prepare(
+                &mut self.jobs,
+                src.id,
+                0,
+                pages,
+                self.job,
+                ChildMode::Snapshot,
+                self.vmos.host_uids(2),
+            )
+            .unwrap();
+        if stage {
+            self.vmos
+                .child_stage(&mut self.mm, &mut self.jobs, (c.id, src.id), (0, pages));
+            self.vmos
+                .child_settle(&mut self.mm, &mut self.jobs, (c.id, src.id), (0, pages));
+        }
+        self.vmos
+            .child_attach_paid(&mut self.jobs, c.id, src.id, 0, pages, ChildMode::Snapshot)
+            .unwrap();
+        self.vmos.snapshot_fence(src.id, c.id);
+        self.vmos
+            .snapshot_unfence(&mut self.mm, &mut self.jobs, src, c);
+        c
+    }
+}
+
+/// VID5 acceptance: a parent that writes 3 pages and forks again and again, every child kept. The pages the parent wrote are copied into each child and the child hangs
+/// beside the parent: the parent's chain to its root stays 2 links at most however many children live (it grew by one a fork, 200 in all), and a lookup of a page only the
+/// root holds climbs at most 2 links, at 10 forks and at 200. The same parent without the shallow plan (the control: no frames staged) is 1 link a fork deep.
+#[test]
+fn a_parent_that_writes_three_pages_and_forks_again_and_again_keeps_a_chain_of_two_links() {
+    let _serial = serial();
+    const FORKS: [u64; 2] = [10, 200];
+    for stage in [true, false] {
+        let mut costs = Vec::new();
+        for forks in FORKS {
+            let (mut w, parent) = W::new(8);
+            // (the page only the root of the chain holds: written before the first fork, never again)
+            w.vmos
+                .write(&mut w.mm, &mut w.jobs, parent.id, 7 * PAGE, &[0x77])
+                .unwrap();
+            let mut kids = Vec::new();
+            for i in 0..forks {
+                for p in 0..3u64 {
+                    w.vmos
+                        .write(
+                            &mut w.mm,
+                            &mut w.jobs,
+                            parent.id,
+                            p * PAGE,
+                            &[i as u8 ^ p as u8],
+                        )
+                        .unwrap();
+                }
+                kids.push(w.snapshot(parent, 8, stage));
+            }
+            // (each child's page 0 is what the parent wrote just before its fork, whichever fork: COW1)
+            for i in [0, forks / 2, forks - 1] {
+                let mut b = [0u8; 1];
+                w.vmos
+                    .read(&mut w.mm, kids[i as usize].id, 0, &mut b)
+                    .unwrap();
+                assert_eq!(b[0], i as u8, "fork {i}: the child's page 0");
+                w.vmos
+                    .read(&mut w.mm, kids[i as usize].id, 7 * PAGE, &mut b)
+                    .unwrap();
+                assert_eq!(b[0], 0x77, "fork {i}: the root's page");
+            }
+            let (_, _, links, found) = w.vmos.climb_cost(parent.id, 7).unwrap();
+            let (_, _, kid_links, kid_found) =
+                w.vmos.climb_cost(kids[kids.len() - 1].id, 7).unwrap();
+            assert!(found && kid_found);
+            eprintln!("stage {stage}, {forks} forks: parent links {links}, a child's {kid_links}, nodes {}", w.vmos.count());
+            costs.push((forks, links, kid_links, w.vmos.count()));
+            w.vmos.audit_families(true).unwrap();
+        }
+        if stage {
+            for &(forks, links, kid_links, nodes) in &costs {
+                assert!(
+                    links <= 2,
+                    "{forks} forks: the parent's lookup climbs {links} links"
+                );
+                assert!(
+                    kid_links <= 2,
+                    "{forks} forks: a child's lookup climbs {kid_links} links"
+                );
+                // (the parent, its one hidden node, and the children: no node a fork)
+                assert_eq!(nodes as u64, forks + 2, "{forks} forks: the nodes");
+            }
+            assert_eq!(
+                (costs[0].1, costs[0].2),
+                (costs[1].1, costs[1].2),
+                "{costs:?}: the same chain at both sizes"
+            );
+        } else {
+            // (the control: a hidden node a fork)
+            assert!(
+                costs[1].1 >= FORKS[1],
+                "{costs:?}: the control's chain grows with the forks"
+            );
+        }
+    }
+}
+
 /// A family with `threads` threads, each with one entry in the copy log (every other page of the root, so none coalesces), and a reader of the child that made
 /// them copies.
 fn logged(threads: u64) -> Vmos {

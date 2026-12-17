@@ -594,6 +594,18 @@ fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     vmo_rw_resolved(writing, c.aspace, &mut *c.mem, id, *a)
 }
 
+/// The most parent links `debug_stat` 396 counts.
+pub const LINKS_STAT_MAX: u64 = 16;
+
+/// `debug_stat` 396 (VID5): the parent links above VMO `id` (at most `LINKS_STAT_MAX`), in a section of the VMO's family; all ones for a VMO that is gone. A test's
+/// reading of how deep a forking parent's chain is.
+pub fn vmo_links<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: VmoRef) -> u64 {
+    mem.fam(id)
+        .vmos
+        .links_above(id.id, LINKS_STAT_MAX)
+        .unwrap_or(u64::MAX)
+}
+
 /// `vmo_commit` once the handle is resolved (`id`): the part that touches the VMO store, the job ledger and the frames, so a caller may run it with the memory
 /// locks only (L20, T215: the pages are zeroed outside any object's lock).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the length is bounded (commit pages <= MAX_COMMIT_PAGES) before any sum
@@ -746,7 +758,8 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
     match e {
         E::Gone => Status::BadHandle,
-        E::NeedPager => Status::Retry,
+        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `fence_restart`)
+        E::NeedPager | E::Busy => Status::Retry,
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
         // (not reached: the store's read returns none of these; INVALID_ARGS as before)
@@ -758,7 +771,6 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::HasChildren
         | E::NotSuppliable
         | E::NotCopyable
-        | E::Busy
         | E::NotCommitted
         | E::ReadOnly
         | E::Unclean => Status::InvalidArgs,
@@ -791,4 +803,20 @@ fn vmo_read_out<M: PhysMem>(
         mem.end();
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
+}
+
+#[cfg(test)]
+mod read_status_tests {
+    use super::read_status;
+    use abi::status::Status;
+    use kcore::aspace::VmoError;
+
+    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is RETRY here (the
+    /// trap path sleeps on the fence and reads again), not INVALID_ARGS.
+    #[test]
+    fn a_read_held_off_by_the_fence_is_retry() {
+        assert_eq!(read_status(VmoError::Busy), Status::Retry);
+        assert_eq!(read_status(VmoError::NeedPager), Status::Retry);
+        assert_eq!(read_status(VmoError::OutOfRange), Status::InvalidArgs);
+    }
 }

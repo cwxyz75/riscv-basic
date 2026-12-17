@@ -890,6 +890,10 @@ struct Vmo {
     /// How many swap areas use this VMO as their window (T324): its pages are pinned for the areas' lives, so it is never shrunk (the pinned frames would
     /// belong to no index).
     swap_windows: u32,
+    /// A shallow SNAPSHOT's pending copy (VID5, `Pend`): `Source` for the source (a reference of the walk's is held on it, and a write to it is held off until the copy is made),
+    /// `Child` for the child whose staged frames are not filled yet. Set when the child is attached under the source's hidden parent with frames staged, cleared by
+    /// `snapshot_unfence`; one byte, in the padding beside `walk` (a VMO's slot keeps its size, KT13).
+    pend: Pend,
     /// The display name (OF6, NM1: **for display only**): set by `object_set_name`, shown by the NAME topic and the kernel's dumps, never compared or decided by. `None`
     /// is the empty name, which every VMO starts with: a name is a heap cell of its own (32 bytes) made by the first `set_name`, so that a VMO's slot, which a family
     /// of one VMO holds in a chunk of its own and which the table builds in a frame of its own (KT13), stays the size it was.
@@ -909,6 +913,43 @@ const WALK_SNAPSHOT: u8 = 2;
 /// `Vmo::walk`: a `pager_writeback_begin` of this pager's VMO is walking its mappings to take their write permission away (T335 slice C), until
 /// `protect_end`. Faults are not held.
 const WALK_PROTECT: u8 = 4;
+
+/// The most pages of its own a SNAPSHOT's source may have inside the window for the child to be given copies of them and hang beside the source, with no hidden
+/// node made (VID5, OD418 (4)): a bound on one call's work (a 64 KiB copy, in the walk's last section).
+pub const SHALLOW_COPY_PAGES: u64 = 16;
+
+/// `Vmo::pend`: what a shallow SNAPSHOT (VID5) still owes (see `Vmos::child_stage` and `Vmos::snapshot_unfence`). Never both: a VMO is the source or the child of the one
+/// SNAPSHOT that fences it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pend {
+    None,
+    /// The source: the frames of its own pages in the window are to be copied into the child at the fence's end, so a write to it is held off (`Vmos::fenced`) until
+    /// then, and the walk holds a reference on it (the copy needs its frames, which a close of its last handle meanwhile would free).
+    Source,
+    /// The child: the frames of its index are staged for the copies and hold nothing yet, so an access to a page it holds is held off (`Vmos::fenced`).
+    Child,
+}
+
+/// The source's own entries in a SNAPSHOT's window, when the shallow plan applies (`Vmos::copy_window`): the pages (at most `SHALLOW_COPY_PAGES`), which of
+/// them hold a frame (the rest are holes), and the link the child gets under the source's hidden parent.
+#[derive(Clone, Copy, Debug)]
+struct CopyWindow {
+    n: usize,
+    page: [u64; SHALLOW_COPY_PAGES as usize],
+    /// Bit `i`: entry `i` is a frame (else a hole).
+    frame: u16,
+    link: Link,
+}
+
+impl CopyWindow {
+    /// Nothing in it yet: `Vmos::copy_window` fills it in.
+    const EMPTY: CopyWindow = CopyWindow {
+        n: 0,
+        page: [0; SHALLOW_COPY_PAGES as usize],
+        frame: 0,
+        link: Link { id: 0, offset: 0 },
+    };
+}
 
 impl Vmo {
     /// Is the index of this VMO charged to its job (T249)? A device VMO is the kernel's own and never is.
@@ -3934,6 +3975,7 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            pend: Pend::None,
             name: None,
         })
     }
@@ -3981,6 +4023,7 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            pend: Pend::None,
             name: None,
         })
     }
@@ -4253,6 +4296,10 @@ impl Vmos {
         };
         let v = self.vmo(node)?;
         if v.pager.is_none() && v.committed.state(at_page) == Some(PageState::Transit) {
+            return None;
+        }
+        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence ends: a fault-around leaves it unmapped)
+        if Self::pending_page(v, at_page) {
             return None;
         }
         // (a page of a pager's VMO that is not dirty is not mapped writable, T317: as `frame_info`)
@@ -4790,8 +4837,16 @@ impl Vmos {
     fn writable_page(&self, id: u64, page: u64) -> bool {
         match self.vmo(id) {
             Some(v) if v.pager.is_some() => v.committed.state(page) == Some(PageState::Dirty),
+            // (VID5: the source of a shallow SNAPSHOT keeps its pages, and a writable translation made after its protect walk visited the space would let a store land while
+            // the copy of them is made: its pages are mapped read-only until the fence's end, and a write then upgrades the mapping in place)
+            Some(v) if Self::source_fenced(v) => false,
             _ => true,
         }
+    }
+
+    /// Is `v` the source of a shallow SNAPSHOT whose copies are not made yet (VID5)?
+    fn source_fenced(v: &Vmo) -> bool {
+        v.pend == Pend::Source && v.walk & WALK_SNAPSHOT != 0
     }
 
     /// `page` of VMO `id` was used (a read through the kernel, a fault, a mapping's first use after the aging pass, T321): the node that holds the frame
@@ -4947,6 +5002,8 @@ impl Vmos {
             && !v.large
             && !Self::walking(v)
             && v.busy.is_none()
+            // (VID5: a frame staged for a shallow SNAPSHOT's copy is not the sweep's: the fill would meet it in transit)
+            && v.pend == Pend::None
     }
 
     /// May the sweep take pages of this VMO: a pager's, with pages of its own, that is not a LARGE VMO or a read-only child, and that no chunked
@@ -5268,14 +5325,88 @@ impl Vmos {
     }
 
     /// The end of the SNAPSHOT fence `snapshot_fence` set, in the walk's last section (a VMO that went meanwhile is passed over).
-    pub fn snapshot_unfence(&mut self, source: VmoRef, child: VmoRef) {
+    ///
+    /// **A shallow SNAPSHOT's copies are made here** (VID5, OD418 (4)): by now the protect walk has taken the write permission off every mapping of the source,
+    /// and a write to the source is held off (`Pend::Source`) so nothing changes its pages, so the frames staged in the child's index are filled from the source's
+    /// own pages (at most `SHALLOW_COPY_PAGES` copies, in this section, a bounded hold), and the walk's reference on the source is given up. The snapshot's instant
+    /// is the end of the protect walk, as the hidden node's is.
+    pub fn snapshot_unfence<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        source: VmoRef,
+        child: VmoRef,
+    ) {
+        self.fill_staged(mm, source, child);
         // (the refs, not ids: the walk is kept across sections, and a VMO that went meanwhile may have its place made again; a ref whose uid is not the place's is passed over)
+        let mut held = false;
         for r in [source, child] {
             if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id).filter(|v| v.uid == r.uid) {
                 v.walk &= !WALK_SNAPSHOT;
+                held |= r.id == source.id
+                    && core::mem::replace(&mut v.pend, Pend::None) == Pend::Source;
+                if r.id == child.id {
+                    v.pend = Pend::None;
+                }
             }
         }
         walk_ended();
+        if held {
+            // (the walk's reference on the source: the last one may be the walk's, and then the source goes now)
+            let _ = self.release(mm, jobs, source.id);
+        }
+    }
+
+    /// `snapshot_unfence`'s copies: each frame staged in the child's index is filled from the source's own page it stands for (the child's page `q` is the source's
+    /// page `q + offset`, the difference of the two links to their hidden parent). A child that went meanwhile has nothing to fill. A frame of its own (KT13).
+    #[inline(never)]
+    fn fill_staged<M: PhysMem>(&mut self, mm: &mut Mm<M>, source: VmoRef, child: VmoRef) {
+        let live = |s: &Self, r: VmoRef| s.vmo(r.id).filter(|v| v.uid == r.uid).is_some();
+        if !live(self, child) || self.vmo(child.id).is_none_or(|c| c.pend != Pend::Child) {
+            return;
+        }
+        // (the walk's reference keeps the source: `snapshot_shallow`)
+        if !live(self, source) {
+            debug_assert!(
+                false,
+                "the source of a pending copy went with the walk's reference held"
+            );
+            return;
+        }
+        let (Some(cv), Some(sv)) = (self.vmo(child.id), self.vmo(source.id)) else {
+            return;
+        };
+        if cv.pend != Pend::Child {
+            return;
+        }
+        let (Some(cl), Some(sl)) = (cv.parent, sv.parent) else {
+            debug_assert!(false, "a pending child or its source has no parent");
+            return;
+        };
+        debug_assert!(
+            cl.id == sl.id,
+            "a shallow SNAPSHOT's two links name two parents"
+        );
+        let offset = cl.offset.wrapping_sub(sl.offset);
+        let mut at = 0;
+        let mut copied = 0u64;
+        while let Some((q, entry)) = cv.committed.next_entry_at_or_after(at) {
+            at = q.saturating_add(1);
+            let Entry::Frame(to) = entry else { continue };
+            let from = sv.committed.get(q.wrapping_add(offset));
+            debug_assert!(
+                from.is_some(),
+                "the source lost the page a copy was staged for"
+            );
+            if let Some(from) = from {
+                copy_frame(mm, from, to);
+            }
+            copied = copied.saturating_add(1);
+        }
+        debug_assert!(
+            copied <= SHALLOW_COPY_PAGES,
+            "more copies than the plan allows"
+        );
     }
 
     /// The thread this section runs for (`set_logger`), as a walker: `None` when nobody set it (a host test's store of every VMO).
@@ -5655,6 +5786,19 @@ impl Vmos {
         Takeover::Source(l.id, op)
     }
 
+    /// The parent links above VMO `id`, counted up to `cap` (`None`: the VMO is gone): a reading for a test (`debug_stat` 396, VID5), bounded by `cap` reads of a
+    /// record, not a climb that finds anything (a chain is walked by `chain_find`, sliced).
+    pub fn links_above(&self, id: u64, cap: u64) -> Option<u64> {
+        let mut at = self.vmo(id)?;
+        let mut n = 0;
+        while n < cap {
+            let Some(l) = at.parent else { break };
+            at = self.vmo(l.id)?;
+            n = n.saturating_add(1);
+        }
+        Some(n)
+    }
+
     /// Is VMO `id` a hidden node (made by a SNAPSHOT to hold its source's pages)?
     pub fn is_hidden(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.hidden)
@@ -5739,6 +5883,213 @@ impl Vmos {
             id: l.id,
             offset: l.offset.checked_add(offset)?,
         })
+    }
+
+    /// The shallow SNAPSHOT's plan (VID5, OD418 (4)): when a SNAPSHOT of `offset .. offset + pages` of `source` can give the child copies of the source's own pages in
+    /// the window and hang it under the source's hidden parent, with no new hidden node, the window's own entries and the link the child gets. It applies when the
+    /// source's parent is a hidden node, the window is inside what the source inherits, the source is not (and has no pager above it: the SNAPSHOT is refused
+    /// then anyway) a pager's, and the source's own entries in the window (**counted by the index's ordered iteration over the window, stopping at 17**: no scan of
+    /// the index) number at most `SHALLOW_COPY_PAGES`, none of them out on swap or in transit to it (a copy of such a page would need a read, or the frame
+    /// may leave). A hole is an own entry too (it shadows the page the node shows): the child gets one. A frame of its own (KT13).
+    #[inline(never)]
+    fn copy_window(&self, source: u64, offset: u64, pages: u64, w: &mut CopyWindow) -> Option<()> {
+        let v = self.vmo(source)?;
+        let l = v.parent?;
+        let end = offset.checked_add(pages)?;
+        if v.kind != VmoKind::Plain
+            || v.large
+            || v.pager.is_some()
+            || v.pager_above
+            || v.busy.is_some()
+            || end > v.inherit
+            || !self.vmo(l.id)?.hidden
+        {
+            return None;
+        }
+        w.link = Link {
+            id: l.id,
+            offset: l.offset.checked_add(offset)?,
+        };
+        let mut at = offset;
+        while let Some((page, entry)) = v.committed.next_entry_at_or_after(at) {
+            if page >= end {
+                break;
+            }
+            let frame = match entry {
+                Entry::Frame(_) if v.committed.state(page) != Some(PageState::Transit) => true,
+                Entry::Hole => false,
+                _ => return None,
+            };
+            let slot = w.page.get_mut(w.n)?;
+            *slot = page;
+            w.frame |= u16::from(frame) << w.n;
+            w.n = w.n.saturating_add(1);
+            at = page.checked_add(1)?;
+        }
+        Some(())
+    }
+
+    /// Stage the frames of a shallow SNAPSHOT's copies (VID5, step 2 of OD418 (4)), after `child_prepare` and in the same hold: a frame for each page of its own that
+    /// `source` has in the window (`copy_window`), put in the **child's index** at the page it will have there, with nothing in it yet (it is filled by
+    /// `snapshot_unfence`, once the protect walk has made every mapping of the source read-only). The frames are the child's own pages, which its charge (its whole size,
+    /// OD192) has paid for already, so nothing more is charged. Takes what it can have or nothing: if a frame or a leaf is not to be had the frames taken go back and the
+    /// plan is the hidden node's, which needs none. `child_attach` then decides again (`shallow_plan`). A frame of its own (KT13).
+    #[inline(never)]
+    pub fn child_stage<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (child, source): (u64, u64),
+        (offset, pages): (u64, u64),
+    ) {
+        let mut w = CopyWindow::EMPTY;
+        if self.copy_window(source, offset, pages, &mut w).is_none() {
+            return;
+        }
+        let fresh = self
+            .vmo(child)
+            .is_some_and(|c| !c.read_only && c.parent.is_none() && c.committed.is_empty());
+        if w.n == 0 || !fresh {
+            return;
+        }
+        for i in 0..w.n {
+            let at = w.page.get(i).copied().unwrap_or(0).saturating_sub(offset);
+            if !self.stage_entry(mm, jobs, child, at, w.frame >> i & 1 != 0) {
+                self.unstage(mm, jobs, child);
+                return;
+            }
+        }
+        if w.frame != 0 {
+            if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+                c.pend = Pend::Child;
+            }
+        }
+    }
+
+    /// One entry of `child_stage`: a frame (or a hole) for page `at` of the child. `false`: it could not be had. A frame of its own (KT13).
+    #[inline(never)]
+    fn stage_entry<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        child: u64,
+        at: u64,
+        frame: bool,
+    ) -> bool {
+        let Some(mut c) = Self::vmo_in(&mut self.slots, child) else {
+            return false;
+        };
+        if !frame {
+            return c.put(jobs, at, None).is_ok();
+        }
+        // (a staged frame is zeroed: nothing reaches it before the fill, and nothing of another's stays in it if it is never filled)
+        let Some(pfn) = mm.db.alloc() else {
+            return false;
+        };
+        mm.mem.zero_frame(pfn);
+        if c.put(jobs, at, Some(pfn)).is_err() {
+            let _ = mm.db.dec(pfn);
+            return false;
+        }
+        true
+    }
+
+    /// Take back everything `child_stage` staged in an unattached `child`: its frames go back, its leaves are credited as an empty index's, and it holds nothing.
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    fn unstage<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut dyn JobsAt, child: u64) {
+        while let Some((page, _)) = self
+            .vmo(child)
+            .and_then(|c| c.committed.next_entry_at_or_after(0))
+        {
+            let Some(mut c) = Self::vmo_in(&mut self.slots, child) else {
+                return;
+            };
+            if let Entry::Frame(pfn) = c.clear_page(jobs, page) {
+                let _ = mm.db.dec(pfn);
+            }
+        }
+        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+            c.pend = Pend::None;
+        }
+    }
+
+    /// The last look before `child_attach`, in the hold that attaches (VID5): what `child_stage` staged is kept only if the shallow plan still holds (`shallow_plan`: the
+    /// source may have changed between the prepare and now, the object being made with the family's section ended), else it goes back, and the attach takes the
+    /// hidden node. Nothing is staged, nothing happens.
+    pub fn child_settle<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (child, source): (u64, u64),
+        (offset, pages): (u64, u64),
+    ) {
+        // (any entry: a hole staged alone is one too, `PageMap::is_empty` counts frames only)
+        let staged = self
+            .vmo(child)
+            .is_some_and(|c| c.committed.next_entry_at_or_after(0).is_some());
+        if staged && self.shallow_plan(child, source, offset, pages).is_none() {
+            self.unstage(mm, jobs, child);
+        }
+    }
+
+    /// Whether `child_attach` of `child` (prepared, and staged if the plan wanted frames) takes the shallow path: the plan applies to the source now (`copy_window`), the
+    /// child is writable, and the entries `child_stage` put in its index are exactly the source's own entries in the window, page for page (what the source gained or
+    /// lost since is the hidden node's business). The room in the hidden parent's set of children for the child is made here, which can fail (then the hidden node it is):
+    /// the same hold then attaches. The link the child gets. A frame of its own (KT13).
+    #[inline(never)]
+    fn shallow_plan(&mut self, child: u64, source: u64, offset: u64, pages: u64) -> Option<Link> {
+        let mut w = CopyWindow::EMPTY;
+        self.copy_window(source, offset, pages, &mut w)?;
+        let c = self.vmo(child)?;
+        if c.read_only || c.parent.is_some() {
+            return None;
+        }
+        let mut at = 0;
+        let mut i = 0usize;
+        while let Some((q, entry)) = c.committed.next_entry_at_or_after(at) {
+            let want = *w.page.get(i)?;
+            if i >= w.n || q.checked_add(offset)? != want {
+                return None;
+            }
+            match entry {
+                Entry::Frame(_) if w.frame >> i & 1 != 0 => {}
+                Entry::Hole if w.frame >> i & 1 == 0 => {}
+                _ => return None,
+            }
+            i = i.saturating_add(1);
+            at = q.checked_add(1)?;
+        }
+        if i != w.n {
+            return None;
+        }
+        let mut h = Self::vmo_in(&mut self.slots, w.link.id)?;
+        h.children.reserve(1).ok()?;
+        Some(w.link)
+    }
+
+    /// The attach of a shallow SNAPSHOT (VID5): the child hangs under the source's hidden parent, which gets one more child. No hidden node is made: what the child paid
+    /// ahead for one is credited back, and if frames are staged the source is marked (`Pend::Source`: a write to it is held off until the copy, and the walk holds a
+    /// reference on it so that the frames it copies from outlive a close of its last handle) and so is the child (`Pend::Child`, set by `child_stage`). The fence is put
+    /// up by `snapshot_fence` in this same hold; the copy is `snapshot_unfence`'s. A frame of its own (KT13).
+    #[inline(never)]
+    fn snapshot_shallow(&mut self, jobs: &mut dyn JobsAt, (child, source): (u64, u64), l: Link) {
+        let Some((place, job, pend)) = self.vmo(child).map(|c| (c.uid, c.job, c.pend)) else {
+            return;
+        };
+        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+            // (room was made by `shallow_plan`: the insert does not allocate)
+            h.children.insert(place, child);
+            h.refs = h.refs.saturating_add(1);
+        }
+        let (floor, frames) = self.take_paid(child);
+        Self::credit_unattached(jobs, job, (floor, frames));
+        if pend == Pend::Child {
+            if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
+                v.pend = Pend::Source;
+                v.refs = v.refs.saturating_add(1);
+            }
+        }
     }
 
     /// Step one of making a child of `source`'s pages `offset .. offset + pages` charged to `job` (MM8): check everything, reserve every
@@ -5956,6 +6307,7 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            pend: Pend::None,
             name: None,
         })
     }
@@ -5992,7 +6344,11 @@ impl Vmos {
                 return Err(VmoError::Busy);
             }
         }
-        if mode == ChildMode::Snapshot && self.snapshot_reuse(source, offset, pages).is_none() {
+        // (a shallow SNAPSHOT makes no hidden node: it is charged nothing for one, and what the prepare paid for one is credited back at the attach, VID5)
+        if mode == ChildMode::Snapshot
+            && self.snapshot_reuse(source, offset, pages).is_none()
+            && self.shallow_plan(child, source, offset, pages).is_none()
+        {
             let Some((job, held)) = self.vmo(source).map(|v| {
                 (
                     v.job,
@@ -6039,19 +6395,10 @@ impl Vmos {
                 Link { id: source, offset }
             }
             ChildMode::Snapshot => {
-                if let Some(l) = self.snapshot_reuse(source, offset, pages) {
-                    let place = self.vmo(child).map_or(0, |c| c.uid);
-                    if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
-                        h.children.insert(place, child);
-                        h.refs = h.refs.saturating_add(1);
-                    }
-                    l
-                } else {
-                    let Some(hidden) = self.snapshot_hidden(jobs, child, source) else {
-                        return;
-                    };
-                    Link { id: hidden, offset }
-                }
+                let Some(l) = self.snapshot_link(jobs, (child, source), (offset, pages)) else {
+                    return;
+                };
+                l
             }
         };
         // (a PRIVATE child of a node with a pager, or below one, has a pager above it; a SNAPSHOT is refused over one: `child_check`)
@@ -6064,6 +6411,37 @@ impl Vmos {
             c.had_parent = true;
             c.set_inherit(pages);
             c.pager_above = pager_above;
+        }
+    }
+
+    /// The link a SNAPSHOT child gets: under the source's own hidden parent when it can be reused (`snapshot_reuse`), under it with copies of the source's few own pages
+    /// (the shallow plan, VID5), else under a new hidden node. `None`: the source is gone. A frame of its own (KT13).
+    #[inline(never)]
+    fn snapshot_link(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (child, source): (u64, u64),
+        (offset, pages): (u64, u64),
+    ) -> Option<Link> {
+        if let Some(l) = self.snapshot_reuse(source, offset, pages) {
+            let place = self.vmo(child).map_or(0, |c| c.uid);
+            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+                h.children.insert(place, child);
+                h.refs = h.refs.saturating_add(1);
+            }
+            Some(l)
+        } else if let Some(l) = self.shallow_plan(child, source, offset, pages) {
+            // (VID5: copies of the few pages the source holds of its own, and no hidden node)
+            self.snapshot_shallow(jobs, (child, source), l);
+            Some(l)
+        } else {
+            debug_assert!(
+                self.vmo(child)
+                    .is_none_or(|c| c.committed.next_entry_at_or_after(0).is_none()),
+                "a staged child reached the hidden path (`child_settle` goes first)"
+            );
+            let hidden = self.snapshot_hidden(jobs, child, source)?;
+            Some(Link { id: hidden, offset })
         }
     }
 
@@ -6737,6 +7115,10 @@ impl Vmos {
             if !self.reaches_root(id) {
                 return Err("a chain that does not reach a root within the family's nodes");
             }
+            // (VID5: a shallow SNAPSHOT's pending copy is owed only while its fence is up: the fence's end makes the copies and clears the mark in one section)
+            if v.pend != Pend::None && v.walk & WALK_SNAPSHOT == 0 {
+                return Err("a shallow SNAPSHOT's copy is pending outside its fence");
+            }
             let holders = u32::try_from(v.children.len()).unwrap_or(u32::MAX);
             if v.refs < holders {
                 return Err("fewer references than children");
@@ -7197,6 +7579,19 @@ impl Vmos {
         let Some(found) = self.climb_page(id, page, &mut at.rs, left)? else {
             return Ok(false);
         };
+        // (VID5: a frame staged for a shallow SNAPSHOT's copy holds nothing until the fence's end: the read is held off as a fault on it is)
+        if let ChainStep::Found {
+            node,
+            page: held,
+            entry: Entry::Frame(_),
+            ..
+        } = found
+        {
+            if self.vmo(node).is_some_and(|v| Self::pending_page(v, held)) {
+                self.post_fence(node);
+                return Err(VmoError::Busy);
+            }
+        }
         // (MM9) a page of a pager's VMO that nobody has supplied is asked for, not read as zeros; (T324) out on swap: the page is asked of the swap pager (the need
         // names the area), and it is not zeros: the caller waits as for a pager's page
         match Self::hit_of(&found) {
@@ -7437,7 +7832,18 @@ impl Vmos {
         let mut takes: alloc::vec::Vec<(u64, Pfn)> = alloc::vec::Vec::new();
         for page in first..end {
             match self.lookup_hit(id, page) {
-                Some(Hit::Frame(_, true)) => continue,
+                Some(Hit::Frame(_, true)) => {
+                    // (VID5: a write is held off while a shallow SNAPSHOT's copies are owed: the source's pages are the ones to copy, and a staged frame of the child
+                    // holds nothing yet: as a write fault is, `fenced`)
+                    if self
+                        .vmo(id)
+                        .is_some_and(|v| Self::source_fenced(v) || Self::pending_page(v, page))
+                    {
+                        self.post_fence(id);
+                        return Err(VmoError::Busy);
+                    }
+                    continue;
+                }
                 Some(Hit::Frame(pfn, false))
                     if may_take && self.takeover_source(id, page).is_some() =>
                 {
@@ -8498,13 +8904,32 @@ impl Vmos {
     /// under way, whole (a page mapped again now would keep its frame from moving); and, while a SNAPSHOT of the VMO walks, a **write** to a page the VMO
     /// does not own (the SNAPSHOT fence: a copy, a takeover or a fresh page waits for the walk that takes the write permission off the source's
     /// mappings, since until then a space not yet visited may still store into the frame the child now shares, and a copy made here would not see that
-    /// store). A frame of its own (KT13).
+    /// store). **VID5**: while a shallow SNAPSHOT's copies are owed, every **write** to its source is held off too (its own pages are the ones to copy: a store after the
+    /// protect walk made a space read-only would land before the copy), and any access to a page staged in its child (`pending_page`). A frame of its own (KT13).
     #[inline(never)]
     fn fenced(&self, id: u64, page: u64, write: bool) -> bool {
         self.vmo(id).is_some_and(|v| {
             v.walk & WALK_SUPPLYING != 0
-                || (write && v.walk & WALK_SNAPSHOT != 0 && v.committed.get(page).is_none())
+                || (write
+                    && v.walk & WALK_SNAPSHOT != 0
+                    && (v.committed.get(page).is_none() || v.pend == Pend::Source))
+                || Self::pending_page(v, page)
         })
+    }
+
+    /// Is `page` of `v` a frame staged for a shallow SNAPSHOT's copy that is not made yet (VID5)? Any access to it is held off: the child's index holds nothing
+    /// there until `snapshot_unfence` fills it. A lookup that finds one with no fence up is a bug (the fence's end clears the mark in the section that fills the frames).
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    fn pending_page(v: &Vmo, page: u64) -> bool {
+        if v.pend != Pend::Child || v.committed.get(page).is_none() {
+            return false;
+        }
+        debug_assert!(
+            v.walk & WALK_SNAPSHOT != 0,
+            "a lookup found a pending copy outside its fence"
+        );
+        v.walk & WALK_SNAPSHOT != 0
     }
 
     /// A walk held an access to VMO `id` off (`fenced`): the need the kernel waits on is posted (`FENCE_PAGER`, with `WALKS_ENDED` as it is now, under the
@@ -8568,6 +8993,8 @@ impl Vmos {
         if let (Some(Hit::Frame(pfn, own)), ChainStep::Found { node, page: at, .. }) = (hit, *found)
         {
             if own || !write {
+                // (VID5: not writable while a shallow SNAPSHOT's copies of the source's pages are to be made: `source_fenced`)
+                let own = own && !self.vmo(id).is_some_and(Self::source_fenced);
                 return Ok(PageFound::Done(pfn, own, Some((node, at))));
             }
         }
