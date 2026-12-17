@@ -50,7 +50,7 @@ fn world() -> W {
         mm.db.pin(f).unwrap();
         frames.push(f);
     }
-    let swap = Some(Area::new(AREA, 0, frames).unwrap());
+    let swap = Some(Area::new(AREA, kcore::aspace::VmoRef { id: 0, uid: 0 }, frames).unwrap());
     assert_eq!(
         jobs.swap_attach(AREA, SLOTS, None),
         kcore::job::SwapAttach::Ok
@@ -88,15 +88,21 @@ impl W {
     fn vmo(&mut self, pages: u64, seed: u8) -> u64 {
         let id = self
             .vmos
-            .create_with(&mut self.jobs, pages, self.job, true)
+            .create_with(
+                &mut self.jobs,
+                pages,
+                self.job,
+                true,
+                self.vmos.host_uids(1),
+            )
             .unwrap();
         self.vmos
-            .commit(&mut self.mm, &mut self.jobs, id, 0, pages)
+            .commit(&mut self.mm, &mut self.jobs, id.id, 0, pages)
             .unwrap();
         for p in 0..pages {
-            self.write(id, p, seed.wrapping_add(p as u8));
+            self.write(id.id, p, seed.wrapping_add(p as u8));
         }
-        id
+        id.id
     }
 
     fn write(&mut self, id: u64, page: u64, v: u8) {
@@ -199,9 +205,11 @@ impl W {
     /// Begin and stage the write-out of a page (there are no mappings in the host world, so the take-away is empty); the backend's write happens now and
     /// the answer is the caller's to give. `None` when the page is not one to take.
     fn out(&mut self, id: u64, page: u64) -> Option<usize> {
+        let vr_8198 = self.vmos.vr(id);
         let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-        let pfn = kcore::swap::out_begin(&mut one, id, page)?;
-        match kcore::swap::out_stage(&mut one, self.swap.as_mut().unwrap(), id, page, pfn) {
+        let pfn = kcore::swap::out_begin(&mut one, vr_8198, page)?;
+        let vr_8709 = vr_8198;
+        match kcore::swap::out_stage(&mut one, self.swap.as_mut().unwrap(), vr_8709, page, pfn) {
             Stage::Staged { idx, local } => {
                 let wp = self.swap.as_ref().unwrap().window_pfn(idx).unwrap();
                 self.swap.as_mut().unwrap().mark_sent(idx);
@@ -353,10 +361,18 @@ fn a_hidden_nodes_page_on_swap_is_read_back_for_the_child_that_inherits_it() {
     w.vmos.reserve_n(2).unwrap();
     let child = w
         .vmos
-        .child_prepare(&mut w.jobs, id, 0, 6, w.job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            id,
+            0,
+            6,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
-        .child_attach(&mut w.jobs, child, id, 0, 6, ChildMode::Snapshot);
+        .child_attach(&mut w.jobs, child.id, id, 0, 6, ChildMode::Snapshot);
     // the parent writes page 2 after the snapshot: the child keeps the old one in the hidden node
     w.write(id, 2, 77);
     // the pages the snapshot moved to the hidden node are the sweep's to find: the sweep ages them, then names them, in runs
@@ -372,7 +388,7 @@ fn a_hidden_nodes_page_on_swap_is_read_back_for_the_child_that_inherits_it() {
                         w.answer(0, true);
                     }
                 }
-                if w.out(pick.vmo, page).is_some() {
+                if w.out(pick.vmo.id, page).is_some() {
                     out_total += 1;
                 }
             }
@@ -387,14 +403,14 @@ fn a_hidden_nodes_page_on_swap_is_read_back_for_the_child_that_inherits_it() {
     );
     w.audit();
     assert_eq!(
-        w.read(child, 2),
+        w.read(child.id, 2),
         32,
         "the child sees the page as it was at the snapshot"
     );
     assert_eq!(w.read(id, 2), 77, "the parent sees its own write");
     for p in [0u64, 1, 3, 4, 5] {
         assert_eq!(
-            w.read(child, p),
+            w.read(child.id, p),
             30u8.wrapping_add(p as u8),
             "child page {p}"
         );
@@ -415,7 +431,7 @@ fn the_commit_limit_counts_the_slots_of_a_live_area_only() {
         w.mm.db.pin(f).unwrap();
         mm_frames.push(f);
     }
-    let second = Area::new(2, 0, mm_frames).unwrap();
+    let second = Area::new(2, kcore::aspace::VmoRef { id: 0, uid: 0 }, mm_frames).unwrap();
     assert_eq!(w.jobs.swap_attach(2, 10, None), kcore::job::SwapAttach::Ok);
     assert_eq!(w.jobs.commit_limit(), base.saturating_add(10));
     {
@@ -483,8 +499,14 @@ fn a_dead_area_undoes_its_writes_and_fails_its_pages() {
 /// The room wait's key is a VMO id no family can have (a tag is below 2^32 in the high half).
 #[test]
 fn the_room_waits_key_is_no_vmos() {
-    assert_eq!(ROOM_VMO, u64::MAX);
-    assert_eq!(ROOM_VMO >> 32, 0xffff_ffff, "a family's tag is never this");
+    assert_eq!(ROOM_VMO.id, u64::MAX);
+    assert_eq!(
+        ROOM_VMO.id >> 32,
+        0xffff_ffff,
+        "a family's tag is never this"
+    );
+    // (no VMO has this uid: the counter refuses past `UID_LIMIT`)
+    const _: () = assert!(ROOM_VMO.uid > kcore::vmofam::UID_LIMIT);
 }
 
 /// A long random sequence against the reference: stores, write-outs, answers in any order (some failing), touches and read-backs, with the swap identity
@@ -585,22 +607,54 @@ fn a_vmo_closed_with_a_write_in_flight_leaks_nothing() {
     assert_eq!(w.mm.db.free_count(), frames_before);
 }
 
+/// VID1 (OD415): the write-out names its VMO by `VmoRef`. When the VMO is released and another is made in its place (another uid) before the answer, the answer
+/// finds the page gone: `Kept`, the slot back, and the new VMO at that id is not touched (its page is not "committed to swap" by the old write).
+#[test]
+fn an_answer_for_a_released_vmo_whose_place_is_made_again_touches_nothing_of_the_new_one() {
+    let mut w = world();
+    let id = w.vmo(4, 3);
+    let old = w.vmos.vr(id);
+    assert!(w.out(id, 1).is_some());
+    w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
+    let again = w.vmo(4, 50);
+    assert_ne!(again, id, "(the store's ids carry a generation: the slot is the same place, the id is not; the uid is the check that holds either way)");
+    let new = w.vmos.vr(again);
+    assert_ne!(new.uid, old.uid, "and its uid is another");
+    let held = w.vmos.frames_held();
+    assert_eq!(
+        w.answer(0, true),
+        Outcome::Kept,
+        "the page went with its VMO"
+    );
+    assert_eq!(w.jobs.swap_used(), 0, "the slot is back");
+    assert_eq!(
+        w.vmos.swapped_pages(),
+        0,
+        "the new VMO's page 1 was not given to the old slot"
+    );
+    assert_eq!(w.vmos.frames_held(), held, "no frame of the new VMO moved");
+    assert_eq!(w.read(again, 1), 51, "and its page reads as it was written");
+    w.audit();
+}
+
 /// A VMO closed between the begin of a write-out and its stage: the pin alone held the frame, the stage gives the write-out up and frees it.
 #[test]
 fn a_vmo_closed_between_begin_and_stage_frees_the_frame_at_the_stage() {
     let mut w = world();
     let frames_before = w.mm.db.free_count();
     let id = w.vmo(4, 3);
+    let vr_23504 = w.vmos.vr(id);
     let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-    let pfn = kcore::swap::out_begin(&mut one, id, 2).unwrap();
+    let pfn = kcore::swap::out_begin(&mut one, vr_23504, 2).unwrap();
     assert!(
         kcore::swap::staging() >= 1,
         "the write-out is between its begin and its stage"
     );
     w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
+    let vr_24226 = vr_23504;
     let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     assert_eq!(
-        kcore::swap::out_stage(&mut one, w.swap.as_mut().unwrap(), id, 2, pfn),
+        kcore::swap::out_stage(&mut one, w.swap.as_mut().unwrap(), vr_24226, 2, pfn),
         Stage::GivenUp
     );
     assert_eq!(w.jobs.swap_used(), 0);
@@ -650,17 +704,25 @@ fn a_snapshot_ends_a_write_out_under_way() {
     w.vmos.reserve_n(2).unwrap();
     let child = w
         .vmos
-        .child_prepare(&mut w.jobs, id, 0, 4, w.job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            id,
+            0,
+            4,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
-        .child_attach(&mut w.jobs, child, id, 0, 4, ChildMode::Snapshot);
+        .child_attach(&mut w.jobs, child.id, id, 0, 4, ChildMode::Snapshot);
     assert_eq!(
         w.answer(0, true),
         Outcome::Kept,
         "the frame is the hidden node's"
     );
     w.write(id, 1, 99);
-    assert_eq!(w.read(child, 1), 51);
+    assert_eq!(w.read(child.id, 1), 51);
     assert_eq!(w.read(id, 1), 99);
     w.audit();
 }

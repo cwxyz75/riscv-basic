@@ -44,8 +44,9 @@ fn fworld() -> FW {
         let mut acc = fams.access(&mut mm, &mut jobs);
         let f = acc.fresh().unwrap();
         let rw = f.vmos.create(f.jobs, 16);
+        let vr_rw = f.vmos.vr(rw);
         aspace
-            .map_region(f.vmos, BASE, 16, rw, 0, Perms::RW.user())
+            .map_region(f.vmos, BASE, 16, vr_rw, 0, Perms::RW.user())
             .unwrap();
         rw
     };
@@ -143,7 +144,7 @@ impl FW {
             if let KObj::Vmo(id) = o {
                 let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
                 let f = acc.fam(id);
-                let _ = f.vmos.release(f.mm, f.jobs, id);
+                let _ = f.vmos.release(f.mm, f.jobs, id.id);
             }
         }
     }
@@ -183,7 +184,7 @@ fn every_vmo_is_a_family_and_the_calls_reach_it_through_its_own() {
     {
         // (a family left empty goes when the next section starts)
         let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
-        let _ = acc.fam(w.buffer);
+        let _ = common::fam_by_id(&mut acc, w.buffer);
     }
     assert_eq!(w.fams.count(), 1, "only the buffer's family is left");
     assert_eq!(w.fams.vmo_count(), 1);
@@ -205,24 +206,33 @@ fn a_dma_build_past_what_other_families_hold_is_no_memory_not_out_of_range() {
     let mut jobs = Jobs::new();
     let mut acc = fams.access(&mut mm, &mut jobs);
     let f = acc.fresh().unwrap();
-    let held = f.vmos.dma_begin(f.jobs, cap - 10, JobId::ROOT).unwrap();
+    let held = f
+        .vmos
+        .dma_begin(f.jobs, cap - 10, JobId::ROOT, f.vmos.host_uids(1))
+        .unwrap();
     let f = acc.fresh().unwrap();
     assert!(
         matches!(
-            f.vmos.dma_begin(f.jobs, 11, JobId::ROOT),
+            f.vmos
+                .dma_begin(f.jobs, 11, JobId::ROOT, f.vmos.host_uids(1)),
             Err(VmoError::NoMemory)
         ),
         "past what the other family left"
     );
     assert!(
         matches!(
-            f.vmos.dma_begin(f.jobs, cap + 1, JobId::ROOT),
+            f.vmos
+                .dma_begin(f.jobs, cap + 1, JobId::ROOT, f.vmos.host_uids(1)),
             Err(VmoError::OutOfRange)
         ),
         "past the backstop"
     );
-    let ten = f.vmos.dma_begin(f.jobs, 10, JobId::ROOT).unwrap();
+    let ten = f
+        .vmos
+        .dma_begin(f.jobs, 10, JobId::ROOT, f.vmos.host_uids(1))
+        .unwrap();
     f.vmos.dma_abort(f.mm, f.jobs, ten);
-    let f = acc.fam(held.family_id());
+    let hid = held.family_id();
+    let f = acc.family_of(kcore::aspace::VmoRef { id: hid, uid: 0 });
     f.vmos.dma_abort(f.mm, f.jobs, held);
 }

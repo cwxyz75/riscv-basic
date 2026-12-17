@@ -393,9 +393,14 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     let tree: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     let pages = (len as u64).div_ceil(4096);
     // the kernel's copy: made once, charged to the root, the creator's reference kept
-    let id = w.vmos.create_in(&mut w.jobs, pages, JobId::ROOT).unwrap();
-    w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &tree).unwrap();
-    assert_eq!(w.vmos.refs(id), Some(1));
+    let id = w
+        .vmos
+        .create_in(&mut w.jobs, pages, JobId::ROOT, w.vmos.host_uids(1))
+        .unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id.id, 0, &tree)
+        .unwrap();
+    assert_eq!(w.vmos.refs(id.id), Some(1));
     let root_pages = w.jobs.usage(JobId::ROOT).unwrap().pages;
     let view = |w: &mut World| {
         let payer = w.jobs.admit(JobId::ROOT, abi::deny::VMO).unwrap();
@@ -409,7 +414,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
         )
     };
     let (a, b) = (view(&mut w).unwrap().0, view(&mut w).unwrap().0);
-    assert_eq!(w.vmos.refs(id), Some(3), "a reference for each view");
+    assert_eq!(w.vmos.refs(id.id), Some(3), "a reference for each view");
     assert_eq!(
         w.jobs.usage(JobId::ROOT).unwrap().pages,
         root_pages,
@@ -462,7 +467,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     w.ok(nr::HANDLE_CLOSE, [b, 0, 0, 0, 0, 0]);
     cleanup_keep(&mut w);
     assert_eq!(
-        w.vmos.refs(id),
+        w.vmos.refs(id.id),
         Some(1),
         "only the kernel's reference is left"
     );
@@ -490,7 +495,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     assert_eq!(refused.unwrap_err(), Status::Quota);
     drop(mem);
     assert_eq!(
-        w.vmos.refs(id),
+        w.vmos.refs(id.id),
         Some(1),
         "the refused view gave its reference back"
     );
@@ -505,8 +510,15 @@ fn a_vmo_that_goes_between_the_lookup_and_the_copy_answers_bad_handle() {
         let mut w = world();
         let id = w.vmos.create(&mut w.jobs, 1);
         w.poke(BASE, b"bytes");
-        let mut mem = Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, id);
-        let r = ksys::vmo_rw_resolved(writing, &mut w.aspace, &mut mem, id, [0, 0, BASE, 5, 0, 0]);
+        let vr_17577 = w.vmos.vr(id);
+        let mut mem = Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr_17577);
+        let r = ksys::vmo_rw_resolved(
+            writing,
+            &mut w.aspace,
+            &mut mem,
+            vr_17577,
+            [0, 0, BASE, 5, 0, 0],
+        );
         assert_eq!(
             r.expect_err("the VMO went").0,
             Status::BadHandle,

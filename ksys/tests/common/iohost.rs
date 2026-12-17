@@ -704,7 +704,7 @@ impl<'m> Host<'m> {
                 any = true;
                 match o {
                     KObj::Vmo(id) => {
-                        let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
+                        let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id.id);
                     }
                     KObj::Job(j) => {
                         assert!(
@@ -1001,7 +1001,7 @@ impl<'m> Host<'m> {
             KObj::Vmo(id) => Some(*id),
             _ => None,
         }) {
-            Some(Some(id)) => id,
+            Some(Some(id)) => id.id,
             _ => panic!("not a VMO"),
         }
     }

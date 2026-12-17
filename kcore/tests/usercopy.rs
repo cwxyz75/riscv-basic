@@ -56,8 +56,9 @@ fn world() -> World {
 
 fn region(w: &mut World, start: u64, pages: u64, perms: Perms) -> u64 {
     let id = w.vmos.create(&mut w.jobs, pages);
+    let rid = w.vmos.vr(id);
     w.proc
-        .map_region(&mut w.vmos, start, pages, id, 0, perms)
+        .map_region(&mut w.vmos, start, pages, rid, 0, perms)
         .unwrap();
     id
 }

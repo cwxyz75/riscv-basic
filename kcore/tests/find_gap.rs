@@ -36,7 +36,8 @@ fn find_gap_agrees_with_a_scan() {
                 let first = rng.below(PAGES);
                 let n = 1 + rng.below(8).min(PAGES - first - 1);
                 let free = (first..first + n).all(|p| !used[p as usize]);
-                let r = a.map_region(&mut vmos, LO + first * 4096, n, v, 0, perms);
+                let vr_1529 = vmos.vr(v);
+                let r = a.map_region(&mut vmos, LO + first * 4096, n, vr_1529, 0, perms);
                 assert_eq!(r.is_ok(), free, "seed {seed}: mapping {first}+{n}");
                 if r.is_ok() {
                     for p in first..first + n {

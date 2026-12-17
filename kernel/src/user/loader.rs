@@ -73,7 +73,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         .ok_or(LoadError::NoMemory)?;
     let mut aspace = AddressSpace::new(table);
     aspace.set_meter(JobId::ROOT); // (T297: its regions' records and tables are charged, to the root job)
-    let mut vmo_ids: Vec<u64> = Vec::new();
+    let mut vmo_ids: Vec<kcore::aspace::VmoRef> = Vec::new();
     // HD2: a static-PIE is placed at a random base in the mapping arena (the span reserved by the first fit among random tries), its stack at a random
     // place in the stack arena (a guard page below and above), and its relocations applied to the copy of each segment before it is mapped. An `ET_EXEC` image
     // goes where it was linked, its stack below `STACK_TOP`.
@@ -102,15 +102,16 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
                 None => &image[seg.offset as usize..(seg.offset + seg.filesz) as usize],
             };
             // (each segment a family of its own, T305 B)
+            let uid = mem.uids(1).map_err(|_| LoadError::NoMemory)?;
             let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
             k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
             let id = k
                 .vmos
-                .create_in(k.jobs, end - first, JobId::ROOT)
+                .create_in(k.jobs, end - first, JobId::ROOT, uid)
                 .map_err(|_| LoadError::NoMemory)?;
             vmo_ids.push(id);
             k.vmos
-                .write(k.mm, k.jobs, id, seg.vaddr % 4096, bytes)
+                .write(k.mm, k.jobs, id.id, seg.vaddr % 4096, bytes)
                 .map_err(|_| LoadError::NoMemory)?;
             // (the page tables are built and charged to the root job as `process_map` does it, exactly: T297)
             aspace
@@ -123,6 +124,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
                 .map_region(k.vmos, first * 4096, end - first, id, 0, seg.perms)
                 .map_err(|_| LoadError::NoMemory)?;
         }
+        let uid = mem.uids(1).map_err(|_| LoadError::NoMemory)?;
         let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
         k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
                                                                 // (KLIM4, OD407 (4): the main stack is 8 MiB reserved, a RESERVE VMO of which the top `STACK_COMMIT_INITIAL` pages are committed (and charged) now, and
@@ -130,14 +132,14 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
                                                                 // a fault builds none)
         let stack = k
             .vmos
-            .create_with(k.jobs, STACK_RESERVE_PAGES, JobId::ROOT, true)
+            .create_with(k.jobs, STACK_RESERVE_PAGES, JobId::ROOT, true, uid)
             .map_err(|_| LoadError::NoMemory)?;
         vmo_ids.push(stack);
         k.vmos
             .commit(
                 k.mm,
                 k.jobs,
-                stack,
+                stack.id,
                 STACK_RESERVE_PAGES - abi::user::STACK_COMMIT_INITIAL,
                 abi::user::STACK_COMMIT_INITIAL,
             )
@@ -223,7 +225,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         aspace.destroy_user_in(&mut mem);
         for id in vmo_ids {
             let f = mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
+            let _ = f.vmos.release(f.mm, f.jobs, id.id);
         }
         if let Some(cell) = pooled {
             shared.as_pool.give(cell);
@@ -279,7 +281,7 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         aspace.destroy_user_in(&mut mem);
         for id in vmos {
             let f = mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
+            let _ = f.vmos.release(f.mm, f.jobs, id.id);
         }
         return Err(LoadError::NoMemory);
     }

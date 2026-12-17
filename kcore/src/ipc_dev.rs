@@ -278,7 +278,7 @@ pub fn vmo_of(
     v: &View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-) -> Result<(crate::ipc::ObjRef, u64), Status> {
+) -> Result<(crate::ipc::ObjRef, crate::aspace::VmoRef), Status> {
     let (r, id) = crate::ipc::resolve_in(
         v.cells(),
         table,

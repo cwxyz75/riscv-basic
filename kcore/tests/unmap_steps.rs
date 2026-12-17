@@ -35,14 +35,14 @@ fn fill(
 ) -> Vec<u64> {
     let mut ids = Vec::new();
     for i in 0..2u64 {
-        let id = vmos.create_in(jobs, 300, job).unwrap();
+        let id = vmos.create_in(jobs, 300, job, vmos.host_uids(1)).unwrap();
         let at = BASE + i * 301 * PAGE;
         a.map_region(vmos, at, 300, id, 0, Perms::RW).unwrap();
         for p in 0..300 {
             a.handle_fault(mm, vmos, jobs, at + p * PAGE, Access::Write)
                 .unwrap();
         }
-        ids.push(id);
+        ids.push(id.id);
     }
     ids
 }
@@ -67,7 +67,9 @@ fn dying_regions_are_no_regions_to_faults_maps_and_protects_and_the_list_holds()
     )
     .unwrap();
     // a map over it is in the way
-    let other = vmos.create_in(&mut jobs, 4, job).unwrap();
+    let other = vmos
+        .create_in(&mut jobs, 4, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(
         a.map_region(&mut vmos, BASE + 10 * PAGE, 4, other, 0, Perms::RW),
         Err(RegionError::Overlap)
@@ -103,7 +105,7 @@ fn dying_regions_are_no_regions_to_faults_maps_and_protects_and_the_list_holds()
     for id in ids {
         vmos.release(&mut mm, &mut jobs, id).unwrap();
     }
-    vmos.release(&mut mm, &mut jobs, other).unwrap();
+    vmos.release(&mut mm, &mut jobs, other.id).unwrap();
 }
 
 #[test]
@@ -151,7 +153,9 @@ fn a_protect_over_a_dying_region_finds_it_unmapped_and_a_second_unmap_shares_the
 fn a_scan_budget_stops_a_walk_over_empty_tables_and_the_walk_goes_on() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
     // one page touched in a 300-page region: the rest has no table
-    let id = vmos.create_in(&mut jobs, 300, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 300, job, vmos.host_uids(1))
+        .unwrap();
     a.map_region(&mut vmos, BASE, 300, id, 0, Perms::RW)
         .unwrap();
     a.handle_fault(
@@ -191,7 +195,7 @@ fn a_scan_budget_stops_a_walk_over_empty_tables_and_the_walk_goes_on() {
         assert!(n < 1000);
     }
     assert_eq!(a.region_count(), 0);
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
 }
 
@@ -275,7 +279,7 @@ fn a_snapshot_write_protect_in_the_window_of_a_stepped_protect_reaches_the_entri
         .unwrap();
     let changed = ids
         .iter()
-        .map(|&id| a.write_protect_vmo(&mut mm, id))
+        .map(|&id| a.write_protect_vmo(&mut mm, vmos.vr(id)))
         .sum::<u64>();
     assert!(
         changed > 0,
@@ -292,7 +296,9 @@ fn a_snapshot_write_protect_in_the_window_of_a_stepped_protect_reaches_the_entri
 fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
     let other_job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 50, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 50, job, vmos.host_uids(1))
+        .unwrap();
     a.set_owner_fresh(7);
     a.map_region(&mut vmos, BASE, 50, id, 0, Perms::RW).unwrap();
     let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
@@ -300,7 +306,7 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
     b.map_region(&mut vmos, BASE, 10, id, 20, Perms::R).unwrap();
     // (the walk over pages 0 .. 50 visits both owners in order; over 0 .. 20 only owner 7, whose window meets it)
     let owners = |first, pages| {
-        let mut w = MapperWalk::new(&vmos, id, first, pages);
+        let mut w = MapperWalk::new(&vmos, id.id, first, pages);
         let mut v = Vec::new();
         while let Some(x) = w.next_visit(&vmos) {
             v.push(x.owner);
@@ -316,15 +322,30 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
         _ => None,
     };
     // owner 9 (another job) maps pages 20..30
-    assert!(vmos.maps_other_job(id, 25, 1, job, &jobs_of));
-    assert!(!vmos.maps_other_job(id, 0, 20, job, &jobs_of));
-    assert!(!vmos.maps_other_job(id, 30, 20, job, &jobs_of));
-    assert!(vmos.maps_other_job(id, 0, u64::MAX, job, &jobs_of));
+    assert!(vmos.maps_other_job(id.id, 25, 1, job, &jobs_of));
+    assert!(!vmos.maps_other_job(id.id, 0, 20, job, &jobs_of));
+    assert!(!vmos.maps_other_job(id.id, 30, 20, job, &jobs_of));
+    assert!(vmos.maps_other_job(id.id, 0, u64::MAX, job, &jobs_of));
     // a PRIVATE child's own mapping shows the source's pages through it
     let c = vmos
-        .child_prepare(&mut jobs, id, 5, 10, job, kcore::aspace::ChildMode::Private)
+        .child_prepare(
+            &mut jobs,
+            id.id,
+            5,
+            10,
+            job,
+            kcore::aspace::ChildMode::Private,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, id, 5, 10, kcore::aspace::ChildMode::Private);
+    vmos.child_attach(
+        &mut jobs,
+        c.id,
+        id.id,
+        5,
+        10,
+        kcore::aspace::ChildMode::Private,
+    );
     let mut d = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     d.set_owner_fresh(11);
     d.map_region(&mut vmos, BASE, 10, c, 0, Perms::R).unwrap();
@@ -334,11 +355,11 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
         _ => None,
     };
     assert!(
-        vmos.maps_other_job(id, 7, 1, job, &jobs_of2),
+        vmos.maps_other_job(id.id, 7, 1, job, &jobs_of2),
         "page 7 of the source is page 2 of the child"
     );
-    assert!(!vmos.maps_other_job(id, 16, 4, job, &jobs_of2));
-    assert_eq!(MapperWalk::new(&vmos, id, 0, 50).bound(), 11);
+    assert!(!vmos.maps_other_job(id.id, 16, 4, job, &jobs_of2));
+    assert_eq!(MapperWalk::new(&vmos, id.id, 0, 50).bound(), 11);
 }
 
 /// T305 B (TLB2): a step gives no region's VMO reference back; it holds them in `Gone` for the caller, who shoots down first and only then
@@ -351,7 +372,9 @@ fn a_step_holds_the_references_of_regions_that_went_until_the_caller_releases_th
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
     let n = GONE_MAX as u64 + 4;
     for i in 0..n {
-        let id = vmos.create_in(&mut jobs, 2, job).unwrap();
+        let id = vmos
+            .create_in(&mut jobs, 2, job, vmos.host_uids(1))
+            .unwrap();
         let at = BASE + i * 3 * PAGE;
         a.map_region(&mut vmos, at, 2, id, 0, Perms::RW).unwrap();
         for p in 0..2 {
@@ -359,7 +382,7 @@ fn a_step_holds_the_references_of_regions_that_went_until_the_caller_releases_th
                 .unwrap();
         }
         // (the creator's reference goes: the region is the last holder)
-        vmos.release(&mut mm, &mut jobs, id).unwrap();
+        vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     }
     let (live, free) = (vmos.count(), mm.db.free_count());
     let end = BASE + n * 3 * PAGE;
@@ -413,7 +436,10 @@ fn a_step_with_translations_to_flush_stays_in_one_family() {
     for i in 0..2u64 {
         let f = acc.fresh().unwrap();
         f.vmos.reserve_one().unwrap();
-        let id = f.vmos.create_in(f.jobs, 4, job).unwrap();
+        let id = f
+            .vmos
+            .create_in(f.jobs, 4, job, f.vmos.host_uids(1))
+            .unwrap();
         a.map_region(f.vmos, BASE + i * 8 * PAGE, 4, id, 0, Perms::RW)
             .unwrap();
         a.handle_fault(f.mm, f.vmos, f.jobs, BASE + i * 8 * PAGE, Access::Write)

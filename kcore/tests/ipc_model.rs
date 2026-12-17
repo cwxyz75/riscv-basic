@@ -1265,8 +1265,18 @@ fn peek_predicts_exactly_what_a_read_would_do() {
 #[test]
 fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
     let (mut reg, mut t) = world();
-    let v1 = vmo_object_create(&mut reg.cx(), &mut t, 101).unwrap();
-    let v2 = vmo_object_create(&mut reg.cx(), &mut t, 102).unwrap();
+    let v1 = vmo_object_create(
+        &mut reg.cx(),
+        &mut t,
+        kcore::aspace::VmoRef { id: 101, uid: 101 },
+    )
+    .unwrap();
+    let v2 = vmo_object_create(
+        &mut reg.cx(),
+        &mut t,
+        kcore::aspace::VmoRef { id: 102, uid: 102 },
+    )
+    .unwrap();
     let (p1, p1_obj) = process_object_create(&mut reg.cx(), &mut t, 7, true).unwrap();
     let (_c1, _c2) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let e = event_create(&mut reg.cx(), &mut t).unwrap();
@@ -1284,7 +1294,7 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
         .into_iter()
         .filter_map(|o| {
             if let KObj::Vmo(id) = o {
-                Some(id)
+                Some(id.id)
             } else {
                 None
             }
@@ -1306,7 +1316,12 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
     let mut t = HandleTable::new(64);
     let (x, w) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let (z, y) = channel_create(&mut reg.cx(), &mut t).unwrap();
-    let v = vmo_object_create(&mut reg.cx(), &mut t, 555).unwrap();
+    let v = vmo_object_create(
+        &mut reg.cx(),
+        &mut t,
+        kcore::aspace::VmoRef { id: 555, uid: 555 },
+    )
+    .unwrap();
     channel_write(&mut reg.cx(), &mut t, y, b"", &[x]).unwrap();
     channel_write(&mut reg.cx(), &mut t, w, b"", &[z, v]).unwrap(); // z and the VMO ride in x's queue
     t.close(&mut reg.cx(), w).unwrap();
@@ -1323,7 +1338,7 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
         .into_iter()
         .filter_map(|o| {
             if let KObj::Vmo(id) = o {
-                Some(id)
+                Some(id.id)
             } else {
                 None
             }
@@ -1336,10 +1351,18 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
 #[test]
 fn process_and_vmo_handles_check_type_and_rights() {
     let (mut reg, mut t) = world();
-    let v = vmo_object_create(&mut reg.cx(), &mut t, 9).unwrap();
+    let v = vmo_object_create(
+        &mut reg.cx(),
+        &mut t,
+        kcore::aspace::VmoRef { id: 9, uid: 9 },
+    )
+    .unwrap();
     let (p, pobj) = process_object_create(&mut reg.cx(), &mut t, 3, true).unwrap();
     let e = event_create(&mut reg.cx(), &mut t).unwrap();
-    assert_eq!(vmo_of(&reg.reg, &t, v, VmoRights::MAP), Ok(9));
+    assert_eq!(
+        vmo_of(&reg.reg, &t, v, VmoRights::MAP),
+        Ok(kcore::aspace::VmoRef { id: 9, uid: 9 })
+    );
     assert_eq!(
         vmo_of(&reg.reg, &t, p, Rights::NONE),
         Err(Status::WrongType)
@@ -1350,7 +1373,10 @@ fn process_and_vmo_handles_check_type_and_rights() {
     );
     let dup_v = t.duplicate(&mut reg.cx(), v, Rights::SAME).unwrap();
     let ro = t.replace(&mut reg.cx(), dup_v, Rights::READ).unwrap();
-    assert_eq!(vmo_of(&reg.reg, &t, ro, Rights::READ), Ok(9));
+    assert_eq!(
+        vmo_of(&reg.reg, &t, ro, Rights::READ),
+        Ok(kcore::aspace::VmoRef { id: 9, uid: 9 })
+    );
     assert_eq!(
         vmo_of(&reg.reg, &t, ro, Rights::WRITE),
         Err(Status::AccessDenied)

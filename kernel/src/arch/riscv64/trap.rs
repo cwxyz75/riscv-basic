@@ -923,6 +923,14 @@ fn trap_body(frame: &mut TrapFrame) {
             format_args!("kernel page fault with a memory lock held"),
         );
     }
+    kernel_page_fault(frame, cause, access);
+}
+
+/// The kernel's own page fault, handled in the kernel's address space (`trap_body`'s last step). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: the kernel's own fault path: va steps over the pages a fault mapped; sepc plus an instruction length stays in kernel text
+#[inline(never)]
+fn kernel_page_fault(frame: &mut TrapFrame, cause: u64, access: Access) {
     let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     match k

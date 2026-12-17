@@ -749,7 +749,7 @@ fn teardown_vmos(process: &Process) {
 
 /// The next VMO the process owned, taken out of its lists under its `PROC`: its own, then the spawn stacks'.
 #[inline(never)]
-fn next_owned_vmo(process: &Process) -> Option<u64> {
+fn next_owned_vmo(process: &Process) -> Option<kcore::aspace::VmoRef> {
     let mut g = process.lock();
     if let Some(id) = g.vmos.pop() {
         return Some(id);
@@ -762,11 +762,11 @@ fn next_owned_vmo(process: &Process) -> Option<u64> {
 /// `teardown_vmos`: how many pages VMO `id` has to give back in chunks (0 for one that is shared or not plain). A frame of its own (KT13: a
 /// section's session is a large local).
 #[inline(never)]
-fn teardown_vmo_pages(id: u64) -> u64 {
+fn teardown_vmo_pages(id: kcore::aspace::VmoRef) -> u64 {
     let mut mem = crate::vmofam::Session::call();
     let f = mem.fam(id);
-    if f.vmos.is_unshared_plain(id) {
-        f.vmos.pages(id).unwrap_or(0)
+    if f.vmos.is_unshared_plain(id.id) {
+        f.vmos.pages(id.id).unwrap_or(0)
     } else {
         0
     }
@@ -774,18 +774,18 @@ fn teardown_vmo_pages(id: u64) -> u64 {
 
 /// `teardown_vmos`: decommit `n` pages of VMO `id` from `first`, in one section. A frame of its own (KT13).
 #[inline(never)]
-fn teardown_vmo_chunk(id: u64, first: u64, n: u64) {
+fn teardown_vmo_chunk(id: kcore::aspace::VmoRef, first: u64, n: u64) {
     let mut mem = crate::vmofam::Session::call();
     let f = mem.fam(id);
-    let _ = f.vmos.decommit(f.mm, f.jobs, id, first, n);
+    let _ = f.vmos.decommit(f.mm, f.jobs, id.id, first, n);
 }
 
 /// `teardown_vmos`: release VMO `id`, in one section. A frame of its own (KT13).
 #[inline(never)]
-fn teardown_vmo_release(id: u64) {
+fn teardown_vmo_release(id: kcore::aspace::VmoRef) {
     let mut mem = crate::vmofam::Session::call();
     let f = mem.fam(id);
-    let _ = f.vmos.release(f.mm, f.jobs, id);
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
 }
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
@@ -912,7 +912,7 @@ fn stack_tables_step(pid: u64, job: kcore::job::JobId, (at, pages): (u64, u64)) 
 
 /// The end of `free_spawn_stack`: the thread's own reference on the stack's VMO goes, and a flush of what no table slice flushed. A frame of its own (KT13).
 #[inline(never)]
-fn stack_vmo_release(pid: u64, (tid, vmo): (Tid, u64), freed: u64) {
+fn stack_vmo_release(pid: u64, (tid, vmo): (Tid, kcore::aspace::VmoRef), freed: u64) {
     let _ = with_process(pid, |p| {
         let _ = p.lock().stacks.remove(&tid);
         let mut held = klock::aslock::AsCell::hold(&p.aspace);
@@ -922,7 +922,7 @@ fn stack_vmo_release(pid: u64, (tid, vmo): (Tid, u64), freed: u64) {
             crate::smp::flush_space(cell, &space.take_batch(), true);
         }
         let f = mem.fam(vmo);
-        let _ = f.vmos.release(f.mm, f.jobs, vmo);
+        let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
     });
 }
 

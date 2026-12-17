@@ -2250,7 +2250,7 @@ pub fn vmo_object_create(
     v: &mut View<'_, KObj>,
     table: &mut HandleTable,
     room: &mut CreateRoom<'_>,
-    (id, rights): (u64, Rights),
+    (id, rights): (crate::aspace::VmoRef, Rights),
     payer: Payer,
     jobs: &mut dyn JobsAt,
 ) -> Result<Handle, HotError> {
@@ -2540,7 +2540,7 @@ pub fn timer_create(
 #[derive(Default)]
 pub struct Closed {
     pub credit: Option<(JobId, usize, u64)>,
-    pub vmo: Option<u64>,
+    pub vmo: Option<crate::aspace::VmoRef>,
     gone: Option<crate::object::Destroyed<KObj>>,
 }
 

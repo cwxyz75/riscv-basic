@@ -24,7 +24,7 @@ fn begin(w: &mut World, d: DomainId, v: u64, first: u64, pages: u64) -> Begun {
     let mut pfns = vec![];
     w.vmos.retain_for_io(v, first, pages, &mut pfns).unwrap();
     let charge = charge_map(&w.jobs, job, pages).unwrap();
-    let rec = Record::new(v, first, pages, Access::ReadWrite).unwrap();
+    let rec = Record::new(w.vmos.vr(v), first, pages, Access::ReadWrite).unwrap();
     let cur = w.store.map_begin(d, rec).unwrap();
     Begun {
         cur,
@@ -68,9 +68,9 @@ fn setup(mem: &IoMem, pages: u64) -> (World<'_>, DomainId, u64, JobId) {
     let d = ready(&mut w, 4, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, pages, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, pages, job, w.vmos.host_uids(1))
         .unwrap();
-    (w, d, v, job)
+    (w, d, v.id, job)
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn a_destruction_begun_during_a_map_makes_it_roll_back_with_bad_state() {
     let mut det = w.store.destroy_complete(w.mem, &x).unwrap().unwrap();
     let mut got = vec![];
     while let Some(rel) = det.next_record() {
-        got.push((rel.vmo(), rel.pages()));
+        got.push((rel.vmo().id, rel.pages()));
         w.settle(rel);
     }
     w.finish(det);
@@ -243,7 +243,7 @@ fn a_destruction_completed_during_a_map_hands_the_record_back() {
     match step(&mut w, b.cur, b.first, &b.pfns) {
         MapStep::Failed(MapFailed::Dropped { released, tables }) => {
             b.charge.settle(&w.jobs, tables);
-            assert_eq!((released.vmo(), released.pages()), (v, n));
+            assert_eq!((released.vmo().id, released.pages()), (v, n));
             w.settle(released);
         }
         x => panic!("{x:?}"),
@@ -283,7 +283,7 @@ fn a_destruction_during_an_unmap_takes_the_record_and_the_unmap_is_ok() {
     let mut det = w.store.destroy_complete(w.mem, &x).unwrap().unwrap();
     let mut got = vec![];
     while let Some(rel) = det.next_record() {
-        got.push((rel.vmo(), rel.pages()));
+        got.push((rel.vmo().id, rel.pages()));
         w.settle(rel);
     }
     // the tables are freed a step at a time with nothing else held

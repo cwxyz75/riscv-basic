@@ -48,7 +48,7 @@ impl Step {
             let hi = 64u64.saturating_sub(u64::from(mask.leading_zeros()));
             MapperWalk::new(
                 vmos,
-                pick.vmo,
+                pick.vmo.id,
                 pick.base.saturating_add(lo),
                 hi.saturating_sub(lo),
             )
@@ -147,7 +147,7 @@ pub fn reclaim_settle<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> bool 
     let f = c.mem_mut().fam(step.pick.vmo);
     if step.used != 0 {
         f.vmos
-            .reclaim_keep(step.pick.vmo, step.pick.base, step.used);
+            .reclaim_keep(step.pick.vmo.id, step.pick.base, step.used);
     }
     kcore::reclaim::note_aged(u64::from(step.pick.aged.count_ones()));
     kcore::reclaim::note_kept(u64::from(kept.count_ones()));
@@ -158,7 +158,7 @@ pub fn reclaim_settle<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> bool 
 pub fn reclaim_begin<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> Option<RangeCall> {
     let (a, b) = step.pick.run?;
     let f = c.mem_mut().fam(step.pick.vmo);
-    match f.vmos.range_begin(f.jobs, step.pick.vmo, a, b, None) {
+    match f.vmos.range_begin(f.jobs, step.pick.vmo.id, a, b, None) {
         Ok(true) => Some(RangeCall { id: step.pick.vmo }),
         _ => None,
     }
@@ -172,7 +172,7 @@ pub fn reclaim_end<M: PhysMem>(
     finished: bool,
 ) {
     let f = c.mem_mut().fam(call.id);
-    let _ = f.vmos.range_end(f.mm, f.jobs, call.id, finished);
+    let _ = f.vmos.range_end(f.mm, f.jobs, call.id.id, finished);
     kcore::reclaim::note_dropped(dropped);
 }
 

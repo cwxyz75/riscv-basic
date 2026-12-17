@@ -90,7 +90,9 @@ fn run() {
     let spaces: Vec<AddressSpace> = (0..2)
         .map(|_| AddressSpace::new(PageTable::new(&mut mm).unwrap()))
         .collect();
-    let src = vmos.create_in(&mut jobs, PAGES, job).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, PAGES, job, vmos.host_uids(1))
+        .unwrap();
     for p in 0..PAGES {
         vmos.write(&mut mm, &mut jobs, src, p * PAGE, &[10 + p as u8])
             .unwrap();
@@ -111,7 +113,15 @@ fn run() {
     w.vmos.reserve_n(2).unwrap();
     let c = w
         .vmos
-        .child_prepare(&mut w.jobs, src, 0, PAGES, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            src,
+            0,
+            PAGES,
+            job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
         .child_attach(&mut w.jobs, c, src, 0, PAGES, ChildMode::Snapshot);
@@ -143,7 +153,15 @@ fn run() {
                             w.vmos.reserve_n(2).unwrap();
                             let c = w
                                 .vmos
-                                .child_prepare(&mut w.jobs, src, 0, PAGES, job, ChildMode::Snapshot)
+                                .child_prepare(
+                                    &mut w.jobs,
+                                    src,
+                                    0,
+                                    PAGES,
+                                    job,
+                                    ChildMode::Snapshot,
+                                    w.vmos.host_uids(2),
+                                )
                                 .unwrap();
                             w.vmos
                                 .child_attach(&mut w.jobs, c, src, 0, PAGES, ChildMode::Snapshot);

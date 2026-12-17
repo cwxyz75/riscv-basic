@@ -160,7 +160,7 @@ impl Waiters for WaitList<'_, WaitNode> {
         self.after(id)
     }
 
-    fn node(&self, id: NodeRef) -> (Tid, u64, u64) {
+    fn node(&self, id: NodeRef) -> (Tid, kcore::aspace::VmoRef, u64) {
         let n = self.at(id);
         let (v, p) = n.key();
         (n.tid(), v, p)
@@ -207,7 +207,7 @@ impl Sleepers for WaitList<'_, FenceSleeper> {
         self.after(id)
     }
 
-    fn sleeper(&self, id: Self::Id) -> (Tid, u64) {
+    fn sleeper(&self, id: Self::Id) -> (Tid, kcore::aspace::VmoRef) {
         let n = self.at(id);
         (n.tid(), n.vmo())
     }

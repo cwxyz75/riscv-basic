@@ -82,7 +82,9 @@ fn failing_after<T>(n: usize, f: impl FnOnce() -> T) -> T {
 
 /// The settle of 6.1 step 4, with only the store's half counted.
 fn settle_counted(w: &mut World, rel: Released) {
-    w.vmos.release(&mut w.mm, &mut w.jobs, rel.vmo()).unwrap();
+    w.vmos
+        .release(&mut w.mm, &mut w.jobs, rel.vmo().id)
+        .unwrap();
     w.vmos.drain_all(&mut w.mm, &mut w.jobs);
     let World {
         mem,
@@ -148,8 +150,15 @@ fn removal_and_the_fault_path_allocate_nothing_with_hundreds_of_mappings() {
     let vmos: Vec<u64> = (0..4)
         .map(|i| {
             w.vmos
-                .create_dma_in(&mut w.mm, &mut w.jobs, 16 + 60 * i, job)
+                .create_dma_in(
+                    &mut w.mm,
+                    &mut w.jobs,
+                    16 + 60 * i,
+                    job,
+                    w.vmos.host_uids(1),
+                )
                 .unwrap()
+                .id
         })
         .collect();
     let mut maps = vec![];
@@ -290,10 +299,10 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
     let d = ready(&mut w, 4, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 40, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 40, job, w.vmos.host_uids(1))
         .unwrap();
     for (first, pages) in [(0, 1), (3, 37), (0, 40)] {
-        let before = snapshot(&w, job, Some(d), Some(v));
+        let before = snapshot(&w, job, Some(d), Some(v.id));
         let mut n = 0;
         let mut record_failed = false;
         let iova = loop {
@@ -301,18 +310,18 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
             let r = failing_after(n, || {
                 let mut pfns = Vec::new();
                 w.vmos
-                    .retain_for_io(v, first, pages, &mut pfns)
+                    .retain_for_io(v.id, first, pages, &mut pfns)
                     .map_err(|_| "hold")?;
                 let charge = match charge_map(&w.jobs, job, pages) {
                     Ok(c) => c,
                     Err(_) => {
-                        w.vmos.release(&mut w.mm, &mut w.jobs, v).unwrap();
+                        w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
                         return Err("charge");
                     }
                 };
                 let Some(rec) = Record::new(v, first, pages, Access::ReadWrite) else {
                     charge.refund(&w.jobs);
-                    w.vmos.release(&mut w.mm, &mut w.jobs, v).unwrap();
+                    w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
                     return Err("record");
                 };
                 let World {
@@ -342,7 +351,7 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
                 Err(at) => {
                     record_failed |= at == "record";
                     assert_eq!(
-                        snapshot(&w, job, Some(d), Some(v)),
+                        snapshot(&w, job, Some(d), Some(v.id)),
                         before,
                         "map failing at allocation {n} ({at})"
                     );
@@ -356,17 +365,17 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
         assert_eq!(w.store.poll(&mut w.sim, iova.ticket), Fence::Done);
         assert_eq!(
             w.sim.read(4, iova.iova).unwrap() >> 12,
-            w.vmos.frame(v, first).unwrap()
+            w.vmos.frame(v.id, first).unwrap()
         );
         unmap_ok(&mut w, d, iova.iova, pages);
         assert_eq!(
-            snapshot(&w, job, Some(d), Some(v)),
+            snapshot(&w, job, Some(d), Some(v.id)),
             before,
             "and unmapped, all is as before"
         );
     }
     destroy_ok(&mut w, d);
-    w.close_vmo(v);
+    w.close_vmo(v.id);
     assert_eq!(kernel_bytes(&w, job), 0);
 }
 
@@ -465,12 +474,12 @@ fn queueing_again_allocates_nothing() {
     let d = ready(&mut w, 1, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
         .unwrap();
-    let iova = map_ok(&mut w, d, v, 0, 1, Access::Read);
+    let iova = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
     // fill the stalled queue with maps until one is not queued
     let mut m = loop {
-        match w.map(d, v, 0, 1, Access::Read, None) {
+        match w.map(d, v.id, 0, 1, Access::Read, None) {
             MapStart::Wait(m) => {
                 if w.store.poll(&mut w.sim, m.ticket) == Fence::Unqueued {
                     break m;
@@ -513,7 +522,7 @@ fn queueing_again_allocates_nothing() {
         w.store.complete(&p).unwrap().is_none(),
         "the destruction took it"
     );
-    w.close_vmo(v);
+    w.close_vmo(v.id);
     assert_eq!(kernel_bytes(&w, job), 0);
 }
 

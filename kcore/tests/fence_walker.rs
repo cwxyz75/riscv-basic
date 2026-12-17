@@ -8,9 +8,13 @@ fn two_vmos() -> (Vmos, u64, u64) {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_n(2).unwrap();
-    let a = vmos.create_in(&mut jobs, 4, job).unwrap();
-    let b = vmos.create_in(&mut jobs, 4, job).unwrap();
-    (vmos, a, b)
+    let a = vmos
+        .create_in(&mut jobs, 4, job, vmos.host_uids(1))
+        .unwrap();
+    let b = vmos
+        .create_in(&mut jobs, 4, job, vmos.host_uids(1))
+        .unwrap();
+    (vmos, a.id, b.id)
 }
 
 #[test]

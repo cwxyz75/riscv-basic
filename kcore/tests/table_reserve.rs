@@ -75,7 +75,8 @@ fn random_model<F: PageTableFormat>() {
                         "{ctx}: and no more frames"
                     );
                     let vmo = vmos.create(&mut jobs, n);
-                    a.map_region(&mut vmos, start, n, vmo, 0, Perms::RW)
+                    let vr_3530 = vmos.vr(vmo);
+                    a.map_region(&mut vmos, start, n, vr_3530, 0, Perms::RW)
                         .unwrap();
                     vmos.release(&mut mm, &mut jobs, vmo).unwrap();
                     pages.extend((0..n).map(|p| start + p * 4096));

@@ -39,7 +39,13 @@ fn one_of_each(k: &mut Kit) -> Vec<(&'static str, Handle)> {
     out.push(("port", ipc::port_create_in(&mut reg.cx(), t, q!()).unwrap()));
     out.push((
         "vmo",
-        ipc::vmo_object_create_in(&mut reg.cx(), t, 9, q!()).unwrap(),
+        ipc::vmo_object_create_in(
+            &mut reg.cx(),
+            t,
+            kcore::aspace::VmoRef { id: 9, uid: 9 },
+            q!(),
+        )
+        .unwrap(),
     ));
     let (h, _) = ipc::process_object_create_in(&mut reg.cx(), t, 3, false, q!()).unwrap();
     out.push(("process", h));

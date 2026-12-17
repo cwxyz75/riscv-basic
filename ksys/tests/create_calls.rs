@@ -506,23 +506,25 @@ mod payer {
             // (the setup is charged to the root: it is not what the cases measure)
             for pid in [2, 3] {
                 let code = vmos.create(&mut jobs, 1);
+                let vr_code = vmos.vr(code);
                 us.shared
                     .procs
                     .get(&pid)
                     .unwrap()
                     .aspace
                     .held_mut()
-                    .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+                    .map_region(&mut vmos, CODE, 1, vr_code, 0, Perms::RX.user())
                     .unwrap();
             }
             let rec = vmos.create(&mut jobs, 1);
+            let vr_rec = vmos.vr(rec);
             us.shared
                 .procs
                 .get(&1)
                 .unwrap()
                 .aspace
                 .held_mut()
-                .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
+                .map_region(&mut vmos, REC, 1, vr_rec, 0, Perms::RW.user())
                 .unwrap();
             let mut r = R {
                 us,
@@ -563,7 +565,10 @@ mod payer {
             )
             .unwrap()
             .0;
-            let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
+            let id = r
+                .vmos
+                .create_in(&mut r.jobs, 4, JobId::ROOT, r.vmos.host_uids(1))
+                .unwrap();
             r.source = ipc::vmo_object_create_in(
                 &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),

@@ -76,9 +76,19 @@ mod real {
         let mut jobs = Jobs::new();
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         vmos.reserve_n(2).unwrap();
-        let root = vmos.create_in(&mut jobs, PAGES, job).unwrap();
+        let root = vmos
+            .create_in(&mut jobs, PAGES, job, vmos.host_uids(1))
+            .unwrap();
         let child = vmos
-            .child_prepare(&mut jobs, root, 0, PAGES, job, ChildMode::Private)
+            .child_prepare(
+                &mut jobs,
+                root,
+                0,
+                PAGES,
+                job,
+                ChildMode::Private,
+                vmos.host_uids(2),
+            )
             .unwrap();
         vmos.child_attach(&mut jobs, child, root, 0, PAGES, ChildMode::Private);
         let mut spaces = Vec::new();

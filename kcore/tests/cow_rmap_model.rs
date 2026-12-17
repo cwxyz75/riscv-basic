@@ -82,14 +82,16 @@ impl W {
         let mut jobs = Jobs::new();
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         vmos.reserve_one().unwrap();
-        let root = vmos.create_in(&mut jobs, ROOT_PAGES, job).unwrap();
+        let root = vmos
+            .create_in(&mut jobs, ROOT_PAGES, job, vmos.host_uids(1))
+            .unwrap();
         W {
             mm,
             vmos,
             jobs,
             job,
-            root,
-            nodes: vec![(root, ROOT_PAGES)],
+            root: root.id,
+            nodes: vec![(root.id, ROOT_PAGES)],
             spaces: Vec::new(),
             next_owner: 10,
             rng: Rng::new(seed),
@@ -136,6 +138,7 @@ impl W {
     fn map_node(&mut self, i: usize, (id, size): (u64, u64)) {
         let first = self.rng.below(size);
         let pages = 1 + self.rng.below(size - first);
+        let vr_id = self.vmos.vr(id);
         let sp = &mut self.spaces[i];
         let at = BASE + sp.next_slot * SLOT * PAGE;
         sp.next_slot += 1;
@@ -155,7 +158,7 @@ impl W {
                     &mut self.vmos,
                     at + off * PAGE,
                     n,
-                    id,
+                    vr_id,
                     first + off,
                     Perms::RW,
                 )
@@ -254,15 +257,20 @@ impl W {
                 if self.vmos.reserve_n(2).is_err() {
                     return;
                 }
-                let Ok(c) =
-                    self.vmos
-                        .child_prepare(&mut self.jobs, src, off, pages, self.job, mode)
-                else {
+                let Ok(c) = self.vmos.child_prepare(
+                    &mut self.jobs,
+                    src,
+                    off,
+                    pages,
+                    self.job,
+                    mode,
+                    self.vmos.host_uids(2),
+                ) else {
                     return;
                 };
                 self.vmos
-                    .child_attach(&mut self.jobs, c, src, off, pages, mode);
-                self.nodes.push((c, pages));
+                    .child_attach(&mut self.jobs, c.id, src, off, pages, mode);
+                self.nodes.push((c.id, pages));
             }
             90..=99 if self.nodes.len() > 1 => {
                 // the test's reference on a child goes: it dies with its last mapping, and a hidden node left with one child merges into it
@@ -297,7 +305,7 @@ impl W {
             return;
         }
         let r = rs[self.rng.below(rs.len() as u64) as usize];
-        let Some(&(_, size)) = self.nodes.iter().find(|(id, _)| *id == r.vmo) else {
+        let Some(&(_, size)) = self.nodes.iter().find(|(id, _)| *id == r.vmo.id) else {
             return;
         };
         let n = 1 + self.rng.below(4);
@@ -357,7 +365,7 @@ impl W {
                             return Some(format!(
                                 "owner {} still maps a taken frame at {va:#x} (VMO {:#x} page {})",
                                 sp.owner,
-                                r.vmo,
+                                r.vmo.id,
                                 r.vmo_page + p
                             ));
                         }
@@ -480,7 +488,7 @@ impl W {
         let mut flagged = Vec::new();
         for (i, sp) in self.spaces.iter().enumerate() {
             for r in sp.a.regions_info() {
-                let Some(&b) = bases.get(&r.vmo) else {
+                let Some(&b) = bases.get(&r.vmo.id) else {
                     continue;
                 };
                 for p in 0..r.pages {
@@ -516,7 +524,7 @@ impl W {
                 },
             };
             let Some(v) = v else { break };
-            visited.insert((v.node, v.owner));
+            visited.insert((v.node.id, v.owner));
             if let Some((first, m, up)) = v.age_window(leaf, mask) {
                 if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
                     used |= sp.a.age_vmo_pages(&mut self.mm, v.node, first, m) << up;
@@ -551,7 +559,7 @@ impl W {
     fn apply(&mut self, v: &Step) {
         let (first, count) = v.span;
         if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
-            sp.a.unmap_vmo_pages(&mut self.mm, v.node, first, count);
+            sp.a.unmap_vmo_pages(&mut self.mm, self.vmos.vr(v.node), first, count);
         }
     }
 
@@ -685,7 +693,7 @@ impl Step {
     fn of(v: Visit) -> Step {
         Step {
             owner: v.owner,
-            node: v.node,
+            node: v.node.id,
             span: v.span(),
         }
     }
@@ -727,7 +735,8 @@ fn owner_major_next(
 fn commit_root(w: &mut W) {
     let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
     a.set_owner_fresh(w.next_owner);
-    a.map_region(&mut w.vmos, BASE, ROOT_PAGES, w.root, 0, Perms::RW)
+    let vr_root = w.vmos.vr(w.root);
+    a.map_region(&mut w.vmos, BASE, ROOT_PAGES, vr_root, 0, Perms::RW)
         .unwrap();
     for p in 0..ROOT_PAGES {
         a.handle_fault(
@@ -897,10 +906,11 @@ fn private_fan(k: u64) -> (usize, u64) {
                 ROOT_PAGES,
                 w.job,
                 ChildMode::Private,
+                w.vmos.host_uids(2),
             )
             .unwrap();
         w.vmos
-            .child_attach(&mut w.jobs, c, w.root, 0, ROOT_PAGES, ChildMode::Private);
+            .child_attach(&mut w.jobs, c.id, w.root, 0, ROOT_PAGES, ChildMode::Private);
         let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
         a.set_owner_fresh(w.next_owner);
         w.next_owner += 1;
@@ -948,20 +958,28 @@ fn small_in_large(k: u64) -> (usize, u64) {
         w.vmos.reserve_n(2).unwrap();
         let c = w
             .vmos
-            .child_prepare(&mut w.jobs, src, 0, ROOT_PAGES, w.job, ChildMode::Private)
+            .child_prepare(
+                &mut w.jobs,
+                src,
+                0,
+                ROOT_PAGES,
+                w.job,
+                ChildMode::Private,
+                w.vmos.host_uids(2),
+            )
             .unwrap();
         w.vmos
-            .child_attach(&mut w.jobs, c, src, 0, ROOT_PAGES, ChildMode::Private);
-        w.new_space(Some((c, ROOT_PAGES)));
+            .child_attach(&mut w.jobs, c.id, src, 0, ROOT_PAGES, ChildMode::Private);
+        w.new_space(Some((c.id, ROOT_PAGES)));
         c
     };
     let root = w.root;
     let mid = child(&mut w, root);
-    child(&mut w, mid);
+    child(&mut w, mid.id);
     for _ in 0..k {
         child(&mut w, root);
     }
-    let mut walk = MapperWalk::new(&w.vmos, mid, 0, ROOT_PAGES);
+    let mut walk = MapperWalk::new(&w.vmos, mid.id, 0, ROOT_PAGES);
     let mut visits = 0;
     while walk.next_visit(&w.vmos).is_some() {
         visits += 1;
@@ -999,10 +1017,11 @@ fn a_fault_around_does_not_map_an_inherited_page_in_transit() {
             ROOT_PAGES,
             w.job,
             ChildMode::Private,
+            w.vmos.host_uids(2),
         )
         .unwrap();
     w.vmos
-        .child_attach(&mut w.jobs, c, w.root, 0, ROOT_PAGES, ChildMode::Private);
+        .child_attach(&mut w.jobs, c.id, w.root, 0, ROOT_PAGES, ChildMode::Private);
     let pfn = w
         .vmos
         .swap_begin(w.root, 1, &|_| false)
@@ -1041,11 +1060,12 @@ fn the_aging_window_of_a_node_below_at_and_above_the_leaf() {
                 ROOT_PAGES - off,
                 w.job,
                 ChildMode::Private,
+                w.vmos.host_uids(2),
             )
             .unwrap();
         w.vmos.child_attach(
             &mut w.jobs,
-            c,
+            c.id,
             w.root,
             off,
             ROOT_PAGES - off,
@@ -1186,7 +1206,7 @@ impl W {
         let mut out = Vec::new();
         for (i, sp) in self.spaces.iter().enumerate() {
             for r in sp.a.regions_info() {
-                if r.vmo == vmo && r.vmo_page <= p && p < r.vmo_page + r.pages {
+                if r.vmo == self.vmos.vr(vmo) && r.vmo_page <= p && p < r.vmo_page + r.pages {
                     out.push((i, r.start + (p - r.vmo_page) * PAGE));
                 }
             }
@@ -1233,7 +1253,8 @@ impl W {
         let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
         a.set_owner_fresh(self.next_owner);
         self.next_owner += 1;
-        a.map_region(&mut self.vmos, BASE, 1, child, q, Perms::R)
+        let vr_child = self.vmos.vr(child);
+        a.map_region(&mut self.vmos, BASE, 1, vr_child, q, Perms::R)
             .ok()?;
         let r = a
             .handle_fault(
@@ -1257,7 +1278,8 @@ impl W {
         for _ in 0..3 {
             let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
             a.set_owner_fresh(self.next_owner);
-            if a.map_region(&mut self.vmos, BASE, size, id, 0, Perms::RW)
+            let vr_id = self.vmos.vr(id);
+            if a.map_region(&mut self.vmos, BASE, size, vr_id, 0, Perms::RW)
                 .is_err()
             {
                 a.destroy(&mut self.mm, &mut self.vmos, &mut self.jobs);
@@ -1306,18 +1328,25 @@ impl W {
             pages,
             self.job,
             ChildMode::Snapshot,
+            self.vmos.host_uids(2),
         ) else {
             return Ok(());
         };
         // the call's first section: the attach, the fence and the walk's start, in one hold of the family's lock
-        self.vmos
-            .child_attach(&mut self.jobs, child, src, off, pages, ChildMode::Snapshot);
+        self.vmos.child_attach(
+            &mut self.jobs,
+            child.id,
+            src,
+            off,
+            pages,
+            ChildMode::Snapshot,
+        );
         if fenced {
-            self.vmos.snapshot_fence(src, child);
+            self.vmos.snapshot_fence(src, child.id);
         }
         // a space of the caller's maps the child writable and stores to the second word of its pages (the fence holds the child's copies off too: a
         // copy made now would miss a store through a translation of the source not yet visited)
-        self.map_child_writer(child, pages);
+        self.map_child_writer(child.id, pages);
         let mut child_last: Vec<Option<u64>> = vec![None; pages as usize];
         let mut owing = BTreeSet::new();
         let mut val = 0xc0de_0000u64;
@@ -1337,7 +1366,7 @@ impl W {
                     40..=49 => {
                         let q = self.rng.below(HOT.min(pages));
                         val += 1;
-                        if self.child_store(child, q, &mut owing, val) {
+                        if self.child_store(child.id, q, &mut owing, val) {
                             child_last[q as usize] = Some(val);
                         }
                     }
@@ -1365,15 +1394,15 @@ impl W {
         }
         // the walk's last section
         if fenced {
-            self.vmos.snapshot_unfence(src, child);
+            self.vmos.snapshot_unfence(self.vmos.vr(src), child);
         }
         // (the call returns: every thread that logged a copy has synced it)
         self.sync();
-        let mut result = self.snapshot_agrees(src, child, (off, size), &mut last);
+        let mut result = self.snapshot_agrees(src, child.id, (off, size), &mut last);
         // the child's own stores are its own
         for (q, want) in child_last.iter().enumerate() {
             if let (Some(want), Ok(())) = (want, &result) {
-                let seen = self.child_shows_word(child, q as u64, 1);
+                let seen = self.child_shows_word(child.id, q as u64, 1);
                 if seen != Some(*want) {
                     result = Err(format!(
                         "the child lost its own store at its page {q}: {seen:x?}, stored {want:#x}"
@@ -1382,7 +1411,7 @@ impl W {
             }
         }
         self.vmos
-            .release(&mut self.mm, &mut self.jobs, child)
+            .release(&mut self.mm, &mut self.jobs, child.id)
             .unwrap();
         self.sync();
         self.audit()?;
@@ -1393,7 +1422,8 @@ impl W {
     fn map_child_writer(&mut self, child: u64, pages: u64) {
         let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
         a.set_owner_fresh(self.next_owner);
-        if a.map_region(&mut self.vmos, BASE, pages, child, 0, Perms::RW)
+        let vr_55986 = self.vmos.vr(child);
+        if a.map_region(&mut self.vmos, BASE, pages, vr_55986, 0, Perms::RW)
             .is_err()
         {
             a.destroy(&mut self.mm, &mut self.vmos, &mut self.jobs);
@@ -1546,7 +1576,8 @@ impl W {
         for _ in 0..n {
             let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
             a.set_owner_fresh(self.next_owner);
-            a.map_region(&mut self.vmos, BASE, size, id, 0, Perms::RW)
+            let vr_62035 = self.vmos.vr(id);
+            a.map_region(&mut self.vmos, BASE, size, vr_62035, 0, Perms::RW)
                 .unwrap();
             for p in 0..size {
                 let acc = if write { Access::Write } else { Access::Read };
@@ -1609,32 +1640,40 @@ impl W {
     fn supply_walk(&mut self, fenced: bool) -> Result<(), String> {
         let size = 2 + self.rng.below(6);
         self.vmos.reserve_one().unwrap();
-        let src = self.vmos.create_in(&mut self.jobs, size, self.job).unwrap();
+        let src = self
+            .vmos
+            .create_in(&mut self.jobs, size, self.job, self.vmos.host_uids(1))
+            .unwrap();
         self.vmos
             .write(
                 &mut self.mm,
                 &mut self.jobs,
-                src,
+                src.id,
                 0,
                 &vec![0x5a; (size * PAGE) as usize],
             )
             .unwrap();
         self.vmos.reserve_one().unwrap();
-        let dst = self
-            .vmos
-            .create_pager_in(&mut self.jobs, size, self.job, (7, None), 0x77);
+        let dst = self.vmos.create_pager_in(
+            &mut self.jobs,
+            size,
+            self.job,
+            (7, None),
+            0x77,
+            self.vmos.host_uids(1),
+        );
         let (n, write) = (1 + self.rng.below(3) as usize, self.rng.chance(50));
-        self.mappers((src, size), n, write);
+        self.mappers((src.id, size), n, write);
         self.vmos
-            .supply_hold(src, 0, size)
+            .supply_hold(src.id, 0, size)
             .map_err(|e| format!("supply_hold: {e:?}"))?;
         if !fenced {
-            self.vmos.supply_end(src);
+            self.vmos.supply_end(src.id);
         }
-        let mut walk = budgeted(MapperWalk::own(&self.vmos, src, 0, size));
+        let mut walk = budgeted(MapperWalk::own(&self.vmos, src.id, 0, size));
         loop {
             for _ in 0..self.rng.below(4) {
-                self.touch_op((src, size));
+                self.touch_op((src.id, size));
                 self.audit()?;
             }
             let v = match step(&mut walk, &self.vmos) {
@@ -1650,11 +1689,11 @@ impl W {
         if !fenced {
             // (the mark again for the move, which wants it)
             self.vmos
-                .supply_hold(src, 0, size)
+                .supply_hold(src.id, 0, size)
                 .map_err(|e| format!("supply_hold: {e:?}"))?;
         }
         let frames: HashSet<Pfn> = (0..size)
-            .filter_map(|p| self.vmos.own_frame(src, p))
+            .filter_map(|p| self.vmos.own_frame(src.id, p))
             .collect();
         let moved = {
             let mut one = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
@@ -1673,38 +1712,48 @@ impl W {
     fn writeback_walk(&mut self, stop_at_first: bool) -> Result<(), String> {
         let size = 2 + self.rng.below(6);
         self.vmos.reserve_one().unwrap();
-        let src = self.vmos.create_in(&mut self.jobs, size, self.job).unwrap();
+        let src = self
+            .vmos
+            .create_in(&mut self.jobs, size, self.job, self.vmos.host_uids(1))
+            .unwrap();
         self.vmos
             .write(
                 &mut self.mm,
                 &mut self.jobs,
-                src,
+                src.id,
                 0,
                 &vec![0x5a; (size * PAGE) as usize],
             )
             .unwrap();
         self.vmos.reserve_one().unwrap();
-        let pv = self
-            .vmos
-            .create_pager_in(&mut self.jobs, size, self.job, (7, None), 0x78);
+        let pv = self.vmos.create_pager_in(
+            &mut self.jobs,
+            size,
+            self.job,
+            (7, None),
+            0x78,
+            self.vmos.host_uids(1),
+        );
         self.vmos
-            .supply(&mut self.mm, &mut self.jobs, pv, 0, size, src, 0)
+            .supply(&mut self.mm, &mut self.jobs, pv.id, 0, size, src.id, 0)
             .map_err(|e| format!("supply: {e:?}"))?;
         let n = 2 + self.rng.below(3) as usize;
-        self.mappers((pv, size), n, true);
+        self.mappers((pv.id, size), n, true);
         let moved = self
             .vmos
-            .writeback_begin(pv, 0, size)
+            .writeback_begin(pv.id, 0, size)
             .map_err(|e| format!("{e:?}"))?;
         if moved == 0 {
             return Ok(());
         }
-        self.vmos.protect_begin(pv).map_err(|e| format!("{e:?}"))?;
-        let mut walk = budgeted(MapperWalk::own(&self.vmos, pv, 0, size));
+        self.vmos
+            .protect_begin(pv.id)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut walk = budgeted(MapperWalk::own(&self.vmos, pv.id, 0, size));
         let mut visits = 0;
         loop {
             for _ in 0..self.rng.below(4) {
-                self.touch_op((pv, size));
+                self.touch_op((pv.id, size));
                 self.audit()?;
             }
             if stop_at_first && visits > 0 {
@@ -1721,13 +1770,13 @@ impl W {
                 sp.a.write_protect_vmo_range(&mut self.mm, v.node, first, count);
             }
         }
-        self.vmos.protect_end(pv);
+        self.vmos.protect_end(pv.id);
         // PG2: a page in transit has no writable translation anywhere
         for p in 0..size {
-            if self.vmos.page_state(pv, p) != Some(kcore::pagemap::PageState::Transit) {
+            if self.vmos.page_state(pv.id, p) != Some(kcore::pagemap::PageState::Transit) {
                 continue;
             }
-            for (i, va) in self.mappers_of(pv, p) {
+            for (i, va) in self.mappers_of(pv.id, p) {
                 if self.spaces[i]
                     .a
                     .table()
@@ -1890,7 +1939,7 @@ impl L {
         let mut c: BTreeSet<u64> = self.w.nodes.iter().map(|n| n.0).collect();
         for sp in &self.w.spaces {
             for r in sp.a.regions_info() {
-                c.insert(r.vmo);
+                c.insert(r.vmo.id);
             }
         }
         c
@@ -1966,7 +2015,7 @@ impl L {
             for r in sp.a.regions_info() {
                 for p in 0..r.pages {
                     let q = r.vmo_page + p;
-                    if !vmos.frame_info(r.vmo, q).is_some_and(|(_, own)| own) {
+                    if !vmos.frame_info(r.vmo.id, q).is_some_and(|(_, own)| own) {
                         sp.a.write_protect_vmo_range(mm, r.vmo, q, 1);
                     }
                 }
@@ -2109,7 +2158,8 @@ impl L {
                 }
                 for sp in &self.w.spaces {
                     for r in sp.a.regions_info() {
-                        if r.vmo != d || q < r.vmo_page || q >= r.vmo_page + r.pages {
+                        if r.vmo != self.w.vmos.vr(d) || q < r.vmo_page || q >= r.vmo_page + r.pages
+                        {
                             continue;
                         }
                         let va = r.start + (q - r.vmo_page) * PAGE;
@@ -2144,11 +2194,11 @@ impl L {
                         continue;
                     };
                     if t.perms.write
-                        && self.w.vmos.frame_info(r.vmo, r.vmo_page + p) != Some((t.pfn, true))
+                        && self.w.vmos.frame_info(r.vmo.id, r.vmo_page + p) != Some((t.pfn, true))
                     {
                         return Err(format!(
                             "owner {} maps {va:#x} writable to a page its VMO {:#x} does not own",
-                            sp.owner, r.vmo
+                            sp.owner, r.vmo.id
                         ));
                     }
                 }
@@ -2256,7 +2306,8 @@ fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
     let mk = |w: &mut W, vmo: u64| {
         let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
         a.set_owner_fresh(w.next_owner);
-        a.map_region(&mut w.vmos, BASE, 1, vmo, 0, Perms::RW)
+        let vr_vmo = w.vmos.vr(vmo);
+        a.map_region(&mut w.vmos, BASE, 1, vr_vmo, 0, Perms::RW)
             .unwrap();
         a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Read)
             .unwrap();
@@ -2272,17 +2323,26 @@ fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
     w.vmos.reserve_n(2).unwrap();
     let b = w
         .vmos
-        .child_prepare(&mut w.jobs, root, 0, ROOT_PAGES, w.job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            root,
+            0,
+            ROOT_PAGES,
+            w.job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
-        .child_attach(&mut w.jobs, b, root, 0, ROOT_PAGES, ChildMode::Snapshot);
+        .child_attach(&mut w.jobs, b.id, root, 0, ROOT_PAGES, ChildMode::Snapshot);
     {
+        let rroot = w.vmos.vr(root);
         let W { spaces, mm, .. } = &mut w;
         for sp in spaces.iter_mut() {
-            sp.a.write_protect_vmo_range(mm, root, 0, ROOT_PAGES);
+            sp.a.write_protect_vmo_range(mm, rroot, 0, ROOT_PAGES);
         }
     }
-    mk(&mut w, b);
+    mk(&mut w, b.id);
     w.vmos.set_logger(1);
     w.spaces[0]
         .a
@@ -2400,12 +2460,13 @@ fn huge_family(k: u64) -> (usize, u64, u64, u64, u64) {
                 ROOT_PAGES,
                 w.job,
                 ChildMode::Private,
+                w.vmos.host_uids(2),
             )
             .unwrap();
         w.vmos
-            .child_attach(&mut w.jobs, c, w.root, 0, ROOT_PAGES, ChildMode::Private);
+            .child_attach(&mut w.jobs, c.id, w.root, 0, ROOT_PAGES, ChildMode::Private);
         if i % every == 0 && i / every < k {
-            w.new_space(Some((c, ROOT_PAGES)));
+            w.new_space(Some((c.id, ROOT_PAGES)));
         }
     }
     let mut walk = MapperWalk::new(&w.vmos, w.root, 0, ROOT_PAGES);
@@ -2458,7 +2519,10 @@ fn a_walk_over_a_family_of_65535_nodes_does_bounded_work_a_step_and_each_node_on
 fn a_walk_through_a_long_list_of_entries_does_bounded_work_a_step_and_still_finds_the_owner() {
     let mut w = W::new(4);
     w.vmos.reserve_one().unwrap();
-    let big = w.vmos.create_in(&mut w.jobs, 6000, w.job).unwrap();
+    let big = w
+        .vmos
+        .create_in(&mut w.jobs, 6000, w.job, w.vmos.host_uids(1))
+        .unwrap();
     let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
     a.set_owner_fresh(w.next_owner);
     for i in 0..3000u64 {
@@ -2472,7 +2536,7 @@ fn a_walk_through_a_long_list_of_entries_does_bounded_work_a_step_and_still_find
         a,
         next_slot: 1,
     });
-    let mut walk = MapperWalk::new(&w.vmos, big, 0, 1);
+    let mut walk = MapperWalk::new(&w.vmos, big.id, 0, 1);
     let (mut visits, mut steps, mut most) = (0, 0u64, 0u64);
     loop {
         let before = walk.work();
@@ -2500,7 +2564,10 @@ fn a_walk_through_a_long_list_of_entries_does_bounded_work_a_step_and_still_find
 fn a_region_merged_into_an_entry_the_walk_passed_is_still_visited() {
     let mut w = W::new(5);
     w.vmos.reserve_one().unwrap();
-    let v = w.vmos.create_in(&mut w.jobs, 16, w.job).unwrap();
+    let v = w
+        .vmos
+        .create_in(&mut w.jobs, 16, w.job, w.vmos.host_uids(1))
+        .unwrap();
     let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
     a.set_owner_fresh(w.next_owner);
     a.map_region(&mut w.vmos, BASE, 2, v, 0, Perms::R).unwrap();
@@ -2511,7 +2578,7 @@ fn a_region_merged_into_an_entry_the_walk_passed_is_still_visited() {
         a,
         next_slot: 1,
     });
-    let mut walk = MapperWalk::new(&w.vmos, v, 4, 4).with_budget(1);
+    let mut walk = MapperWalk::new(&w.vmos, v.id, 4, 4).with_budget(1);
     // (the first step passes the first entry, which does not meet pages 4..8)
     let first = walk.next(&w.vmos);
     let sp = &mut w.spaces[0].a;

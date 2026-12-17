@@ -23,11 +23,12 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, Vec<u64>) {
     let mut ids = Vec::new();
     for (i, pages) in [40u64, 7, 130, 1].into_iter().enumerate() {
         let id = vmos.create(&mut jobs, pages);
+        let vr_1349 = vmos.vr(id);
         a.map_region(
             &mut vmos,
             BASE + (i as u64) * 0x100_0000,
             pages,
-            id,
+            vr_1349,
             0,
             Perms::RW,
         )
@@ -45,8 +46,9 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, Vec<u64>) {
         }
         ids.push(id);
     }
+    let vr_1932 = vmos.vr(ids[1]);
     // the same VMO mapped a second time, in another region
-    a.map_region(&mut vmos, BASE + 0x1000_0000, 7, ids[1], 0, Perms::R)
+    a.map_region(&mut vmos, BASE + 0x1000_0000, 7, vr_1932, 0, Perms::R)
         .unwrap();
     (mm, vmos, jobs, a, ids)
 }

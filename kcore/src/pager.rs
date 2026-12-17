@@ -16,6 +16,7 @@
 //!   **last** (`Release`); their threads are copied out in batches of [`BATCH`] for the ender to wake once it let go of the lock. The ender never touches
 //!   a node after its result: the waiter may free it as soon as it sees one.
 
+use crate::aspace::VmoRef;
 use crate::sched::Tid;
 use crate::sync::{AtomicU32, Ordering};
 use abi::status::Status;
@@ -25,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub pager: u64,
-    pub vmo: u64,
+    pub vmo: VmoRef,
     pub page: u64,
 }
 
@@ -71,7 +72,7 @@ pub fn decode(r: u32) -> Option<Outcome> {
 #[derive(Debug)]
 pub struct WaitNode {
     tid: Tid,
-    vmo: u64,
+    vmo: VmoRef,
     page: u64,
     req: AtomicU8,
     result: AtomicU32,
@@ -82,7 +83,7 @@ pub struct WaitNode {
 
 impl WaitNode {
     /// The record of thread `tid`'s wait for `page` of `vmo` (linked by nobody yet).
-    pub fn new(tid: Tid, vmo: u64, page: u64) -> WaitNode {
+    pub fn new(tid: Tid, vmo: VmoRef, page: u64) -> WaitNode {
         WaitNode {
             tid,
             vmo,
@@ -101,7 +102,7 @@ impl WaitNode {
     }
 
     /// The page waited for: `(vmo, page)`.
-    pub fn key(&self) -> (u64, u64) {
+    pub fn key(&self) -> (VmoRef, u64) {
         (self.vmo, self.page)
     }
 
@@ -247,7 +248,7 @@ pub trait Waiters {
     /// The record after `id`.
     fn next(&self, id: Self::Id) -> Option<Self::Id>;
     /// The record's thread and page: `(tid, vmo, page)`.
-    fn node(&self, id: Self::Id) -> (Tid, u64, u64);
+    fn node(&self, id: Self::Id) -> (Tid, VmoRef, u64);
     /// The record's request.
     fn req(&self, id: Self::Id) -> u8;
     /// Set the record's request.
@@ -265,7 +266,7 @@ pub trait Waiters {
 }
 
 /// The first linked record of `(vmo, page)`.
-fn find_key<W: Waiters + ?Sized>(w: &W, key: (u64, u64)) -> Option<W::Id> {
+fn find_key<W: Waiters + ?Sized>(w: &W, key: (VmoRef, u64)) -> Option<W::Id> {
     let mut cur = w.first();
     while let Some(id) = cur {
         let (_, v, p) = w.node(id);
@@ -303,7 +304,7 @@ pub fn cancel<W: Waiters + ?Sized>(w: &mut W, id: W::Id) {
 /// The flusher's claim: the oldest request not written ([`REQ_UNSENT`]) becomes [`REQ_SENDING`], and the pager's claim is taken; the request's `(vmo,
 /// page)` to write with no lock held. `None` when a claim is held already (the order of the requests is kept: the holder writes the oldest first) or no
 /// request is unsent.
-pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(u64, u64)> {
+pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(VmoRef, u64)> {
     if w.claimed() {
         return None;
     }
@@ -326,7 +327,7 @@ pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(u64, u64)> {
 /// The flusher's write of its claimed request is over: `written` it went on the channel (the waiter that holds the request now has none), or it did not
 /// (full, or no room in the pager's job: it is unsent again and waits for the next flush). A waiter that left meanwhile passed it on (`cancel`); with none
 /// left, nothing is to do. The claim is given back.
-pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (u64, u64), written: bool) {
+pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (VmoRef, u64), written: bool) {
     if cfg!(feature = "fault-pager-no-claim") {
         // (the control's claim took nothing: the request is the oldest unsent of its page, marked written here)
         if written {
@@ -357,7 +358,7 @@ pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (u64, u64), written: bool
 /// and its thread is copied into `out`. How many were ended: the caller lets go of the lock, wakes them, and calls again while this returned a full batch.
 pub fn end_where<W: Waiters + ?Sized>(
     w: &mut W,
-    keep: &dyn Fn(u64, u64) -> bool,
+    keep: &dyn Fn(VmoRef, u64) -> bool,
     result: u32,
     out: &mut [Tid; BATCH],
 ) -> usize {
@@ -424,7 +425,7 @@ pub fn pending_pages<W: Waiters + ?Sized>(w: &W) -> usize {
 #[derive(Debug, Default, Clone)]
 pub struct VecWaiters {
     /// Every record ever made: `(tid, vmo, page, req, result)`.
-    pub recs: alloc::vec::Vec<(Tid, u64, u64, u8, u32)>,
+    pub recs: alloc::vec::Vec<(Tid, VmoRef, u64, u8, u32)>,
     /// The linked records, oldest first.
     pub list: alloc::vec::Vec<usize>,
     pub claimed: bool,
@@ -432,7 +433,7 @@ pub struct VecWaiters {
 
 impl VecWaiters {
     /// A record for `tid`'s wait for `(vmo, page)`, not linked: its index.
-    pub fn make(&mut self, tid: Tid, vmo: u64, page: u64) -> usize {
+    pub fn make(&mut self, tid: Tid, vmo: VmoRef, page: u64) -> usize {
         self.recs.push((tid, vmo, page, REQ_NONE, 0));
         self.recs.len().saturating_sub(1)
     }
@@ -457,8 +458,10 @@ impl Waiters for VecWaiters {
         let at = self.list.iter().position(|&x| x == id)?;
         self.list.get(at.saturating_add(1)).copied()
     }
-    fn node(&self, id: usize) -> (Tid, u64, u64) {
-        self.recs.get(id).map_or((0, 0, 0), |r| (r.0, r.1, r.2))
+    fn node(&self, id: usize) -> (Tid, VmoRef, u64) {
+        self.recs
+            .get(id)
+            .map_or((0, VmoRef::NONE, 0), |r| (r.0, r.1, r.2))
     }
     fn req(&self, id: usize) -> u8 {
         self.recs.get(id).map_or(REQ_NONE, |r| r.3)

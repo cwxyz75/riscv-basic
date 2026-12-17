@@ -100,11 +100,15 @@ const R: u64 = 1;
 
 impl W {
     fn handle(&mut self, id: u64, rights: Rights) -> u64 {
+        let vr_id = {
+            let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
+            common::fam_by_id(&mut acc, id).vmos.vr(id)
+        };
         let p = self.us.shared.procs.get(&1).unwrap();
         ipc::vmo_object_create_with(
             &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
-            id,
+            vr_id,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -144,9 +148,14 @@ impl W {
         let (id, src) = {
             let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
             let f = acc.fresh().unwrap();
-            let id = f
-                .vmos
-                .create_pager_in(f.jobs, pages, job, (pref.0, Some(pref.1)), key);
+            let id = f.vmos.create_pager_in(
+                f.jobs,
+                pages,
+                job,
+                (pref.0, Some(pref.1)),
+                key,
+                f.vmos.host_uids(1),
+            );
             let f = acc.fresh().unwrap();
             let src = f.vmos.create(f.jobs, pages);
             f.vmos
@@ -162,7 +171,7 @@ impl W {
         };
         self.srcs.push(src);
         let (vh, sh) = (
-            self.handle(id, Rights::PAGER_VMO),
+            self.handle(id.id, Rights::PAGER_VMO),
             self.handle(src, Rights::VMO),
         );
         let mut every = ksys::Spaces::every(&self.us.shared.procs).unwrap();
@@ -178,7 +187,7 @@ impl W {
         )
         .1
         .unwrap();
-        (id, vh)
+        (id.id, vh)
     }
     fn map(&mut self, pid: u64, vh: u64, va: u64, pages: u64) {
         let ph = self.process_handle(pid);
@@ -230,7 +239,7 @@ impl W {
     }
     fn state(&mut self, id: u64, page: u64) -> Option<kcore::pagemap::PageState> {
         let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
-        acc.fam(id).vmos.page_state(id, page)
+        common::fam_by_id(&mut acc, id).vmos.page_state(id, page)
     }
 }
 
@@ -303,7 +312,7 @@ fn a_pass_goes_round_the_families_and_gives_everything_back() {
     ids.extend(w.srcs.clone());
     for id in ids {
         let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
-        let f = acc.fam(id);
+        let f = common::fam_by_id(&mut acc, id);
         f.vmos.release(f.mm, f.jobs, id).unwrap();
     }
     {
@@ -474,7 +483,7 @@ fn a_pinned_page_is_never_dropped() {
     // the pinned page: pinned by its holder under the family's lock, as the write-out path does
     let pfn = {
         let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
-        let f = acc.fam(v);
+        let f = common::fam_by_id(&mut acc, v);
         let pfn = f.vmos.own_frame(v, 20).expect("the page is supplied");
         f.mm.db.pin(pfn).unwrap();
         pfn
@@ -510,7 +519,7 @@ fn a_drop_whose_walk_needs_a_second_hold_goes_on_and_ends_the_same_as_one_that_d
         {
             let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
             for _ in 0..children {
-                let f = acc.fam(v);
+                let f = common::fam_by_id(&mut acc, v);
                 f.vmos.reserve_n(2).unwrap();
                 let c = f
                     .vmos
@@ -521,10 +530,11 @@ fn a_drop_whose_walk_needs_a_second_hold_goes_on_and_ends_the_same_as_one_that_d
                         64,
                         JobId::ROOT,
                         kcore::aspace::ChildMode::Private,
+                        f.vmos.host_uids(2),
                     )
                     .unwrap();
                 f.vmos
-                    .child_attach(f.jobs, c, v, 0, 64, kcore::aspace::ChildMode::Private);
+                    .child_attach(f.jobs, c.id, v, 0, 64, kcore::aspace::ChildMode::Private);
             }
         }
         w.map(1, vh, VA, 64);

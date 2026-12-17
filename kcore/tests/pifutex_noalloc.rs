@@ -199,10 +199,12 @@ fn the_owner_death_finds_its_word_without_allocating() {
     let (mut vmos, mut jobs) = (Vmos::new(), kcore::job::Jobs::new());
     let base = abi::user::BASE;
     let rw = vmos.create(&mut jobs, 2);
-    a.map_region(&mut vmos, base, 2, rw, 0, Perms::RW.user())
+    let vr_8104 = vmos.vr(rw);
+    a.map_region(&mut vmos, base, 2, vr_8104, 0, Perms::RW.user())
         .unwrap();
     let ro = vmos.create(&mut jobs, 1);
-    a.map_region(&mut vmos, base + 0x10_000, 1, ro, 0, Perms::R.user())
+    let vr_8245 = vmos.vr(ro);
+    a.map_region(&mut vmos, base + 0x10_000, 1, vr_8245, 0, Perms::R.user())
         .unwrap();
     // the owner locked the word on the first page: the page is there
     let word = base + 0x48;

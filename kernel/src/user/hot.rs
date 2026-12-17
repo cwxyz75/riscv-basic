@@ -1951,7 +1951,7 @@ fn close_locked(
 /// What a hot creation makes before its locks besides its room (OSP5): a VMO's store half, a timer's room in the queues.
 struct Made {
     /// A `vmo_create`'s VMO and its handle's rights (`ksys::vmo_create_store`), given back if the object is not made.
-    vmo: Option<(u64, Rights)>,
+    vmo: Option<(kcore::aspace::VmoRef, Rights)>,
     /// A `timer_create`'s room in every hart's queue (`TimerSet::reserve`), given back if the timer is not made.
     timer: bool,
 }
@@ -2055,7 +2055,7 @@ fn create_locked(
     ans: &mut Answer,
     n: usize,
     room: &mut hot::CreateRoom<'static>,
-    vmo: Option<(u64, Rights)>,
+    vmo: Option<(kcore::aspace::VmoRef, Rights)>,
     payer: kcore::job::Payer,
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
     let env = if n == nr::TIMER_CREATE {
@@ -2131,7 +2131,7 @@ fn make_more(cx: &Ctx, n: usize, a: &[u64; 6], payer: kcore::job::Payer) -> Opti
 /// A hot `vmo_create`'s store half, in a memory session of its own before any lock (`ksys::vmo_create_store`). A frame of its own (KT13: a session is
 /// large).
 #[inline(never)]
-fn vmo_store(a: &[u64; 6], payer: kcore::job::Payer) -> Option<(u64, Rights)> {
+fn vmo_store(a: &[u64; 6], payer: kcore::job::Payer) -> Option<(kcore::aspace::VmoRef, Rights)> {
     let mut mem = crate::vmofam::Session::call();
     ksys::vmo_create_store(&mut mem, a, payer).ok()
 }

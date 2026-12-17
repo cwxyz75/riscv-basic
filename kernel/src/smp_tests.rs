@@ -457,7 +457,7 @@ fn need_thief(_: usize) {
 fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
     let need = kcore::aspace::PagerNeed {
         pager: 7,
-        vmo: 8,
+        vmo: kcore::aspace::VmoRef { id: 8, uid: 80 },
         page: 9,
     };
     crate::vmofam::put_need(need);

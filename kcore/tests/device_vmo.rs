@@ -42,8 +42,8 @@ fn a_physical_vmo_maps_device_frames_without_touching_the_database() {
     let mut jobs = kcore::job::Jobs::new();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let free_before = mm.db.free_count();
-    let v = vmos.create_physical(&mut jobs, MMIO_PFN, 2);
-    assert_eq!(vmos.kind(v), Some(VmoKind::Device));
+    let v = vmos.create_physical(&mut jobs, MMIO_PFN, 2, vmos.host_uids(1));
+    assert_eq!(vmos.kind(v.id), Some(VmoKind::Device));
     a.map_region(&mut vmos, BASE, 2, v, 0, rw()).unwrap();
     a.handle_fault(
         &mut mm,
@@ -72,12 +72,12 @@ fn a_physical_vmo_maps_device_frames_without_touching_the_database() {
     // closing the VMO while mapped, then unmapping, frees nothing it does not own
     // the kernel never reads or writes it (D1)
     let mut b = [0u8; 4];
-    assert_eq!(vmos.read(&mut mm, v, 0, &mut b), Err(VmoError::Device));
+    assert_eq!(vmos.read(&mut mm, v.id, 0, &mut b), Err(VmoError::Device));
     assert_eq!(
-        vmos.write(&mut mm, &mut jobs, v, 0, &b),
+        vmos.write(&mut mm, &mut jobs, v.id, 0, &b),
         Err(VmoError::Device)
     );
-    vmos.release(&mut mm, &mut jobs, v).unwrap();
+    vmos.release(&mut mm, &mut jobs, v.id).unwrap();
     a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
     a.destroy(&mut mm, &mut vmos, &mut jobs);
     assert_eq!(
@@ -98,15 +98,15 @@ fn a_dma_vmo_is_zeroed_charged_and_freed_exactly() {
     let hold: Vec<u64> = (0..7).map(|_| mm.db.alloc().unwrap()).collect();
     mm.db.dec(hold[3]).unwrap();
     let v = vmos
-        .create_dma_in(&mut mm, &mut jobs, 8, JobId::ROOT)
+        .create_dma_in(&mut mm, &mut jobs, 8, JobId::ROOT, vmos.host_uids(1))
         .unwrap();
-    assert_eq!(vmos.kind(v), Some(VmoKind::Dma));
+    assert_eq!(vmos.kind(v.id), Some(VmoKind::Dma));
     for i in 0..8 {
-        let pfn = vmos.frame(v, i).unwrap();
+        let pfn = vmos.frame(v.id, i).unwrap();
         assert_eq!(mm.db.refs(pfn), Some(1));
     }
     assert_eq!(mm.db.free_count(), free - 7 + 1 - 8);
-    vmos.release(&mut mm, &mut jobs, v).unwrap();
+    vmos.release(&mut mm, &mut jobs, v.id).unwrap();
     assert_eq!(
         mm.db.free_count(),
         free - 7 + 1,
@@ -130,35 +130,41 @@ fn dma_limits_and_failure_leave_nothing_behind() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 0, JobId::ROOT),
+        vmos.create_dma_in(&mut mm, &mut jobs, 0, JobId::ROOT, vmos.host_uids(1)),
         Err(VmoError::OutOfRange)
     );
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, MAX_DMA_TOTAL_PAGES + 1, JobId::ROOT),
+        vmos.create_dma_in(
+            &mut mm,
+            &mut jobs,
+            MAX_DMA_TOTAL_PAGES + 1,
+            JobId::ROOT,
+            vmos.host_uids(1)
+        ),
         Err(VmoError::OutOfRange),
         "past the whole backstop"
     );
     // no per-object limit: one object may take the whole backstop (64 pages was the old call's limit)
     let mut ids = vec![vmos
-        .create_dma_in(&mut mm, &mut jobs, 65, JobId::ROOT)
+        .create_dma_in(&mut mm, &mut jobs, 65, JobId::ROOT, vmos.host_uids(1))
         .unwrap()];
     while ids.len() < 15 {
         ids.push(
-            vmos.create_dma_in(&mut mm, &mut jobs, 64, JobId::ROOT)
+            vmos.create_dma_in(&mut mm, &mut jobs, 64, JobId::ROOT, vmos.host_uids(1))
                 .unwrap(),
         );
     }
     let left = MAX_DMA_TOTAL_PAGES - 65 - 14 * 64;
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, left + 1, JobId::ROOT),
+        vmos.create_dma_in(&mut mm, &mut jobs, left + 1, JobId::ROOT, vmos.host_uids(1)),
         Err(VmoError::NoMemory),
         "the system-wide DMA budget"
     );
-    vmos.release(&mut mm, &mut jobs, ids.pop().unwrap())
+    vmos.release(&mut mm, &mut jobs, ids.pop().unwrap().id)
         .unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     assert!(
-        vmos.create_dma_in(&mut mm, &mut jobs, left + 1, JobId::ROOT)
+        vmos.create_dma_in(&mut mm, &mut jobs, left + 1, JobId::ROOT, vmos.host_uids(1))
             .is_ok(),
         "budget comes back"
     );
@@ -172,7 +178,7 @@ fn dma_limits_and_failure_leave_nothing_behind() {
     }
     let mut v2 = Vmos::new();
     assert_eq!(
-        v2.create_dma_in(&mut small, &mut jobs, 6, JobId::ROOT),
+        v2.create_dma_in(&mut small, &mut jobs, 6, JobId::ROOT, v2.host_uids(1)),
         Err(VmoError::NoMemory)
     );
     assert_eq!(small.db.free_count(), 5);
@@ -196,20 +202,22 @@ fn the_jobs_page_charge_follows_dma_exactly() {
         .unwrap();
     let used = |j: &kcore::job::Jobs| j.usage(job).unwrap().get(Resource::Pages);
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 7, job),
+        vmos.create_dma_in(&mut mm, &mut jobs, 7, job, vmos.host_uids(1)),
         Err(VmoError::Quota),
         "over the job limit"
     );
     assert_eq!(used(&jobs), 0, "a refused creation charges nothing");
     assert_eq!(mm.db.free_count(), 200, "and takes no frames");
-    let a = vmos.create_dma_in(&mut mm, &mut jobs, 4, job).unwrap();
+    let a = vmos
+        .create_dma_in(&mut mm, &mut jobs, 4, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(used(&jobs), 4);
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 3, job),
+        vmos.create_dma_in(&mut mm, &mut jobs, 3, job, vmos.host_uids(1)),
         Err(VmoError::Quota)
     );
     assert_eq!(used(&jobs), 4);
-    vmos.release(&mut mm, &mut jobs, a).unwrap();
+    vmos.release(&mut mm, &mut jobs, a.id).unwrap();
     assert_eq!(used(&jobs), 0, "destroy credits exactly");
     assert_eq!(mm.db.free_count(), 200);
 }
@@ -232,8 +240,10 @@ fn random_creation_mapping_and_destruction_balance_the_frames() {
             match rng.below(8) {
                 0 => {
                     let n = 1 + rng.below(4);
-                    if let Ok(id) = vmos.create_dma_in(&mut mm, &mut jobs, n, JobId::ROOT) {
-                        live.push((id, VmoKind::Dma, n));
+                    if let Ok(id) =
+                        vmos.create_dma_in(&mut mm, &mut jobs, n, JobId::ROOT, vmos.host_uids(1))
+                    {
+                        live.push((id.id, VmoKind::Dma, n));
                     }
                 }
                 5 => {
@@ -243,8 +253,10 @@ fn random_creation_mapping_and_destruction_balance_the_frames() {
                     } else {
                         1 + rng.below(6)
                     };
-                    if let Ok(id) = vmos.create_dma_in(&mut mm, &mut jobs, n, JobId::ROOT) {
-                        live.push((id, VmoKind::Dma, n));
+                    if let Ok(id) =
+                        vmos.create_dma_in(&mut mm, &mut jobs, n, JobId::ROOT, vmos.host_uids(1))
+                    {
+                        live.push((id.id, VmoKind::Dma, n));
                     }
                 }
                 6 if !live.is_empty() => {
@@ -278,7 +290,8 @@ fn random_creation_mapping_and_destruction_balance_the_frames() {
                 1 => {
                     let n = 1 + rng.below(3);
                     live.push((
-                        vmos.create_physical(&mut jobs, MMIO_PFN, n),
+                        vmos.create_physical(&mut jobs, MMIO_PFN, n, vmos.host_uids(1))
+                            .id,
                         VmoKind::Device,
                         n,
                     ));
@@ -287,7 +300,10 @@ fn random_creation_mapping_and_destruction_balance_the_frames() {
                     let (id, _, pages) = live[rng.below(live.len() as u64) as usize];
                     let va = BASE + next_slot * (1 << 21);
                     next_slot += 1;
-                    if a.map_region(&mut vmos, va, pages, id, 0, rw()).is_ok() {
+                    let vr_10937 = vmos.vr(id);
+                    if a.map_region(&mut vmos, va, pages, vr_10937, 0, rw())
+                        .is_ok()
+                    {
                         for p in 0..pages {
                             let _ = a.handle_fault(
                                 &mut mm,
@@ -367,9 +383,11 @@ fn a_dma_in_vmo_is_zeroed_charged_fixed_and_not_promised_contiguous() {
             mm.db.dec(*h).unwrap();
         }
     }
-    let v = vmos.create_dma_in(&mut mm, &mut jobs, 20, job).unwrap();
-    assert_eq!(vmos.kind(v), Some(VmoKind::Dma));
-    let pfns: Vec<u64> = (0..20).map(|i| vmos.frame(v, i).unwrap()).collect();
+    let v = vmos
+        .create_dma_in(&mut mm, &mut jobs, 20, job, vmos.host_uids(1))
+        .unwrap();
+    assert_eq!(vmos.kind(v.id), Some(VmoKind::Dma));
+    let pfns: Vec<u64> = (0..20).map(|i| vmos.frame(v.id, i).unwrap()).collect();
     for p in &pfns {
         assert_eq!(mm.db.refs(*p), Some(1));
         for w in 0..512 {
@@ -388,12 +406,12 @@ fn a_dma_in_vmo_is_zeroed_charged_fixed_and_not_promised_contiguous() {
     );
     // fixed: no decommit, no resize
     assert_eq!(
-        vmos.decommit(&mut mm, &mut jobs, v, 0, 1),
+        vmos.decommit(&mut mm, &mut jobs, v.id, 0, 1),
         Err(VmoError::Fixed)
     );
-    assert!(vmos.set_size(&mut mm, &mut jobs, v, 30).is_err());
-    assert_eq!(vmos.frame(v, 0), Some(pfns[0]));
-    vmos.release(&mut mm, &mut jobs, v).unwrap();
+    assert!(vmos.set_size(&mut mm, &mut jobs, v.id, 30).is_err());
+    assert_eq!(vmos.frame(v.id, 0), Some(pfns[0]));
+    vmos.release(&mut mm, &mut jobs, v.id).unwrap();
     assert_eq!(
         (
             used(&jobs, Resource::Pages),
@@ -409,17 +427,19 @@ fn a_dma_in_vmo_is_zeroed_charged_fixed_and_not_promised_contiguous() {
     assert_eq!(mm.db.free_count(), free);
     // the limits: zero pages, the backstop, the job, the frames; each refusal leaves nothing
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 0, job),
+        vmos.create_dma_in(&mut mm, &mut jobs, 0, job, vmos.host_uids(1)),
         Err(VmoError::OutOfRange)
     );
     vmos.set_dma_total_cap(100);
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 101, job),
+        vmos.create_dma_in(&mut mm, &mut jobs, 101, job, vmos.host_uids(1)),
         Err(VmoError::OutOfRange)
     );
-    let a = vmos.create_dma_in(&mut mm, &mut jobs, 90, job).unwrap();
+    let a = vmos
+        .create_dma_in(&mut mm, &mut jobs, 90, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 11, job),
+        vmos.create_dma_in(&mut mm, &mut jobs, 11, job, vmos.host_uids(1)),
         Err(VmoError::NoMemory),
         "the backstop's room"
     );
@@ -433,17 +453,23 @@ fn a_dma_in_vmo_is_zeroed_charged_fixed_and_not_promised_contiguous() {
         )
         .unwrap();
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 6, small),
+        vmos.create_dma_in(&mut mm, &mut jobs, 6, small, vmos.host_uids(1)),
         Err(VmoError::Quota),
         "the job's limit"
     );
     assert_eq!(jobs.usage(small).unwrap().get(Resource::Pages), 0);
-    vmos.release(&mut mm, &mut jobs, a).unwrap();
+    vmos.release(&mut mm, &mut jobs, a.id).unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     vmos.set_dma_total_cap(1000);
     let before = mm.db.free_count();
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, before as u64 + 1, job),
+        vmos.create_dma_in(
+            &mut mm,
+            &mut jobs,
+            before as u64 + 1,
+            job,
+            vmos.host_uids(1)
+        ),
         Err(VmoError::NoMemory),
         "the frames"
     );
@@ -470,27 +496,27 @@ fn a_large_dma_vmo_goes_back_in_batches_and_then_restores_the_backstop() {
     let free = mm.db.free_count();
     vmos.set_dma_total_cap(300);
     let v = vmos
-        .create_dma_in(&mut mm, &mut jobs, 250, JobId::ROOT)
+        .create_dma_in(&mut mm, &mut jobs, 250, JobId::ROOT, vmos.host_uids(1))
         .unwrap();
     // a device mapping holds it past its handle
     let mut pfns = vec![];
-    vmos.retain_for_io(v, 0, 250, &mut pfns).unwrap();
-    vmos.release(&mut mm, &mut jobs, v).unwrap();
-    assert!(vmos.exists(v), "M8: the device mapping keeps it");
+    vmos.retain_for_io(v.id, 0, 250, &mut pfns).unwrap();
+    vmos.release(&mut mm, &mut jobs, v.id).unwrap();
+    assert!(vmos.exists(v.id), "M8: the device mapping keeps it");
     assert_eq!(mm.db.free_count(), free - 250);
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 51, JobId::ROOT),
+        vmos.create_dma_in(&mut mm, &mut jobs, 51, JobId::ROOT, vmos.host_uids(1)),
         Err(VmoError::NoMemory)
     );
     // the unmap completes: the last holder goes, and the frames go back in steps
-    vmos.release(&mut mm, &mut jobs, v).unwrap();
-    assert!(!vmos.exists(v));
+    vmos.release(&mut mm, &mut jobs, v.id).unwrap();
+    assert!(!vmos.exists(v.id));
     vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(mm.db.free_count(), free, "every frame back, once (D4)");
     let w = vmos
-        .create_dma_in(&mut mm, &mut jobs, 300, JobId::ROOT)
+        .create_dma_in(&mut mm, &mut jobs, 300, JobId::ROOT, vmos.host_uids(1))
         .expect("the backstop is whole again");
-    vmos.release(&mut mm, &mut jobs, w).unwrap();
+    vmos.release(&mut mm, &mut jobs, w.id).unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(mm.db.free_count(), free);
     mm.db.audit().unwrap();
@@ -511,12 +537,12 @@ fn a_dma_vmo_closed_while_device_mapped_is_freed_at_unmap_completion_not_before(
     let d = ready(&mut w, 2, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 3, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 3, job, w.vmos.host_uids(1))
         .unwrap();
-    let iova = map_ok(&mut w, d, v, 0, 3, Access::ReadWrite);
-    let pfns: Vec<u64> = (0..3).map(|i| w.vmos.frame(v, i).unwrap()).collect();
-    w.close_vmo(v);
-    assert!(w.vmos.exists(v), "the device mapping holds the VMO");
+    let iova = map_ok(&mut w, d, v.id, 0, 3, Access::ReadWrite);
+    let pfns: Vec<u64> = (0..3).map(|i| w.vmos.frame(v.id, i).unwrap()).collect();
+    w.close_vmo(v.id);
+    assert!(w.vmos.exists(v.id), "the device mapping holds the VMO");
     for p in &pfns {
         assert_eq!(w.mm.db.refs(*p), Some(1));
     }
@@ -527,7 +553,7 @@ fn a_dma_vmo_closed_while_device_mapped_is_freed_at_unmap_completion_not_before(
     );
     let p = w.unmap(d, iova, 3).unwrap();
     assert!(
-        w.vmos.exists(v),
+        w.vmos.exists(v.id),
         "an unmap whose fence has not completed frees nothing"
     );
     assert_eq!(
@@ -537,9 +563,9 @@ fn a_dma_vmo_closed_while_device_mapped_is_freed_at_unmap_completion_not_before(
     w.sim.process_commands();
     assert_eq!(w.store.poll(&mut w.sim, p.ticket()), Fence::Done);
     let rel = w.store.complete(&p).unwrap().unwrap();
-    assert!(w.vmos.exists(v), "completed, the hold not yet dropped");
+    assert!(w.vmos.exists(v.id), "completed, the hold not yet dropped");
     w.settle(rel);
-    assert!(!w.vmos.exists(v), "freed at completion");
+    assert!(!w.vmos.exists(v.id), "freed at completion");
     for p in &pfns {
         assert_eq!(w.mm.db.refs(*p), None, "D4: each frame freed, once");
     }

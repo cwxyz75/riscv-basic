@@ -214,7 +214,7 @@ impl World {
     fn vmo(&mut self, pages: u64) -> u64 {
         let id = self
             .vmos
-            .create_in(&mut self.jobs, pages, JobId::ROOT)
+            .create_in(&mut self.jobs, pages, JobId::ROOT, self.vmos.host_uids(1))
             .unwrap();
         let p = self.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -600,7 +600,7 @@ impl World {
     fn vmo_with_id(&mut self, pages: u64) -> (u64, u64) {
         let id = self
             .vmos
-            .create_in(&mut self.jobs, pages, JobId::ROOT)
+            .create_in(&mut self.jobs, pages, JobId::ROOT, self.vmos.host_uids(1))
             .unwrap();
         let p = self.procs.get(&1).unwrap();
         let h = ipc::vmo_object_create_in(
@@ -611,7 +611,7 @@ impl World {
         )
         .unwrap()
         .0;
-        (h, id)
+        (h, id.id)
     }
     fn try_call(&mut self, n: usize, a: [u64; 6]) -> Result<(), abi::status::Status> {
         let mut c = PCtx {
@@ -662,7 +662,7 @@ impl World {
             .unwrap();
         while let Some(o) = self.objs.cx().take_cleanup() {
             if let ipc::KObj::Vmo(id) = o {
-                let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
+                let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
             }
         }
         let n = self.objs.cx().take_notify();

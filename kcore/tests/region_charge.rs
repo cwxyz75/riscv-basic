@@ -56,8 +56,9 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
                     let n = 1 + rng.below(6).min(PAGES - first - 1);
                     let at = LO + first * 4096;
                     let r = a.reserve_regions(&mut jobs, 1).and_then(|()| {
+                        let vr_2593 = vmos.vr(v);
                         // (the page offset is the page index, so that neighbours with the same permissions are contiguous and merge)
-                        a.map_region(&mut vmos, at, n, v, first, perms(rng.below(2) == 0))
+                        a.map_region(&mut vmos, at, n, vr_2593, first, perms(rng.below(2) == 0))
                             .inspect_err(|_| a.settle_regions(&mut jobs))
                     });
                     if r.is_ok() {
@@ -158,7 +159,8 @@ fn an_unmetered_space_charges_nothing() {
     let v = vmos.create(&mut jobs, 1);
     let base = used(&jobs, JobId::ROOT); // (the VMO's own record)
     a.reserve_regions(&mut jobs, 5).unwrap();
-    a.map_region(&mut vmos, LO, 1, v, 0, Perms::RW.user())
+    let vr_7297 = vmos.vr(v);
+    a.map_region(&mut vmos, LO, 1, vr_7297, 0, Perms::RW.user())
         .unwrap();
     assert_eq!(used(&jobs, JobId::ROOT), base);
     assert_eq!(a.regions_paid(), 0);
@@ -180,7 +182,8 @@ fn a_dying_spaces_tables_go_in_bounded_slices() {
     // one page in each of 60 far-apart places, 1 GiB apart: tables for each walk (two a gigabyte beyond the first, and more as the walks diverge)
     for i in 0..60u64 {
         let at = LO + (i << 30);
-        a.map_region(&mut vmos, at, 1, v, 0, Perms::RW.user())
+        let vr_8286 = vmos.vr(v);
+        a.map_region(&mut vmos, at, 1, vr_8286, 0, Perms::RW.user())
             .unwrap();
         a.reserve_tables(&mut mm, &mut jobs, JobId::ROOT, at, 1)
             .unwrap();
@@ -234,11 +237,12 @@ fn a_teardown_credits_the_records_the_space_had_paid_exactly_once() {
         a.reserve_regions(&mut jobs, 1).unwrap();
         // (alternating permissions: nothing merges, ten records)
         let w = i % 2 == 0;
+        let vr_10592 = vmos.vr(v);
         a.map_region(
             &mut vmos,
             LO + i * 8192,
             1,
-            v,
+            vr_10592,
             0,
             Perms {
                 read: true,
@@ -280,7 +284,8 @@ fn a_fault_that_would_build_an_uncharged_table_stops_a_debug_kernel() {
     a.set_meter(JobId::ROOT);
     let v = vmos.create(&mut jobs, 1);
     a.reserve_regions(&mut jobs, 1).unwrap();
-    a.map_region(&mut vmos, LO, 1, v, 0, Perms::RW.user())
+    let vr_12185 = vmos.vr(v);
+    a.map_region(&mut vmos, LO, 1, vr_12185, 0, Perms::RW.user())
         .unwrap();
     // (no `reserve_tables`: the mapping is as a buggy caller leaves it)
     let _ = a.handle_fault(

@@ -81,13 +81,14 @@ struct PW {
 
 fn map_region(w: &mut PW, pid: u64, va: u64, perms: Perms) {
     let v = w.vmos.create(&mut w.jobs, 1);
+    let vr_v = w.vmos.vr(v);
     w.us.shared
         .procs
         .get(&pid)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut w.vmos, va, 1, v, 0, perms.user())
+        .map_region(&mut w.vmos, va, 1, vr_v, 0, perms.user())
         .unwrap();
 }
 
@@ -160,10 +161,13 @@ impl PW {
     }
     /// A VMO handle in process 1 with exactly `rights`.
     fn vmo_with(&mut self, rights: Rights) -> u64 {
-        let id = self.vmos.create_in(&mut self.jobs, 2, JobId::ROOT).unwrap();
+        let id = self
+            .vmos
+            .create_in(&mut self.jobs, 2, JobId::ROOT, self.vmos.host_uids(1))
+            .unwrap();
         let p = self.us.shared.procs.get(&1).unwrap();
         // (a RESIZABLE VMO, so that `vmo_set_size` reaches its right rather than a "not resizable" refusal that is the same status)
-        self.vmos.set_resizable(id);
+        self.vmos.set_resizable(id.id);
         ipc::vmo_object_create_with(
             &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
             p.handles.held_mut(),
@@ -517,7 +521,7 @@ fn vmo_rows() -> Vec<Row> {
             let mut w = pw();
             let id = w
                 .vmos
-                .create_with(&mut w.jobs, 2, JobId::ROOT, true)
+                .create_with(&mut w.jobs, 2, JobId::ROOT, true, w.vmos.host_uids(1))
                 .unwrap();
             let p = w.us.shared.procs.get(&1).unwrap();
             let h = ipc::vmo_object_create_with(

@@ -84,7 +84,10 @@ fn random_key(rng: &mut Rng) -> Key {
         Key::private(1 + rng.below(3), rng.below(4) * 4)
     } else {
         // (the numbers are those of the private keys: a private and a shared key must never meet)
-        Key::shared(1 + rng.below(3), rng.below(4) * 4)
+        {
+            let n = 1 + rng.below(3);
+            Key::shared(kcore::aspace::VmoRef { id: n, uid: n }, rng.below(4) * 4)
+        }
     }
 }
 
@@ -295,25 +298,30 @@ fn shared_keys_walk(buckets: usize, seeds: u64) {
 fn a_shared_key_is_the_vmo_and_the_offset_and_nothing_else() {
     // process 3 maps pages 2.. of VMO 9 at 0x4000_0000; process 5 maps pages 0.. of it at 0x7000_0000: the word at byte 0x2040 of the VMO
     let a = Mapped {
-        vmo: 9,
+        vmo: kcore::aspace::VmoRef { id: 9, uid: 9 },
         vmo_page: 2,
         start: 0x4000_0000,
     };
     let b = Mapped {
-        vmo: 9,
+        vmo: kcore::aspace::VmoRef { id: 9, uid: 9 },
         vmo_page: 0,
         start: 0x7000_0000,
     };
     let ka = key_of(true, 3, 0x4000_0040, &a);
     let kb = key_of(true, 5, 0x7000_2040, &b);
-    assert_eq!(ka, Key::shared(9, 0x2040));
+    assert_eq!(
+        ka,
+        Key::shared(kcore::aspace::VmoRef { id: 9, uid: 9 }, 0x2040)
+    );
     assert_eq!(ka, kb, "the same word through two mappings");
     // a private futex is its process's: the same words are two futexes, and neither is the shared one
     let pa = key_of(false, 3, 0x4000_0040, &a);
     let pb = key_of(false, 5, 0x7000_2040, &b);
     assert!(pa != pb && pa != ka && pb != kb);
     // numbers that coincide with a private key's do not make a shared key meet it
-    assert!(Key::private(9, 0x2040) != Key::shared(9, 0x2040));
+    assert!(
+        Key::private(9, 0x2040) != Key::shared(kcore::aspace::VmoRef { id: 9, uid: 9 }, 0x2040)
+    );
     // and a wake through the other mapping finds the sleeper
     let t = FutexTable::new(LocalBuckets::new());
     assert!(t
@@ -325,11 +333,50 @@ fn a_shared_key_is_the_vmo_and_the_offset_and_nothing_else() {
     assert_eq!(t.wake(pa, 5).unwrap().to_vec(), Vec::<u64>::new());
 }
 
+/// VID1 (OD415 (2), CNT1): the VMO of a shared key is its **uid**. Two keys of one id and one offset whose VMOs have different uids are two futexes (the id's
+/// place was another VMO's when the sleeper slept: the new VMO's wake must not wake it), and two keys of one uid and one offset meet whatever their ids (the
+/// id is only where the store keeps the VMO). Equality, order and the bucket all follow the uid: the table is checked through its waits and wakes.
+#[test]
+fn a_shared_key_is_told_apart_by_the_uid_and_not_by_the_id() {
+    use kcore::aspace::VmoRef;
+    let (old, new) = (VmoRef { id: 5, uid: 100 }, VmoRef { id: 5, uid: 101 });
+    let other_id = VmoRef { id: 6, uid: 100 };
+    let (ko, kn, kx) = (
+        Key::shared(old, 0x40),
+        Key::shared(new, 0x40),
+        Key::shared(other_id, 0x40),
+    );
+    assert!(ko != kn, "one id and one offset, two uids: two futexes");
+    assert!(ko == kx, "one uid and one offset, two ids: one futex");
+    assert_eq!(ko.cmp(&kx), core::cmp::Ordering::Equal);
+    assert_ne!(ko.cmp(&kn), core::cmp::Ordering::Equal);
+    for buckets in [64usize, 256, 4096] {
+        assert_eq!(
+            kcore::futex::bucket_of(ko, buckets),
+            kcore::futex::bucket_of(kx, buckets),
+            "the bucket follows the uid"
+        );
+    }
+    let t = FutexTable::new(LocalBuckets::new());
+    assert!(t
+        .enqueue_if(ko, (3, ALL_BITS), 1, || true)
+        .unwrap()
+        .is_some());
+    assert!(t
+        .enqueue_if(kn, (4, ALL_BITS), 2, || true)
+        .unwrap()
+        .is_some());
+    // a wake of the new VMO's word wakes its own sleeper and never the old one's
+    assert_eq!(t.wake(kn, 5).unwrap().to_vec(), [2]);
+    // the other id of the old uid finds the old sleeper
+    assert_eq!(t.wake(kx, 5).unwrap().to_vec(), [1]);
+}
+
 /// A bitset wake leaves the sleepers it does not name asleep and in their order; the plain wake is every bit.
 #[test]
 fn a_bitset_wake_names_its_sleepers() {
     let t = FutexTable::new(LocalBuckets::new());
-    let k = Key::shared(4, 0x10);
+    let k = Key::shared(kcore::aspace::VmoRef { id: 4, uid: 4 }, 0x10);
     for (who, mask) in [(1, 0b01), (2, 0b10), (3, 0b11), (4, 0b10), (5, 0b01)] {
         assert!(t.enqueue_if(k, (7, mask), who, || true).unwrap().is_some());
     }
@@ -378,7 +425,7 @@ fn the_end_of_a_process_visits_only_its_own_buckets() {
             Key::private(1, 0x1000),
             Key::private(1, 0x2000),
             Key::private(1, 0x3040),
-            Key::shared(7, 0x80),
+            Key::shared(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0x80),
         ];
         let mut who = 0;
         for (i, k) in keys.iter().enumerate() {

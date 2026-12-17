@@ -140,8 +140,9 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
         // (the space's map of regions, and the store's first chunk, before the count: a region made and unmapped leaves them in place)
         let warm = vmos.create(&mut jobs, 1);
         space.reserve_regions(&mut jobs, 1).unwrap();
+        let vr_6011 = vmos.vr(warm);
         space
-            .map_region(&mut vmos, 0x10_0000, 1, warm, 0, READ)
+            .map_region(&mut vmos, 0x10_0000, 1, vr_6011, 0, READ)
             .unwrap();
         let mut ids = Vec::with_capacity(n as usize);
         let (h0, k0) = (held(), kernel_bytes(&jobs));
@@ -153,8 +154,16 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
             // (mapped twice: the second mapping's `reserve` makes the list's spare chunk, which every list with an entry keeps)
             for k in 0..2 {
                 space.reserve_regions(&mut jobs, 1).unwrap();
+                let vr_6714 = vmos.vr(id);
                 space
-                    .map_region(&mut vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, id, 0, READ)
+                    .map_region(
+                        &mut vmos,
+                        0x20_0000 + (2 * i + k) * 0x2000,
+                        1,
+                        vr_6714,
+                        0,
+                        READ,
+                    )
                     .unwrap();
             }
             ids.push(id);
@@ -214,9 +223,10 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let f = acc.fresh().unwrap();
             f.vmos.reserve_one().unwrap();
             let warm = f.vmos.create(f.jobs, 1);
+            let vr_warm = f.vmos.vr(warm);
             space.reserve_regions(f.jobs, 1).unwrap();
             space
-                .map_region(f.vmos, 0x10_0000, 1, warm, 0, READ)
+                .map_region(f.vmos, 0x10_0000, 1, vr_warm, 0, READ)
                 .unwrap();
         }
         let (h0, k0) = (held(), kernel_bytes(&jobs));
@@ -227,10 +237,11 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let id = f.vmos.create(f.jobs, 1);
             f.vmos.set_name(id, a_name()).unwrap();
             f.vmos.commit(f.mm, f.jobs, id, 0, 1).unwrap();
+            let vr_id = f.vmos.vr(id);
             for k in 0..2 {
                 space.reserve_regions(f.jobs, 1).unwrap();
                 space
-                    .map_region(f.vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, id, 0, READ)
+                    .map_region(f.vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, vr_id, 0, READ)
                     .unwrap();
             }
         }
@@ -273,27 +284,38 @@ fn a_regions_record_pays_for_its_entries() {
             vmos.set_name(v, a_name()).unwrap();
             for k in 0..2 {
                 first.reserve_regions(&mut jobs, 1).unwrap();
+                let vr_12327 = vmos.vr(v);
                 first
-                    .map_region(&mut vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, v, 0, READ)
+                    .map_region(
+                        &mut vmos,
+                        0x20_0000 + (2 * i + k) * 0x2000,
+                        1,
+                        vr_12327,
+                        0,
+                        READ,
+                    )
                     .unwrap();
             }
             own.push(v);
         }
         first.reserve_regions(&mut jobs, 1).unwrap();
+        let vr_12545 = vmos.vr(one);
         first
-            .map_region(&mut vmos, 0x10_0000, 1, one, 0, READ)
+            .map_region(&mut vmos, 0x10_0000, 1, vr_12545, 0, READ)
             .unwrap();
         // (the space's first region: the map's first chunk is the process's record)
         space.reserve_regions(&mut jobs, 1).unwrap();
+        let vr_12793 = vmos.vr(one);
         space
-            .map_region(&mut vmos, 0x10_0000, 1, one, 0, READ)
+            .map_region(&mut vmos, 0x10_0000, 1, vr_12793, 0, READ)
             .unwrap();
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for i in 0..n {
             let v = if shared { one } else { own[i as usize] };
             space.reserve_regions(&mut jobs, 1).unwrap();
+            let vr_13123 = vmos.vr(v);
             space
-                .map_region(&mut vmos, 0x20_0000 + i * 0x2000, 1, v, 0, READ)
+                .map_region(&mut vmos, 0x20_0000 + i * 0x2000, 1, vr_13123, 0, READ)
                 .unwrap();
         }
         let heap = held() - h0;
@@ -327,15 +349,17 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         // (the first two mappings before the count: the maps' first chunks and spares are the records')
         for k in 0..2 {
             space.reserve_regions(&mut jobs, 1).unwrap();
+            let vr_14798 = vmos.vr(id);
             space
-                .map_region(&mut vmos, 0x10_0000 + k * 0x2000, 1, id, 0, READ)
+                .map_region(&mut vmos, 0x10_0000 + k * 0x2000, 1, vr_14798, 0, READ)
                 .unwrap();
         }
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for i in 0..peak {
             space.reserve_regions(&mut jobs, 1).unwrap();
+            let vr_15081 = vmos.vr(id);
             space
-                .map_region(&mut vmos, 0x100_0000 + i * 0x2000, 1, id, 0, READ)
+                .map_region(&mut vmos, 0x100_0000 + i * 0x2000, 1, vr_15081, 0, READ)
                 .unwrap();
         }
         for i in 0..peak {
@@ -361,13 +385,14 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         vmos.reserve_one().unwrap();
         // (a RESERVE VMO: an ordinary one keeps its leaves' charge, `leaf_floor`, so its index shrinking would show nothing)
         let id = vmos
-            .create_with(&mut jobs, 64 * peak, JobId::ROOT, true)
+            .create_with(&mut jobs, 64 * peak, JobId::ROOT, true, vmos.host_uids(1))
             .unwrap();
         for chunk in 0..peak {
-            vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
+            vmos.commit(&mut mm, &mut jobs, id.id, chunk * 64, 1)
+                .unwrap();
         }
         assert_eq!(
-            vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, (peak - 2) * 64),
+            vmos.decommit(&mut mm, &mut jobs, id.id, 2 * 64, (peak - 2) * 64),
             Ok(peak - 2)
         );
         let heap = held() - h0;
