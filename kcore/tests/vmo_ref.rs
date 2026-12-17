@@ -397,7 +397,7 @@ fn a_walk_in_a_node_whose_place_was_made_again_leaves_the_node() {
     let mut w = MapperWalk::new(&vmos, src.id, 0, 4);
     let first = w.next_visit(&vmos).expect("the first mapper");
     assert_eq!(first.node, src);
-    // (the node's place now holds another VMO, which two other spaces map)
+    // (the node's place now holds another VMO: the walk's stamp is not its uid)
     vmos.reissue_uid(src.id, src.uid + 1_000_000);
     assert!(
         w.next_visit(&vmos).is_none(),

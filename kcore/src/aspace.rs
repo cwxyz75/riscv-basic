@@ -5503,8 +5503,9 @@ impl Vmos {
     }
 
     /// Take one of thread `tid`'s entries out of the log, `(node, first, count)`; `None` when it has none left. Another thread's entries stay for it.
-    /// **The whole log in one go** (the host tests' and models' form): the kernel's sync takes its entries with `take_copy_within`, a bounded look a
+    /// **The whole log in one go** (the host tests' and models' form; the node comes back as a bare id, so the kernel's sync takes `take_copy_within`'s `VmoRef`): the kernel's sync takes its entries with `take_copy_within`, a bounded look a
     /// section.
+    #[doc(hidden)]
     pub fn take_copy_of(&mut self, tid: u64) -> Option<(u64, u64, u64)> {
         let mut cursor = usize::MAX;
         match self.take_copy_within(tid, &mut cursor, usize::MAX) {
