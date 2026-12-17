@@ -26,7 +26,7 @@ pub type NodeId = u32;
 
 /// A principal that pays for file bytes (T294): the server's whole pool, or an account below it. Files belong to the owner that was acting when
 /// they were created, and its bytes count against its limit and every ancestor's; when it is gone they pass to the nearest living owner above it (OD198).
-pub type OwnerId = u32;
+pub type OwnerId = u64;
 
 /// The owner of the server's whole pool: its limit is unlimited until `Fs::set_held_limit`.
 pub const ROOT_OWNER: OwnerId = 0;
@@ -61,6 +61,119 @@ struct Owner {
     /// The head of the list of the nodes charged to it (`Node::owner_next`), `NO_NODE` when it has none. A node is on exactly one list: its
     /// owner's, so the files of an owner that dies are found without a walk of every node (IOL7).
     first: NodeId,
+}
+
+/// The owners of file bytes: a slab, a slot for each, with a free list. An owner's id is its slot (low 32 bits) and the slot's generation (high 32 bits),
+/// so an id is never reused while the slot is (a file's owner is never mistaken for a later one) and every operation is O(1). Its growth is `try_reserve`,
+/// so a heap that refuses leaves the table as it was and the caller answers `NoMemory`.
+struct OwnerTable {
+    slots: Vec<OwnerSlot>,
+    /// The first free slot, `NO_SLOT` for none.
+    free: u32,
+    live: usize,
+    /// The tests' heap that refuses: growth fails as `try_reserve` does when the allocator says no.
+    #[cfg(any(test, feature = "model"))]
+    refuse_growth: bool,
+}
+
+struct OwnerSlot {
+    gen: u32,
+    /// The owner, or the next free slot (as `Err`).
+    state: Result<Owner, u32>,
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+impl OwnerTable {
+    fn new() -> OwnerTable {
+        OwnerTable {
+            slots: Vec::new(),
+            free: NO_SLOT,
+            live: 0,
+            #[cfg(any(test, feature = "model"))]
+            refuse_growth: false,
+        }
+    }
+
+    fn split(id: OwnerId) -> (usize, u32) {
+        (id as u32 as usize, (id >> 32) as u32)
+    }
+
+    fn get(&self, id: OwnerId) -> Option<&Owner> {
+        let (i, gen) = Self::split(id);
+        match self.slots.get(i) {
+            Some(OwnerSlot {
+                gen: g,
+                state: Ok(o),
+            }) if *g == gen => Some(o),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, id: OwnerId) -> Option<&mut Owner> {
+        let (i, gen) = Self::split(id);
+        match self.slots.get_mut(i) {
+            Some(OwnerSlot {
+                gen: g,
+                state: Ok(o),
+            }) if *g == gen => Some(o),
+            _ => None,
+        }
+    }
+
+    /// Add an owner: its id, or `NoMemory` (nothing changed) when the table cannot grow, `Quota` when the slots are used up.
+    fn insert(&mut self, o: Owner) -> Result<OwnerId, Error> {
+        if self.free != NO_SLOT {
+            let i = self.free as usize;
+            let slot = &mut self.slots[i];
+            let Err(next) = slot.state else {
+                return Err(Error::Invalid);
+            };
+            self.free = next;
+            slot.state = Ok(o);
+            self.live += 1;
+            return Ok((u64::from(slot.gen) << 32) | i as u64);
+        }
+        let i = u32::try_from(self.slots.len())
+            .ok()
+            .filter(|&i| i != NO_SLOT)
+            .ok_or(Error::Quota)?;
+        #[cfg(any(test, feature = "model"))]
+        if self.refuse_growth {
+            return Err(Error::NoMemory);
+        }
+        self.slots.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        self.slots.push(OwnerSlot {
+            gen: 0,
+            state: Ok(o),
+        });
+        self.live += 1;
+        Ok(u64::from(i))
+    }
+
+    fn remove(&mut self, id: OwnerId) -> Option<Owner> {
+        self.get(id)?;
+        let (i, _) = Self::split(id);
+        let slot = &mut self.slots[i];
+        let Ok(o) = core::mem::replace(&mut slot.state, Err(NO_SLOT)) else {
+            return None;
+        };
+        self.live -= 1;
+        // (a slot whose generation would wrap is retired: its ids are never made again)
+        match slot.gen.checked_add(1) {
+            Some(g) => {
+                slot.gen = g;
+                slot.state = Err(self.free);
+                self.free = i as u32;
+            }
+            None => slot.state = Err(NO_SLOT),
+        }
+        Some(o)
+    }
+
+    fn len(&self) -> usize {
+        self.live
+    }
 }
 
 /// No node: the end of an owner's list.
@@ -325,7 +438,7 @@ pub struct Fs<S: Store = ChunkStore> {
     /// User indexes: attribute name to type.
     indexes: BTreeMap<Vec<u8>, AttrType>,
     /// The owners of file bytes, the root owner (the pool) among them.
-    owners: BTreeMap<OwnerId, Owner>,
+    owners: OwnerTable,
     /// The built-in indexes, `(key, node)` of every node but the root: the node's name, its size and its modification time (the last two
     /// as 8 bytes, big-endian), and the user indexes, by attribute name. `query` is a range of one of them.
     name_set: BTreeSet<Entry>,
@@ -334,10 +447,11 @@ pub struct Fs<S: Store = ChunkStore> {
     index_sets: BTreeMap<Vec<u8>, BTreeSet<Entry>>,
     /// Bytes of `meta` that are the user-index entries (`entry_cost`): memory of this tree's own structures.
     entry_meta: usize,
+    /// The nodes that have an attribute of each name: a `make_index` visits those and no others.
+    attr_nodes: BTreeMap<Vec<u8>, BTreeSet<NodeId>>,
     /// Work counted for the tests of the step bounds: nodes visited by `owner_release`, entries and parent steps visited by `query`.
     #[cfg(any(test, feature = "model"))]
     steps: Cell<u64>,
-    next_owner: OwnerId,
     /// The owner new nodes are made for (`set_actor`).
     actor: OwnerId,
 }
@@ -400,18 +514,16 @@ impl<S: Store> Fs<S> {
             owner_next: NO_NODE,
             pinned: false,
         };
-        let mut owners = BTreeMap::new();
-        owners.insert(
-            ROOT_OWNER,
-            Owner {
-                parent: None,
-                limit: usize::MAX,
-                used: 0,
-                conns: 1,
-                kids: 0,
-                first: ROOT,
-            },
-        );
+        let mut owners = OwnerTable::new();
+        // (the first slot: the root owner's id is 0)
+        let _ = owners.insert(Owner {
+            parent: None,
+            limit: usize::MAX,
+            used: 0,
+            conns: 1,
+            kids: 0,
+            first: ROOT,
+        });
         Fs {
             limits,
             store,
@@ -428,9 +540,9 @@ impl<S: Store> Fs<S> {
             mtime_set: BTreeSet::new(),
             index_sets: BTreeMap::new(),
             entry_meta: 0,
+            attr_nodes: BTreeMap::new(),
             #[cfg(any(test, feature = "model"))]
             steps: Cell::new(0),
-            next_owner: 1,
             actor: ROOT_OWNER,
         }
     }
@@ -447,26 +559,20 @@ impl<S: Store> Fs<S> {
     /// A new owner under `parent` (a client account's), holding the new owner once (the caller releases it when it has made the connection that
     /// holds it): its own limit is `cap` bytes of whole chunks, or none of its own when `cap` is 0 (it is then held only by the owners above
     /// it, which it is charged to, so it can use all of their room, shared). The caller checks `cap` against its parent's. The table of owners has
-    /// no ceiling of its own (a living owner is held by a connection, which the accounts bound): `NotFound` for an owner that is gone, `Quota` when the
-    /// ids are used up. (The heap's refusal of the record's memory is the heap's: the allocator, as for a directory's entries.)
+    /// no ceiling of its own (a living owner is held by a connection, which the accounts bound): `NotFound` for an owner that is gone, `NoMemory` when
+    /// the table cannot grow (nothing changed).
     pub fn owner_open(&mut self, parent: OwnerId, cap: usize) -> Result<OwnerId, Error> {
         self.ow(parent).ok_or(Error::NotFound)?;
         let limit = if cap == 0 { usize::MAX } else { cap };
-        let id = self.next_owner;
-        // (an owner id is never reused, so a file's owner is never mistaken for a later one)
-        let next = id.checked_add(1).ok_or(Error::Quota)?;
-        self.owners.insert(
-            id,
-            Owner {
-                parent: Some(parent),
-                limit,
-                used: 0,
-                conns: 1,
-                kids: 0,
-                first: NO_NODE,
-            },
-        );
-        self.next_owner = next;
+        // (the table grows by a reservation that can fail: nothing is changed then, and the answer is `NoMemory`)
+        let id = self.owners.insert(Owner {
+            parent: Some(parent),
+            limit,
+            used: 0,
+            conns: 1,
+            kids: 0,
+            first: NO_NODE,
+        })?;
         if let Some(p) = self.ow_mut(parent) {
             p.kids += 1;
         }
@@ -474,16 +580,16 @@ impl<S: Store> Fs<S> {
     }
 
     fn ow(&self, id: OwnerId) -> Option<&Owner> {
-        self.owners.get(&id)
+        self.owners.get(id)
     }
 
     fn ow_mut(&mut self, id: OwnerId) -> Option<&mut Owner> {
-        self.owners.get_mut(&id)
+        self.owners.get_mut(id)
     }
 
     /// Put node `id` at the head of `owner`'s list (a node of an owner that is not living is on no list).
     fn list_link(&mut self, id: NodeId, owner: OwnerId) {
-        let first = match self.owners.get_mut(&owner) {
+        let first = match self.owners.get_mut(owner) {
             Some(o) => core::mem::replace(&mut o.first, id),
             None => NO_NODE,
         };
@@ -504,7 +610,7 @@ impl<S: Store> Fs<S> {
             if let Some(Some(p)) = self.nodes.get_mut(prev as usize) {
                 p.owner_next = next;
             }
-        } else if let Some(o) = self.owners.get_mut(&owner) {
+        } else if let Some(o) = self.owners.get_mut(owner) {
             o.first = next;
         }
         if next != NO_NODE {
@@ -521,6 +627,12 @@ impl<S: Store> Fs<S> {
 
     #[cfg(not(any(test, feature = "model")))]
     fn step(&self) {}
+
+    /// Make the table of owners refuse to grow, as a heap that has no memory does (the tests of `NoMemory`).
+    #[cfg(any(test, feature = "model"))]
+    pub fn refuse_owner_growth(&mut self, on: bool) {
+        self.owners.refuse_growth = on;
+    }
 
     /// The work counted so far: nodes visited by `owner_release`, index entries and parent steps visited by `query` (the tests of the step bounds).
     #[cfg(any(test, feature = "model"))]
@@ -564,7 +676,7 @@ impl<S: Store> Fs<S> {
             if self.actor == c {
                 self.actor = NO_OWNER;
             }
-            let Some(gone) = self.owners.remove(&c) else {
+            let Some(gone) = self.owners.remove(c) else {
                 break;
             };
             let (mut at, mut last) = (gone.first, NO_NODE);
@@ -578,7 +690,7 @@ impl<S: Store> Fs<S> {
                 at = n.owner_next;
             }
             if last != NO_NODE {
-                let head = self.owners.get(&heir).map_or(NO_NODE, |h| h.first);
+                let head = self.owners.get(heir).map_or(NO_NODE, |h| h.first);
                 if let Some(Some(l)) = self.nodes.get_mut(last as usize) {
                     l.owner_next = head;
                 }
@@ -587,7 +699,7 @@ impl<S: Store> Fs<S> {
                         h.owner_prev = last;
                     }
                 }
-                if let Some(h) = self.owners.get_mut(&heir) {
+                if let Some(h) = self.owners.get_mut(heir) {
                     h.first = gone.first;
                 }
             }
@@ -1396,6 +1508,7 @@ impl<S: Store> Fs<S> {
                 set.insert((k, id));
             }
         }
+        self.attr_nodes.entry(name.to_vec()).or_default().insert(id);
         let node = self.node_mut(id)?;
         node.attrs.insert(name.to_vec(), (ty, value.to_vec()));
         node.attr_cost = node.attr_cost - old_cost + new_cost;
@@ -1416,6 +1529,12 @@ impl<S: Store> Fs<S> {
         }
         let node = self.node_mut(id)?;
         let (ty, v) = node.attrs.remove(name).ok_or(Error::NoAttr)?;
+        if let Some(set) = self.attr_nodes.get_mut(name) {
+            set.remove(&id);
+            if set.is_empty() {
+                self.attr_nodes.remove(name);
+            }
+        }
         let entry = self.entry_for(id, name, ty, &v);
         let mut cost = name.len() + v.len() + ATTR_OVERHEAD;
         if let Some(k) = entry {
@@ -1442,19 +1561,26 @@ impl<S: Store> Fs<S> {
         if self.indexes.contains_key(name) {
             return Err(Error::Exists);
         }
-        // the back-fill: every value of that type must be indexable, and its entries are charged
+        // the back-fill: every value of that type must be indexable, and its entries are charged. Only the nodes that have the attribute are visited
+        // (`attr_nodes`), twice: the work follows the attributes of that name, not the nodes of the tree
+        let ids: Vec<NodeId> = self
+            .attr_nodes
+            .get(name)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
         let mut entries = 0usize;
-        for (i, n) in self.nodes.iter().enumerate() {
-            let Some(n) = n else { continue };
-            if let Some((t, v)) = n.attrs.get(name) {
-                if *t == ty {
-                    if v.len() > MAX_INDEX_VALUE {
-                        return Err(Error::TooBig);
-                    }
-                    if i as NodeId != ROOT {
-                        // (a key is as long as its value: the numbers are 8 bytes either way)
-                        entries += v.len() + 8 + INDEX_ENTRY_OVERHEAD;
-                    }
+        for &i in &ids {
+            self.step();
+            let Some((t, v)) = self.node(i).ok().and_then(|n| n.attrs.get(name)) else {
+                continue;
+            };
+            if *t == ty {
+                if v.len() > MAX_INDEX_VALUE {
+                    return Err(Error::TooBig);
+                }
+                if i != ROOT {
+                    // (a key is as long as its value: the numbers are 8 bytes either way)
+                    entries += v.len() + 8 + INDEX_ENTRY_OVERHEAD;
                 }
             }
         }
@@ -1463,16 +1589,19 @@ impl<S: Store> Fs<S> {
             return Err(Error::Quota);
         }
         let mut set = BTreeSet::new();
-        for (i, n) in self.nodes.iter_mut().enumerate() {
-            let Some(n) = n else { continue };
-            if i as NodeId == ROOT {
+        for &i in &ids {
+            self.step();
+            if i == ROOT {
                 continue;
             }
+            let Some(Some(n)) = self.nodes.get_mut(i as usize) else {
+                continue;
+            };
             if let Some((t, v)) = n.attrs.get(name) {
                 if *t == ty {
                     if let Ok(k) = ty.key(v) {
                         n.attr_cost += entry_cost(&k);
-                        set.insert((k, i as NodeId));
+                        set.insert((k, i));
                     }
                 }
             }
@@ -1551,6 +1680,14 @@ impl<S: Store> Fs<S> {
         self.size_set
             .remove(&(node_size(n).to_be_bytes().to_vec(), id));
         self.mtime_set.remove(&(n.mtime.to_be_bytes().to_vec(), id));
+        for name in n.attrs.keys() {
+            if let Some(set) = self.attr_nodes.get_mut(name) {
+                set.remove(&id);
+                if set.is_empty() {
+                    self.attr_nodes.remove(name);
+                }
+            }
+        }
         for (name, (ty, v)) in &n.attrs {
             if self.indexes.get(name) == Some(ty) {
                 if let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) {

@@ -55,7 +55,8 @@ pub const PAGE: u64 = 4096;
 /// The most pages one supply moves.
 pub const MAX_SUPPLY: u64 = 32;
 
-/// The tries a refused supply's trim may make beyond the pages it asked for (IOL3): a bound on one fault's work, not on anything the cache holds.
+/// The decommits a refused supply may make beyond the pages it asked for (IOL3): its trim's tries and the two give-backs of pages that moved before the
+/// refusal, together at most `n + RETRY_TRIM` for a supply of `n` pages. A bound on one fault's work, not on anything the cache holds.
 pub const RETRY_TRIM: usize = 64;
 
 /// The kernel's `QUOTA` and `NO_MEMORY`: a supply refused for the job's limit or the machine's memory.
@@ -649,7 +650,8 @@ impl Cache {
                 p,
                 Some((node, page, page + n)),
                 self.resident.saturating_sub(n as usize),
-                n as usize + RETRY_TRIM,
+                // (the decommits of one refused supply, the two give-backs of pages that moved included, are at most `n + RETRY_TRIM`)
+                (n as usize + RETRY_TRIM).saturating_sub(2),
             );
             if self.resident < before {
                 supplied = p.supply(node, page, &buf);

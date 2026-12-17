@@ -2,7 +2,7 @@
 //! of its own) and every ancestor's bound the bytes of its files. Written from the rule, not from the code: a write past the limit is `Quota` and changes nothing; another owner is not
 //! affected; deleting or shrinking gives the bytes back; an owner nothing holds is gone.
 
-use memfs::{Error, Fs, Limits, ROOT, ROOT_OWNER};
+use memfs::{Error, Fs, Limits, OwnerId, ROOT, ROOT_OWNER};
 
 const CHUNK: usize = 64 * 1024;
 
@@ -21,7 +21,7 @@ fn small() -> Fs {
 }
 
 /// Make a file as `owner` and fill it chunk by chunk until a write is refused: the bytes it holds.
-fn fill(fs: &mut Fs, owner: u32, name: &[u8]) -> (u32, usize, Error) {
+fn fill(fs: &mut Fs, owner: OwnerId, name: &[u8]) -> (u32, usize, Error) {
     fs.set_actor(owner);
     let f = fs.create_file(ROOT, name).unwrap();
     let buf = vec![7u8; CHUNK];
@@ -340,7 +340,7 @@ fn the_table_of_owners_has_no_count_of_its_own_and_a_gone_owner_has_no_room() {
     }
     assert_eq!(fs.owner_count(), 2001, "the root is one of them");
     // an actor that is gone owns what it makes and has no room to write it
-    fs.set_actor(u32::MAX - 7);
+    fs.set_actor(u64::from(u32::MAX) - 7);
     let f = fs.create_file(ROOT, b"f").unwrap();
     assert_eq!(fs.write(f, 0, b"x"), Err(Error::Quota));
 }

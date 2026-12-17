@@ -1618,8 +1618,8 @@ fn a_refused_supply_tries_a_bounded_number_of_pages_at_any_size() {
             "the read-only file's page went"
         );
         assert!(
-            // (n + RETRY_TRIM tries of the trim, and the decommits that give back pages a refused supply moved before it was refused)
-            made <= 1 + doofs::cache::RETRY_TRIM as u64 + 2,
+            // (n + RETRY_TRIM: the trim's tries and the give-backs together)
+            made <= 1 + doofs::cache::RETRY_TRIM as u64,
             "{made} decommits at {dirty}"
         );
         // with the read-only page gone, only dirty pages are left: the request fails at once, after at most n + 64 tries
@@ -1629,8 +1629,8 @@ fn a_refused_supply_tries_a_bounded_number_of_pages_at_any_size() {
         let made = k.decommits - before;
         assert_eq!(k.failed.len(), 1, "the page fails at {dirty} dirty pages");
         assert!(
-            // (n + RETRY_TRIM tries of the trim, and the decommits that give back pages a refused supply moved before it was refused)
-            made <= 1 + doofs::cache::RETRY_TRIM as u64 + 2,
+            // (n + RETRY_TRIM: the trim's tries and the give-backs together)
+            made <= 1 + doofs::cache::RETRY_TRIM as u64,
             "{made} decommits at {dirty}"
         );
         counts.push(made);
