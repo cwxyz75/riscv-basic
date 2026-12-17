@@ -13432,7 +13432,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
     let src = vmo(1)?;
     ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
     let procs = kw1_mappers(src, PF_R)?;
-    let r = sys::pager_supply(pager, pv, 0, 4096, src, 0);
+    let r = retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0));
     let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "supply a page eight processes map");
     at_least_between_slices("pager_supply", got, KW1_MAPPERS, 1)?;
@@ -13442,7 +13442,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
         sys::vmo_write(pv, 0, [9u8].as_ptr(), 1),
         "make the page dirty",
     )?;
-    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
     let got = windows_of_last_call();
     ensure_eq!((r.status, r.a1), (0, 1), "the dirty page goes in transit");
     at_least_between_slices("pager_writeback_begin", got, KW1_MAPPERS, 1)?;
@@ -20429,19 +20429,25 @@ const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
 
-/// `pager_supply`, again while it answers RETRY (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
-/// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
-/// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
-fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
-    let mut r = sys::pager_supply(pager, vmo, off, len, src, soff);
+/// A call that answers RETRY (SYSCALLS: nothing changed, call again) while another range call, the reclaim pass or the memory worker's, holds the VMO: made
+/// again, at most a million times. The status of the last call is the answer, so a test that checks a status still sees it.
+fn retrying(mut call: impl FnMut() -> Ret) -> Ret {
+    let mut r = call();
     for _ in 0..1_000_000 {
         if st(r) != Some(S::Retry) {
             break;
         }
         sys::thread_yield();
-        r = sys::pager_supply(pager, vmo, off, len, src, soff);
+        r = call();
     }
     r
+}
+
+/// `pager_supply`, again while it answers RETRY (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
+/// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
+/// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
+fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
+    retrying(|| sys::pager_supply(pager, vmo, off, len, src, soff))
 }
 
 /// A pager thread: serves each request on the channel by filling a page with `page + 1` and moving it in with `pager_supply`.
@@ -20803,13 +20809,13 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     let (_, off, _, _) = pager_request(ch)?;
     ensure_eq!(off, 2 * 4096, "it asked for page 2");
     ensure_eq!(
-        st(sys::pager_fail(
+        st(retrying(|| sys::pager_fail(
             pager,
             v,
             2 * 4096,
             4096,
             S::TimedOut.code()
-        )),
+        ))),
         Some(S::Ok),
         "fail it"
     );
@@ -20834,7 +20840,14 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
         "fill a page"
     );
     ensure_eq!(
-        st(sys::pager_supply(pager, v, 2 * 4096, 4096, src, 0)),
+        st(retrying(|| sys::pager_supply(
+            pager,
+            v,
+            2 * 4096,
+            4096,
+            src,
+            0
+        ))),
         Some(S::Ok),
         "supply it"
     );
@@ -20923,7 +20936,14 @@ fn pager_request_once_per_page_on_four_harts() -> Outcome {
         "fill a page"
     );
     ensure_eq!(
-        st(sys::pager_supply(pager, v, 4 * 4096, 4096, src, 0)),
+        st(retrying(|| sys::pager_supply(
+            pager,
+            v,
+            4 * 4096,
+            4096,
+            src,
+            0
+        ))),
         Some(S::Ok),
         "supply it"
     );
@@ -21404,22 +21424,24 @@ fn notices_run_off_the_call_tail() -> Outcome {
                     "window {window}, round {round}: no notice reached the pager within 2 s of 100 first stores"
                 );
                 ok(
-                    sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096),
+                    retrying(|| sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096)),
                     "pager_writeback_begin",
                 )?;
                 ok(
-                    sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096),
+                    retrying(|| sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096)),
                     "pager_writeback_done",
                 )?;
                 ok(
-                    sys::pager_query_dirty(
-                        pager,
-                        v,
-                        0,
-                        NOTICE_PAGES * 4096,
-                        dirty.as_mut_ptr(),
-                        16,
-                    ),
+                    retrying(|| {
+                        sys::pager_query_dirty(
+                            pager,
+                            v,
+                            0,
+                            NOTICE_PAGES * 4096,
+                            dirty.as_mut_ptr(),
+                            16,
+                        )
+                    }),
                     "pager_query_dirty",
                 )?;
             }
@@ -21546,7 +21568,9 @@ fn passes_take_no_global_lock() -> Outcome {
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let r = ok(
-        sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
+        retrying(|| {
+            sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2)
+        }),
         "pager_query_dirty",
     )?;
     Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
@@ -21613,7 +21637,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // a decommit of a VMO with a dirty page keeps it (the pager's only copy) and answers BAD_STATE
     ensure_eq!(
-        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
         Some(S::BadState),
         "a decommit keeps a dirty page"
     );
@@ -21625,7 +21649,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // begin: the dirty page is in transit, and write is taken away from the mapping
     let r = ok(
-        sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+        retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
         "begin",
     )?;
     ensure_eq!(r.a1, 1, "one page went in transit");
@@ -21643,7 +21667,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         "a store during a writeback makes the page dirty again"
     );
     let r = ok(
-        sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+        retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
         "done",
     )?;
     ensure_eq!(
@@ -21655,7 +21679,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     // begin and done with no store between: clean, and a decommit now takes it (the pager serves the page again)
     ensure_eq!(
         ok(
-            sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+            retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
             "begin"
         )?
         .a1,
@@ -21664,7 +21688,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(
         ok(
-            sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+            retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
             "done"
         )?
         .a1,
@@ -21673,7 +21697,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(dirty_runs_of(pager, v)?.1, 0, "no dirty page");
     ensure_eq!(
-        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
         Some(S::Ok),
         "a clean page may be decommitted"
     );
@@ -21937,7 +21961,9 @@ fn reclaim_served(n: u32) -> Outcome {
 fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let q = ok(
-        sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
+        retrying(|| {
+            sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2)
+        }),
         "pager_query_dirty",
     )?;
     Ok((q.a2 as u64, out[0], out[1]))
@@ -22150,7 +22176,9 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
             // (every page of the source is written: a page nobody wrote is a hole, which a supply does not take)
             bad |= st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)) != Some(S::Ok);
         }
-        bad |= st(sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)) != Some(S::Ok);
+        bad |= st(retrying(|| {
+            sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)
+        })) != Some(S::Ok);
         sys::handle_close(src);
         sys::handle_close(v);
     }
@@ -22282,7 +22310,12 @@ fn pager_calls_check_their_arguments() -> Outcome {
         ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
     }
     ensure_eq!(
-        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
+        st(retrying(|| sys::pager_writeback_done(
+            pager,
+            big,
+            0,
+            cap * 4096
+        ))),
         Some(S::Ok),
         "pager_writeback_done at the limit"
     );
@@ -23934,7 +23967,9 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if v.status == 0 && src.status == 0 {
                     let data = [5u8; 8];
                     if sys::vmo_write(src.a1 as u64, 0, data.as_ptr(), data.len()).status == 0 {
-                        let _ = sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0);
+                        let _ = retrying(|| {
+                            sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0)
+                        });
                     }
                 }
                 for r in [v, src] {
@@ -50452,14 +50487,16 @@ fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
     let n = ok(sys::vmo_size(v), "the pager VMO's size")?.a1 as u64;
     let end = n.div_ceil(4096) * 4096;
     ok(
-        sys::pager_supply(
-            pager,
-            v,
-            first * 4096,
-            end - first * 4096,
-            src,
-            first * 4096,
-        ),
+        retrying(|| {
+            sys::pager_supply(
+                pager,
+                v,
+                first * 4096,
+                end - first * 4096,
+                src,
+                first * 4096,
+            )
+        }),
         "the pager supplies its pages",
     )?;
     Ok(())
@@ -50539,7 +50576,7 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     sys::handle_close(hs[2]);
     hs[2] = sent2;
     ok(
-        sys::pager_supply(pg2, pv2, 0, 4096, src2, 0),
+        retrying(|| sys::pager_supply(pg2, pv2, 0, 4096, src2, 0)),
         "the first page",
     )?;
     let image = rt::spawn::ImageRef {
@@ -56908,7 +56945,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     held.0.push(src);
     ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
     ensure_eq!(
-        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
+        st(retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0))),
         Some(S::Ok),
         "pager_supply over N mappers"
     );
@@ -56918,7 +56955,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     )?;
     ensure_eq!(x[0], 3, "the supplied page");
     ok(sys::vmo_write(pv, 0, [4u8].as_ptr(), 1), "dirty the page")?;
-    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
     ensure_eq!(
         (r.status, r.a1),
         (0, 1),
