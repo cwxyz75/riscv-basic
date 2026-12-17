@@ -89,6 +89,11 @@ const BLK_GONE_KEY: u64 = 1 << 63 | 3;
 /// 16384 on 8 GiB), unless the startup environment says `CACHE_BLOCKS=<n>`.
 const CACHE_BLOCKS: usize = 512;
 const CACHE_BLOCKS_RAM_DIV: u64 = 128;
+// (the cache's copies of the kernel's codes, which `doofs` cannot take from `abi`)
+const _: () = {
+    assert!(doofs::cache::QUOTA == Status::Quota as i32);
+    assert!(doofs::cache::NO_MEMORY == Status::NoMemory as i32);
+};
 /// The pager's requests read in one drain that mean the channel was full (the kernel keeps room for 128, `EXC_QUEUE_MSGS`, SYSCALLS `pager_create`): a
 /// notice may have been lost to it.
 const FULL_CHANNEL: u32 = 128;

@@ -59,8 +59,8 @@ pub const MAX_SUPPLY: u64 = 32;
 pub const RETRY_TRIM: usize = 64;
 
 /// The kernel's `QUOTA` and `NO_MEMORY`: a supply refused for the job's limit or the machine's memory.
-const QUOTA: i32 = -15;
-const NO_MEMORY: i32 = -5;
+pub const QUOTA: i32 = -15;
+pub const NO_MEMORY: i32 = -5;
 
 /// A [`Source`]'s answer for bytes that are not here yet: not a failure, the request is made again.
 pub const PENDING: i32 = i32::MIN;
@@ -712,10 +712,16 @@ impl Cache {
         target: usize,
         budget: usize,
     ) {
-        let mut tries = budget.min(self.ro_lru.len() + self.lru.len());
+        // (a page tried and not dropped goes to the newest end with a stamp past `start`: it is not tried again in this call)
+        let start = self.tick;
+        let mut tries = budget;
         while self.resident > target && tries > 0 {
             tries -= 1;
-            let ro = !self.ro_lru.is_empty();
+            let old = |l: &Lru| l.first_key_value().is_some_and(|(&st, _)| st <= start);
+            let ro = old(&self.ro_lru);
+            if !ro && !old(&self.lru) {
+                break;
+            }
             let list = if ro { &mut self.ro_lru } else { &mut self.lru };
             let Some((&stamp, &(node, page))) = list.iter().next() else {
                 break;
