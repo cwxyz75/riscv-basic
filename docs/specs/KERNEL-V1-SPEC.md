@@ -1006,3 +1006,26 @@ It adds to sections 4.4 and 4.5 and to the second amendment of 2026-12-16, whose
    - **When a slice resumes and the family's shape or entries have changed since, the walk starts again from its start.** After two restarts, the walk finishes in one hold of the family's lock. That hold is bounded by the family's nodes, and so by the live-objects backstop, which KW1 accepts as a bound. No call returns RETRY for this, and nothing waits for it.
    - **A SNAPSHOT of a source that holds only a few pages of its own does not deepen the chain.** The child hangs under the source's existing hidden node and gets its own copies of those pages, made after the snapshot's protect walk as the pages are moved today. The figure is at most 16 pages, a bound on one call's work.
 2. **Section 4.3's COW1 and COW2** are unchanged. A lookup's answer is the family's view at one instant, whether it took one slice or several: a resumed walk whose family changed starts again.
+
+## Amendment 2026-12-17: no system call returns RETRY; the status -16 is deleted (T354, OD419) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner was asked
+"May I add dated amendments to both specs saying no call returns RETRY and recording the new donating wait?" and chose "Amend both".
+The rule itself is the owner's of 2026-12-12 (CONCURRENCY.md rule 1, T354). An agent may not amend a spec without such approval.
+
+1. **P8 (the API design principles of the amendment of 2026-12-03, abi-coherence AC1) now reads:** "Bounded work per call: every call finishes in bounded work between preemption points. A call that
+   meets another call in progress on the same object or range waits for that call to end, lending it its priority, and the kernel
+   makes the call again. No call answers with a status that asks the caller to call again. SHOULD_WAIT means only 'would block'."
+2. **Item 1 of the amendment of 2026-12-03 (the status RETRY, -16) is withdrawn.** -16 is no longer a status, and it is never given
+   another meaning. Every conflict that amendment listed is now waited out inside the kernel:
+   - a decommit or a shrink of the VMO under way;
+   - a replacement under way on the range;
+   - a VMO that is the source of a supply in motion;
+   - a page of a pager's VMO, which the kernel waits for and then makes the call again.
+   The waits name the call they wait for, as the walks' fence does (SCHED-SMP-SPEC, amendments of 2026-12-04 and 2026-12-17). The
+   restart limits it mentions were removed by T372.
+3. **Item 2 (KW1) changes in one sentence.** "A slice that a concurrent call can invalidate either restarts inside the kernel a
+   bounded number of times or returns RETRY with nothing changed" becomes "A slice that a concurrent call can invalidate starts again
+   inside the kernel. Where one call is named as the cause, it first waits for that call's end. A call never returns a status that
+   asks the caller to try again." The rest of KW1 stands: bounded work between preemption points, and the work classes.
+4. **Unchanged:** `exception_resume`'s disposition RETRY (section 3.6, `abi::exception::RETRY`) is not this status and stays.

@@ -1851,3 +1851,24 @@ Rows that change:
    - **A thread sets its slack with `thread_set_sched`'s SLACK flag**, the slack in nanoseconds in its fourth argument. Priority 0 with that flag keeps the thread's base priority and its round-robin bit.
    - **A thread made by another inherits its creator's slack.** A thread the kernel makes has the default.
    - Unchanged: the default is 50 us in the normal band, and a thread whose effective priority is in the real-time band sleeps with a slack of 0, whatever it has set.
+
+## Amendment 2026-12-17: a call held off by another call in progress on the same VMO or address range is a fourth donating wait (OD419) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose "Amend
+both" in answer to "May I add dated amendments to both specs saying no call returns RETRY and recording the new donating wait?". An
+agent may not amend a spec without such approval.
+
+4.8 names three waits that lend through the donation graph: a `channel_call` caller, a PI futex's waiter, and a thread the walks' fence
+holds off (amendment of 2026-12-04). There is a fourth. A thread whose system call or page fault is held off by another call in
+progress lends its effective priority to the thread making that call, by `donate(waiter, holder)`, under DN1-DN3 as written. That call
+may be:
+
+- a `vmo_decommit` or `vmo_set_size` under way on the same VMO, or a memory-pressure drop of its pages;
+- a `process_unmap` or a REPLACE `process_map` under way on the same address range.
+
+The holder names its thread in the record it marks: the VMO's, or the address space's table of calls in flight. The waiter sleeps on
+that holder, and the holder's end wakes exactly the threads it held off. A refused edge means the thread waits without lending. The
+edge is revoked when the holder ends or the waiter leaves its wait, a kill included.
+
+A memory-pressure drop run by a hart's idle thread cannot be switched out before it ends, so it names no thread, and its waiters wait
+without lending. With no thread named, a waiter still waits for the holder's end, never for a time. OD419 records the mechanism.
