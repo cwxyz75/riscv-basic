@@ -2087,6 +2087,9 @@ impl Vectors {
         let r = self.routes.get_mut(k)?;
         *r = VecRoute {
             gen: r.gen.wrapping_add(1),
+            // (a route on the settle stack stays on it: the entry is dropped when popped)
+            queued: r.queued,
+            qnext: r.qnext,
             ..FREE
         };
         if let Some(c) = self.in_state.get_mut(state_ix(RState::Spent)) {

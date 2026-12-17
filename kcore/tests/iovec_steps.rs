@@ -393,6 +393,45 @@ fn the_settle_of_moves_visits_what_was_pushed_not_the_table() {
     );
 }
 
+/// A route that is freed while it is on the settle stack keeps its place on it: the routes pushed before it are still found (the stack's links run through it).
+fn a_freed_route_keeps_its_place_on_the_settle_stack() {
+    let (mut ids, mut vecs) = table(4, 255);
+    let mut h = H { harts: 4 };
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let v: Vec<_> = (0..3u16)
+        .map(|k| {
+            vecs.grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+                .unwrap()
+        })
+        .collect();
+    // (an evacuation names all three: the stack is the last first)
+    let at = Place { hart: 0, id: 2 };
+    for x in &v {
+        vecs.note_evacuated(&kcore::msiid::Evacuated::Cancelled {
+            route: Route::Vector(x.n),
+            at,
+        });
+    }
+    // (the middle one is cancelled, its identities opened, retired, and the route given back, before any settle)
+    let mid = v[1];
+    vecs.grant_cancel(&mut ids, &mut h, mid);
+    for (p, s) in ids.places_of(Route::Vector(mid.n)).collect::<Vec<_>>() {
+        if matches!(s, Slot::Opening { .. }) {
+            ids.opened(p).unwrap();
+        }
+    }
+    for (p, _) in ids.places_of(Route::Vector(mid.n)).collect::<Vec<_>>() {
+        ids.retired(p).unwrap();
+        vecs.retired(&ids, mid.n);
+    }
+    assert!(vecs.take_spent_term().is_some());
+    vecs.credited();
+    assert_eq!(vecs.state(mid), None, "the route is free");
+    vecs.audit().unwrap();
+    assert_eq!(vecs.next_to_settle(&ids), None);
+    vecs.audit().unwrap();
+}
+
 /// The counters are the process's (a static, as `kcore::fmap::visits`'s is), so the three checks run one after the other in one test, not in the test harness's
 /// parallel threads.
 #[test]
@@ -404,4 +443,5 @@ fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
     an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
     a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();
     the_settle_of_moves_visits_what_was_pushed_not_the_table();
+    a_freed_route_keeps_its_place_on_the_settle_stack();
 }
