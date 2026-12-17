@@ -39300,6 +39300,8 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
     let base = job_use(fj, R::Pages)?.0;
     let mut limits = OPEN_LIMITS;
     limits[2] = base + ROOM;
+    // (the kernel bytes are derived from the page limit, an eighth of it in bytes, which `fsd`'s objects and tables already pass: only pages are limited here)
+    limits[6] = job_use(fj, R::KernelBytes)?.0 + (4 << 20);
     ok(sys::job_set_limits(fj, &limits), "the job's page limit")?;
     let mut high = 0;
     for pass in 0..2 {
@@ -39326,7 +39328,7 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
 }
 
 /// IOL3 (OD410): the files that have a VMO have no count of their own (it was 1024: the 1025th `GetVmo` was QUOTA). 1100 one-block files are each given a
-/// VMO and read through it, all held at once, and read again.
+/// VMO and read through it, all held at once, and read again (the volume is the 6 MiB second disk: 1536 blocks, which the 1100 blocks of data and the metadata fit in).
 fn fsd_maps_more_than_1024_files() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdmany")? else {
         return Ok(());
@@ -39420,7 +39422,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     {
         // setup, the way a host tool would do it (the OS has no formatter, FS-SPEC section 6)
         let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
-        ensure_eq!(fsfmt::Device::blocks(&dev), 256, "a 1 MiB disk");
+        ensure_eq!(fsfmt::Device::blocks(&dev), 1536, "a 6 MiB disk");
         fsfmt::mkfs(&mut dev, FSD_UUID, "fsdtest").map_err(|_| msg_at(line!()))?;
     }
     // the first run: make some files, sync, then more that is never synced, then die
@@ -39686,7 +39688,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     let chunk = fsd_pattern(32 * 1024);
     let mut off = 0u64;
     let mut end = None;
-    // (the disk is 1 MiB: well before 8 MiB the volume says it is full)
+    // (the disk is 6 MiB: well before 8 MiB the volume says it is full)
     while off < 8 << 20 {
         match f.write(off, &chunk) {
             Ok(n) => off += n as u64,
@@ -46277,7 +46279,7 @@ fn iodomain_destroy_terminates() -> Outcome {
 // and programmed the MSI-X table, and the driver only maps each event to its entry (`config_msix_vector`, `queue_msix_vector`).
 // Every request below completes by interrupt: the used ring is read only after the queue's object fired.
 
-/// The block function the harness puts at slot 6 (`addr=0x6`, `PCI_DEVICES`): the second disk (1 MiB), whose sector 0 holds byte i =
+/// The block function the harness puts at slot 6 (`addr=0x6`, `PCI_DEVICES`): the second disk (6 MiB), whose sector 0 holds byte i =
 /// (i * 11 + 5) mod 256 until the filesystem tests (which run after the `pci_*` tests) format it, so a sector read from it is told from the first disk's.
 const PCI_BLK2_SLOT: u64 = 6;
 /// The entropy function's device id (`IOMMU_TEST_SLOT`, 00:04.0), claimed through `devmgr` by the forging test.

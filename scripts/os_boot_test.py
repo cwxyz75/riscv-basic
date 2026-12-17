@@ -527,12 +527,12 @@ def scratch_disk():
 
 
 def second_disk():
-    """A 1 MiB raw image with its own sector-0 pattern (byte i = (i * 11 + 5) mod 256): the device manager
+    """A 6 MiB raw image with its own sector-0 pattern (byte i = (i * 11 + 5) mod 256): the device manager
     must tell it apart from the first disk (slice DM). A fresh copy per boot."""
     import atexit, tempfile
     f = tempfile.NamedTemporaryFile(prefix="os-disk2-", suffix=".img", delete=False)
     f.write(bytes((i * 11 + 5) & 0xFF for i in range(512)))
-    f.truncate(1024 * 1024)
+    f.truncate(6 * 1024 * 1024)
     f.close()
     atexit.register(lambda: os.path.exists(f.name) and os.unlink(f.name))
     LAST_DISK2[0] = f.name
