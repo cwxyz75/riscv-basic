@@ -787,6 +787,16 @@ impl<C> Core<C> {
         }
     }
 
+    /// Has a held reply that was asked about been delivered, and not yet taken (`take_unheld`)? Work for the next pass.
+    pub fn has_unheld(&self) -> bool {
+        !self.unheld.is_empty()
+    }
+
+    /// Is there room in the heap for what admitting one more connection allocates (what `try_add_conn` asks)?
+    pub fn room_for_conn(&self) -> bool {
+        svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len())
+    }
+
     /// The connections whose held reply was delivered since the last call and that asked (`notify_unheld`); one that ended is not among them.
     pub fn take_unheld(&mut self) -> Vec<u64> {
         core::mem::take(&mut self.unheld)

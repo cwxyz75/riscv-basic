@@ -637,6 +637,7 @@ impl Net {
             bufs: (snd_buf, rcv_buf),
             posted: Mutex::new(Posted {
                 list: svc::PostedSet::new(),
+                owes_post: false,
             }),
         };
         if backlog > 0 {
@@ -660,6 +661,9 @@ pub struct Listener {
 struct Posted {
     /// `(cookie, the new stream's channel, its socket end)` for each accept the stack holds.
     list: svc::PostedSet<(u64, u64, u32, u32)>,
+    /// No accept is posted, and nothing the stack sends will say that a connection can be taken: the last post failed here (no handle for it,
+    /// the channel's refusal), or the stack refused it for a reason its `ROOM` does not cure. Cleared by a post that was made.
+    owes_post: bool,
 }
 
 impl Listener {
@@ -671,6 +675,7 @@ impl Listener {
     fn post_in(&self, p: &mut Posted, snd_buf: u32, rcv_buf: u32) -> Result<(), NetError> {
         let chan = sys::channel_create();
         if chan.status != 0 {
+            p.owes_post = true;
             return Err(NetError::Sys(chan.status));
         }
         let (cmine, ctheirs) = (chan.a1 as u64, chan.a2 as u64);
@@ -678,6 +683,7 @@ impl Listener {
         if pair.status != 0 {
             sys::handle_close(cmine);
             sys::handle_close(ctheirs);
+            p.owes_post = true;
             return Err(NetError::Sys(pair.status));
         }
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
@@ -690,6 +696,7 @@ impl Listener {
             for h in [cmine, ctheirs, smine, stheirs] {
                 sys::handle_close(h);
             }
+            p.owes_post = true;
             return Err(if w.status == Status::PeerClosed.code() {
                 NetError::Closed
             } else {
@@ -697,6 +704,7 @@ impl Listener {
             });
         }
         p.list.insert(cookie, (cmine, smine, snd_buf, rcv_buf));
+        p.owes_post = false;
         Ok(())
     }
 
@@ -747,6 +755,9 @@ impl Listener {
                         // the last accept the stack held was refused (its account or its heap is full): nothing will ever come, so
                         // say why now. A refusal is a plain failure of this call; the next `accept` posts again.
                         if p.list.is_empty() {
+                            // (a refusal `ROOM` follows says so itself; any other is the listener's to try again, and says so by being readable)
+                            p.owes_post = detail as i32 != pn::status::NO_BUFFERS
+                                && detail as i32 != pn::status::NO_MEMORY;
                             return Err(NetError::Stack(detail as i32));
                         }
                     }
@@ -764,11 +775,11 @@ impl Listener {
         self.ch
     }
 
-    /// No accept is posted (the last was refused, or the replacement could not be made): a connection may wait in the stack's queue with
-    /// nothing to bring it, and no notice will say so. A client that watches the listener counts that as a connection waiting (Linux's
+    /// No accept is posted and nothing will say that one can be (the replacement could not be made here, or the stack refused the last for
+    /// a reason that `ROOM` does not cure): a connection may wait in the stack's queue with nothing to bring it. A client that watches the listener counts that as a connection waiting (Linux's
     /// listener is readable while its queue is not empty): its next `accept` posts, or fails plainly with the reason.
     pub fn needs_post(&self) -> bool {
-        self.posted.lock().list.is_empty()
+        self.posted.lock().owes_post
     }
 }
 

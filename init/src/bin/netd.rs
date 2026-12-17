@@ -1508,7 +1508,6 @@ impl Netd {
                 };
                 let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
                 if status == pn::status::NO_MEMORY {
-                    self.give_back_a_queued_connection(lid);
                     self.refusal_then_starve(key, cookie, n);
                 } else {
                     self.cookie_notice(key, cookie, n);
@@ -1673,7 +1672,9 @@ impl Netd {
             && self.starved.ready(
                 left,
                 CONN_BYTES,
-                svc::Room::room(&mut service::HeapRoom, CONN_BYTES as usize),
+                // (what `try_add_conn` asks for the accept's stream, and what its record needs: the refusal this ends)
+                self.core.room_for_conn()
+                    && svc::Room::room(&mut service::HeapRoom, CONN_BYTES as usize),
             )
     }
 
@@ -1689,6 +1690,9 @@ impl Netd {
     /// before: a `ROOM` read ahead of the refusal it answers would be ignored and the client would wait for another.
     fn refusal_then_starve(&mut self, key: u64, cookie: u32, n: Vec<u8>) {
         self.cookie_notice(key, cookie, n);
+        // (the reply a request produces is kept back until the loop waits: it is written now, so that it is either sent or held, and
+        // the `ROOM` that follows cannot be written ahead of it)
+        self.core.flush();
         if !self.core.notify_unheld(key) {
             self.starved.starve(key);
         }
@@ -1697,7 +1701,10 @@ impl Netd {
     /// The refusals that were held have reached their clients: their listeners wait for memory now.
     fn wake_unheld(&mut self) {
         for key in self.core.take_unheld() {
-            self.starved.starve(key);
+            // (a listener that ended since has nobody to tell)
+            if self.core.conn(key).is_some() {
+                self.starved.starve(key);
+            }
         }
     }
 
@@ -1840,12 +1847,19 @@ impl Netd {
                         };
                         // (the stream's own account is at its limit: a refusal that room in the pool does not cure, so the listener is not
                         // told ROOM, which would send its client round again to abort the next queued connection)
-                        let n = pn::encode_notice(
-                            pn::notice::CONNECT_FAILED,
-                            cookie,
-                            pn::status::QUOTA as u32,
-                        );
-                        self.cookie_notice(lkey, cookie, n);
+                        let pool = self.core.accounts().stream_left(svc::ROOT) < CONN_BYTES;
+                        let status = if pool {
+                            pn::status::NO_BUFFERS
+                        } else {
+                            pn::status::QUOTA
+                        };
+                        let n =
+                            pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
+                        if pool {
+                            self.refusal_then_starve(lkey, cookie, n);
+                        } else {
+                            self.cookie_notice(lkey, cookie, n);
+                        }
                     }
                     self.net.tcp_abort(conn);
                     return;
@@ -2466,7 +2480,7 @@ impl Service for Netd {
 
     /// Now if there is work, else the first timer; with neither, only an event wakes the stack.
     fn next_deadline(&mut self) -> Option<u64> {
-        if self.more || !self.ready.is_empty() {
+        if self.more || !self.ready.is_empty() || self.core.has_unheld() {
             return Some(sys::clock_get());
         }
         // (the core also says when something of its own waits for a pass)
