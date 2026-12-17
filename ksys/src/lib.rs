@@ -102,7 +102,8 @@ pub use thread::{
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,
     vmo_create_large_abort, vmo_create_large_begin, vmo_create_large_finish, vmo_create_large_step,
-    vmo_create_store, vmo_create_unmake, vmo_rw_resolved, vmo_view_object, LargeMake,
+    vmo_create_store, vmo_create_unmake, vmo_links, vmo_rw_resolved, vmo_view_object, LargeMake,
+    LINKS_STAT_MAX,
 };
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
