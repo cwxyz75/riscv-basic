@@ -944,7 +944,7 @@ const FLUSH_STEPS: usize = 4096;
 /// copied; **with no lock held** it is written on the channel's end by its object (`Env::write`); **under the lock again** the claim is given back, the
 /// request written, or unsent again (the channel is full, or the pager's job has no room: the next flush tries again, and the flush stops here). A
 /// flusher that finds a claim held stops: the holder writes them in order. A swap area's flush writes its window's requests the same way, and begins the
-/// reads its waiters asked for. A write that finds the peer closed is the pager's death (`pager_died`).
+/// reads its waiters asked for. A write that finds the peer closed is the pager's death (`pager_died`); one refused for any other reason but a full queue ends that page's waiters with its status.
 pub fn pager_flush<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
@@ -960,7 +960,7 @@ pub fn pager_flush<M: PhysMem, E: Env + ?Sized>(
             // A flusher turned away while this one held the claim (`again`) was a reader's, which made room and found the claim held: this one tries again
             // for it. (Each retry is for an event, a read or a begin that was turned away: not a poll.)
             Step::Refused(again) => {
-                if refused && !again {
+                if !kcore::pager::retry_after_refusal(refused, again) {
                     return;
                 }
                 refused = true;
@@ -1056,6 +1056,12 @@ fn flush_write<M: PhysMem, E: Env + ?Sized>(
     (key, area_idx): ((kcore::aspace::VmoRef, u64), Option<(usize, u64)>),
 ) -> Step {
     let w = env.write(end, msg);
+    let _ = ipc::with_pager(env.reg(), obj, |p| {
+        p.waiters.last_write = match &w {
+            Ok(()) => 0,
+            Err(s) => s.code(),
+        }
+    });
     let again = flush_claim_done(env, obj, (key, area_idx), w.is_ok());
     match w {
         Ok(()) => Step::Go,
@@ -1064,7 +1070,22 @@ fn flush_write<M: PhysMem, E: Env + ?Sized>(
             Step::Stop
         }
         // (the queue is full: `Env::write` refuses only for that, or for a closed peer, AVR1: a request is charged to the room the pager's channel kept)
-        Err(_) => Step::Refused(again),
+        Err(Status::ShouldWait) => Step::Refused(again),
+        // (a refusal that is neither is not a thing to wait out, since no read need follow it (CONCURRENCY): the page's waiters are told, the request is gone)
+        Err(s) => {
+            if area_idx.is_none() {
+                let (vmo, page) = key;
+                end_matching(
+                    env,
+                    obj,
+                    Sel::Pages(vmo.uid, page, page.saturating_add(1)),
+                    (kcore::pager::encode(Err(s)), false),
+                );
+                Step::Go
+            } else {
+                Step::Refused(again)
+            }
+        }
     }
 }
 
@@ -1242,7 +1263,7 @@ fn request_bytes(words: [u64; 5]) -> [u8; abi::pager::REQUEST_BYTES] {
     msg
 }
 
-/// Pager `obj` is dead (its request channel's reader went: a write met the closed peer, a waiter's tick saw it, or the memory worker's walk did): **under
+/// Pager `obj` is dead (its request channel's reader went: a write met the closed peer, a swap waiter's tick saw it, or the close of its user end's last reader listed it for its payer (`pagers_reap`)): **under
 /// its `OBJ`, with its generation** (`with_pager` finds no other object), `alive` is cleared first (P15) and its swap area taken out; every wait for its
 /// pages fails (`PEER_CLOSED`, a batch per hold, woken with the lock let go); a swap area's I/O is undone and its window unpinned (`swap_died`, its
 /// window's family sections with no pager lock), and its slot of the areas' table freed. Idempotent: a second finder finds `alive` false and no waiter.
@@ -1251,17 +1272,28 @@ pub fn pager_died<M: PhysMem, E: Env + ?Sized>(
     mem: &mut dyn MemAccess<M>,
     obj: ObjId,
 ) {
+    // (negative control `fault-pager-died-end-first`: the waiters are ended before `alive` is cleared, so a wait that begins between is never ended)
+    if cfg!(feature = "fault-pager-died-end-first") {
+        end_matching(
+            env,
+            obj,
+            Sel::All,
+            (kcore::pager::encode(Err(Status::PeerClosed)), true),
+        );
+    }
     let area = ipc::with_pager(env.reg(), obj, |p| {
         p.alive = false;
         p.area.take()
     })
     .flatten();
-    end_matching(
-        env,
-        obj,
-        Sel::All,
-        (kcore::pager::encode(Err(Status::PeerClosed)), true),
-    );
+    if !cfg!(feature = "fault-pager-died-end-first") {
+        end_matching(
+            env,
+            obj,
+            Sel::All,
+            (kcore::pager::encode(Err(Status::PeerClosed)), true),
+        );
+    }
     if let Some(area) = area {
         swap_died(env, mem, *area);
     }
@@ -1361,8 +1393,8 @@ type Seen = [kcore::pager::Seen; 8];
 /// One pager of `describe`: its waiters copied under its `OBJ` (`describe_copy`), formatted after it (nothing is allocated under the lock).
 fn describe_one<E: Env + ?Sized>(env: &E, o: ObjId, out: &mut alloc::string::String) {
     let mut seen: Seen = [(0, 0, 0, 0); 8];
-    if let Some((id, alive, k)) = describe_copy(env, o, &mut seen) {
-        describe_text(out, (id, alive), &seen, k);
+    if let Some((id, alive, k, lw)) = describe_copy(env, o, &mut seen) {
+        describe_text(out, (id, alive, lw), &seen, k);
     }
 }
 
@@ -1372,21 +1404,26 @@ fn describe_copy<E: Env + ?Sized>(
     env: &E,
     o: ObjId,
     seen: &mut Seen,
-) -> Option<(u64, bool, usize)> {
+) -> Option<(u64, bool, usize, i32)> {
     ipc::with_pager(env.reg(), o, |p| {
         let mut k = 0usize;
         env.list(&mut p.waiters, &mut |l| {
             k = kcore::pager::first_waiters(l, seen)
         });
-        (p.id, p.alive, k)
+        (p.id, p.alive, k, p.waiters.last_write)
     })
 }
 
 /// `describe_one`'s text, with no lock held. A frame of its own (KT13).
 #[inline(never)]
-fn describe_text(out: &mut alloc::string::String, (id, alive): (u64, bool), seen: &Seen, k: usize) {
+fn describe_text(
+    out: &mut alloc::string::String,
+    (id, alive, lw): (u64, bool, i32),
+    seen: &Seen,
+    k: usize,
+) {
     use core::fmt::Write as _;
-    let _ = write!(out, "pager {id} alive {alive} waits [");
+    let _ = write!(out, "pager {id} alive {alive} last_write {lw} waits [");
     for (t, v, pg, r) in seen.iter().take(k) {
         let _ = write!(out, "{t}:{v}/{pg}={r} ");
     }

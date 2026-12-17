@@ -36,8 +36,7 @@ use shuttle::{
     thread,
 };
 
-/// The negative controls (features of kcore).
-const LOAD_FIRST: bool = cfg!(feature = "fault-pager-mark-load-first");
+/// The negative control (a feature of kcore; `fault-pager-mark-load-first` is in `Shared::marked_after`, the production order).
 const END_FIRST: bool = cfg!(feature = "fault-pager-end-before-alive");
 
 fn explore(f: impl Fn() + Send + Sync + 'static) {
@@ -104,14 +103,8 @@ fn model_mark() {
     let reader = {
         let (shared, chan) = (shared.clone(), chan.clone());
         thread::spawn(move || {
-            let mark = if LOAD_FIRST {
-                let m = shared.flush_mark_take(user);
-                *chan.full.lock().unwrap() = false;
-                m
-            } else {
-                *chan.full.lock().unwrap() = false;
-                shared.flush_mark_take(user)
-            };
+            // (the read's own order, `Shared::marked_after`: the message leaves, then the mark is looked at)
+            let ((), mark) = shared.marked_after(user, || *chan.full.lock().unwrap() = false);
             if mark != 0 {
                 assert_eq!(mark, 4, "the pager's slot plus one");
                 chan.try_write();

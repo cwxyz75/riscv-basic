@@ -1084,8 +1084,8 @@ fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
     }
 }
 
-/// KSC4, ORG1, OMM1: the pagers whose request channel lost its reader are found when the registry's count of destroyed peers says some died: the memory
-/// worker's walk (`pager_deaths_run`) swaps the count and walks every job's pagers. After every step of a random run of creating pagers, closing a channel's
+/// KSC4, ORG1, OMM1: the pagers whose request channel lost its reader are found when the registry's count of destroyed peers says some died: the close's
+/// payer's reap (`pagers_reap`, AVR1) takes the stack of listed pagers. After every step of a random run of creating pagers, closing a channel's
 /// user end, destroying a pager and running the walk, a live pager whose reader went is a death the count has not given up yet: it is never 0 while one is
 /// alive; and a run of the walk leaves none alive.
 #[test]
@@ -1313,5 +1313,64 @@ fn a_pagers_death_costs_its_own_waiters_not_the_other_pagers() {
     assert!(
         w40 <= one + 2 * 40 / 16 + 4,
         "{w40} looks for 40 waiters, {one} for 3"
+    );
+}
+
+/// An env whose first wake looks at the pager: what `alive` was when the first waiters were ended (a wake is made after each batch, with no lock held).
+struct AliveAtWake<'a> {
+    inner: &'a mut HostEnv,
+    pager: ObjId,
+    seen: Option<bool>,
+}
+impl Env for AliveAtWake<'_> {
+    fn reg(&self) -> &kcore::object::Registry<ipc::KObj> {
+        self.inner.reg()
+    }
+    fn list(
+        &self,
+        head: &mut kcore::pager::PagerIndex,
+        f: &mut dyn FnMut(&mut klock::waitlist::WaitIndex<'_>),
+    ) {
+        self.inner.list(head, f)
+    }
+    fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
+        self.inner.write(end, msg)
+    }
+    fn close_kernel_end(&mut self, h: Handle) {
+        self.inner.close_kernel_end(h)
+    }
+    fn wake(&mut self, tids: &[u64]) {
+        if self.seen.is_none() {
+            self.seen = ipc::with_pager(self.inner.reg(), self.pager, |p| p.alive);
+        }
+        self.inner.wake(tids)
+    }
+    fn jobs(&mut self) -> &mut dyn kcore::job::JobsAt {
+        self.inner.jobs()
+    }
+}
+
+/// AVR1 (OD417): a death clears `alive` **then** ends the waiters, so that a wait that begins between the two is refused at its begin (`pager_wait_begin` registers only
+/// while `alive`, under the same `OBJ`) and none is left registered for good. Deterministic: the first batch of waiters is woken with `alive` already false.
+/// (Mutation, recorded in the PR: `--features fault-pager-died-end-first` fails it.)
+#[test]
+fn a_death_clears_alive_before_it_ends_the_waiters() {
+    let mut w = world();
+    let (vmo, _) = w.pager_vmo(1, 4);
+    for t in 0..3u64 {
+        w.begin(100 + t, vmo, t).unwrap();
+    }
+    let pobj = w.pobj;
+    let mut env = AliveAtWake {
+        inner: &mut w.env,
+        pager: pobj,
+        seen: None,
+    };
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    pager_died(&mut env, &mut mem, pobj);
+    assert_eq!(
+        env.seen,
+        Some(false),
+        "the waiters were ended while the pager was still alive: a wait that began then would never be ended"
     );
 }

@@ -183,8 +183,9 @@ fn hinted_pair(
 /// The kernel's own write on a channel end it keeps (OMM1, F11: a pager's request, a swap request, a dirty notice): `data` (staged by the caller, before
 /// any lock) queued on the peer of end `end`, by the end's object and with no table and no handles. The checks are `channel_write_checks`'s that apply
 /// (the size, the end a channel, its peer there), then the enqueue in one take of the pair's locks (`PORTQ` if a port is bound, the message's charge to
-/// the reader's job). The errors: `TooBig`, `BadHandle` (no live object), `WrongType`, `PeerClosed`, `ShouldWait` (the queue is full), `NoMemory` or
-/// `Quota` (the system's or the job's room for the bytes), and `Full` only for a queue whose room was not kept (`channel_reserve_queue` keeps a pager's).
+/// the reader's job). The errors: `TooBig`, `BadHandle` (no live object), `WrongType`, `PeerClosed`, `ShouldWait` (the queue is full), `NoMemory`
+/// and `Quota` and `Full` only for a queue whose room was not kept (`channel_reserve_queue` keeps a pager's: on an end that kept it the request is paid for by
+/// that room, AVR1, and the refusals are a full queue and a closed peer).
 pub fn kernel_write(
     v: &mut View<'_, KObj>,
     end: ObjId,
@@ -684,8 +685,9 @@ fn read_commit(
     jobs: &mut dyn JobsAt,
     donate: &mut dyn FnMut((u64, u64)),
 ) -> Option<(u64, u64)> {
-    let lent = v
-        .with_pair_settled(me, peer, |cx, ms, _| {
+    let shared = v.shared();
+    let (lent, mark) = shared.marked_after(me, || {
+        v.with_pair_settled(me, peer, |cx, ms, _| {
             let job = ms.job();
             let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
                 return refused(None);
@@ -714,10 +716,11 @@ fn read_commit(
                 arrived: None,
             }
         })
-        .flatten();
-    // (AVR1: the message left the queue above, **then** the mark is looked at (`SeqCst` both): a pager's request that the kernel's write was refused for want of
-    // room, whose flusher stored the mark and then tried once more, is written by whichever of the two comes second. The flush is the call's, after its section)
-    let mark = v.shared().flush_mark_take(me);
+        .flatten()
+    });
+    // (AVR1: the message left the queue in `marked_after`'s take, **then** the mark was looked at (`SeqCst` both): a pager's request that the kernel's write was
+    // refused for want of room, whose flusher stored the mark and then tried once more, is written by whichever of the two comes second. The flush is the call's,
+    // after its section)
     if mark != 0 {
         v.answer().set_flush(mark);
     }
@@ -877,30 +880,37 @@ fn once_take(
     jobs: &mut dyn JobsAt,
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
-    let r = v.with_pair_settled(me, peer, |cx, ms, _| {
-        let found = once_pick(
-            ms,
-            (me, peer),
-            ask,
-            (room, have_table, &|| cx.shared.lent_wanted(me)),
-            read,
-        );
-        let changed = read.live;
-        if changed {
-            once_taken(cx.shared, read, jobs);
-            // (the room the queue does not need now is given back, the place of the message out kept: a queue drained by these reads holds no more than its
-            // messages are charged for, as one drained by `read_commit` does; allocates nothing)
-            if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
-                c.lower_maps(lent_places(cx.shared, me));
+    let shared = v.shared();
+    let (r, mark) = shared.marked_after(me, || {
+        v.with_pair_settled(me, peer, |cx, ms, _| {
+            let found = once_pick(
+                ms,
+                (me, peer),
+                ask,
+                (room, have_table, &|| cx.shared.lent_wanted(me)),
+                read,
+            );
+            let changed = read.live;
+            if changed {
+                once_taken(cx.shared, read, jobs);
+                // (the room the queue does not need now is given back, the place of the message out kept: a queue drained by these reads holds no more than its
+                // messages are charged for, as one drained by `read_commit` does; allocates nothing)
+                if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
+                    c.lower_maps(lent_places(cx.shared, me));
+                }
             }
-        }
-        Settled {
-            out: found,
-            changed,
-            asserted: 0,
-            arrived: None,
-        }
+            Settled {
+                out: found,
+                changed,
+                asserted: 0,
+                arrived: None,
+            }
+        })
     });
+    // (AVR1: this take removes a message too, and looked at the flush mark after it, as `read_commit` does: a reader that makes room by this path flushes)
+    if mark != 0 {
+        v.answer().set_flush(mark);
+    }
     r.unwrap_or(Err(Status::BadHandle.into()))
 }
 

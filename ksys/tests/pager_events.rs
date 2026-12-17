@@ -27,8 +27,6 @@ use std::sync::Arc;
 
 /// The negative controls (features of ksys).
 const NO_FLUSH_AFTER_READ: bool = cfg!(feature = "fault-pager-no-flush-after-read");
-/// A holder that was turned away from the claim does not look again (`PagerIndex::again` ignored).
-const NO_AGAIN: bool = cfg!(feature = "fault-pager-no-again");
 /// The channel's room, in messages.
 const ROOM: usize = 2;
 
@@ -101,7 +99,7 @@ impl World {
                 Ok(()) => {}
                 Err(Status::ShouldWait) => {
                     // (a flusher turned away while this one held the claim (`again`) was a reader's, which made room: this one tries again for it)
-                    if refused && !again && !NO_AGAIN {
+                    if !pager::retry_after_refusal(refused, again) {
                         return;
                     }
                     refused = true;
@@ -174,19 +172,21 @@ fn model(with_death: bool) {
     let pager_thread = {
         let (world, shared) = (world.clone(), shared.clone());
         thread::spawn(move || loop {
-            let msg = {
+            // (the read's own order, `Shared::marked_after`: the message leaves the queue, then the mark is looked at)
+            let (msg, mark) = shared.marked_after(user, || {
                 let mut c = world.chan.lock().unwrap();
                 loop {
                     if let Some(m) = c.q.pop_front() {
-                        break m;
+                        break Some(m);
                     }
                     if c.closed {
-                        return;
+                        return None;
                     }
                     c = world.readable.wait(c).unwrap();
                 }
-            };
-            if !NO_FLUSH_AFTER_READ && shared.flush_mark_take(user) != 0 {
+            });
+            let Some(msg) = msg else { return };
+            if !NO_FLUSH_AFTER_READ && mark != 0 {
                 world.flush(&shared, user);
             }
             if let Some(page) = msg {

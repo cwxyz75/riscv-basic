@@ -1835,6 +1835,25 @@ impl<T: Object> Shared<T> {
         });
     }
 
+    /// AVR1: `take` (the removal of a message from end `id`'s queue) and then the end's mark, taken (0: none): **the order is the protocol's** (a flusher stores the
+    /// mark and then tries its write once more; the reader's message leaves and then the mark is looked at, so one of the two sees the other). Every read path that takes a message
+    /// from a pager's request channel goes through here, and the model checks (`pager_events_loom`) run this same function. Negative control
+    /// `fault-pager-mark-load-first`: the mark is looked at before the message leaves.
+    pub fn marked_after<R>(&self, id: ObjId, take: impl FnOnce() -> R) -> (R, u32) {
+        #[cfg(feature = "fault-pager-mark-load-first")]
+        {
+            let mark = self.flush_mark_take(id);
+            let r = take();
+            (r, mark)
+        }
+        #[cfg(not(feature = "fault-pager-mark-load-first"))]
+        {
+            let r = take();
+            let mark = self.flush_mark_take(id);
+            (r, mark)
+        }
+    }
+
     /// AVR1: the mark on end `id`, taken (0: none). One `SeqCst` load when there is none (the read path's cost); the read calls it **after** its message left
     /// the queue. The pager's slot plus one.
     pub fn flush_mark_take(&self, id: ObjId) -> u32 {

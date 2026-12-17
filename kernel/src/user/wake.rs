@@ -168,11 +168,8 @@ fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
 /// outer loop pays what the cleanup added (the stack stays one level deep whatever chain of objects holds the next).
 #[inline(never)]
 pub(crate) fn pay_dying() -> u64 {
+    // (AVR1: a pager's death found in what was paid is carried out by `call::pay`, at its end)
     let slices = pay_dying_in(false);
-    // (AVR1, OD417: the pagers whose request channel lost its reader in what was paid are listed (`Shared::pager_dead_note`, with no lock, no allocation, where
-    // the destruction was told); their payer, here, **with no lock held**, answers their waiters: the death is the close's own act. One load when none died. A
-    // payer that is paying further up leaves it to that loop's end)
-    super::pagers::pagers_reap();
     // (KLIM1: the early returns of `pay_dying_in` reach no `pay`, whose end kicks the collector for the job slots waiting for the unlink)
     if super::collector::unlinks_pending() {
         super::collector::kick();

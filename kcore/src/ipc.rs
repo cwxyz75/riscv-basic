@@ -1959,7 +1959,7 @@ fn create_room(reg: &mut Kobjs, table: &mut HandleTable, n: usize) -> Result<(),
     Ok(())
 }
 
-/// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (their entries in the two maps, [`MSG_OVERHEAD`] each).
+/// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (their entries in the two maps, [`MSG_OVERHEAD`] and, since AVR1, [`KERNEL_MSG_BYTES`] each: a kernel request is paid for by that room).
 pub const fn queue_room_bytes(n: usize) -> u64 {
     (n as u64).saturating_mul((MSG_OVERHEAD + KERNEL_MSG_BYTES) as u64)
 }
@@ -2840,8 +2840,12 @@ fn admit_message(
     // (AVR1: the kernel's own request on an end that kept room for it is paid for by that room: it takes its place (the maps' room was kept: a queue
     // beyond it is full, the full path's) and is charged nothing, so the only refusals are for a full queue)
     if free {
-        if !cx.may_grow && !p.maps_fit(lent) {
-            return Err(HotError::Full(Full::QueueRoom));
+        if !p.maps_fit(lent) {
+            // (the registry's own path may grow the maps to the place, as the charged path's floor does; the hot path's is the full path's)
+            if !cx.may_grow {
+                return Err(HotError::Full(Full::QueueRoom));
+            }
+            p.fit_maps(lent).map_err(|_| Status::NoMemory)?;
         }
         p.lower_maps(lent);
         return Ok(());

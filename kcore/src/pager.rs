@@ -225,7 +225,7 @@ pub trait ListNode {
 }
 
 /// A pager's index of waiters: the words of its head, in the pager object's body under its `OBJ`. Nodes are named by their addresses (0: none).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerIndex {
     /// The tree's root entry.
     pub root: usize,
@@ -242,6 +242,14 @@ pub struct PagerIndex {
     /// A flusher was turned away while the claim was held (AVR1): the holder, when it gives the claim back, looks again (`claim_done`
     /// says so): a reader's flush that finds the room just as the holder's last try was refused must not be lost.
     pub again: bool,
+    /// The stall report's diagnostic (T370): the status code of the last request write on the pager's channel (0: written; `i32::MIN`: none yet). Never read by a decision.
+    pub last_write: i32,
+}
+
+impl Default for PagerIndex {
+    fn default() -> PagerIndex {
+        PagerIndex::new()
+    }
 }
 
 impl PagerIndex {
@@ -256,6 +264,7 @@ impl PagerIndex {
             pages: 0,
             claimed: false,
             again: false,
+            last_write: i32::MIN,
         }
     }
 
@@ -876,6 +885,13 @@ pub fn first_waiters<W: Waiters + ?Sized>(w: &W, out: &mut [Seen]) -> usize {
         e = successor(w, e);
     }
     k
+}
+
+/// Whether the flush that was refused for room (the channel is full) tries once more: **a first refusal always** (the mark was just stored: a read that took its message
+/// before the mark is seen by this second try), a later one only when a flusher was turned away while this one held the claim (`again`: a reader's, which made room).
+/// Negative control `fault-pager-no-again`: the holder never looks again for that reader.
+pub const fn retry_after_refusal(refused_before: bool, again: bool) -> bool {
+    !refused_before || (again && !cfg!(feature = "fault-pager-no-again"))
 }
 
 /// Host-test support (feature `std-cells`, which the kernel never turns on): the index's whole-structure check and the arena [`Waiters`] the model, step and

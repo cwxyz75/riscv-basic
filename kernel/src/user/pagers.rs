@@ -60,6 +60,11 @@ impl ksys::pager::Env for KernelEnv {
     fn jobs(&mut self) -> &mut dyn kcore::job::JobsAt {
         &mut self.jobs
     }
+
+    // (X7: a preemption point, but a switch point on a page fault's path: a fault's own flush may meet a closed peer and end a batch of waiters)
+    fn between(&mut self) {
+        super::calls::slice_point();
+    }
 }
 
 /// The kernel's own write of `msg` on the peer of channel end `end` (`ipc::hot::kernel_write`): the bytes staged and an answer fitted before any lock, the

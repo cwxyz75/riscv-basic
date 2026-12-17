@@ -303,6 +303,7 @@ fault-dead-peers-store = []
 # the two is lost). `tests/pager_index.rs` must FAIL with `fault-pager-range-from-first` (a range end walks from the first entry: the step test at 100,000) and with
 # `fault-pager-no-handover` (an entry that leaves does not pass its request to the next waiter of its page: the model).
 fault-pager-mark-load-first = []
+fault-pager-no-again = []
 fault-pager-end-before-alive = []
 fault-pager-dead-store = []
 fault-pager-range-from-first = []

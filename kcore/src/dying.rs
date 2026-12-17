@@ -216,7 +216,10 @@ impl Dying {
             // (the entry first, the count after: a reaper that swaps the count finds the entry)
             (env.watch_told)(kind, tag);
             // (a pager's death is listed by `watch_told`, not counted: AVR1)
-            if kind < crate::object::CLOSE_KINDS && env.shared.dead_peer_bump(kind) {
+            if (kind < crate::object::CLOSE_KINDS && env.shared.dead_peer_bump(kind))
+                || kind == crate::object::CLOSE_PAGER
+            {
+                // (a pager's bit tells the payer of this list, and no other, to carry the death out: `StepOut::dead_peers`)
                 self.dead |= 1u8.checked_shl(kind as u32).unwrap_or(0);
             }
         }

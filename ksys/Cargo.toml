@@ -21,7 +21,8 @@ fault-collect-help-whole = []
 # AVR1's negative controls (`tests/pager_events.rs` must fail with each): the pager's read of its request channel never flushes (a request refused for room is written by
 # nobody), and the holder of the claim whose retry was refused does not look again for a flusher that was turned away while it held it
 fault-pager-no-flush-after-read = []
-fault-pager-no-again = []
+fault-pager-no-again = ["kcore/fault-pager-no-again"]
+fault-pager-died-end-first = []
 # ODV3's negative control of the grant's attach test (`tests/iodomain_calls.rs`): the attach does not look at the object, so a dead one is named by the route
 fault-attach-no-live-check = ["kcore/fault-attach-no-live-check"]
 # ODV3's negative control of the grant's refused attach (`tests/iodomain_calls.rs`): the new handle is not closed, and the object and its charge leak
