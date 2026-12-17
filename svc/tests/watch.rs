@@ -114,3 +114,41 @@ fn room_given_back_when_listeners_go_never_goes_below_the_places_that_remain() {
     assert!(w.ask() && w.ask(), "the two that remain keep their room");
     REFUSE.with(|r| r.set(false));
 }
+
+/// Popping with nothing waiting gives surplus room back without a reallocation that could abort: the heap refusing leaves the room as it was.
+#[test]
+fn giving_room_back_never_aborts_when_the_heap_refuses() {
+    let mut w = DeliveryWatch::new();
+    for _ in 0..16 {
+        assert!(w.reserve_slot());
+    }
+    for _ in 0..14 {
+        w.release_slot();
+    }
+    REFUSE.with(|r| r.set(true));
+    assert_eq!(w.pop(), None);
+    REFUSE.with(|r| r.set(false));
+    REFUSE.with(|r| r.set(true));
+    assert!(
+        w.ask() && w.ask(),
+        "the two that remain keep their room, however the shrink went"
+    );
+    REFUSE.with(|r| r.set(false));
+}
+
+/// A listener that closes with its answer still waiting does not take the room of the one made after it.
+#[test]
+fn a_listener_made_after_one_that_closed_with_an_answer_waiting_has_its_own_room() {
+    let mut w = DeliveryWatch::new();
+    assert!(w.reserve_slot() && w.reserve_slot());
+    assert!(w.ask());
+    w.delivered(1);
+    w.release_slot();
+    assert!(w.reserve_slot(), "a third listener is made");
+    REFUSE.with(|r| r.set(true));
+    // (the two listeners that remain, two asks each, with the old answer still waiting)
+    for _ in 0..4 {
+        assert!(w.ask(), "every ask has room");
+    }
+    REFUSE.with(|r| r.set(false));
+}

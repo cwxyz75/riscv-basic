@@ -258,6 +258,11 @@ impl<C> ConnTable<C> {
         }
     }
 
+    /// Has the ask been made and not answered (`watch_unheld`)?
+    pub fn watching(&self, key: u64) -> bool {
+        self.map.get(&key).is_some_and(|c| c.watch_unheld)
+    }
+
     /// Take back the ask made with `watch_unheld`: `true` if there was one.
     pub fn take_watch(&mut self, key: u64) -> bool {
         self.map

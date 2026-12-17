@@ -790,12 +790,15 @@ impl<C> Core<C> {
         if !self.conns.is_held(key) {
             return Unheld::NotHeld;
         }
+        if self.conns.watching(key) {
+            // (already asked: the earlier ask answers both)
+            return Unheld::Watching;
+        }
         // (a listener kept the room for its answer when it was made, `reserve_delivery_slot`: a connection that did not has none)
         if !self.unheld.ask() {
             return Unheld::NoRoom;
         }
         if !self.conns.watch_unheld(key) {
-            // (already asked: the earlier ask answers both)
             self.unheld.cancel();
         }
         Unheld::Watching

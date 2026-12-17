@@ -1549,6 +1549,18 @@ impl Netd {
         if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
             st.key = skey;
         }
+        // (the room for the row is asked again here, after the stream's own rows were made, which used some: the insert allocates then)
+        if !svc::tree_ask(&mut service::HeapRoom, 16, self.accepts.len()) {
+            // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
+            self.core.close_conn(skey);
+            let n = pn::encode_notice(
+                pn::notice::CONNECT_FAILED,
+                cookie,
+                pn::status::NO_MEMORY as u32,
+            );
+            self.refusal_then_starve(key, cookie, n);
+            return;
+        }
         // (the stream is known by its accept's cookie before the post: a connection waiting in the queue is handed over inside it)
         self.accepts.insert(acc, skey);
         match self.net.tcp_post_accept(lid, acc, cfg) {

@@ -4,6 +4,10 @@
 //! two entries of room, because a listener can have an ask pending and an answer not yet taken at once. An ask (`ask`) then finds room
 //! for its answer always, for a listener that reserved; the delivery (`delivered`) and the taking (`pop`) allocate nothing. Room is given
 //! back only when nothing is waiting, so an answer for a listener that has closed since still has its place until it is taken.
+//!
+//! The two entries rest on this: a connection's held reply is delivered at most once between two takings of the answers (the server takes
+//! them at the start of each pass, and a delivery happens once for each port packet of the connection and once in the retry after the pass),
+//! so a listener has at most one answer waiting and one ask pending.
 
 use alloc::vec::Vec;
 
@@ -21,7 +25,8 @@ impl DeliveryWatch {
 
     /// Keep room for one more listener's asks. `false`: the heap has none.
     pub fn reserve_slot(&mut self) -> bool {
-        let want = 2 * (self.slots + 1);
+        // (the answers of listeners that have closed still wait for their taking: they keep their places, and the new listener gets its own)
+        let want = 2 * (self.slots + 1) + self.done.len();
         if self.done.capacity() < want && self.done.try_reserve(want - self.done.len()).is_err() {
             return false;
         }
@@ -64,7 +69,12 @@ impl DeliveryWatch {
     pub fn pop(&mut self) -> Option<u64> {
         let k = self.done.pop();
         if k.is_none() && self.pending == 0 && self.done.capacity() > 4 * self.slots.max(1) {
-            self.done.shrink_to(2 * self.slots);
+            // (nothing waits: a smaller vector in place of this one, made where a refusal leaves the room as it was, never a realloc that
+            // aborts when the heap refuses)
+            let mut v = Vec::new();
+            if v.try_reserve_exact(2 * self.slots).is_ok() {
+                self.done = v;
+            }
         }
         k
     }
