@@ -1,0 +1,69 @@
+---
+id: DL6
+kind: slice
+title: "libos.so: rt and oslibc built as one PIC shared object that owns every per-process singleton, with versioned C-ABI exports (LIBOS_1) checked by a symbol list that only grows, and the thin static `os` crate through which Rust programs use it"
+area: libc
+horizon: long
+complexity: H
+change_risk: H
+epic: dynlink
+blocked_by: [DL2, DL5, FA5]
+refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b]
+---
+
+**The owner's rulings (2026-12-17, OD423):**
+- **One `libos.so`**, holding the loader, the runtime surface and the C library.
+- **Rust underneath, C-ABI surfaces**, through a thin static crate for Rust programs.
+- **Protocol privacy:** `proto` stays inside `libos.so` for everything outside the system set.
+
+## Today (research of 2026-12-17)
+
+**oslibc** (`libc/`) is 17,800 lines of Rust with 485 `#[no_mangle]` C exports and C headers in `libc/include/`. It is already "Rust underneath, C ABI".
+- It speaks `proto::file`, `spawn`, `net`, `startup`, `console` and `retry` directly, and calls `rt` everywhere: `rt::sys` 115 times, `rt::abi` 69, `rt::sync` 26, `rt::fs` 12, plus net, resolve, library, heap and startup.
+- It is linked as an rlib into each C port's binary (`oslibc::run_main()`).
+
+**rt** (`rt/`) is 8,900 lines:
+- **program-facing clients** (fs, direct, net, resolve, clock, random, launch, spawn, io, blk), each speaking its protocol;
+- **plumbing:** `_start`/`rt_start`; `library`, a hand-written reader of libsys.so's `.dynsym`; `sys`, about 200 wrappers; `heap`, the `#[global_allocator]`; `sync`, `startup`, `name` and `roots`;
+- **the server runtime:** `service`, `pipeline` and `offload`, used only by daemons.
+
+**Singletons** that need exactly one owner per process:
+- the heap (`rt::heap::HEAP`);
+- the TCB (DL5);
+- the startup message reader;
+- the namespace table and descriptor table (`libc/src/fd.rs:406,458`);
+- the signal table (`sig.rs`);
+- the socket table and the spawn state.
+
+**FA5** (falloc) reshapes rt's API onto fallible types first. This ticket builds on that result.
+
+## The change
+
+1. **What goes in `libos.so`:**
+   - the oslibc C surface (POSIX and C);
+   - a **C-ABI rt surface** for Rust programs, `os_*` functions: files (open, read, write, stat, readdir, attributes, get_vmo), net (connect, send, recv, resolve), spawn and launch (by argv, env and handle roles, never the startup encoding), clock, random, the heap (`os_alloc`, `os_free`, fallible), sync (opaque futex-based primitives), threads, startup (args, env, handle by role), exit and atexit;
+   - the singletons;
+   - the loader (DL1).
+   - **Every call returns a status. No call returns a Rust type, panics across the boundary, or allocates without being able to say no** (falloc).
+   - Buffers are the caller's, or opaque handles with free functions.
+2. **What stays out, static and not exported:**
+   - the server runtime (`service`, `pipeline`, `offload`), `svc` and `ring`: generic server code that the system set links statically;
+   - `proto`, which is linked **inside** `libos.so` for its own clients and statically by the system set (DL8's rule).
+3. **The build.**
+   - `libos.so` is built from a new crate (`libos/`, crate-type `cdylib`, `panic = "abort"`) that depends on rt and oslibc as rlibs.
+   - Link: `-shared -soname libos.so -z relro -z now -z pack-relative-relocs -z text`, with a **version script** placing every export in `LIBOS_1` and everything else local.
+   - `compiler_builtins`' `mem*` are exported once, from libos (oslibc is `no_builtins`). Programs and other shared objects get them from libos.
+   - **`libos.so` is itself a static PIE that relocates itself** (it is `PT_INTERP`, DL1), and carries the `.note.sysabi` kernel ABI note (AC1b): it is what talks to the kernel's ABI.
+4. **The symbol list.** `libos/symbols.txt` lists every exported `name@LIBOS_N`. A check in the feature gate compares the built `.dynsym` with it, and **fails on any removal or change**. An addition needs a new line in the current version node (or a new node `LIBOS_2` after a release), like libsys's `symbols-v1.txt` rule.
+5. **The `os` crate:** a thin, static, `no_std` Rust crate that declares the `os_*` functions (`extern "C"`) and wraps them in safe types (`File`, `Socket`, `Child`, falloc's `FVec` for owned results). Rust programs depend on `os`, not on `rt`, so a Rust program's own code never sees a protocol.
+   - Write it once. Have `bindgen` or a small generator check that `os`'s declarations match `symbols.txt`: a mismatch fails the build.
+6. **Header for C.** `libc/include/` stays the C surface. Add `os.h` for the `os_*` functions, generated from the same list, so C programs can use them too.
+
+## Acceptance
+
+- `libos.so` builds and passes `-z text`. Its `.dynsym` equals `symbols.txt`.
+- **Mutation checks:** remove an export and the check fails; export a Rust-ABI symbol and the check fails.
+- **Host:** the `os` crate's declarations are checked against `symbols.txt`; a unit test calls through the C ABI on the host where the function is pure (path parsing, formatting).
+- Static programs still build. They link `libos` as an rlib (`crt-static`) until DL8 switches them.
+- **Docs:** the C-ABI rules (status codes, buffers, ownership, versioning) as a reference document `LIBOS-ABI` under `docs/reference/`, with the symbol-list rule.
+- **Fable review.**

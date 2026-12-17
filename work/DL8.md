@@ -1,0 +1,46 @@
+---
+id: DL8
+kind: slice
+title: "Every program but init links dynamically against libos.so; only the system set (daemons, shell, launcher, supervisors) may link proto, and a dependency check keeps it so; the boot image carries libos.so"
+area: libc
+horizon: long
+complexity: M
+change_risk: M
+epic: dynlink
+blocked_by: [DL1, FA2]
+refs: [DL0, DL1, DL6, FA0, FA2, OD423, OD128, OD422, X-ABI-STABILITY]
+---
+
+**The owner's rulings (2026-12-17, OD423):**
+- The daemons link dynamically, and so does everything except `init` and `libos.so`.
+- **Protocol privacy.** The system set (daemons, the shell, the launcher, supervisors) is version-locked and may link `proto`. Every other program reaches services only through `libos.so`, and a dependency check enforces it.
+
+## Today (research of 2026-12-17)
+
+- Every program is a static PIE.
+- Tools import protocol constants directly: `ls.rs:13,70`, `cat.rs:11` and `basic.rs:26` use `proto::file::{flags, rights, ABSENT}`.
+- The ports (lua, sqlite3, busybox, kilo, gzip) link oslibc as an rlib.
+- FA2 (falloc) moves the 20 daemons into `daemons/` and adds `scripts/alloc_check.py`, which walks a package's dependency closure from the manifests and `Cargo.lock`.
+
+## The change
+
+1. **Dynamic by default.**
+   - The target's default (DL2: `crt-static-respected`, dynamic) makes every program in `init/` and `daemons/` a dynamic executable with `PT_INTERP` naming `libos.so`.
+   - **`init` alone** builds with `+crt-static`. The kernel starts it as a static PIE, and it can't load libraries before it has a loader service.
+   - The kernel's build (`kernel/build.rs`) puts `libos.so` at `lib/libos.so` in the boot image, with the executable flag (DL4).
+2. **Rust programs use the `os` crate (DL6)**, not `rt`, unless they are in the system set. C programs use libc's headers as before.
+3. **The `proto` rule, checked.** Extend FA2's script, or write a sibling with the same structure:
+   - **the system set** is the `daemons/` package plus the named binaries `sh`, `launcher` and the supervisors;
+   - **every other binary** (the tools, ports and tests in `init/`) must not have `proto`, `svc` or `rt` in its dependency closure, only `os`;
+   - test programs (the suite, `abi_conformance`, kfuzz) **are** allowed to speak protocols, since they test them. List them by name with the reason, in the same reference document as falloc's whitelist.
+   - Per-binary closure in one package needs the per-binary `use` analysis, or splitting tools from tests. **Prefer a split:** `init/` keeps the tools and ports, and a new `tests/` package holds the suite and its kin. That way the check reads package closures only, as FA2 decided for daemons.
+4. **The tools lose their `proto` imports:** `ls`, `cat` and `basic` get the constants from `os` (or from libc's headers, for C).
+5. **Daemons and falloc.** Daemons link `libos.so` dynamically and call its fallible surface. falloc's rule that **only `falloc` links `alloc`** applies to `libos.so`'s Rust code too, because it runs in every daemon. FA2's check must see `libos` (the crate) in the daemons' closure and require it to be alloc-free. Coordinate with the falloc epic's not-yet list if `rt`'s conversion isn't finished.
+
+## Acceptance
+
+- Every program but `init` is dynamic: `check_pie.py` reports `PT_INTERP` = `libos.so`, and `init` has none.
+- The boot runs: the epic gate's boots exercise every program.
+- The `proto` check passes, and its self-test refuses a planted `proto` import in a tool.
+- **Suite:** the daemons start dynamically, and `a_server_out_of_memory_refuses_and_lives` and falloc's daemon tests still pass.
+- **Measure and record in the PR:** the boot image's size before and after; the RAM in use after boot before and after (with D21's `spawnmany`).
