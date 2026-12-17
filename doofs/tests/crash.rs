@@ -51,6 +51,12 @@ enum W {
     SetAttr(&'static str, &'static [u8]),
     RemoveAttr(&'static str),
     MakeIndex,
+    /// IOL2: a link whose target is 4095 bytes (four parts).
+    LongLink(&'static str),
+    /// IOL2: attribute `big` of the node, a value of this many bytes (parts when over 1024), replacing the old one.
+    BigAttr(&'static str, usize),
+    /// IOL2: this many user indexes (`ix00`, `ix01`, ...), each over the attribute of its name (which the nodes may not have).
+    Indexes(usize),
     Fsync,
 }
 
@@ -83,6 +89,7 @@ type Dump = BTreeMap<String, (Kind, Vec<u8>)>;
 trait Tree {
     fn dirs(&mut self, dir: u64) -> Vec<(Vec<u8>, Kind, u64)>;
     fn bytes(&mut self, id: u64) -> Vec<u8>;
+    fn link(&mut self, id: u64) -> Vec<u8>;
     /// The attributes of a node as (name, value), and the entries of the `tag` index as (key, path).
     fn attrs(&mut self, id: u64) -> Vec<(Vec<u8>, Vec<u8>)>;
     fn tagged(&mut self) -> Vec<(Vec<u8>, Vec<u8>)>;
@@ -101,6 +108,9 @@ impl Tree for M<'_> {
     }
     fn bytes(&mut self, id: u64) -> Vec<u8> {
         self.0.read(id as u32, 0, 1 << 20).unwrap()
+    }
+    fn link(&mut self, id: u64) -> Vec<u8> {
+        self.0.read_link(id as u32).unwrap()
     }
     fn attrs(&mut self, id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         let id = id as u32;
@@ -143,6 +153,9 @@ impl<X: Device> Tree for D<'_, X> {
         self.0
             .read(id, 0, 1 << 20)
             .expect("a file reads without error")
+    }
+    fn link(&mut self, id: u64) -> Vec<u8> {
+        self.0.read_link(id).expect("a link reads without error")
     }
     fn attrs(&mut self, id: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         let names = self.0.attr_list(id).expect("attributes list");
@@ -194,7 +207,8 @@ fn dump(t: &mut dyn Tree) -> Dump {
                     out.insert(p, (k, b));
                 }
                 _ => {
-                    out.insert(p, (k, vec![]));
+                    let target = t.link(id);
+                    out.insert(p, (k, target));
                 }
             }
         }
@@ -228,6 +242,15 @@ fn split(p: &str) -> (Vec<&[u8]>, &[u8]) {
 
 fn payload(len: usize, b: u8) -> Vec<u8> {
     (0..len).map(|i| b.wrapping_add((i % 251) as u8)).collect()
+}
+
+/// A link target of 4095 bytes: the longest, four parts (three of 1024 bytes and one of 1023).
+fn long_target() -> Vec<u8> {
+    let mut t = b"a".to_vec();
+    while t.len() < 4095 {
+        t.extend_from_slice(b"/a");
+    }
+    t
 }
 
 fn apply_m(m: &mut memfs::Fs, w: &W) {
@@ -283,6 +306,22 @@ fn apply_m(m: &mut memfs::Fs, w: &W) {
         }
         W::MakeIndex => {
             let _ = m.make_index(b"tag", AttrType::Text);
+        }
+        W::LongLink(p) => {
+            let (d, n) = split(p);
+            if let Ok(d) = m.walk(0, &d) {
+                let _ = m.symlink(d, n, &long_target(), 0);
+            }
+        }
+        W::BigAttr(p, len) => {
+            if let Some(id) = walk(m, p) {
+                let _ = m.attr_set(id, b"big", AttrType::Bytes, &payload(*len, 0x5a));
+            }
+        }
+        W::Indexes(n) => {
+            for i in 0..*n {
+                let _ = m.make_index(format!("ix{i:02}").as_bytes(), AttrType::Text);
+            }
         }
         W::Fsync => {}
     }
@@ -341,6 +380,22 @@ fn apply_d<X: Device>(f: &mut Fs<X>, w: &W) {
         }
         W::MakeIndex => {
             let _ = f.make_index(b"tag", AttrType::Text);
+        }
+        W::LongLink(p) => {
+            let (d, n) = split(p);
+            if let Ok(d) = f.walk(ROOT, &d) {
+                let _ = f.symlink(d, n, &long_target(), ROOT);
+            }
+        }
+        W::BigAttr(p, len) => {
+            if let Some(id) = walk(f, p) {
+                let _ = f.attr_set(id, b"big", AttrType::Bytes, &payload(*len, 0x5a));
+            }
+        }
+        W::Indexes(n) => {
+            for i in 0..*n {
+                let _ = f.make_index(format!("ix{i:02}").as_bytes(), AttrType::Text);
+            }
         }
         W::Fsync => f.commit().expect("commit"),
     }
@@ -590,5 +645,33 @@ fn attribute_and_index_workloads_survive_a_crash_at_every_point() {
     ];
     for ws in sets {
         crash_test(&ws, &mut rng, 3);
+    }
+}
+
+/// IOL2: a 4095-byte link target (four parts), a 4096-byte attribute replaced by a 10-byte one, and twenty indexes each survive a
+/// remount at every power-cut point, with fsck clean and the state that of a whole commit.
+#[test]
+fn long_targets_big_attributes_and_twenty_indexes_survive_a_crash_at_every_point() {
+    use W::*;
+    let mut rng = Rng(0x10_2C0F_FEE5);
+    let sets: Vec<Vec<W>> = vec![
+        vec![LongLink("d/l"), Fsync],
+        vec![LongLink("l"), Unlink("l"), Fsync],
+        vec![LongLink("l"), Rename("l", "d/m"), Fsync],
+        vec![BigAttr("g", 4096), Fsync],
+        vec![BigAttr("g", 4096), Fsync, BigAttr("g", 10), Fsync],
+        vec![BigAttr("g", 4096), BigAttr("g", 10), Fsync],
+        vec![
+            BigAttr("g", 3000),
+            BigAttr("d/f", 1025),
+            Fsync,
+            Unlink("g"),
+            Fsync,
+        ],
+        vec![Indexes(20), Fsync],
+        vec![SetAttr("g", b"red"), Indexes(20), MakeIndex, Fsync],
+    ];
+    for ws in sets {
+        crash_test(&ws, &mut rng, 2);
     }
 }

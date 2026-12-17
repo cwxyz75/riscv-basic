@@ -7,7 +7,8 @@ use crate::device::BLOCK;
 use crate::node::Ptr;
 
 pub const MAGIC: &[u8; 8] = b"DOOFSSB1";
-pub const VERSION: u32 = 1;
+/// Format 2 (IOL2): link targets and attribute values in parts, 32-bit index numbers and the next-index counter.
+pub const VERSION: u32 = 2;
 /// Check algorithm id: CRC-32C.
 pub const CSUM_CRC32C: u32 = 1;
 pub const RING: u64 = 4;

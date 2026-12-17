@@ -764,8 +764,13 @@ pub enum QueryTerm<'a> {
 /// `QUERY`: the request's `a` is `max`, its `b` the flags below, its payload the fields in order. Flags: bit 0 `Eq` (else a
 /// range), bit 1 has `lo` (or the `Eq` value is always present), bit 2 has `hi`, bit 3 has `after`. Fields: `index` (`len:u16,
 /// bytes`), then the `Eq` value, or `lo` if present and `hi` if present (each `len:u16, bytes`), then `after` if present (`key`
-/// as `len:u16, bytes`, then the node id as `u64`). The reply's `a` is 1 if there were more matches than were returned (the
-/// `max` was reached or the hits did not fit the message), and its payload is the hits.
+/// as `len:u16, bytes`, then the node id as `u64`). The reply's `a` is [`query_reply`]'s bits: `MORE` if there were more matches than
+/// were returned (the `max` was reached, the hits did not fit the message, or the server's work budget for one call ran out), `RESUME`
+/// if the payload ends with a resume record; its payload is the hits (`key_len:u16, key, id:u64, path_len:u16, path` each), then the
+/// resume record when there is one: `key_len:u16, key, id:u64`, the `(key, id)` of the last index entry the server examined. A server
+/// that stops for its budget sends the record (`MORE` and `RESUME` together); a client asks again with it as `after`, exactly as it
+/// sends the last hit's `(key, id)`, and `after` means "strictly after this pair", so a cursor that is not a hit works unchanged. When
+/// not every hit fits the reply no record is sent: the last hit sent is the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query<'a> {
     pub index: &'a [u8],
@@ -855,6 +860,14 @@ pub fn decode_query(max: u64, flags: u64, b: &[u8]) -> Result<Query<'_>, FrameEr
     })
 }
 
+/// The bits of a `QUERY` reply's `a`.
+pub mod query_reply {
+    /// There are more matches than were returned.
+    pub const MORE: u64 = 1;
+    /// The payload ends with a resume record (always with `MORE`).
+    pub const RESUME: u64 = 2;
+}
+
 /// One `QUERY` result: `key_len:u16, key, id:u64, path_len:u16, path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryHit {
@@ -863,12 +876,18 @@ pub struct QueryHit {
     pub path: Vec<u8>,
 }
 
-/// Pack hits, stopping before `max` bytes; returns the bytes and how many fit.
-pub fn encode_hits(hits: &[QueryHit], max: usize) -> (Vec<u8>, usize) {
+/// Pack hits, stopping before `max` bytes, and the resume record after them when there is one and every hit fit (room is kept for it).
+/// Returns the bytes, how many hits fit, and whether the record was written (the reply's `a` is then `MORE | RESUME`).
+pub fn encode_hits(
+    hits: &[QueryHit],
+    resume: Option<(&[u8], u64)>,
+    max: usize,
+) -> (Vec<u8>, usize, bool) {
+    let keep = resume.map_or(0, |(k, _)| 10 + k.len());
     let mut out = Vec::new();
     let mut n = 0;
     for h in hits {
-        if out.len() + 12 + h.key.len() + h.path.len() > max {
+        if out.len() + 12 + h.key.len() + h.path.len() + keep > max {
             break;
         }
         put16(&mut out, &h.key);
@@ -876,20 +895,41 @@ pub fn encode_hits(hits: &[QueryHit], max: usize) -> (Vec<u8>, usize) {
         put16(&mut out, &h.path);
         n += 1;
     }
-    (out, n)
+    let wrote = match resume {
+        Some((k, id)) if n == hits.len() => {
+            put16(&mut out, k);
+            out.extend_from_slice(&id.to_le_bytes());
+            true
+        }
+        _ => false,
+    };
+    (out, n, wrote)
 }
 
-pub fn decode_hits(b: &[u8]) -> Result<Vec<QueryHit>, FrameError> {
+/// A resume record: the `(key, id)` to ask again `after`.
+pub type Resume = (Vec<u8>, u64);
+
+/// The hits of a reply whose `a` is `a`, and its resume record when `a` has `RESUME` (the record is the last, and has no path: the
+/// bytes after its id end the payload). With `RESUME` and no record, or a record cut short, the frame is refused.
+pub fn decode_hits(a: u64, b: &[u8]) -> Result<(Vec<QueryHit>, Option<Resume>), FrameError> {
     let mut at = 0;
     let mut out = Vec::new();
+    let mut resume = None;
     while at < b.len() {
         let key = get16(b, &mut at)?.to_vec();
         let id = rd_u64(b, at).ok_or(FrameError::TooShort)?;
         at += 8;
+        if a & query_reply::RESUME != 0 && at == b.len() {
+            resume = Some((key, id));
+            break;
+        }
         let path = get16(b, &mut at)?.to_vec();
         out.push(QueryHit { key, id, path });
     }
-    Ok(out)
+    if a & query_reply::RESUME != 0 && resume.is_none() {
+        return Err(FrameError::BadLength);
+    }
+    Ok((out, resume))
 }
 
 /// `SYMLINK`'s payload: the path then the target (the request's `a` is the path's length).

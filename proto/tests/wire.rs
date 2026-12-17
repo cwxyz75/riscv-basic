@@ -1286,23 +1286,83 @@ fn query_hit_goldens() {
         id: 3,
         path: b"d/a".to_vec(),
     };
-    let (bytes, n) = file::encode_hits(std::slice::from_ref(&h), 100);
-    assert_eq!(n, 1);
+    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), None, 100);
+    assert_eq!((n, wrote), (1, false));
     assert_eq!(
         bytes,
         hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61")
     );
-    assert_eq!(file::decode_hits(&bytes), Ok(vec![h.clone()]));
+    assert_eq!(file::decode_hits(1, &bytes), Ok((vec![h.clone()], None)));
     let two = [h.clone(), h.clone()];
-    let (bytes, n) = file::encode_hits(&two, 30);
+    let (bytes, n, _) = file::encode_hits(&two, None, 30);
     assert_eq!((n, bytes.len()), (1, 23), "the second hit does not fit");
     assert_eq!(
-        file::decode_hits(&hex("08 00 00")),
+        file::decode_hits(1, &hex("08 00 00")),
         Err(FrameError::BadLength)
     );
     assert_eq!(
-        file::decode_hits(&hex("00 00 01 00")),
+        file::decode_hits(1, &hex("00 00 01 00")),
         Err(FrameError::TooShort)
+    );
+}
+
+/// IOL2: a reply that stops for the server's work budget ends with a resume record `key_len:u16, key, id:u64` (no path), and the reply's
+/// `a` says so (`MORE | RESUME`, 3). Normative goldens (T27).
+#[test]
+fn query_resume_record_goldens() {
+    let h = file::QueryHit {
+        key: vec![0, 0, 0, 0, 0, 0, 7, 0xcf],
+        id: 3,
+        path: b"d/a".to_vec(),
+    };
+    let key = [0x61u8, 0x62];
+    // one hit, then the cursor: key "ab", node 9
+    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), Some((&key, 9)), 100);
+    assert_eq!((n, wrote), (1, true));
+    assert_eq!(
+        bytes,
+        hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61 02 00 61 62 09 00 00 00 00 00 00 00")
+    );
+    let resume = Some((key.to_vec(), 9));
+    assert_eq!(
+        file::decode_hits(file::query_reply::MORE | file::query_reply::RESUME, &bytes),
+        Ok((vec![h.clone()], resume.clone()))
+    );
+    // no hit at all: the record alone
+    let (bytes, n, wrote) = file::encode_hits(&[], Some((&key, 9)), 100);
+    assert_eq!((n, wrote), (0, true));
+    assert_eq!(bytes, hex("02 00 61 62 09 00 00 00 00 00 00 00"));
+    assert_eq!(file::decode_hits(3, &bytes), Ok((vec![], resume.clone())));
+    // without the bit the same bytes are a truncated hit
+    assert_eq!(file::decode_hits(1, &bytes), Err(FrameError::TooShort));
+    // the bit and no record
+    let (plain, _, _) = file::encode_hits(std::slice::from_ref(&h), None, 100);
+    assert_eq!(file::decode_hits(3, &plain), Err(FrameError::BadLength));
+    assert_eq!(file::decode_hits(3, &[]), Err(FrameError::BadLength));
+    // a record cut short is refused: in its key, in its id
+    assert_eq!(
+        file::decode_hits(3, &hex("02 00 61")),
+        Err(FrameError::BadLength)
+    );
+    assert_eq!(
+        file::decode_hits(3, &hex("02 00 61 62 09 00 00")),
+        Err(FrameError::TooShort)
+    );
+    // not every hit fits (room for the record is kept): no record is sent, and the last hit sent is the cursor
+    let two = [h.clone(), h.clone()];
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 50);
+    assert_eq!((n, wrote, bytes.len()), (1, false, 23));
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 35);
+    assert_eq!(
+        (n, wrote, bytes.len()),
+        (1, false, 23),
+        "the second hit does not fit, so no record follows"
+    );
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 33);
+    assert_eq!(
+        (n, wrote, bytes.len()),
+        (0, false, 0),
+        "room is kept for the record: the first hit does not fit"
     );
 }
 
@@ -1417,7 +1477,7 @@ fn the_new_decoders_never_panic_on_any_bytes() {
         let _ = file::decode_attr_set(&b);
         let _ = file::decode_make_index(&b);
         let _ = file::decode_names(&b);
-        let _ = file::decode_hits(&b);
+        let _ = file::decode_hits(r.below(4), &b);
         let _ = file::decode_symlink(r.below(50), &b);
         let _ = file::decode_query(r.below(10), r.below(32), &b);
         let _ = file::check_link_target(&b, r.below(4) as usize);
@@ -1463,8 +1523,18 @@ fn queries_and_hits_survive_a_round_trip() {
                 path: rnd(&mut r),
             })
             .collect();
-        let (bytes, n) = file::encode_hits(&hits, 4096);
-        assert_eq!(file::decode_hits(&bytes).unwrap(), hits[..n].to_vec());
+        let resume = rnd(&mut r);
+        let cursor = (r.below(2) == 0).then_some((&resume[..], r.below(1 << 30)));
+        let (bytes, n, wrote) = file::encode_hits(&hits, cursor, 4096);
+        let a = if wrote { file::query_reply::RESUME } else { 0 };
+        let (got, back) = file::decode_hits(a, &bytes).unwrap();
+        assert_eq!(got, hits[..n].to_vec());
+        assert_eq!(
+            back,
+            wrote
+                .then(|| cursor.map(|(k, i)| (k.to_vec(), i)))
+                .flatten()
+        );
     }
 }
 

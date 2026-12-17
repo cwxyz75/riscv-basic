@@ -20,6 +20,16 @@ ok: the link is removed
 ok: a 4096-byte target is ENAMETOOLONG
 ok: fifty more directories, made by relative names below the bottom
 ok: a file at the 150th level
+ok: a directory descriptor at the 150th level
+ok: fstatat of a short name under a descriptor of about 6000 bytes
+ok: faccessat
+ok: openat reads the file
+ok: renameat
+ok: and back
+ok: symlinkat and readlinkat
+ok: unlinkat
+ok: mkdirat and unlinkat of a directory
+ok: but a name of PATH_MAX bytes is still ENAMETOOLONG
 ok: back to the root by its path
 ok: two links of 3000 bytes each
 ok: an expansion of about 6000 bytes opens the file at the bottom of the tree

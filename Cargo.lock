@@ -202,6 +202,7 @@ version = "0.1.0"
 name = "doofs"
 version = "0.1.0"
 dependencies = [
+ "doofs",
  "fsfmt",
  "memfs",
  "proto",

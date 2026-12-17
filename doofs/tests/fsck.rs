@@ -1,6 +1,6 @@
 use doofs::{fsck::check_fs, Fs};
 use fsfmt::{mkfs, mount, MemDevice};
-use memfs::Limits;
+use memfs::{AttrType, Limits};
 
 fn fresh() -> Fs<MemDevice> {
     let mut d = MemDevice::new(300);
@@ -73,4 +73,172 @@ fn each_kind_of_damage_is_reported() {
         .unwrap();
     let p = check_fs(&mut f);
     assert!(p.iter().any(|p| p.contains("counters")), "{p:?}");
+}
+
+/// A volume with a 3000-byte link (parts 0, 1, 2) and a 3000-byte attribute `big` on file `a` (the first part and parts 1, 2).
+fn with_parts() -> (Fs<MemDevice>, u64, u64) {
+    let mut f = fresh();
+    let target: Vec<u8> = (0..3000)
+        .map(|i| if i % 2 == 0 { b'a' } else { b'/' })
+        .collect();
+    let mut target = target;
+    *target.last_mut().unwrap() = b'a';
+    let l = f.symlink(1, b"long", &target, 0).unwrap();
+    f.attr_set(2, b"big", AttrType::Bytes, &[7u8; 3000])
+        .unwrap();
+    assert_eq!(check_fs(&mut f), Vec::<String>::new());
+    (f, l, 2)
+}
+
+fn more_key(id: u64, name: &[u8], part: u8) -> Vec<u8> {
+    let mut k = key(12, id, name);
+    k.push(0);
+    k.push(part);
+    k
+}
+
+#[test]
+fn a_link_target_or_attribute_part_deleted_or_added_by_hand_is_reported() {
+    // a link's part deleted (the middle one, then the last one)
+    for part in [1u8, 2] {
+        let (mut f, l, _) = with_parts();
+        f.vol
+            .tree
+            .delete(&mut f.vol.pool, &key(4, l, &[part]))
+            .unwrap();
+        let p = check_fs(&mut f);
+        assert!(
+            p.iter().any(|m| m.contains(&format!("symlink {l}"))),
+            "link part {part}: {p:?}"
+        );
+    }
+    // a link's first part deleted
+    let (mut f, l, _) = with_parts();
+    f.vol
+        .tree
+        .delete(&mut f.vol.pool, &key(4, l, &[0]))
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(
+        p.iter()
+            .any(|m| m.contains(&format!("symlink {l}: its target's parts are not whole"))),
+        "{p:?}"
+    );
+    // a part added after the last (and one with a gap)
+    for part in [3u8, 9] {
+        let (mut f, l, _) = with_parts();
+        f.vol
+            .tree
+            .insert(&mut f.vol.pool, &key(4, l, &[part]), b"zz")
+            .unwrap();
+        let p = check_fs(&mut f);
+        assert!(
+            p.iter().any(|m| m.contains(&format!("symlink {l}"))),
+            "added link part {part}: {p:?}"
+        );
+    }
+    // a part of the wrong size (a short one before the last)
+    let (mut f, l, _) = with_parts();
+    f.vol
+        .tree
+        .insert(&mut f.vol.pool, &key(4, l, &[1]), b"short")
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(
+        p.iter().any(|m| m.contains(&format!("symlink {l}"))),
+        "{p:?}"
+    );
+    // an attribute's part deleted, added past the end, added with a gap, and one whose first part is not full
+    // (a deleted middle part leaves a gap; a deleted last part leaves a shorter value, which the node's attribute cost gives away)
+    for part in [1u8, 2] {
+        let (mut f, _, a) = with_parts();
+        f.vol
+            .tree
+            .delete(&mut f.vol.pool, &more_key(a, b"big", part))
+            .unwrap();
+        let p = check_fs(&mut f);
+        assert!(!p.is_empty(), "attribute part {part} deleted: {p:?}");
+        if part == 1 {
+            assert!(
+                p.iter()
+                    .any(|m| m.contains("attribute \"big\"") && m.contains("parts are not whole")),
+                "{p:?}"
+            );
+        }
+    }
+    for part in [3u8, 7] {
+        let (mut f, _, a) = with_parts();
+        f.vol
+            .tree
+            .insert(&mut f.vol.pool, &more_key(a, b"big", part), b"x")
+            .unwrap();
+        let p = check_fs(&mut f);
+        assert!(
+            p.iter()
+                .any(|m| m.contains("attribute \"big\"") && m.contains("parts are not whole")),
+            "attribute part {part} added: {p:?}"
+        );
+    }
+    // a part with no first record at all
+    let (mut f, _, a) = with_parts();
+    f.vol
+        .tree
+        .insert(&mut f.vol.pool, &more_key(a, b"ghost", 1), &[1u8; 1024])
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(p.iter().any(|m| m.contains("attribute \"ghost\"")), "{p:?}");
+    // a value over the limit, in parts (3 later parts of 1024 and the first make 4096; one more is too much)
+    let (mut f, _, a) = with_parts();
+    f.attr_set(a, b"max", AttrType::Bytes, &[1u8; 4096])
+        .unwrap();
+    assert_eq!(check_fs(&mut f), Vec::<String>::new());
+    f.vol
+        .tree
+        .insert(&mut f.vol.pool, &more_key(a, b"max", 4), &[1u8; 5])
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(p.iter().any(|m| m.contains("attribute \"max\"")), "{p:?}");
+}
+
+#[test]
+fn the_index_counter_and_definitions_are_checked() {
+    // the counter below an index's number: the next index would be numbered again
+    let mut f = fresh();
+    f.make_index(b"x", AttrType::Text).unwrap();
+    f.make_index(b"y", AttrType::Text).unwrap();
+    assert_eq!(check_fs(&mut f), Vec::<String>::new());
+    f.vol
+        .tree
+        .insert(&mut f.vol.pool, &[13], &4u32.to_be_bytes())
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(p.iter().any(|m| m.contains("next index number")), "{p:?}");
+    // no counter
+    let mut f = fresh();
+    f.vol.tree.delete(&mut f.vol.pool, &[13]).unwrap();
+    let p = check_fs(&mut f);
+    assert!(p.iter().any(|m| m.contains("next index number")), "{p:?}");
+    // a definition of two bytes (format 1) is not a definition
+    let mut f = fresh();
+    f.vol
+        .tree
+        .insert(&mut f.vol.pool, &[9, b'q'], &[1, 3])
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(
+        p.iter().any(|m| m.contains("unknown or malformed")),
+        "{p:?}"
+    );
+    // an entry with a one-byte number (format 1): its shape is wrong
+    let mut f = fresh();
+    f.vol
+        .tree
+        .insert(
+            &mut f.vol.pool,
+            &[10, 0, 0x61, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2],
+            b"",
+        )
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(!p.is_empty(), "{p:?}");
 }

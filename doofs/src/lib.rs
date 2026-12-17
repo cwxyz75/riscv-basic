@@ -7,10 +7,13 @@
 //! * `01 id` inode: kind, flags, links, parent, mtime, size, cost.
 //! * `02 dir name` directory entry: the child's id.
 //! * `03 id block` extent: the pointer of one 4 KiB block of file data (a hole has no entry and reads as zeros).
-//! * `04 id` symlink target.
+//! * `04 id part` symlink target, in parts (format 2): part 0, 1, ... each exactly `PART` bytes but the last.
 //! * `05 id` orphan record: unlinked but still open; a mount reaps them (nothing is open after a mount).
 //! * `06` counters: live nodes, bytes of file data, bytes of bookkeeping (the quota state).
 //! * `07` the next node id (ids are never reused).
+//! * `08 id name` an attribute: type byte and the first `PART` bytes of the value; `0c id name 00 part` the rest of a longer one
+//!   (parts 1, 2, 3); `09 name` an index definition (type, number: u32); `0a number:u32 key id` an index entry; `0b id` a name;
+//!   `0d` the next index number (u32, never reused).
 //!
 //! Every operation is a transaction: if it fails part way (the device is full or broken) the tree root, the pool and the
 //! counters go back to where they were, so a later commit never records half an operation.
@@ -44,23 +47,40 @@ const NODE_OVERHEAD: usize = 96;
 /// Blocks kept back from ordinary writes so that unlink, shrink and release still work on a full volume.
 pub const RESERVE: u64 = 64;
 
-/// The deepest a directory tree is walked: longer parent chains are a cycle on a damaged volume.
-pub(crate) const MAX_DEPTH: usize = 4096;
+/// The bytes of one record of a link target or an attribute value: a tree record stays half a node (OD410 (2)).
+pub const PART: usize = 1024;
+
+/// A volume's ceilings are its own space (OD410 (2)): no count of nodes, and data, one file and bookkeeping may each fill the volume
+/// (metadata lives in the same blocks; the tree's `NoSpace` is the real bound).
+pub fn limits_for_volume(blocks: u64) -> Limits {
+    let bytes = (blocks.saturating_mul(BLOCK as u64)).min(usize::MAX as u64 / 2) as usize;
+    Limits {
+        max_nodes: usize::MAX,
+        max_bytes: bytes,
+        max_file: bytes,
+        max_meta: bytes,
+    }
+}
 
 const K_INODE: u8 = 1;
 const K_DIRENT: u8 = 2;
+/// `04 id part`: a link target in parts (format 2).
 const K_SYMLINK: u8 = 4;
 const K_ORPHAN: u8 = 5;
 const K_COUNTERS: u8 = 6;
 const K_NEXTID: u8 = 7;
 /// `08 id name`: an attribute (type byte, value).
 const K_ATTR: u8 = 8;
-/// `09 name`: an index definition (type byte, index number).
+/// `09 name`: an index definition (type byte, index number: u32).
 const K_IDXDEF: u8 = 9;
-/// `0a index escaped-key id`: an index entry (empty value).
+/// `0a number:u32 escaped-key id`: an index entry (empty value).
 const K_INDEX: u8 = 10;
 /// `0b id`: the node's name in its directory (empty for the root).
 const K_NAMEOF: u8 = 11;
+/// `0c id name 00 part`: the parts after the first of an attribute value (1, 2, 3).
+const K_ATTRMORE: u8 = 12;
+/// `0d`: the number the next index gets (u32, big-endian; a number is never reused).
+const K_IDXNEXT: u8 = 13;
 
 /// An error of the operation (`Fs`, the same as `memfs`'s), or of the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +235,18 @@ fn sub(a: u64, b: u64) -> R<u64> {
     a.checked_sub(b).ok_or(FsError::Corrupt)
 }
 
+/// The first key after every key that starts with `prefix`.
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last != 0xff {
+            end.push(last + 1);
+            break;
+        }
+    }
+    end
+}
+
 fn u64_of(v: &[u8]) -> R<u64> {
     Ok(u64::from_be_bytes(
         v.try_into().map_err(|_| FsError::Corrupt)?,
@@ -228,6 +260,9 @@ pub struct Fs<D: Device> {
     /// Open connections per node (not on disk: a mount starts with none).
     refs: BTreeMap<NodeId, u32>,
     now: u64,
+    /// Steps of work the queries have done (index entries examined and parent-walk steps), for the tests of the budget.
+    #[cfg(any(test, feature = "model"))]
+    steps: u64,
 }
 
 fn check_name(n: &[u8]) -> Result<(), Error> {
@@ -246,6 +281,8 @@ impl<D: Device> Fs<D> {
             counters: Counters::default(),
             refs: BTreeMap::new(),
             now: 0,
+            #[cfg(any(test, feature = "model"))]
+            steps: 0,
         };
         match fs.get(&[K_COUNTERS])? {
             Some(v) if v.len() == 24 => {
@@ -273,6 +310,7 @@ impl<D: Device> Fs<D> {
                     )?;
                     fs.counters.nodes = 1;
                     fs.put(&[K_NEXTID], &1u64.to_be_bytes())?;
+                    fs.put(&[K_IDXNEXT], &attrs::FIRST_USER.to_be_bytes())?;
                     Ok(())
                 })?;
             }
@@ -302,6 +340,12 @@ impl<D: Device> Fs<D> {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Steps of work `query` has done so far (entries examined plus parent-walk steps): a test hook for the call's budget.
+    #[cfg(any(test, feature = "model"))]
+    pub fn steps(&self) -> u64 {
+        self.steps
     }
 
     /// Make everything so far durable.
@@ -336,6 +380,62 @@ impl<D: Device> Fs<D> {
     fn del(&mut self, key: &[u8]) -> R<()> {
         self.vol.tree.delete(&mut self.vol.pool, key)?;
         Ok(())
+    }
+
+    /// Store `bytes` as records `prefix ++ [part]`, `PART` bytes each (the last may be shorter), numbered from `first`. Nothing for no
+    /// bytes. A transaction's business: the caller has made room by deleting what was there.
+    fn put_parts(&mut self, prefix: &[u8], first: u8, bytes: &[u8]) -> R<()> {
+        for (i, chunk) in bytes.chunks(PART).enumerate() {
+            let mut k = prefix.to_vec();
+            k.push(
+                u8::try_from(i)
+                    .ok()
+                    .and_then(|i| first.checked_add(i))
+                    .ok_or(FsError::Corrupt)?,
+            );
+            self.put(&k, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// The records `prefix ++ [part]` concatenated, or `None` for no record. Parts are numbered from `first` with no gap and are
+    /// `PART` bytes each but the last; anything else is a damaged volume.
+    fn get_parts(&mut self, prefix: &[u8], first: u8) -> R<Option<Vec<u8>>> {
+        let ents = self.part_records(prefix)?;
+        if ents.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for (i, (k, v)) in ents.iter().enumerate() {
+            let want = u8::try_from(i).ok().and_then(|i| first.checked_add(i));
+            let whole =
+                v.len() == PART || (i + 1 == ents.len() && !v.is_empty() && v.len() <= PART);
+            if k.len() != prefix.len() + 1 || want != Some(k[prefix.len()]) || !whole {
+                return Err(FsError::Corrupt);
+            }
+            out.extend_from_slice(v);
+        }
+        Ok(Some(out))
+    }
+
+    /// Delete every record `prefix ++ [part]`.
+    fn del_parts(&mut self, prefix: &[u8]) -> R<()> {
+        for (k, _) in self.part_records(prefix)? {
+            self.del(&k)?;
+        }
+        Ok(())
+    }
+
+    /// The records whose keys start with `prefix`, in order (a link has at most four parts, an attribute three more).
+    fn part_records(&mut self, prefix: &[u8]) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        let hi = prefix_end(prefix);
+        let root = self.vol.tree.root();
+        Ok(Tree::range_at(
+            &mut self.vol.pool,
+            root,
+            Some(prefix),
+            Some(&hi),
+        )?)
     }
 
     fn inode(&mut self, id: NodeId) -> Result<Inode, FsError> {
@@ -507,8 +607,8 @@ impl<D: Device> Fs<D> {
             }
             at = self.inode(at)?.parent;
             depth += 1;
-            if depth > MAX_DEPTH {
-                return Err(FsError::Corrupt); // a parent cycle on a damaged volume
+            if depth as u64 > self.counters.nodes {
+                return Err(FsError::Corrupt); // more steps than live nodes: a parent cycle on a damaged volume
             }
         }
         Ok(depth)
@@ -545,7 +645,9 @@ impl<D: Device> Fs<D> {
 
     pub fn read_link(&mut self, id: NodeId) -> R<Vec<u8>> {
         match self.inode(id)?.kind {
-            Kind::Symlink => Ok(self.get(&k_id(K_SYMLINK, id))?.ok_or(FsError::Corrupt)?),
+            Kind::Symlink => Ok(self
+                .get_parts(&k_id(K_SYMLINK, id), 0)?
+                .ok_or(FsError::Corrupt)?),
             Kind::Dir => Err(Error::IsDirectory.into()),
             _ => Err(Error::Invalid.into()),
         }
@@ -602,7 +704,7 @@ impl<D: Device> Fs<D> {
             )?;
             fs.set_name(id, name)?;
             if let Some(t) = target {
-                fs.put(&k_id(K_SYMLINK, id), t)?;
+                fs.put_parts(&k_id(K_SYMLINK, id), 0, t)?;
             }
             fs.put(&k_dirent(dir, name), &id.to_be_bytes())?;
             let mut d = d;
@@ -641,7 +743,7 @@ impl<D: Device> Fs<D> {
                 self.truncate_blocks(id, 0)?;
                 self.counters.bytes = sub(self.counters.bytes, n.size)?;
             }
-            Kind::Symlink => self.del(&k_id(K_SYMLINK, id))?,
+            Kind::Symlink => self.del_parts(&k_id(K_SYMLINK, id))?,
             _ => {}
         }
         self.drop_attrs(id)?;
@@ -785,7 +887,8 @@ impl<D: Device> Fs<D> {
     /// Is `target` the directory `root` itself or somewhere below it?
     fn is_within(&mut self, root: NodeId, target: NodeId) -> R<bool> {
         let mut at = target;
-        for _ in 0..=MAX_DEPTH {
+        for _ in 0..=self.counters.nodes {
+            // (more steps than live nodes is a cycle, on any volume)
             if at == root {
                 return Ok(true);
             }

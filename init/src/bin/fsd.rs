@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait, MAX_RESTARTS};
 use doofs::cache::{Cache, OpError, PagerError, Pages, PAGE};
-use doofs::{AttrType, Fs, FsError, Limits, NodeId, Term, ROOT};
+use doofs::{AttrType, Fs, FsError, NodeId, Term, ROOT};
 use fsfmt::{DevError, Device, BLOCK};
 use memfs::{Error, Kind};
 use proto::file::{self, flags, op, rights as pr, status, FileState};
@@ -1708,13 +1708,18 @@ impl Server {
                                 path: h.path.clone(),
                             })
                             .collect();
-                        let (bytes, n) = file::encode_hits(&hits, file::MAX_IO);
+                        let cursor = r.resume.as_ref().map(|(k, id)| (k.as_slice(), *id));
+                        let (bytes, n, wrote) = file::encode_hits(&hits, cursor, file::MAX_IO);
                         if n == 0 && !hits.is_empty() {
                             // one hit (a very long path) does not fit a reply: say so instead of `more` forever (T117 11)
                             return self.send(key, txid, Status::TooBig.code(), 0, &[], None);
                         }
                         let more = r.more || n < hits.len();
-                        self.send(key, txid, 0, u64::from(more), &bytes, None);
+                        let mut a = u64::from(more) * file::query_reply::MORE;
+                        if wrote {
+                            a |= file::query_reply::RESUME;
+                        }
+                        self.send(key, txid, 0, a, &bytes, None);
                     }
                     Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
                 }
@@ -1944,17 +1949,6 @@ impl Server {
     }
 }
 
-/// The limits of a volume: its size bounds data and names; the count of nodes is generous (each is a few hundred bytes).
-fn limits_for(blocks: u64) -> Limits {
-    let bytes = (blocks * fsfmt::BLOCK as u64).min(usize::MAX as u64 / 2) as usize;
-    Limits {
-        max_nodes: 1 << 20,
-        max_bytes: bytes,
-        max_file: bytes,
-        max_meta: 64 * 1024 * 1024,
-    }
-}
-
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -1997,7 +1991,7 @@ pub fn app_main() -> i32 {
         why!(4, "the block device did not answer");
     };
     let cq_event = dev.completion_event();
-    let limits = limits_for(Device::blocks(&dev));
+    let limits = doofs::limits_for_volume(Device::blocks(&dev));
     let cache_blocks = env
         .var(b"CACHE_BLOCKS")
         .and_then(|v| core::str::from_utf8(v).ok())

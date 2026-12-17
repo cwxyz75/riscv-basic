@@ -63,9 +63,9 @@ const NODE_OVERHEAD: usize = 96;
 
 /// Longest attribute name and value (FS-SPEC 9.1), longest indexable value, most indexes, most results of one query.
 pub const MAX_ATTR_NAME: usize = 255;
-pub const MAX_ATTR_VALUE: usize = 1024;
+/// An attribute value of at most 4 KiB (owner, 2026-12-15, OD410: ext4's practical figure; the wire carries it in one message).
+pub const MAX_ATTR_VALUE: usize = 4096;
 pub const MAX_INDEX_VALUE: usize = 255;
-pub const MAX_INDEXES: usize = 16;
 pub const MAX_QUERY: usize = 1000;
 /// What an attribute costs against `max_meta` beyond its name and value, and an index beyond its name.
 const ATTR_OVERHEAD: usize = 32;
@@ -1232,9 +1232,6 @@ impl<S: Store> Fs<S> {
         Self::check_attr_name(name)?;
         if self.indexes.contains_key(name) {
             return Err(Error::Exists);
-        }
-        if self.indexes.len() >= MAX_INDEXES {
-            return Err(Error::Quota);
         }
         // the back-fill: every value of that type must be indexable
         for n in self.nodes.iter().flatten() {

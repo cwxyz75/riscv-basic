@@ -714,16 +714,23 @@ impl Fs {
         .map(|_| ())
     }
 
-    /// One page of a query below this directory: the hits and whether there are more.
-    pub fn query(&mut self, q: &file::Query<'_>) -> Result<(Vec<file::QueryHit>, bool), i32> {
+    /// One page of a query below this directory: the hits, whether there are more, and where to ask again: the `(key, id)` to send as
+    /// `after` (the server's resume record when its work budget stopped the call, else the last hit; `None` when there are no hits
+    /// and no record). A page may hold fewer hits than `max`, or none, and still have more: page until `more` is false.
+    #[allow(clippy::type_complexity)]
+    pub fn query(
+        &mut self,
+        q: &file::Query<'_>,
+    ) -> Result<(Vec<file::QueryHit>, bool, Option<(Vec<u8>, u64)>), i32> {
         let (flags, payload) = q.encode();
         let a = self.call(file::op::QUERY, 0, 0, q.max, flags, &payload, None)?;
         if a.status != 0 {
             return Err(a.status);
         }
-        let hits =
-            file::decode_hits(&a.payload).map_err(|_| abi::status::Status::InvalidArgs.code())?;
-        Ok((hits, a.a != 0))
+        let (hits, resume) = file::decode_hits(a.a, &a.payload)
+            .map_err(|_| abi::status::Status::InvalidArgs.code())?;
+        let after = resume.or_else(|| hits.last().map(|h| (h.key.clone(), h.id)));
+        Ok((hits, a.a & file::query_reply::MORE != 0, after))
     }
 
     pub fn mkdir(&mut self, name: &[u8]) -> Result<(), i32> {

@@ -1178,7 +1178,6 @@ fn status_of(f: pathres::Fail) -> i32 {
         pathres::Fail::Status(s) => s,
         pathres::Fail::NoMount => ps::NOT_FOUND,
         pathres::Fail::Loop => LOOP,
-        pathres::Fail::TooLong => ps::NAME_TOO_LONG,
     }
 }
 
@@ -1290,8 +1289,10 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     }
 }
 
-/// The path `path` names relative to the directory `dirfd` (`AT_FDCWD` or an absolute path: itself), NUL-terminated, for the `*at`
-/// calls. A relative path that climbs (`..`) works only from a descriptor that remembers the path it was opened by.
+/// The path `path` names relative to the directory `dirfd` (`AT_FDCWD` or an absolute path: itself), for the `*at` calls. Only the path
+/// given is bounded by `PATH_MAX` (`ENAMETOOLONG`); the path joined with the descriptor's is not, as on Linux (the wire's message
+/// bounds it, and the server answers `NAME_TOO_LONG`). A relative path that climbs (`..`) works only from a descriptor that
+/// remembers the path it was opened by.
 pub unsafe fn resolve_at(dirfd: c_int, path: *const c_char) -> Result<alloc::vec::Vec<u8>, c_int> {
     let p = path_arg(path)?;
     let mut out = alloc::vec::Vec::new();
@@ -1307,7 +1308,6 @@ pub unsafe fn resolve_at(dirfd: c_int, path: *const c_char) -> Result<alloc::vec
         };
         out.extend_from_slice(&pathres::join_abs(&pathres::clamp(&base, p)));
     }
-    out.push(0);
     Ok(out)
 }
 
@@ -2070,11 +2070,12 @@ fn with_parent<R>(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
-    match with_parent(
-        path_or!(path, -1),
-        rights::READ | rights::WRITE,
-        |d, name| d.unlink(name),
-    ) {
+    unlink_b(path_or!(path, -1))
+}
+
+/// `unlink` on a path already bounded (the `*at` calls pass a path joined from a directory's and a name, which `PATH_MAX` does not bound).
+pub(crate) fn unlink_b(p: &[u8]) -> c_int {
+    match with_parent(p, rights::READ | rights::WRITE, |d, name| d.unlink(name)) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -2086,8 +2087,12 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: c_int) -> c_int {
-    let p = path_or!(path, -1);
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_int) -> c_int {
+    mkdir_b(path_or!(path, -1), mode)
+}
+
+/// `mkdir` on a path already bounded (see [`unlink_b`]).
+pub(crate) fn mkdir_b(p: &[u8], _mode: c_int) -> c_int {
     let r = with_parent(p, rights::READ | rights::WRITE, |d, name| d.mkdir(name));
     match r {
         Ok(()) => {
@@ -2201,9 +2206,13 @@ unsafe fn fill_stat(out: *mut Stat, info: &proto::file::StatInfo, dev: u64, abs:
 
 /// `stat` and `lstat`: one round trip to the server (`STAT` carries the attributes). `nofollow` describes a final symlink itself.
 unsafe fn stat_path(path: *const c_char, out: *mut Stat, nofollow: bool) -> c_int {
+    stat_b(path_or!(path, -1), out, nofollow)
+}
+
+/// `stat_path` on a path already bounded (see [`unlink_b`]).
+pub(crate) unsafe fn stat_b(p: &[u8], out: *mut Stat, nofollow: bool) -> c_int {
     let table = TABLE.lock().clone();
     let fl = if nofollow { pf::NOFOLLOW } else { 0 };
-    let p = path_or!(path, -1);
     let r = pathres::open_following(&table, p, |h, rel| {
         dir_view(h)
             .stat_stop(rel, fl)
@@ -2409,11 +2418,12 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
-    match set_posix(
-        path_or!(path, -1),
-        proto::file::ATTR_POSIX_MODE,
-        u64::from(mode & 0o7777),
-    ) {
+    chmod_b(path_or!(path, -1), mode)
+}
+
+/// `chmod` on a path already bounded (see [`unlink_b`]).
+pub(crate) fn chmod_b(p: &[u8], mode: u32) -> c_int {
+    match set_posix(p, proto::file::ATTR_POSIX_MODE, u64::from(mode & 0o7777)) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -2421,7 +2431,11 @@ pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn chown(path: *const c_char, uid: c_int, gid: c_int) -> c_int {
-    let p = path_or!(path, -1);
+    chown_b(path_or!(path, -1), uid, gid)
+}
+
+/// `chown` on a path already bounded (see [`unlink_b`]).
+pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
     for (v, name) in [
         (uid, proto::file::ATTR_POSIX_UID),
         (gid, proto::file::ATTR_POSIX_GID),
@@ -2490,8 +2504,13 @@ pub const X_OK: c_int = 1;
 /// execute bit is advisory data, read as such (`PATH` lookup, `test -x`).
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    access_b(path_or!(path, -1), mode)
+}
+
+/// `access` on a path already bounded (see [`unlink_b`]).
+pub(crate) unsafe fn access_b(p: &[u8], mode: c_int) -> c_int {
     let mut st: Stat = core::mem::zeroed();
-    if stat(path, &mut st) != 0 {
+    if stat_b(p, &mut st, false) != 0 {
         return -1;
     }
     if mode & X_OK != 0 && st.st_mode & 0o111 == 0 {
@@ -2504,7 +2523,12 @@ pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
 /// `readlink`: the target text of a symlink, not NUL-terminated, truncated to `size`.
 #[no_mangle]
 pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize {
-    match with_parent(path_or!(path, -1), rights::READ, |d, name| d.readlink(name)) {
+    readlink_b(path_or!(path, -1), buf, size)
+}
+
+/// `readlink` on a path already bounded (see [`unlink_b`]).
+pub(crate) unsafe fn readlink_b(p: &[u8], buf: *mut c_char, size: usize) -> isize {
+    match with_parent(p, rights::READ, |d, name| d.readlink(name)) {
         Ok(t) => {
             let n = t.len().min(size);
             core::ptr::copy_nonoverlapping(t.as_ptr(), buf as *mut u8, n);
@@ -2517,9 +2541,13 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 /// `symlink`: the server refuses a target that is absolute or climbs above the connection root (`EINVAL`).
 #[no_mangle]
 pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
-    let t = path_or!(target, -1);
+    symlink_b(path_or!(target, -1), path_or!(linkpath, -1))
+}
+
+/// `symlink` with the link's path already bounded (see [`unlink_b`]); the target is bounded by the caller.
+pub(crate) fn symlink_b(t: &[u8], linkpath: &[u8]) -> c_int {
     match with_parent(
-        path_or!(linkpath, -1),
+        linkpath,
         rights::READ | rights::WRITE | rights::CREATE,
         |d, name| d.symlink(name, t),
     ) {
@@ -2537,13 +2565,17 @@ pub extern "C" fn link(_old: *const c_char, _new: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    rename_b(path_or!(from, -1), path_or!(to, -1))
+}
+
+/// `rename` on paths already bounded (see [`unlink_b`]).
+pub(crate) fn rename_b(from: &[u8], to: &[u8]) -> c_int {
     let table = TABLE.lock().clone();
     let place = |p: &[u8]| {
         table
             .place(p)
             .map(|pl| (pl.handle, pathres::join_rel(&pl.rel)))
     };
-    let (from, to) = (path_or!(from, -1), path_or!(to, -1));
     let (Some((d1, old)), Some((d2, new))) = (place(from), place(to)) else {
         errno::set(2); // ENOENT
         return -1;
