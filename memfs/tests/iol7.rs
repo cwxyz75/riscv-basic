@@ -64,7 +64,7 @@ fn a_refusal_of_memory_is_no_memory_not_quota() {
 }
 
 /// `n` files in the root owned by the root owner, then an account that owns one file.
-fn root_files_and_one_account(n: usize) -> (Fs, u32, NodeId) {
+fn root_files_and_one_account(n: usize) -> (Fs, memfs::OwnerId, NodeId) {
     let mut fs = Fs::new(big());
     for i in 0..n {
         fs.create_file(ROOT, format!("f{i}").as_bytes()).unwrap();
@@ -404,4 +404,54 @@ fn query_paged_to_the_end_equals_the_scan_of_every_node() {
         matched > 2000,
         "the walk matched only {matched} entries: it tests too little"
     );
+}
+
+#[test]
+fn a_table_of_owners_that_cannot_grow_answers_no_memory_and_is_unchanged() {
+    let mut fs = Fs::new(Limits::default());
+    let a = fs.owner_open(ROOT_OWNER, 0).unwrap();
+    let before = fs.owner_count();
+    fs.refuse_owner_growth(true);
+    assert_eq!(fs.owner_open(a, 0), Err(Error::NoMemory));
+    assert_eq!(fs.owner_open(ROOT_OWNER, 0), Err(Error::NoMemory));
+    assert_eq!(fs.owner_count(), before, "no owner was added");
+    // (the parent's count of living kids is unchanged: `a` is still released by its one connection alone)
+    fs.owner_release(a);
+    assert_eq!(fs.owner_count(), before - 1);
+    // a slot that was freed is reused with no growth, under a new id
+    let b = fs.owner_open(ROOT_OWNER, 0).unwrap();
+    assert_ne!(b, a, "the id of a gone owner is not made again");
+    assert_eq!(fs.owner_usage(a), None);
+    fs.refuse_owner_growth(false);
+    assert!(fs.owner_open(ROOT_OWNER, 0).is_ok());
+}
+
+#[test]
+fn make_index_visits_the_nodes_that_have_the_attribute_not_every_node() {
+    let mut visited = Vec::new();
+    for n in [1_000, 100_000] {
+        let mut fs = Fs::new(big());
+        for i in 0..n {
+            fs.create_file(ROOT, format!("p{i}").as_bytes()).unwrap();
+        }
+        for i in 0..10 {
+            let f = fs.create_file(ROOT, format!("t{i}").as_bytes()).unwrap();
+            fs.attr_set(f, b"tag", AttrType::U64, &1u64.to_le_bytes())
+                .unwrap();
+        }
+        let before = fs.steps();
+        fs.make_index(b"tag", AttrType::U64).unwrap();
+        visited.push(fs.steps() - before);
+        let r = fs
+            .query(
+                ROOT,
+                b"tag",
+                &Term::Eq(1u64.to_le_bytes().to_vec()),
+                None,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(r.hits.len(), 10, "the back-fill found them");
+    }
+    assert_eq!(visited, [20, 20], "ten nodes, twice, at either size");
 }
