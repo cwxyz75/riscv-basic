@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: no-retry
 blocked_by: []
-refs: [OD419, OD261, OD283, OD284, OD291, OD201, T354, T306, T335, T372, KERNEL-V1-SPEC, SCHED-SMP-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS, KW1, AC6]
+refs: [OD419, OD420, OD261, OD283, OD284, OD291, OD201, T354, T306, T335, T372, KERNEL-V1-SPEC, SCHED-SMP-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS, KW1, AC6]
 ---
 
 **Purpose.** The owner ruled on 2026-12-12 that no system call returns RETRY or anything like it (CONCURRENCY.md rule 1, T354). On
@@ -63,10 +63,26 @@ for a call that is itself bounded (KW1). As the fence's restarts already are (OD
 | NR6 | A REPLACE reserves its whole range: a map, a clone or a fault that meets it waits for the REPLACE's end; the refault ring, `REPLACE_RESTARTS` and `replace_reclear` are deleted | NR5 |
 | NR7 | `futex_lock_pi` and `futex_unlock_pi`: the shared-owner recheck goes (writability is read from the VMO's mapping index), and the settle limit's SHOULD_WAIT becomes a retry inside the kernel | — |
 | NR8 | A channel end's READABLE counts only messages a read can take, so a second reader never meets READABLE with SHOULD_WAIT; the SHOULD_WAIT audit is recorded | — |
-| NR9 | `abi::Status::Retry` is deleted; the kernel's internal remake signal is a kernel type; all user-space RETRY handling, libc's `again` and the suite's `retrying` go; reference docs and the ABI version follow | NR1-NR8 |
+| NR9 | `abi::Status::Retry` is deleted; the kernel's remake is keyed on the posted need; all user-space RETRY handling, libc's `again` and the suite's `retrying` go; reference docs and the ABI version follow | NR1-NR8 |
+| NR10 | A futex sleeper is queued with no allocation (a node in the thread record, the key's queue in its waiters' nodes, PI waiters in a two-level priority list): no futex call answers NO_MEMORY, so no user-space lock spins | NR7 |
+| NR11 | An open of a system service waits in the registry until the service publishes (Fuchsia's way); rt names the system services; every connect back-off in rt, libc and the system programs goes | — |
+| NR12 | rt: a write refused for quota or memory fails at once; a held reply refused that way gets an error reply; local services get no backstop deadline; `rt::net` takes "no deadline"; `rt::direct` stops swallowing INTERRUPTED; libsys's shims are pinned by a test | CALL1, NR1 |
+| NR13 | libc: `fork` waits for exiting threads instead of retrying; named semaphores are published whole; `waitpid` (a new RESUMED process signal) and `sigwait` wait for events; socket calls get no libc-made deadline or EAGAIN; `getrandom` follows Linux and rngd stops blocking its loop | NR11, CALL1 |
 
-**Order.** NR5, NR7 and NR8 can start at once. NR1 waits for AVR1, which rewrites the pager wait it calls. NR2 waits for VID0
-(VID1 changes `FenceSleeper` and `PagerNeed` to `VmoRef`). NR9 is last.
+**Order.** NR5, NR7, NR8 and NR11 can start at once. NR1 waits for AVR1, which rewrites the pager wait it calls. NR2 waits for VID0
+(VID1 changes `FenceSleeper` and `PagerNeed` to `VmoRef`). NR10 follows NR7, which edits the same PI code. NR12 and NR13 wait for CALL1,
+which removes the halfway resends in the same client functions. NR9 is last among the kernel tickets; NR12 and NR13 may land after it.
+
+**User space (NR11-NR13), added 2026-12-17 after a survey of libc, rt and libsys** (OD420). The rule for deadlines there, in the
+owner's words: "network communications are not reliable; timeouts are a fact of life. We are specifically trying to avoid retries just
+to connect to the network service, but timeouts on network calls need to be allowed", and "These shouldn't require any special handling
+behind the scenes in rt (or libc) because the general form of syscalls (like POSIX) will already be build around the possibility of
+timeouts". So:
+- a deadline is allowed where the result depends on something outside the machine (a network peer, DNS, a device's own answer);
+- a call to a service on the machine has no backstop deadline: it waits for its reply or ends on PEER_CLOSED;
+- a deadline the program passes is always honoured;
+- rt and libc add no deadline and no retry of their own.
+libsys was checked: its wrappers are plain `li a7, N; ecall; ret` shims, and NR12 adds the test that keeps them so.
 
 **Kept in T354, not this epic.** These are the kernel's own retries and waits after a refusal for room. They return no RETRY, and T354
 keeps them: `help_after_refusal`, `retry_after_reclaim`, `swap_make_room`, `room_restart`, `hart_change`, `wait_move`, the collector's
@@ -93,5 +109,5 @@ keeps them: `help_after_refusal`, `retry_after_reclaim`, `swap_make_room`, `room
   are left for NR9, because they are harmless until the constant goes.
 
 **Done when** no path in the kernel can put -16 in a reply. NR9 adds a debug assertion in `reply` and an `abi_conformance` check. All
-nine tickets must be merged into `epic/no-retry` and the epic's smoke green. `work.py done` for NR0-NR9 runs in the epic's closing
+fourteen tickets must be merged into `epic/no-retry` and the epic's smoke green. `work.py done` for NR0-NR13 runs in the epic's closing
 commit, as CLAUDE.md says.

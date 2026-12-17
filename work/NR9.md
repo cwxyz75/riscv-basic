@@ -80,6 +80,8 @@ compile. -16 is never given another meaning.
    - `fsd`'s `retry()`, 1000 tries, goes if RETRY was its only cause. Read its other causes first. If it retries something else, that
      is T354's question; say so in the PR and leave that part.
    - `memfsd`'s RETRY to `Busy` goes.
+   - Only the RETRY arms go here. Retry logic of libc's and rt's own that is not about -16 (`rt::direct`'s INTERRUPTED and try counts,
+     the naps on quota, the connect back-offs, `fork`'s 20 tries, the 10 ms polls) is NR11's, NR12's and NR13's. Do not touch it here.
 5. **Tests.**
    - Delete the suite's `retrying` helper. Its 26 call sites call directly.
    - `abi_conformance` asserts that no call in its sweep answers -16, and that `Status::from_code(-16)` is `None`.
