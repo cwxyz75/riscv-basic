@@ -298,3 +298,53 @@ fn the_thread_id_headroom_stops_at_the_pi_words_owner_bits() {
     s.fast_forward_tid(1);
     assert!(s.tid_headroom(4096));
 }
+
+/// VID1 follow-up: `MemAccess::family_of` finds a family by its tag alone, with no uid check, and is safe only because **no family tag is ever given
+/// twice** (a slot at its last generation is retired, `FamSlots::free`). So the tag of a family that has gone opens the void, whatever families are made
+/// after it, and never a new family: a walk's end or a fence collection keyed by the old tag finds nothing to touch. Here the slot's last generation is
+/// the first one, the family goes, and another is made.
+#[test]
+fn the_tag_of_a_family_that_went_never_opens_a_new_family() {
+    use kcore::aspace::VmoRef;
+    use kcore::frame::FrameDb;
+    use kcore::job::{JobId, Jobs};
+    use kcore::vmofam::{Families, MemAccess};
+    use kcore::Mm;
+    let mut mm = Mm {
+        db: FrameDb::new(100, 10),
+        mem: common::FakeMem::default(),
+    };
+    let mut jobs = Jobs::new();
+    let mut fams = Families::new();
+    fams.first_tag_generation(u32::MAX);
+    let mut acc = fams.access(&mut mm, &mut jobs);
+    let make = |acc: &mut dyn MemAccess<common::FakeMem>| -> VmoRef {
+        let uid = acc.uids(1).unwrap();
+        let f = acc.fresh().unwrap();
+        f.vmos.reserve_one().unwrap();
+        let r = f.vmos.create_in(f.jobs, 1, JobId::ROOT, uid).unwrap();
+        acc.end();
+        r
+    };
+    let a = make(&mut acc);
+    let f = acc.fam(a);
+    f.vmos.release(f.mm, f.jobs, a.id).unwrap();
+    acc.end();
+    // (the family is empty and goes when the next section starts; its slot was at its last generation: retired)
+    let b = make(&mut acc);
+    assert_ne!(a.id >> 32, b.id >> 32, "the new family has another tag");
+    let old = VmoRef { id: a.id, uid: 0 };
+    let f = acc.family_of(old);
+    assert_eq!(
+        f.vmos.uid(b.id),
+        None,
+        "the old tag opened the void, not the new family"
+    );
+    assert_eq!(f.vmos.uid(a.id), None);
+    acc.end();
+    assert_eq!(
+        acc.fam(b).vmos.uid(b.id),
+        Some(b.uid),
+        "the new family is as it was"
+    );
+}

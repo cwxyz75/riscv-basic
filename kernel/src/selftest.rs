@@ -48,6 +48,108 @@ fn balanced(body: impl FnOnce() -> Outcome) -> Outcome {
         .map_err(|e| format!("frame database audit: {e}"))
 }
 
+/// A VMO of two pages in a family of its own, made through a session as the kernel's calls make one.
+fn family_vmo(m: &mut crate::vmofam::Session) -> Result<kcore::aspace::VmoRef, String> {
+    use kcore::vmofam::MemAccess;
+    let uid = m.uids(1).map_err(|e| format!("a uid: {e:?}"))?;
+    let f = m.fresh().map_err(|e| format!("a family: {e:?}"))?;
+    f.vmos.reserve_one().map_err(|e| format!("room: {e:?}"))?;
+    let r = f
+        .vmos
+        .create_in(f.jobs, 2, kcore::job::JobId::ROOT, uid)
+        .map_err(|e| format!("create: {e:?}"))?;
+    m.end();
+    Ok(r)
+}
+
+/// VID1 (CNT1): the kernel's session checks the uid when it opens a section for a `VmoRef` (`Session::fam_keyed`): the live ref opens its family, a ref of
+/// the same id with another uid opens the void and then the live ref opens the family again, `family_of` (by tag, no uid check) opens the family for
+/// either, and a ref whose VMO was released opens the void.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_stale_uid_opens_the_void_in_the_kernels_session() -> Outcome {
+    use kcore::aspace::VmoRef;
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        let r = family_vmo(&mut m)?;
+        ensure_eq(m.fam(r).vmos.pages(r.id), Some(2), "the live ref")?;
+        let stale = VmoRef {
+            id: r.id,
+            uid: r.uid.wrapping_add(1),
+        };
+        ensure_eq(
+            m.fam(stale).vmos.pages(r.id),
+            None,
+            "the same place with another uid, from the live family's section",
+        )?;
+        ensure_eq(
+            m.fam(r).vmos.pages(r.id),
+            Some(2),
+            "the live ref again after the void",
+        )?;
+        m.end();
+        ensure_eq(
+            m.fam(stale).vmos.pages(r.id),
+            None,
+            "the same place with another uid, from no section",
+        )?;
+        ensure_eq(
+            m.family_of(stale).vmos.pages(r.id),
+            Some(2),
+            "the family by its tag, with no uid check",
+        )?;
+        let f = m.fam(r);
+        f.vmos
+            .release(f.mm, f.jobs, r.id)
+            .map_err(|e| format!("release: {e:?}"))?;
+        m.end();
+        ensure_eq(m.fam(r).vmos.pages(r.id), None, "a released VMO")?;
+        m.end();
+        Ok(())
+    })
+}
+
+/// VID1 review, OMM2: a family whose VMOs are all gone but which has a fence sleeper linked stays in the table (`Session::end` does not retire it while its
+/// list of sleepers is not empty), so the walk's end, which finds the family by its tag, collects and wakes the sleeper; the family goes only after.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it() -> Outcome {
+    use kcore::fence::{FenceSleeper, Sleepers};
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        let r = family_vmo(&mut m)?;
+        let node = FenceSleeper::new(1, r);
+        m.fam(r);
+        m.fence_sleepers(|_, l| {
+            let id = klock::waitlist::WaitList::id_of(&node);
+            l.link(id);
+        });
+        let f = m.fam(r);
+        f.vmos
+            .release(f.mm, f.jobs, r.id)
+            .map_err(|e| format!("release: {e:?}"))?;
+        m.end();
+        ensure(
+            crate::vmofam::FamPin::of(r).is_some(),
+            "the family with a sleeper linked is still in the table after its last VMO went",
+        )?;
+        let got = {
+            let _ = ksys::fence::collect_family(&mut m, r);
+            let mut out = [0u64; 4];
+            let n = m.fence_sleepers(|_, l| kcore::fence::collect(l, &[r], &mut out));
+            ensure_eq(out[0], 1, "the sleeper's thread")?;
+            n
+        };
+        m.end();
+        ensure_eq(got, 1, "the walk's end collected the sleeper")?;
+        ensure(node.is_woken(), "and woke it")?;
+        ensure(
+            crate::vmofam::FamPin::of(r).is_none(),
+            "with the list empty the family goes",
+        )
+    })
+}
+
 const PAGE: u64 = 4096;
 const MIB2: u64 = 2 * 1024 * 1024;
 
@@ -1251,4 +1353,12 @@ pub const TESTS: &[Test] = &[
     ),
     ("shared_vmo_is_one_memory", shared_vmo_is_one_memory),
     ("churn_does_not_leak", churn_does_not_leak),
+    (
+        "a_stale_uid_opens_the_void_in_the_kernels_session",
+        a_stale_uid_opens_the_void_in_the_kernels_session,
+    ),
+    (
+        "a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it",
+        a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it,
+    ),
 ];

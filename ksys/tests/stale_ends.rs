@@ -170,3 +170,46 @@ fn a_clone_attach_releases_the_childs_reference_when_the_source_went() {
         "the call's reference on the child was released through the child's family"
     );
 }
+
+/// `walk_next` opens `fam(w.vmo())` for a copy walk rooted at the node an entry logged. The root cannot leave while a node below it is alive: a released VMO
+/// that has a child stays addressable under its own id and uid until its last child goes (only a hidden node merges away, and a logged node is a writer's,
+/// never hidden), so the walk's every step opens the real family and the nodes below are visited; and once the last child is gone nothing is left below.
+#[test]
+fn a_released_root_stays_addressable_while_a_node_below_it_lives() {
+    let (mut mm, mut vmos, mut jobs) = (mm(), Vmos::new(), Jobs::new());
+    let src = vmos.create(&mut jobs, 4);
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[1]).unwrap();
+    vmos.reserve_n(1).unwrap();
+    let child = vmos
+        .child_prepare_as(
+            &mut jobs,
+            src.id,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Private,
+            true,
+            vmos.host_uids(1),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, child.id, src.id, 0, 4, ChildMode::Private);
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
+    assert_eq!(
+        vmos.uid(src.id),
+        Some(src.uid),
+        "the root stays for its child"
+    );
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(
+        mem.fam(src).vmos.pages(src.id),
+        Some(4),
+        "its walk's sections open the real family"
+    );
+    drop(mem);
+    vmos.release(&mut mm, &mut jobs, child.id).unwrap();
+    assert_eq!(
+        vmos.uid(src.id),
+        None,
+        "with its last child gone the root goes: nothing is below it"
+    );
+}

@@ -65,6 +65,17 @@ pub trait MemAccess<M: PhysMem> {
     /// * **A killed thread's look** (`look_abandon`, the kernel's `calls.rs`): removed by the thread's id, which never repeats (CNT1).
     ///
     /// Anything else that opens by tag and then reads or changes one VMO by its id is a bug (a place made again would answer for the wrong VMO).
+    ///
+    /// **What a stale tag can do** (each pinned by a test): *nothing*. (1) **A family tag is never given twice**: a slot whose tag generation is the last is
+    /// retired when its family goes (`FamSlots::free`), so the tag of a family that has gone opens the void, whatever families are made after it
+    /// (`counters_cnt1::the_tag_of_a_family_that_went_never_opens_a_new_family`; VID2 reuses VMO places inside a family, not family tags). (2) **A family
+    /// is not retired while anything keyed by its tag is still to be done in it**: a copy walk under way (`copies_pending`) keeps `Vmos::is_empty`
+    /// false, and a fence sleeper linked (the cell's list is not empty) keeps the kernel's `Session::end` from retiring the family, so the end that opens
+    /// the family by tag finds it
+    /// (the kernel's `a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it`). (3) **A copy walk's root cannot leave while a node below
+    /// it lives**: a released VMO with a child stays under its own id and uid until the last child goes, and a logged node is a writer's, never a hidden
+    /// node that merges away (`ksys/tests/stale_ends.rs`), so every step of the walk opens the real family. The ends the uid checks guard are the ones that
+    /// read a VMO (`snapshot_unfence`, `Vmos::walker`), which compare it themselves.
     fn family_of(&mut self, r: VmoRef) -> Sec<'_, M>;
     /// The first of `n` consecutive uids (`n` is 1 or 2) for VMOs about to be made, never given before (CNT1). Called where a creating path
     /// reserves its room, before anything changes, so a refusal (`NoMemory`, the counter's end) changes nothing. Uids need not be dense.
@@ -643,6 +654,13 @@ impl Families {
                 self.zero = Some(pfn);
             }
         }
+    }
+
+    /// **A model hook, never called by the kernel** (`ff=vmotag` is the kernel's): the family slots made from now on start at tag generation `gen` (at most
+    /// the last), so the retirement of an exhausted slot is reached in a few families.
+    #[doc(hidden)]
+    pub fn first_tag_generation(&mut self, gen: u32) {
+        self.tags.set_first_generation(gen);
     }
 
     /// An accessor over these families with the ledger and the frames.

@@ -414,3 +414,111 @@ fn a_walk_in_a_node_whose_place_was_made_again_leaves_the_node() {
         .unwrap();
     }
 }
+
+/// A copy-log entry is extended by the next page of the same thread only when it names the same VMO: the same id with another uid (the place made again,
+/// VID2) is a different node, so the second page is an entry of its own and its walk is not the first's.
+#[test]
+fn a_copy_log_entry_is_not_extended_across_a_uid_change() {
+    use kcore::aspace::AddressSpace;
+    use kcore::pagetable::{PageTable, Perms};
+    let (mut mm, mut vmos, mut jobs) = (mm(), Vmos::new(), Jobs::new());
+    let src = vmos.create(&mut jobs, 4);
+    for p in 0..2 {
+        vmos.write(&mut mm, &mut jobs, src.id, p * 4096, &[1])
+            .unwrap();
+    }
+    vmos.reserve_n(2).unwrap();
+    let child = vmos
+        .child_prepare_as(
+            &mut jobs,
+            src.id,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, child.id, src.id, 0, 4, ChildMode::Snapshot);
+    let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let rw = Perms {
+        read: true,
+        write: true,
+        exec: false,
+        user: true,
+    };
+    space.set_meter(JobId::ROOT);
+    space.reserve_regions(&mut jobs, 1).unwrap();
+    space
+        .map_region(&mut vmos, 0x4000_0000, 4, src, 0, rw)
+        .unwrap();
+    // (a second page right after the first, by the same thread: one entry when the node is the same)
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[2]).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 4096, &[2]).unwrap();
+    assert_eq!(
+        vmos.copy_entries().len(),
+        1,
+        "the same node: one run of two pages"
+    );
+    assert_eq!(vmos.copy_entries()[0].count, 2);
+    // (the node's place made again between the two pages: two entries, one for each uid)
+    let (mut vmos2, mut jobs2) = (Vmos::new(), Jobs::new());
+    let src2 = vmos2.create(&mut jobs2, 4);
+    for p in 0..2 {
+        vmos2
+            .write(&mut mm, &mut jobs2, src2.id, p * 4096, &[1])
+            .unwrap();
+    }
+    vmos2.reserve_n(2).unwrap();
+    let c2 = vmos2
+        .child_prepare_as(
+            &mut jobs2,
+            src2.id,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos2.host_uids(2),
+        )
+        .unwrap();
+    vmos2.child_attach(&mut jobs2, c2.id, src2.id, 0, 4, ChildMode::Snapshot);
+    let mut space2 = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    space2.set_meter(JobId::ROOT);
+    space2.reserve_regions(&mut jobs2, 1).unwrap();
+    space2
+        .map_region(&mut vmos2, 0x4000_0000, 4, src2, 0, rw)
+        .unwrap();
+    vmos2.write(&mut mm, &mut jobs2, src2.id, 0, &[2]).unwrap();
+    vmos2.reissue_uid(src2.id, src2.uid + 1_000_000);
+    vmos2
+        .write(&mut mm, &mut jobs2, src2.id, 4096, &[2])
+        .unwrap();
+    let e = vmos2.copy_entries();
+    assert_eq!(
+        e.len(),
+        2,
+        "another uid at the same id: an entry of its own"
+    );
+    assert_ne!(e[0].uid, e[1].uid);
+    vmos2.reissue_uid(src2.id, src2.uid);
+    space
+        .unmap_region(&mut mm, &mut vmos, &mut jobs, 0x4000_0000)
+        .unwrap();
+    space2
+        .unmap_region(&mut mm, &mut vmos2, &mut jobs2, 0x4000_0000)
+        .unwrap();
+    // (a family with a copy still logged is not empty, so it is not retired: the sync that ends the entry opens it by its tag and finds it)
+    vmos2.release(&mut mm, &mut jobs2, c2.id).unwrap();
+    vmos2.release(&mut mm, &mut jobs2, src2.id).unwrap();
+    vmos2.drain_all(&mut mm, &mut jobs2);
+    assert_eq!(vmos2.count(), 0, "no VMO is left");
+    assert!(!vmos2.is_empty(), "the log keeps the family");
+    // (the sync of the entries, as the thread's: each taken, its walk ended)
+    while vmos2.copy_sync_begin(0).is_some() {
+        assert!(!vmos2.is_empty(), "a walk under way keeps it too");
+        while vmos2.copy_sync_end(&mut mm) {}
+    }
+    assert!(vmos2.is_empty(), "with the log synced the family may go");
+}
