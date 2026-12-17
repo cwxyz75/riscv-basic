@@ -310,17 +310,22 @@ fn check_counts(w: &World, r: &Ref, seed: u64, step: u64) {
     for &(_, t) in &r.leaked_doms {
         known_tables += t;
     }
-    let chained = w.counts.tables as i64 - known_tables as i64 - msi as i64;
+    assert_eq!(w.counts.msis, msi, "{ctx}: one MSI page table per domain");
+    let chained = w.counts.tables as i64 - known_tables as i64;
     assert!(
         chained >= 0,
-        "{ctx}: table frames held: {} < {known_tables} + {msi}",
+        "{ctx}: table frames held: {} < {known_tables}",
         w.counts.tables
     );
     // every frame held is a VMO's, a table, a root, or the bring-up's
     let held = FRAMES - w.mm.db.free_count();
     assert_eq!(
         held as u64,
-        w.fixed as u64 + vmo_frames + w.counts.tables + 4 * w.counts.roots,
+        w.fixed as u64
+            + vmo_frames
+            + w.counts.tables
+            + 4 * w.counts.roots
+            + MSI_FRAMES * w.counts.msis,
         "{ctx}: frames held"
     );
     assert_eq!(
@@ -987,7 +992,10 @@ fn random_maps_unmaps_fences_and_destructions_agree_with_the_model() {
                 .sum();
             assert_eq!(
                 (base_free - w.mm.db.free_count()) as u64,
-                leaked_vmo_pages + w.counts.tables + 4 * w.counts.roots,
+                leaked_vmo_pages
+                    + w.counts.tables
+                    + 4 * w.counts.roots
+                    + MSI_FRAMES * w.counts.msis,
                 "seed {seed}: the frames missing are the leaked ones"
             );
             assert_eq!(
@@ -997,7 +1005,7 @@ fn random_maps_unmaps_fences_and_destructions_agree_with_the_model() {
             );
             assert_eq!(
                 s.tables_leaked,
-                w.counts.tables + 4 * w.counts.roots,
+                w.counts.tables + 4 * w.counts.roots + MSI_FRAMES * w.counts.msis,
                 "seed {seed}: leaked table frames, roots and MSI tables counted exactly"
             );
             // J2: a job whose charges were leaked keeps its record (its usage stays); every other one goes with its creator's use
@@ -1089,7 +1097,7 @@ fn the_window_bounds_a_domain_and_a_pending_range_is_not_reused_before_its_fence
         .create_dma_in(&mut w.mm, &mut w.jobs, 64, job, w.vmos.host_uids(1))
         .unwrap();
     let n = IO_DMA_PAGES / 64;
-    assert_eq!(n, 4092);
+    assert_eq!(n * 64, IO_DMA_PAGES);
     let mut first = 0;
     for i in 0..n {
         let iova = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
@@ -1828,4 +1836,94 @@ fn the_queue_is_full_only_when_the_commands_and_fence_do_not_fit() {
     destroy_ok(&mut w, q);
     destroy_ok(&mut w, d);
     w.close_vmo(v.id);
+}
+
+/// Grant vector `k` of `d` in the store alone (the kernel's half, the route, is the vectors' model's business): its entry written, the file reset, the
+/// fence's commands queued. The address of the vector's page.
+fn grant_in_store(w: &mut World, d: DomainId, k: u16) -> Result<u64, IoError> {
+    let mut f = DbFrames {
+        db: &mut w.mm.db,
+        mem: w.mem,
+        counts: &mut w.counts,
+        fail: None,
+    };
+    let mem = w.mem;
+    w.store
+        .with_io(&mut w.sim, |s| {
+            // (the notice target: a page of an interrupt file, identity 2: the file's enable bit is the kernel's to set, so a message is only counted pending)
+            s.vector_grant(mem, &mut f, d, k, 0x2800_0000, 2)
+        })
+        .map(|_| IoDomains::vector_address(k))
+}
+
+/// IOL5 (OD410 (4)): a device has MSI-X's 2048 vectors. The last one's page is resolved by the simulated IOMMU to its own interrupt file (a message to it sets
+/// that file's pending bit and no other's); an index of 2048 is refused; and a destruction of a domain with every vector granted gives every frame back
+/// (INVARIANTS M3) while walking the vectors it holds, not the table: the vector slots it looks at, `kcore::iodomain::slot_visits`, are its granted vectors
+/// and no more at 8 and at 2048.
+#[test]
+fn a_destroy_walks_the_vectors_granted_and_leaves_the_baseline() {
+    let mut visited = Vec::new();
+    for granted in [8u16, 2048] {
+        let mem = IoMem::new();
+        let mut w = World::new(&mem, false);
+        let base = w.mm.db.free_count();
+        let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let d = ready(&mut w, 0, job);
+        // the first ones, and, of 8, the last two as well
+        let picks: Vec<u16> = if granted == 2048 {
+            (0..2048).collect()
+        } else {
+            (0..granted - 2).chain([2046, 2047]).collect()
+        };
+        for &k in &picks {
+            assert!(grant_in_store(&mut w, d, k).is_ok(), "vector {k}");
+        }
+        assert_eq!(
+            grant_in_store(&mut w, d, 2048),
+            Err(IoError::InvalidArgs),
+            "a device has 2048 vectors"
+        );
+        w.sim.process_commands();
+        // the last vector's page reaches the last vector's file, and only that
+        let file = w
+            .store
+            .vector_file(d, 2047)
+            .expect("vector 2047 has a file");
+        let others: Vec<u64> = picks
+            .iter()
+            .filter(|&&k| k != 2047)
+            .filter_map(|&k| w.store.vector_file(d, k))
+            .collect();
+        assert!(w.sim.write(0, IO_BASE + 2047 * PAGE, 1).is_ok());
+        assert_ne!(
+            w.mem.read(file) & 2,
+            0,
+            "the message set identity 1's pending bit in vector 2047's file"
+        );
+        for o in others {
+            assert_eq!(w.mem.read(o) & 2, 0, "no other file saw it");
+        }
+        assert_eq!(w.store.stats().vectors, picks.len() as u64);
+        let before = slot_visits();
+        destroy_ok(&mut w, d);
+        visited.push(slot_visits() - before);
+        assert_eq!(w.store.stats().vectors, 0, "no vector is left counted");
+        assert_eq!(
+            kernel_bytes(&w, job),
+            0,
+            "the domain's kernel bytes are all credited"
+        );
+        assert_eq!((w.counts.roots, w.counts.msis), (0, 0));
+        assert_eq!(
+            w.mm.db.free_count() + w.counts.tables as usize,
+            base,
+            "every frame is back, the directory pages aside (M3)"
+        );
+    }
+    // (twice, as the walks are two: the enable bits cleared, and the files looked at when the records are released; each visits the vectors granted)
+    assert_eq!(
+        visited,
+        vec![2 * 8, 2 * 2048],
+        "visits of vector slots: the granted ones, twice, and no constant"
+    );
 }

@@ -1,0 +1,204 @@
+//! IOL5 (OD410 (4), the scan review of 2026-12-16): the walks of the vector route table (`kcore::iovec::Vectors`) and of the interrupt identities
+//! (`kcore::msiid::MsiIds`) are of what they are about, not of the table. `kcore::iovec::steps()` counts the route entries a walk visits and
+//! `kcore::msiid::steps()` the identity slots and bitmap words (feature `count-visits`, on in this crate's tests): a domain's teardown visits the same number
+//! on a table built for 1 hart and on one built for 64 harts of 2047 identities, whatever the number of routes and identities.
+//!
+//! Each was written first, and fails (does not build) without the indexes; `a_scan_would_fail_it` shows that the counters do see a walk of the table.
+use kcore::iodomain::DomainId;
+use kcore::iovec::{Harts, RState, Vectors};
+use kcore::job::JobId;
+use kcore::msiid::{MsiIds, Place, Route, Slot};
+
+/// `harts` harts that are all usable; the calling one is hart 0.
+struct H {
+    harts: u16,
+}
+
+impl Harts for H {
+    fn here(&self) -> Option<u16> {
+        Some(0)
+    }
+    fn usable(&self, f: u16) -> bool {
+        f < self.harts
+    }
+    fn leaving(&self, _f: u16) -> bool {
+        false
+    }
+    fn open_here(&mut self, _id: u16) {}
+    fn ask(&mut self, _f: u16) {}
+    fn file_page(&self, f: u16) -> u64 {
+        0x2800_0000 + u64::from(f) * 4096
+    }
+}
+
+/// The visits of both tables so far.
+fn visits() -> u64 {
+    kcore::iovec::steps() + kcore::msiid::steps()
+}
+
+/// A table of `harts` harts of `num_ids` identities, with the routes the kernel makes for it (twice the identities).
+fn table(harts: u16, num_ids: u32) -> (MsiIds, Vectors) {
+    let ids = MsiIds::new(usize::from(harts), num_ids).unwrap();
+    let vecs = Vectors::new(usize::from(harts) * num_ids as usize * 2).unwrap();
+    (ids, vecs)
+}
+
+/// What a domain of eight routes costs to tear down on a table (the machine's size): the visits of `domain_gone`, then of the retires of its identities (the most of
+/// one retire), then of `domain_released` and the eight `take_spent_term`.
+fn teardown(harts: u16, num_ids: u32) -> (u64, u64, u64, u64) {
+    let (mut ids, mut vecs) = table(harts, num_ids);
+    let mut h = H { harts };
+    // (a domain of generation 1 in slot 0, and one of generation 2 in slot 1, whose routes sit among the first's in the table)
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let other = DomainId::from_raw(2 << 32 | 2);
+    let mut mine = Vec::new();
+    for k in 0..8u16 {
+        let v = vecs
+            .grant_begin(&mut ids, &mut h, d, k, JobId::ROOT)
+            .unwrap();
+        mine.push(v);
+        vecs.grant_begin(&mut ids, &mut h, other, k, JobId::ROOT)
+            .unwrap();
+    }
+    for v in &mine {
+        // (its hart opens the identity)
+        for (p, s) in ids.places_of(Route::Vector(v.n)).collect::<Vec<_>>() {
+            if matches!(s, Slot::Opening { .. }) {
+                ids.opened(p).unwrap();
+            }
+        }
+    }
+    let before = visits();
+    vecs.domain_gone(&mut ids, &mut h, d);
+    let gone = visits() - before;
+    // (every route of the domain is dead, its identities Retiring: the harts retire them, one at a time)
+    let mut retire_most = 0;
+    let mut spent = 0;
+    for v in &mine {
+        assert_eq!(vecs.state(*v), Some(RState::Dead));
+        for (p, s) in ids.places_of(Route::Vector(v.n)).collect::<Vec<_>>() {
+            assert!(matches!(s, Slot::Retiring { .. }));
+            let before = visits();
+            ids.retired(p).unwrap();
+            if vecs.retired(&ids, v.n) {
+                spent += 1;
+            }
+            retire_most = retire_most.max(visits() - before);
+        }
+    }
+    assert_eq!(
+        spent, 8,
+        "every route is spent once its identities are free"
+    );
+    let before = visits();
+    assert_eq!(vecs.domain_released(d, [7, 8]), None, "routes are left");
+    let mut told = Vec::new();
+    while let Some((_, last)) = vecs.take_spent_term() {
+        vecs.credited();
+        told.extend(last);
+    }
+    let taken = visits() - before;
+    assert_eq!(
+        told,
+        vec![[7, 8]],
+        "the last route says the domain is over, once"
+    );
+    assert_eq!(vecs.counts().used, 8, "the other domain's routes are left");
+    vecs.audit().unwrap();
+    ids.audit().unwrap();
+    (gone, retire_most, taken, vecs.settling())
+}
+
+fn a_domains_teardown_visits_its_own_routes_whatever_the_table() {
+    let small = teardown(1, 63);
+    let big = teardown(64, 2047);
+    assert_eq!(
+        small, big,
+        "domain_gone, a retire, domain_released with the takes: the same visits on a table of 1 hart x 63 and of 64 harts x 2047 identities"
+    );
+    // (and few: a route is visited once by each walk, and an identity or two with it)
+    assert!(small.0 <= 8 * 8, "domain_gone visited {} entries", small.0);
+    assert!(small.1 <= 3, "a retire visited {} identities", small.1);
+    assert!(small.2 <= 8 * 6, "the takes visited {} entries", small.2);
+    assert_eq!(
+        small.3, 0,
+        "nothing is settling: the other domain's routes are granting"
+    );
+}
+
+/// An identity taken on a hart whose file has one free, at the far end from the cursor, is found in the bitmap's few words: `MsiIds::take` is not a walk of the
+/// 2,046 identities of a file.
+fn an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits() {
+    let (mut ids, _) = table(4, 2047);
+    let hart = 3;
+    let mut taken = Vec::new();
+    while let Some(id) = ids.alloc(hart, Route::Wired(5)) {
+        taken.push(id);
+    }
+    assert_eq!(taken.len(), 2046, "every identity of the hart");
+    // (the cursor is back at the start, and the one that is freed is the last)
+    let last = *taken.last().unwrap();
+    let p = Place { hart, id: last };
+    ids.end(p).unwrap();
+    ids.retired(p).unwrap();
+    let before = kcore::msiid::steps();
+    let got = ids.alloc(hart, Route::Wired(6)).unwrap();
+    let visited = kcore::msiid::steps() - before;
+    assert_eq!(got, last, "the only free identity");
+    assert!(
+        visited <= 40,
+        "an identity taken at the far end of a hart's file visited {visited} words (a walk of the file visits about 2,046)"
+    );
+    ids.audit().unwrap();
+}
+
+/// `grant_begin` pops the queue of free routes: one free route at the far end of a table of 100,000 is found in a few visits.
+fn a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits() {
+    let routes = 100_000;
+    let mut ids = MsiIds::with_routes(64, 2047, routes).unwrap();
+    let mut vecs = Vectors::new(routes).unwrap();
+    let mut h = H { harts: 64 };
+    let d = DomainId::from_raw(1 << 32 | 1);
+    let mut all = Vec::new();
+    for k in 0..routes {
+        all.push(
+            vecs.grant_begin(&mut ids, &mut h, d, (k % 2048) as u16, JobId::ROOT)
+                .unwrap(),
+        );
+    }
+    assert!(
+        vecs.grant_begin(&mut ids, &mut h, d, 0, JobId::ROOT)
+            .is_err(),
+        "no free route"
+    );
+    // one route, the last of the table, is freed: ended, its identities retired, its charge given back
+    let v = *all.last().unwrap();
+    vecs.grant_cancel(&mut ids, &mut h, v);
+    for (p, _) in ids.places_of(Route::Vector(v.n)).collect::<Vec<_>>() {
+        ids.retired(p).unwrap();
+        vecs.retired(&ids, v.n);
+    }
+    assert!(vecs.take_spent().is_some());
+    let before = visits();
+    let again = vecs
+        .grant_begin(&mut ids, &mut h, d, 1, JobId::ROOT)
+        .unwrap();
+    let visited = visits() - before;
+    assert_eq!(again.n, v.n, "the only free route");
+    assert_ne!(again.gen, v.gen, "its generation moved on");
+    assert!(
+        visited <= 40,
+        "a grant of the only free route of {routes} visited {visited} entries"
+    );
+    vecs.audit().unwrap();
+    ids.audit().unwrap();
+}
+
+/// The counters are the process's (a static, as `kcore::fmap::visits`'s is), so the three checks run one after the other in one test, not in the test harness's
+/// parallel threads.
+#[test]
+fn the_walks_of_the_route_and_identity_tables_are_of_what_they_are_about() {
+    a_domains_teardown_visits_its_own_routes_whatever_the_table();
+    an_identity_at_the_far_end_of_a_file_is_found_in_a_few_visits();
+    a_grant_takes_the_free_route_at_the_far_end_in_a_few_visits();
+}

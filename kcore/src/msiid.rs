@@ -26,12 +26,40 @@
 //! word ([`IdWord`]) and **readers** ([`IdWords`], shared) load that word with no lock (ODV2): no reader needs two words of one identity to agree. Every
 //! transition to Opening or Retiring also puts the identity in its file's set of work ([`MsiIds::work`]), after the word is stored, so that the hart does not
 //! scan for it.
+//!
+//! **Indexes** (IOL5, all kept in `MsiIds::set`, the one place an identity's slot changes, and so under the same lock as the writer; they are writer-only, no reader
+//! looks at them): for each vector route, the singly linked list of the identities it holds (`head`, `link`: a route holds one to three, in ascending order of hart
+//! and identity), and for each hart a bitmap of its Free identities (`free_bits`). `places_of` of a vector route walks its list, and `take` looks for a free identity a
+//! word of the bitmap at a time, so neither is a walk of the identity table. Everything is sized at construction: the routes the list heads cover are the routes
+//! the kernel's table has (`MsiIds::with_routes`).
 
 use crate::deferred::PendingSet;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The identity slots visited by the indexed walks (`places_of` of a vector route, `forget_moves`, the link and unlink in `set`) and the bitmap words `take` looks at, since
+/// the process began (feature `count-visits`, host tests): independent of how many harts and identities the table has (IOL5).
+#[cfg(feature = "count-visits")]
+static STEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// See [`STEPS`].
+#[cfg(feature = "count-visits")]
+pub fn steps() -> u64 {
+    STEPS.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+fn step() {
+    #[cfg(feature = "count-visits")]
+    STEPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// No link: the end of a list.
+const NONE: u32 = u32::MAX;
+/// The words of a hart's bitmap of Free identities: a bit per identity, 2048 of them.
+const FREE_WORDS: usize = 32;
 
 /// The inter-hart interrupt's identity on every hart.
 pub const IPI: u16 = 1;
@@ -253,7 +281,6 @@ impl IdWords {
 }
 
 /// The identities of every hart's interrupt file and their routes.
-#[derive(Debug)]
 pub struct MsiIds {
     harts: u16,
     num_ids: u16,
@@ -267,12 +294,101 @@ pub struct MsiIds {
     free: Vec<u16>,
     /// Per hart: Opening and Live identities other than the inter-hart one (what placement balances).
     routes: Vec<u16>,
+    /// One per identity (hart-major, as `slots`): the next identity, by index, of the same vector route's list; `NONE` at the end (IOL5).
+    link: Box<[u32]>,
+    /// One per vector route: the first identity (by index) of its list, `NONE` for no identity. Its length is the most routes a vector may have.
+    head: Box<[u32]>,
+    /// `FREE_WORDS` words a hart: a bit for each Free identity (2 to `num_ids`).
+    free_bits: Box<[u64]>,
+}
+
+impl core::fmt::Debug for MsiIds {
+    /// The sizes, not the tables (the indexes are as long as the identities).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MsiIds")
+            .field("harts", &self.harts)
+            .field("num_ids", &self.num_ids)
+            .field("routes", &self.head.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The vector route a slot belongs to.
+fn vector_of_slot(s: Option<Slot>) -> Option<u32> {
+    match s? {
+        Slot::Free => None,
+        Slot::Opening { route, .. }
+        | Slot::Live { route, .. }
+        | Slot::Moved { route, .. }
+        | Slot::Retiring { route, .. } => match route {
+            Route::Vector(n) => Some(n),
+            _ => None,
+        },
+    }
+}
+
+/// The identities of one vector route, in ascending order of hart and identity ([`MsiIds::places_of`]); or, for another route, the walk of every identity.
+struct PlacesOf<'a> {
+    ids: &'a MsiIds,
+    /// `Some(next index)`: a list. `None`: the scan.
+    list: Option<u32>,
+    scan: u32,
+    route: Route,
+}
+
+impl Iterator for PlacesOf<'_> {
+    type Item = (Place, Slot);
+
+    fn next(&mut self) -> Option<(Place, Slot)> {
+        if let Some(cur) = self.list.as_mut() {
+            while *cur != NONE {
+                step();
+                let p = self.ids.place_at(*cur);
+                *cur = self.ids.link.get(*cur as usize).copied().unwrap_or(NONE);
+                if let Some(s) = self.ids.slot(p) {
+                    return Some((p, s));
+                }
+            }
+            return None;
+        }
+        let per = u32::from(self.ids.num_ids) + 1;
+        let total = u32::from(self.ids.harts).saturating_mul(per);
+        while self.scan < total {
+            let p = self.ids.place_at(self.scan);
+            self.scan = self.scan.saturating_add(1);
+            if p.id < 2 {
+                continue;
+            }
+            let Some(s) = self.ids.slot(p) else { continue };
+            let r = match s {
+                Slot::Free => continue,
+                Slot::Opening { route, .. }
+                | Slot::Live { route, .. }
+                | Slot::Moved { route, .. }
+                | Slot::Retiring { route, .. } => route,
+            };
+            if r == self.route {
+                return Some((p, s));
+            }
+        }
+        None
+    }
 }
 
 impl MsiIds {
     /// The identities of `harts` interrupt files of `num_ids` identities each (1 to `num_ids`; 1 is the inter-hart interrupt).
     /// `None` for no harts, more harts than a hart index can name, or `num_ids` outside 2 to `MAX_IDS`.
     pub fn new(harts: usize, num_ids: u32) -> Option<MsiIds> {
+        // (the kernel's table: twice the identities of every file)
+        let routes = harts
+            .checked_mul(usize::try_from(num_ids).ok()?)?
+            .checked_mul(2)?;
+        MsiIds::with_routes(harts, num_ids, routes)
+    }
+
+    /// [`MsiIds::new`] for a machine whose route table has `routes` vector routes (`Route::Vector(n)` with `n < routes`; a vector with a larger number is refused an identity).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the identity table is made once, at boot)
+    pub fn with_routes(harts: usize, num_ids: u32, routes: usize) -> Option<MsiIds> {
         let h = u16::try_from(harts).ok().filter(|&h| h > 0)?;
         if !(2..=MAX_IDS).contains(&num_ids) {
             return None;
@@ -298,6 +414,26 @@ impl MsiIds {
             );
         }
         let work = (0..harts).map(|_| PendingSet::new(per)).collect();
+        let mut link = Vec::new();
+        link.try_reserve_exact(total).ok()?;
+        link.resize(total, NONE);
+        let mut head = Vec::new();
+        head.try_reserve_exact(routes).ok()?;
+        head.resize(routes, NONE);
+        let mut free_bits = Vec::new();
+        free_bits
+            .try_reserve_exact(harts.checked_mul(FREE_WORDS)?)
+            .ok()?;
+        free_bits.resize(harts.checked_mul(FREE_WORDS)?, 0u64);
+        for hart in 0..harts {
+            for id in 2..=usize::from(n) {
+                #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+                // INVARIANT: id <= 2047, so id / 64 < FREE_WORDS and the word is inside the hart's
+                {
+                    free_bits[hart * FREE_WORDS + id / 64] |= 1u64 << (id % 64);
+                }
+            }
+        }
         Some(MsiIds {
             harts: h,
             num_ids: n,
@@ -306,7 +442,26 @@ impl MsiIds {
             cursor: alloc::vec![2; harts],
             free: alloc::vec![n.checked_sub(1)?; harts],
             routes: alloc::vec![0; harts],
+            link: link.into_boxed_slice(),
+            head: head.into_boxed_slice(),
+            free_bits: free_bits.into_boxed_slice(),
         })
+    }
+
+    /// The index of identity `p` in `link` (hart-major). Only for a place of this table.
+    fn flat(&self, p: Place) -> u32 {
+        u32::from(p.hart)
+            .saturating_mul(u32::from(self.num_ids) + 1)
+            .saturating_add(u32::from(p.id))
+    }
+
+    /// The identity at index `i` of `link`.
+    fn place_at(&self, i: u32) -> Place {
+        let per = u32::from(self.num_ids).saturating_add(1);
+        Place {
+            hart: u16::try_from(i.checked_div(per).unwrap_or(0)).unwrap_or(u16::MAX),
+            id: u16::try_from(i.checked_rem(per).unwrap_or(0)).unwrap_or(0),
+        }
     }
 
     /// How many harts.
@@ -336,7 +491,108 @@ impl MsiIds {
 
     /// One store of the whole word of `p`.
     fn set(&mut self, p: Place, s: Slot) {
+        let old = vector_of_slot(self.slots.slot(p));
         self.slots.store(p, s);
+        let new = vector_of_slot(Some(s));
+        if old != new {
+            let at = self.flat(p);
+            if let Some(n) = old {
+                self.unlink_place(n, at);
+            }
+            if let Some(n) = new {
+                self.link_place(n, at);
+            }
+        }
+        // (the bitmap of Free identities)
+        let (w, bit) = (
+            usize::from(p.hart)
+                .saturating_mul(FREE_WORDS)
+                .saturating_add(usize::from(p.id) / 64),
+            1u64 << (p.id % 64),
+        );
+        if let Some(word) = self.free_bits.get_mut(w) {
+            if s == Slot::Free {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        }
+    }
+
+    /// Put identity `at` on vector route `n`'s list, in ascending order (a route holds one to three).
+    fn link_place(&mut self, n: u32, at: u32) {
+        let Some(first) = self.head.get(n as usize).copied() else {
+            return;
+        };
+        let mut prev = NONE;
+        let mut cur = first;
+        while cur != NONE && cur < at {
+            step();
+            prev = cur;
+            cur = self.link.get(cur as usize).copied().unwrap_or(NONE);
+        }
+        if let Some(l) = self.link.get_mut(at as usize) {
+            *l = cur;
+        }
+        if prev == NONE {
+            if let Some(h) = self.head.get_mut(n as usize) {
+                *h = at;
+            }
+        } else if let Some(l) = self.link.get_mut(prev as usize) {
+            *l = at;
+        }
+    }
+
+    /// Take identity `at` off vector route `n`'s list.
+    fn unlink_place(&mut self, n: u32, at: u32) {
+        let Some(first) = self.head.get(n as usize).copied() else {
+            return;
+        };
+        let mut prev = NONE;
+        let mut cur = first;
+        while cur != NONE && cur != at {
+            step();
+            prev = cur;
+            cur = self.link.get(cur as usize).copied().unwrap_or(NONE);
+        }
+        if cur == NONE {
+            debug_assert!(false, "an identity of a vector route is on its list");
+            return;
+        }
+        let next = self.link.get(at as usize).copied().unwrap_or(NONE);
+        if prev == NONE {
+            if let Some(h) = self.head.get_mut(n as usize) {
+                *h = next;
+            }
+        } else if let Some(l) = self.link.get_mut(prev as usize) {
+            *l = next;
+        }
+        if let Some(l) = self.link.get_mut(at as usize) {
+            *l = NONE;
+        }
+    }
+
+    /// The first Free identity of `hart` from `lo` to `hi` (both included), a word of the bitmap at a time.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: hi <= num_ids <= 2047, so the words are inside the hart's FREE_WORDS; the shifts are below 64
+    fn first_free(&self, hart: u16, lo: u16, hi: u16) -> Option<u16> {
+        if lo > hi {
+            return None;
+        }
+        let base = usize::from(hart) * FREE_WORDS;
+        for w in usize::from(lo) / 64..=usize::from(hi) / 64 {
+            step();
+            let mut word = self.free_bits[base + w];
+            if w == usize::from(lo) / 64 {
+                word &= u64::MAX << (lo % 64);
+            }
+            if w == usize::from(hi) / 64 {
+                word &= u64::MAX >> (63 - hi % 64);
+            }
+            if word != 0 {
+                return Some((w * 64) as u16 + word.trailing_zeros() as u16);
+            }
+        }
+        None
     }
 
     /// `p`'s hart has work on it: called after the word of a transition to Opening or Retiring is stored (the hart takes the set, then reads the word).
@@ -384,27 +640,29 @@ impl MsiIds {
         {
             return None;
         }
-        // the identities 2 ..= num_ids, from the cursor round
-        let span = self.num_ids.checked_sub(1)?;
-        let start = *self.cursor.get(usize::from(hart))?;
-        for k in 0..span {
-            let id = 2u16.checked_add(start.checked_sub(2)?.checked_add(k)?.checked_rem(span)?)?;
-            let p = Place { hart, id };
-            if self.slot(p) == Some(Slot::Free) {
-                self.set(p, Slot::Opening { route, from });
-                self.mark(p);
-                Self::count(&mut self.free, hart, false);
-                Self::count(&mut self.routes, hart, true);
-                let next = if id >= self.num_ids {
-                    2
-                } else {
-                    id.checked_add(1)?
-                };
-                *self.cursor.get_mut(usize::from(hart))? = next;
-                return Some(id);
+        if let Route::Vector(n) = route {
+            if n as usize >= self.head.len() {
+                return None; // (no list for it: the route table has no such route)
             }
         }
-        None
+        // the identities 2 ..= num_ids, from the cursor round (next-fit): the bitmap's first Free identity at or after the cursor, else the first one before it
+        let start = *self.cursor.get(usize::from(hart))?;
+        let id = self
+            .first_free(hart, start, self.num_ids)
+            .or_else(|| self.first_free(hart, 2, start.saturating_sub(1)))?;
+        let p = Place { hart, id };
+        debug_assert_eq!(self.slot(p), Some(Slot::Free), "the bitmap says Free");
+        self.set(p, Slot::Opening { route, from });
+        self.mark(p);
+        Self::count(&mut self.free, hart, false);
+        Self::count(&mut self.routes, hart, true);
+        let next = if id >= self.num_ids {
+            2
+        } else {
+            id.checked_add(1)?
+        };
+        *self.cursor.get_mut(usize::from(hart))? = next;
+        Some(id)
     }
 
     /// The hart `alloc_any` would choose: among the harts `usable` accepts that have a Free identity, the one with the fewest routes
@@ -561,8 +819,28 @@ impl MsiIds {
         }
     }
 
-    /// Every identity `route` moved away from and not yet retired becomes one whose route ended (`moved` false).
+    /// Every identity `route` moved away from and not yet retired becomes one whose route ended (`moved` false). A vector's: its list; another route's: every identity.
     fn forget_moves(&mut self, route: Route) {
+        if let Route::Vector(n) = route {
+            if let Some(&first) = self.head.get(n as usize) {
+                let mut cur = first;
+                while cur != NONE {
+                    step();
+                    let p = self.place_at(cur);
+                    cur = self.link.get(cur as usize).copied().unwrap_or(NONE);
+                    if self.slot(p) == Some(Slot::Retiring { route, moved: true }) {
+                        self.set(
+                            p,
+                            Slot::Retiring {
+                                route,
+                                moved: false,
+                            },
+                        );
+                    }
+                }
+                return;
+            }
+        }
         for hart in 0..self.harts {
             for id in 2..=self.num_ids {
                 let p = Place { hart, id };
@@ -673,22 +951,73 @@ impl MsiIds {
         Ok(())
     }
 
-    /// Every identity of every hart that `route` has (Opening, Live, Moved or Retiring), with its state. Linear in the identities.
+    /// Every identity of every hart that `route` has (Opening, Live, Moved or Retiring), with its state, in ascending order of hart and identity. A vector route's
+    /// identities are its list (one to three: the walk is as long); another route's walk every identity of the table.
     pub fn places_of(&self, route: Route) -> impl Iterator<Item = (Place, Slot)> + '_ {
-        (0..self.harts).flat_map(move |hart| {
-            (2..=self.num_ids).filter_map(move |id| {
-                let p = Place { hart, id };
-                let s = self.slot(p)?;
-                let r = match s {
-                    Slot::Free => return None,
-                    Slot::Opening { route, .. }
-                    | Slot::Live { route, .. }
-                    | Slot::Moved { route, .. }
-                    | Slot::Retiring { route, .. } => route,
-                };
-                (r == route).then_some((p, s))
-            })
-        })
+        let list = match route {
+            Route::Vector(n) => self.head.get(n as usize).copied(),
+            _ => None,
+        };
+        PlacesOf {
+            ids: self,
+            list,
+            scan: 0,
+            route,
+        }
+    }
+
+    /// The indexes against a full scan (IOL5; the models call it after every operation): each vector route's list is exactly the identities that hold it, in ascending
+    /// order, and the bitmap of Free identities is exactly the Free ones. `Err` says what differs.
+    #[cfg(feature = "count-visits")]
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a host test's oracle, `count-visits`)
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: a host test's oracle (`count-visits`, never built into the kernel): a full scan, whose panic is the test failing
+    pub fn audit(&self) -> Result<(), alloc::string::String> {
+        use alloc::format;
+        let per = u32::from(self.num_ids) + 1;
+        let mut scanned: alloc::collections::BTreeMap<u32, Vec<u32>> =
+            alloc::collections::BTreeMap::new();
+        for i in 0..u32::from(self.harts) * per {
+            let p = self.place_at(i);
+            if p.id < 2 {
+                continue;
+            }
+            let s = self.slot(p);
+            if let Some(n) = vector_of_slot(s) {
+                if n as usize >= self.head.len() {
+                    return Err(format!(
+                        "{p:?} holds vector route {n}, past the table's {}",
+                        self.head.len()
+                    ));
+                }
+                scanned.entry(n).or_default().push(i);
+            }
+            let free = s == Some(Slot::Free);
+            let w = usize::from(p.hart) * FREE_WORDS + usize::from(p.id) / 64;
+            let bit = self
+                .free_bits
+                .get(w)
+                .is_some_and(|x| x >> (p.id % 64) & 1 == 1);
+            if free != bit {
+                return Err(format!("{p:?}: free {free}, bitmap {bit}"));
+            }
+        }
+        for n in 0..self.head.len() {
+            let mut listed = Vec::new();
+            let mut cur = self.head[n];
+            while cur != NONE {
+                listed.push(cur);
+                if listed.len() > 3 * usize::from(self.harts) + 8 {
+                    return Err(format!("route {n}: a list that does not end"));
+                }
+                cur = self.link[cur as usize];
+            }
+            let want = scanned.get(&(n as u32)).cloned().unwrap_or_default();
+            if listed != want {
+                return Err(format!("route {n}: list {listed:?}, scan {want:?}"));
+            }
+        }
+        Ok(())
     }
 
     /// Every identity of `hart` (2 to `num_ids`) whose hart has work to do: Opening (open it) or Retiring (close and retire it).

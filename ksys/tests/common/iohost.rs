@@ -713,7 +713,7 @@ impl<'m> Host<'m> {
                 );
                     }
                     KObj::IoDomain(d) => {
-                        self.store_io(|s, mem, _| kio::iodomain_closed(s, mem, d.domain));
+                        kio::iodomain_closed(self, d.domain);
                         self.w.jobs.release(d.job);
                     }
                     KObj::Interrupt(i) => {
@@ -753,7 +753,7 @@ impl<'m> Host<'m> {
     /// whose last holder went are freed.
     pub fn settle_domains(&mut self) {
         for d in std::mem::take(&mut self.w.io_dead) {
-            self.store_io(|s, mem, _| kio::iodomain_closed(s, mem, d.domain));
+            kio::iodomain_closed(self, d.domain);
             self.w.jobs.release(d.job);
         }
         for v in std::mem::take(&mut self.w.vec_dead) {

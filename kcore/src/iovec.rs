@@ -18,6 +18,11 @@
 //!   destruction's fence): the identities end only after the fence, are retired by their harts, and the route's charge is given back
 //!   when the last one is free (`retired`, `take_spent`).
 //!
+//! **Indexes** (IOL5; all under the route table's lock, sized at boot, nothing allocates afterwards): every walk the vectors' steps make is of the routes it is about, not
+//! of the table. A route is on the list of its domain's routes (`DomRoutes`: a domain's teardown walks its own routes, and the count of them is kept), and on the list of its
+//! state (the free routes a queue, the spent ones a stack, the revoking ones a doubly linked list); the counts of the states are kept. A route's identities are the list
+//! `MsiIds` keeps (`places_of`). Each link is a `u32` route number, `NONE` for no route.
+//!
 //! The kernel touches a vector's file only while its route is Live (granted, not revoked, its domain not destroyed), and only with
 //! atomic operations: the store frees the file after the fence that follows the route's end.
 
@@ -30,6 +35,8 @@ use crate::object::ObjId;
 use crate::sync::{fence, AtomicU64, Ordering};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(feature = "count-visits")]
+use core::sync::atomic::AtomicU64 as StdAtomicU64;
 use iommucore::msi::Mrif;
 use iommucore::{PhysMem64, Regs, TableFrames};
 
@@ -48,6 +55,26 @@ pub trait Harts {
     /// The physical address of file `f`'s page: a notice's target (8.2).
     fn file_page(&self, f: u16) -> u64;
 }
+
+/// The route entries the walks of [`Vectors`] have visited since the process began (feature `count-visits`, host tests): a domain's teardown visits its own routes and
+/// no others, whatever the table's size (IOL5).
+#[cfg(feature = "count-visits")]
+static STEPS: StdAtomicU64 = StdAtomicU64::new(0);
+
+/// See [`STEPS`].
+#[cfg(feature = "count-visits")]
+pub fn steps() -> u64 {
+    STEPS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline(always)]
+fn step() {
+    #[cfg(feature = "count-visits")]
+    STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// No link: the end of a list.
+const NONE: u32 = u32::MAX;
 
 /// The state of a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +111,37 @@ struct VecRoute {
     busy: bool,
     /// The first `object_wait` or `interrupt_ack` placed it (8.5).
     placed: bool,
-    /// The domain's destruction is over (`Vectors::domain_released`) and this route was one of its last: the name of the domain's object, to be told
-    /// TERMINATED when the last such route is given back (`Vectors::take_spent_term`, ODV1).
-    term: Option<[u64; 2]>,
+    /// The next and the previous route of the same domain (`DomRoutes`' list), and the next and previous in the list of the route's state (the free queue, the
+    /// spent stack, the revoking list): `NONE` at the ends and for a route on no list.
+    dnext: u32,
+    dprev: u32,
+    snext: u32,
+    sprev: u32,
 }
+
+/// The routes of one domain (IOL5): the head of their list and how many (every state but free and leaked), and, once the domain's destruction is over
+/// (`Vectors::domain_released`), the name of its object, to be told TERMINATED when the last route is given back (`Vectors::take_spent_term`, ODV1). The entries are
+/// a pool of as many as there are routes (a domain that has routes has one at least), found by the domain's id in a hash table of the same size (`buckets`: each a
+/// chain through `hnext`), both made at boot and never grown. A destroyed domain's routes may outlive its device slot's reuse (they wait for their harts to retire
+/// them): the id, generation and all, tells the two domains apart.
+#[derive(Clone, Copy)]
+struct DomRoutes {
+    /// The domain's id (the key); 0 for an entry of the free list.
+    dom: u64,
+    head: u32,
+    count: u32,
+    term: Option<[u64; 2]>,
+    /// The next entry of the bucket's chain, or of the free list.
+    hnext: u32,
+}
+
+const NO_DOM: DomRoutes = DomRoutes {
+    dom: 0,
+    head: NONE,
+    count: 0,
+    term: None,
+    hnext: NONE,
+};
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
 impl core::fmt::Debug for VecRoute {
@@ -118,7 +172,28 @@ fn debug_vecroute_1(s: &VecRoute, d: &mut core::fmt::DebugStruct<'_, '_>) {
     d.field("target", &s.target);
     d.field("busy", &s.busy);
     d.field("placed", &s.placed);
-    d.field("term", &s.term);
+    d.field("dnext", &s.dnext);
+    d.field("snext", &s.snext);
+}
+
+impl VecRoute {
+    /// A granting route: every field as `FREE`'s but the generation, set field by field (no second route's worth of stack for a literal).
+    fn reset(&mut self, state: RState, domain: u64, index: u16, job: JobId) {
+        self.state = state;
+        self.obj = None;
+        self.domain = domain;
+        self.index = index;
+        self.file = 0;
+        self.job = job;
+        self.named = None;
+        self.target = None;
+        self.busy = true;
+        self.placed = true;
+        self.dnext = NONE;
+        self.dprev = NONE;
+        self.snext = NONE;
+        self.sprev = NONE;
+    }
 }
 
 const FREE: VecRoute = VecRoute {
@@ -133,7 +208,10 @@ const FREE: VecRoute = VecRoute {
     target: None,
     busy: false,
     placed: true,
-    term: None,
+    dnext: NONE,
+    dprev: NONE,
+    snext: NONE,
+    sprev: NONE,
 };
 
 /// A step that cannot go on: try again later (`Busy`: another move is in flight; `NotReady`: an identity is not open yet).
@@ -711,7 +789,20 @@ pub enum Attached {
 /// The vector routes (`Route::Vector(n)` is slot `n`), sized at boot.
 pub struct Vectors {
     routes: Vec<VecRoute>,
-    cursor: usize,
+    /// The free routes, a queue (a freed route goes to the tail, so reuse stays delayed as next-fit made it): head and tail.
+    free_head: u32,
+    free_tail: u32,
+    /// The revoking routes, a doubly linked list through `snext` and `sprev`: head and tail.
+    rev_head: u32,
+    rev_tail: u32,
+    /// The spent routes, a stack through `snext`.
+    spent_head: u32,
+    /// The routes in each state (`state_ix`): the counts the gauges read.
+    in_state: [u64; STATES],
+    /// The routes of each domain that has any (`DomRoutes`): the pool of entries, the first of the free ones, and the hash table that finds an entry by its domain's id.
+    doms: Vec<DomRoutes>,
+    dom_free: u32,
+    buckets: Vec<u32>,
     /// Stray bits taken from files at acknowledgement (8.4; the store counts the ones it finds at revoke and release).
     /// Routes not free (granting, live, revoking, dead, spent or leaked).
     used: u64,
@@ -726,6 +817,21 @@ pub struct Vectors {
     /// `settling` until a spent route's charge is credited, kept in an atomic a caller reads with no lock (`owed_gauge`): the device-domain create looks at it on a
     /// refusal for quota or memory, and takes no lock of the interrupt table's for that (SCHED-SMP-SPEC (g)). Written under the table's lock, with the state it counts.
     owed: Arc<AtomicU64>,
+}
+
+/// The number of route states.
+const STATES: usize = 7;
+
+fn state_ix(s: RState) -> usize {
+    match s {
+        RState::Free => 0,
+        RState::Granting => 1,
+        RState::Live => 2,
+        RState::Revoking => 3,
+        RState::Dead => 4,
+        RState::Spent => 5,
+        RState::Leaked => 6,
+    }
 }
 
 /// The file protocol of a notice (8.5) on an armed vector: whether the object fires. Atomic operations only, no lock.
@@ -787,14 +893,48 @@ pub fn file_strays<M: PhysMem64>(mem: &M, file: u64) -> u64 {
 impl Vectors {
     /// `n` routes (the kernel: twice the identities of every file, so that routes whose charge is not given back yet never starve a
     /// grant). `None` without memory.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the route table is made once, at boot)
     pub fn new(n: usize) -> Option<Vectors> {
         let mut routes = Vec::new();
         routes.try_reserve_exact(n).ok()?;
         routes.resize(n, FREE);
+        // (the free queue: every route, in order)
+        for (k, r) in routes.iter_mut().enumerate() {
+            r.snext = u32::try_from(k.checked_add(1)?)
+                .ok()
+                .filter(|_| k.saturating_add(1) < n)
+                .unwrap_or(NONE);
+        }
+        let mut doms = Vec::new();
+        doms.try_reserve_exact(n).ok()?;
+        doms.resize(n, NO_DOM);
+        for (k, d) in doms.iter_mut().enumerate() {
+            d.hnext = u32::try_from(k.checked_add(1)?)
+                .ok()
+                .filter(|_| k.saturating_add(1) < n)
+                .unwrap_or(NONE);
+        }
+        let mut buckets = Vec::new();
+        let size = n.max(1).checked_next_power_of_two()?;
+        buckets.try_reserve_exact(size).ok()?;
+        buckets.resize(size, NONE);
+        let mut in_state = [0u64; STATES];
+        in_state[0] = n as u64;
         let words = Arc::new(RouteWords::new(n)?);
         Some(Vectors {
+            free_head: if n == 0 { NONE } else { 0 },
+            free_tail: u32::try_from(n.saturating_sub(1))
+                .ok()
+                .filter(|_| n > 0)
+                .unwrap_or(NONE),
+            rev_head: NONE,
+            rev_tail: NONE,
+            spent_head: NONE,
+            in_state,
+            doms,
+            dom_free: if n == 0 { NONE } else { 0 },
+            buckets,
             routes,
-            cursor: 0,
             used: 0,
             leaked: 0,
             words,
@@ -821,6 +961,368 @@ impl Vectors {
         (r.state != RState::Free).then_some(VectorRef { n, gen: r.gen })
     }
 
+    // ---- the indexes (IOL5) -----------------------------------------------------------------------------------------------
+
+    /// Route `k` is in state `to`: the one place a route's state changes (but a freed route, which `take_spent_term` makes), with the counts and the list of the
+    /// state (the revoking list, the spent stack), and the domain's list (a route that leaks leaves it).
+    fn set_state(&mut self, k: usize, to: RState) {
+        let Some(from) = self.routes.get(k).map(|r| r.state) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        if from == RState::Revoking {
+            self.rev_unlink(k);
+        }
+        if to == RState::Revoking {
+            self.rev_push(k);
+        }
+        if to == RState::Spent {
+            let head = self.spent_head;
+            if let Some(r) = self.routes.get_mut(k) {
+                r.snext = head;
+            }
+            self.spent_head = u32::try_from(k).unwrap_or(NONE);
+        }
+        if matches!(to, RState::Leaked) && !matches!(from, RState::Free | RState::Leaked) {
+            self.dom_unlink(k);
+        }
+        if let Some(c) = self.in_state.get_mut(state_ix(from)) {
+            *c = c.saturating_sub(1);
+        }
+        if let Some(c) = self.in_state.get_mut(state_ix(to)) {
+            *c = c.saturating_add(1);
+        }
+        if let Some(r) = self.routes.get_mut(k) {
+            r.state = to;
+        }
+    }
+
+    /// Route `k` goes at the tail of the revoking list.
+    fn rev_push(&mut self, k: usize) {
+        let kk = u32::try_from(k).unwrap_or(NONE);
+        let tail = self.rev_tail;
+        if let Some(r) = self.routes.get_mut(k) {
+            r.snext = NONE;
+            r.sprev = tail;
+        }
+        match self.routes.get_mut(tail as usize) {
+            Some(t) if tail != NONE => t.snext = kk,
+            _ => self.rev_head = kk,
+        }
+        self.rev_tail = kk;
+    }
+
+    /// Route `k` leaves the revoking list.
+    fn rev_unlink(&mut self, k: usize) {
+        let Some((prev, next)) = self.routes.get(k).map(|r| (r.sprev, r.snext)) else {
+            return;
+        };
+        match self.routes.get_mut(prev as usize) {
+            Some(p) if prev != NONE => p.snext = next,
+            _ => self.rev_head = next,
+        }
+        match self.routes.get_mut(next as usize) {
+            Some(n) if next != NONE => n.sprev = prev,
+            _ => self.rev_tail = prev,
+        }
+        if let Some(r) = self.routes.get_mut(k) {
+            r.snext = NONE;
+            r.sprev = NONE;
+        }
+    }
+
+    /// Route `k` goes at the tail of the free queue.
+    fn free_push(&mut self, k: usize) {
+        let kk = u32::try_from(k).unwrap_or(NONE);
+        if let Some(r) = self.routes.get_mut(k) {
+            r.snext = NONE;
+        }
+        let tail = self.free_tail;
+        match self.routes.get_mut(tail as usize) {
+            Some(t) if tail != NONE => t.snext = kk,
+            _ => self.free_head = kk,
+        }
+        self.free_tail = kk;
+    }
+
+    /// The bucket of domain `raw`'s id.
+    fn dom_bucket(&self, raw: u64) -> usize {
+        let h = raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        usize::try_from(h).unwrap_or(0) & self.buckets.len().saturating_sub(1)
+    }
+
+    /// The entry of domain `raw` in the pool, if it has one.
+    fn dom_ix(&self, raw: u64) -> Option<usize> {
+        let mut cur = *self.buckets.get(self.dom_bucket(raw))?;
+        while cur != NONE {
+            let e = self.doms.get(cur as usize)?;
+            step();
+            if e.dom == raw {
+                return Some(cur as usize);
+            }
+            cur = e.hnext;
+        }
+        None
+    }
+
+    /// The entry of domain `raw`, if the domain has routes.
+    fn dom_entry(&self, raw: u64) -> Option<(usize, DomRoutes)> {
+        let ix = self.dom_ix(raw)?;
+        let e = *self.doms.get(ix)?;
+        (e.count > 0).then_some((ix, e))
+    }
+
+    /// The entry of domain `raw` for a new route: its own, or a free one taken for it (none left is not possible while a route is free: an entry is a domain with a
+    /// route, and there are as many entries as routes).
+    fn dom_claim(&mut self, raw: u64) -> Option<usize> {
+        if let Some(ix) = self.dom_ix(raw) {
+            return Some(ix);
+        }
+        let ix = usize::try_from(self.dom_free)
+            .ok()
+            .filter(|_| self.dom_free != NONE)?;
+        let b = self.dom_bucket(raw);
+        let chain = *self.buckets.get(b)?;
+        let e = self.doms.get_mut(ix)?;
+        self.dom_free = e.hnext;
+        *e = DomRoutes {
+            dom: raw,
+            hnext: chain,
+            ..NO_DOM
+        };
+        *self.buckets.get_mut(b)? = u32::try_from(ix).ok()?;
+        Some(ix)
+    }
+
+    /// Entry `ix` goes back to the free list if it has no route (a claim whose grant did not go on).
+    fn dom_drop_if_empty(&mut self, ix: usize) {
+        let Some(e) = self
+            .doms
+            .get(ix)
+            .copied()
+            .filter(|e| e.count == 0 && e.dom != 0)
+        else {
+            return;
+        };
+        let b = self.dom_bucket(e.dom);
+        let me = u32::try_from(ix).unwrap_or(NONE);
+        let mut cur = self.buckets.get(b).copied().unwrap_or(NONE);
+        let mut prev = NONE;
+        while cur != NONE && cur != me {
+            prev = cur;
+            cur = self.doms.get(cur as usize).map_or(NONE, |x| x.hnext);
+        }
+        if cur != me {
+            return;
+        }
+        if prev == NONE {
+            if let Some(slot) = self.buckets.get_mut(b) {
+                *slot = e.hnext;
+            }
+        } else if let Some(p) = self.doms.get_mut(prev as usize) {
+            p.hnext = e.hnext;
+        }
+        if let Some(x) = self.doms.get_mut(ix) {
+            *x = DomRoutes {
+                hnext: self.dom_free,
+                ..NO_DOM
+            };
+        }
+        self.dom_free = me;
+    }
+
+    /// Route `k` joins the list of entry `ix` (at its head).
+    fn dom_link(&mut self, ix: usize, k: usize) {
+        let kk = u32::try_from(k).unwrap_or(NONE);
+        let Some(e) = self.doms.get_mut(ix) else {
+            return;
+        };
+        let old = e.head;
+        e.head = kk;
+        e.count = e.count.saturating_add(1);
+        if let Some(r) = self.routes.get_mut(k) {
+            r.dprev = NONE;
+            r.dnext = old;
+        }
+        if let Some(o) = self.routes.get_mut(old as usize).filter(|_| old != NONE) {
+            o.dprev = kk;
+        }
+    }
+
+    /// Route `k` leaves its domain's list (it was freed or leaked). The entry's name for the domain's object goes with its last route.
+    fn dom_unlink(&mut self, k: usize) {
+        let Some((raw, prev, next)) = self.routes.get(k).map(|r| (r.domain, r.dprev, r.dnext))
+        else {
+            return;
+        };
+        let Some(ix) = self.dom_ix(raw) else { return };
+        match self.routes.get_mut(prev as usize) {
+            Some(p) if prev != NONE => p.dnext = next,
+            _ => {
+                if let Some(e) = self.doms.get_mut(ix) {
+                    e.head = next;
+                }
+            }
+        }
+        if let Some(n) = self.routes.get_mut(next as usize).filter(|_| next != NONE) {
+            n.dprev = prev;
+        }
+        if let Some(r) = self.routes.get_mut(k) {
+            r.dnext = NONE;
+            r.dprev = NONE;
+        }
+        if let Some(e) = self.doms.get_mut(ix) {
+            e.count = e.count.saturating_sub(1);
+        }
+        // (the entry goes with its last route, and its name for the domain's object with it)
+        self.dom_drop_if_empty(ix);
+    }
+
+    /// The indexes against a full scan (IOL5; the models call it after every operation): the counts of the states, the free queue, the spent stack, the revoking list and
+    /// every domain's list are exactly what the table's routes say. `Err` says what differs.
+    #[cfg(feature = "count-visits")]
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a host test's oracle, `count-visits`)
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: a host test's oracle (`count-visits`, never built into the kernel): a full scan, whose panic is the test failing
+    pub fn audit(&self) -> Result<(), alloc::string::String> {
+        use alloc::collections::BTreeSet;
+        use alloc::format;
+        let mut counts = [0u64; STATES];
+        let (mut free, mut spent, mut revoking) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut listed_routes = 0u64;
+        for (k, r) in self.routes.iter().enumerate() {
+            counts[state_ix(r.state)] += 1;
+            match r.state {
+                RState::Free => {
+                    free.insert(k as u32);
+                }
+                RState::Spent => {
+                    spent.insert(k as u32);
+                }
+                RState::Revoking => {
+                    revoking.insert(k as u32);
+                }
+                _ => {}
+            }
+            if !matches!(r.state, RState::Free | RState::Leaked) {
+                listed_routes += 1;
+            }
+        }
+        if counts != self.in_state {
+            return Err(format!("state counts {:?}, scan {counts:?}", self.in_state));
+        }
+        // the free queue, in order
+        let mut seen = BTreeSet::new();
+        let (mut cur, mut last) = (self.free_head, NONE);
+        while cur != NONE {
+            if !seen.insert(cur) || self.routes[cur as usize].state != RState::Free {
+                return Err(format!("free queue: route {cur} twice or not free"));
+            }
+            last = cur;
+            cur = self.routes[cur as usize].snext;
+        }
+        if seen != free || last != self.free_tail {
+            return Err(format!(
+                "free queue {} routes, scan {}; tail {last} / {}",
+                seen.len(),
+                free.len(),
+                self.free_tail
+            ));
+        }
+        // the spent stack
+        let mut seen = BTreeSet::new();
+        let mut cur = self.spent_head;
+        while cur != NONE {
+            if !seen.insert(cur) || self.routes[cur as usize].state != RState::Spent {
+                return Err(format!("spent stack: route {cur} twice or not spent"));
+            }
+            cur = self.routes[cur as usize].snext;
+        }
+        if seen != spent {
+            return Err(format!(
+                "spent stack {} routes, scan {}",
+                seen.len(),
+                spent.len()
+            ));
+        }
+        // the revoking list, both ways
+        let mut seen = BTreeSet::new();
+        let (mut cur, mut prev) = (self.rev_head, NONE);
+        while cur != NONE {
+            let r = &self.routes[cur as usize];
+            if !seen.insert(cur) || r.state != RState::Revoking || r.sprev != prev {
+                return Err(format!(
+                    "revoking list: route {cur} twice, not revoking or badly linked back"
+                ));
+            }
+            prev = cur;
+            cur = r.snext;
+        }
+        if seen != revoking || prev != self.rev_tail {
+            return Err(format!(
+                "revoking list {} routes, scan {}",
+                seen.len(),
+                revoking.len()
+            ));
+        }
+        // every domain's list: its routes, and every route that is not free or leaked on exactly one
+        let mut on_lists = 0u64;
+        let mut entries = 0usize;
+        for (ix, e) in self.doms.iter().enumerate() {
+            if e.dom == 0 {
+                continue;
+            }
+            entries += 1;
+            if self.dom_ix(e.dom) != Some(ix) {
+                return Err(format!("domain entry {ix}: not found by its domain's id"));
+            }
+            let (mut cur, mut prev, mut n) = (e.head, NONE, 0u32);
+            while cur != NONE {
+                let r = &self.routes[cur as usize];
+                if r.dprev != prev
+                    || matches!(r.state, RState::Free | RState::Leaked)
+                    || r.domain != e.dom
+                {
+                    return Err(format!("domain list {ix}: route {cur} badly linked, free or leaked, or another domain's"));
+                }
+                prev = cur;
+                cur = r.dnext;
+                n += 1;
+                if n as usize > self.routes.len() {
+                    return Err(format!("domain list {ix}: a list that does not end"));
+                }
+            }
+            if n != e.count {
+                return Err(format!("domain list {ix}: {n} routes, count {}", e.count));
+            }
+            if e.count == 0 {
+                return Err(format!("domain list {ix}: an entry with no routes"));
+            }
+            on_lists += u64::from(n);
+        }
+        let mut free = 0usize;
+        let mut cur = self.dom_free;
+        while cur != NONE && free <= self.doms.len() {
+            free += 1;
+            cur = self.doms[cur as usize].hnext;
+        }
+        if entries + free != self.doms.len() {
+            return Err(format!(
+                "{entries} domain entries and {free} free ones, of {}",
+                self.doms.len()
+            ));
+        }
+        if on_lists != listed_routes {
+            return Err(format!(
+                "domain lists hold {on_lists} routes, scan {listed_routes}"
+            ));
+        }
+        Ok(())
+    }
+
     /// The state of route `v` (`None`: free, or a stale generation).
     pub fn state(&self, v: VectorRef) -> Option<RState> {
         self.at(v).map(|r| r.state)
@@ -844,10 +1346,15 @@ impl Vectors {
 
     /// Routes whose give-back is under way: revoking (the fence), dead (the harts' retires) or spent (the charge): what the device worker has yet to finish.
     pub fn settling(&self) -> u64 {
-        self.routes
+        self.count_in(&[RState::Revoking, RState::Dead, RState::Spent])
+    }
+
+    /// The routes in the given states (the counts kept with the states).
+    fn count_in(&self, states: &[RState]) -> u64 {
+        states
             .iter()
-            .filter(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent))
-            .count() as u64
+            .map(|&s| self.in_state.get(state_ix(s)).copied().unwrap_or(0))
+            .sum()
     }
 
     /// The count of routes whose give-back is owed (see the field), to be read with no lock.
@@ -862,21 +1369,13 @@ impl Vectors {
 
     /// Routes in use, live vectors, leaked ones, stray bits counted at acknowledgement, vectors not yet placed, routes spent.
     pub fn counts(&self) -> VecCounts {
-        let live = self
-            .routes
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.state,
-                    RState::Granting | RState::Live | RState::Revoking | RState::Dead
-                )
-            })
-            .count() as u64;
-        let dead = self
-            .routes
-            .iter()
-            .filter(|r| r.state == RState::Dead)
-            .count() as u64;
+        let live = self.count_in(&[
+            RState::Granting,
+            RState::Live,
+            RState::Revoking,
+            RState::Dead,
+        ]);
+        let dead = self.count_in(&[RState::Dead]);
         VecCounts {
             used: self.used,
             live,
@@ -920,34 +1419,41 @@ impl Vectors {
         index: u16,
         job: JobId,
     ) -> Result<VectorRef, IoError> {
-        let len = self.routes.len();
-        let n = (0..len)
-            .filter_map(|k| self.cursor.wrapping_add(k).checked_rem(len))
-            .find(|&k| self.routes.get(k).is_some_and(|r| r.state == RState::Free))
-            .ok_or(IoError::NoMemory)?;
-        let nn = u32::try_from(n).map_err(|_| IoError::NoMemory)?;
-        let p = ids
-            .alloc_any(Route::Vector(nn), |f| h.usable(f))
-            .ok_or(IoError::NoMemory)?;
+        // (the first of the free queue: freed routes join its tail, so a route is not reused at once)
+        let n = usize::try_from(self.free_head).map_err(|_| IoError::NoMemory)?;
+        if self.free_head == NONE || self.routes.get(n).is_none_or(|r| r.state != RState::Free) {
+            return Err(IoError::NoMemory);
+        }
+        step();
+        let nn = self.free_head;
+        let di = self.dom_claim(domain.raw()).ok_or(IoError::NoMemory)?;
+        let Some(p) = ids.alloc_any(Route::Vector(nn), |f| h.usable(f)) else {
+            self.dom_drop_if_empty(di);
+            return Err(IoError::NoMemory);
+        };
         if Some(p.hart) == h.here() {
             h.open_here(p.id);
             let _ = ids.opened(p);
         } else {
             h.ask(p.hart);
         }
-        self.cursor = n.wrapping_add(1);
+        // (the route leaves the queue)
+        let next = self.routes.get(n).map_or(NONE, |r| r.snext);
+        self.free_head = next;
+        if next == NONE {
+            self.free_tail = NONE;
+        }
         let r = self.routes.get_mut(n).ok_or(IoError::NoMemory)?;
-        *r = VecRoute {
-            gen: r.gen,
-            state: RState::Granting,
-            domain: domain.raw(),
-            index,
-            job,
-            busy: true,
-            placed: true,
-            ..FREE
-        };
-        let v = VectorRef { n: nn, gen: r.gen };
+        let gen = r.gen;
+        r.reset(RState::Granting, domain.raw(), index, job);
+        let v = VectorRef { n: nn, gen };
+        if let Some(c) = self.in_state.get_mut(state_ix(RState::Free)) {
+            *c = c.saturating_sub(1);
+        }
+        if let Some(c) = self.in_state.get_mut(state_ix(RState::Granting)) {
+            *c = c.saturating_add(1);
+        }
+        self.dom_link(di, n);
         self.used = self.used.saturating_add(1);
         self.words.set_aim(v, Some(Some(p)), true);
         Ok(v)
@@ -1050,8 +1556,8 @@ impl Vectors {
             return Ok(false);
         }
         r.named = r.target.take();
-        r.state = RState::Live;
         let named = r.named;
+        self.set_state(usize::try_from(v.n).unwrap_or(usize::MAX), RState::Live);
         if current(ids, v.n).is_some_and(|(p, ready)| !ready || Some(p) != named) {
             self.resettle = true;
         }
@@ -1096,8 +1602,8 @@ impl Vectors {
         }
         let was_revoking = r.state == RState::Revoking;
         let file = r.file;
-        r.state = RState::Leaked;
         r.busy = false;
+        self.set_state(usize::try_from(v.n).unwrap_or(usize::MAX), RState::Leaked);
         self.words.clear_aim(v);
         if was_revoking {
             // (a leaked route is not given back: nothing is owed for it any more)
@@ -1352,28 +1858,32 @@ impl Vectors {
             return None;
         }
         let t = store.vector_revoke(mem, d, index)?;
-        if let Some(r) = self.at_mut(v) {
-            r.state = RState::Revoking;
+        if self.at(v).is_some() {
+            self.set_state(usize::try_from(v.n).unwrap_or(usize::MAX), RState::Revoking);
             self.owed.fetch_add(1, Ordering::SeqCst);
         }
         self.publish(usize::try_from(v.n).unwrap_or(usize::MAX));
         Some(t)
     }
 
-    /// A revoke whose fence nobody has completed yet (the kernel's drain completes them: `revoke_end`).
-    /// The search starts at route `from` (a drain that cannot complete one yet goes on to the next).
-    pub fn next_revoking(&self, from: u32) -> Option<VectorRef> {
-        let from = usize::try_from(from).ok()?;
-        self.routes
-            .iter()
-            .enumerate()
-            .skip(from)
-            .find_map(|(k, r)| {
-                (r.state == RState::Revoking).then_some(VectorRef {
-                    n: u32::try_from(k).ok()?,
-                    gen: r.gen,
-                })
-            })
+    /// The first revoke whose fence nobody has completed yet (the kernel's drain completes them: `revoke_end`): the head of the revoking list.
+    pub fn next_revoking(&self) -> Option<VectorRef> {
+        let r = self.routes.get(usize::try_from(self.rev_head).ok()?)?;
+        Some(VectorRef {
+            n: self.rev_head,
+            gen: r.gen,
+        })
+    }
+
+    /// The revoke after route `v` on the revoking list (the drain that cannot complete `v` yet goes on to the next): `None` at the end, or when `v` is not revoking any more
+    /// (the drain's position is lost: it starts again at [`Vectors::next_revoking`]).
+    pub fn revoking_after(&self, v: VectorRef) -> Option<VectorRef> {
+        let r = self.at(v).filter(|r| r.state == RState::Revoking)?;
+        let next = self.routes.get(usize::try_from(r.snext).ok()?)?;
+        Some(VectorRef {
+            n: r.snext,
+            gen: next.gen,
+        })
     }
 
     /// 8.5 revoke, the end, once the fence has completed (under `OBJ` then `IOMMU`): the file freed by the store (its stray bits
@@ -1428,8 +1938,10 @@ impl Vectors {
         let counted = self
             .at(v)
             .is_some_and(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent));
+        if self.at(v).is_some() {
+            self.set_state(usize::try_from(v.n).unwrap_or(usize::MAX), RState::Dead);
+        }
         if let Some(r) = self.at_mut(v) {
-            r.state = RState::Dead;
             r.busy = false;
             r.named = None;
             r.target = None;
@@ -1448,9 +1960,7 @@ impl Vectors {
         if self.at(v).is_some_and(|r| r.state == RState::Dead)
             && ids.places_of(Route::Vector(v.n)).next().is_none()
         {
-            if let Some(r) = self.at_mut(v) {
-                r.state = RState::Spent;
-            }
+            self.set_state(usize::try_from(v.n).unwrap_or(usize::MAX), RState::Spent);
             self.spent = self.spent.saturating_add(1);
         }
     }
@@ -1483,75 +1993,85 @@ impl Vectors {
         if self.spent == 0 {
             return None;
         }
-        let k = self.routes.iter().position(|r| r.state == RState::Spent)?;
+        // (the top of the spent stack)
+        step();
+        let k = usize::try_from(self.spent_head).ok()?;
+        let r = self.routes.get(k)?;
+        let (job, domain, next) = (r.job, r.domain, r.snext);
+        self.spent_head = next;
+        // (the domain's list: its last route is the one that says the domain's object is TERMINATED, if the destruction is over)
+        let term = self
+            .dom_ix(domain)
+            .and_then(|ix| self.doms.get(ix))
+            .and_then(|e| e.term);
+        self.dom_unlink(k);
+        let last = term.filter(|_| {
+            self.dom_ix(domain)
+                .and_then(|ix| self.doms.get(ix))
+                .is_none_or(|e| e.count == 0)
+        });
         let r = self.routes.get_mut(k)?;
-        let (job, domain, term) = (r.job, r.domain, r.term);
         *r = VecRoute {
             gen: r.gen.wrapping_add(1),
             ..FREE
         };
+        if let Some(c) = self.in_state.get_mut(state_ix(RState::Spent)) {
+            *c = c.saturating_sub(1);
+        }
+        if let Some(c) = self.in_state.get_mut(state_ix(RState::Free)) {
+            *c = c.saturating_add(1);
+        }
+        self.free_push(k);
         self.publish(k);
         self.spent = self.spent.saturating_sub(1);
         self.used = self.used.saturating_sub(1);
-        let last = term.filter(|_| self.routes_of(domain) == 0);
         Some((job, last))
-    }
-
-    /// The routes of the domain whose raw id is `domain` that still wait for their identities or their charge (every state but free and leaked).
-    fn routes_of(&self, domain: u64) -> usize {
-        self.routes
-            .iter()
-            .filter(|r| r.domain == domain && !matches!(r.state, RState::Free | RState::Leaked))
-            .count()
     }
 
     /// Domain `d`'s destruction is over on the store's side (its records released and its tables freed, or its fence abandoned: `finish_destroy`), and `tag`
     /// names its object. When none of its routes is left (no vector was ever granted, or every one has been given back), the answer is the tag: the caller
-    /// raises TERMINATED now. Otherwise each route that is left remembers the tag, and the one that is given back last
+    /// raises TERMINATED now. Otherwise the domain's entry remembers the tag, and the route that is given back last
     /// ([`Vectors::take_spent_term`]) says it. Exactly one of the two says it, whichever finishes last.
     pub fn domain_released(&mut self, d: DomainId, tag: [u64; 2]) -> Option<[u64; 2]> {
-        let mut any = false;
-        for r in self.routes.iter_mut() {
-            if r.domain == d.raw() && !matches!(r.state, RState::Free | RState::Leaked) {
-                r.term = Some(tag);
-                any = true;
-            }
+        let Some((ix, _)) = self.dom_entry(d.raw()) else {
+            return Some(tag);
+        };
+        if let Some(e) = self.doms.get_mut(ix) {
+            e.term = Some(tag);
         }
-        (!any).then_some(tag)
+        None
     }
 
     /// Domain `d`'s destruction fence has completed (6.3, 10.6 step 4; before the store releases its files): every route of the
-    /// domain ends and its identities are retired. Linear in the routes.
+    /// domain ends and its identities are retired. A walk of the domain's own routes.
     pub fn domain_gone(&mut self, ids: &mut MsiIds, h: &mut dyn Harts, d: DomainId) {
-        for k in 0..self.routes.len() {
-            let Some(r) = self.routes.get(k) else {
-                continue;
-            };
-            if r.domain != d.raw()
-                || !matches!(r.state, RState::Granting | RState::Live | RState::Revoking)
-            {
-                continue;
+        let Some((_, e)) = self.dom_entry(d.raw()) else {
+            return;
+        };
+        let mut cur = e.head;
+        while let Some(r) = self.routes.get(cur as usize).filter(|_| cur != NONE) {
+            step();
+            let (next, gen, state) = (r.dnext, r.gen, r.state);
+            if matches!(state, RState::Granting | RState::Live | RState::Revoking) {
+                self.end(ids, h, VectorRef { n: cur, gen });
             }
-            let Ok(n) = u32::try_from(k) else { continue };
-            let v = VectorRef { n, gen: r.gen };
-            self.end(ids, h, v);
+            cur = next;
         }
     }
 
-    /// Domain `d`'s destruction fence will not complete (6.4): every route of the domain that has not ended is leaked (IO8).
+    /// Domain `d`'s destruction fence will not complete (6.4): every route of the domain that has not ended is leaked (IO8). A walk of the domain's own routes.
     pub fn domain_leaked<M: PhysMem64>(&mut self, mem: &M, d: DomainId) {
-        for k in 0..self.routes.len() {
-            let Some(r) = self.routes.get(k) else {
-                continue;
-            };
-            if r.domain != d.raw()
-                || !matches!(r.state, RState::Granting | RState::Live | RState::Revoking)
-            {
-                continue;
+        let Some((_, e)) = self.dom_entry(d.raw()) else {
+            return;
+        };
+        let mut cur = e.head;
+        while let Some(r) = self.routes.get(cur as usize).filter(|_| cur != NONE) {
+            step();
+            let (next, gen, state) = (r.dnext, r.gen, r.state);
+            if matches!(state, RState::Granting | RState::Live | RState::Revoking) {
+                self.leak(mem, VectorRef { n: cur, gen });
             }
-            let Ok(n) = u32::try_from(k) else { continue };
-            let v = VectorRef { n, gen: r.gen };
-            self.leak(mem, v);
+            cur = next;
         }
     }
 }

@@ -131,6 +131,8 @@ impl PhysMem64 for IoMem {
 pub struct FrameCounts {
     pub tables: u64,
     pub roots: u64,
+    /// MSI page tables (`MSI_FRAMES` frames each).
+    pub msis: u64,
 }
 
 /// The store's frames: from the frame database, zeroed when given, poisoned when taken back (a walk through a freed table faults).
@@ -199,6 +201,33 @@ impl IoFrames for DbFrames<'_> {
             assert_eq!(self.db.dec((pa >> 12) + f), Ok(true));
         }
         self.counts.roots -= 1;
+    }
+    fn alloc_msi(&mut self) -> Option<u64> {
+        match &mut self.fail {
+            Some(0) => return None,
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        let pfn = self.db.alloc_contiguous(MSI_FRAMES as usize)?;
+        assert_eq!(pfn % MSI_FRAMES, 0, "an order-3 block is aligned to 32 KiB");
+        for f in 0..MSI_FRAMES {
+            self.mem.taken((pfn + f) << 12);
+        }
+        for i in 0..MSI_FRAMES * 512 {
+            self.mem.write((pfn << 12) + i * 8, 0);
+        }
+        self.counts.msis += 1;
+        Some(pfn << 12)
+    }
+    fn free_msi(&mut self, pa: u64) {
+        for f in 0..MSI_FRAMES {
+            for i in 0..512 {
+                self.mem.write(pa + f * 4096 + i * 8, POISON);
+            }
+            self.mem.freed(pa + f * 4096);
+            assert_eq!(self.db.dec((pa >> 12) + f), Ok(true));
+        }
+        self.counts.msis -= 1;
     }
 }
 

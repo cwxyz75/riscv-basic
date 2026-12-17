@@ -250,6 +250,24 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
             }
         }
     }
+    fn alloc_msi(&mut self) -> Option<u64> {
+        let pa = self
+            .db
+            .alloc_contiguous(iod::MSI_FRAMES as usize)?
+            .checked_mul(4096)?;
+        self.zero(pa, iod::MSI_FRAMES);
+        io_frames_add(iod::MSI_FRAMES);
+        Some(pa)
+    }
+    fn free_msi(&mut self, pa: u64) {
+        for i in 0..iod::MSI_FRAMES {
+            let freed = self.db.dec((pa / 4096).saturating_add(i));
+            debug_assert!(freed.is_ok(), "an MSI table the store allocated");
+            if freed.is_ok() {
+                io_frames_sub(1);
+            }
+        }
+    }
 }
 
 /// The IOMMU's own frames (T255, OD216): the device directory's pages and the domains' interrupt files are charged to the kernel's own account
@@ -257,7 +275,7 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
 /// under which no job is charged (`IOMMU`, `FRAME`), so the calls that may take them count the single frames the store took and gave back through this
 /// wrapper and settle the charge inside the ledger's gate: a create prepays the directory pages a write can link ([`DIR_PREPAY`]) and keeps what it took; a
 /// grant takes a file frame only when the commit has room for one (`budget`, else the store's own NO_MEMORY); a revoke credits what it freed.
-/// Roots (`alloc_root`) are a domain's, paid by its job, and not counted.
+/// Roots (`alloc_root`) and MSI tables (`alloc_msi`) are a domain's, paid by its job, and not counted.
 struct Counted<'f, 'a, P: PhysMem64> {
     inner: &'f mut DbFrames<'a, P>,
     /// single frames taken less single frames given back
@@ -298,6 +316,12 @@ impl<P: PhysMem64> IoFrames for Counted<'_, '_, P> {
     }
     fn free_root(&mut self, pa: u64) {
         self.inner.free_root(pa)
+    }
+    fn alloc_msi(&mut self) -> Option<u64> {
+        self.inner.alloc_msi()
+    }
+    fn free_msi(&mut self, pa: u64) {
+        self.inner.free_msi(pa)
     }
 }
 
@@ -645,9 +669,48 @@ fn raise_terminated<E: IoEnv>(e: &mut E, tag: [u64; 2]) {
     }
 }
 
+/// 6.3 step 1 in holds (IOL5; IOMMU-SPEC 10.6 orders the steps, the enable bits cleared before the fence, and does not ask for one hold): the first hold makes the
+/// domain `Detaching` (maps, grants and moves are refused from here on); then the enable bits of its granted vectors are cleared 64 vectors a hold, a preemption point
+/// between two (no lock is held there: `relax`); the last hold writes the device's context to the quarantine state and queues the invalidations and the fence. With
+/// `claim` the caller finishes the destruction itself. `None`: the domain is already being destroyed or gone. Allocates nothing.
+fn destroy_in_holds<E: IoEnv>(e: &mut E, d: DomainId, claim: bool) -> Option<Destroying> {
+    /// What one hold did.
+    enum Hold {
+        Refused,
+        More,
+        Done(Option<Destroying>),
+    }
+    let (mut began, mut cursor) = (false, 0u32);
+    loop {
+        // (one site: the first hold begins, the next ones clear the enable bits, the last, which finds none left, writes the quarantine)
+        let hold = e.iommu(|s, mem, _| {
+            if !began {
+                return if s.destroy_begin(d, claim) {
+                    Hold::More
+                } else {
+                    Hold::Refused
+                };
+            }
+            if s.disable_step(mem, d, &mut cursor) {
+                Hold::More
+            } else {
+                Hold::Done(s.destroy_quarantine(mem, d))
+            }
+        });
+        match hold {
+            Hold::Refused => return None,
+            Hold::Done(x) => return x,
+            Hold::More => {
+                began = true;
+                e.relax();
+            }
+        }
+    }
+}
+
 /// Destroy a domain now and wait for it (a create that cannot finish).
 fn destroy_now<E: IoEnv>(e: &mut E, d: DomainId) {
-    if let Some(x) = e.iommu(|s, mem, _| s.destroy(mem, d, true)) {
+    if let Some(x) = destroy_in_holds(e, d, true) {
         finish_destroy(e, x);
     }
 }
@@ -666,15 +729,11 @@ fn drain_destructions<E: IoEnv>(e: &mut E, max: usize) -> usize {
     n
 }
 
-/// The last handle of a device domain went (`needs_cleanup`, under `OBJ`; may run inside another call's critical section): 6.3 step 1 (one hold of the domain's
-/// `IODOM`, `IOMMU` inside it once), which allocates nothing and does not wait. The caller drops the object's use of its job and queues the device worker's item,
-/// which completes it (ODV1: nothing waits for it on any call's tail).
-pub fn iodomain_closed<D: DomDir, P: PhysMem64, R: Regs>(
-    s: &mut Io<'_, D, R>,
-    mem: &P,
-    domain: u64,
-) {
-    let _ = s.destroy(mem, DomainId::from_raw(domain), false);
+/// The last handle of a device domain went (the object's destruction, with no lock held): 6.3 step 1 in holds of the domain's `IODOM` (`IOMMU` inside the last, once),
+/// which allocate nothing and wait for nothing, with a preemption point between two (IOL5). The caller drops the object's use of its job and queues the device worker's
+/// item, which completes the destruction (ODV1: nothing waits for it on any call's tail).
+pub fn iodomain_closed<E: IoEnv>(e: &mut E, domain: u64) {
+    let _ = destroy_in_holds(e, DomainId::from_raw(domain), false);
 }
 
 /// [`IoEnv::create`]'s one implementation (the kernel's environment, its `interrupt_create` and `resource_dtb`, and the host's run it): the room made **before any
@@ -894,9 +953,8 @@ fn create_store<E: IoEnv>(
     });
     let net = net.saturating_add(net0);
     *made_one = made.is_ok();
-    // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
-    let msi = i64::from(made.is_ok());
-    e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net.saturating_sub(msi)));
+    // (a made domain's MSI table is a block of its own, which its job pays for (`alloc_msi` is not counted here): what the store kept is directory pages)
+    e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net));
     match made {
         Ok(x) => Ok(x),
         Err(x) => {
@@ -1304,14 +1362,12 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     };
     if let Some(d) = d {
         let dom = DomainId::from_raw(d.domain);
-        let started = e.iommu(|s, mem, _| {
-            // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
-            // TERMINATED on this object when the destruction is over)
-            s.set_tag(dom, d.obj.to_words());
-            // (this call finishes the destruction itself, claimed in the same hold: the device worker's drain leaves it alone, so the mappings are released when the
-            // call returns)
-            s.destroy(mem, dom, true)
-        });
+        // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
+        // TERMINATED on this object when the destruction is over)
+        e.iommu(|s, _, _| s.set_tag(dom, d.obj.to_words()));
+        // (this call finishes the destruction itself, claimed in the first hold: the device worker's drain leaves it alone, so the mappings are released when the
+        // call returns)
+        let started = destroy_in_holds(e, dom, true);
         if let Some(x) = started {
             finish_destroy(e, x);
         }
@@ -1907,12 +1963,21 @@ pub fn device_unit_capped<E: IoEnv>(e: &mut E, caps: (usize, usize, usize, usize
 /// TERMINATED rises on it). Returns how many things it did. Polls nothing.
 fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
     let mut did = 0usize;
-    let mut from = 0u32;
-    while did < max {
-        let Some(Some(v)) = e.irq(|c, _| c.vecs.next_revoking(from)) else {
+    // (the revoking list: the next route after the one this step looks at, taken before it, since the step may take its route off the list; a route that left the list
+    // meanwhile loses the place, and the look starts again at the head. Bounded by `max` routes looked at and by the same count of restarts)
+    let mut next: Option<Option<VectorRef>> = None;
+    let mut looks = 0usize;
+    while did < max && looks < max.saturating_mul(2) {
+        looks = looks.saturating_add(1);
+        let Some(Some(v)) = e.irq(|c, _| match next {
+            None => c.vecs.next_revoking(),
+            Some(None) => None,
+            Some(Some(n)) if c.vecs.state(n) == Some(RState::Revoking) => Some(n),
+            Some(Some(_)) => c.vecs.next_revoking(),
+        }) else {
             break;
         };
-        from = v.n.saturating_add(1);
+        next = Some(e.irq(|c, _| c.vecs.revoking_after(v)).flatten());
         let Some(Some((d, k))) = e.irq(|c, _| c.vecs.vector_of(v)) else {
             continue;
         };

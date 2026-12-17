@@ -370,7 +370,7 @@ fn setup_with(attach_now: bool) -> Setup {
     let base_free = w.mm.db.free_count();
     let d = ready(&mut w, DID, JobId::ROOT);
     let dom_free = w.mm.db.free_count();
-    let ids = MsiIds::new(usize::from(HARTS), NUM_IDS).unwrap();
+    let ids = MsiIds::with_routes(usize::from(HARTS), NUM_IDS, 64).unwrap();
     let free_ids = ids.free_total();
     // (each object's slot is under a lock of its own, the checker's: the readers take it with no lock of the model beside it, as the kernel's `OBJ` is)
     let objs = kcore::ipc::KOwned::new();

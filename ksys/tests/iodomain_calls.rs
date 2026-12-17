@@ -945,11 +945,11 @@ fn iodomain_grant_vector_rows() {
         Rights(Rights::IODOMAIN.0 & !DomainRights::IO_GRANT.bits()),
     );
     assert_eq!(h.err(g, [all_but, 0, 0, 0, 0, 0]), Status::AccessDenied);
-    for bad in [256, 1 << 16, 1 << 32, u64::MAX] {
+    for bad in [2048, 1 << 16, 1 << 32, u64::MAX] {
         assert_eq!(h.err(g, [d, bad, 0, 0, 0, 0]), Status::InvalidArgs, "{bad}");
     }
     assert_eq!(
-        h.err(g, [drv, 256, 0, 0, 0, 0]),
+        h.err(g, [drv, 2048, 0, 0, 0, 0]),
         Status::AccessDenied,
         "ACCESS_DENIED before INVALID_ARGS"
     );
@@ -970,16 +970,21 @@ fn iodomain_grant_vector_rows() {
         "granted and live"
     );
     assert_eq!(
-        h.err(g, [d, 256, 0, 0, 0, 0]),
+        h.err(g, [d, 2048, 0, 0, 0, 0]),
         Status::InvalidArgs,
         "INVALID_ARGS before BAD_STATE"
     );
-    let (y, _) = h.grant(d, 255);
+    // (a device has MSI-X's 2048 vectors, IOL5: the last one, and one past the old 256)
+    let (z, addr) = h.grant(d, 300);
+    assert_eq!(addr, kcore::iodomain::IoDomains::vector_address(300));
+    let (y, addr) = h.grant(d, 2047);
+    assert_eq!(addr, kcore::iodomain::IoDomains::vector_address(2047));
     assert_ne!(x, y);
+    assert_ne!(x, z);
     // a destroyed domain grants nothing
     h.ok(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
     assert_eq!(h.err(g, [d, 4, 0, 0, 0, 0]), Status::BadState);
-    assert_eq!(h.err(g, [d, 256, 0, 0, 0, 0]), Status::InvalidArgs);
+    assert_eq!(h.err(g, [d, 2048, 0, 0, 0, 0]), Status::InvalidArgs);
     // its vectors are dead: acknowledgement is BAD_STATE, and they never fire
     assert_eq!(
         h.err(nr::INTERRUPT_ACK, [x, 0, 0, 0, 0, 0]),
