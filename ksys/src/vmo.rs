@@ -627,11 +627,7 @@ pub fn vmo_commit_resolved<M: PhysMem>(
     if len / 4096 > abi::limits::MAX_COMMIT_PAGES {
         return fail(Status::TooBig);
     }
-    let f = mem.fam(id);
-    match f
-        .vmos
-        .commit(f.mm, f.jobs, id.id, offset / 4096, len / 4096)
-    {
+    match commit_sliced(mem, id, (offset / 4096, len / 4096)) {
         Ok(()) => Ok((None, None)),
         Err(kcore::aspace::VmoError::Gone) => fail(Status::BadHandle),
         Err(kcore::aspace::VmoError::NoMemory) => fail(Status::NoMemory),
@@ -645,6 +641,25 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
         Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
+    }
+}
+
+/// The commit of `vmo_commit`: the plan sliced, the apply in the section where it ended (VID4, as `vmo_write`'s). A frame of its own (KT13).
+#[inline(never)]
+fn commit_sliced<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    id: VmoRef,
+    range: (u64, u64),
+) -> Result<(), kcore::aspace::VmoError> {
+    let mut at = kcore::aspace::PlanAt::NEW;
+    loop {
+        let f = mem.fam(id);
+        if f.vmos
+            .commit_step(f.mm, f.jobs, id.id, range, false, &mut at)?
+        {
+            return Ok(());
+        }
+        mem.end();
     }
 }
 
@@ -718,10 +733,19 @@ fn vmo_write_bytes<M: PhysMem>(
     offset: u64,
     data: &[u8],
 ) -> Result<(), Status> {
-    let f = mem.fam(id);
-    f.vmos
-        .write(f.mm, f.jobs, id.id, offset, data)
-        .map_err(write_status)
+    // (the plan of the write is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; the apply is one section, and its effect is
+    // what an unsliced write at that moment would have done)
+    let mut at = kcore::aspace::PlanAt::NEW;
+    loop {
+        let f = mem.fam(id);
+        if f.vmos
+            .write_step(f.mm, f.jobs, id.id, offset, data, &mut at)
+            .map_err(write_status)?
+        {
+            return Ok(());
+        }
+        mem.end();
+    }
 }
 
 /// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last

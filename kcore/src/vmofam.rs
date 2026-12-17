@@ -272,6 +272,9 @@ pub struct Gapped<'a, M: PhysMem> {
     pub ends: u32,
     /// Family sections asked for while one was open.
     pub held_over: u32,
+    /// The most units of climbing and scanning (`aspace::HOLD_UNITS`) any one section did: the cost of the largest hold of the family's lock (debug builds; 0 in a release build).
+    pub most_in_a_section: u64,
+    began_at: u64,
 }
 
 impl<'a, M: PhysMem> Gapped<'a, M> {
@@ -281,14 +284,28 @@ impl<'a, M: PhysMem> Gapped<'a, M> {
             open: false,
             ends: 0,
             held_over: 0,
+            most_in_a_section: 0,
+            began_at: 0,
         }
     }
 
     fn opened(&mut self) {
         if self.open {
             self.held_over = self.held_over.saturating_add(1);
+        } else {
+            self.began_at = Self::units();
         }
         self.open = true;
+    }
+
+    #[cfg(debug_assertions)]
+    fn units() -> u64 {
+        crate::aspace::HOLD_UNITS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn units() -> u64 {
+        0
     }
 }
 
@@ -317,6 +334,9 @@ impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
     fn end(&mut self) {
         if self.open {
             self.ends = self.ends.saturating_add(1);
+            self.most_in_a_section = self
+                .most_in_a_section
+                .max(Self::units().saturating_sub(self.began_at));
         }
         self.open = false;
         self.inner.end();

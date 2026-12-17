@@ -1030,6 +1030,10 @@ pub struct RangeBatch {
     /// cannot reach a detached frame.
     walk: MapperWalk,
     cleared: u64,
+    /// What the step's credit needs of the family, planned a slice at a time before the frames are taken (VID4, the plan/apply split): empty for the next step once the
+    /// frames are taken.
+    /// (Empty, or one: made only for a step that needs one, `Vmos::range_needs_plan`; on the heap because it is too big for the frames that hold a batch, KT13.)
+    plan: Vec<kcore::aspace::StepPlan>,
 }
 
 impl RangeBatch {
@@ -1044,6 +1048,7 @@ impl RangeBatch {
         err: None,
         walk: MapperWalk::EMPTY,
         cleared: 0,
+        plan: Vec::new(),
     };
 
     /// The pages the last `vmo_range_take` took out of the VMO's index.
@@ -1051,7 +1056,7 @@ impl RangeBatch {
         self.n as u64
     }
 
-    /// Make the batch empty again, in place (as `EMPTY`).
+    /// Make the batch empty again, in place (as `EMPTY`), **but for the plan**, which a step's slices keep (`vmo_range_take` clears it once the frames are taken).
     fn clear(&mut self) {
         self.frames.fill(0);
         (self.lo, self.next, self.n, self.done, self.err) = (0, 0, 0, false, None);
@@ -1059,24 +1064,77 @@ impl RangeBatch {
     }
 }
 
-/// A: take the next batch out of the VMO's index into `b` (whatever it held before is replaced). Needs the memory locks only.
-pub fn vmo_range_take<M: PhysMem>(
+/// One slice of a step's plan, in `b`'s plan (made with the first slice): whether the plan is complete. A frame of its own (KT13).
+#[inline(never)]
+fn range_plan_slice(
+    vmos: &mut kcore::aspace::Vmos,
+    id: u64,
+    b: &mut RangeBatch,
+) -> Result<bool, Status> {
+    if b.plan.is_empty() {
+        b.plan.try_reserve_exact(1).map_err(|_| Status::NoMemory)?;
+        b.plan.push(kcore::aspace::StepPlan::EMPTY);
+    }
+    match b.plan.first_mut() {
+        Some(plan) => vmos
+            .range_plan(id, b.frames.len(), plan)
+            .map_err(range_status),
+        None => Err(Status::NoMemory),
+    }
+}
+
+/// The apply of a step in the section where its plan ended: take the frames and begin the walk of the spaces that map them. A frame of its own (KT13).
+#[inline(never)]
+fn range_apply<M: PhysMem>(
     c: &mut impl crate::WithMem<M>,
     call: RangeCall,
     b: &mut RangeBatch,
+    planned: bool,
 ) -> Result<(), Status> {
     let f = c.mem_mut().fam(call.id);
     let (vmos, jobs, mm) = (f.vmos, f.jobs, &*f.mm);
     b.clear();
     // (T323: a page whose frame is pinned stays: the pin is another's claim on it)
     let st = vmos
-        .range_step(jobs, call.id.id, &mut b.frames, &|p, own| {
-            mm.db.pins(p).is_some_and(|n| n > own)
-        })
-        .map_err(range_status)?;
+        .range_step_planned(
+            jobs,
+            call.id.id,
+            &mut b.frames,
+            &|p, own| mm.db.pins(p).is_some_and(|n| n > own),
+            b.plan.first().filter(|_| planned),
+        )
+        .map_err(range_status);
+    if let Some(plan) = b.plan.first_mut() {
+        plan.clear();
+    }
+    let st = st?;
     (b.lo, b.next, b.n, b.done, b.err) = (st.lo, st.next, st.n, st.done, st.err);
-    b.walk = MapperWalk::new(vmos, call.id.id, b.lo, b.next.saturating_sub(b.lo));
+    begin_walk(vmos, call.id.id, b);
     Ok(())
+}
+
+/// The batch's walk over the spaces that map its span. A frame of its own (KT13).
+#[inline(never)]
+fn begin_walk(vmos: &kcore::aspace::Vmos, id: u64, b: &mut RangeBatch) {
+    b.walk = MapperWalk::new(vmos, id, b.lo, b.next.saturating_sub(b.lo));
+}
+
+/// A: take the next batch out of the VMO's index into `b` (whatever it held before is replaced). Needs the memory locks only. **`Ok(false)`: the plan of the step's credit
+/// (what a RESERVE VMO that inherits needs of the family) spent its section's budget** and nothing was taken: the caller lets go of its locks, passes a switch point and calls
+/// again with the same `b` (VID4, the plan/apply split); `Ok(true)`: the frames are taken, in the section where the plan ended, with no climb.
+pub fn vmo_range_take<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
+    call: RangeCall,
+    b: &mut RangeBatch,
+) -> Result<bool, Status> {
+    let vmos = &mut *c.mem_mut().fam(call.id).vmos;
+    // (a step that credits by what the chain above shows has a plan, made a slice at a time; the memory for it comes with the first)
+    let planned = vmos.range_needs_plan(call.id.id);
+    if planned && !range_plan_slice(vmos, call.id.id, b)? {
+        return Ok(false);
+    }
+    range_apply(c, call, b, planned)?;
+    Ok(true)
 }
 
 /// The next step of the batch's walk: a space (and node) that maps some of the batch's span, in the VMO or a node below it; `NotYet` (the step's budget
@@ -1227,17 +1285,42 @@ pub fn vmo_range_finish<M: PhysMem>(
     }
 }
 
+/// `vmo_range_take` until the plan is done, the section ended between slices (the host's). A frame of its own (KT13).
+#[inline(never)]
+fn take_sliced<M: PhysMem>(
+    c: &mut impl crate::WithMem<M>,
+    call: RangeCall,
+    batch: &mut RangeBatch,
+) -> Result<(), Status> {
+    while !vmo_range_take(c, call, batch)? {
+        c.mem_mut().end();
+    }
+    Ok(())
+}
+
 /// One whole step (the host tests, where nothing runs between its parts).
 pub fn vmo_range_step<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
     n: usize,
     call: RangeCall,
 ) -> Result<bool, Status> {
-    let c = &mut c.call();
     let mut batch = RangeBatch::EMPTY;
-    vmo_range_take(c, call, &mut batch)?;
-    vmo_range_unmap_all(c, n, call, &mut batch);
-    vmo_range_finish(c, n, call, &mut batch)
+    step_in(c, n, call, &mut batch)
+}
+
+/// The parts of `vmo_range_step` on the caller's batch (the batch and the rest sit in frames of their own, KT13).
+#[inline(never)]
+fn step_in<M: PhysMem, X: Machine>(
+    c: &mut impl AsCall<M, X>,
+    n: usize,
+    call: RangeCall,
+    batch: &mut RangeBatch,
+) -> Result<bool, Status> {
+    let c = &mut c.call();
+    // (the plan is sliced as the kernel's is: the section ends between slices)
+    take_sliced(c, call, batch)?;
+    vmo_range_unmap_all(c, n, call, batch);
+    vmo_range_finish(c, n, call, batch)
 }
 
 /// `vmo_decommit` / `vmo_set_size` without a switch point between the steps (the host tests, where nothing else runs).

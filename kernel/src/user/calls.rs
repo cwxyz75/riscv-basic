@@ -581,8 +581,11 @@ fn range_batch(
     call: ksys::RangeCall,
     batch: &mut ksys::RangeBatch,
 ) -> Result<bool, Status> {
-    // A
-    mem_section(false, |m| ksys::vmo_range_take(m, call, batch))?;
+    // A (the plan of the step's credit is made a slice at a time, a switch point between two: nothing is taken until it is made, and the frames are taken in the section
+    // where it ended, VID4)
+    while !mem_section(false, |m| ksys::vmo_range_take(m, call, batch))? {
+        irq::window();
+    }
     // B (a failure here stops the walk, not the batch: C still runs, or the frames taken would never go back)
     range_walk(n, call, batch);
     // C

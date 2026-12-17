@@ -368,3 +368,72 @@ fn an_idle_main_stacks_extra_page_tables_are_three_or_four_frames() {
     let extra = after(odd) - before(odd);
     assert!((3..=4).contains(&extra), "extra {extra}");
 }
+
+/// VID4 (OD419): the batch commit of a grow-down fault on a stack that is 300 links deep (forked 300 times) is planned a slice at a time: the fault returns `None` to
+/// its caller (who ends the family's section) between the slices, and ends as the one-hold fault does (the batch committed, 16 pages charged once).
+/// Mutation: `grow_stack` calling `commit_step` with `PlanAt::one_hold()` (the one-hold plan) makes one round do the 16 climbs of the chain: the bound on a round's units fails.
+#[test]
+fn a_grow_down_batch_on_a_deep_stack_is_planned_a_slice_at_a_time() {
+    use kcore::aspace::{ChildMode, Resume};
+    let (mut w, vmo) = World::new(100_000, 40_000);
+    let before = w.usage();
+    for i in 0..300u64 {
+        w.vmos
+            .write(
+                &mut w.mm,
+                &mut w.jobs,
+                vmo,
+                (RESERVE - 1) * PAGE,
+                &[i as u8],
+            )
+            .unwrap();
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                vmo,
+                RESERVE - 1,
+                1,
+                w.job,
+                ChildMode::Snapshot,
+                w.vmos.host_uids(2),
+            )
+            .unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c.id, vmo, RESERVE - 1, 1, ChildMode::Snapshot);
+    }
+    let charged = w.usage() - before;
+    let va = VA + 1000 * PAGE;
+    let mut rs = Resume::NEW;
+    let (mut rounds, mut most) = (0u32, 0u64);
+    loop {
+        rounds += 1;
+        assert!(rounds < 10_000, "a fault that does not end");
+        let units = kcore::aspace::HOLD_UNITS.load(std::sync::atomic::Ordering::Relaxed);
+        let r = w
+            .space
+            .handle_fault_sliced(
+                &mut w.mm,
+                &mut w.vmos,
+                &mut w.jobs,
+                va,
+                Access::Write,
+                &mut rs,
+            )
+            .unwrap();
+        let spent = kcore::aspace::HOLD_UNITS.load(std::sync::atomic::Ordering::Relaxed) - units;
+        most = most.max(spent);
+        if r.is_some() {
+            break;
+        }
+    }
+    assert!(rounds >= 3, "the plan of the batch took {rounds} rounds");
+    // (a round's section: the climb that found the page uncommitted, or a slice of the plan, one budget a round (and the lookups of the apply's round); the one-hold plan is 16 climbs of the chain)
+    assert!(
+        most <= kcore::mapwalk::WALK_BUDGET + 32,
+        "a round did {most} units"
+    );
+    assert_eq!(w.usage() - before - charged, 16, "the batch charged once");
+    assert!(w.vmos.is_committed(vmo, 992, 16));
+}
