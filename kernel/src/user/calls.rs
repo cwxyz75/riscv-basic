@@ -1525,20 +1525,11 @@ fn copy_sync(between: Between) {
         }
     }
     while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
-        // (where the look at the family's copy log has got to: kept across the thread's entries, so the family's log is looked at once, `COPY_SCAN_BUDGET`
-        // entries a section)
-        let mut cursor = usize::MAX;
+        // (the family's log is kept by thread: a section takes the thread's own next entry by one search, and looks at no other thread's, VID3, KW1)
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
-            match mem_section(true, |m| {
-                ksys::walks::copy_next_in(m, (fam, me), &mut cursor, &mut w)
-            }) {
+            match mem_section(true, |m| ksys::walks::copy_next_in(m, (fam, me), &mut w)) {
                 ksys::walks::CopyNext::Begun => {}
-                // (the look's budget is spent, KW1: the same point as between two sections of a walk)
-                ksys::walks::CopyNext::More => {
-                    copy_sync_point(between);
-                    continue;
-                }
                 ksys::walks::CopyNext::None => break,
             }
             loop {

@@ -66,6 +66,7 @@ pub mod job;
 pub mod jobhead;
 pub mod jobsched;
 pub mod kaslr;
+pub mod kids;
 pub mod kslots;
 pub mod kwindow;
 pub mod latch;

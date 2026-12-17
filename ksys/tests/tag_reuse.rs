@@ -215,9 +215,8 @@ fn a_copy_walks_family_tag_is_not_given_again_while_the_walk_lives() {
     f.vmos.write(f.mm, f.jobs, src.id, 0, &[2]).unwrap();
     assert!(f.vmos.copies_pending(), "the write was logged by thread 5");
     let mut w = VmoWalk::EMPTY;
-    let mut cursor = usize::MAX;
     assert_eq!(
-        w.begin_copy(f.vmos, 5, &mut cursor),
+        w.begin_copy(f.vmos, 5),
         CopyNext::Begun,
         "the thread's entry"
     );
@@ -300,9 +299,8 @@ fn the_copy_syncs_next_entry_by_an_old_tag_leaves_the_later_family_alone() {
     assert!(f.vmos.copies_pending(), "thread 6's write was logged");
     acc.end();
     let mut w = VmoWalk::EMPTY;
-    let mut cursor = usize::MAX;
     assert_eq!(
-        copy_next(&mut acc, src.id, (5, &mut cursor), &mut w),
+        copy_next(&mut acc, src.id, 5, &mut w),
         CopyNext::None,
         "thread 5 has no entry in the later family"
     );
@@ -313,9 +311,8 @@ fn the_copy_syncs_next_entry_by_an_old_tag_leaves_the_later_family_alone() {
         "thread 6's entry is still there"
     );
     acc.end();
-    let mut cursor = usize::MAX;
     assert_eq!(
-        copy_next(&mut acc, s2.id, (6, &mut cursor), &mut w),
+        copy_next(&mut acc, s2.id, 6, &mut w),
         CopyNext::Begun,
         "and thread 6 finds it"
     );
@@ -455,16 +452,12 @@ fn a_family_with_only_a_pending_copy_is_not_empty() {
     );
     assert!(vmos.copies_pending(), "the entry is still owed");
     let mut w = ksys::walks::VmoWalk::EMPTY;
-    let mut cursor = usize::MAX;
     assert!(
         !vmos.is_empty(),
         "a family whose only claim is a logged copy is not empty"
     );
     // (the entry taken by a walk that is under way: the count of walks holds it the same)
-    assert_eq!(
-        w.begin_copy(&mut vmos, 0, &mut cursor),
-        ksys::walks::CopyNext::Begun
-    );
+    assert_eq!(w.begin_copy(&mut vmos, 0), ksys::walks::CopyNext::Begun);
     assert!(vmos.copy_entries().is_empty());
     assert!(
         !vmos.is_empty(),

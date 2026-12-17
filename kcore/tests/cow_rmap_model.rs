@@ -12,8 +12,8 @@
 //! * every `(node, owner)` whose window met the pages at the change, and still does at the end, was visited.
 //!
 //! The same walker also runs a **swap-out** (a page in transit, rooted at a hidden node most of the time, with operations between the steps) and **reclaim
-//! aging** (a random mask, the kernel's own window arithmetic `Visit::age_window`, used pages against the translations' flags), and every walk runs both
-//! by descent and by the slot scan (`without_descent`).
+//! aging** (a random mask, the kernel's own window arithmetic `Visit::age_window`, used pages against the translations' flags). Every walk is the pre-order
+//! subtree cursor (VID3), run with random SNAPSHOTs and merges between its steps (a node put over another, a hidden node merged into its last child).
 //!
 //! **Negative controls** (each must be caught; they are standing tests here, not hand edits): the bound read before the change (a space that maps the
 //! VMO in between is left stale); a walk that stops at the first owner; an owner-major walk that visits each owner in the first node it finds it in and
@@ -43,8 +43,6 @@ const SEEDS: u64 = if cfg!(miri) { 4 } else { 150 };
 enum Walker {
     /// `MapperWalk`, begun in the hold of the change.
     Real,
-    /// The same, finding every next node by the scan of the family's slots (`without_descent`): the path a large subtree takes.
-    RealScan,
     /// `MapperWalk`, begun before the change, with a new space mapping the VMO in between (negative control).
     BoundBefore,
     /// `MapperWalk`, stopped after its first visit (negative control).
@@ -340,9 +338,9 @@ impl W {
     fn meeting(&self, top: u64, first: u64, pages: u64) -> BTreeSet<(u64, u64)> {
         let mut out = BTreeSet::new();
         let end = first + pages;
-        self.vmos.for_each_below(top, 0, &mut |d, base| {
+        for (d, base) in self.vmos.subtree_nodes(top) {
             if end <= base {
-                return;
+                continue;
             }
             let (lo, hi) = (first.saturating_sub(base), end - base);
             for ((o, _), m) in self.vmos.mappings(d) {
@@ -350,7 +348,7 @@ impl W {
                     out.insert((d, o));
                 }
             }
-        });
+        }
         out
     }
 
@@ -376,14 +374,9 @@ impl W {
         None
     }
 
-    /// A walk over pages `first .. first + pages` of `top`, begun now, by descent or (`RealScan`) by the slot scan.
-    fn walk(&self, top: u64, first: u64, pages: u64, walker: Walker) -> MapperWalk {
-        let w = budgeted(MapperWalk::new(&self.vmos, top, first, pages));
-        if walker == Walker::RealScan {
-            w.without_descent()
-        } else {
-            w
-        }
+    /// A walk over pages `first .. first + pages` of `top`, begun now.
+    fn walk(&self, top: u64, first: u64, pages: u64, _walker: Walker) -> MapperWalk {
+        budgeted(MapperWalk::new(&self.vmos, top, first, pages))
     }
 
     /// The hidden nodes of the family (a SNAPSHOT's): found above the nodes the test holds.
@@ -480,9 +473,9 @@ impl W {
             return Ok(());
         }
         let mut bases = std::collections::HashMap::new();
-        self.vmos.for_each_below(top, 0, &mut |d, b| {
+        for (d, b) in self.vmos.subtree_nodes(top) {
             bases.insert(d, b);
-        });
+        }
         // (the reference: every translation of a page of the mask, and whether it shows the flag)
         let mut expect = 0u64;
         let mut flagged = Vec::new();
@@ -700,7 +693,7 @@ impl Step {
 }
 
 /// The owner-major walk this replaced, with its fault: the next owner above `cursor` (up to `bound`) that maps any node below the VMO, visited in the
-/// first node (in `for_each_below`'s order) it maps, and never in a second.
+/// first node (in `Vmos::subtree_nodes`'s order) it maps, and never in a second.
 fn owner_major_next(
     vmos: &Vmos,
     root: u64,
@@ -710,9 +703,9 @@ fn owner_major_next(
 ) -> Option<Step> {
     let end = first + pages;
     let mut best: Option<Step> = None;
-    vmos.for_each_below(root, 0, &mut |d, base| {
+    for (d, base) in vmos.subtree_nodes(root) {
         if end <= base {
-            return;
+            continue;
         }
         let (lo, hi) = (first.saturating_sub(base), end - base);
         for ((o, _), m) in vmos.mappings(d) {
@@ -725,7 +718,7 @@ fn owner_major_next(
                 });
             }
         }
-    });
+    }
     let b = best?;
     *cursor = b.owner;
     Some(b)
@@ -786,10 +779,7 @@ fn run(seed: u64, walker: Walker) -> Result<(), String> {
         }
         w.decommit(top, walker)
             .map_err(|e| format!("seed {seed}, {walker:?}: {e}"))?;
-        if matches!(
-            walker,
-            Walker::Real | Walker::RealScan | Walker::StopAtFirst
-        ) {
+        if matches!(walker, Walker::Real | Walker::StopAtFirst) {
             w.swap_out(walker)
                 .map_err(|e| format!("seed {seed}, {walker:?}: {e}"))?;
             w.age(walker)
@@ -818,15 +808,6 @@ fn the_walker_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
         live >= SEEDS as usize / 4,
         "only {live} swap-outs ended in transit after a visit"
     );
-}
-
-#[test]
-fn the_walker_by_the_slot_scan_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
-    for seed in 0..SEEDS {
-        if let Err(e) = run(seed, Walker::RealScan) {
-            panic!("{e}");
-        }
-    }
 }
 
 /// How often the swap-out and aging walks ran, and from a hidden node (the model must reach them: a generator that never did would pass vacuously).
@@ -949,7 +930,7 @@ fn a_private_parent_with_many_mapped_children_is_walked_in_o_mappings() {
     );
 }
 
-/// A walk below a small node of a large family costs the node's subtree, not the family (the descent of `next_node_below`): a PRIVATE child with one
+/// A walk below a small node of a large family costs the node's subtree, not the family (the subtree cursor): a PRIVATE child with one
 /// mapped grandchild, beside `k` mapped siblings.
 fn small_in_large(k: u64) -> (usize, u64) {
     let mut w = W::new(2);
@@ -2145,10 +2126,7 @@ impl L {
             let Some(stale) = c.old.or(zero) else {
                 continue;
             };
-            let mut below = Vec::new();
-            self.w
-                .vmos
-                .for_each_below(c.node, 0, &mut |d, base| below.push((d, base)));
+            let below = self.w.vmos.subtree_nodes(c.node);
             for &(d, base) in &below {
                 let Some(q) = c.page.checked_sub(base) else {
                     continue;
@@ -2390,7 +2368,6 @@ fn run_tiny(budget: u64, ignore: bool) -> Result<(), String> {
     let r: Result<(), String> = (|| {
         for seed in 0..SEEDS {
             run(seed, Walker::Real)?;
-            run(seed, Walker::RealScan)?;
             run_snapshot(seed, true)?;
             run_pager_walks(seed, true, true)?;
         }
@@ -2442,11 +2419,11 @@ impl Caught for std::thread::Result<Result<(), String>> {
 }
 
 /// The nodes the huge family has: 65,535 less the root's own and two spare (what one family held before VID2 made its ids 24 bits of index: `FAMILY_MAX_VMOS` is 2^24 - 1 now,
-/// far more than a host test needs to build to be over the descent's 64 nodes).
+/// far more than a host test needs to build).
 const HUGE_FAMILY: u64 = 0xffff;
 
 /// The cost of a walk over a family of 65,533 nodes (the most one family held before VID2, less the root's own and two spare): `k` of the root's children are
-/// mapped, each by a space of its own, and one more space maps the root. The subtree is far over the descent's 64 nodes, so the walk scans the slots.
+/// mapped, each by a space of its own, and one more space maps the root. The walk goes over the root's subtree, a node and a link at a time.
 /// Returns `(visits, steps, the most one step looked at, the walk's whole work, the work `new` did)`.
 fn huge_family(k: u64) -> (usize, u64, u64, u64, u64) {
     let mut w = W::new(3);
@@ -2475,7 +2452,7 @@ fn huge_family(k: u64) -> (usize, u64, u64, u64, u64) {
     }
     let mut walk = MapperWalk::new(&w.vmos, w.root, 0, ROOT_PAGES);
     let begun = walk.work();
-    assert_eq!(walk.bound(), u64::MAX, "a subtree too large has no bound");
+    assert_eq!(begun, 0, "`new` looks at no node: the bound is one word");
     let (mut visits, mut steps, mut most) = (0usize, 0u64, 0u64);
     loop {
         let before = walk.work();
@@ -2500,15 +2477,12 @@ fn a_walk_over_a_family_of_65535_nodes_does_bounded_work_a_step_and_each_node_on
         most <= WALK_BUDGET + STEP_SLACK,
         "one step looked at {most} units, over the budget {WALK_BUDGET} and its slack"
     );
-    assert!(
-        begun <= 64,
-        "`new` looked at {begun} nodes, over the 64 a bound reads"
-    );
-    // (O(slots + mappings): every slot once, and for each mapped node its links; no slot is looked at twice)
+    assert_eq!(begun, 0);
+    // (O(nodes + links + mappings): each node entered once and each link climbed once; the nodes here are the family)
     let slots = HUGE_FAMILY;
     assert!(
         total <= slots + 4 * v as u64 + 64,
-        "whole walk {total}, for {slots} slots and {v} visits"
+        "whole walk {total}, for {slots} nodes and {v} visits"
     );
     // (and it was done in budget-sized steps: a walk that did it all in one would be the unbounded hold)
     assert!(

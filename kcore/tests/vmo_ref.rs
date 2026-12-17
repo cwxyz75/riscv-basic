@@ -299,7 +299,7 @@ fn a_pair_asked_of_a_block_with_one_uid_left_takes_a_new_block() {
 /// still keeps the ref it was asked about (for the walk's end, which opens its family by tag).
 #[test]
 fn a_copy_log_entry_and_a_walk_keep_the_uid_of_their_node() {
-    use kcore::aspace::{AddressSpace, CopyTake};
+    use kcore::aspace::AddressSpace;
     use kcore::mapwalk::MapperWalk;
     use kcore::pagetable::{PageTable, Perms};
     let (mut mm, mut vmos, mut jobs) = (mm(), Vmos::new(), Jobs::new());
@@ -337,11 +337,7 @@ fn a_copy_log_entry_and_a_walk_keep_the_uid_of_their_node() {
         "the entry names its node by id and uid"
     );
     // (a walk begun from the entry, as the kernel's: the node's ref, and every visit names its node as the ref it found)
-    let mut cursor = usize::MAX;
-    let CopyTake::Entry(node, first, count) = vmos.take_copy_within(0, &mut cursor, usize::MAX)
-    else {
-        panic!("the entry is taken")
-    };
+    let (node, first, count) = vmos.take_copy(0).expect("the entry is taken");
     assert_eq!(node, src);
     let mut w = MapperWalk::new_of(&vmos, node, first, count);
     assert_eq!(w.vmo(), src);
