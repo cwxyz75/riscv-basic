@@ -334,6 +334,13 @@ impl<D: Device> Fs<D> {
         Ok(fs)
     }
 
+    /// The most steps a parent walk may take before it is a cycle: the live nodes, and never more than the volume could hold (a record
+    /// of a node is at least 40 bytes), so a damaged counter cannot make a walk long.
+    pub(crate) fn walk_bound(&self) -> u64 {
+        let room = self.vol.pool.dev.blocks().saturating_mul(BLOCK as u64) / 40;
+        self.counters.nodes.min(room)
+    }
+
     pub fn counters(&self) -> Counters {
         self.counters
     }
@@ -428,14 +435,15 @@ impl<D: Device> Fs<D> {
 
     /// The records whose keys start with `prefix`, in order (a link has at most four parts, an attribute three more).
     fn part_records(&mut self, prefix: &[u8]) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        // (a link has four parts at most and an attribute three more: a longer run is a damaged volume, and is not read whole)
+        const MOST: usize = 8;
         let hi = prefix_end(prefix);
         let root = self.vol.tree.root();
-        Ok(Tree::range_at(
-            &mut self.vol.pool,
-            root,
-            Some(prefix),
-            Some(&hi),
-        )?)
+        let ents = Tree::range_limited(&mut self.vol.pool, root, Some(prefix), Some(&hi), MOST)?;
+        if ents.len() == MOST {
+            return Err(FsError::Corrupt);
+        }
+        Ok(ents)
     }
 
     fn inode(&mut self, id: NodeId) -> Result<Inode, FsError> {
@@ -607,7 +615,7 @@ impl<D: Device> Fs<D> {
             }
             at = self.inode(at)?.parent;
             depth += 1;
-            if depth as u64 > self.counters.nodes {
+            if depth as u64 > self.walk_bound() {
                 return Err(FsError::Corrupt); // more steps than live nodes: a parent cycle on a damaged volume
             }
         }
@@ -645,9 +653,17 @@ impl<D: Device> Fs<D> {
 
     pub fn read_link(&mut self, id: NodeId) -> R<Vec<u8>> {
         match self.inode(id)?.kind {
-            Kind::Symlink => Ok(self
-                .get_parts(&k_id(K_SYMLINK, id), 0)?
-                .ok_or(FsError::Corrupt)?),
+            Kind::Symlink => {
+                let n = self.inode(id)?;
+                let t = self
+                    .get_parts(&k_id(K_SYMLINK, id), 0)?
+                    .ok_or(FsError::Corrupt)?;
+                // (the target is the node's size, and a link target fits a message)
+                if t.len() as u64 != n.size || t.len() > proto::file::MAX_LINK_TARGET {
+                    return Err(FsError::Corrupt);
+                }
+                Ok(t)
+            }
             Kind::Dir => Err(Error::IsDirectory.into()),
             _ => Err(Error::Invalid.into()),
         }
@@ -887,7 +903,7 @@ impl<D: Device> Fs<D> {
     /// Is `target` the directory `root` itself or somewhere below it?
     fn is_within(&mut self, root: NodeId, target: NodeId) -> R<bool> {
         let mut at = target;
-        for _ in 0..=self.counters.nodes {
+        for _ in 0..=self.walk_bound() {
             // (more steps than live nodes is a cycle, on any volume)
             if at == root {
                 return Ok(true);

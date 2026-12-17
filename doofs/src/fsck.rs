@@ -250,7 +250,8 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
                 } else {
                     *len == PART
                 }
-        }) && (rest.is_empty() || first.len() == PART);
+        }) && first.len() <= PART
+            && (rest.is_empty() || first.len() == PART);
         let total = first.len() + rest.iter().map(|(_, l)| l).sum::<usize>();
         if !whole || total > memfs::MAX_ATTR_VALUE {
             bad.push(format!(
@@ -277,6 +278,16 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
     }
     for name in defs.keys() {
         meta += (name.len() + INDEX_OVERHEAD) as u64;
+    }
+    // numbers are user numbers and each is given once
+    let mut numbers: Vec<u32> = defs.values().map(|(_, n)| *n).collect();
+    numbers.sort_unstable();
+    if numbers
+        .first()
+        .is_some_and(|n| *n < crate::attrs::FIRST_USER)
+        || numbers.windows(2).any(|w| w[0] == w[1])
+    {
+        bad.push("an index number is below the first user number or is given twice".into());
     }
     // the counter is above every index's number (so no number is ever given twice)
     match idx_next {

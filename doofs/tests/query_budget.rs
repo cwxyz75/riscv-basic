@@ -182,3 +182,26 @@ fn the_cursor_always_moves_forward() {
     }
     panic!("paging did not end");
 }
+
+/// A walk longer than the whole budget (a chain of 16,500 directories, two files at the bottom): each call finishes its first walk, so it
+/// finds one hit, spends the budget and goes on with a cursor that moves; paging finds both. Without that rule the files could never be found.
+#[test]
+fn a_walk_longer_than_the_budget_is_still_finished_by_the_first_entry() {
+    let mut f = fs(40_000);
+    let top = f.mkdir(0, b"c").unwrap();
+    let mut at = top;
+    for _ in 0..(QUERY_BUDGET + 500) {
+        at = f.mkdir(at, b"c").unwrap();
+    }
+    let files = [
+        f.create_file(at, b"a").unwrap(),
+        f.create_file(at, b"b").unwrap(),
+    ];
+    let r = f.query(top, b"size", &zero(), None, 1000).unwrap();
+    assert_eq!(r.hits.len(), 1, "the first walk is finished");
+    assert!(r.more && r.resume.is_some());
+    let (mut ids, calls, _) = all(&mut f, top, 1000);
+    ids.sort_unstable();
+    assert_eq!(ids, files);
+    assert!(calls >= 2);
+}

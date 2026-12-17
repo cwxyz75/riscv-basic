@@ -10,6 +10,7 @@ ok: a path of 4096 bytes is ENAMETOOLONG
 ok: and so is opening it
 ok: and creating it
 ok: and making a directory of that path
+ok: and opening it as a directory
 ok: a name of 255 bytes works
 ok: and is removed
 ok: a name of 256 bytes is ENAMETOOLONG

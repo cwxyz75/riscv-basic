@@ -1709,7 +1709,12 @@ impl Server {
                             })
                             .collect();
                         let cursor = r.resume.as_ref().map(|(k, id)| (k.as_slice(), *id));
-                        let (bytes, n, wrote) = file::encode_hits(&hits, cursor, file::MAX_IO);
+                        let (mut bytes, mut n, mut wrote) =
+                            file::encode_hits(&hits, cursor, file::MAX_IO);
+                        if n == 0 && !hits.is_empty() && cursor.is_some() {
+                            // (room kept for the resume record must not make a hit that fits alone too big: the last hit is the cursor)
+                            (bytes, n, wrote) = file::encode_hits(&hits, None, file::MAX_IO);
+                        }
                         if n == 0 && !hits.is_empty() {
                             // one hit (a very long path) does not fit a reply: say so instead of `more` forever (T117 11)
                             return self.send(key, txid, Status::TooBig.code(), 0, &[], None);

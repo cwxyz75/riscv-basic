@@ -21,7 +21,8 @@ use memfs::{
     MAX_INDEX_VALUE, MAX_QUERY,
 };
 
-/// The most work one `query` call does: index entries examined plus parent-walk steps (16 pages' worth of `MAX_QUERY`). A call that
+/// The most work one `query` call does: index entries examined plus parent-walk steps (16 pages' worth of `MAX_QUERY`), and, so
+/// that a call always makes progress, the rest of its first entry's walk (at most the depth of the tree). A call that
 /// spends it answers the hits so far with a resume cursor. A bound on one call's work, not a count of anything on the volume.
 pub const QUERY_BUDGET: usize = 16 * MAX_QUERY;
 
@@ -414,7 +415,7 @@ impl<D: Device> Fs<D> {
         let mut steps = 0u64;
         while at != below {
             steps += 1;
-            if steps > self.counters.nodes + 1 {
+            if steps > self.walk_bound().saturating_add(1) {
                 return Err(FsError::Corrupt); // more steps than live nodes: a parent cycle on a damaged volume
             }
             if !first && *left == 0 {

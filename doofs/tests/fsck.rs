@@ -187,6 +187,16 @@ fn a_link_target_or_attribute_part_deleted_or_added_by_hand_is_reported() {
         .unwrap();
     let p = check_fs(&mut f);
     assert!(p.iter().any(|m| m.contains("attribute \"ghost\"")), "{p:?}");
+    // a first record longer than a part (what `attr_get` calls corrupt) is reported too
+    let (mut f, _, a) = with_parts();
+    let mut rec = vec![AttrType::Bytes as u8];
+    rec.extend_from_slice(&[3u8; 1050]);
+    f.vol
+        .tree
+        .insert(&mut f.vol.pool, &key(8, a, b"fat"), &rec)
+        .unwrap();
+    let p = check_fs(&mut f);
+    assert!(p.iter().any(|m| m.contains("attribute \"fat\"")), "{p:?}");
     // a value over the limit, in parts (3 later parts of 1024 and the first make 4096; one more is too much)
     let (mut f, _, a) = with_parts();
     f.attr_set(a, b"max", AttrType::Bytes, &[1u8; 4096])
@@ -241,4 +251,13 @@ fn the_index_counter_and_definitions_are_checked() {
         .unwrap();
     let p = check_fs(&mut f);
     assert!(!p.is_empty(), "{p:?}");
+}
+
+/// The worst-case index entry key (a 255-byte value of zeros, escaped to 510 bytes and the end mark, the number and the id) fits the tree's
+/// key limit, with the byte a query's cursor appends.
+#[test]
+fn the_longest_index_entry_key_fits_the_tree() {
+    let k = doofs::attrs::k_index(u32::MAX, &[0u8; memfs::MAX_INDEX_VALUE], u64::MAX);
+    assert_eq!(k.len(), 1 + 4 + 2 * 255 + 2 + 8);
+    assert!(k.len() < fsfmt::MAX_KEY);
 }

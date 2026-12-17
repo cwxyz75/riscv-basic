@@ -1193,7 +1193,7 @@ fn open_path(path: &[u8], flags: u16, rights: u32) -> Result<(Fs, pathres::Comps
 
 /// The bytes of the C string `p`, or `ENAMETOOLONG` when it is `PATH_MAX` (4096) bytes or more, NUL counted (IOL1: Linux's rule; no other
 /// count or length is ours).
-unsafe fn path_arg<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
+pub(crate) unsafe fn path_arg<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
     let b = core::ffi::CStr::from_ptr(p).to_bytes();
     if b.len() >= pathres::PATH_MAX {
         return Err(ENAMETOOLONG);
@@ -1840,6 +1840,10 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 
 /// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link)`. `Err` is an errno.
 pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
+    // (`opendir` and `glob` give a path like any other call: `PATH_MAX` bytes or more is `ENAMETOOLONG`)
+    if path.len() >= pathres::PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
             let mut all: Vec<(Vec<u8>, bool, bool)> = Vec::new();

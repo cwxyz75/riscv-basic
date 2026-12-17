@@ -7,6 +7,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -110,6 +111,7 @@ int paths_test(int argc, char **argv) {
         check(open(p, O_RDONLY) < 0 && errno == ENAMETOOLONG, "and so is opening it");
         check(open(p, O_CREAT | O_RDWR, 0644) < 0 && errno == ENAMETOOLONG, "and creating it");
         check(mkdir(p, 0755) != 0 && errno == ENAMETOOLONG, "and making a directory of that path");
+        check(opendir(p) == NULL && errno == ENAMETOOLONG, "and opening it as a directory");
     }
 
     /* names: 255 work, 256 do not */

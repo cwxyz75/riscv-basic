@@ -93,11 +93,13 @@ pub unsafe extern "C" fn symlinkat(
     dirfd: c_int,
     linkpath: *const c_char,
 ) -> c_int {
-    let t = core::ffi::CStr::from_ptr(target).to_bytes();
-    if t.len() >= pathres::PATH_MAX {
-        errno::set(36); // ENAMETOOLONG
-        return -1;
-    }
+    let t = match fd::path_arg(target) {
+        Ok(t) => t,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
     at(dirfd, linkpath, |p| fd::symlink_b(t, p))
 }
 
