@@ -77,11 +77,15 @@ impl W {
             .unwrap();
     }
     fn byte(&mut self, v: VmoRef, page: u64) -> u8 {
-        let mut b = [0u8; 1];
+        self.bytes(v, page)[0]
+    }
+    /// The first 8 bytes of the page (a partial write leaves the rest of what was copied).
+    fn bytes(&mut self, v: VmoRef, page: u64) -> [u8; 8] {
+        let mut b = [0u8; 8];
         self.vmos
             .read(&mut self.mm, v.id, page * PAGE, &mut b)
             .unwrap();
-        b[0]
+        b
     }
     /// What every node of `nodes` shows at every page (frame numbers aside) and its bytes, the free frames and the live nodes.
     fn signature(&mut self, nodes: &[VmoRef]) -> Vec<String> {
@@ -93,11 +97,11 @@ impl W {
                     other => format!("{other:?}"),
                 };
                 let byte = if matches!(self.vmos.shows(n.id, page), Shows::Gone) {
-                    0
+                    [0; 8]
                 } else {
-                    self.byte(*n, page)
+                    self.bytes(*n, page)
                 };
-                out.push(format!("{} p{page}: {shows} byte {byte}", n.id));
+                out.push(format!("{} p{page}: {shows} bytes {byte:?}", n.id));
             }
         }
         out.push(format!(
@@ -116,6 +120,8 @@ enum Op {
     Write,
     /// `vmo_commit` of every page of the VMO.
     Commit,
+    /// `vmo_write` of three bytes in the middle of page 1 (the rest of the page is what was copied).
+    Partial,
 }
 
 /// The call in slices: `stop` slices, then `mover`, then the rest. `Ok(sections)` or the refusal.
@@ -125,7 +131,7 @@ fn sliced(
     v: VmoRef,
     stop: u64,
     mover: &mut dyn FnMut(&mut W),
-) -> Result<(u32, u8), kcore::aspace::VmoError> {
+) -> Result<(u32, u8, bool), kcore::aspace::VmoError> {
     let data = vec![5u8; (PAGES * PAGE) as usize];
     let mut at = PlanAt::NEW;
     let (mut sections, mut moved) = (0u32, false);
@@ -136,13 +142,17 @@ fn sliced(
             Op::Write => w
                 .vmos
                 .write_step(&mut w.mm, &mut w.jobs, v.id, 0, &data, &mut at)?,
+            Op::Partial => {
+                w.vmos
+                    .write_step(&mut w.mm, &mut w.jobs, v.id, PAGE + 2, &data[..3], &mut at)?
+            }
             Op::Commit => {
                 w.vmos
                     .commit_step(&mut w.mm, &mut w.jobs, v.id, (0, PAGES), false, &mut at)?
             }
         };
         if done {
-            return Ok((sections, at.restarts()));
+            return Ok((sections, at.restarts(), moved));
         }
         if u64::from(sections) == stop && !moved {
             moved = true;
@@ -156,6 +166,9 @@ fn whole(w: &mut W, op: Op, v: VmoRef) -> Result<(), kcore::aspace::VmoError> {
     let data = vec![5u8; (PAGES * PAGE) as usize];
     match op {
         Op::Write => w.vmos.write(&mut w.mm, &mut w.jobs, v.id, 0, &data),
+        Op::Partial => w
+            .vmos
+            .write(&mut w.mm, &mut w.jobs, v.id, PAGE + 2, &data[..3]),
         Op::Commit => w.vmos.commit(&mut w.mm, &mut w.jobs, v.id, 0, PAGES),
     }
 }
@@ -198,6 +211,10 @@ fn check_chain(
     let ns = nodes.clone();
     let before = w.vmos.count();
     let got = sliced(&mut w, op, bottom, stop, &mut |w| mover(w, &ns));
+    // (a call that ended before the slice the mover waits for was not moved under: nothing to compare)
+    if matches!(got, Ok((_, _, false))) {
+        return;
+    }
     let (mut c, cn) = chain();
     mover(&mut c, &cn);
     let want = whole(&mut c, op, *cn.last().unwrap());
@@ -218,7 +235,7 @@ fn check_chain(
 
 #[test]
 fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_cow_insert() {
-    for op in [Op::Write, Op::Commit] {
+    for op in [Op::Write, Op::Commit, Op::Partial] {
         for stop in STOPS {
             for d in depths(stop) {
                 for q in [0u64, 1, 2] {
@@ -237,7 +254,7 @@ fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_co
 
 #[test]
 fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_decommit() {
-    for op in [Op::Write, Op::Commit] {
+    for op in [Op::Write, Op::Commit, Op::Partial] {
         for stop in STOPS {
             for d in depths(stop) {
                 for q in [0u64, 1, 2] {
@@ -260,7 +277,7 @@ fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_de
 
 #[test]
 fn a_write_or_commit_planned_in_slices_is_what_the_unsliced_call_does_after_a_snapshot() {
-    for op in [Op::Write, Op::Commit] {
+    for op in [Op::Write, Op::Commit, Op::Partial] {
         for stop in STOPS {
             for d in depths(stop) {
                 check_chain(
@@ -348,6 +365,7 @@ fn scan_family() -> Scan {
     let mut w = W::new();
     let r = w.root();
     w.write(r, 0, 7);
+    w.write(r, 1, 8);
     let mut others = vec![w.child(r, ChildMode::Snapshot)];
     for _ in 1..N {
         let c = w.child(r, ChildMode::Snapshot);
@@ -391,7 +409,7 @@ fn check_scan(stop: u64, mover: &dyn Fn(&mut Scan), name: &str) {
     mover(&mut c);
     let want = c.w.vmos.write(&mut c.w.mm, &mut c.w.jobs, c.r.id, 0, &[9]);
     assert_eq!(got, want, "{name} stop {stop}");
-    if got.is_ok() {
+    if got.is_ok() || got == Err(kcore::aspace::VmoError::Busy) {
         let mut all = s.others.clone();
         all.push(s.r);
         let mut call = c.others.clone();
@@ -402,7 +420,9 @@ fn check_scan(stop: u64, mover: &dyn Fn(&mut Scan), name: &str) {
             "{name} stop {stop}"
         );
         // (every other reader still sees the old byte or its own: nothing was taken over under a reader)
-        assert_eq!(s.w.byte(s.r, 0), 9);
+        if got.is_ok() {
+            assert_eq!(s.w.byte(s.r, 0), 9);
+        }
     }
     assert_eq!(s.w.vmos.audit_families(true), Ok(()), "{name}");
     s.w.mm.db.audit().unwrap();
@@ -467,7 +487,7 @@ fn a_family_that_keeps_changing_ends_the_plan_in_one_hold_after_two_restarts() {
                 "{op:?}: {sections} sections: the plan keeps restarting"
             );
             let done = match op {
-                Op::Write => w
+                Op::Write | Op::Partial => w
                     .vmos
                     .write_step(&mut w.mm, &mut w.jobs, bottom.id, 0, &data, &mut at)
                     .unwrap(),
@@ -659,5 +679,37 @@ fn a_decommit_or_shrink_step_planned_in_slices_is_credited_as_the_unsliced_step_
                 assert_eq!(got, want, "shrink {shrink} stop {stop} mover {name}");
             }
         }
+    }
+}
+
+/// A copy logged between two slices (another thread's COW copy of a page of the hidden node): `copies_pending`, which the shape does not count, makes a planned takeover a
+/// copy at the apply (COW1); the family ends as the unsliced write leaves it, with a frame more taken.
+#[test]
+fn a_takeover_planned_in_slices_becomes_a_copy_when_a_copy_is_logged_meanwhile() {
+    for stop in FEW {
+        check_scan(
+            stop,
+            &|s| {
+                s.w.vmos.set_logger(5);
+                let c = s.others[0];
+                s.w.write(c, 1, 9);
+            },
+            "logged copy",
+        );
+    }
+}
+
+/// A SNAPSHOT fence raised on the VMO between two slices: the write is refused as the unsliced one is (`Busy`), and nothing changed.
+#[test]
+fn a_write_planned_in_slices_is_refused_by_a_fence_raised_meanwhile() {
+    for stop in FEW {
+        check_scan(
+            stop,
+            &|s| {
+                let (r, c) = (s.r, s.others[0]);
+                s.w.vmos.snapshot_fence(r.id, c.id);
+            },
+            "fence",
+        );
     }
 }

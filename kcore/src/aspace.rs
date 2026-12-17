@@ -5776,7 +5776,9 @@ impl Vmos {
     /// Can the VMO take over the frame it inherits at `page` instead of copying it (KERNEL-V1-SPEC 4.3: "moves it, when no other leaf can see
     /// it")? Only from a hidden node it hangs under directly, charged to the same job, when every other child of that node already holds
     /// its own entry for the page or does not reach it: nothing else can then see the frame, and handing it over changes no one's contents
-    /// and no one's charge.     /// The node and page that hold the frame a takeover would move, if no other node sees it, **a slice at a time** (VID4, OD418 (3)): the hidden node's children are looked at in the order of their seats, at most `left` (`WALK_BUDGET` a section, shared with the climb before it) of them a
+    /// and no one's charge.
+    ///
+    /// The node and page that hold the frame a takeover would move, if no other node sees it, **a slice at a time** (VID4, OD418 (3)): the hidden node's children are looked at in the order of their seats, at most `left` (`WALK_BUDGET` a section, shared with the climb before it) of them a
     /// slice, and `Takeover::More` keeps the seat the next slice goes on from in `rs` (with the shape: a family that changed under it starts the whole decision again,
     /// `Vmos::page_found`). A walk that holds (`Resume::one_hold`) looks at them all.
     #[inline(never)]
@@ -7716,7 +7718,7 @@ impl Vmos {
     /// The bytes `offset .. offset + len` of VMO `id` were written (a `vmo_write`): the pages of a pager's VMO they touch are dirty. A frame of its
     /// own (KT13).
     #[allow(clippy::arithmetic_side_effects)]
-    // INVARIANT: `access` checked offset + len against the VMO's size, and len is not 0 when a page is marked
+    // INVARIANT: `write_range` checked offset + len against the VMO's size, and len is not 0 when a page is marked
     #[inline(never)]
     fn mark_written(&mut self, id: u64, offset: u64, len: u64) {
         if len == 0 {
@@ -7996,7 +7998,7 @@ impl Vmos {
     /// The apply of a commit's plan: the commit a RESERVE VMO's new pages are charged (the pages nobody shows a frame for, `paid`), the list for this call's commits (room
     /// for every page it would commit, allocated before the first frame is taken: KT9), and then the pages in order, a frame made (`done`, for the undo) or an inherited frame
     /// no other node sees taken over (a takeover takes no frame and is not undone: it only moves the frame to the VMO that is the one to see it, so a hidden node does not
-    /// keep a frame nobody sees, or a page would hold more frames than its owners are charged for, OD192). A refusal gives back what this call made. A frame of its own (KT13).
+    /// keep a frame nobody sees, or a page would hold more frames than its owners are charged for, OD192). A refusal gives back what this call made (a takeover already made stays, as before). Whether a takeover is allowed is read once, in `plan_recheck`, not for each page. A frame of its own (KT13).
     #[inline(never)]
     fn commit_apply<M: PhysMem>(
         &mut self,
@@ -8466,6 +8468,21 @@ impl Vmos {
     /// **In one hold**, plan and apply together (the host tests', and the kernel's own decommits that cannot end their section); the kernel's call slices the plan
     /// (`range_plan`, then `range_step_planned` in the section where it ended).
     pub fn range_step(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        out: &mut [Pfn],
+        pinned: &dyn Fn(Pfn, u32) -> bool,
+    ) -> Result<RangeStep, VmoError> {
+        if !self.range_needs_plan(id) {
+            return self.range_step_planned(jobs, id, out, pinned, None);
+        }
+        self.range_step_held(jobs, id, out, pinned)
+    }
+
+    /// `range_step` for a step that needs a plan, made and applied in one hold. A frame of its own (KT13).
+    #[inline(never)]
+    fn range_step_held(
         &mut self,
         jobs: &mut dyn JobsAt,
         id: u64,
@@ -9201,7 +9218,7 @@ impl Vmos {
         // No other node can see the inherited frame: take it over (nothing is allocated or charged; the writer's job already pays for it
         // as part of the hidden node's pages, and the node and the writer are charged to the same job)
         // (not while translations of an older version are still to be dropped: the kernel would write into a frame another address space
-        // still reads through; not for `commit`, whose undo frees what it made)
+        // still reads through; a commit takes over like a write; whether a takeover is allowed is read once for the call (`plan_recheck`), where the one-hold commit read it again for each page: a copy a commit's own page logged did not stop its next takeover then and does not now, the log entries being this VMO's own pages)
         if let (true, true, Some(Hit::Frame(pfn, false))) = (may_take, !self.copies_pending(), hit)
         {
             match self.takeover_scan(id, page, rs, &mut (crate::mapwalk::WALK_BUDGET as usize)) {
@@ -9693,6 +9710,9 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     next_gen: u64,
     /// Translations a copy-on-write fault replaced since the last `take_replaced` (MM8): other harts may still cache the old, read-only ones.
     replaced: u64,
+    /// The plan of a grow-down fault's batch commit, kept between the slices of the fault (VID4, OD419; empty, or one: the key of the batch it is for and the plan). The
+    /// fault holds the address space throughout, so no other fault uses it; a plan for another batch is thrown away.
+    grow_plan: alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
     /// Most regions this space may hold: the job's quota as the caller last set it (`set_region_limit`), never above `MAX_REGIONS` (PL8).
     region_limit: u32,
     /// The id the VMOs' lists of mappings know this space by (T207 ML1): unique among spaces, never reused (a counter), so a walker that has gone
@@ -9773,6 +9793,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
+            grow_plan: alloc::vec::Vec::new(),
             region_limit: abi::limits::MAX_REGIONS as u32,
             owner: NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             tables,
@@ -9838,6 +9859,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
+            grow_plan: alloc::vec::Vec::new(),
             region_limit: abi::limits::MAX_REGIONS as u32,
             owner,
             tables,
@@ -12119,7 +12141,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<Option<(Pfn, bool, u64)>, FaultError> {
         let (_, fetch_page) = plan.vmo_page();
         let Pg::Got { pfn, own, holder } =
-            Self::fetch_or_grow(mm, vmos, jobs, plan, fetch_page, rs)?
+            Self::fetch_or_grow(mm, vmos, jobs, plan, fetch_page, rs, &mut self.grow_plan)?
         else {
             return Ok(None);
         };
@@ -12141,15 +12163,19 @@ impl<F: PageTableFormat> AddressSpace<F> {
         plan: &FaultPlan,
         fetch_page: u64,
         rs: &mut Resume,
+        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
     ) -> Result<Pg, FaultError> {
         let fetch_vmo = plan.vmo.id;
         let flags = (plan.write, true, false);
+        // (a batch's commit under way, planned a slice at a time: the climb that found the page uncommitted is not made again)
+        if !grow.is_empty() && plan.grows {
+            return Self::grow_slice(mm, vmos, jobs, plan, fetch_page, rs, grow);
+        }
         match vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, rs) {
             // (KLIM4, OD407 (4)) a page of a grow-down mapping that was never committed: the batch that holds it is committed here, in this section (the family's
             // lock, the ledger and the frames, as `vmo_commit` takes them), and the page found again; a refusal is final
             Err(FaultError::Uncommitted) if plan.grows => {
-                Self::grow_stack(mm, vmos, jobs, plan)?;
-                vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, rs)
+                Self::grow_slice(mm, vmos, jobs, plan, fetch_page, rs, grow)
             }
             other => other,
         }
@@ -12193,22 +12219,74 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
-    ) -> Result<(), FaultError> {
-        let grow = abi::user::STACK_GROW_PAGES;
+        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+    ) -> Result<bool, FaultError> {
+        let g = abi::user::STACK_GROW_PAGES;
         let (lo, hi) = (plan.vmo_page, plan.vmo_page + plan.pages);
-        let aligned = (plan.vmo_page + plan.page) / grow * grow;
+        let aligned = (plan.vmo_page + plan.page) / g * g;
         let first = aligned.max(lo);
-        let end = (aligned + grow).min(hi);
+        let end = (aligned + g).min(hi);
+        let key = (plan.vmo.id, first, end - first);
+        Self::grow_plan_for(grow, key)?;
+        let Some((_, at)) = grow.first_mut() else {
+            return Err(FaultError::StackNoMemory);
+        };
         let mark = jobs.growth_begin();
-        let r = vmos.commit_growth(mm, jobs, plan.vmo.id, first, end - first);
+        let r = vmos.commit_step(mm, jobs, key.0, (key.1, key.2), true, at);
         jobs.growth_end(mark);
-        match r {
-            Ok(()) => Ok(()),
-            Err(VmoError::Quota) => Err(FaultError::StackQuota),
-            // (a walk over the VMO's mappings holds it off: the fault's own wait for the walk, nothing was changed)
-            Err(VmoError::Busy) => Err(FaultError::Fenced),
-            Err(_) => Err(FaultError::StackNoMemory),
+        if r != Ok(false) {
+            grow.clear();
         }
+        r.map_err(Self::grow_error)
+    }
+
+    /// What a refused grow-down batch is to the fault: final at once (CONCURRENCY rule 4); a walk that holds the VMO off is the fault's own wait for it.
+    fn grow_error(e: VmoError) -> FaultError {
+        match e {
+            VmoError::Quota => FaultError::StackQuota,
+            VmoError::Busy => FaultError::Fenced,
+            _ => FaultError::StackNoMemory,
+        }
+    }
+
+    /// The plan kept for the batch `key` (made, empty, when there is none, or one for another batch: that is no use). A frame of its own (KT13).
+    #[inline(never)]
+    fn grow_plan_for(
+        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+        key: (u64, u64, u64),
+    ) -> Result<(), FaultError> {
+        if grow.first().is_none_or(|(k, _)| *k != key) {
+            grow.clear();
+            grow.try_reserve_exact(1)
+                .map_err(|_| FaultError::StackNoMemory)?;
+            grow.push((key, PlanAt::NEW));
+        }
+        Ok(())
+    }
+
+    /// A slice of a grow-down batch's commit: the batch committed and the page found again (`Pg::Got`), or `Pg::More`: the plan spent its slice, the caller ends its section and
+    /// asks again (VID4, OD419). A frame of its own (KT13).
+    #[inline(never)]
+    fn grow_slice<M: PhysMem>(
+        mm: &mut Mm<M>,
+        vmos: &mut Vmos,
+        jobs: &mut dyn JobsAt,
+        plan: &FaultPlan,
+        fetch_page: u64,
+        rs: &mut Resume,
+        grow: &mut alloc::vec::Vec<((u64, u64, u64), PlanAt)>,
+    ) -> Result<Pg, FaultError> {
+        if !Self::grow_stack(mm, vmos, jobs, plan, grow)? {
+            return Ok(Pg::More);
+        }
+        vmos.page_for(
+            mm,
+            jobs,
+            plan.vmo.id,
+            fetch_page,
+            (plan.write, true, false),
+            rs,
+        )
     }
 
     /// What the page table shows at `page_va` for an `access` (a frame of its own: KT13).
