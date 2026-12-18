@@ -2801,7 +2801,7 @@ pub fn exit() -> ! {
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
     debug_assert!(
-        dying_get().is_empty(),
+        dying_get().is_quiet(),
         "a thread ends with destructions unpaid on its dying list (ORG1)"
     );
     // (a pager need it left and never took goes with it: the count of needs held goes down)

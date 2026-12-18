@@ -2205,7 +2205,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     }
     super::wake::pay_dying();
     debug_assert!(
-        crate::thread::dying_get().is_empty(),
+        crate::thread::dying_get().is_quiet(),
         "a call returned to user mode with its dying list unpaid (ORG1)"
     );
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one

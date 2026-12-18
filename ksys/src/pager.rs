@@ -1056,13 +1056,11 @@ fn flush_write<M: PhysMem, E: Env + ?Sized>(
     (key, area_idx): ((kcore::aspace::VmoRef, u64), Option<(usize, u64)>),
 ) -> Step {
     let w = env.write(end, msg);
-    let _ = ipc::with_pager(env.reg(), obj, |p| {
-        p.waiters.last_write = match &w {
-            Ok(()) => 0,
-            Err(s) => s.code(),
-        }
-    });
-    let again = flush_claim_done(env, obj, (key, area_idx), w.is_ok());
+    let code = match &w {
+        Ok(()) => 0,
+        Err(s) => s.code(),
+    };
+    let again = flush_claim_done(env, obj, (key, area_idx), (w.is_ok(), code));
     match w {
         Ok(()) => Step::Go,
         Err(Status::PeerClosed) | Err(Status::BadHandle) => {
@@ -1096,16 +1094,18 @@ fn flush_claim_done<E: Env + ?Sized>(
     env: &E,
     obj: ObjId,
     (key, area_idx): ((kcore::aspace::VmoRef, u64), Option<(usize, u64)>),
-    written: bool,
+    (written, code): (bool, i32),
 ) -> bool {
     ipc::with_pager(env.reg(), obj, |p| match area_idx {
         Some((idx, seq)) => {
+            p.waiters.last_write = code;
             if let Some(a) = p.area.as_deref_mut() {
                 a.claim_done(idx, seq, written);
             }
             false
         }
         None => {
+            p.waiters.last_write = code;
             let mut again = false;
             env.list(&mut p.waiters, &mut |l| {
                 again = kcore::pager::claim_done(l, key, written)

@@ -69,7 +69,12 @@ fn kill(w: &World, p: P) {
     let mut sec = Section::new();
     let mut cx = Kobjs::new(&w.reg, &mut sec);
     let _ = w.tab.lock().unwrap().close(&mut cx, p.user);
+    // (AVR1: the payer reaps only when its own list carries the pager's bit (`StepOut::dead_peers`, the one `call::pay` looks at), after its payment)
+    let bit = cx.dying().to_words()[2] & (1u32 << CLOSE_PAGER) != 0;
     while cx.take_cleanup().is_some() {}
+    if bit {
+        run(w);
+    }
 }
 
 /// The last handle to pager `p` goes: its body leaves its job's list and its kernel end is closed (`pager_destroyed`).
@@ -148,20 +153,8 @@ fn model() {
             p
         })
     };
-    let scanner = {
-        let w = w.clone();
-        thread::spawn(move || {
-            for _ in 0..3 {
-                run(&w);
-                thread::yield_now();
-            }
-        })
-    };
     killer.join().unwrap();
     let p5 = maker.join().unwrap();
-    scanner.join().unwrap();
-    // (the reap the last death's payer makes)
-    run(&w);
     let found = w.found.lock().unwrap().clone();
     for (o, n) in &found {
         assert_eq!(*n, 1, "{o:?} found {n} times");
