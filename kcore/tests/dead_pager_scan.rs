@@ -14,7 +14,7 @@ use abi::rights::Rights;
 use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, KObj, Kobjs, Quota};
-use kcore::job::{JobId, Jobs, Limits, PressureCursor};
+use kcore::job::{JobId, Jobs, Limits};
 use kcore::object::{ObjId, Registry, CLOSE_PAGER};
 use kcore::observe::Section;
 use shuttle::sync::Mutex;
@@ -177,11 +177,18 @@ fn model() {
 fn every_dead_pager_is_found_once() {
     let f = Arc::new(model);
     let (g, h) = (f.clone(), f.clone());
-    shuttle::Runner::new(
-        shuttle::scheduler::PctScheduler::new_from_seed(0, 3, 300),
-        Default::default(),
-    )
-    .run(move || h());
+    // (T346, OD160: PCT runs of known seeds, so that `fault-pager-dead-store` is caught on every run, not on most. A seed names a run of 300 PCT schedules of this
+    // model over this code, and about one seed in eleven shows the fault: when a change moves the schedules and the control is no longer caught
+    // (`scripts/neg_control.sh` says so), run seeds `0..` of `PctScheduler::new_from_seed(seed, 3, 300)` with the fault and put the ones that fail here. The io-vmo-async
+    // epic moved them: the one seed 0 that was here caught nothing any more, and a random search missed it in a million schedules.)
+    for seed in [3, 13, 17, 35, 67] {
+        let h = h.clone();
+        shuttle::Runner::new(
+            shuttle::scheduler::PctScheduler::new_from_seed(seed, 3, 300),
+            Default::default(),
+        )
+        .run(move || h());
+    }
     shuttle::check_random(move || f(), 1000);
     shuttle::check_pct(move || g(), 1000, 3);
 }
