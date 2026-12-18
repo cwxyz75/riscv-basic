@@ -78,6 +78,28 @@ impl Drop for Request {
     }
 }
 
+/// Bind the read request [`Reader::handle`] names on `port` under `key` (top bit set or otherwise not a key of the caller's other objects): `ONESHOT` for READABLE, so the completion
+/// arrives once. For a server that has no [`crate::service::Core`] (the shell's own port): `Core::bind_read` is this on the core's port. `false` if the reader has no request or the port cannot
+/// bind it (`QUOTA`, `NO_MEMORY`: the caller ends the read, dropping the reader, which cancels it).
+pub fn bind(port: u64, r: &Reader, key: u64) -> bool {
+    r.handle().is_some_and(|h| {
+        sys::port_bind_flags(
+            port,
+            h,
+            abi::signals::READABLE,
+            key,
+            abi::port_flags::ONESHOT,
+        )
+        .status
+            == 0
+    })
+}
+
+/// Arm the `ONESHOT` binding of `key` on `port` again (see [`Advance::rebind`]).
+pub fn rearm(port: u64, key: u64) -> bool {
+    sys::port_rearm(port, key).status == 0
+}
+
 /// Where a [`Reader`]'s bytes go.
 #[derive(Debug)]
 pub enum Sink {

@@ -2,7 +2,7 @@
 //! IOMMU. It moves frames between the device and the stack through the shared rings and **never maps a packet pool** into its own
 //! address space (the stack owns packet memory; the driver knows only slot numbers and lengths, and the pools' I/O addresses). It
 //! negotiates `VIRTIO_F_VERSION_1`, `VIRTIO_F_ACCESS_PLATFORM` (without which the device would bypass the IOMMU) and
-//! `VIRTIO_NET_F_MAC`, and refuses every other feature the PCI device offers (checksum offload, GSO, mergeable receive buffers,
+//! `VIRTIO_NET_F_MAC`, and refuses every other feature the PCI device offers (checksum by the device, GSO, mergeable receive buffers,
 //! which would change the header's size, the control queue).
 //!
 //! Handles (startup message, all from its supervisor `netsup`, which claimed the function from `devmgr`): `NetMmio` (a VMO over the
@@ -582,7 +582,7 @@ fn device_init(
         virtio::Error::MissingFeature(_) => EXIT_NO_VERSION_1,
         _ => EXIT_FEATURES,
     })?;
-    // only VERSION_1, ACCESS_PLATFORM and MAC: no checksum offload, no GSO, no mergeable buffers, no control queue
+    // only VERSION_1, ACCESS_PLATFORM and MAC: no checksum by the device, no GSO, no mergeable buffers, no control queue
     if accepted != F_MAC | virtio::feature::REQUIRED {
         return Err(EXIT_FEATURES);
     }

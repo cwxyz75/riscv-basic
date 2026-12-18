@@ -538,14 +538,13 @@ def main():
     if rest != [b"hello", b"world!", b"d/", b"d/a.txt", b"d/b.txt"]:
         fail(s, f"tar: extract and the pipe through gzip: {rest}")
     # a spawn request whose strings are in a VMO of the program's own pager (T377: a VMO is legal tender): the shell asks the pager, waits for it
-    # in a thread of its own, serves another program's request meanwhile, and starts the program when the pager has supplied its pages
+    # with a read request charged to that program, serves another program's request meanwhile, and starts the program when the pager has supplied its pages
     step(b"hello shellpager\n", [b"$ hello shellpager", b"stalled: the shell asked this program's pager for a page",
                                   b"served meanwhile: another program's request, while this one waited for the pager",
                                   b"released: status 0, the child was given every argument"],
          "a spawn request that waits for its program's pager does not hold up another program's")
-    # a program that leaves while the shell waits for its pager: the shell cancels the thread that waits (the session allows 64 threads in all, so a thread
-    # left behind by each of 70 such programs would end the shell's ability to start anything; the programs' pagers go with them, so this holds for a thread
-    # that ends with its pager as well: the cancel itself is tested exactly for the thread, in the suite)
+    # a program that leaves while the shell waits for its pager: the shell drops the pending request, which closes its read request (70 such programs, one after
+    # another: nothing is left behind of any of them; the cancel's ledger is tested exactly in the suite, `a_cancelled_read_request_returns_its_memory`)
     step(b"hello shellpager gone\n", [b"$ hello shellpager gone", b"left: the request was dropped while the shell waited for the pager"],
          "a program that leaves its request while the shell waits for its pager")
     for _ in range(70):
@@ -1056,6 +1055,39 @@ def main():
     if line != BANNER:  # (the echoed `exit` ended the prompt's line)
         fail(s, f"after exit: expected a new banner, got {line!r}")
     step(b"echo fresh\n", [b"$ echo fresh", b"fresh"], "the new session works")
+    # AVR5 (OD416) (in the new session, so that the job numbers the tests above count are not disturbed): the shell reads the strings of a program's request with read requests charged to that program, and has no thread for any of them: sixteen programs
+    # whose requests wait for their own pagers at once (`hello shellpager many` starts them and says when each has been asked), the job stopped with Ctrl-Z so that the
+    # shell is the shell's again, the session's thread count (`/proc/threads`) is exactly the seventeen programs' (with a thread for each request it would be 33 more than
+    # before), a further command runs, and the job goes on: every request is answered and every program is given every argument. No step waits for a time.
+    def session_threads():
+        s.prompt()
+        s.p.stdin.write(b"cat /proc/threads\n")
+        s.p.stdin.flush()
+        what = "the session's live threads"
+        echoed = s.next_line(what)
+        if echoed != b"$ cat /proc/threads":
+            fail(s, f"{what}: expected the command's echo, got {echoed!r}")
+        n = s.next_line(what)
+        if not n.isdigit():
+            fail(s, f"{what}: expected a number, got {n!r}")
+        return int(n)
+    threads_before = session_threads()
+    step(b"hello shellpager many\n", [b"$ hello shellpager many", b"held: sixteen programs wait for their pagers"],
+         "sixteen programs have a spawn request pending in the shell, each on its own pager")
+    s.wait_for_prompt = False
+    step(b"\x1a", [b"^Z", b"[1]+  Stopped  hello shellpager many"], "the job is stopped with its sixteen requests pending")
+    s.wait_for_prompt = True
+    threads_during = session_threads()
+    if threads_during != threads_before + 17:
+        fail(s, f"the session has {threads_during} threads with sixteen requests pending, {threads_before} before: the seventeen programs add 17, the shell none")
+    step(b"echo a seventeenth command runs while sixteen requests wait\n",
+         [b"$ echo a seventeenth command runs while sixteen requests wait", b"a seventeenth command runs while sixteen requests wait"],
+         "the shell serves a command while sixteen requests wait for their programs' pagers")
+    step(b"fg\n", [b"$ fg", b"hello shellpager many"], "the job goes on")
+    s.wait_for_prompt = False
+    step(b"go\n", [b"go", b"released: sixteen requests were answered, each program was given every argument"], "every request is answered when its pager supplies the pages")
+    s.wait_for_prompt = True
+
 
     # halt: init ends the session and the kernel checks for leaks
     step(b"halt\n", [b"$ halt"], "halt")

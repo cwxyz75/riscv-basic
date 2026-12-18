@@ -119,22 +119,41 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
     })
 }
 
-/// The launcher's reply: `txid:u32, status:i32` (and the process handle in the handle array
-/// on success).
+/// The reply's version (AVR4, OD416, S4-SPEC amendment of 2026-12-16 item 2): 2 gives the asker the program's **job** beside its process. (Version 1, up to
+/// AVR3, was `txid:u32, status:i32` with the process handle alone, and has no version word: a reply of that shape is refused.)
+pub const REPLY_VERSION: u32 = 2;
+/// The length of a reply: `txid:u32, status:i32, version:u32`.
+pub const REPLY_LEN: usize = 12;
+/// The handles a reply carries: on success (status 0) the program's process, then the program's job duplicated with MANAGE and TRANSFER only (the asker names
+/// it as the payer of what it reads for that program, and closes it when the program is reaped); none for any other status.
+pub const REPLY_HANDLES: usize = 2;
+
+/// How many handles a reply of `status` carries.
+pub fn reply_handles(status: i32) -> usize {
+    if status == 0 {
+        REPLY_HANDLES
+    } else {
+        0
+    }
+}
+
+/// The launcher's reply: `txid:u32, status:i32, version:u32` (and, on success, the process handle and the program's job in the handle array).
 pub fn encode_reply(txid: u32, status: i32) -> Vec<u8> {
     reply_bytes(txid, status).to_vec()
 }
 
 /// The bytes of [`encode_reply`], with no allocation.
-pub fn reply_bytes(txid: u32, status: i32) -> [u8; 8] {
-    let mut b = [0u8; 8];
+pub fn reply_bytes(txid: u32, status: i32) -> [u8; REPLY_LEN] {
+    let mut b = [0u8; REPLY_LEN];
     b[0..4].copy_from_slice(&txid.to_le_bytes());
     b[4..8].copy_from_slice(&status.to_le_bytes());
+    b[8..12].copy_from_slice(&REPLY_VERSION.to_le_bytes());
     b
 }
 
+/// A reply's transaction id and status; `None` for one of another length or version (an old launcher's reply is refused).
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32)> {
-    if b.len() != 8 {
+    if b.len() != REPLY_LEN || rd_u32(b, 8)? != REPLY_VERSION {
         return None;
     }
     Some((rd_u32(b, 0)?, rd_u32(b, 4)? as i32))

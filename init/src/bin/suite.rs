@@ -30423,6 +30423,75 @@ fn start_launcher_with_jobs_limited(
     Ok((p, mine, bi, programs))
 }
 
+/// A launcher in a job of its own, with two client connections, to read **its own ledger** (AVR4): the launcher's process, our end of its first and second
+/// connections, the boot image VMO, the job the programs' jobs are made under, and the job the launcher itself runs in.
+struct LauncherRig {
+    lp: u64,
+    ch: u64,
+    ch2: u64,
+    bi: u64,
+    programs: u64,
+    own: u64,
+}
+
+fn start_launcher_rig() -> Result<LauncherRig, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/launcher")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (mine, theirs) = channel()?;
+    let (mine2, theirs2) = channel()?;
+    let root = root_job()?;
+    let programs = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let own = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let theirs_jobs = ok(
+        sys::handle_duplicate(programs, Rights::SAME.0),
+        "dup the programs' job",
+    )?
+    .a1 as u64;
+    let s = Startup {
+        args: vec![b"launcher".to_vec()],
+        roles: vec![
+            (Role::ServiceLaunch, 0),
+            (Role::Job, 1),
+            (Role::ServiceLaunchSecond, 2),
+        ],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let lp = image
+        .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2], own)
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn the launcher: {e:?}"));
+            d
+        })?;
+    Ok(LauncherRig {
+        lp,
+        ch: mine,
+        ch2: mine2,
+        bi,
+        programs,
+        own,
+    })
+}
+
+/// What the launcher's own job holds that a request of a client could make it hold: its threads, objects, kernel bytes and queued data (not its heap's pages, which
+/// the launcher's allocator keeps once it has grown).
+fn ledger_of(j: u64) -> Result<[u64; 4], Detail> {
+    Ok([
+        job_use(j, R::Threads)?.0,
+        job_use(j, R::Objects)?.0,
+        job_use(j, R::KernelBytes)?.0,
+        job_use(j, R::IpcBytes)?.0,
+    ])
+}
+
 /// Ask the launcher to spawn the image at (offset, len) of `bi`, with `startup` and `forward`
 /// handles. Returns (status, process handle if any).
 fn ask_launcher(
@@ -30491,8 +30560,21 @@ fn send_launcher(
     Ok(())
 }
 
-/// The launcher's answer to request `txid`, waiting up to `ticks`: (status, the process handle if one came).
+/// The launcher's answer to request `txid`, waiting up to `ticks`: (status, the process handle if one came). The program's job that comes with it (AVR4) is closed
+/// here: a test that names it asks for `launcher_reply_job`.
 fn launcher_reply(ch: u64, txid: u32, ticks: u64) -> Result<(i32, Option<u64>), Detail> {
+    let (status, got) = launcher_reply_job(ch, txid, ticks)?;
+    Ok((
+        status,
+        got.map(|(p, j)| {
+            sys::handle_close(j);
+            p
+        }),
+    ))
+}
+
+/// `launcher_reply`, and the program's job (AVR4: MANAGE and TRANSFER only, the version's second handle) beside the process: (status, (process, job) if they came).
+fn launcher_reply_job(ch: u64, txid: u32, ticks: u64) -> Result<(i32, Option<(u64, u64)>), Detail> {
     let w = sys::object_wait(
         ch,
         sig::READABLE | sig::PEER_CLOSED,
@@ -30500,12 +30582,17 @@ fn launcher_reply(ch: u64, txid: u32, ticks: u64) -> Result<(i32, Option<u64>), 
     );
     ensure_eq!(w.status, 0, "the launcher answered");
     let mut buf = [0u8; 16];
-    let mut h = [0u64; 1];
-    let r = sys::channel_read(ch, buf.as_mut_ptr(), 16, h.as_mut_ptr(), 1);
+    let mut h = [0u64; 2];
+    let r = sys::channel_read(ch, buf.as_mut_ptr(), 16, h.as_mut_ptr(), 2);
     ensure_eq!(r.status, 0, "read the reply");
     let (id, status) = launch::decode_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(id, txid, "the reply is for this request");
-    Ok((status, if r.a2 == 1 { Some(h[0]) } else { None }))
+    ensure_eq!(
+        r.a2,
+        launch::reply_handles(status),
+        "the reply carries the process and the job on success and nothing else"
+    );
+    Ok((status, (r.a2 == 2).then_some((h[0], h[1]))))
 }
 
 fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail> {
@@ -30593,9 +30680,19 @@ fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     ensure_eq!(job_use(programs, R::Jobs)?.0, 0, "no job below it yet");
     let (off, len) = image_entry(bi, b"bin/hello")?;
     let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"x"])?;
-    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w])?;
+    send_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w], 0)?;
+    let (status, got) = launcher_reply_job(ch, 1, 10_000)?;
     ensure_eq!(status, 0, "the launcher started it");
-    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let (proc, pjob) = got.ok_or_else(|| msg_at(line!()))?;
+    // (AVR4: the answer carries the program's job, with MANAGE and TRANSFER and no other right: the asker names it as the payer of what it reads for the program)
+    ensure_eq!(
+        sys::handle_basic(pjob)
+            .map_err(|r| detail_of("HANDLE_BASIC", r))?
+            .rights as u32,
+        Rights::MANAGE.0 | Rights::TRANSFER.0,
+        "the job handle has MANAGE and TRANSFER only"
+    );
+    sys::handle_close(pjob);
     ensure_eq!(
         job_use(programs, R::Jobs)?.0,
         1,
@@ -52695,14 +52792,19 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
 /// of its pages supplied).
 fn pager_copy_of(v: u64) -> Result<PagerCopy, Detail> {
     let n = ok(sys::vmo_size(v), "the strings' size")?.a1 as u64;
-    let pages = n.div_ceil(4096);
     let mut bytes = vec![0u8; n as usize];
     ensure_eq!(sys::vmo_read_all(v, 0, &mut bytes), 0, "the strings read");
+    pager_copy_of_bytes(&bytes, 377)
+}
+
+/// A pager's VMO of the test's own that holds `bytes` (rounded up to pages) under the pager's key `key`, none of its pages supplied (`supply_from`).
+fn pager_copy_of_bytes(bytes: &[u8], key: u64) -> Result<PagerCopy, Detail> {
+    let pages = (bytes.len() as u64).div_ceil(4096);
     let src = ok(sys::vmo_create_bytes(pages * 4096, 0, 0), "the source")?.a1 as u64;
-    ensure_eq!(sys::vmo_write_all(src, 0, &bytes), 0, "the source written");
+    ensure_eq!(sys::vmo_write_all(src, 0, bytes), 0, "the source written");
     let pg = ok(sys::pager_create(), "a pager")?;
     let pv = ok(
-        sys::pager_create_vmo(pg.a1 as u64, 377, pages * 4096, 0),
+        sys::pager_create_vmo(pg.a1 as u64, key, pages * 4096, 0),
         "the pager's VMO",
     )?
     .a1 as u64;
@@ -52770,14 +52872,41 @@ fn hello_took_every_argument(in_w: u64, out_r: u64, proc: u64) -> Outcome {
     Ok(())
 }
 
-/// LLIM3 and T377 (OD406, OD408): **a VMO is legal tender**: no server refuses the VMO that carries a startup's strings for what backs it. The launcher takes a
-/// split startup (4,000 arguments: its strings are over the inline limit) and the program is given every one and finds the handle it came in closed (`hello`'s
-/// `args child` asks the kernel about the value). The same request with a VMO of the sender's **own pager**, none of whose pages is supplied, is *accepted*: the
-/// launcher asks the pager (the test sees the request) and answers nothing while the page is missing, and when the pager supplies it the program starts and is
-/// given every argument. And a program started directly with such a VMO as its strings (a parent that hands a child a pager's VMO) waits for the pages
-/// itself and is given them all.
+/// A start's program, ended: killed, waited for and its handle closed.
+fn end_program(proc: u64) -> Outcome {
+    ensure_eq!(st(sys::process_kill(proc, 1)), Some(S::Ok), "kill it");
+    wait_ended(proc, 5000)?;
+    sys::handle_close(proc);
+    Ok(())
+}
+
+/// A start of `hello x` (it waits for its input, and is ended at once) on another connection of the launcher: the status it answers.
+fn a_start_on_the_other_connection(rig: &LauncherRig, txid: u32) -> Outcome {
+    let (off, len) = image_entry(rig.bi, b"bin/hello")?;
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"x"])?;
+    let (status, proc) = ask_launcher(rig.ch2, rig.bi, txid, off, len, &bytes, &[in_r, out_w])?;
+    ensure_eq!(
+        status,
+        0,
+        "a start on the other connection is answered while the first one waits for a pager"
+    );
+    end_program(proc.ok_or_else(|| msg_at(line!()))?)?;
+    for h in [in_w, out_r] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// LLIM3, T377 and AVR4 (OD406, OD408, OD416): **a VMO is legal tender**: no server refuses the VMO that carries a startup's strings, or the image, for what backs it.
+/// The launcher takes a split startup (4,000 arguments: its strings are over the inline limit) and the program is given every one and finds the handle it came in
+/// closed (`hello`'s `args child` asks the kernel about the value). The same request with a VMO of the sender's **own pager**, none of whose pages is supplied, is
+/// *accepted*: the launcher asks the pager (the test sees the request) and answers nothing while the page is missing, **a second start on another connection is
+/// answered meanwhile**, and when the pager supplies the page the first starts and is given every argument. The same for an image that is a pager VMO of the test's
+/// with its pages unsupplied. And a program started directly with such a VMO as its strings (a parent that hands a child a pager's VMO) waits for the pages itself and
+/// is given them all.
 fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
-    let (_lp, ch, bi) = start_launcher()?;
+    let rig = start_launcher_rig()?;
+    let (ch, bi) = (rig.ch, rig.bi);
     let (off, len) = image_entry(bi, b"bin/hello")?;
     // an ordinary VMO
     let (bytes, hs, in_w, out_r) = split_hello_request()?;
@@ -52803,15 +52932,50 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
         (377, 1),
         "the launcher asked the client's pager for a page"
     );
-    let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, sys::clock_get() + 100);
+    let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, sys::clock_get());
     ensure_eq!(
         st(w),
         Some(S::TimedOut),
         "no answer while the page is missing"
     );
+    a_start_on_the_other_connection(&rig, 1)?;
     supply_from(pg, pv, src, 0)?;
     let (status, proc) = launcher_reply(ch, 2, 10_000)?;
     ensure_eq!(status, 0, "the launcher started it when the pager answered");
+    hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+    // the image in a pager VMO of the test's: the same
+    let mut image = vec![0u8; len as usize];
+    ensure_eq!(sys::vmo_read_all(bi, off, &mut image), 0, "the image read");
+    let PagerCopy {
+        pager: ipg,
+        requests: ipch,
+        sent: isent,
+        own: ipv,
+        src: isrc,
+    } = pager_copy_of_bytes(&image, 378)?;
+    sys::handle_close(isent);
+    let (bytes, hs, in_w, out_r) = split_hello_request()?;
+    send_launcher(ch, ipv, 3, 0, len, &bytes, &hs, 0)?;
+    let (key, _at, _n, kind) = pager_request_within(ipch, 30_000)?;
+    ensure_eq!(
+        (key, kind),
+        (378, 1),
+        "the launcher asked the client's pager for a page of the image"
+    );
+    let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, sys::clock_get());
+    ensure_eq!(
+        st(w),
+        Some(S::TimedOut),
+        "no answer while the image's page is missing"
+    );
+    a_start_on_the_other_connection(&rig, 2)?;
+    supply_from(ipg, ipv, isrc, 0)?;
+    let (status, proc) = launcher_reply(ch, 3, 10_000)?;
+    ensure_eq!(
+        status,
+        0,
+        "the launcher started it when the image's pager answered"
+    );
     hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
     // a program started with a pager's VMO for its strings: its first page is supplied first (the spawner's label reads it), the rest while the program waits
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
@@ -52840,19 +53004,31 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     ensure_eq!((key, at), (377, 4096), "the program asks for the next page");
     supply_from(pg2, pv2, src2, 1)?;
     hello_took_every_argument(in_w, out_r, proc)?;
-    for h in [src, src2, pg, pg2, pch, pch2, pv, pv2] {
+    for h in [src, src2, isrc, pg, pg2, ipg, pch, pch2, ipch, pv, pv2, ipv] {
         sys::handle_close(h);
     }
     Ok(())
 }
 
-/// T377: a pager the client controls stalls its own request and nothing else: the launcher's loop stays free while a request waits for the client's pager, so the
-/// client closing its channel ends the launcher's wait (it sees the channel close at once, as it could not if the loop were stuck in the read) and the jobs it
-/// made hold nothing. That the thread itself is gone and its memory returned is `a_cancelled_request_thread_is_gone_and_its_memory_returned`'s: the launcher has
-/// one client and ends with it, so its own exit would free the thread whatever the cancel did.
+/// T377 and AVR4: a pager the client controls stalls its own start and nothing else, and **a start that waits is the program's, not the launcher's**: the launcher
+/// has one thread (its loop's) before, while a start waits for the client's pager and after; its own job's ledger (objects, kernel bytes, queued data) is what it was
+/// while the start's job and its copy of the strings, its request and its buffer are charged below `programs`; a start on another connection is answered meanwhile;
+/// and when the client closes its connection the start is dropped, so the program's job is gone and `programs` holds nothing, with the launcher still serving.
 fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
-    let (lp, ch, bi, programs) = start_launcher_with_jobs()?;
-    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let rig = start_launcher_rig()?;
+    let (off, len) = image_entry(rig.bi, b"bin/hello")?;
+    // (a start of the same size first, on the other connection, so that the launcher's heap has grown to what a start needs: what the heap's pages cost is the
+    // launcher's own, once, and is not what is measured)
+    {
+        let (bytes, hs, in_w, out_r) = split_hello_request()?;
+        let (status, proc) = ask_launcher(rig.ch2, rig.bi, 9, off, len, &bytes, &hs)?;
+        ensure_eq!(status, 0, "the warm-up start");
+        hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
+        job_settled(rig.programs, R::Processes, 0)?;
+    }
+    let own_before = ledger_of(rig.own)?;
+    ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
+    let below_before = ledger_of(rig.programs)?;
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
     let PagerCopy {
         pager: pg,
@@ -52863,30 +53039,78 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     } = pager_copy_of(hs[2])?;
     sys::handle_close(hs[2]);
     hs[2] = sent;
-    send_launcher(ch, bi, 1, off, len, &bytes, &hs, 0)?;
-    let (key, _at, _n, _kind) = pager_request_within(pch, 30_000)?;
+    send_launcher(rig.ch, rig.bi, 1, off, len, &bytes, &hs, 0)?;
+    let (key, _at, n, _kind) = pager_request_within(pch, 30_000)?;
     ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
-    // the client goes
-    sys::handle_close(ch);
-    wait_ended(lp, 5000)?;
-    ensure_eq!(
-        sys::process_exit_code(lp).a1 as i64,
-        0,
-        "the launcher saw its client go and ended"
+    ensure!(n > 0, "the request asks for bytes");
+    // (the queued bytes the launcher's own job is charged for a pending start are a port packet's, tens of bytes; the request's buffer, 40,010 bytes, is the program's)
+    let own_now = ledger_of(rig.own)?;
+    ensure!(
+        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        "the pending start charges the launcher's own job no thread, object, kernel byte or request buffer: {own_now:?}, was {own_before:?}"
     );
-    job_settled(programs, R::Processes, 0)?;
-    job_settled(programs, R::Pages, 0)?;
-    for h in [in_w, out_r, src, pg, pch, pv, programs] {
+    ensure_eq!(
+        job_use(rig.programs, R::Jobs)?.0,
+        1,
+        "the program's job is made"
+    );
+    let below = ledger_of(rig.programs)?;
+    ensure!(
+        below[2] > below_before[2] && below[3] > below_before[3],
+        "the request's record and buffer are on the program's job: kernel bytes {} (were {}), queued bytes {} (were {})",
+        below[2],
+        below_before[2],
+        below[3],
+        below_before[3]
+    );
+    ensure!(
+        job_use(rig.programs, R::Pages)?.0 >= 10,
+        "and so is the copy of the strings"
+    );
+    // another connection is served meanwhile
+    a_start_on_the_other_connection(&rig, 1)?;
+    let own_now = ledger_of(rig.own)?;
+    ensure!(
+        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        "the launcher's own job is what it was after another start too: {own_now:?}, was {own_before:?}"
+    );
+    // the client goes
+    sys::handle_close(rig.ch);
+    // (the launcher takes its port's events in order: this start is answered after the closing was seen and its start dropped)
+    a_start_on_the_other_connection(&rig, 2)?;
+    job_settled(rig.programs, R::Processes, 0)?;
+    job_settled(rig.programs, R::Pages, 0)?;
+    usage_settles(rig.programs, R::Jobs, 0, 20_000)?;
+    ensure_eq!(
+        ledger_of(rig.programs)?,
+        below_before,
+        "the program's job is gone and nothing is left below `programs`"
+    );
+    let own_now = ledger_of(rig.own)?;
+    ensure!(
+        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        "the launcher's own job is what it was, with one thread throughout: {own_now:?}, was {own_before:?}"
+    );
+    // (the launcher serves on: it ends with its last client)
+    sys::handle_close(rig.ch2);
+    wait_ended(rig.lp, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(rig.lp).a1 as i64,
+        0,
+        "the launcher ended with its clients"
+    );
+    for h in [in_w, out_r, src, pg, pch, pv, rig.programs, rig.own] {
         sys::handle_close(h);
     }
     Ok(())
 }
 
-/// T377: a request thread that waits for a pager nobody serves is cancelled, and **its thread is gone and its memory returned**: `hello offload` (a program in a job
-/// of its own) starts an `rt::offload::Task` that reads a pager's VMO (`strings`: as the shell reads a request's strings) or spawns from it (`image`: as the
-/// launcher spawns from a client's image), says `ready` when its pager has been asked, and cancels the task when told. The job holds two threads while the task waits
-/// and one after the cancel, and the pages its stack was charged are back.
-fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
+/// AVR5 (OD416): a read request that waits for a pager nobody serves is cancelled by its close or by its program's end, and **no thread ever existed**, so the paying job's
+/// ledger is what it was and its thread count one before, while the request waits and after. `hello aread` (a program in a job of its own) makes a `rt::aread::Reader`
+/// on a VMO of its own pager (as a server reads a client's strings), says `start`, `ready` once the pager has been asked and `cancelled` when told `c` (the reader dropped);
+/// told `x` it ends with the request pending (the kernel cancels it with the process). The job's objects, kernel bytes and queued bytes (the request's record and buffer)
+/// are above their start while it waits and exactly what they were after the cancel; its threads are one throughout; and after the `x` the job holds nothing.
+fn a_cancelled_read_request_returns_its_memory() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
     let image = rt::spawn::ImageRef {
@@ -52895,9 +53119,9 @@ fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
         len,
     };
     let root = root_job()?;
-    for mode in [&b"strings"[..], b"image"] {
+    for tell in [&b"c"[..], b"x"] {
         let lj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"offload", mode])?;
+        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"aread"])?;
         let p = image
             .spawn_in(&bytes, &[in_r, out_w], lj)
             .map_err(|_| msg_at(line!()))?;
@@ -52909,38 +53133,56 @@ fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
             ensure!(b[..r.a1].starts_with(want), "it says {:?}", want);
             Ok(())
         };
-        say(b"ready")?;
+        say(b"start")?;
+        let before = ledger_of(lj)?;
+        ensure_eq!(before[0], 1, "one thread, the program's own");
         ensure_eq!(
-            job_use(lj, R::Threads)?.0,
-            2,
-            "the thread that waits for the pager"
-        );
-        let busy = job_use(lj, R::Pages)?.0;
-        ensure_eq!(
-            sys::socket_write(in_w, b"c".as_ptr(), 1).status,
+            sys::socket_write(in_w, b"b".as_ptr(), 1).status,
             0,
-            "told to cancel"
+            "told to make the request"
         );
-        say(b"cancelled")?;
-        // (the thread ends on its own time after the interrupt: wait for the count, bounded)
-        let until = sys::clock_get() + 10_000;
-        while job_use(lj, R::Threads)?.0 > 1 && sys::clock_get() < until {
-            rt::io::nap(2);
-        }
+        say(b"ready")?;
+        let during = ledger_of(lj)?;
         ensure_eq!(
-            job_use(lj, R::Threads)?.0,
+            during[0],
             1,
-            "the thread is gone after the cancel"
+            "no thread waits for the pager: one thread while the request is pending"
         );
-        let after = job_use(lj, R::Pages)?.0;
         ensure!(
-            after < busy,
-            "the thread's stack was returned: {after} pages held, {busy} while it waited"
+            during[2] > before[2] && during[3] >= before[3] + 65536,
+            "the request's record and its 64 KiB buffer are charged to the job: kernel bytes {} (were {}), queued bytes {} (were {})",
+            during[2],
+            before[2],
+            during[3],
+            before[3]
         );
-        sys::handle_close(in_w);
+        ensure_eq!(
+            sys::socket_write(in_w, tell.as_ptr(), 1).status,
+            0,
+            "told what to do"
+        );
+        if tell == b"c" {
+            say(b"cancelled")?;
+            ensure_eq!(
+                ledger_of(lj)?,
+                before,
+                "a closed request returns every byte, and there was never a second thread"
+            );
+            sys::handle_close(in_w);
+        } else {
+            // (the program ends with its request pending: the kernel closes it with the process)
+            sys::handle_close(in_w);
+        }
         wait_ended(p, 5000)?;
         sys::handle_close(p);
         sys::handle_close(out_r);
+        job_quiet(lj)?;
+        ensure_eq!(
+            ledger_of(lj)?,
+            [0, 0, 0, 0],
+            "after the program ends (told {:?}) the job holds nothing: threads, objects, kernel bytes, queued bytes",
+            core::str::from_utf8(tell).unwrap_or("?")
+        );
         job_settled(lj, R::Pages, 0)?;
         sys::handle_close(lj);
     }
@@ -61213,8 +61455,8 @@ pub fn app_main() -> i32 {
             a_stalled_strings_pager_ends_with_its_client,
         ),
         (
-            "a_cancelled_request_thread_is_gone_and_its_memory_returned",
-            a_cancelled_request_thread_is_gone_and_its_memory_returned,
+            "a_cancelled_read_request_returns_its_memory",
+            a_cancelled_read_request_returns_its_memory,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",

@@ -31,8 +31,6 @@ pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
 #[cfg(feature = "heap")]
-pub mod offload;
-#[cfg(feature = "heap")]
 pub mod pipeline;
 pub mod random;
 pub mod resolve;
@@ -912,8 +910,8 @@ pub mod sys {
         }
     }
     /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more), each made again on RETRY (a page that was not there is now): the
-    /// first failing piece's status, or 0. It waits for as long as a pager takes to supply a page of the VMO: a server calls it on a client's VMO only in a
-    /// thread that may wait (`rt::offload`).
+    /// first failing piece's status, or 0. It waits for as long as a pager takes to supply a page of the VMO: a server never calls it on a client's VMO: it makes
+    /// read requests (`crate::aread`).
     pub fn vmo_read_all(vmo: u64, offset: u64, buf: &mut [u8]) -> i32 {
         let mut at = 0usize;
         while at < buf.len() {
@@ -1859,7 +1857,8 @@ pub mod sys {
             [thread as usize, kind as usize, buf as usize, len, 0, 0],
         )
     }
-    /// Reserved (T56): always NOT_SUPPORTED for a valid thread handle.
+    /// End the blocking call `thread` is in (`object_wait`, `port_wait`, `futex_wait`, `channel_call`) with INTERRUPTED; a thread in none has its next blocking call ended so (the interrupt stays pending). Needs MANAGE on
+    /// the thread. A signal handler's wait and the C library's cancellation use it (SIG4); no server uses it to end a read of a client's memory (that is a read request, `crate::aread`).
     pub fn thread_interrupt(thread: u64) -> Ret {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }

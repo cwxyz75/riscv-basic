@@ -333,8 +333,8 @@ fn run_program(
         0,
     );
     sys::handle_close(in_w); // an empty stdin: end of stream at once
-    let proc = match proc {
-        Ok(p) => p,
+    let (proc, job) = match proc {
+        Ok(l) => (l.proc, l.job),
         Err(status) => {
             sys::handle_close(out_r);
             return alloc::format!(
@@ -361,10 +361,13 @@ fn run_program(
     if w.status != 0 {
         sys::process_kill(proc, -1);
         sys::handle_close(proc);
+        sys::handle_close(job);
         return String::from("run: the program did not finish\r\n");
     }
     let code = sys::process_exit_code(proc);
     sys::handle_close(proc);
+    // (the program's job, which the launcher's answer gave: init names no payer for it)
+    sys::handle_close(job);
     out.push_str(&alloc::format!("[exit {}]\r\n", code.a1 as i64));
     out
 }

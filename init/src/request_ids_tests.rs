@@ -381,10 +381,15 @@ pub fn request_ids_launcher() -> Outcome {
     );
     ensure_eq!(w.status, 0, "the launcher answered");
     let mut first = [0u8; 16];
-    let mut h = [0u64; 1];
-    let r = sys::channel_read(ch, first.as_mut_ptr(), 16, h.as_mut_ptr(), 1);
+    let mut h = [0u64; proto::launch::REPLY_HANDLES];
+    let r = sys::channel_read(ch, first.as_mut_ptr(), 16, h.as_mut_ptr(), h.len());
     ensure_eq!(r.status, 0, "read the reply");
-    ensure_eq!(r.a2, 1, "the first reply carries the process handle");
+    ensure_eq!(
+        r.a2,
+        h.len(),
+        "the first reply carries the process and the job"
+    );
+    sys::handle_close(h[1]);
     let first = first[..r.a1].to_vec();
     ensure_eq!(status_of(&first)?, 0, "spawned");
     // the reply is lost; the client sends the same request again, marked, with no handles
@@ -407,6 +412,7 @@ pub fn request_ids_launcher() -> Outcome {
         "it ran once"
     );
     wait_ended(h[0], 2000)?;
+    sys::handle_close(h[0]);
     Ok(())
 }
 
