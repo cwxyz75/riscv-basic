@@ -62075,6 +62075,14 @@ pub fn app_main() -> i32 {
             closing_a_read_request_frees_it,
         ),
         (
+            "a_long_read_is_a_sequence_of_requests",
+            a_long_read_is_a_sequence_of_requests,
+        ),
+        (
+            "a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing",
+            a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing,
+        ),
+        (
             "a_callers_death_cancels_its_requests",
             a_callers_death_cancels_its_requests,
         ),
@@ -62642,6 +62650,414 @@ fn closing_a_read_request_frees_it() -> Outcome {
     }
     Ok(())
 }
+
+// AVR3 (OD416): `rt::aread`, a long read as a sequence of read requests. The key of a reader's current request, and of the pager's channel, on the test's port.
+const AR_KEY_A: u64 = (1 << 63) | 1;
+const AR_KEY_B: u64 = (1 << 63) | 2;
+const AR_KEY_PAGER: u64 = (1 << 63) | 3;
+
+/// The byte `i` of page `p` of the test pager's VMO.
+fn ar_byte(p: u64, i: usize) -> u8 {
+    (p as u8).wrapping_mul(31).wrapping_add(i as u8)
+}
+
+/// A refusal of a call of `rt::aread`, as a failure of the test.
+fn ar_err(what: &str, c: i32) -> Detail {
+    use core::fmt::Write as _;
+    let mut d = Detail::new();
+    let _ = write!(d, "{what}: status {c}");
+    d
+}
+
+/// A request's state as the READ_REQUEST topic says it, short (a failure's text is 200 bytes): a stalled test names the request it is stuck on.
+fn ar_request_state(req: u64) -> String {
+    let mut rec = [0u8; 40];
+    if sys::object_get_info(req, rt::abi::info::READ_REQUEST, &mut rec).status != 0 {
+        return String::from("no record");
+    }
+    let w = |i: usize| u64::from_le_bytes(rec[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    let state = match w(0) {
+        rt::abi::info::read_request::REGISTERED => "waits for page",
+        rt::abi::info::read_request::STEPPING => "stepping",
+        rt::abi::info::read_request::COMPLETE => "COMPLETE, NOT BOUND",
+        _ => "?",
+    };
+    format!("{state} {} (at {}, copied {})", w(4), w(1) / 4096, w(3))
+}
+
+/// A 1 MiB pager VMO, supplied a page at a time and out of order, is read by `rt::aread::Reader` into a `Vec` through a port while the test thread never calls
+/// `vmo_read`: the read is a sequence of 16 requests of 64 KiB, one outstanding at a time (the counters of `debug_stat` 410 prove each was made and freed), each bound
+/// `ONESHOT` with `Core::bind_read` and bound again after `advance`. A second reader of the same VMO into a VMO of the test's, in a job of its own, is dropped in its third
+/// request: the request it had is closed (the cancel) and the job's ledger is back to nothing.
+fn a_long_read_is_a_sequence_of_requests() -> Outcome {
+    use core::task::Poll;
+    use rt::aread::{Reader, Sink as ReadSink};
+    use rt::service::Core;
+    const PAGES: u64 = 256;
+    const LEN: u64 = PAGES * 4096;
+    let root = root_job()?;
+    let (ja, jb) = (
+        job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?,
+        job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?,
+    );
+    let (reg0, freed0) = (rr_stat(RR_REGISTERED), rr_stat(RR_FREED));
+    let (pager, ch, v) = {
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        let v = ok(
+            sys::pager_create_vmo(pager, PG_KEY, LEN, 0),
+            "pager_create_vmo",
+        )?
+        .a1 as u64;
+        (pager, ch, v)
+    };
+    let supply = |p: u64| -> Outcome {
+        let src = ok(sys::vmo_create(1), "source")?.a1 as u64;
+        let mut fill = [0u8; 4096];
+        for (i, b) in fill.iter_mut().enumerate() {
+            *b = ar_byte(p, i);
+        }
+        ensure_eq!(
+            st(sys::vmo_write(src, 0, fill.as_ptr(), 4096)),
+            Some(S::Ok),
+            "fill"
+        );
+        let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+        sys::handle_close(src);
+        ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
+        Ok(())
+    };
+    // (a third of the pages are there before the first request, supplied in a scrambled order: the rest come as they are asked for)
+    let mut ahead = 0u32;
+    for i in 0..PAGES {
+        let p = (i * 89) % PAGES;
+        if p.is_multiple_of(3) {
+            supply(p)?;
+            ahead += 1;
+        }
+    }
+    let port = port()?;
+    ok(
+        sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
+        "bind the pager's channel",
+    )?;
+    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let mut a = Reader::start(
+        v,
+        0,
+        LEN,
+        ja,
+        ReadSink::to_vec(LEN).map_err(|c| ar_err("a Vec for 1 MiB", c))?,
+    )
+    .map_err(|c| ar_err("the first request", c))?;
+    ensure!(core.bind_read(&a, AR_KEY_A), "bind the first request");
+    // (the second reader's sink: a VMO of the test's own, the half of the pager's VMO from 512 KiB)
+    let sink_vmo = ok(sys::vmo_create(PAGES / 2), "B's sink")?.a1 as u64;
+    let mut b = Some(
+        Reader::start(
+            v,
+            LEN / 2,
+            LEN / 2,
+            jb,
+            ReadSink::ToVmo {
+                vmo: sink_vmo,
+                at: 0,
+            },
+        )
+        .map_err(|c| ar_err("B's first request", c))?,
+    );
+    ensure!(
+        core.bind_read(b.as_ref().ok_or_else(Detail::new)?, AR_KEY_B),
+        "bind B's first request"
+    );
+    let (mut a_requests, mut b_requests, mut served) = (1u32, 1u32, 0u32);
+    let mut done = false;
+    let mut b_dropped = false;
+    for _ in 0..20_000 {
+        if done && b_dropped {
+            break;
+        }
+        let w = sys::port_wait(port, sys::clock_get() + 3000);
+        if w.status != 0 {
+            // (a stall: say which request it is stuck on, by the objects' own records)
+            use core::fmt::Write as _;
+            let mut d = Detail::new();
+            let ra = a.handle().map_or(String::from("none"), ar_request_state);
+            let rb = b
+                .as_ref()
+                .and_then(Reader::handle)
+                .map_or(String::from("none"), ar_request_state);
+            let _ = write!(
+                d,
+                "stalled {} after {a_requests}+{b_requests} requests: A {ra}; B {rb}",
+                w.status
+            );
+            return Err(d);
+        }
+        let (key, _observed) = (w.a1 as u64, w.a2 as u32);
+        match key {
+            AR_KEY_PAGER => {
+                // (what the kernel asked of the pager, all of it, served last asked first: out of order)
+                let mut asked = Vec::new();
+                loop {
+                    let mut m = [0u8; 40];
+                    let r = sys::channel_read(ch, m.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+                    if r.status != 0 || r.a1 != 40 {
+                        break;
+                    }
+                    let wd = |i: usize| {
+                        u64::from_le_bytes(m[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+                    };
+                    ensure!(
+                        wd(0) == PG_KEY && wd(3) == rt::abi::pager::READ && wd(2) == 4096,
+                        "a request for one page"
+                    );
+                    asked.push(wd(1) / 4096);
+                }
+                for p in asked.into_iter().rev() {
+                    supply(p)?;
+                    served += 1;
+                }
+            }
+            AR_KEY_A => {
+                let adv = a.advance();
+                match adv.poll {
+                    Poll::Pending => {
+                        a_requests += 1;
+                        if adv.rebind {
+                            ensure!(core.bind_read(&a, AR_KEY_A), "bind A's next request");
+                        }
+                    }
+                    Poll::Ready(Ok(())) => done = true,
+                    Poll::Ready(Err(c)) => {
+                        return Err(ar_err("A's read ended", c));
+                    }
+                }
+            }
+            AR_KEY_B => {
+                let Some(r) = b.as_mut() else { continue };
+                let adv = r.advance();
+                match adv.poll {
+                    Poll::Pending => {
+                        b_requests += 1;
+                        if adv.rebind {
+                            ensure!(core.bind_read(r, AR_KEY_B), "bind B's next request");
+                        }
+                        if b_requests == 3 {
+                            // (B's third request is in flight, waiting for a page: dropping the reader closes it, which is the cancel)
+                            let (kb, _) = job_use(jb, R::KernelBytes)?;
+                            let (ib, _) = job_use(jb, R::IpcBytes)?;
+                            ensure!(
+                                kb > 0 && ib > 0,
+                                "B's job is charged its request: {kb} kernel bytes, {ib} queued"
+                            );
+                            b = None;
+                            b_dropped = true;
+                        }
+                    }
+                    Poll::Ready(_) => {
+                        return Err(ar_err("B ended before its third request", 0));
+                    }
+                }
+            }
+            other => {
+                return Err(ar_err("an event under an unknown key", other as i32));
+            }
+        }
+    }
+    ensure!(
+        done && b_dropped,
+        "the loop ended with the read not done (A {done}, B dropped {b_dropped})"
+    );
+    ensure_eq!(a_requests, 16, "1 MiB is sixteen requests of 64 KiB");
+    let bytes = a.take();
+    ensure_eq!(bytes.len() as u64, LEN, "every byte came");
+    for p in 0..PAGES {
+        let page = &bytes[(p * 4096) as usize..((p + 1) * 4096) as usize];
+        ensure!(
+            page.iter().enumerate().all(|(i, &x)| x == ar_byte(p, i)),
+            "page {p} holds its bytes"
+        );
+    }
+    // (B's two finished requests are in its VMO: its first 128 KiB are the pages 128 to 159)
+    let mut got = vec![0u8; 2 * MAX_REQ];
+    ensure_eq!(
+        sys::vmo_read_all(sink_vmo, 0, &mut got),
+        0,
+        "read B's sink (an anonymous VMO of ours)"
+    );
+    for p in 0..(2 * MAX_REQ / 4096) as u64 {
+        ensure!(
+            got[(p * 4096) as usize..((p + 1) * 4096) as usize]
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| x == ar_byte(PAGES / 2 + p, i)),
+            "B's sink holds page {}",
+            PAGES / 2 + p
+        );
+    }
+    // (served: the test never read the VMO itself, so every page the kernel registered for is one the reader's requests waited for)
+    ensure!(
+        served > 100 && u64::from(served) <= PAGES - u64::from(ahead),
+        "pages served on request: {served} (of {} not supplied ahead)",
+        PAGES - u64::from(ahead)
+    );
+    ensure!(
+        rr_stat(RR_REGISTERED) >= reg0 + u64::from(served),
+        "each page the pager was asked for was a wait of a request, not of a thread: registered {} over {reg0}, served {served}",
+        rr_stat(RR_REGISTERED)
+    );
+    drop(a);
+    job_settled(jb, R::KernelBytes, 0)?;
+    job_settled(jb, R::IpcBytes, 0)?;
+    job_settled(ja, R::KernelBytes, 0)?;
+    job_settled(ja, R::IpcBytes, 0)?;
+    ensure_eq!(
+        rr_stat(RR_FREED),
+        freed0 + 16 + 3,
+        "A's sixteen requests and B's three were each freed once"
+    );
+    for h in [sink_vmo, port, v, pager, ch, ja, jb] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `rt::spawn::Load` over a client's pager VMO: the test program's own image is supplied to a pager VMO a page at a time as the load asks for it, two loads at once
+/// (each in a job of its own, bound on the test's port with `Core::bind_load`); the first starts its process, the second is dropped in the middle of its reads, and its
+/// job has no process and no charge left.
+fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() -> Outcome {
+    use rt::service::Core;
+    use rt::spawn::{ImageRef, Load, LoadStep};
+    let image = IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let root = root_job()?;
+    let (ja, jb) = (
+        job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?,
+        job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?,
+    );
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let pages = size.div_ceil(4096);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    let port = port()?;
+    ok(
+        sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
+        "bind the pager's channel",
+    )?;
+    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let img = ImageRef {
+        vmo: v,
+        offset: 0,
+        len: size,
+    };
+    let mut a =
+        Some(Load::start(img, b"x", &[], ja).map_err(|e| ar_err(&format!("start A {e:?}"), 0))?);
+    let mut b =
+        Some(Load::start(img, b"x", &[], jb).map_err(|e| ar_err(&format!("start B {e:?}"), 0))?);
+    ensure!(
+        a.as_ref().is_some_and(|l| core.bind_load(l, AR_KEY_A)),
+        "bind A"
+    );
+    ensure!(
+        b.as_ref().is_some_and(|l| core.bind_load(l, AR_KEY_B)),
+        "bind B"
+    );
+    let (mut a_steps, mut b_steps) = (0u32, 0u32);
+    let mut started = 0u64;
+    for _ in 0..20_000 {
+        if started != 0 && b.is_none() {
+            break;
+        }
+        let w = sys::port_wait(port, sys::clock_get() + 3000);
+        ensure!(
+            w.status == 0,
+            "the loads stalled: status {}, A {a_steps} steps, B {b_steps}",
+            w.status
+        );
+        match w.a1 as u64 {
+            AR_KEY_PAGER => {
+                let mut asked = Vec::new();
+                loop {
+                    let mut m = [0u8; 40];
+                    let r = sys::channel_read(ch, m.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+                    if r.status != 0 || r.a1 != 40 {
+                        break;
+                    }
+                    asked.push(u64::from_le_bytes(m[8..16].try_into().unwrap_or([0; 8])) / 4096);
+                }
+                for p in asked.into_iter().rev() {
+                    let src = ok(sys::vmo_create(1), "source")?.a1 as u64;
+                    let from = (p * 4096) as usize;
+                    let mut page = [0u8; 4096];
+                    let n = bytes.len().saturating_sub(from).min(4096);
+                    page[..n].copy_from_slice(&bytes[from..from + n]);
+                    ensure_eq!(
+                        st(sys::vmo_write(src, 0, page.as_ptr(), 4096)),
+                        Some(S::Ok),
+                        "fill"
+                    );
+                    let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+                    sys::handle_close(src);
+                    ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
+                }
+            }
+            AR_KEY_A => {
+                let Some(l) = a.as_mut() else { continue };
+                a_steps += 1;
+                match l.advance() {
+                    LoadStep::Waiting { rebind } => {
+                        ensure!(rebind, "a finished read's next is a new request");
+                        ensure!(core.bind_load(l, AR_KEY_A), "bind A's next read");
+                    }
+                    LoadStep::Done(Ok(h)) => {
+                        started = h;
+                        a = None;
+                    }
+                    LoadStep::Done(Err(e)) => return Err(ar_err(&format!("A failed {e:?}"), 0)),
+                }
+            }
+            AR_KEY_B => {
+                let Some(l) = b.as_mut() else { continue };
+                b_steps += 1;
+                match l.advance() {
+                    LoadStep::Waiting { rebind } => {
+                        ensure!(rebind, "a finished read's next is a new request");
+                        ensure!(core.bind_load(l, AR_KEY_B), "bind B's next read");
+                        if b_steps == 2 {
+                            // (in the middle of its reads, with its process made and a segment's VMO filling: dropping the load cancels)
+                            b = None;
+                        }
+                    }
+                    LoadStep::Done(_) => return Err(ar_err("B finished before it was dropped", 0)),
+                }
+            }
+            _ => return Err(ar_err("an event under an unknown key", 0)),
+        }
+    }
+    ensure!(
+        started != 0 && b.is_none(),
+        "A started ({started}) and B was dropped"
+    );
+    job_settled_within(jb, R::KernelBytes, 0, 5000)?;
+    job_is(jb, R::IpcBytes, 0)?;
+    let _ = ok(sys::process_kill(started, 7), "end A's process")?;
+    wait_ended(started, 5000)?;
+    sys::handle_close(started);
+    for h in [port, v, pager, ch, ja, jb] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The most a request reads (`MAX_MSG_BYTES`), as a number of bytes.
+const MAX_REQ: usize = 65536;
 
 /// A caller's death cancels its requests: a process makes 40 requests of a stalled pager's VMO in its own job and is killed; each request is freed and the job's charge
 /// is back to nothing, with no one's step to do it.

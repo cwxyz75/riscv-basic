@@ -13,6 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub use abi;
 
 #[cfg(feature = "heap")]
+pub mod aread;
+#[cfg(feature = "heap")]
 pub mod blk;
 #[cfg(feature = "heap")]
 pub mod clock;
