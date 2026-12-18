@@ -827,6 +827,19 @@ mod payer {
                     };
                     status(ksys::proc_call(n, a, &mut c))
                 }
+                "vmo_read_async" => {
+                    let p = self.us.shared.procs.get(&1).unwrap();
+                    let mut mem =
+                        kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                    ksys::aread::create_in(
+                        &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                        (&p.handles, self.a),
+                        &mut mem,
+                        (7, 3),
+                        &[self.source, 0, 8, job, 0, 0],
+                    )
+                    .map(|_| ())
+                }
                 "process_create" => ksys::process_create(
                     &mut self.us,
                     &mut self.mm,
@@ -1116,6 +1129,8 @@ fn makes(call: &str) -> Option<Makes> {
             Kind(d::VMO)
         }
         "process_create" => Kind(d::PROCESS),
+        // (AVR2: the read request is the one object that has a kind of its own and no creating call in the dispatcher's tables: the kernel's call makes it with `ksys::aread::create_in`)
+        "vmo_read_async" => Kind(d::READ_REQUEST),
         "job_create" => Kind(d::JOB),
         "thread_spawn" | "process_start" => Kind(d::THREAD),
         "pager_create" => Kind(d::PAGER | d::CHANNEL),
@@ -1148,6 +1163,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "object_get_info"
         | "object_set_name"
         | "vmo_read"
+        | "vmo_read_result"
         | "vmo_write"
         | "vmo_commit"
         | "vmo_decommit"
@@ -1356,7 +1372,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 22, "the creating calls");
+    assert_eq!(creating, 23, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.

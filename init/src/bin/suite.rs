@@ -61290,6 +61290,14 @@ pub fn app_main() -> i32 {
             a_decommit_ends_the_wait_for_a_swapped_page,
         ),
         (
+            "a_read_request_reads_swapped_pages_with_no_thread_waiting",
+            a_read_request_reads_swapped_pages_with_no_thread_waiting,
+        ),
+        (
+            "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
+            a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory,
+        ),
+        (
             "a_fork_child_on_swap_sees_its_snapshot",
             a_fork_child_on_swap_sees_its_snapshot,
         ),
@@ -62051,6 +62059,34 @@ pub fn app_main() -> i32 {
             killing_fsd_fails_the_mapped_reader_with_a_pager_fault,
         ),
         (
+            "vmo_read_async_and_result_check_their_arguments",
+            vmo_read_async_and_result_check_their_arguments,
+        ),
+        (
+            "a_read_request_reads_every_backing",
+            a_read_request_reads_every_backing,
+        ),
+        (
+            "a_stalled_pager_holds_only_its_request",
+            a_stalled_pager_holds_only_its_request,
+        ),
+        (
+            "closing_a_read_request_frees_it",
+            closing_a_read_request_frees_it,
+        ),
+        (
+            "a_callers_death_cancels_its_requests",
+            a_callers_death_cancels_its_requests,
+        ),
+        (
+            "a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo",
+            a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo,
+        ),
+        (
+            "read_requests_are_bounded_by_quota_alone",
+            read_requests_are_bounded_by_quota_alone,
+        ),
+        (
             "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
             fsd_a_full_volume_is_no_space_and_the_space_comes_back,
         ),
@@ -62136,7 +62172,7 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them, and so do AVR6's four tests of the swap reads' waits, which attach areas of their own)
-    const SWAP_HEAVY: [&str; 12] = [
+    const SWAP_HEAVY: [&str; 14] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
@@ -62149,6 +62185,8 @@ pub fn app_main() -> i32 {
         "a_starved_entry_marks_before_it_counts",
         "a_room_wait_ends_by_a_write_answer_or_no_memory",
         "a_decommit_ends_the_wait_for_a_swapped_page",
+        "a_read_request_reads_swapped_pages_with_no_thread_waiting",
+        "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
     ];
     // The five heavy lifecycle tests run with the swap half (`kpart=swap`), not the other, and in shard `b`, not `a` (TESTING.md, Budgets). The list is in
     // `scripts/os_boot_test.py` too.
@@ -62267,4 +62305,683 @@ pub fn app_main() -> i32 {
         tests.len() + LUA_UPSTREAM.len() + 1
     );
     failed
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// AVR2 (OD416): read requests, `vmo_read_async` and `vmo_read_result`. A request is a kernel object that waits for one page at a time as a node in the pager's index,
+// is stepped by whoever ends the wait, and is freed once by whoever finds it closed or complete. The counters of `kcore::aread::stats` (`debug_stat` 410, `a2` the index)
+// say which part of the protocol each test reached.
+
+const RR_STEPS: u64 = 0;
+const RR_REGISTERED: u64 = 1;
+const RR_COMPLETED: u64 = 2;
+const RR_FREED: u64 = 3;
+const RR_CLOSE_COMPLETE: u64 = 4;
+const RR_CLOSE_REGISTERED: u64 = 6;
+
+fn rr_stat(i: u64) -> u64 {
+    sys::debug_stat2(410, i)
+}
+
+/// The request's outcome and bytes: `(call status, outcome, actual, bytes)`.
+fn rr_result(req: u64, cap: usize) -> (Ret, i64, usize, Vec<u8>) {
+    let mut b = vec![0u8; cap.max(1)];
+    let r = sys::vmo_read_result(req, b.as_mut_ptr(), cap);
+    let (outcome, actual) = (r.a1 as i64, r.a2 as usize);
+    b.truncate(actual.min(cap));
+    (r, outcome, actual, b)
+}
+
+/// The pager's request for one page, answered by the test: the page's word is `page + 1` in every byte. Returns the page.
+fn rr_serve_one(pager: u64, ch: u64, v: u64) -> Result<u64, Detail> {
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure!(
+        key == PG_KEY && len == 4096 && kind == rt::abi::pager::READ && off % 4096 == 0,
+        "a well-formed request for one page: key {key:#x} off {off} len {len} kind {kind}"
+    );
+    let src = ok(sys::vmo_create(1), "source")?.a1 as u64;
+    let fill = [(off / 4096 + 1) as u8; 4096];
+    ensure_eq!(
+        st(sys::vmo_write(src, 0, fill.as_ptr(), 4096)),
+        Some(S::Ok),
+        "fill"
+    );
+    let r = pager_supply_again(pager, v, off, 4096, src, 0);
+    sys::handle_close(src);
+    ensure_eq!(st(r), Some(S::Ok), "supply");
+    Ok(off / 4096)
+}
+
+/// A read request of an anonymous VMO is complete when the call returns; one of a pager's VMO is read page by page as the pager supplies; both give their bytes and
+/// their outcome to `vmo_read_result`, and the result calls' refusals are the SYSCALLS rows. Counters: the anonymous read registers nothing, the pager's registers
+/// once per absent page and every request is completed and freed once.
+fn a_read_request_reads_every_backing() -> Outcome {
+    let (steps0, reg0, done0, freed0) = (
+        rr_stat(RR_STEPS),
+        rr_stat(RR_REGISTERED),
+        rr_stat(RR_COMPLETED),
+        rr_stat(RR_FREED),
+    );
+    // (anonymous)
+    let a = ok(sys::vmo_create(2), "an anonymous VMO")?.a1 as u64;
+    let pattern: Vec<u8> = (0..8192usize).map(|i| (i % 251) as u8).collect();
+    ensure_eq!(
+        st(sys::vmo_write(a, 0, pattern.as_ptr(), 8192)),
+        Some(S::Ok),
+        "write the pattern"
+    );
+    let req = ok(sys::vmo_read_async(a, 100, 8000, 0), "an anonymous read")?.a1 as u64;
+    wait_signal(req, sig::READABLE, 2000, "the anonymous read is complete")?;
+    ensure_eq!(rr_stat(RR_REGISTERED), reg0, "it registered with no pager");
+    ensure_eq!(rr_stat(RR_COMPLETED), done0 + 1, "one request completed");
+    let (r, outcome, actual, bytes) = rr_result(req, 8000);
+    ensure_eq!(st(r), Some(S::Ok), "the result");
+    ensure_eq!((outcome, actual), (0, 8000), "OK, every byte");
+    ensure!(bytes == pattern[100..8100], "the VMO's bytes");
+    let (r, _, _, _) = rr_result(req, 10);
+    ensure_eq!(
+        st(r),
+        Some(S::BufferTooSmall),
+        "a buffer smaller than the read"
+    );
+    ensure_eq!(
+        st(sys::vmo_read_result(
+            req + 0x10_0000,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::BadHandle),
+        "not a handle"
+    );
+    ensure_eq!(
+        st(sys::vmo_read_result(a, core::ptr::null_mut(), 0)),
+        Some(S::WrongType),
+        "a VMO is not a request"
+    );
+    sys::handle_close(req);
+    sys::handle_close(a);
+    // (a pager's, served by a thread)
+    let (pager, ch, v) = pager_vmo()?;
+    let mine = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(mine, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    // (three absent pages: 2, 3 and 4)
+    let req = ok(
+        sys::vmo_read_async(v, 2 * 4096 + 100, 8192, 0),
+        "a pager's read",
+    )?
+    .a1 as u64;
+    wait_signal(req, sig::READABLE, 5000, "the pager's read is complete")?;
+    let (r, outcome, actual, bytes) = rr_result(req, 8192);
+    ensure_eq!(st(r), Some(S::Ok), "the result");
+    ensure_eq!((outcome, actual), (0, 8192), "OK, every byte");
+    let want: Vec<u8> = (0..8192usize)
+        .map(|i| ((2 * 4096 + 100 + i) / 4096 + 1) as u8)
+        .collect();
+    ensure!(
+        bytes == want,
+        "each page's own fill: pages 2, 3 and 4 hold 3, 4 and 5"
+    );
+    ensure_eq!(
+        rr_stat(RR_REGISTERED),
+        reg0 + 3,
+        "it waited for three pages, one at a time"
+    );
+    ensure!(
+        rr_stat(RR_STEPS) >= steps0 + 4,
+        "the first step and one by each of the three supplies: {} -> {}",
+        steps0,
+        rr_stat(RR_STEPS)
+    );
+    ensure_eq!(rr_stat(RR_COMPLETED), done0 + 2, "two requests completed");
+    sys::handle_close(req);
+    PG_STOP.store(1, Ordering::SeqCst);
+    wait_signal(server, sig::TERMINATED, 500, "the pager thread ends")?;
+    ensure_eq!(PG_BAD.load(Ordering::SeqCst), 0, "well-formed requests");
+    ensure_eq!(
+        rr_stat(RR_FREED),
+        freed0 + 2,
+        "both requests were freed, once each"
+    );
+    for h in [v, mine, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A stalled pager holds the request and nothing else: the call returns at once (no thread waits), READABLE stays down, the result is SHOULD_WAIT, the pager is asked
+/// for the first page only (one page at a time), the job is charged the record (kernel bytes) and the buffer (queued bytes) and closing the handle gives both back
+/// whatever the state; a page supplied after the close is no one's.
+fn a_stalled_pager_holds_only_its_request() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let (pager, ch, v) = pager_vmo()?;
+    let (reg0, freed0, close_reg0) = (
+        rr_stat(RR_REGISTERED),
+        rr_stat(RR_FREED),
+        rr_stat(RR_CLOSE_REGISTERED),
+    );
+    let req = ok(
+        sys::vmo_read_async(v, 0, 3 * 4096, j),
+        "a read of a stalled pager",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        rr_stat(RR_REGISTERED),
+        reg0 + 1,
+        "it is registered with the pager"
+    );
+    ensure!(
+        wait_signal(req, sig::READABLE, 100, "not complete").is_err(),
+        "READABLE is down while the pager is stalled"
+    );
+    let (r, _, _, _) = rr_result(req, 3 * 4096);
+    ensure_eq!(st(r), Some(S::ShouldWait), "the result is not there yet");
+    let (kb, _) = job_use(j, R::KernelBytes)?;
+    let (ib, _) = job_use(j, R::IpcBytes)?;
+    ensure!(kb > 0, "the job is charged the record: {kb}");
+    ensure_eq!(ib, 3 * 4096, "and the buffer, as queued bytes");
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (PG_KEY, 0, 4096, rt::abi::pager::READ),
+        "the pager is asked for the first page, only it"
+    );
+    ensure!(
+        sys::object_wait(ch, sig::READABLE, sys::clock_get() + 50).status != 0,
+        "and for no other page yet"
+    );
+    ensure_eq!(st(sys::handle_close(req)), Some(S::Ok), "close the request");
+    ensure_eq!(
+        rr_stat(RR_CLOSE_REGISTERED),
+        close_reg0 + 1,
+        "the close found it registered"
+    );
+    ensure_eq!(rr_stat(RR_FREED), freed0 + 1, "and freed it");
+    job_is(j, R::KernelBytes, 0)?;
+    job_is(j, R::IpcBytes, 0)?;
+    ensure_eq!(
+        st(sys::handle_close(req)),
+        Some(S::BadHandle),
+        "the handle is gone"
+    );
+    // (the page the pager was asked for comes after the close: it goes in and nothing else happens)
+    let src = ok(sys::vmo_create(1), "source")?.a1 as u64;
+    let fill = [1u8; 4096];
+    ensure_eq!(
+        st(sys::vmo_write(src, 0, fill.as_ptr(), 4096)),
+        Some(S::Ok),
+        "fill"
+    );
+    ensure_eq!(
+        st(pager_supply_again(pager, v, 0, 4096, src, 0)),
+        Some(S::Ok),
+        "a supply for a closed request"
+    );
+    ensure!(
+        sys::object_wait(ch, sig::READABLE, sys::clock_get() + 50).status != 0,
+        "no request for page 1: the closed request asks for nothing"
+    );
+    for h in [src, v, pager, ch, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A close is the cancel, whatever the request is doing: a complete one, and 300 closed while a pager thread is supplying (each close meets the request registered,
+/// being stepped or complete: the counters say how many met which). Every request is freed exactly once and the job's charge is back to nothing.
+fn closing_a_read_request_frees_it() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let freed0 = rr_stat(RR_FREED);
+    // (complete)
+    let a = ok(sys::vmo_create(1), "a VMO")?.a1 as u64;
+    let cc0 = rr_stat(RR_CLOSE_COMPLETE);
+    let req = ok(sys::vmo_read_async(a, 0, 64, j), "a read")?.a1 as u64;
+    wait_signal(req, sig::READABLE, 2000, "complete")?;
+    ensure_eq!(st(sys::handle_close(req)), Some(S::Ok), "close it");
+    ensure_eq!(
+        rr_stat(RR_CLOSE_COMPLETE),
+        cc0 + 1,
+        "the close found it complete"
+    );
+    ensure_eq!(rr_stat(RR_FREED), freed0 + 1, "freed once");
+    sys::handle_close(a);
+    // (a pager supplying while requests are made and closed)
+    let (pager, ch, v) = pager_vmo()?;
+    let mine = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(mine, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    const N: u64 = 300;
+    for i in 0..N {
+        let page = i % PG_PAGES;
+        sys::vmo_decommit(v, page * 4096, 4096);
+        let req = ok(sys::vmo_read_async(v, page * 4096, 4096, j), "a read")?.a1 as u64;
+        // (some are closed at once, some after the supply is probably done)
+        for _ in 0..(i % 5) * 20 {
+            sys::clock_get();
+        }
+        ensure_eq!(st(sys::handle_close(req)), Some(S::Ok), "close it");
+    }
+    PG_STOP.store(1, Ordering::SeqCst);
+    wait_signal(server, sig::TERMINATED, 500, "the pager thread ends")?;
+    ensure_eq!(
+        rr_stat(RR_FREED),
+        freed0 + 1 + N,
+        "every request was freed, once"
+    );
+    job_is(j, R::KernelBytes, 0)?;
+    job_is(j, R::IpcBytes, 0)?;
+    for h in [v, mine, pager, ch, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A caller's death cancels its requests: a process makes 40 requests of a stalled pager's VMO in its own job and is killed; each request is freed and the job's charge
+/// is back to nothing, with no one's step to do it.
+fn a_callers_death_cancels_its_requests() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let (pager, ch, v) = pager_vmo()?;
+    let freed0 = rr_stat(RR_FREED);
+    let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 9110, j)?;
+    let dup = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::channel_write(m, b"v".as_ptr(), 1, &dup, 1)),
+        Some(S::Ok),
+        "send the VMO"
+    );
+    wait_signal(m, sig::READABLE, 5000, "the child made its requests")?;
+    let (kb, _) = job_use(j, R::KernelBytes)?;
+    ensure!(kb > 40 * 100, "the job holds 40 records: {kb} kernel bytes");
+    let _ = ok(sys::process_kill(p, 7), "kill the caller")?;
+    wait_ended(p, 5000)?;
+    job_quiet(j)?;
+    // (our handles to the process and its channel hold their own records, which are charged to the job until they go)
+    sys::handle_close(m);
+    sys::handle_close(p);
+    job_is(j, R::IpcBytes, 0)?;
+    ensure_eq!(
+        rr_stat(RR_FREED),
+        freed0 + 40,
+        "every request was freed with its handle"
+    );
+    job_settled(j, R::KernelBytes, 0)?;
+    for h in [v, pager, ch, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A request ends with what ends its page's wait, in the status that ends it: a page the pager failed (`pager_fail`), a shrunk VMO (`vmo_set_size`: the range is gone,
+/// OUT_OF_RANGE) and a dead pager (its handle closed). The request is complete, READABLE is up, the outcome says why and a failed read returns no byte.
+fn a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    // a failed page: page 0 is served, page 1 fails
+    let r0 = ok(sys::vmo_read_async(v, 0, 8192, 0), "a read")?.a1 as u64;
+    ensure_eq!(rr_serve_one(pager, ch, v)?, 0, "page 0 is asked for first");
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 4096, "then page 1");
+    ensure_eq!(
+        st(sys::pager_fail(pager, v, 4096, 4096, S::PeerClosed as i32)),
+        Some(S::Ok),
+        "fail page 1"
+    );
+    wait_signal(r0, sig::READABLE, 2000, "the failed page ends the read")?;
+    let (r, outcome, actual, bytes) = rr_result(r0, 8192);
+    ensure_eq!(st(r), Some(S::Ok), "the result call");
+    ensure_eq!(
+        outcome,
+        S::PeerClosed as i32 as i64,
+        "the page's status is the outcome"
+    );
+    ensure_eq!(actual, 0, "a failed read has no bytes");
+    ensure!(bytes.is_empty(), "and returns none");
+    sys::handle_close(r0);
+    // a dead pager: a read waiting on page 5 ends when the pager's handle is closed
+    let r1 = ok(sys::vmo_read_async(v, 5 * 4096, 4096, 0), "a read")?.a1 as u64;
+    ensure!(
+        wait_signal(r1, sig::READABLE, 100, "not yet").is_err(),
+        "waiting for the pager"
+    );
+    sys::handle_close(pager);
+    wait_signal(r1, sig::READABLE, 2000, "the pager's death ends the read")?;
+    let (_, outcome, actual, _) = rr_result(r1, 4096);
+    ensure_eq!(outcome, S::PeerClosed as i32 as i64, "PEER_CLOSED");
+    ensure_eq!(actual, 0, "no byte");
+    sys::handle_close(r1);
+    sys::handle_close(v);
+    sys::handle_close(ch);
+    // a shrunk VMO
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(
+            pager,
+            PG_KEY,
+            PG_PAGES * 4096,
+            rt::abi::vmo_flags::RESIZABLE,
+        ),
+        "a resizable pager VMO",
+    )?
+    .a1 as u64;
+    let r2 = ok(sys::vmo_read_async(v, 8 * 4096, 4096, 0), "a read")?.a1 as u64;
+    ensure!(
+        wait_signal(r2, sig::READABLE, 100, "not yet").is_err(),
+        "waiting for page 8"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4 * 4096)),
+        Some(S::Ok),
+        "shrink the VMO"
+    );
+    wait_signal(r2, sig::READABLE, 2000, "the shrink ends the read")?;
+    let (_, outcome, actual, _) = rr_result(r2, 4096);
+    ensure_eq!(outcome, S::InvalidArgs as i32 as i64, "INVALID_ARGS");
+    ensure_eq!(actual, 0, "no byte");
+    sys::handle_close(r2);
+    // a destroyed VMO: the last handle of the VMO goes while a read waits on it
+    let r3 = ok(sys::vmo_read_async(v, 2 * 4096, 4096, 0), "a read")?.a1 as u64;
+    ensure!(
+        wait_signal(r3, sig::READABLE, 100, "not yet").is_err(),
+        "waiting for page 2"
+    );
+    sys::handle_close(v);
+    wait_signal(
+        r3,
+        sig::READABLE,
+        2000,
+        "the VMO's destruction ends the read",
+    )?;
+    let (_, outcome, actual, _) = rr_result(r3, 4096);
+    ensure_eq!(outcome, S::BadHandle as i32 as i64, "BAD_HANDLE");
+    ensure_eq!(actual, 0, "no byte");
+    for h in [r3, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A request costs what it holds and nothing more: the only limit is the job's (QUOTA, nothing made), with no count of requests (OD416). A job allowed 10,000 records'
+/// kernel bytes holds exactly 10,000 requests of a stalled pager, none of which waits on a thread, and the next is QUOTA; closing them all gives the charge back.
+fn read_requests_are_bounded_by_quota_alone() -> Outcome {
+    const N: u64 = 10_000;
+    let root = root_job()?;
+    let (pager, ch, v) = pager_vmo()?;
+    // (the record's size, measured: one request in a job of no limit)
+    let probe = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let one = ok(sys::vmo_read_async(v, 0, 8, probe), "one request")?.a1 as u64;
+    let (per, _) = job_use(probe, R::KernelBytes)?;
+    ensure!(per > 0, "a request is charged kernel bytes");
+    sys::handle_close(one);
+    job_is(probe, R::KernelBytes, 0)?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, per * N + per / 2)?;
+    let mut reqs = Vec::new();
+    for i in 0..N {
+        let r = sys::vmo_read_async(v, (i % PG_PAGES) * 4096, 8, j);
+        ensure_eq!(st(r), Some(S::Ok), "request {i} of {N} fits");
+        reqs.push(r.a1 as u64);
+    }
+    ensure_eq!(
+        st(sys::vmo_read_async(v, 0, 8, j)),
+        Some(S::Quota),
+        "the next is QUOTA"
+    );
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        per * N,
+        "and nothing was charged for it"
+    );
+    for h in reqs {
+        sys::handle_close(h);
+    }
+    job_is(j, R::KernelBytes, 0)?;
+    job_is(j, R::IpcBytes, 0)?;
+    for h in [probe, j, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The swap area's pages are read by requests too, no thread waiting: four requests of pages that are out on swap, a window of two reads, answered by the test; each
+/// next read is begun by the answer before it (no tick), and every request ends with its page's own word.
+fn a_read_request_reads_swapped_pages_with_no_thread_waiting() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (v, _pages) = av_fill_vmo(rig, false)?;
+        av_free_frames(rig, v, 64)?;
+        let want = av_on_swap(rig, None, 4);
+        ensure_eq!(want.len(), 4, "four pages are out on swap");
+        let reg0 = rr_stat(RR_REGISTERED);
+        let mut reqs = Vec::new();
+        for &p in &want {
+            reqs.push(
+                ok(
+                    sys::vmo_read_async(v, p * 4096, 8, 0),
+                    "a read of a swapped page",
+                )?
+                .a1 as u64,
+            );
+        }
+        let until = sys::clock_get() + 60_000;
+        let mut answered = 0;
+        let mut max_out = 0;
+        while answered < 4 {
+            rig.poll();
+            max_out = max_out.max(
+                rig.pending
+                    .iter()
+                    .filter(|q| q.kind == rt::abi::swap::READ)
+                    .count(),
+            );
+            if let Some(i) = rig.find(rt::abi::swap::READ, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a read");
+                answered += 1;
+            } else if let Some(i) = rig.find(rt::abi::swap::WRITE, None) {
+                // (a write the machine asked for to make a frame: its answer frees the frame the next read waits for, S4)
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a write");
+            } else {
+                sys::thread_yield();
+            }
+            ensure!(
+                sys::clock_get() < until,
+                "only {answered} of 4 reads were asked for in 60 s: a request waiting for the window was not stepped by the answer (steps {} registered {} completed {} waiters {} pending {} in flight {} {})",
+                rr_stat(RR_STEPS),
+                rr_stat(RR_REGISTERED),
+                rr_stat(RR_COMPLETED),
+                sys::debug_stat(398),
+                rig.pending.len(),
+                sys::debug_stat(298),
+                av_figs()
+            );
+        }
+        ensure!(
+            max_out <= 2,
+            "the window holds two reads: {max_out} at once"
+        );
+        for (i, &req) in reqs.iter().enumerate() {
+            wait_signal(req, sig::READABLE, 5000, "a request completed")?;
+            let (r, outcome, actual, bytes) = rr_result(req, 8);
+            ensure_eq!(st(r), Some(S::Ok), "the result");
+            ensure_eq!((outcome, actual), (0, 8), "OK");
+            ensure_eq!(
+                u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8])),
+                want[i] + 1,
+                "the page's own word"
+            );
+            sys::handle_close(req);
+        }
+        ensure!(
+            rr_stat(RR_REGISTERED) >= reg0 + 4,
+            "every request waited as a node in the swap area's index: {} -> {}",
+            reg0,
+            rr_stat(RR_REGISTERED)
+        );
+        Ok(())
+    })
+}
+
+/// S5 for a request (AVR6, AVR2): a swap read that finds no frame with nothing in flight and none to be had ends its request NO_MEMORY at once, not at a time: the
+/// request is complete with that outcome and nothing stays registered.
+fn a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory() -> Outcome {
+    av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
+        let (v, _pages) = av_fill_vmo(rig, false)?;
+        ensure_eq!(
+            {
+                let used = sys::debug_stat(296);
+                av_precond(used == 2 * AV_S4_SLOTS);
+                used
+            },
+            2 * AV_S4_SLOTS,
+            "every slot is in use"
+        );
+        ensure_eq!(sys::debug_stat(298), 0, "no write is in flight");
+        let page = av_on_swap(rig, Some(1), 1)[0];
+        let knob = AvKnob::on(404);
+        let req = ok(
+            sys::vmo_read_async(v, page * 4096, 8, 0),
+            "a read of a swapped page",
+        )?
+        .a1 as u64;
+        wait_signal(
+            req,
+            sig::READABLE,
+            20_000,
+            "the request ended at once: no frame, nothing in flight",
+        )?;
+        let (r, outcome, actual, _) = rr_result(req, 8);
+        ensure_eq!(st(r), Some(S::Ok), "the result");
+        ensure_eq!(outcome, -5, "NO_MEMORY");
+        ensure_eq!(actual, 0, "no byte");
+        ensure_eq!(sys::debug_stat(398), 0, "nothing stays registered");
+        sys::handle_close(req);
+        knob.off();
+        Ok(())
+    })
+}
+
+/// The rows of `vmo_read_async` and `vmo_read_result` (SYSCALLS.md) on the machine, each leaving the caller's and the named job's objects as they were: the handle errors
+/// of the VMO and of the job, a creation policy that denies read requests, the range and the length, a device VMO, and the result's refusals (a request that is
+/// not complete, a buffer too small, a bad pointer). The NO_MEMORY rows are the host's (`ksys/tests/aread_calls.rs`, and the sweep of
+/// `ksys/tests/allocfail.rs`).
+fn vmo_read_async_and_result_check_their_arguments() -> Outcome {
+    let root = root_job()?;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let v = vmo(2)?;
+    let ev = event()?;
+    let noread = ok(
+        sys::handle_duplicate(v, Rights::DUPLICATE.0 | Rights::INSPECT.0),
+        "a VMO handle without READ",
+    )?
+    .a1 as u64;
+    let nomanage = ok(
+        sys::handle_duplicate(root, Rights::DUPLICATE.0 | Rights::INSPECT.0),
+        "a job handle without MANAGE",
+    )?
+    .a1 as u64;
+    let denies = job_denying(root, rt::abi::deny::READ_REQUEST)?;
+    let (objs0, denied0) = (objects_of(root)?, objects_of(denies)?);
+    let big = vmo(MAX_MSG_BYTES as u64 / 4096 + 1)?;
+    let dev = ok(
+        sys::vmo_create_physical_in(res, RTC_PA, 4096, 0),
+        "a device VMO",
+    )?
+    .a1 as u64;
+    let objs0 = objs0 + 2;
+    let stale = 0xdead_beef_dead_beef;
+    let too_big = MAX_MSG_BYTES as u64 + 1;
+    for (what, a, want) in [
+        ("a stale VMO", [stale, 0, 8, 0], S::BadHandle),
+        ("an event for a VMO", [ev, 0, 8, 0], S::WrongType),
+        ("no READ", [noread, 0, 8, 0], S::AccessDenied),
+        ("a stale job", [v, 0, 8, stale], S::BadHandle),
+        ("an event for a job", [v, 0, 8, ev], S::WrongType),
+        ("a job without MANAGE", [v, 0, 8, nomanage], S::AccessDenied),
+        (
+            "a job that denies read requests",
+            [v, 0, 8, denies],
+            S::AccessDenied,
+        ),
+        ("no bytes", [v, 0, 0, 0], S::InvalidArgs),
+        ("past the end", [v, 8192, 1, 0], S::InvalidArgs),
+        ("a range that wraps", [v, u64::MAX, 2, 0], S::InvalidArgs),
+        ("more than the VMO", [v, 0, 8193, 0], S::InvalidArgs),
+        (
+            "more than one call may read",
+            [big, 0, too_big, 0],
+            S::TooBig,
+        ),
+        ("a device VMO", [dev, 0, 8, 0], S::NotSupported),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_read_async(a[0], a[1], a[2], a[3])),
+            Some(want),
+            "vmo_read_async: {what}"
+        );
+    }
+    ensure_eq!(
+        (objects_of(root)?, objects_of(denies)?),
+        (objs0, denied0),
+        "no refused call made an object"
+    );
+    // (the result: a complete request of an anonymous VMO, and one that waits for a pager that is not there)
+    let done = ok(sys::vmo_read_async(v, 0, 64, 0), "a read")?.a1 as u64;
+    wait_signal(done, sig::READABLE, 2000, "the read is complete")?;
+    let mut b = [0u8; 64];
+    for (what, h, buf, cap, want) in [
+        ("a stale handle", stale, b.as_mut_ptr(), 64, S::BadHandle),
+        ("a VMO for a request", v, b.as_mut_ptr(), 64, S::WrongType),
+        (
+            "a buffer too small",
+            done,
+            b.as_mut_ptr(),
+            8,
+            S::BufferTooSmall,
+        ),
+        (
+            "a bad pointer",
+            done,
+            core::ptr::dangling_mut::<u8>(),
+            64,
+            S::InvalidArgs,
+        ),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_read_result(h, buf, cap)),
+            Some(want),
+            "vmo_read_result: {what}"
+        );
+    }
+    ensure_eq!(
+        st(sys::vmo_read_result(done, b.as_mut_ptr(), 64)),
+        Some(S::Ok),
+        "and with a buffer that fits"
+    );
+    let (pager, ch, pv) = pager_vmo()?;
+    let waiting = ok(
+        sys::vmo_read_async(pv, 0, 64, 0),
+        "a read of a stalled pager",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_read_result(waiting, b.as_mut_ptr(), 64)),
+        Some(S::ShouldWait),
+        "vmo_read_result: not complete"
+    );
+    for h in [
+        waiting, done, pv, pager, ch, dev, big, denies, nomanage, noread, ev, v,
+    ] {
+        sys::handle_close(h);
+    }
+    Ok(())
 }

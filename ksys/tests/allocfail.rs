@@ -1098,6 +1098,11 @@ impl UW {
                     kcore::ipc::KObj::Job(j) => {
                         ksys::job_object_destroyed(&mut self.us, &mut self.jobs, &j)
                     }
+                    // (AVR2: a read request's last handle went; its destruction is the close of AR1, which frees the record and credits the job)
+                    kcore::ipc::KObj::ReadRequest(r) => {
+                        let mut env = ksys::pager::HostEnv::new(&self.us, &self.jobs);
+                        ksys::aread::close(&mut env, r.addr);
+                    }
                     _ => {}
                 }
             }
@@ -1629,6 +1634,124 @@ fn uscenarios() -> Vec<UScenario> {
                 )
             },
             class: Class::N,
+            teardown: pager_teardown,
+        },
+        // AVR2: `vmo_read_async` is reportable: the record, its buffer, the object, its handle and the first step's staging each may fail, and the call says NO_MEMORY with
+        // nothing charged and nothing made (the root job's usage is read back at the end); the request that the repeated call made goes with its handle at the end
+        UScenario {
+            name: "vmo_read_async",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                (
+                    |w, _| {
+                        let [_, _, sh, _] = PAGER.with(|p| p.get());
+                        let p = w.us.shared.procs.get(&1).unwrap();
+                        let made = {
+                            let mut mem =
+                                kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                            ksys::aread::create_in(
+                                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                                (&p.handles, kcore::job::JobId::ROOT),
+                                &mut mem,
+                                (7, 3),
+                                &[sh, 0, 8, 0, 0, 0],
+                            )?
+                        };
+                        // (the first step's allocation, the staging, is the request's outcome and not the call's: the next scenario sweeps it)
+                        EXEMPT.fetch_add(1, Ordering::Relaxed);
+                        let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                        let mut mem =
+                            kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                        ksys::aread::first_step(&mut env, &mut mem, made.addr, true);
+                        PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                        EXEMPT.fetch_sub(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
+            teardown: pager_teardown,
+        },
+        // AVR2: the first step's staging that cannot be had ends the request NO_MEMORY (an outcome: the call that made it returned long before); whichever allocation
+        // fails, the request is complete and nothing aborts (class `Best`: the call succeeds, its allocations fallible)
+        UScenario {
+            name: "vmo_read_async_step",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                let [_, _, sh, _] = PAGER.with(|p| p.get());
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let made = {
+                    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                    ksys::aread::create_in(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        (&p.handles, kcore::job::JobId::ROOT),
+                        &mut mem,
+                        (7, 3),
+                        &[sh, 0, 8, 0, 0, 0],
+                    )
+                    .unwrap()
+                };
+                (
+                    |w, addr| {
+                        let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                        let mut mem =
+                            kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                        ksys::aread::first_step(&mut env, &mut mem, addr as usize, true);
+                        PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                        match klock::waitlist::req_at(addr as usize).outcome() {
+                            Some(Ok(())) | Some(Err(abi::status::Status::NoMemory)) => Ok(()),
+                            other => panic!("the stepped request is not complete: {other:?}"),
+                        }
+                    },
+                    made.addr as u64,
+                )
+            },
+            class: Class::Best,
+            teardown: pager_teardown,
+        },
+        // AVR2: `vmo_read_result`'s one allocation (the room for the bytes, made with no lock held) is reportable: NO_MEMORY, and the same call again succeeds
+        UScenario {
+            name: "vmo_read_result",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                let [_, _, sh, _] = PAGER.with(|p| p.get());
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let made = {
+                    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                    ksys::aread::create_in(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        (&p.handles, kcore::job::JobId::ROOT),
+                        &mut mem,
+                        (7, 3),
+                        &[sh, 0, 8, 0, 0, 0],
+                    )
+                    .unwrap()
+                };
+                let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                ksys::aread::first_step(&mut env, &mut mem, made.addr, true);
+                PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                (
+                    |w, h| {
+                        let p = w.us.shared.procs.get(&1).unwrap();
+                        let out = ksys::aread::result_in(
+                            &w.us.shared.reg,
+                            &p.handles,
+                            abi::Handle(h),
+                            8,
+                        )?;
+                        assert_eq!((out.outcome, out.actual), (0, 8));
+                        assert!(out.bytes.iter().all(|&b| b == 0x42));
+                        Ok(())
+                    },
+                    made.handle.0,
+                )
+            },
+            class: Class::R,
             teardown: pager_teardown,
         },
         // OSP5 item 4 (KT9): the last handle to a pager went; its object's body brings the kernel's end of its request channel, so the cleanup

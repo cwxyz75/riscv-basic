@@ -358,6 +358,45 @@ fn memory(lib: &Lib, r: &mut Report) {
         past.status == Status::InvalidArgs.code(),
         "vmo_read past the end is INVALID_ARGS",
     );
+    // (AVR2: a read request through the library's symbols: made, complete at once for an anonymous VMO, its bytes read, its handle closed)
+    let req = lib.call("sys_vmo_read_async", [vmo, 8, 11, 0, 0, 0]);
+    r.expect(lib, req.status == 0, "vmo_read_async");
+    let mut got = [0u8; 11];
+    let res = lib.call(
+        "sys_vmo_read_result",
+        [req.a1, got.as_mut_ptr() as usize, got.len(), 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        res.status == 0 && res.a1 == 0 && res.a2 == 11 && got == src,
+        "vmo_read_result returns what was written",
+    );
+    // (the object's rights are WAIT and READ: no DUPLICATE, no TRANSFER; a short buffer is BUFFER_TOO_SMALL and the request's own handle is the only name for it)
+    let dup = lib.call("sys_handle_duplicate", [req.a1, 1, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        dup.status == Status::AccessDenied.code(),
+        "a read request's handle cannot be duplicated",
+    );
+    let small = lib.call(
+        "sys_vmo_read_result",
+        [req.a1, got.as_mut_ptr() as usize, 3, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        small.status == Status::BufferTooSmall.code(),
+        "vmo_read_result with a short buffer is BUFFER_TOO_SMALL",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_vmo_read_result", [vmo, 0, 0, 0, 0, 0]).status == Status::WrongType.code(),
+        "vmo_read_result of a VMO handle is WRONG_TYPE",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_handle_close", [req.a1, 0, 0, 0, 0, 0]).status == 0,
+        "the request's handle closes",
+    );
     r.expect(
         lib,
         lib.call("sys_handle_close", [vmo, 0, 0, 0, 0, 0]).status == 0,

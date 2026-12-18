@@ -21,6 +21,7 @@
 
 extern crate alloc;
 
+pub mod aread;
 mod create;
 mod handles;
 pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};

@@ -597,6 +597,11 @@ impl ReadAt {
         one: false,
     };
 
+    /// The bytes read so far (a step that met a page it must wait for keeps the bytes before it, AVR2).
+    pub const fn done(&self) -> usize {
+        self.done
+    }
+
     /// A read that is done in one hold (the walk's budget is the family's nodes).
     pub const fn one_hold() -> ReadAt {
         ReadAt {

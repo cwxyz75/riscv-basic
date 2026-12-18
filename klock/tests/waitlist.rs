@@ -78,9 +78,9 @@ fn the_index_links_cancels_and_ends_anywhere() {
         assert!(l.remove_own(&nodes[0]), "the first");
         assert!(l.remove_own(&nodes[3]), "the last");
         assert_eq!(pager::count(&l), 1);
-        let mut out = [0u64; BATCH];
+        let mut out = [pager::Woken::default(); BATCH];
         assert_eq!(pager::end_all(&mut l, 1, &mut out), 1);
-        assert_eq!(out[0], 3);
+        assert_eq!(out[0].tid, 3);
     }
     assert!(head.is_empty());
     assert_eq!(nodes[2].result(), Some(Ok(())));
@@ -118,7 +118,7 @@ fn the_first_waiter_of_a_page_carries_its_request() {
         "not written: unsent again"
     );
     assert_eq!(pager::pending_pages(&l), 2);
-    let mut out = [0u64; BATCH];
+    let mut out = [pager::Woken::default(); BATCH];
     assert_eq!(pager::end_all(&mut l, 1, &mut out), 2);
 }
 
@@ -178,7 +178,7 @@ fn model() {
         let (head, ended) = (head.clone(), ended.clone());
         thread::spawn(move || {
             for _ in 0..3 {
-                let mut out = [0u64; BATCH];
+                let mut out = [pager::Woken::default(); BATCH];
                 let n = {
                     let mut h = head.lock().unwrap();
                     // SAFETY: as above.
@@ -186,7 +186,7 @@ fn model() {
                     pager::end_all(&mut l, 1, &mut out)
                 };
                 // (the wakes would be made here, after the lock: by id, never through the nodes)
-                ended.lock().unwrap().extend_from_slice(&out[..n]);
+                ended.lock().unwrap().extend(out[..n].iter().map(|w| w.tid));
                 thread::yield_now();
             }
         })
@@ -196,13 +196,13 @@ fn model() {
     linked[1].wait();
     // (a last end with the ender done and both waiters linked: a node linked after the ender's last look is ended now)
     {
-        let mut out = [0u64; BATCH];
+        let mut out = [pager::Woken::default(); BATCH];
         let mut h = head.lock().unwrap();
         // SAFETY: as above.
         let mut l = unsafe { WaitIndex::new(&mut h) };
         let n = pager::end_all(&mut l, 1, &mut out);
         drop(h);
-        ended.lock().unwrap().extend_from_slice(&out[..n]);
+        ended.lock().unwrap().extend(out[..n].iter().map(|w| w.tid));
     }
     assert!(
         head.lock().unwrap().is_empty(),

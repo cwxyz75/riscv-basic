@@ -25,6 +25,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "c
 [features]
 # TTB3: `hostcell::Single`, a `RefCell` made `Sync` for the host tests' one thread of control (`ksys`'s `host` feature turns it on, for its tests only; the kernel never does).
 host-cell = []
+# The index's field reads and writes counted (`waitlist::INDEX_VISITS`), for the host tests' step counts (AVR2: the cost of creating, closing and supplying read requests at two sizes).
+count-visits = []
 # Negative controls (the model check in `tests/epoch_concurrency.rs` must FAIL with each; `make os-models-loom`, `make os-models-shuttle`).
 # (ORG4: `tests/aslock.rs` must FAIL with it) the attention bump made before the mark, as `kcore`'s control of the same name
 fault-attention-bump-first = ["kcore/fault-attention-bump-first", "kcore/std-cells"]

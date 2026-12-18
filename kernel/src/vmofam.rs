@@ -1629,6 +1629,13 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
 #[inline(never)]
 pub fn release_vmo(id: VmoRef) {
     let mut mem = Session::call();
+    let pager = ksys::pager::pager_of_vmo(&mut mem, id);
     let f = mem.fam(id);
     let _ = f.vmos.release(f.mm, f.jobs, id.id);
+    // (AVR2: a pager's VMO that went ends the waits for its pages, a thread's and a read request's, BAD_HANDLE: nothing can supply them. After the family's section, under the pager's `OBJ` alone)
+    let ending = ksys::pager::pager_vmo_gone(&mut mem, id, pager);
+    mem.end();
+    if let (Some(e), Some(mut env)) = (ending, crate::user::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
+    }
 }

@@ -186,10 +186,14 @@ impl Waiters for WaitIndex<'_> {
     }
 
     fn get(&self, id: usize, f: Field) -> usize {
+        #[cfg(feature = "count-visits")]
+        INDEX_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.at(id).word(f)
     }
 
     fn set(&mut self, id: usize, f: Field, v: usize) {
+        #[cfg(feature = "count-visits")]
+        INDEX_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.at(id).set_word(f, v);
     }
 
@@ -203,13 +207,17 @@ impl Waiters for WaitIndex<'_> {
         self.at(id).prio()
     }
 
+    fn req(&self, id: usize) -> usize {
+        self.at(id).req()
+    }
+
     fn mark_linked(&mut self, id: usize, on: bool) {
         self.at(id).set_linked(on);
     }
 
     fn end(&mut self, id: usize, result: u32) {
-        // (the last touch: the owner may free the node as soon as it reads this)
-        self.at(id).set_result(result);
+        // (the last touch of a thread's node: the owner may free it as soon as it reads this; a request's word moves to STEPPING: its record is the ender's)
+        self.at(id).end(result);
     }
 }
 
@@ -259,4 +267,28 @@ pub fn with_index_host<R>(head: &mut PagerIndex, f: impl FnOnce(&mut WaitIndex<'
     // SAFETY: host tests only (see above): the caller owns the head and keeps every node it links alive until it is unlinked.
     let mut l = unsafe { WaitIndex::new(head) };
     f(&mut l)
+}
+
+/// The index's field reads and writes since the process began (feature `count-visits`, the host tests): a step count is the difference of two readings.
+#[cfg(feature = "count-visits")]
+pub static INDEX_VISITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The read request at `addr` (AVR2): the address a node's `req` word and an ender's `Woken` carry (`ReadReq::addr`, exposed provenance), the same names the index
+/// keeps for its nodes. The records are heap cells that never move; each is freed once ([`free_req`]), by whoever its state word (INVARIANTS AR1) named the owner,
+/// and a holder of an address uses it only while the word makes it the owner or while the request's object holds the record, as the callers in `ksys::aread` do.
+pub fn req_at<'a>(addr: usize) -> &'a kcore::aread::ReadReq {
+    // SAFETY: `addr` is the address of a live `ReadReq` cell (`ReadReq::addr` of a record `ksys::aread::create` boxed and `free_req` has not yet freed); AR1 says
+    // that nobody frees a request while another thread may use it (the closer frees only what the word says is its own), and the cell never moves.
+    unsafe { &*core::ptr::with_exposed_provenance::<kcore::aread::ReadReq>(addr) }
+}
+
+/// Free the read request at `addr` (the one free: AR1). Its box was made by [`req_into_raw`].
+pub fn free_req(addr: usize) {
+    // SAFETY: the address came from `req_into_raw` (a leaked one-element box of a `ReadReq`) and the word named the caller the one who frees it (AR1), so no other
+    // reference to it is live and it is freed once.
+    drop(unsafe {
+        alloc::boxed::Box::from_raw(core::ptr::with_exposed_provenance_mut::<
+            [kcore::aread::ReadReq; 1],
+        >(addr))
+    });
 }

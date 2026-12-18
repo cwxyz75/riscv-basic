@@ -14,12 +14,18 @@
 use super::*;
 use kcore::object::{ObjId, Registry};
 use kcore::pager::{PagerIndex, WaitNode};
-use klock::waitlist::WaitIndex;
+use klock::waitlist::{req_at, WaitIndex};
 
 /// The kernel's half of the pagers' steps (see `ksys::pager::Env`).
 pub(crate) struct KernelEnv {
     reg: &'static Registry<ipc::KObj>,
     jobs: kmem::LazyJobs,
+    /// A read request's step is running in this env (AVR2): the requests a nested ender hands over wait in `queue` until it ends, so that steps do not nest.
+    stepping: bool,
+    /// The queue's first and last request (addresses of records, 0: none), linked through the records' own `qnext` (each belongs to this thread's step: AR1), so the queue has no
+    /// room to run out of and the env stays small (KT13).
+    first: usize,
+    last: usize,
 }
 
 impl KernelEnv {
@@ -28,7 +34,43 @@ impl KernelEnv {
         Some(KernelEnv {
             reg: registry()?,
             jobs: kmem::lazy_jobs(),
+            stepping: false,
+            first: 0,
+            last: 0,
         })
+    }
+
+    /// Queue the request `addr` (this thread owns its step) after the others.
+    fn push(&mut self, addr: usize) {
+        let rq = req_at(addr);
+        rq.set_qnext(0);
+        if self.last == 0 {
+            self.first = addr;
+        } else {
+            req_at(self.last).set_qnext(addr);
+        }
+        self.last = addr;
+    }
+
+    /// The next queued request, if any.
+    fn pop(&mut self) -> Option<usize> {
+        let addr = self.first;
+        if addr == 0 {
+            return None;
+        }
+        self.first = req_at(addr).qnext();
+        if self.first == 0 {
+            self.last = 0;
+        }
+        Some(addr)
+    }
+
+    /// Run the step of the read request `addr` (owned by this thread: its word says STEPPING), then the ones the step's enders queued. A frame of its own (KT13).
+    #[inline(never)]
+    fn run_step(&mut self, addr: usize) {
+        let mut mem = crate::vmofam::Session::local();
+        ksys::aread::step(self, &mut mem, addr, ksys::pager::Finder::Flush);
+        mem.end();
     }
 }
 
@@ -62,6 +104,32 @@ impl ksys::pager::Env for KernelEnv {
         &mut self.jobs
     }
 
+    fn step_requests(&mut self, reqs: &[usize]) {
+        for &addr in reqs {
+            if self.stepping {
+                // (inside a step: left for the loop of the step that is running; steps never nest)
+                self.push(addr);
+                continue;
+            }
+            self.stepping = true;
+            self.run_step(addr);
+            while let Some(next) = self.pop() {
+                self.run_step(next);
+            }
+            self.stepping = false;
+            // (a preemption point between two requests of a batch, KW1)
+            super::calls::slice_point();
+        }
+    }
+
+    fn raise_readable(&mut self, obj: ObjId) {
+        read_request_done(obj);
+    }
+
+    fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) -> bool {
+        super::fence::wait(need)
+    }
+
     // (X7: a preemption point, but a switch point on a page fault's path: a fault's own flush may meet a closed peer and end a batch of waiters)
     fn between(&mut self) {
         super::calls::slice_point();
@@ -83,6 +151,59 @@ impl ksys::pager::Env for KernelEnv {
 
     fn starved_unit(&mut self, prio: u8) {
         crate::deferred::queue_starved(prio);
+    }
+}
+
+/// A read request is complete: READABLE raised under its `OBJ` and the wakes that made collected and made after it (the request's handle may be closed already: its id then names
+/// nothing). No lock held. A frame of its own (KT13).
+#[inline(never)]
+fn read_request_done(obj: ObjId) {
+    let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
+        return;
+    };
+    // (the answer's room is the kernel's own, as `kernel_write`'s: a wake past it is owed on its record and made by `take_owed` below)
+    let Ok(mut ans) = crate::heap::nofail(|| {
+        kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).map_err(|_| Status::NoMemory)
+    }) else {
+        return;
+    };
+    let _ = ans.fit(shared);
+    {
+        let _pin = klock::kdomain::pin();
+        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+        ipc::read_request_done(&mut v, obj);
+    }
+    if !ans.is_empty() {
+        crate::heap::nofail(|| {
+            ans.threads().slices().for_each(super::wake::wake_ids);
+            if ans.owed() {
+                shared.take_owed(&mut |t| super::wake::wake_ids(&[t]));
+            }
+        });
+        ans.clear();
+    }
+}
+
+/// The first step of a read request just made, in the creating call, with no lock held (AVR2). A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn read_request_first_step(addr: usize) {
+    let Some(mut env) = KernelEnv::new() else {
+        return;
+    };
+    let mut mem = crate::vmofam::Session::local();
+    ksys::aread::first_step(&mut env, &mut mem, addr, true);
+    mem.end();
+    // (KLIM7: a flush may have carried out a swap pager's death, which retires the area's place for the collector's reap)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
+}
+
+/// The last handle of a read request went and its object is destroyed: the close of AR1. No lock held. A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn read_request_closed(addr: usize) {
+    if let Some(mut env) = KernelEnv::new() {
+        ksys::aread::close(&mut env, addr);
     }
 }
 
@@ -200,6 +321,7 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
         ksys::pager::Begin::Linked => {}
         ksys::pager::Begin::Present => return Ok(()),
         ksys::pager::Begin::Failed(s) => return Err(s),
+        ksys::pager::Begin::Closed => return Err(Status::BadState),
     }
     // (the request goes on the channel before the thread sleeps: its reader must see it. This thread is the finder of a read that finds no frame: its own
     // pass writes pages out, at its own priority)

@@ -575,6 +575,72 @@ fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Repl
     r
 }
 
+/// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): a look at the request's state (its `OBJ`), the room for the bytes made with no lock held, a second look that
+/// copies them into the room (its `OBJ`), and the copy to the buffer under the caller's address-space lock (nothing is taken: a buffer that fails changes nothing).
+#[inline(never)]
+fn vmo_read_result_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    read_result_in(cx, a)
+        .map(|(outcome, n)| (Some(outcome), Some(n as u64)))
+        .map_err(|e| (e, None, None))
+}
+
+/// The steps of [`vmo_read_result_call`]. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_in(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, usize), Status> {
+    let (outcome, len) = read_result_look(cx, a, None)?;
+    if len == 0 {
+        return Ok((outcome, 0));
+    }
+    let mut bytes = ksys::aread::result_room(len)?;
+    let n = read_result_look(cx, a, Some(&mut bytes))?.1;
+    let out = bytes.get(..n).ok_or(Status::BadState)?;
+    read_result_copy(cx.aspace(), a[1], out)?;
+    Ok((outcome, n))
+}
+
+/// A look of `vmo_read_result`, under the request's `OBJ` alone (interrupts off, a pin on the epoch): the state and length (`out` none) or the bytes (`out` the room). A frame of its own (KT13).
+#[inline(never)]
+fn read_result_look(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+    out: Option<&mut [u8]>,
+) -> Result<(u64, usize), Status> {
+    let (objs, caller) = cx.split();
+    let was = crate::irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        match out {
+            None => ksys::aread::result_len(
+                objs.registry_for_call(),
+                caller.handles,
+                Handle(a[0]),
+                a[2],
+            ),
+            Some(out) => ksys::aread::result_bytes(
+                objs.registry_for_call(),
+                caller.handles,
+                Handle(a[0]),
+                out,
+            )
+            .map(|n| (0, n)),
+        }
+    };
+    crate::irq::restore(was);
+    r
+}
+
+/// The copy of `vmo_read_result`, under the caller's address-space lock. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_copy(
+    aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
+    buf: u64,
+    bytes: &[u8],
+) -> Result<(), Status> {
+    let _as = klock::aslock::AsCell::hold(aspace);
+    let mut mem = crate::vmofam::Session::local();
+    ksys::aread::copy_out((aspace.held_mut(), &mut mem), buf, bytes)
+}
+
 /// The copy of `vmo_rw_call`, under the caller's address-space lock and the memory locks: its reply, and the pager need it met (the slot itself is left
 /// as it was found).
 #[inline(never)]
@@ -1020,6 +1086,10 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         // read; 405 (`a2`: the area's slot plus one, 0 clears): the entry/answer handshake of the swap tests, for the entries of that area (it also clears the handshake's flags); 406: 0 no entry has stopped, 1 an entry is (or was) stopped between its two accesses, 2 its stop ended by the bound and not by the answer. Test kernels only (the feature `test-knobs`)
         #[cfg(any(not(feature = "release"), feature = "release-suite"))]
         403 => Some(kcore::swap::starved_mask()),
+        // (AVR2) 410: the read requests' counters, by index in `kcore::aread::stats` (`a2`): steps run, requests registered with a pager, completed, freed, closes that found a request
+        // complete, in a step and registered, requests freed by a stepper that found the close (test kernels and the release-suite kernel only)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        410 => Some(kcore::aread::stats::read(a[2])),
         #[cfg(feature = "test-knobs")]
         404 | 405 => Some(kcore::swap::set_knob(a[1], a[2])),
         #[cfg(feature = "test-knobs")]
@@ -2309,6 +2379,8 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
     match n {
         nr::VMO_READ
         | nr::VMO_WRITE
+        | nr::VMO_READ_ASYNC
+        | nr::VMO_READ_RESULT
         | nr::VMO_COMMIT
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
@@ -2529,6 +2601,8 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
         // (OMM3: over the call's context, with no `OBJ0`)
         (nr::VMO_READ | nr::VMO_WRITE, Some(cx)) => vmo_rw_call(cx, n == nr::VMO_WRITE, a),
         (nr::VMO_COMMIT, Some(cx)) => vmo_commit_call(cx, a),
+        (nr::VMO_READ_ASYNC, Some(cx)) => super::calls::vmo_read_async_call(cx, a),
+        (nr::VMO_READ_RESULT, Some(cx)) => vmo_read_result_call(cx, a),
         (_, Some(_)) => return None,
         (n, None) => return direct_call_legacy(n, a),
     };

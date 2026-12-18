@@ -1619,6 +1619,21 @@ fn pager_caller<'a>(
     })
 }
 
+/// `vmo_read_async(vmo, offset, length, job) -> request` (AVR2, OD416), with no `OBJ0` (OMM3): the request made, charged and its handle inserted in one section of the caller's
+/// `HT` (nothing made on an error), then **its first step** with no lock held. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn vmo_read_async_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let me = thread::current();
+    let who = (me, thread::effective_priority_of(me).unwrap_or(0));
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::aread::create_in(&mut c.objs, (handles, c.job), &mut *c.mem, who, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    super::pagers::read_request_first_step(made.addr);
+    Ok((Some(made.handle.0), None))
+}
+
 /// `pager_create() -> (pager, channel)` (MM9), with no `OBJ0` (OMM3): the caller's `HT` for the call (its two inserts, and the pager listed under its job before
 /// another thread of the process can close the new handles), the request channel's kernel end into the kernel's own table (its `HT`, the last instance), the
 /// pager's object made the hot way.

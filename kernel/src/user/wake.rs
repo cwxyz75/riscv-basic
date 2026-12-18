@@ -241,6 +241,8 @@ fn destroyed_other(obj: ipc::KObj) {
         ipc::KObj::Interrupt(ref i) => interrupt_destroyed(i),
         ipc::KObj::Job(ref j) => job_destroyed(j),
         ipc::KObj::Exception(ref e) => act_on_resolution(exception_gone(e)),
+        // (AVR2, AR1: the close of a read request: its record is freed by whoever its word names, which may be a step that is running)
+        ipc::KObj::ReadRequest(ref r) => super::pagers::read_request_closed(r.addr),
         _ => {}
     }
 }

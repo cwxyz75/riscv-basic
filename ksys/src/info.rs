@@ -172,6 +172,7 @@ fn checked<M: PhysMem, X: Machine>(
                     | (info::JOB, KObj::Job(_))
                     | (info::TIMER, KObj::Timer(_))
                     | (info::CHANNEL, KObj::Channel(_))
+                    | (info::READ_REQUEST, KObj::ReadRequest(_))
             );
             (fits, obj.kind_code())
         })?;
@@ -214,6 +215,16 @@ fn checked<M: PhysMem, X: Machine>(
                 w.push(cost as u64);
                 w.push(messages as u64);
                 w.push(capacity as u64);
+                Ok(Target::Done)
+            }
+            // (AVR2: the request's diagnostic record, from its atomics: the object (held by this lock) outlives the record)
+            KObj::ReadRequest(r) => {
+                let rq = klock::waitlist::req_at(r.addr);
+                w.push(rq.word().state());
+                w.push(rq.offset);
+                w.push(rq.length as u64);
+                w.push(rq.cursor() as u64);
+                w.push(rq.node.key().1);
                 Ok(Target::Done)
             }
             KObj::Vmo(id) => Ok(Target::Vmo(*id)),

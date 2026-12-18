@@ -13,7 +13,7 @@ klock = { path = "../klock" }
 
 [features]
 # TTB3: the host tests' world (`UserState::new`, `HostParts` over `klock::hostcell`); only this crate's own tests turn it on (the dev-dependency on itself below).
-host = ["klock/host-cell"]
+host = ["klock/host-cell", "klock/count-visits"]
 # KSC6's negative controls (`tests/collector_model.rs` must fail with each): a pass that starts over when the graph changes (kcore's), and a creating call that
 # finishes the pass itself instead of one slice
 fault-collect-restart = ["kcore/fault-collect-restart"]
@@ -54,6 +54,22 @@ fault-grant-keeps-handle = []
 fault-fence-look-locked = []
 # OSP6's negative control of the liveness test (`tests/collector_model.rs`): KSC6's trigger on the live objects instead of the ones in flight
 fault-collect-live-trigger = ["kcore/fault-collect-live-trigger"]
+
+# AVR2's negative controls (`tests/aread_calls.rs` and the suite's read-request tests must fail with each): an ender hands a request's step to nobody (`fault-aread-no-step`: the
+# request waits for ever), a request's free credits nothing (`fault-aread-no-credit`: the job keeps its charge), a step that completes a request raises no signal
+# (`fault-aread-no-raise`), a close of a registered request frees it without taking the node out of its pager's index (`fault-aread-no-unlink`: freed while linked), and the
+# kcore word's three (`tests/aread_loom.rs`)
+fault-aread-no-step = []
+fault-aread-no-credit = []
+fault-aread-no-raise = []
+fault-aread-no-unlink = []
+# (`tests/aread_concurrency.rs` must FAIL) a registration that does not look at the page again under the family's lock (a lost wake)
+fault-aread-no-relook = []
+# (`tests/aread_steps.rs` must FAIL) a close that walks every waiter of the pager
+fault-aread-walks-index = []
+fault-aread-complete-closed = ["kcore/fault-aread-complete-closed"]
+fault-aread-register-closed = ["kcore/fault-aread-register-closed"]
+fault-aread-free-stepping = ["kcore/fault-aread-free-stepping"]
 
 [dev-dependencies]
 ksys = { path = ".", features = ["host"] }

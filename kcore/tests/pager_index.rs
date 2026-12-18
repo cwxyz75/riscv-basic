@@ -105,18 +105,18 @@ impl Reference {
 
 fn end_loop(
     w: &mut ArenaWaiters,
-    f: &mut dyn FnMut(&mut ArenaWaiters, &mut [u64; BATCH]) -> usize,
+    f: &mut dyn FnMut(&mut ArenaWaiters, &mut [pager::Woken; BATCH]) -> usize,
 ) -> Vec<usize> {
     let mut all = vec![];
     loop {
-        let mut out = [0u64; BATCH];
+        let mut out = [pager::Woken::default(); BATCH];
         let before = w.ended.len();
         let n = f(w, &mut out);
         assert_eq!(w.ended.len() - before, n);
         all.extend(w.ended[before..].iter().map(|e| e.0));
         // (the tids copied out are the ended records' own)
         for (k, &(id, _)) in w.ended[before..].iter().enumerate() {
-            assert_eq!(out[k], w.recs[id - 1].tid);
+            assert_eq!(out[k].tid, w.recs[id - 1].tid);
         }
         if n < BATCH {
             return all;
@@ -300,7 +300,7 @@ fn steps_at(n: usize) -> (usize, usize, usize, usize, usize) {
         // end: one random page (it may be empty)
         let (uid, page) = (1 + rng.below(100), rng.below(per));
         w.begin_op();
-        let mut out = [0u64; BATCH];
+        let mut out = [pager::Woken::default(); BATCH];
         let got = pager::end_pages(&mut w, (uid, page, page + 1), 1, &mut out);
         end_max = end_max.max(w.visits());
         if got > 0 {
@@ -358,7 +358,7 @@ fn a_page_with_many_waiters_costs_the_same_to_join_and_to_leave() {
     // (the entry left: the next waiter holds the request, which is still unsent)
     assert!(pager::has_unsent(&w));
     pager::check(&w).unwrap();
-    let mut out = [0u64; BATCH];
+    let mut out = [pager::Woken::default(); BATCH];
     let mut n = 0;
     loop {
         let k = pager::end_pages(&mut w, (5, 0, 10), 1, &mut out);
