@@ -7740,8 +7740,8 @@ impl Vmos {
     /// `NotCommitted` and a page nobody has in a family with a pager is `NeedPager` (those two end the plan); an inherited frame nobody else sees is a takeover; every other page
     /// needs a new frame. The steps, in an order in which only the undoable ones can fail:
     ///
-    /// 1. The facts the shape does not cover are looked at again, each in a constant: a takeover is not allowed while translations of an older version are still to be dropped
-    ///    (`copies_pending`: a planned takeover becomes a copy of the same frame), and a debug build compares the plan with a fresh one (`plan_oracle`).
+    /// 1. The facts the shape does not cover are looked at again, each in a constant (`plan_recheck`): in a debug build, the plan against a fresh one (`plan_oracle`), and that
+    ///    no takeover is planned beside a pending copy (the shape covers it: a copy is logged only with a change of an index, which moves the shape and ends the plan).
     /// 2. The new frames (a zeroed page, or a copy of the inherited one), each recorded; a refusal (the frames, the index's memory, the job's kernel bytes for a leaf, or a walk's
     ///    fence) gives back exactly what this call made (`write_undo`).
     /// 3. A hole for each takeover whose leaf is not there yet (the leaf's memory and charge, undone the same way), so that step 4 needs nothing.
@@ -8080,17 +8080,16 @@ impl Vmos {
     #[cfg(not(debug_assertions))]
     fn plan_oracle_step(&self, _: u64, _: usize, _: &StepPlan) {}
 
-    /// The facts a plan read that the shape counter does not cover, looked at again at the apply, each in a constant (VID4): whether a takeover is allowed now (a planned one
-    /// is a copy of the same frame when it is not), and, in a debug build, the plan itself against a fresh plan made in one hold (`plan_oracle`). A frame of its own (KT13).
+    /// What the apply checks of a plan in a debug build: that no takeover is planned while a copy is pending (the shape covers it: see below), and the plan itself against a
+    /// fresh plan made in one hold (`plan_oracle`). A frame of its own (KT13).
     #[inline(never)]
     fn plan_recheck(&mut self, id: u64, first: u64, kind: PlanFor, at: &mut PlanAt) {
-        if self.copies_pending() {
-            for p in at.pages.iter_mut() {
-                if let Planned::Take { pfn, .. } = *p {
-                    *p = Planned::Make(Some(Hit::Frame(pfn, false)));
-                }
-            }
-        }
+        // (a takeover is planned only while no copy is logged or being synced; a copy is logged only by an insert into a family's index, which moves the shape and so
+        // throws the plan away: a planned takeover with a copy pending is a bug, no mover reaches it, `plan_apply.rs`)
+        debug_assert!(
+            !self.copies_pending() || !at.pages.iter().any(|p| matches!(p, Planned::Take { .. })),
+            "a takeover was planned and a copy is pending: a change was not counted by the shape"
+        );
         self.plan_oracle(id, first, kind, at);
     }
 
