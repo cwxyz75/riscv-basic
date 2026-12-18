@@ -643,3 +643,33 @@ Line numbers are those of this file as it stood on 2026-11-25.
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-15: "Take it for granted that the spec changes are approved", for the limits plan); an agent may not amend a spec without it.**
 
 1. **Section 1 (line ~20), "messages up to 64 KiB and 64 handles; 128 queued messages and a byte cap per endpoint"**: messages carry up to 64 KiB and 253 handles. Each endpoint's queue is a byte capacity its reader sets (`channel_set_capacity`, default 212,992 bytes), counting each message's bytes, handles and overhead. There is no message count.
+
+## Amendment 2026-12-17: clients do not retry to reach a service, and a refusal for room is answered at once (OD420) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose the Fuchsia-style open ("we go the Fuschia way here ... a "blessed" list of system services can be baked into rt so that it knows what to wait forever for"), and answered "Amend all five" to the request to amend SD-SPEC, NET-SPEC, NET-DESIGN, FS-SPEC and S9-SPEC for it. An agent may not amend a spec without such approval.
+
+For the second change the owner answered "Yes, amend it" to amending the backpressure line under the same decision.
+
+1. **"A dead service leaves a stale entry and clients see `UNAVAILABLE` and retry (OD78)"** (section 2) and the client library's "reconnect on `UNAVAILABLE`" (section 7) now read under SD-SPEC's amendment of 2026-12-17:
+   - an open of a system service waits in the registry until the service publishes;
+   - clients do not retry;
+   - in the failure table's `netd dies` row, "`UNAVAILABLE` from the registry until it returns" becomes "opens made meanwhile are held in the registry until it returns".
+2. **The backpressure rule** (section 2) "hold the reply, poll on a timer, cut off after a timeout" becomes:
+   - hold the reply while the peer's queue is full and send it when the peer is WRITABLE;
+   - cut off after the hold timeout, as now;
+   - a reply the kernel refuses for want of quota or memory is not held. The server answers the request at once with that status in a header-only reply, and the connection stays usable. If even that is refused, the connection is closed.
+   - No timer stands in for an event.
+
+## Amendment 2026-12-17 (second): request and reply by reply id (OD421) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** Asked "May I add dated amendments to all eight?" (SCHED-SMP-SPEC, W-SPEC, R-SPEC, NET-DESIGN, S4-SPEC, SD-SPEC, OS-ARCHITECTURE, KERNEL-V1-SPEC), the owner answered "Amend all eight". The design is the owner's choice the same day, "Out-of-band reply ids", over keeping OD379's reserved id bit. An agent may not amend a spec without such approval.
+
+**A reply is addressed by a reply id the kernel issues, never matched by the message's bytes** (QNX's `rcvid`; OD421, which revises OD379):
+- A request written by `channel_call` is a *call*. A read that takes it also returns a **reply id**: a 64-bit number the kernel issues per channel pair, never reused within it, which names that call. For any other message the reply id is 0.
+- The server answers with `channel_reply(channel, reply_id, bytes, handles)`, or with `channel_reply_wait` naming the reply id. The kernel finds the live call and gives the reply to it. **A reply never enters the channel's queue**, so no other reader can take it and none is left behind.
+- If the call has already ended (it timed out, was abandoned, or its thread died), the reply is not kept. The server is answered CALLER_GONE, and the handles the reply carried are closed, so state the server granted through them comes back to it as PEER_CLOSED.
+- **The kernel never reads a message's bytes to match a call.** There is no transaction id the kernel interprets and no reserved bit. A plain `channel_write` is never a reply. Protocols may keep an id field in their headers for their own use, for example plain-write pipelining (SIO2), and the kernel ignores it. `channel_read_txid` is removed.
+- **An interrupted call.** If the server has not read the request, the kernel withdraws it: the request leaves the server's queue, its handles go back to the caller, and the call answers NOT_DELIVERED. If the server has read it, the call answers INTERRUPTED and is kept, together with its reply when one comes. A thread keeps at most four such calls, and a fifth abandons the oldest. The thread resumes one with `channel_call_resume`, which does not send again. Thread exit, or closing the handle the call was made through, abandons them.
+- **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).
+
+Where this document says "`channel_call` request/reply with transaction ids", read "with reply ids". Network protocols over channels keep their header fields; the kernel does not read them.

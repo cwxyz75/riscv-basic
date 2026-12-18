@@ -119,3 +119,23 @@ The "deliberately undecided (with Q-OS10)" question of this document's introduct
    name, for as long as the view's connection lives.
 3. **Section 2 (line ~43), "the accounts mechanism of slice R bounds a hostile publisher (names, connections) and a hostile client".** The
    accounts bound a hostile publisher by the bytes its names and views cost, and a hostile client by its account; neither is a count.
+
+## Amendment 2026-12-17: an open of a system service waits in the registry until the service is there; clients do not retry (OD420) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose the Fuchsia-style open ("we go the Fuschia way here ... a "blessed" list of system services can be baked into rt so that it knows what to wait forever for"), and answered "Amend all five" to the request to amend SD-SPEC, NET-SPEC, NET-DESIGN, FS-SPEC and S9-SPEC for it. An agent may not amend a spec without such approval.
+
+1. **An open may ask to wait.** `Open(name)+endpoint` carries a wait option. A client sets it for the names of system services, which `rt` lists (`rt::svc::SYSTEM`), and for a name it knows is configured (a volume named in `/etc/mounts`).
+   - When the name is not published yet, or its entry is stale (the service died), the registry answers the open at once with OK and **keeps the client's endpoint**, queued under the name in arrival order.
+   - When the service publishes (or republishes), the registry forwards the queued opens to its listener in order, exactly as it forwards an open now.
+   - The client meanwhile simply makes its first call on its channel. That call waits for its reply like any call, under the caller's own deadline if it gave one.
+   - An open without the wait option is answered as section 2 says: NOT_FOUND or UNAVAILABLE at once.
+2. **A view still decides.** A wait is queued only for a name the connection's view allows. A hidden name is NOT_FOUND at once, as before, so waiting reveals nothing.
+3. **The queue is charged and bounded.** Each queued open is charged to the opener's account, as its connection is (OD77, OD84). A queued endpoint whose client closed its end is dropped when that is seen. An `Unpublish` of a name closes its queued endpoints, and their clients see PEER_CLOSED.
+4. **A full listener is not a dead one.** A forward that the listener's queue refuses (SHOULD_WAIT) is held, and goes when the listener is WRITABLE. It is no longer answered UNAVAILABLE. This settles the first risk of section 7.
+5. **Superseded:** "the registry queues nothing, the client retries" (section 2, Connecting) and "`rt::service`'s client side retries on UNAVAILABLE with a bounded back-off" (section 2, Restart). A restart is still visible, because a client's open channel to the dead instance is peer-closed. The client opens again with the wait option, and that open is held until the new instance publishes. No client retries on a timer.
+
+## Amendment 2026-12-17 (second): local clients do not resend; a timeout still means the outcome is unknown (OD421) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** Asked "May I add dated amendments to all eight?" (SCHED-SMP-SPEC, W-SPEC, R-SPEC, NET-DESIGN, S4-SPEC, SD-SPEC, OS-ARCHITECTURE, KERNEL-V1-SPEC), the owner answered "Amend all eight". The design is the owner's choice the same day, "Out-of-band reply ids", over keeping OD379's reserved id bit. An agent may not amend a spec without such approval.
+
+**Local clients do not resend, and servers keep no table of request ids.** This replaces the rule of the amendment of 2026-11-29 (OD189, OD193) that a state-changing request be idempotent or carry a client-chosen id, which the server remembers so that a retry gets the first outcome. A `channel_call` now has one outcome or none: the kernel delivers its reply to the caller alone (the reply id, OD421), withdraws a request the server has not read when the call is abandoned, and keeps an interrupted call so that it can be resumed rather than sent again. What stays is the warning: **a call that ends with TIMED_OUT has an unknown outcome**, since the server may have acted. A program that needs to know asks the server about the state. It does not resend the request. The request-id tables (`proto::retry`, `svc::IdTable`, `svc::Standalone`) are deleted, and so is `docs/reference/REQUEST-IDS.md`.

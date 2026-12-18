@@ -1,0 +1,67 @@
+---
+id: DL4
+kind: slice
+title: "Shared images for every program: files have an executable bit, the file protocol has an exec form of GetVmo, and rt::spawn maps text and rodata straight from the file's VMO while RELRO and data become private children that are relocated and sealed (fixes D21)"
+area: fs
+horizon: long
+complexity: M
+change_risk: M
+epic: dynlink
+blocked_by: [DL2, DL3]
+refs: [DL0, DL2, DL3, OD423, OD242, D21, S4-SPEC, MM8, MM9]
+---
+
+## Today (research of 2026-12-17)
+
+**`rt::spawn::map_image_src`** (`rt/src/spawn.rs:375-480`) loads a program like this:
+- it reserves the image span at a random base;
+- for every PT_LOAD it makes a **new** VMO (`vmo_create_in`, :424), copies the file's bytes through a 32 KiB buffer (`copy_segment`, :484) and relocates in place (`relocate_in_place`, :505-535), by mapping the new VMO read-write into the spawner;
+- it then maps the VMO with the segment's flags.
+
+Nothing is shared between two instances. This is D21.
+
+**VMO identity in the file servers:**
+- memfsd keeps one read-only child per image file (`file_vmos`, `memfsd.rs:767-800`), and one shared VMO per `/tmp` file (`PagedStore::share`).
+- fsd keeps one pager VMO per file (`kernel.vmos`, up to `CACHE_FILES` = 1024; `fsd.rs:72-79`, :835-844).
+- Both narrow handles to read, map and optionally write, **never EXECUTE** (`FILE_VMO_RIGHTS`, `memfsd.rs:28-36`; `fsd.rs:91-99`).
+- The file protocol has no EXECUTE connection right (`proto/src/file.rs:46-54`). S4-SPEC's `GetVmo` amendment (:435) gives read and map always, write per connection, and never commit or resize.
+
+**Spawn paths:**
+- `init` and the early services spawn from the whole boot-image VMO by offset (`rt::spawn::boot_entry`, :620+);
+- the shell and the launcher spawn from memfsd's per-file child (`launcher.rs:310`).
+
+## The change
+
+1. **An executable bit on files.**
+   - memfs and doofs keep a mode bit **x** per file (doofs in its inode record, memfs in the node).
+   - Image files from the boot image are executable when the image's manifest says so: `proto::bootimg`'s entry flags, set by `kernel/build.rs` for `bin/*` and `lib/*`.
+   - `chmod`'s x bit maps to it through libc, as it does on Linux.
+2. **The file protocol's exec form.**
+   - A connection right `EXECUTE` (granted and narrowed like the others) and a `GetVmo` flag `EXEC`.
+   - With both, and with the file's x bit set, the server answers a **read-only handle with EXECUTE** (no WRITE, ever).
+   - Without them the answer is today's.
+   - memfsd's per-file child inherits EXECUTE from the boot-image VMO (DL3), and memfsd narrows to read, map and execute.
+   - fsd's pager VMO has EXECUTE as made (`pager_create_vmo`). fsd narrows to read, map and execute for the exec form, and drops EXECUTE otherwise.
+   - S4-SPEC's `GetVmo` amendment changes with it (drafted in DL0's spec document).
+3. **`rt::spawn` maps, it doesn't copy.** For each segment of the program, from the file's executable VMO:
+   - **Text (R-X) and plain rodata (R--):** `process_map` of the file's VMO itself at `base + vaddr`, read and execute or read-only. **No child, no copy.** Shared with every other process mapping that file.
+   - **RELRO and data (RW-):** a **PRIVATE** child of the file's VMO, covering just that segment's pages. Map it read-write into the spawner, apply the RELR and RELA relocations, unmap it, then:
+     - RELRO: `vmo_seal` it (DL3) and map it read-only into the new process;
+     - data: map it read-write.
+     - bss beyond the file's bytes is in the same child, zero-filled by the child's own semantics.
+   - DL2 guarantees that nothing relocates text or plain rodata (`-z text`). The loader `debug_assert!`s that no relocation falls outside RELRO or data, and refuses the image if one does.
+4. **Charging follows the owner's rule** with no special code:
+   - the file's pages are charged to the file VMO's owner (the boot image to root, memfsd's or fsd's job for theirs);
+   - a private child is charged to the new process's job: whole at creation, then exactly its owned frames once sealed (DL3).
+5. **Boot.** `rt::spawn::boot_entry` maps from the boot-image VMO, which now carries EXECUTE, by offset in the same way, so `init`'s early spawns share too.
+6. **Fallibility** (falloc): the spawner's staging is fixed-size, and every child, map and seal failure is NO_MEMORY with the half-made process torn down.
+
+## Acceptance
+
+- **Suite:**
+  - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check through `object_get_info` on each process's mappings that text and rodata map the **same VMO** (same koid), while RELRO and data are distinct private children. Also check that the job's charge for the second instance excludes the shared pages.
+  - `a_file_without_x_cannot_be_spawned`: the exec form is refused, and spawn reports it.
+  - `a_relro_page_cannot_be_written`: a store to RELRO after start faults.
+  - A rerun of D21's measurement (`spawnmany` on a 256 MiB boot) shows the per-instance cost falling to its private pages. Record the before and after in the PR.
+- **Host:** the segment-plan function (which segments share, which are private, which get sealed) is pure, and is tested on the ELF corpus with DL2's layout.
+- **Docs:** S4-SPEC's GetVmo once the amendment is approved; SYSCALLS for nothing new (DL3 owns `vmo_seal`); proto's file docs.

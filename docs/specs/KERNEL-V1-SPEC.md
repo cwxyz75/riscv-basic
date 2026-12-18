@@ -1006,3 +1006,76 @@ It adds to sections 4.4 and 4.5 and to the second amendment of 2026-12-16, whose
    - **When a slice resumes and the family's shape or entries have changed since, the walk starts again from its start.** After two restarts, the walk finishes in one hold of the family's lock. That hold is bounded by the family's nodes, and so by the live-objects backstop, which KW1 accepts as a bound. No call returns RETRY for this, and nothing waits for it.
    - **A SNAPSHOT of a source that holds only a few pages of its own does not deepen the chain.** The child hangs under the source's existing hidden node and gets its own copies of those pages, made after the snapshot's protect walk as the pages are moved today. The figure is at most 16 pages, a bound on one call's work.
 2. **Section 4.3's COW1 and COW2** are unchanged. A lookup's answer is the family's view at one instant, whether it took one slice or several: a resumed walk whose family changed starts again.
+
+## Amendment 2026-12-17: no system call returns RETRY; the status -16 is deleted (T354, OD419) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner was asked
+"May I add dated amendments to both specs saying no call returns RETRY and recording the new donating wait?" and chose "Amend both".
+The rule itself is the owner's of 2026-12-12 (CONCURRENCY.md rule 1, T354). An agent may not amend a spec without such approval.
+
+1. **P8 (the API design principles of the amendment of 2026-12-03, abi-coherence AC1) now reads:** "Bounded work per call: every call finishes in bounded work between preemption points. A call that
+   meets another call in progress on the same object or range waits for that call to end, lending it its priority, and the kernel
+   makes the call again. No call answers with a status that asks the caller to call again. SHOULD_WAIT means only 'would block'."
+2. **Item 1 of the amendment of 2026-12-03 (the status RETRY, -16) is withdrawn.** -16 is no longer a status, and it is never given
+   another meaning. Every conflict that amendment listed is now waited out inside the kernel:
+   - a decommit or a shrink of the VMO under way;
+   - a replacement under way on the range;
+   - a VMO that is the source of a supply in motion;
+   - a page of a pager's VMO, which the kernel waits for and then makes the call again.
+   The waits name the call they wait for, as the walks' fence does (SCHED-SMP-SPEC, amendments of 2026-12-04 and 2026-12-17). The
+   restart limits it mentions were removed by T372.
+3. **Item 2 (KW1) changes in one sentence.** "A slice that a concurrent call can invalidate either restarts inside the kernel a
+   bounded number of times or returns RETRY with nothing changed" becomes "A slice that a concurrent call can invalidate starts again
+   inside the kernel. Where one call is named as the cause, it first waits for that call's end. A call never returns a status that
+   asks the caller to try again." The rest of KW1 stands: bounded work between preemption points, and the work classes.
+4. **Unchanged:** `exception_resume`'s disposition RETRY (section 3.6, `abi::exception::RETRY`) is not this status and stays.
+
+## Amendment 2026-12-17 (second): a call's reply is addressed by a reply id; new calls and statuses (CALL1, OD421) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** Asked "May I add dated amendments to all eight?" (SCHED-SMP-SPEC, W-SPEC, R-SPEC, NET-DESIGN, S4-SPEC, SD-SPEC, OS-ARCHITECTURE, KERNEL-V1-SPEC), the owner answered "Amend all eight". The design is the owner's choice the same day, "Out-of-band reply ids", over keeping OD379's reserved id bit. An agent may not amend a spec without such approval.
+
+**A reply is addressed by a reply id the kernel issues, never matched by the message's bytes** (QNX's `rcvid`; OD421, which revises OD379):
+- A request written by `channel_call` is a *call*. A read that takes it also returns a **reply id**: a 64-bit number the kernel issues per channel pair, never reused within it, which names that call. For any other message the reply id is 0.
+- The server answers with `channel_reply(channel, reply_id, bytes, handles)`, or with `channel_reply_wait` naming the reply id. The kernel finds the live call and gives the reply to it. **A reply never enters the channel's queue**, so no other reader can take it and none is left behind.
+- If the call has already ended (it timed out, was abandoned, or its thread died), the reply is not kept. The server is answered CALLER_GONE, and the handles the reply carried are closed, so state the server granted through them comes back to it as PEER_CLOSED.
+- **The kernel never reads a message's bytes to match a call.** There is no transaction id the kernel interprets and no reserved bit. A plain `channel_write` is never a reply. Protocols may keep an id field in their headers for their own use, for example plain-write pipelining (SIO2), and the kernel ignores it. `channel_read_txid` is removed.
+- **An interrupted call.** If the server has not read the request, the kernel withdraws it: the request leaves the server's queue, its handles go back to the caller, and the call answers NOT_DELIVERED. If the server has read it, the call answers INTERRUPTED and is kept, together with its reply when one comes. A thread keeps at most four such calls, and a fifth abandons the oldest. The thread resumes one with `channel_call_resume`, which does not send again. Thread exit, or closing the handle the call was made through, abandons them.
+- **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).
+
+In the syscall table: `channel_read` also returns the reply id; `channel_reply` and `channel_call_resume` are added; `channel_read_txid` is removed; `channel_reply_wait`'s record gains the reply id of the message it writes.
+
+## Amendment 2026-12-17 (third): executable memory, sealed children, image charging, relocations and dynamic programs (dynlink, OD423) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17:** the owner answered "Approve as written" to the drafts in `docs/records/dynlink-spec-drafts-2026-12-17.md`, whose content they had agreed the same day (OD423). An agent may not amend a spec without such approval.
+
+**Making executable memory is a job's policy; receiving it is not.**
+- A process may always map executable a VMO through a handle that carries EXECUTE, whatever it received the handle from.
+- Making executable memory is governed by its job's **code-creation policy**. Making means:
+  - a VMO the process creates getting EXECUTE;
+  - a writable copy-on-write child getting EXECUTE;
+  - a mapping that was writable being raised to execute;
+  - one VMO mapped writable in one place and executable in another.
+- The policy is **on by default**. A job may turn it off for itself and every job below it, through its creation policy (P5). Once off, no job below can turn it on.
+- EXECUTE is given only when an object is created, by the creating call or the authority that made the object, and is never added to a handle later.
+- **A child of a VMO has EXECUTE only if the handle it was made from had it.**
+- The kernel's boot-image VMO carries EXECUTE: the kernel is the authority for its own image.
+- Section 3.5's "this is how a JIT turns a page from writable to executable" holds where the policy is on.
+
+**A private child can be sealed.**
+- `vmo_seal` makes a PRIVATE child read-only for the rest of its life: every write, commit, decommit and resize is refused, and its writable mappings become read-only.
+- A sealed child is charged exactly the frames it owns, as a read-only child is. The rest of the whole-size charge a writable child pays at creation (the amendment of 2026-11-29, OD192) is returned.
+- Sealed children are exempt from V1 as read-only children are (OD234).
+
+**Image pages are charged to the image's owner.**
+- A program's or library's read-only segments are mapped from its file's VMO and charged once, to that VMO's owner.
+- Its relocated and writable segments are private children, charged to the process's job as they are made, and exactly once sealed.
+- No program needs to know how its image is backed.
+
+**Relocations belong in writable or RELRO segments (HD2 amended).**
+- The amendment that let the loader relocate words "in any segment" is replaced: a relocation's target must lie in a writable segment or in the PT_GNU_RELRO range, and `DT_TEXTREL` is refused.
+- Text and plain read-only data are never relocated, so they are the same at any base and can be shared.
+
+**Dynamic programs (3.1 and AC1b amended).**
+- The kernel still loads only static position-independent executables (`init`, and the system library's interpreter `libos.so`) and maps the system library itself.
+- A dynamically linked program names `libos.so` as its interpreter. The spawner starts `libos.so`, which loads the program and its libraries in user space.
+- Static programs and `libos.so` carry the `.note.sysabi` kernel ABI note, checked as before. A dynamic program instead depends on `libos.so`'s symbol versions, which the loader checks; it needs no ABI note.
