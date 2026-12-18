@@ -675,21 +675,27 @@ fn free_file_frame<F: TableFrames>(dom: &mut Domain, index: u16, frames: &mut F)
     }
 }
 
-/// The vector slots a walk of a domain has looked at since the process began (feature `count-visits`, host tests): a destruction looks at its granted
-/// vectors and no others (IOL5).
+/// The vector slots a walk of a domain has looked at, on this thread, since it began (feature `count-visits`, host tests): a destruction looks at its granted
+/// vectors and no others (IOL5). Per thread, not per process: the tests of one binary run in parallel threads, and another test's destruction must not count in
+/// this one's window.
 #[cfg(feature = "count-visits")]
-static SLOT_VISITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+mod visits {
+    extern crate std;
+    std::thread_local! {
+        pub static SLOT_VISITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+}
 
-/// See [`SLOT_VISITS`].
+/// See [`visits::SLOT_VISITS`].
 #[cfg(feature = "count-visits")]
 pub fn slot_visits() -> u64 {
-    SLOT_VISITS.load(core::sync::atomic::Ordering::Relaxed)
+    visits::SLOT_VISITS.with(core::cell::Cell::get)
 }
 
 #[inline(always)]
 fn slot_visit() {
     #[cfg(feature = "count-visits")]
-    SLOT_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    visits::SLOT_VISITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// The next set bit of `bits` at or after `from` (a vector index), `None` past the end: a word at a time.
