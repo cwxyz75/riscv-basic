@@ -305,10 +305,11 @@ fn child_was_given_every_argument(spawn: u64, a_out_r: u64) -> bool {
     read_to_end(a_out_r).starts_with(b"t: argc 4004, envc 0, bytes 40010, fnv ")
 }
 
-/// AVR5 `hello shellpager hold`: asks the shell for a program whose strings are in a VMO of **its own pager**, says `held` once the shell has asked the pager (the
+/// AVR5 `hello shellpager hold [wait]`: asks the shell for a program whose strings are in a VMO of **its own pager**, says `held` once the shell has asked the pager (the
 /// request is pending in the shell, which has no thread for it), and when told to go (a byte on its input) supplies the pages and says whether the program was
-/// started with every argument (`ok`).
-fn shell_pager_hold(spawn: u64, stdin: u64, stdout: u64) -> i32 {
+/// started with every argument (`ok`). With `wait` it ends when the other end of its output is closed (the answer never comes): a test closes it and sees what the shell held for
+/// the request come back.
+fn shell_pager_hold(spawn: u64, stdin: u64, stdout: u64, wait: bool) -> i32 {
     let Ok(h) = ask_with_pager_strings(spawn) else {
         return 83;
     };
@@ -316,6 +317,26 @@ fn shell_pager_hold(spawn: u64, stdin: u64, stdout: u64) -> i32 {
         return 86;
     }
     let _ = io::write_all(stdout, b"held\n");
+    if wait {
+        // (the shell's answer never comes: when the other end of this program's output is closed by a test, the program leaves the request, by closing its channel to the
+        // shell, and stays, waiting for something that never happens, until it is ended with its job)
+        let w = rt::sys::object_wait(
+            stdout,
+            rt::abi::signals::PEER_CLOSED,
+            rt::sys::clock_get() + 60_000,
+        );
+        if w.status != 0 {
+            return 77;
+        }
+        rt::sys::handle_close(spawn);
+        let never = rt::sys::event_create();
+        let _ = rt::sys::object_wait(
+            never.a1 as u64,
+            rt::abi::signals::READABLE,
+            rt::sys::clock_get() + 60_000,
+        );
+        return 0;
+    }
     let mut b = [0u8; 1];
     if !matches!(io::read(stdin, &mut b), Ok(1)) {
         return 91;
@@ -561,7 +582,12 @@ pub fn app_main() -> i32 {
         return if mode == Some(b"peer") {
             shell_pager_peer(spawn, stdin, stdout)
         } else if mode == Some(b"hold") {
-            shell_pager_hold(spawn, stdin, stdout)
+            shell_pager_hold(
+                spawn,
+                stdin,
+                stdout,
+                env.startup.args.get(3).map(|a| a.as_slice()) == Some(b"wait"),
+            )
         } else if mode == Some(b"many") {
             shell_pager_many(spawn, stdin, stdout)
         } else if mode == Some(b"gone") {

@@ -181,7 +181,6 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::BadName if name_len > file::MAX_COMPONENT => status::NAME_TOO_LONG,
         Error::BadEncoding => status::BAD_NAME,
         Error::BadName | Error::BadRange | Error::Invalid => status::BAD_REQUEST,
-        // (attributes, indexes, queries and symlinks arrive with the server step; the statuses are defined, nothing sends them yet)
         Error::NoAttr => status::NO_ATTR,
         Error::NoIndex => status::NO_INDEX,
         Error::BadValue => status::BAD_VALUE,
@@ -660,6 +659,33 @@ impl Server {
             }
             // (a file of memfsd's is read and written by the protocol: a data handle would pin it, SIO4)
             op::DATA_VMO => self.send(key, txid, Status::NotSupported.code(), 0, &[], None),
+            op::SYMLINK => {
+                if !need(pr::CREATE) {
+                    return self.send(key, txid, denied, 0, &[], None);
+                }
+                // `a` bytes of path, then the target (as `fsd` takes it)
+                let split = usize::try_from(req.a)
+                    .ok()
+                    .filter(|n| *n <= req.payload.len());
+                let Some(n) = split else {
+                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                };
+                let (path, target) = req.payload.split_at(n);
+                let comps = match file::split_path(path) {
+                    Ok(c) => c,
+                    Err(e) => return self.send(key, txid, file::path_status(e), 0, &[], None),
+                };
+                let (last, parents) = comps.split_last().expect("a split path is never empty");
+                if self.link_on_path(node, parents, true) {
+                    return self.send_status(key, txid, status::SYMLINK);
+                }
+                let r = self
+                    .fs
+                    .walk(node, parents)
+                    .and_then(|parent| self.fs.symlink(parent, last, target, node));
+                let st = r.map_or_else(|e| err_status(e, last.len()), |_| 0);
+                self.send(key, txid, st, 0, &[], None);
+            }
             op::READLINK => {
                 if !need(pr::READ) {
                     return self.send(key, txid, denied, 0, &[], None);
