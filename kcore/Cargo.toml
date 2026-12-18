@@ -312,11 +312,11 @@ fault-dead-peers-store = []
 # (AVR6) `tests/swap_starved_loom.rs` (loom, shuttle) must FAIL with `fault-starved-count-first`: the entry to the starved state loads the writes in flight before it sets the
 # area's mark (a write answered between the two sees no mark, and the entry saw the count before the answer lowered it).
 fault-starved-count-first = []
-# (AVR6) `kcore/tests/swap_events.rs` and `ksys/tests/swap_events.rs` (models over `kcore::starved`'s own decision) and `ksys/tests/swap_flush.rs`
+# (AVR6) `kcore/tests/swap_events.rs` (a model over `kcore::starved`'s own decision) and `ksys/tests/swap_flush.rs`
 # (`a_read_with_no_frame_and_nothing_in_flight_is_no_memory_at_once`) must FAIL with `fault-swap-keep-s5`: a read that finds no frame with nothing in flight keeps its
 # waiters, which no event will end.
 fault-swap-keep-s5 = []
-# (AVR6) a write's answer flushes only its own area: a read starved on another area is never begun (`kcore::starved::answer_set`; `ksys/tests/swap_events.rs` and
+# (AVR6) a write's answer flushes only its own area: a read starved on another area is never begun (`kcore::starved::answer_set`;
 # `ksys/tests/swap_flush.rs`'s `a_write_answered_on_another_area_begins_the_starved_read` must FAIL).
 fault-swap-flush-own-only = []
 # (AVR6) the entry's one more try is the flush's, not the page's (`kcore::starved::Entry::decide`): `ksys/tests/swap_flush.rs`'s `the_fresh_try_is_per_page` must FAIL.

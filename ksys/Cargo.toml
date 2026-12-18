@@ -40,7 +40,7 @@ fault-starved-no-best = []
 fault-prio-max-ever = ["kcore/fault-prio-max-ever"]
 fault-settle-skip = []
 fault-decommit-no-flush = []
-# AVR6's negative controls (`tests/swap_events.rs` must fail with each): a write's answer flushes only its own area (a read starved in another area is left with no event), the entry to
+# AVR6's negative controls (`tests/swap_flush.rs` must fail with each, and `kcore`'s `swap_starved_loom` with the count-first one): a write's answer flushes only its own area (a read starved in another area is left with no event), the entry to
 # the starved state counts the writes before it sets the mark (kcore's `fault-starved-count-first`), and a read that finds no frame with nothing in flight keeps its waiters (S5)
 fault-swap-flush-own-only = ["kcore/fault-swap-flush-own-only"]
 fault-swap-keep-s5 = ["kcore/fault-swap-keep-s5"]
