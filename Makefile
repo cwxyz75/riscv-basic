@@ -210,6 +210,13 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_events (ksys)' cargo test -p ksys --features fault-starved-count-first --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-flush-own-only was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-flush-own-only --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-area-refused-two-holds was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-area-refused-two-holds --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-flush-steps-return was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-flush-steps-return --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-starved-entry-global was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-starved-entry-global --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-s5-no-recheck was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-s5-no-recheck --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-wait-prio-zero was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-wait-prio-zero --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-settle-skip was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-settle-skip --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-decommit-no-flush was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-decommit-no-flush --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-died-end-first was not caught by pager_calls' cargo test -p ksys --features fault-pager-died-end-first --test pager_calls --target-dir target/neg-host a_death_clears_alive_before_it_ends_the_waiters
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-no-claim was not caught by pager_waitlist (shuttle)' cargo test -p kcore --release --features fault-pager-no-claim --test pager_waitlist --target-dir target/neg-shuttle
 	# OMM2's negative controls: the fence sleeper's join that looks in one hold and links in another, and the walk's end that collects before its bump

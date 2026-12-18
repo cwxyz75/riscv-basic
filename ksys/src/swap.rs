@@ -554,7 +554,10 @@ pub fn swap_slots_taken<M: PhysMem, E: Env + ?Sized>(
                     result: kcore::pager::encode(Ok(())),
                 },
             );
-            pager_flush_as(env, mem, obj, Finder::Flush);
+            // (negative control `fault-decommit-no-flush`: the waiters behind the ended ones have no event)
+            if !cfg!(feature = "fault-decommit-no-flush") {
+                pager_flush_as(env, mem, obj, Finder::Flush);
+            }
         }
     }
 }

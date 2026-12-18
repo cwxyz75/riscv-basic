@@ -1,4 +1,4 @@
-//! AVR6 (OD417, PG2): the entry to the starved state and the answer to a write, under loom and shuttle: a swap read that found no frame is never left with its event
+//! AVR6 (OD417, PG4): the entry to the starved state and the answer to a write, under loom and shuttle: a swap read that found no frame is never left with its event
 //! past. The functions run are `kcore::starved`'s (`starve`, `write_ended`, `marked`: the kernel runs the same over `core`'s atomics, `kcore::swap::starve` and
 //! `ksys::swap::swap_answer`), here over the checker's.
 //!

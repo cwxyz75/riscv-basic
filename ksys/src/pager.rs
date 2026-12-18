@@ -68,6 +68,8 @@ pub trait Env {
     fn between(&mut self) {
         self.jobs().step_point();
     }
+    /// A point between two holds of a pager's `OBJ` where another flusher could run (the host's tests put one there; the kernel's is nothing). No lock held.
+    fn race_point(&mut self) {}
     /// One swap-out pass run by the waiter itself (AVR6, S4/S5's entry: write-outs are queued by the thread beginning its own wait, which lends them its priority):
     /// the pages whose write was queued. `in_call`: a call's pass has a preemption point between its steps, a fault's a switch point. No lock held. The host's has no
     /// pages to write.
@@ -489,6 +491,7 @@ enum Sel {
 
 /// End the waits of pager `obj` that `sel` names, with `result`, in batches (see `end_waits`); `slice`: a preemption point passes between two batches (a
 /// death's, KW1).
+#[inline(never)]
 fn end_matching<E: Env + ?Sized>(env: &mut E, obj: ObjId, sel: Sel, (result, slice): (u32, bool)) {
     loop {
         let mut out = [0 as Tid; BATCH];
@@ -777,9 +780,12 @@ pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
             break;
         }
     }
-    if let Some(area) = p.area.take() {
-        swap_died(env, mem, *area);
-    }
+    let had_area = if let Some(area) = p.area.take() {
+        swap_died(mem, *area);
+        true
+    } else {
+        false
+    };
     if let Some(own) = p.own {
         let job = p.job;
         env.jobs().at(|j| {
@@ -788,6 +794,7 @@ pub fn pager_destroyed<M: PhysMem, E: Env + ?Sized>(
         });
     }
     env.close_kernel_end(p.end);
+    settle(env, mem, had_area);
 }
 
 /// A thread needs `need` (a page of a pager's VMO, a page out on swap, or room): the pager object it waits on, with no table from number to object. For
@@ -838,6 +845,10 @@ pub fn pager_wait_begin<M: PhysMem, E: Env + ?Sized>(
             env.list(&mut p.waiters, &mut |w| {
                 let _ = kcore::pager::link(w, WaitIndex::id_of(node));
             });
+            // (F3: a waiter that joins a starved area lifts its mark to its priority)
+            if let Some(a) = p.area.as_deref() {
+                kcore::swap::starved_raise(a.slot, node.prio());
+            }
         }
         b
     });
@@ -972,13 +983,62 @@ pub fn pager_flush_as<M: PhysMem, E: Env + ?Sized>(
     obj: ObjId,
     finder: Finder,
 ) {
+    let mut ended = false;
+    flush_inner(env, mem, obj, finder, &mut ended);
+    // (F4: the writes this flush undid, a refused request or a death, are looked after **here**, by the outermost flush, once: no flush calls a flush for them)
+    settle(env, mem, ended);
+}
+
+/// What an undone write leaves to do (AVR6, F4), by the **outermost** entry that saw one, iteratively: the room waits look again (`wake_room`: the writes in flight
+/// went down, a slot or a frame may be there) and every area marked starved is flushed (the count of writes in flight went down **before** the marks are
+/// loaded, `kcore::starved`). A flush here can undo another write (a refused request, a death): it sets `ended` and the loop goes round. It ends: each round
+/// that had `ended` set undid at least one write I/O off an area's table, a flush stages none, and the table is finite. No lock held.
+pub fn settle<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    mut ended: bool,
+) {
+    // (negative control `fault-settle-skip`: an undone write leaves nobody to look again)
+    while ended && !cfg!(feature = "fault-settle-skip") {
+        ended = false;
+        crate::swap::wake_room(env);
+        let set = kcore::swap::starved_set();
+        for i in 0..kcore::swap::AREAS {
+            if set.checked_shr(i as u32).unwrap_or(0) & 1 == 0 {
+                continue;
+            }
+            if let Some((_, obj)) = kcore::swap::area_at(i) {
+                flush_inner(env, mem, obj, Finder::Flush, &mut ended);
+            }
+        }
+    }
+}
+
+/// The flush's loop (`pager_flush_as` without its settling): `ended` is set when a write was undone.
+fn flush_inner<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    obj: ObjId,
+    finder: Finder,
+    ended: &mut bool,
+) {
     let mut refused = false;
     let mut starve = Starve::default();
     let mut steps = 0usize;
     // (a step that ends a page's waiters NO_MEMORY costs no step: each ends at least one waiter, so the loop is bounded by the waiters, not by `FLUSH_STEPS`)
-    while steps < FLUSH_STEPS {
+    loop {
+        // (F7: a flush with more steps than the budget is not stopped, with unsent waiters and no event: it takes a preemption point and goes on. It is bounded by its
+        // work: every `Go` wrote a request, begun a read or ended a page, a refusal is retried once per flush, a starved entry once per page)
+        if steps >= FLUSH_STEPS {
+            // (negative control `fault-flush-steps-return`: the flush stops silently at the budget, with waiters unsent and no event to come)
+            if cfg!(feature = "fault-flush-steps-return") {
+                return;
+            }
+            env.between();
+            steps = 0;
+        }
         steps = steps.saturating_add(1);
-        match flush_once(env, mem, obj, finder) {
+        match flush_once(env, mem, obj, finder, ended) {
             // (a step that made progress, a read begun or a request written, ends the entry's look: the next read that finds no frame has its own one more try)
             Step::Go => starve.entry.began(),
             Step::Stop => return,
@@ -996,11 +1056,18 @@ pub fn pager_flush_as<M: PhysMem, E: Env + ?Sized>(
             Step::Starved { vmo, page, writes } => {
                 match starved_entry(env, mem, obj, (finder, &mut starve), (vmo, page, writes)) {
                     Step::Stop => return,
-                    Step::Ended => steps = steps.saturating_sub(1),
+                    Step::Ended => {
+                        starve.entry.began();
+                        steps = steps.saturating_sub(1)
+                    }
                     _ => {}
                 }
             }
-            Step::Ended => steps = steps.saturating_sub(1),
+            Step::Ended => {
+                // (the next page has its own one more try)
+                starve.entry.began();
+                steps = steps.saturating_sub(1);
+            }
         }
     }
 }
@@ -1039,7 +1106,7 @@ fn starved_entry<M: PhysMem, E: Env + ?Sized>(
         Finder::Flush => kcore::starved::Who::Flush,
         Finder::Worker => kcore::starved::Who::Worker,
     };
-    let mut next = st.entry.decide(who, writes);
+    let mut next = st.entry.decide(who, writes, (vmo.uid, page));
     loop {
         match next {
             Next::Stop => return Step::Stop,
@@ -1059,19 +1126,80 @@ fn starved_entry<M: PhysMem, E: Env + ?Sized>(
             Next::NoMemory => break,
         }
     }
+    // (F5: the decision and the end are one hold: a read another flusher began, a page no longer out on swap or a write begun meanwhile makes this entry stale, and
+    // the flush goes round to decide again. Nobody is told NO_MEMORY for a page that has an event)
+    env.race_point();
+    if !end_starved(env, mem, obj, (vmo, page)) {
+        return Step::Go;
+    }
     kcore::starved::S5_ENDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    end_matching(
-        env,
-        obj,
-        Sel::Pages(vmo.uid, page, page.saturating_add(1)),
-        (kcore::pager::encode(Err(Status::NoMemory)), false),
-    );
     // (X7: a preemption point between batches of ended pages, no lock held)
     st.ended = st.ended.saturating_add(1);
     if st.ended % BATCH == 0 {
         env.between();
     }
     Step::Ended
+}
+
+/// S5's end (F5): the waiters of `page` are ended NO_MEMORY **in the hold that looks again** at what the decision rested on (`false`: it no longer holds, nobody was
+/// ended): the area is alive, no read of the page is begun, the page is still out on swap at its slot (the family `VMO` under the pager's `OBJ`), and no write is in
+/// flight. A frame of its own (KT13).
+#[inline(never)]
+fn end_starved<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    obj: ObjId,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+) -> bool {
+    let result = kcore::pager::encode(Err(Status::NoMemory));
+    let mut first = true;
+    loop {
+        let mut out = [0 as Tid; BATCH];
+        let mut n = 0usize;
+        let mut stale = false;
+        {
+            let env_r: &E = env;
+            let _ = ipc::with_pager(env_r.reg(), obj, |p| {
+                if first && !cfg!(feature = "fault-s5-no-recheck") {
+                    let need = PagerNeed {
+                        pager: p.id,
+                        vmo,
+                        page,
+                    };
+                    let begun = p
+                        .area
+                        .as_deref()
+                        .is_none_or(|a| a.find_read(vmo, page).is_some());
+                    stale = !p.alive
+                        || begun
+                        || kcore::swap::writes_all() != 0
+                        || mem.fam(vmo).vmos.swap_still_needed(need).is_none();
+                    mem.end();
+                    if stale {
+                        return;
+                    }
+                }
+                env_r.list(&mut p.waiters, &mut |w| {
+                    n = kcore::pager::end_pages(
+                        w,
+                        (vmo.uid, page, page.saturating_add(1)),
+                        result,
+                        &mut out,
+                    )
+                });
+            });
+        }
+        if stale {
+            return false;
+        }
+        first = false;
+        if let Some(t) = out.get(..n).filter(|t| !t.is_empty()) {
+            env.wake(t);
+        }
+        if n < BATCH {
+            return true;
+        }
+    }
 }
 
 /// What one step of a flush found.
@@ -1131,6 +1259,7 @@ fn flush_once<M: PhysMem, E: Env + ?Sized>(
     mem: &mut dyn MemAccess<M>,
     obj: ObjId,
     finder: Finder,
+    ended: &mut bool,
 ) -> Step {
     let step = {
         let env_r: &E = env;
@@ -1158,8 +1287,13 @@ fn flush_once<M: PhysMem, E: Env + ?Sized>(
             msg,
             key,
             area_idx,
-        } => flush_write(env, mem, obj, (end, &msg), (key, area_idx)),
+        } => flush_write(env, mem, obj, (end, &msg), (key, area_idx), ended),
     }
+}
+
+/// Whether a write's refusal is one no read will clear (neither a full queue nor a closed peer).
+fn refused_for_good(w: &Result<(), Status>) -> bool {
+    matches!(w, Err(s) if !matches!(s, Status::PeerClosed | Status::BadHandle | Status::ShouldWait))
 }
 
 /// `flush_once`'s write of the request that was claimed, and the claim given back. A frame of its own (KT13).
@@ -1170,17 +1304,27 @@ fn flush_write<M: PhysMem, E: Env + ?Sized>(
     obj: ObjId,
     (end, msg): (ObjId, &[u8]),
     (key, area_idx): ((kcore::aspace::VmoRef, u64), Option<(usize, u64)>),
+    ended: &mut bool,
 ) -> Step {
     let w = env.write(end, msg);
     let code = match &w {
         Ok(()) => 0,
         Err(s) => s.code(),
     };
+    // (F1: an area's request refused for a reason no read will clear is taken off the area **in the hold that gives the claim back**: a claim given back first
+    // (`IO_UNSENT`) can be claimed and written by another flusher before the I/O is taken, and the pager's answer to that write would name an index the kernel freed.
+    // Negative control `fault-area-refused-two-holds` gives the claim back first)
+    if let Some((idx, seq)) = area_idx {
+        if refused_for_good(&w) && !cfg!(feature = "fault-area-refused-two-holds") {
+            area_refused(env, mem, obj, (key, idx, seq), code, ended);
+            return Step::Go;
+        }
+    }
     let again = flush_claim_done(env, obj, (key, area_idx), (w.is_ok(), code));
     match w {
         Ok(()) => Step::Go,
         Err(Status::PeerClosed) | Err(Status::BadHandle) => {
-            pager_died(env, mem, obj);
+            pager_died_in(env, mem, obj, ended);
             Step::Stop
         }
         // (the queue is full: `Env::write` refuses only for that, or for a closed peer, AVR1: a request is charged to the room the pager's channel kept)
@@ -1188,7 +1332,7 @@ fn flush_write<M: PhysMem, E: Env + ?Sized>(
         // (a refusal that is neither is not a thing to wait out, since no read need follow it (CONCURRENCY): the page's waiters are told, the request is gone)
         Err(s) => {
             if let Some((idx, seq)) = area_idx {
-                area_refused(env, mem, obj, (key, idx, seq));
+                area_refused(env, mem, obj, (key, idx, seq), code, ended);
             } else {
                 let (vmo, page) = key;
                 end_matching(
@@ -1213,9 +1357,16 @@ fn area_refused<M: PhysMem, E: Env + ?Sized>(
     mem: &mut dyn MemAccess<M>,
     obj: ObjId,
     (key, idx, seq): ((kcore::aspace::VmoRef, u64), usize, u64),
+    code: i32,
+    ended: &mut bool,
 ) {
+    env.race_point();
+    // (one hold: the claim is not given back first, so nobody else can claim and write the I/O before it is taken off the area (F1))
     let io = ipc::with_pager(env.reg(), obj, |p| {
-        p.area.as_deref_mut().and_then(|a| a.abandon(idx, seq))
+        p.waiters.last_write = code;
+        p.area
+            .as_deref_mut()
+            .and_then(|a| a.abandon(idx, seq, !cfg!(feature = "fault-area-refused-two-holds")))
     })
     .flatten();
     let Some(io) = io else { return };
@@ -1231,10 +1382,8 @@ fn area_refused<M: PhysMem, E: Env + ?Sized>(
                 (kcore::pager::encode(Err(Status::NoMemory)), false),
             );
         }
-        kcore::swap::Kind::Write => {
-            crate::swap::wake_room(env);
-            crate::swap::starved_flush(env, mem, Some(obj));
-        }
+        // (the room waits and the starved areas look again, once, by the outermost flush: `settle`)
+        kcore::swap::Kind::Write => *ended = true,
     }
 }
 
@@ -1351,7 +1500,17 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
     prio: u8,
 ) -> FlushStep {
     let mut claimed = None;
-    env.list(&mut p.waiters, &mut |w| claimed = kcore::pager::claim(w));
+    let mut wprio = 0u8;
+    env.list(&mut p.waiters, &mut |w| {
+        claimed = kcore::pager::claim(w);
+        wprio = kcore::pager::sending_prio(w);
+    });
+    // (F3: the mark carries the priority of the waiter whose read found no frame, whoever finds it)
+    let prio = if cfg!(feature = "fault-wait-prio-zero") {
+        prio
+    } else {
+        prio.max(wprio)
+    };
     let Some((vmo, page)) = claimed else {
         // (no waiter is unsent: nobody is starved here)
         if let Some(a) = p.area.as_deref() {
@@ -1447,6 +1606,19 @@ pub fn pager_died<M: PhysMem, E: Env + ?Sized>(
     mem: &mut dyn MemAccess<M>,
     obj: ObjId,
 ) {
+    let mut ended = false;
+    pager_died_in(env, mem, obj, &mut ended);
+    settle(env, mem, ended);
+}
+
+/// `pager_died` without its settling (F4): `ended` is set when the area's I/O was undone.
+#[inline(never)]
+fn pager_died_in<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    obj: ObjId,
+    ended: &mut bool,
+) {
     // (negative control `fault-pager-died-end-first`: the waiters are ended before `alive` is cleared, so a wait that begins between is never ended)
     if cfg!(feature = "fault-pager-died-end-first") {
         end_matching(
@@ -1470,25 +1642,21 @@ pub fn pager_died<M: PhysMem, E: Env + ?Sized>(
         );
     }
     if let Some(area) = area {
-        swap_died(env, mem, *area);
+        swap_died(mem, *area);
+        *ended = true;
     }
 }
 
 /// A swap area died (its pager died or was destroyed; the area is the caller's, out of the body): its slot of the areas' table is freed, its I/O undone,
 /// its window unpinned and the commit limit lowered by its slots (`kcore::swap::die`); the room waits of every area look again (the writes it had in flight
 /// will never be answered).
-fn swap_died<M: PhysMem, E: Env + ?Sized>(
-    env: &mut E,
-    mem: &mut dyn MemAccess<M>,
-    area: kcore::swap::Area,
-) {
+fn swap_died<M: PhysMem>(mem: &mut dyn MemAccess<M>, area: kcore::swap::Area) {
     kcore::swap::area_clear(area.slot);
     let _ = kcore::swap::die(mem, area);
     // (the section `die` opened ends here: OBJ comes before the family, the ledger's gate and `FRAME`)
     mem.end();
-    crate::swap::wake_room(env);
-    // (AVR6: the writes the area had in flight are undone, and the count that starved reads of other areas were waiting on has gone down: they look again)
-    crate::swap::starved_flush(env, mem, None);
+    // (the writes the area had in flight are undone, and the count that starved reads of other areas were waiting on has gone down: the room waits and the
+    // starved areas look again, by the caller's `settle`)
 }
 
 /// The pagers listed under some job, up to `out.len()` after `cursor` (`kcore::job::Jobs::pager_next`: one job's lock at a time, let go before this
@@ -1833,6 +2001,10 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
     true
 }
 
+/// What a host test runs at [`Env::race_point`].
+#[cfg(feature = "host")]
+pub type RaceHook = alloc::boxed::Box<dyn FnMut(&mut HostEnv)>;
+
 /// The host tests' [`Env`] (the `host` feature, which only this crate's own tests turn on): the world's registry and kernel table, a section of its own for
 /// the writes (the registry's own path: it may grow a queue under a lock, as the host's full path does) and for the closes (whose destructions it pays at
 /// once), the ledger, and the threads woken (`woken`, in the order they were woken). The waiters' list is `klock::waitlist`'s, over nodes the tests keep in
@@ -1846,6 +2018,12 @@ pub struct HostEnv {
     pub woken: Vec<Tid>,
     /// A refusal every `write` answers instead of writing (AVR6: a request refused for a reason that is neither full nor closed), or none.
     pub refuse_writes: Option<Status>,
+    /// A refusal the **next** write only answers (taken), or none.
+    pub refuse_once: Option<Status>,
+    /// The preemption points taken (`Env::between`).
+    pub betweens: usize,
+    /// Run at `Env::race_point` (a second flusher's step between two holds), or none.
+    pub race: Option<RaceHook>,
 }
 
 #[cfg(feature = "host")]
@@ -1860,6 +2038,9 @@ impl HostEnv {
             // (room made now: a wake made where an allocation would be refused allocates nothing)
             woken: Vec::with_capacity(1024),
             refuse_writes: None,
+            refuse_once: None,
+            betweens: 0,
+            race: None,
         }
     }
 
@@ -1882,7 +2063,22 @@ impl Env for HostEnv {
         klock::waitlist::with_index_host(head, |l| f(l));
     }
 
+    fn between(&mut self) {
+        self.betweens = self.betweens.saturating_add(1);
+        self.jobs().step_point();
+    }
+
+    fn race_point(&mut self) {
+        if let Some(mut f) = self.race.take() {
+            f(self);
+            self.race = Some(f);
+        }
+    }
+
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
+        if let Some(s) = self.refuse_once.take() {
+            return Err(s);
+        }
         if let Some(s) = self.refuse_writes {
             return Err(s);
         }

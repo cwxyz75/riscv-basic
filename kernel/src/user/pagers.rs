@@ -193,7 +193,9 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
         && kcore::swap::area_obj(need.pager).is_some();
     // (S8: counted before the look at the page, which is made under the area's lock: a call that frees the slot after the look finds the count)
     let _counted = SwapWait::enter(swap_page);
-    let node = WaitNode::new(thread::current(), need.vmo, need.page);
+    // (the priority before the link: the scheduler's lock is not taken under the pager's)
+    let wprio = thread::effective_priority_of(thread::current()).unwrap_or(0);
+    let node = WaitNode::with_prio(thread::current(), need.vmo, need.page, wprio);
     match ksys::pager::pager_wait_begin(&env, &mut mem, &node, need, obj) {
         ksys::pager::Begin::Linked => {}
         ksys::pager::Begin::Present => return Ok(()),
@@ -201,7 +203,7 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
     }
     // (the request goes on the channel before the thread sleeps: its reader must see it. This thread is the finder of a read that finds no frame: its own
     // pass writes pages out, at its own priority)
-    let prio = thread::effective_priority_of(node.tid()).unwrap_or(0);
+    let prio = wprio;
     ksys::pager::pager_flush_as(
         &mut env,
         &mut mem,
@@ -319,6 +321,7 @@ static REAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new
 
 /// The waiters registered on swap areas' pagers (`debug_stat` 398, AVR6): the reads waiting for a window page, a frame or their answer, and the room waits. One area's
 /// lock at a time (the pager's `OBJ`), a count O(1) each; 0 when nothing waits for swap: the suite's check that a read ended NO_MEMORY at once left nobody registered.
+#[cfg(any(not(feature = "release"), feature = "release-suite"))]
 pub(crate) fn swap_waiters() -> u64 {
     let Some(env) = KernelEnv::new() else {
         return 0;

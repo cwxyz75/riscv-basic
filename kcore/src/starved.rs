@@ -218,11 +218,19 @@ pub enum Next {
 pub struct Entry {
     passed: bool,
     fresh: bool,
+    /// The page (VMO uid, page) the retry belongs to: the one more try is made **per page** (F5), so a flush that ended one page and goes on to the next does not
+    /// carry the first's spent try.
+    key: Option<(u64, u64)>,
 }
 
 impl Entry {
     /// The decision after the entry's mark and count (`writes`, the count seen by [`starve`]).
-    pub fn decide(&mut self, who: Who, writes: u64) -> Next {
+    pub fn decide(&mut self, who: Who, writes: u64, key: (u64, u64)) -> Next {
+        // (negative control `fault-starved-entry-global`: the one more try is the flush's, not the page's)
+        if self.key != Some(key) && !cfg!(feature = "fault-starved-entry-global") {
+            self.key = Some(key);
+            self.fresh = false;
+        }
         if writes > 0 {
             self.fresh = false;
             return Next::Stop;

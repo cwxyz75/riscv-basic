@@ -42,6 +42,7 @@ fault-futex-leave-walks-all = ["kcore/fault-futex-leave-walks-all"]
 fault-swap-flush-own-only = ["ksys/fault-swap-flush-own-only"]
 fault-swap-keep-s5 = ["ksys/fault-swap-keep-s5"]
 fault-starved-count-first = ["ksys/fault-starved-count-first"]
+fault-starved-entry-global = ["ksys/fault-starved-entry-global"]
 # Make one self-test fail on purpose, so the boot test can prove it sees failures.
 fail-demo = []
 # A kernel thread that overflows its stack on purpose: the guard page and the emergency stack must turn it

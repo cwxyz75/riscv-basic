@@ -370,9 +370,9 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) | blocking(the IOMMU's fence; the device worker's completion when a refusal waits for vectors being given back) |
 | interrupt_deliver_here | `a0` interrupt |  | blocking(the IOMMU's fence) |
 | vmo_create_physical | `a0` resource, `a1` physical address, `a2` bytes, `a3` job (0: the caller's) | `a1` handle | capped(MAX_PHYSICAL_PAGES) |
-| vmo_decommit | `a0` vmo, `a1` offset, `a2` length |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) |
+| vmo_decommit | `a0` vmo, `a1` offset, `a2` length |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) + capped(AREAS, window pages) + sliced(waiters, 64) |
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  | capped(MAX_MSG_BYTES) + blocking(a page a pager owes) |
-| vmo_set_size | `a0` vmo, `a1` bytes |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) |
+| vmo_set_size | `a0` vmo, `a1` bytes |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) + capped(AREAS, window pages) + sliced(waiters, 64) |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  | capped(MAX_MSG_BYTES) + blocking(a page a pager owes) |
 | abi_version | | `a1` the ABI major (18), `a2` the ABI minor (0), read from the data page | const |
 

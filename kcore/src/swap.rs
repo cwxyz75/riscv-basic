@@ -165,6 +165,16 @@ pub fn starve(slot: usize, prio: u8) -> u64 {
     }
 }
 
+/// A waiter of priority `prio` joined an area that is marked starved (under the area's pager's `OBJ`): the mark carries the best of its waiters (AVR6, F3). Nothing
+/// when the area is not marked: a read that finds no frame marks it with its own waiter's priority.
+pub fn starved_raise(slot: usize, prio: u8) {
+    if let Some(m) = STARVED.get(slot) {
+        if crate::starved::Cell32::load_sc(m) != 0 {
+            crate::starved::Cell32::raise_sc(m, u32::from(prio).saturating_add(1));
+        }
+    }
+}
+
 /// Is area slot `slot` marked starved?
 pub fn is_starved(slot: usize) -> bool {
     STARVED
@@ -395,11 +405,15 @@ impl Area {
         self.unsent().is_some()
     }
 
-    /// AVR6: the claimed request `seq` on window page `idx` could not be written for a reason no read will clear (the channel's refusals other than full and closed):
-    /// the I/O is taken off the table for the caller to undo ([`undo`]); `None` when the area no longer has that I/O there (answered or undone meanwhile).
-    pub fn abandon(&mut self, idx: usize, seq: u64) -> Option<Io> {
+    /// AVR6: the request `seq` on window page `idx` could not be written for a reason no read will clear (the channel's refusals other than full and closed): the I/O
+    /// is taken off the table for the caller to undo ([`undo`]). `claimed`: only while the flusher's claim is still held (`IO_SENDING`), so that no other flusher
+    /// can have written it meanwhile (F1); `None` when the area no longer has that I/O there (answered or undone meanwhile). (`claimed` false is the negative control
+    /// `fault-area-refused-two-holds`, where the claim was given back first.)
+    pub fn abandon(&mut self, idx: usize, seq: u64, claimed: bool) -> Option<Io> {
         match self.io.get(idx) {
-            Some(Some(io)) if io.seq == seq => self.take(idx),
+            Some(Some(io)) if io.seq == seq && (!claimed || io.sent == IO_SENDING) => {
+                self.take(idx)
+            }
             _ => None,
         }
     }

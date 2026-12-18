@@ -111,11 +111,19 @@ pub struct WaitNode {
     result: AtomicU32,
     words: [AtomicUsize; FIELDS],
     linked: AtomicBool,
+    /// The waiter's effective priority when it began its wait (AVR6, F3): what the starved mark of its area carries when its read finds no frame, so that the
+    /// memory worker's unit is lifted to it (CONCURRENCY rule 3). 0 for a record made without one.
+    prio: u8,
 }
 
 impl WaitNode {
     /// The record of thread `tid`'s wait for `page` of `vmo` (linked by nobody yet).
     pub fn new(tid: Tid, vmo: VmoRef, page: u64) -> WaitNode {
+        WaitNode::with_prio(tid, vmo, page, 0)
+    }
+
+    /// The record with the waiter's effective priority (AVR6, F3: taken before the link, with no lock held). Built in place: no second copy of the record on a stack.
+    pub fn with_prio(tid: Tid, vmo: VmoRef, page: u64, prio: u8) -> WaitNode {
         WaitNode {
             tid,
             vmo,
@@ -123,7 +131,13 @@ impl WaitNode {
             result: AtomicU32::new(0),
             words: [const { AtomicUsize::new(0) }; FIELDS],
             linked: AtomicBool::new(false),
+            prio,
         }
+    }
+
+    /// The waiter's effective priority when it began its wait.
+    pub fn prio(&self) -> u8 {
+        self.prio
     }
 
     /// The waiting thread.
@@ -288,6 +302,10 @@ pub trait Waiters {
     fn set(&mut self, id: usize, f: Field, v: usize);
     /// The record's thread and page: `(tid, vmo, page)`.
     fn info(&self, id: usize) -> (Tid, VmoRef, u64);
+    /// The record's waiter's effective priority when it began its wait (0 where records carry none).
+    fn prio(&self, _id: usize) -> u8 {
+        0
+    }
     /// Mark the record linked (true) or not (false).
     fn mark_linked(&mut self, id: usize, on: bool);
     /// Store the result of `id`, which was unlinked: the last touch of the record.
@@ -721,6 +739,16 @@ pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(VmoRef, u64)> {
         w.head_mut().claimed = true;
     }
     Some((v, p))
+}
+
+/// The priority of the waiter whose request [`claim`] took (AVR6, F3): the starved mark of its area carries it. 0 with no claim held.
+pub fn sending_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
+    let id = w.head().sending;
+    if id == 0 {
+        0
+    } else {
+        w.prio(id)
+    }
 }
 
 /// The entry of `key`, if a waiter names it (a descent).

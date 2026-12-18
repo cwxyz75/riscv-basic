@@ -1008,10 +1008,13 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         395 => Some(kcore::aspace::CHAIN_ONE_HOLDS.load(Ordering::Relaxed)),
         // (AVR1) 397: the reaps of dead pagers' waiters their closes' payers made since boot (a pager's death is the close's own act: no worker runs it)
         397 => Some(super::pagers::reaps()),
-        // (AVR6) 398: the waiters registered on swap areas' pagers (a read for a page out on swap, a room wait): 0 when nothing waits for swap
+        // (AVR6) 398: the waiters registered on swap areas' pagers (a read for a page out on swap, a room wait): 0 when nothing waits for swap (test kernels and the release-suite kernel only, with 401 and 402)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
         398 => Some(super::pagers::swap_waiters()),
         // (AVR6) 401: the pages' waiters ended NO_MEMORY by the starved entry's S5 branch since boot; 402: the areas flushed by an answer on another area since boot
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
         401 => Some(kcore::starved::S5_ENDS.load(Ordering::Relaxed)),
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
         402 => Some(kcore::starved::OTHER_FLUSHES.load(Ordering::Relaxed)),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),

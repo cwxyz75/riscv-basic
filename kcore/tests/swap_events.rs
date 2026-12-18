@@ -1,7 +1,7 @@
-//! AVR6 (OD417, PG1, PG2): every state of a swap read ends by an event or is NO_MEMORY at once, against a reference. A seeded machine: frames, a window and a channel
+//! AVR6 (OD417, PG4): every state of a swap read ends by an event or is NO_MEMORY at once, against a reference. A seeded machine: frames, a window and a channel
 //! per area, writes and reads in flight, waiters in the states of the ticket's table (S1 request unwritten, S2 read in flight, S3 no window page, S4 no frame with a
 //! write in flight, S5 no frame with none), and the events that end them: an answer to a read or a write, the pager's read of its channel, an area's death, a
-//! decommit of a waiter's page, a frame taken or given back by a stranger, and the memory worker's unit.
+//! decommit of a waiter's page, the destruction of a waiter's VMO (no flush: its own pending event ends it), a frame taken or given back by a stranger, and the memory worker's unit.
 //!
 //! The rules under test are `kcore::starved`'s (`starve`, `write_began`, `write_ended`, `marked`, `Entry`: the kernel's `ksys::pager::starved_entry` and
 //! `ksys::swap::swap_answer` run the same), over `core`'s atomics. The machine around them is written here and follows the ticket's table, not the kernel's code:
@@ -56,6 +56,8 @@ struct Waiter {
     page: u64,
     prio: u8,
     st: St,
+    /// The waiter's VMO was destroyed (F6): nothing ends its wait at once; the first look the area makes at it finds the page gone and ends it "look again".
+    gone: bool,
 }
 
 #[derive(Default, Clone)]
@@ -171,6 +173,19 @@ impl M {
                 starved::clear(&self.marks[area]);
                 return;
             };
+            if self.ws[i].gone {
+                // (`in_begin` finds the VMO gone: the page's waiters look again; the next one is the head)
+                let page = self.ws[i].page;
+                for k in 0..self.ws.len() {
+                    if self.ws[k].area == area
+                        && self.ws[k].page == page
+                        && matches!(self.ws[k].st, St::NoWindow | St::Starved)
+                    {
+                        self.end(k, Res::Again);
+                    }
+                }
+                continue;
+            }
             if self.areas[area].window_free == 0 {
                 self.ws[i].st = St::NoWindow;
                 return;
@@ -193,7 +208,8 @@ impl M {
             self.ws[i].st = St::Starved;
             let prio = self.ws[i].prio;
             let n = starved::starve(&self.marks[area], &self.writes, prio);
-            let mut next = e.decide(who, n);
+            let key = (0, self.ws[i].page);
+            let mut next = e.decide(who, n, key);
             loop {
                 match next {
                     Next::Stop => return,
@@ -244,6 +260,7 @@ impl M {
             page: self.next_page,
             prio,
             st: St::NoWindow,
+            gone: false,
         });
         self.flush(area, Who::Waiter);
     }
@@ -348,6 +365,17 @@ impl M {
         }
         // (the call flushes the area: the waiters behind the ended ones are the heads now)
         self.flush(area, Who::Flush);
+    }
+
+    /// A waiter's VMO is destroyed (F6): **no flush, no wake** (a VMO's destruction does not name the swap areas): its waiter has its own pending event, and the
+    /// area's next look at it finds the page gone.
+    fn destroy(&mut self, k: usize) {
+        let page = self.ws[k].page;
+        for w in &mut self.ws {
+            if w.page == page {
+                w.gone = true;
+            }
+        }
     }
 
     fn stranger_takes(&mut self) {
@@ -473,7 +501,7 @@ fn run(seed: u64) {
     m.free -= u64::from(m.swappable);
     for step in 0..STEPS {
         let a = (rng.next() as usize) % AREAS;
-        match rng.next() % 11 {
+        match rng.next() % 12 {
             0..=2 => m.begin(a, (rng.next() % 4) as u8),
             3 => m.read_answer(a),
             4 | 5 => m.write_answer(a),
@@ -486,6 +514,12 @@ fn run(seed: u64) {
                 } else if !m.ws.is_empty() {
                     let k = (rng.next() as usize) % m.ws.len();
                     m.decommit(k)
+                }
+            }
+            10 => {
+                if !m.ws.is_empty() {
+                    let k = (rng.next() as usize) % m.ws.len();
+                    m.destroy(k)
                 }
             }
             _ => m.run_unit(),

@@ -1,4 +1,4 @@
-//! AVR6 (OD417, PG1, PG2): a swap read waits with **no deadline**, so a schedule on which a waiter is never woken is the failure (shuttle reports every thread
+//! AVR6 (OD417, PG4): a swap read waits with **no deadline**, so a schedule on which a waiter is never woken is the failure (shuttle reports every thread
 //! blocked). The protocol is the kernel's own (`ksys::pager::starved_entry`, `ksys::swap::swap_answer` and `swap_died`) over `kcore::starved`'s rules (`starve`,
 //! `write_began`, `write_ended`, `answer_set`, `Entry`), the same functions the kernel runs; the cells are shuttle's (a newtype that implements `Cell32` and `Cell64`),
 //! the pager's `OBJ` of each area is a mutex and the sleep of a waiter is a condition variable with **no timeout**.
@@ -169,7 +169,7 @@ impl World {
                 continue;
             }
             let n = starved::starve(&self.marks[area], &self.writes, 0);
-            let mut next = e.decide(who, n);
+            let mut next = e.decide(who, n, (0, i as u64));
             loop {
                 match next {
                     Next::Stop => return,

@@ -249,6 +249,28 @@ impl W {
         })
         .flatten()
     }
+    /// A waiter linked straight into area `a`'s index (no look at the page: for pages that are gone, for a priority), unsent.
+    fn link_raw(&mut self, a: usize, node: &WaitNode) {
+        let env = &self.env;
+        ipc::with_pager(env.reg(), self.pagers[a].obj, |p| {
+            env.list(&mut p.waiters, &mut |l| {
+                let _ = kcore::pager::link(l, klock::waitlist::WaitIndex::id_of(node));
+            });
+        })
+        .unwrap();
+    }
+
+    /// One frame given back to the machine (after `exhaust`).
+    fn free_one_frame(&mut self) {
+        let f = self.frames.pop().expect("a frame held");
+        let _ = self.mm.db.dec(f);
+    }
+
+    /// `pager_flush_as(.., Flush)` of area `a`.
+    fn flush(&mut self, a: usize) {
+        let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        pager_flush_as(&mut self.env, &mut one, self.pagers[a].obj, Finder::Flush);
+    }
 }
 
 impl Drop for W {
@@ -393,6 +415,8 @@ fn a_decommit_ends_the_wait_for_a_swapped_page_and_flushes_the_waiters_behind() 
     assert_eq!((a.result(), b.result()), (None, None));
     kcore::swap::waiting_enter();
     kcore::swap::waiting_enter();
+    // a frame comes free with **no event of the area's** (the decommit's own flush is the only thing that can find it)
+    w.free_one_frame();
     // page 0's slot is taken away (a decommit): its waiter looks again, and the area is flushed
     {
         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
@@ -405,16 +429,16 @@ fn a_decommit_ends_the_wait_for_a_swapped_page_and_flushes_the_waiters_behind() 
         Some(true),
         "the wait for the page ended: look again"
     );
-    assert_eq!(b.result(), None, "the other page's reader still waits");
-    assert!(
-        ks::is_starved(w.pagers[0].slot),
-        "and is now the head of the starved area"
+    assert_eq!(
+        b.result(),
+        None,
+        "the other page's reader still waits for its read"
     );
-    // (the write's answer frees the frame: the other reader begins)
-    w.answer(0, i2).unwrap();
+    // (the flush the call made begins the read of the waiter behind: no other event was there for it)
     let r = w
         .read_io(0, v, 1)
-        .expect("the reader behind it began its read");
+        .expect("the decommit's flush began the next waiter's read");
+    w.answer(0, i2).unwrap();
     ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
         p.area.as_deref_mut().unwrap().mark_sent(r)
     })
@@ -462,4 +486,234 @@ fn a_write_refused_for_bad_state_goes_back_and_wakes_what_waited_for_it() {
     assert_eq!(ks::writes_all(), 0, "the write was undone: none in flight");
     assert_eq!(w.vmos.swapped_pages(), 0, "the page kept its frame");
     assert_eq!(w.read_io(0, v, 2), None);
+}
+
+#[test]
+fn a_refused_area_write_is_abandoned_in_its_claim() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage_as(0, v, 2, false);
+    assert_eq!(ks::writes_all(), 1);
+    // the write is refused for a reason no read will clear; in the window where the claim might be let go, a second flusher claims and writes what it can
+    w.env.refuse_once = Some(Status::NoMemory);
+    let raced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r2 = raced.clone();
+    let obj = w.pagers[0].obj;
+    w.env.race = Some(Box::new(move |env: &mut HostEnv| {
+        let got = ipc::with_pager(env.reg(), obj, |p| {
+            let end = p.end_obj;
+            p.area
+                .as_deref_mut()
+                .and_then(|a| a.claim().map(|(i, io)| (i, io.seq, end)))
+        })
+        .flatten();
+        if let Some((i, seq, end)) = got {
+            env.write(end, &[0u8; 40]).unwrap();
+            ipc::with_pager(env.reg(), obj, |p| {
+                p.area.as_deref_mut().unwrap().claim_done(i, seq, true)
+            })
+            .unwrap();
+            r2.store(i + 1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    w.flush(0);
+    assert_eq!(
+        raced.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no other flusher could claim the request while the refusal was taken: it was never written twice"
+    );
+    assert_eq!(w.read_io(0, v, 2), None);
+    let gone = ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
+        p.area.as_deref().unwrap().io(idx).is_none()
+    })
+    .unwrap();
+    assert!(gone, "the I/O is off the area's table");
+    assert_eq!(ks::writes_all(), 0);
+    assert_eq!(w.vmos.swapped_pages(), 0, "the page kept its frame");
+}
+
+#[test]
+fn a_flush_ends_more_pages_than_its_step_budget() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    // 5000 waiters for pages that are gone (the VMO has four): each takes a step of the flush to end
+    let nodes: Vec<Box<WaitNode>> = (0..5000u64)
+        .map(|i| Box::new(WaitNode::new(1000 + i, v, 100 + i)))
+        .collect();
+    for n in &nodes {
+        w.link_raw(0, n);
+    }
+    assert_eq!(w.waiters(0), 5000);
+    w.flush(0);
+    assert_eq!(
+        w.waiters(0),
+        0,
+        "one flush ended every waiter, past its step budget"
+    );
+    assert!(nodes.iter().all(|n| n.result().is_some()));
+    assert!(
+        w.env.betweens >= 1,
+        "with a preemption point where the budget ran out"
+    );
+}
+
+#[test]
+fn the_fresh_try_is_per_page() {
+    use kcore::starved::{Entry, Next, Who};
+    let mut e = Entry::default();
+    assert_eq!(e.decide(Who::Worker, 0, (1, 1)), Next::Retry);
+    assert_eq!(
+        e.decide(Who::Worker, 0, (1, 2)),
+        Next::Retry,
+        "another page has its own one more try"
+    );
+    assert_eq!(e.decide(Who::Worker, 0, (1, 2)), Next::NoMemory);
+}
+
+#[test]
+fn s5_rechecks_under_the_lock() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage(0, v, 1);
+    w.answer(0, idx).unwrap();
+    w.exhaust();
+    // between the entry's decision (S5) and the end, the area changes under the reader (here: the pager dies)
+    let obj = w.pagers[0].obj;
+    w.env.race = Some(Box::new(move |env: &mut HostEnv| {
+        ipc::with_pager(env.reg(), obj, |p| p.alive = false).unwrap();
+    }));
+    let node = w.read(0, v, 1, 60);
+    assert_eq!(
+        node.result(),
+        None,
+        "a decision that no longer holds ends nobody NO_MEMORY"
+    );
+    ipc::with_pager(w.env.reg(), obj, |p| p.alive = true).unwrap();
+    let _ = w.waiters(0);
+    // (the waiter is still linked: take it off for the drop)
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        w.env.list(&mut p.waiters, &mut |l| {
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &node);
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_starved_mark_carries_the_waiters_priority() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    for p in [1u64, 2] {
+        let i = w.stage(0, v, p);
+        w.answer(0, i).unwrap();
+    }
+    w.exhaust();
+    let a = Box::new(WaitNode::with_prio(70, v, 1, 9));
+    w.link_raw(0, &a);
+    // a flush that is nobody's (an answer's, say) finds no frame for the waiter's read: the mark is the waiter's priority, not the finder's
+    w.flush(0);
+    assert!(ks::is_starved(w.pagers[0].slot));
+    assert_eq!(ks::starved_best(), Some(9));
+    // a waiter that joins the marked area lifts the mark
+    let b = Box::new(WaitNode::with_prio(71, v, 2, 12));
+    let need = PagerNeed {
+        pager: w.pagers[0].id,
+        vmo: v,
+        page: 2,
+    };
+    {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        assert_eq!(
+            pager_wait_begin(&w.env, &mut one, &b, need, w.pagers[0].obj),
+            Begin::Linked
+        );
+    }
+    assert_eq!(ks::starved_best(), Some(12));
+    let obj = w.pagers[0].obj;
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        w.env.list(&mut p.waiters, &mut |l| {
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &a);
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &b);
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_refused_write_wakes_room_waiters_and_flushes_other_starved_areas() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(2);
+    let v = w.vmo(4);
+    // page 0 is out on area 1 (the reader's); a write on area 0 is in flight, and unsent
+    let i = w.stage(1, v, 0);
+    w.answer(1, i).unwrap();
+    let _i0 = w.stage_as(0, v, 2, false);
+    w.exhaust();
+    // a room waiter on area 0, and a reader starved on area 1
+    let room = Box::new(WaitNode::new(80, ks::ROOM_VMO, 0));
+    {
+        let need = PagerNeed {
+            pager: w.pagers[0].id,
+            vmo: ks::ROOM_VMO,
+            page: 0,
+        };
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        assert_eq!(
+            pager_wait_begin(&w.env, &mut one, &room, need, w.pagers[0].obj),
+            Begin::Linked
+        );
+    }
+    let reader = w.read(1, v, 0, 81);
+    assert_eq!((room.result(), reader.result()), (None, None));
+    assert_eq!(w.read_io(1, v, 0), None);
+    // a frame is free, and the only event is area 0's write being refused (a reason that is neither full nor closed)
+    w.free_one_frame();
+    w.env.refuse_once = Some(Status::BadState);
+    w.flush(0);
+    assert_eq!(ks::writes_all(), 0, "the write was undone");
+    assert_eq!(
+        room.result().map(|r| r.is_ok()),
+        Some(true),
+        "the room waiter looks again"
+    );
+    assert!(
+        w.read_io(1, v, 0).is_some(),
+        "the other area's starved reader was flushed and began its read"
+    );
+    let r = w.read_io(1, v, 0).unwrap();
+    ipc::with_pager(w.env.reg(), w.pagers[1].obj, |p| {
+        p.area.as_deref_mut().unwrap().mark_sent(r)
+    })
+    .unwrap();
+    w.answer(1, r).unwrap();
+    assert_eq!(reader.result().map(|r| r.is_ok()), Some(true));
+}
+
+#[test]
+fn a_destroyed_vmos_waiter_ends_at_its_areas_next_event() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let i = w.stage(0, v, 0);
+    w.answer(0, i).unwrap();
+    // (S4) a write of another VMO's page is in flight, the machine has no frame: the reader waits
+    let v2 = w.vmo(2);
+    let wi = w.stage(0, v2, 0);
+    w.exhaust();
+    let node = w.read(0, v, 0, 90);
+    assert_eq!(node.result(), None);
+    // the reader's VMO is destroyed: nothing ends its wait at once; the area's next event does
+    w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
+    assert_eq!(node.result(), None, "no event of its own yet");
+    w.answer(0, wi).unwrap();
+    assert_eq!(
+        node.result().map(|r| r.is_ok()),
+        Some(true),
+        "the answer's flush found the VMO gone: the waiter looks again"
+    );
+    assert_eq!(w.waiters(0), 0);
 }
