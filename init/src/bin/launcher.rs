@@ -177,6 +177,9 @@ enum Next {
     Answer(Result<u64, i32>),
 }
 
+/// How many read requests one turn of the loop takes for a start whose requests are complete as soon as they are made (see `Start::drive`).
+const INLINE_TURNS: usize = 32;
+
 /// One request being served (AVR4). Everything it holds is closed by its `Drop`, in the order that matters: the pending read request first (the cancel), then
 /// the process the image's load made, then the program's job, then the copied strings.
 struct Start {
@@ -322,18 +325,26 @@ impl Start {
         }
     }
 
-    /// What the first step says: the read the stage made is outstanding, or (a read of no bytes) go on.
+    /// What the first step says: see [`Start::drive`].
     fn first(&mut self) -> Next {
-        let outstanding = match &self.stage {
-            Stage::Strings(r) => r.handle().is_some(),
-            Stage::Image(l) => l.handle().is_some(),
-            Stage::Idle => false,
-        };
-        if outstanding {
-            Next::Waiting { rebind: true }
-        } else {
-            self.advance()
+        self.drive(false)
+    }
+
+    /// Go on as far as the start can without waiting: a read request the kernel has already completed (a resident VMO: the boot image, a client's VMO in memory)
+    /// is taken at once, not bound and waited for on the port, and the next one is made; the start waits for the port only for a request that is not complete.
+    /// `bound`: the request outstanding has its binding. At most [`INLINE_TURNS`] requests are taken in one turn, so that one start does not hold the loop for
+    /// the length of an image (another connection's request is served between the turns). The `rebind` of the `Waiting` it returns is for the request
+    /// that is outstanding now.
+    fn drive(&mut self, mut bound: bool) -> Next {
+        for _ in 0..INLINE_TURNS {
+            match self.advance() {
+                // (a new request, not bound yet: it may be complete already)
+                Next::Waiting { rebind: true } => bound = false,
+                Next::Waiting { rebind: false } => return Next::Waiting { rebind: !bound },
+                done @ Next::Answer(_) => return done,
+            }
         }
+        Next::Waiting { rebind: !bound }
     }
 
     /// The bound request completed (or the caller says so): take its result and go on.
@@ -451,7 +462,7 @@ impl Launcher {
         let Some(st) = self.pending.get_mut(&id) else {
             return;
         };
-        match st.advance() {
+        match st.drive(true) {
             Next::Waiting { rebind } => {
                 if !self.bind(id, rebind) {
                     self.finish(id, Err(abi::status::Status::NoMemory.code()));
