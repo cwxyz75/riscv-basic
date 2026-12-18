@@ -105,6 +105,7 @@ pub mod sched_smp;
 pub mod slab;
 pub mod slotcache;
 pub mod stackwalk;
+pub mod starved;
 #[cfg(feature = "std-cells")]
 pub mod stdcells;
 pub mod suspend;

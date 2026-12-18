@@ -25,7 +25,7 @@ use crate::object::ObjId;
 use crate::pagetable::PhysMem;
 use crate::vmofam::MemAccess;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Swap has been attached at least once since boot (set by the first `swap_attach`, never cleared): the sweeps look for anonymous pages only then, so
 /// a system that never attaches an area does no work for swap.
@@ -114,9 +114,16 @@ pub struct Io {
     pub seq: u64,
 }
 
-/// Writes in flight on every area (each holds a slot for a page that still has its frame): kept with the areas' tables, under each area's lock, read with
-/// none (the ledger's audit, a room wait's check, `debug_stat` 298).
+/// Writes in flight on every area (each holds a slot for a page that still has its frame): counted up under each area's lock when a write is put on its
+/// window, and down **after** its frame is freed (AVR6, `crate::starved`), read with no lock (the ledger's audit, a room wait's check, the starved state's entry,
+/// `debug_stat` 298).
 static WRITES: AtomicU64 = AtomicU64::new(0);
+/// The areas' starved marks, by slot of the areas' table (AVR6, `crate::starved`): nonzero while a read of the area's waiters found no frame; the value is
+/// the best effective priority of the starved waiters plus one.
+static STARVED: [AtomicU32; AREAS] = [const { AtomicU32::new(0) }; AREAS];
+/// Threads waiting for a page out on swap (AVR6): a call that takes a page's slot away looks at this (one load) before it takes any pager's lock to end
+/// the waits for its range.
+static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Reads in flight on every area (each has a frame allocated for a page that is in no index yet).
 static READS: AtomicU64 = AtomicU64::new(0);
 
@@ -130,16 +137,82 @@ pub fn reads_all() -> u64 {
     READS.load(Ordering::SeqCst)
 }
 
+/// An I/O began (`put`) or a read ended (`take`). A write's end is [`write_ended`], after its frame is freed.
 fn count_io(kind: Kind, up: bool) {
-    let c = match kind {
-        Kind::Write => &WRITES,
-        Kind::Read => &READS,
-    };
-    if up {
-        c.fetch_add(1, Ordering::SeqCst);
-    } else {
-        c.fetch_sub(1, Ordering::SeqCst);
+    match (kind, up) {
+        (Kind::Write, true) => crate::starved::write_began(&WRITES),
+        (Kind::Write, false) => {}
+        (Kind::Read, true) => {
+            READS.fetch_add(1, Ordering::SeqCst);
+        }
+        (Kind::Read, false) => {
+            READS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
+}
+
+/// A write ended (answered, given up or undone): the count of writes in flight goes down. After the frame it frees is free (`crate::starved::write_ended`).
+fn write_ended() {
+    crate::starved::write_ended(&WRITES);
+}
+
+/// The entry to the starved state for area slot `slot`: its mark set (to `prio`), then the writes in flight counted (`crate::starved::starve`). Call under the
+/// area's pager's `OBJ` (the mark is only ever set and cleared under it).
+pub fn starve(slot: usize, prio: u8) -> u64 {
+    match STARVED.get(slot) {
+        Some(m) => crate::starved::starve(m, &WRITES, prio),
+        None => crate::starved::in_flight(&WRITES),
+    }
+}
+
+/// Is area slot `slot` marked starved?
+pub fn is_starved(slot: usize) -> bool {
+    STARVED
+        .get(slot)
+        .is_some_and(|m| crate::starved::Cell32::load_sc(m) != 0)
+}
+
+/// Area slot `slot` has no starved read left (or died): its mark goes. Under the area's pager's `OBJ`.
+pub fn starved_clear(slot: usize) {
+    if let Some(m) = STARVED.get(slot) {
+        crate::starved::clear(m);
+    }
+}
+
+/// After a write ended: `f(slot)` for each marked area (`crate::starved::marked`: the marks are loaded after the count went down).
+pub fn starved_each(f: &mut dyn FnMut(usize)) {
+    crate::starved::marked(&STARVED, f);
+}
+
+/// The areas a write's answer flushes (`crate::starved::answer_set`), as bits of the areas' table slots.
+pub fn starved_set() -> u32 {
+    crate::starved::answer_set(&STARVED)
+}
+
+/// The best effective priority among the starved waiters of every area, if any area is marked (the lift of the memory worker's unit).
+pub fn starved_best() -> Option<u8> {
+    crate::starved::best(&STARVED)
+}
+
+/// A thread is about to wait for a page out on swap (before its look at the page).
+pub fn waiting_enter() {
+    WAITING.fetch_add(1, Ordering::SeqCst);
+}
+
+/// A thread's wait for a page out on swap is over (every way out).
+pub fn waiting_leave() {
+    let mut n = WAITING.load(Ordering::SeqCst);
+    while n > 0 {
+        match WAITING.compare_exchange(n, n.saturating_sub(1), Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// Threads waiting for a page out on swap (the call that takes a slot away asks, after it did).
+pub fn waiting() -> u64 {
+    WAITING.load(Ordering::SeqCst)
 }
 
 /// One swap area (T324; OMM1: in the box of its pager object's body, `kcore::ipc::PagerObj::area`, under that object's `OBJ`): its window and the I/O in
@@ -322,6 +395,15 @@ impl Area {
         self.unsent().is_some()
     }
 
+    /// AVR6: the claimed request `seq` on window page `idx` could not be written for a reason no read will clear (the channel's refusals other than full and closed):
+    /// the I/O is taken off the table for the caller to undo ([`undo`]); `None` when the area no longer has that I/O there (answered or undone meanwhile).
+    pub fn abandon(&mut self, idx: usize, seq: u64) -> Option<Io> {
+        match self.io.get(idx) {
+            Some(Some(io)) if io.seq == seq => self.take(idx),
+            _ => None,
+        }
+    }
+
     /// Take one I/O off the table (the caller undoes it): `None` when none is left.
     fn take_any(&mut self) -> Option<Io> {
         let idx = self.io.iter().position(Option::is_some)?;
@@ -366,6 +448,8 @@ pub fn area_publish(slot: usize, no: u64) {
 
 /// Free slot `slot` (an attach that could not finish, or the area's death): the number, then the claim.
 pub fn area_clear(slot: usize) {
+    // (AVR6: a dead area is starved no more; its waiters were ended by its death)
+    starved_clear(slot);
     if let (Some(n), Some(c)) = (AREA_NO.get(slot), AREA_IDX.get(slot)) {
         n.store(0, Ordering::Release);
         c.store(0, Ordering::Release);
@@ -551,11 +635,14 @@ pub fn out_done<M: PhysMem>(
         // (the page is the slot's now; the index's reference was all that held the frame)
         let _ = s.mm.db.dec(io.pfn);
         WRITTEN.fetch_add(1, Ordering::Relaxed);
+        // (AVR6: the count of writes in flight goes down after the frame is free: a starved read's entry that sees the count without this write sees the frame)
+        write_ended();
         return Outcome::Swapped;
     }
     s.vmos.swap_cancel(io.vmo.id, io.page, io.pfn);
     s.jobs.machine().swap().free(io.slot);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+    write_ended();
     Outcome::Kept
 }
 
@@ -692,12 +779,18 @@ fn undo_io<M: PhysMem>(mem: &mut dyn MemAccess<M>, io: &Io) {
             s.vmos.swap_cancel(io.vmo.id, io.page, io.pfn);
             s.jobs.machine().swap().free(io.slot);
             GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+            write_ended();
         }
         Kind::Read => {
             let _ = mem.mm().db.dec(io.pfn);
             FAILED.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// AVR6: one I/O taken off a live area by [`Area::abandon`] is undone, as a dead area's are ([`die`]). The caller ends the family section this opened.
+pub fn undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, io: &Io) {
+    undo_io(mem, io);
 }
 
 /// Area `area`'s swap pager died (T324; KERNEL-V1-SPEC 4.4 and 4.7 as amended 2026-12-01): every I/O in flight is undone (a write: the page keeps its frame,

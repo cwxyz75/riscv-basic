@@ -19,7 +19,7 @@
 //! `kcore::swap`'s, read with no lock. A family's `VMO` is taken under an area's `OBJ` (the stage, a read's begin and answer: SCHED-SMP-SPEC amendment
 //! 2026-12-08 (l)); nothing here is under a global lock.
 
-use crate::pager::{pager_flush, Caller, Env, PagerRef};
+use crate::pager::{pager_flush, pager_flush_as, Caller, Env, Finder, PagerRef};
 use crate::proc::{visit_owner, Machine, PCtx, Shoot};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
@@ -479,7 +479,84 @@ pub fn swap_answer<M: PhysMem, E: Env + ?Sized>(
     }
     // (a window page was freed: the reads that waited for one go now, and the requests that did not fit the channel are written)
     pager_flush(env, mem, pager.obj);
+    // (AVR6, S4: a write's answer freed a frame, or a read's failure did, **in any area**: the count of writes in flight went down inside the hold above, and the
+    // areas marked starved are flushed now, the answering one's own was just)
+    starved_flush(env, mem, Some(pager.obj));
     Ok(())
+}
+
+/// Flush every area marked starved (AVR6), but `skip` (flushed already), as a finder that is no waiter: after the count of writes in flight went down (an answer,
+/// an area's death), **then** the marks are loaded (`kcore::starved::marked`), so a read that found no frame before the answer is begun by it, or its entry saw
+/// the count without the write. A flush that begins the last starved read of an area clears its mark; one that finds no frame again is a new entry. The areas
+/// are a fixed handful: `capped(AREAS)`. No lock held. (Negative control `fault-swap-flush-own-only`, in `kcore::starved::answer_set`.)
+pub fn starved_flush<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    skip: Option<ObjId>,
+) {
+    starved_flush_set(env, mem, ks::starved_set(), skip, Finder::Flush);
+}
+
+/// The memory worker's unit (AVR6, `SWAP_STARVED`): its swap-out pass has run; every area marked starved is flushed, a read that finds no frame with nothing in flight
+/// ends its page's waiters NO_MEMORY (the pass wrote nothing out). No lock held.
+pub fn starved_unit_flush<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dyn MemAccess<M>) {
+    let mut set = 0u32;
+    ks::starved_each(&mut |i| set |= 1u32.checked_shl(i as u32).unwrap_or(0));
+    starved_flush_set(env, mem, set, None, Finder::Worker);
+}
+
+/// `starved_flush`'s walk over the areas of `set` (bits of the areas' table slots). A frame of its own (KT13).
+#[inline(never)]
+fn starved_flush_set<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    set: u32,
+    skip: Option<ObjId>,
+    finder: Finder,
+) {
+    for i in 0..ks::AREAS {
+        if set.checked_shr(i as u32).unwrap_or(0) & 1 == 0 {
+            continue;
+        }
+        if let Some((_, obj)) = ks::area_at(i).filter(|&(_, o)| Some(o) != skip) {
+            if skip.is_some() && matches!(finder, Finder::Flush) {
+                kcore::starved::OTHER_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            pager_flush_as(env, mem, obj, finder);
+        }
+    }
+}
+
+/// The calls that take a page's swap slot away (a decommit, a shrink: S8) end the waits for it (AVR6): the threads waiting for pages `first .. end` of `vmo` out
+/// on swap look again (the page is a hole now, which reads as zeros). One load when nobody waits for a swap page (the waiter counted itself before it looked at
+/// the page, `kcore::swap::waiting_enter`, and the call looks after it freed the slot: a wait that began before the free is seen). Each area in turn, under its
+/// own `OBJ`: `capped(AREAS)`, O(log n + waiters ended) each. No lock held.
+pub fn swap_slots_taken<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (first, end): (u64, u64),
+) {
+    if ks::waiting() == 0 {
+        return;
+    }
+    for i in 0..ks::AREAS {
+        if let Some((_, obj)) = ks::area_at(i) {
+            // (the waiters of the pages the call took end; the area's waiters behind them have no event of their own now that the head is gone: the area is flushed,
+            // so that the next waiter is the head, begins its read or is starved on its own account)
+            crate::pager::end_waits(
+                env,
+                &crate::pager::Ending {
+                    obj,
+                    vmo,
+                    first,
+                    end,
+                    result: kcore::pager::encode(Ok(())),
+                },
+            );
+            pager_flush_as(env, mem, obj, Finder::Flush);
+        }
+    }
 }
 
 /// What an answer ended.

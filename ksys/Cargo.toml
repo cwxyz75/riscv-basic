@@ -23,6 +23,11 @@ fault-collect-help-whole = []
 fault-pager-no-flush-after-read = []
 fault-pager-no-again = ["kcore/fault-pager-no-again"]
 fault-pager-died-end-first = []
+# AVR6's negative controls (`tests/swap_events.rs` must fail with each): a write's answer flushes only its own area (a read starved in another area is left with no event), the entry to
+# the starved state counts the writes before it sets the mark (kcore's `fault-starved-count-first`), and a read that finds no frame with nothing in flight keeps its waiters (S5)
+fault-swap-flush-own-only = ["kcore/fault-swap-flush-own-only"]
+fault-swap-keep-s5 = ["kcore/fault-swap-keep-s5"]
+fault-starved-count-first = ["kcore/fault-starved-count-first"]
 # ODV3's negative control of the grant's attach test (`tests/iodomain_calls.rs`): the attach does not look at the object, so a dead one is named by the route
 fault-attach-no-live-check = ["kcore/fault-attach-no-live-check"]
 # ODV3's negative control of the grant's refused attach (`tests/iodomain_calls.rs`): the new handle is not closed, and the object and its charge leak

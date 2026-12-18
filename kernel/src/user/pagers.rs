@@ -5,8 +5,9 @@
 //! **A wait** is a node on the waiter's own stack, linked into its pager's list under the pager object's `OBJ` in the same hold as the look at the page
 //! (P7). The sleep is the prepare-first one (`thread::wait_prepared`): it looks at the node's result word, the process's end word and (in a call) the
 //! thread's interrupt flag, atomics all, with no lock. **A wait for a page of a pager's VMO has no deadline** (AVR1, OD417): the requests the full channel refused
-//! are written by the pager's own read of that channel (`flush_marked`), and the pager's death is the close's own act (`pagers_reap`). Only a wait for a page
-//! out on swap and the room wait keep the 10 ms tick (AVR6 takes it). The node never outlives the frame:
+//! are written by the pager's own read of that channel (`flush_marked`), the pager's death is the close's own act (`pagers_reap`), and a swap read that cannot
+//! begin is an event too (AVR6: its window page comes free with an answer, its frame with a write's answer, a page nothing can free a frame for is NO_MEMORY at
+//! once, a page whose slot a call took ends with that call; `ksys::swap`). The node never outlives the frame:
 //! the wait's exit finds it ended (its result stored by its ender, the last touch) or takes it off the list itself; a node whose pager's object is gone
 //! (its body on its way to its destruction, which ends every node) waits for its result first.
 
@@ -65,6 +66,24 @@ impl ksys::pager::Env for KernelEnv {
     fn between(&mut self) {
         super::calls::slice_point();
     }
+
+    fn swap_pass(&mut self, in_call: bool) -> u64 {
+        // (the thread's own pass, its pages are written out so that a frame comes free; a call's pass has a preemption point between steps, a
+        // fault's a switch point)
+        super::calls::swap_pass(
+            kcore::reclaim::IDLE_BATCH,
+            kcore::reclaim::IDLE_STEPS,
+            if in_call {
+                super::calls::Between::Window
+            } else {
+                super::calls::Between::Switch
+            },
+        )
+    }
+
+    fn starved_unit(&mut self, prio: u8) {
+        crate::deferred::queue_starved(prio);
+    }
 }
 
 /// The kernel's own write of `msg` on the peer of channel end `end` (`ipc::hot::kernel_write`): the bytes staged and an answer fitted before any lock, the
@@ -119,7 +138,7 @@ fn close_kernel_end(h: Handle) {
             Err(_) if tries < 256 => {
                 tries = tries.saturating_add(1);
                 super::collector::kick();
-                // (a pager wait's tick may run this on a page fault's path: a switch point there, X7)
+                // (a close on a page fault's path (a pager's death found there): a switch point, X7)
                 super::calls::slice_point();
             }
             Err(_) => thread::sleep_ns(1_000_000),
@@ -133,14 +152,33 @@ fn close_kernel_end(h: Handle) {
     super::call::call_end(cx);
 }
 
-/// The 10 ms tick of a wait for a page out on swap and of the room wait (AVR6 gives them events and deletes it). No other pager wait has a deadline.
-const TICK_NS: u64 = 10_000_000;
+/// A thread's wait for a page out on swap, counted while it lasts (`kcore::swap::waiting`: the call that takes a page's slot away asks, after it did, whether any
+/// thread waits before it takes a pager's lock): entered **before** the wait's look at the page, left on every way out.
+struct SwapWait(bool);
+
+impl SwapWait {
+    fn enter(on: bool) -> SwapWait {
+        if on {
+            kcore::swap::waiting_enter();
+        }
+        SwapWait(on)
+    }
+}
+
+impl Drop for SwapWait {
+    fn drop(&mut self) {
+        if self.0 {
+            kcore::swap::waiting_leave();
+        }
+    }
+}
 
 /// Wait for a page of a pager's VMO (MM9, KERNEL-V1-SPEC 4.5, PG1): link a node on this stack into the pager's list (the request goes to the pager once per
-/// page), flush, and sleep until the pager supplies the page, fails it, dies, or this thread is killed or interrupted. **There is no deadline** (AVR1) but for a
-/// page out on swap and the room wait: a request the full channel refused is written by the pager's own read, and a death is the close's. `Ok` when the page was supplied
-/// (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the process, or the access is tried again);
-/// `Err` with the pager's status when the page cannot be had. The wait holds no lock.
+/// page), flush, and sleep until the pager supplies the page, fails it, dies, or this thread is killed or interrupted. **There is no deadline** (AVR1, AVR6, OD417):
+/// a request the full channel refused is written by the pager's own read, a death is the close's, and a read of a page out on swap that cannot begin ends by an
+/// event of its own (`ksys::pager::starved_entry`: its window page, a write's answer that frees a frame, NO_MEMORY at once, the call that took its slot, the
+/// area's death). `Ok` when the page was supplied (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the
+/// process, or the access is tried again); `Err` with the pager's status when the page cannot be had. The wait holds no lock.
 #[inline(never)]
 pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
@@ -150,21 +188,32 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
     let Some(obj) = ksys::pager::need_object(&mut mem, &need) else {
         return Err(Status::PeerClosed);
     };
+    let swap_page = kcore::swap::on()
+        && need.vmo != kcore::swap::ROOM_VMO
+        && kcore::swap::area_obj(need.pager).is_some();
+    // (S8: counted before the look at the page, which is made under the area's lock: a call that frees the slot after the look finds the count)
+    let _counted = SwapWait::enter(swap_page);
     let node = WaitNode::new(thread::current(), need.vmo, need.page);
     match ksys::pager::pager_wait_begin(&env, &mut mem, &node, need, obj) {
         ksys::pager::Begin::Linked => {}
         ksys::pager::Begin::Present => return Ok(()),
         ksys::pager::Begin::Failed(s) => return Err(s),
     }
-    // (the request goes on the channel before the thread sleeps: its reader must see it)
-    ksys::pager::pager_flush(&mut env, &mut mem, obj);
+    // (the request goes on the channel before the thread sleeps: its reader must see it. This thread is the finder of a read that finds no frame: its own
+    // pass writes pages out, at its own priority)
+    let prio = thread::effective_priority_of(node.tid()).unwrap_or(0);
+    ksys::pager::pager_flush_as(
+        &mut env,
+        &mut mem,
+        obj,
+        ksys::pager::Finder::Waiter { prio, in_call },
+    );
     mem.end();
+    // (KLIM7: the flush may have carried out a swap pager's death, which retires the area's place for the collector's reap; a fault's wait has no call end after it)
+    if super::collector::unlinks_pending() {
+        super::collector::kick();
+    }
     let aspace = own_pid().and_then(proc_space);
-    let swap_page = kcore::swap::on()
-        && need.vmo != kcore::swap::ROOM_VMO
-        && kcore::swap::area_obj(need.pager).is_some();
-    // (AVR6 takes this away: the swap read's states and the room wait become events)
-    let ticked = swap_page || need.vmo == kcore::swap::ROOM_VMO;
     loop {
         thread::wait_prepared(
             || {
@@ -173,54 +222,47 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
                     || (in_call && thread::interrupt_pending_own())
             },
             || thread::Registered::Yes,
-            if ticked {
-                thread::now_ns().saturating_add(TICK_NS)
-            } else {
-                u64::MAX
-            },
+            u64::MAX,
         );
+        // (a return with nothing of these (a stop for a suspended thread, which `wait_prepared` rests after) sleeps again: nothing is polled)
         if node.result_word() != 0
             || super::lifecycle::killed_now().is_some()
             || (in_call && super::lifecycle::interrupted_now())
         {
             break;
         }
-        pager_tick(&mut env, &mut mem, obj, (swap_page, in_call));
     }
     pager_wait_leave(&env, obj, &node, in_call)
 }
 
-/// The tick of a swap wait (AVR6 deletes it): the requests not written are tried again, and the pager's channel is looked at: a reader that went is its death,
-/// carried out here. A frame of its own (KT13).
+/// The memory worker's unit `SWAP_STARVED` (AVR6): a read of a page out on swap found no frame and nothing in flight, in a flush that was no waiter's (a swap pager's
+/// answer, the pager's read of its channel). One swap-out pass (the waiters' own), then every area marked starved is flushed: a read that
+/// finds a frame begins, one that finds none with nothing in flight ends its page's waiters NO_MEMORY (`ksys::swap::starved_unit_flush`). No lock held. A frame
+/// of its own (KT13).
 #[inline(never)]
-fn pager_tick(
-    env: &mut KernelEnv,
-    mem: &mut crate::vmofam::Session,
-    obj: ObjId,
-    (swap_page, in_call): (bool, bool),
-) {
-    // (the tick of a swap wait: the requests not written are tried again, and the pager's channel is looked at: a reader that went is its death, carried out here)
-    let unsent = ksys::pager::pager_wait_tick(env, mem, obj);
+pub(crate) fn starved_unit() {
+    let Some(mut env) = KernelEnv::new() else {
+        return;
+    };
+    let _ = super::calls::swap_pass(
+        kcore::reclaim::IDLE_BATCH,
+        kcore::reclaim::IDLE_STEPS,
+        super::calls::Between::Window,
+    );
+    let mut mem = crate::vmofam::Session::local();
+    irq::off(|| ksys::swap::starved_unit_flush(&mut env, &mut mem));
     mem.end();
-    // (KLIM7: the tick may have carried out a swap pager's death, which retires the area's place for the collector's reap; a fault's wait has no call end after it)
-    if super::collector::unlinks_pending() {
-        super::collector::kick();
-    }
-    // (T324: a read of a page out on swap that still waits for a frame or a window page: pages are written out, so that one comes free)
-    if swap_page && unsent {
-        super::calls::swap_pass(
-            kcore::reclaim::IDLE_BATCH,
-            kcore::reclaim::IDLE_STEPS,
-            if in_call {
-                super::calls::Between::Window
-            } else {
-                super::calls::Between::Switch
-            },
-        );
-        // (the room the pass made: the read that waited for it begins now, not at the next tick)
-        ksys::pager::pager_flush(env, mem, obj);
-        mem.end();
-    }
+}
+
+/// The call that took a page's swap slot away (S8) ends the waits for it and flushes the areas (`ksys::swap::swap_slots_taken`). No lock held. A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn swap_slots_taken(vmo: kcore::aspace::VmoRef, range: (u64, u64)) {
+    let Some(mut env) = KernelEnv::new() else {
+        return;
+    };
+    let mut mem = crate::vmofam::Session::local();
+    irq::off(|| ksys::swap::swap_slots_taken(&mut env, &mut mem, vmo, range));
+    mem.end();
 }
 
 /// The exit of a pager wait: the node's result, or the node taken off its list; one whose pager's object is gone waits (with no lock) for the destroyer to
@@ -274,6 +316,27 @@ pub(crate) fn flush_marked(mark: u32) {
 
 /// The reaps of listed pagers' deaths a payer made since boot (`debug_stat` 397): the suite sees that a death was carried out by the close's own payer.
 static REAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The waiters registered on swap areas' pagers (`debug_stat` 398, AVR6): the reads waiting for a window page, a frame or their answer, and the room waits. One area's
+/// lock at a time (the pager's `OBJ`), a count O(1) each; 0 when nothing waits for swap: the suite's check that a read ended NO_MEMORY at once left nobody registered.
+pub(crate) fn swap_waiters() -> u64 {
+    let Some(env) = KernelEnv::new() else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for i in 0..kcore::swap::AREAS {
+        if let Some((_, obj)) = kcore::swap::area_at(i) {
+            let n = ipc::with_pager(env.reg, obj, |p| {
+                let mut n = 0usize;
+                ksys::pager::Env::list(&env, &mut p.waiters, &mut |l| n = kcore::pager::count(l));
+                n
+            })
+            .unwrap_or(0);
+            total = total.saturating_add(n as u64);
+        }
+    }
+    total
+}
 
 /// The reaps made (`debug_stat` 397).
 pub(crate) fn reaps() -> u64 {

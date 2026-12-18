@@ -1,0 +1,465 @@
+//! AVR6 (PG4): the starved states of a swap read, on the **real** rules (`ksys::pager::pager_flush_as`, `ksys::swap::swap_answer`, `starved_unit_flush`,
+//! `swap_slots_taken`, `kcore::swap`) over the host's frames, VMOs, pagers and areas. The suite's boots cannot make a machine with no free frame (a user program is
+//! refused at the commit first), so S4 and S5 are shown here; the suite has S3 and S8.
+//!
+//! * **S5** no frame, nothing in flight: the reader of a page out on swap is ended NO_MEMORY **at once** by the thread beginning its own wait, and a flush that is
+//!   no waiter's (a swap pager's answer, say) queues the memory worker's unit instead, whose flush ends it; nothing stays registered.
+//! * **S4, two areas**: the reader is on area A with no frame; a write is in flight on area B, whose frame is the only one that can come free; the reader waits;
+//!   the answer **on B** begins the read **on A**; answered, the reader is ended Ok. Negative control `fault-swap-flush-own-only`: only the answering area is
+//!   flushed, the reader never begins.
+//! * **S8** a decommit of the page ends the wait with "look again", and the area's waiters behind it are flushed.
+//!
+//! Mutation checks: `fault-swap-keep-s5` (S5 keeps its waiter) fails the first, `fault-swap-flush-own-only` the second.
+//!
+//!   cargo test -p ksys --test swap_flush
+use abi::rights::Rights;
+use abi::status::Status;
+use abi::Handle;
+use kcore::aspace::{AddressSpace, PagerNeed, VmoRef, Vmos};
+use kcore::frame::FrameDb;
+use kcore::ipc;
+use kcore::job::{JobId, Jobs, Limits};
+use kcore::object::ObjId;
+use kcore::pager::WaitNode;
+use kcore::pagetable::PageTable;
+use kcore::swap::{self as ks, Area, Stage};
+use kcore::vmofam::Single;
+use kcore::Mm;
+use ksys::pager::*;
+use ksys::{Process, UserState};
+use std::sync::Mutex;
+
+mod common;
+use common::FakeMem;
+
+/// The areas' table and the counts of writes in flight are statics of the process: one test at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+struct Pg {
+    id: u64,
+    obj: ObjId,
+    slot: usize,
+}
+
+struct W {
+    mm: Mm<FakeMem>,
+    vmos: Vmos,
+    jobs: Jobs,
+    _us: UserState,
+    env: HostEnv,
+    job: JobId,
+    pagers: Vec<Pg>,
+    frames: Vec<u64>,
+}
+
+fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
+    let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
+    space.set_owner_fresh(pid);
+    ksys::Process::new(
+        ksys::ProcParts {
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 1 << 16))
+                .ok()
+                .expect("a handle table"),
+            job: JobId::ROOT,
+            obj: None,
+            detached: false,
+            clock: 0,
+        },
+        ksys::ProcInner {
+            ..Default::default()
+        },
+    )
+    .started_with(
+        kcore::asid::AsTag { asid: 1, gen: 1 },
+        ksys::ProcState::Running,
+    )
+}
+
+/// A host machine with `areas` swap areas of a window of 2 pages each and 64 slots, each its own pager.
+fn world(areas: usize) -> W {
+    let mut mm = Mm {
+        db: FrameDb::new(3000, 400),
+        mem: FakeMem::default(),
+    };
+    let kernel = PageTable::new(&mut mm).unwrap();
+    let mut us = UserState::new();
+    ksys::put_process(&us.shared.procs, 1, new_process(&mut mm, &kernel, 1));
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut pagers = Vec::new();
+    for _ in 0..areas {
+        let (h, _chan) = pager_create(&mut us, &mut jobs, 1, [0; 6]).unwrap();
+        let p = us.shared.procs.get(&1).unwrap();
+        let (id, obj) =
+            ipc::pager_ref_of(&us.shared.reg, &p.handles, Handle(h), Rights::NONE).unwrap();
+        pagers.push(Pg { id, obj, slot: 0 });
+    }
+    let env = HostEnv::new(&us, &jobs);
+    let mut w = W {
+        mm,
+        vmos: Vmos::new(),
+        jobs,
+        _us: us,
+        env,
+        job,
+        pagers,
+        frames: Vec::new(),
+    };
+    for i in 0..areas {
+        w.attach(i);
+    }
+    w
+}
+
+impl W {
+    /// Area `i`: its ledger entry, its window (2 pinned frames), its slot of the areas' table, into its pager's body.
+    fn attach(&mut self, i: usize) {
+        let (id, obj) = (self.pagers[i].id, self.pagers[i].obj);
+        let mut win = Vec::new();
+        for _ in 0..2 {
+            let f = self.mm.db.alloc().unwrap();
+            self.mm.db.pin(f).unwrap();
+            win.push(f);
+        }
+        let mut area = Area::new(id, VmoRef { id: 0, uid: 0 }, win).unwrap();
+        assert_eq!(
+            self.jobs.swap_attach(id, 64, None),
+            kcore::job::SwapAttach::Ok
+        );
+        let slot = ks::area_claim(obj).expect("a slot");
+        area.slot = slot;
+        ipc::with_pager(self.env.reg(), obj, |p| {
+            p.area = Some(Box::new(area));
+        })
+        .unwrap();
+        ks::area_publish(slot, id);
+        self.pagers[i].slot = slot;
+    }
+
+    /// A VMO of `pages` committed pages, each written.
+    fn vmo(&mut self, pages: u64) -> VmoRef {
+        let id = self
+            .vmos
+            .create_with(
+                &mut self.jobs,
+                pages,
+                self.job,
+                true,
+                self.vmos.host_uids(1),
+            )
+            .unwrap();
+        self.vmos
+            .commit(&mut self.mm, &mut self.jobs, id.id, 0, pages)
+            .unwrap();
+        for p in 0..pages {
+            self.vmos
+                .write(&mut self.mm, &mut self.jobs, id.id, p * 4096, &[7u8; 64])
+                .unwrap();
+        }
+        self.vmos.vr(id.id)
+    }
+
+    /// Page `page` of `vmo` begun and staged for a write on area `a`; the request counts as sent. The window index.
+    fn stage(&mut self, a: usize, vmo: VmoRef, page: u64) -> usize {
+        self.stage_as(a, vmo, page, true)
+    }
+
+    /// As `stage`, the request counted as sent or not.
+    fn stage_as(&mut self, a: usize, vmo: VmoRef, page: u64, sent: bool) -> usize {
+        let (mm, vmos, jobs) = (&mut self.mm, &mut self.vmos, &mut self.jobs);
+        // (the pager's lock first, then the family's: the kernel's order)
+        let st = ipc::with_pager(self.env.reg(), self.pagers[a].obj, |p| {
+            let mut one = Single::new(mm, vmos, jobs);
+            let pfn = kcore::swap::out_begin(&mut one, vmo, page).expect("a page to take");
+            let area = p.area.as_deref_mut().unwrap();
+            let st = kcore::swap::out_stage(&mut one, area, vmo, page, pfn);
+            if let (Stage::Staged { idx, .. }, true) = (&st, sent) {
+                area.mark_sent(*idx);
+            }
+            st
+        })
+        .unwrap();
+        match st {
+            Stage::Staged { idx, .. } => idx,
+            other => panic!("staged: {other:?}"),
+        }
+    }
+
+    /// The swap pager's answer (`swap_done` with status 0) on area `a`.
+    fn answer(&mut self, a: usize, idx: usize) -> Result<(), Status> {
+        let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        ksys::swap::swap_answer(
+            &mut self.env,
+            &mut one,
+            PagerRef {
+                id: self.pagers[a].id,
+                obj: self.pagers[a].obj,
+            },
+            idx,
+            Ok(Status::Ok),
+        )
+    }
+
+    /// Every frame the database has, taken: the machine has no free frame.
+    fn exhaust(&mut self) {
+        while let Some(f) = self.mm.db.alloc() {
+            self.frames.push(f);
+        }
+    }
+
+    /// A reader of page `page` of `vmo` (out on area `a`) begins its wait: registered, then its flush as a thread beginning its own wait.
+    fn read(&mut self, a: usize, vmo: VmoRef, page: u64, tid: u64) -> Box<WaitNode> {
+        let need = PagerNeed {
+            pager: self.pagers[a].id,
+            vmo,
+            page,
+        };
+        let node = Box::new(WaitNode::new(tid, vmo, page));
+        let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        let b = pager_wait_begin(&self.env, &mut one, &node, need, self.pagers[a].obj);
+        assert_eq!(b, Begin::Linked);
+        pager_flush_as(
+            &mut self.env,
+            &mut one,
+            self.pagers[a].obj,
+            Finder::Waiter {
+                prio: 3,
+                in_call: true,
+            },
+        );
+        node
+    }
+
+    /// The waiters registered on area `a`'s pager.
+    fn waiters(&self, a: usize) -> usize {
+        ipc::with_pager(self.env.reg(), self.pagers[a].obj, |p| {
+            let mut n = 0;
+            self.env
+                .list(&mut p.waiters, &mut |l| n = kcore::pager::count(l));
+            n
+        })
+        .unwrap()
+    }
+
+    /// The read in flight for `page` of `vmo` on area `a`, if one.
+    fn read_io(&self, a: usize, vmo: VmoRef, page: u64) -> Option<usize> {
+        ipc::with_pager(self.env.reg(), self.pagers[a].obj, |p| {
+            p.area.as_deref().and_then(|ar| ar.find_read(vmo, page))
+        })
+        .flatten()
+    }
+}
+
+impl Drop for W {
+    fn drop(&mut self) {
+        for p in &self.pagers {
+            ks::area_clear(p.slot);
+        }
+    }
+}
+
+#[test]
+fn a_read_with_no_frame_and_nothing_in_flight_is_no_memory_at_once() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage(0, v, 1);
+    w.answer(0, idx).unwrap();
+    assert_eq!(w.vmos.swapped_pages(), 1, "page 1 is out on swap");
+    assert_eq!(ks::writes_all(), 0);
+    w.exhaust();
+    // the thread beginning its own wait: its pass wrote nothing out (the host env's pass is nothing), no write is in flight: NO_MEMORY at once
+    let ends = kcore::starved::S5_ENDS.load(std::sync::atomic::Ordering::Relaxed);
+    let node = w.read(0, v, 1, 10);
+    assert_eq!(
+        kcore::starved::S5_ENDS.load(std::sync::atomic::Ordering::Relaxed),
+        ends + 1,
+        "it was the starved entry's S5 branch that ended it"
+    );
+    assert_eq!(
+        node.result().map(|r| r.map_err(|e| e.code())),
+        Some(Err(Status::NoMemory.code())),
+        "the reader is ended NO_MEMORY at once"
+    );
+    assert_eq!(w.waiters(0), 0, "nothing stays registered");
+    assert_eq!(ks::reads_all(), 0, "no read was begun");
+}
+
+#[test]
+fn a_flush_that_is_no_waiters_leaves_it_to_the_memory_workers_unit() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage(0, v, 1);
+    w.answer(0, idx).unwrap();
+    // the reader is registered with a frame to be had (it has not flushed yet), then the machine runs out
+    let need = PagerNeed {
+        pager: w.pagers[0].id,
+        vmo: v,
+        page: 1,
+    };
+    let node = Box::new(WaitNode::new(11, v, 1));
+    {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        assert_eq!(
+            pager_wait_begin(&w.env, &mut one, &node, need, w.pagers[0].obj),
+            Begin::Linked
+        );
+    }
+    w.exhaust();
+    {
+        // (a swap pager's answer on this area, say: a flush that is no waiter's)
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        pager_flush_as(&mut w.env, &mut one, w.pagers[0].obj, Finder::Flush);
+    }
+    assert_eq!(node.result(), None, "it waits for the unit");
+    assert!(
+        ks::is_starved(w.pagers[0].slot),
+        "the area is marked starved"
+    );
+    {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::swap::starved_unit_flush(&mut w.env, &mut one);
+    }
+    assert_eq!(
+        node.result().map(|r| r.map_err(|e| e.code())),
+        Some(Err(Status::NoMemory.code())),
+        "the unit's flush ends it NO_MEMORY"
+    );
+    assert_eq!(w.waiters(0), 0);
+    assert!(!ks::is_starved(w.pagers[0].slot), "and the mark is gone");
+}
+
+#[test]
+fn a_write_answered_on_another_area_begins_the_starved_read() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(2);
+    let v = w.vmo(4);
+    // page 0 is out on area 0 (the reader's), page 1's write is in flight on area 1: its frame is the only one that can come free
+    let i0 = w.stage(0, v, 0);
+    w.answer(0, i0).unwrap();
+    let i1 = w.stage(1, v, 1);
+    assert_eq!(ks::writes_all(), 1);
+    w.exhaust();
+    let node = w.read(0, v, 0, 12);
+    assert_eq!(
+        node.result(),
+        None,
+        "a write is in flight: the reader waits for its answer"
+    );
+    assert!(ks::is_starved(w.pagers[0].slot));
+    assert_eq!(w.read_io(0, v, 0), None, "no read was begun");
+    // the answer on the OTHER area frees the frame and flushes every marked area
+    let other = kcore::starved::OTHER_FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+    w.answer(1, i1).unwrap();
+    assert_eq!(
+        kcore::starved::OTHER_FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+        other + 1,
+        "area 0 was flushed by the answer on area 1"
+    );
+    let r = w
+        .read_io(0, v, 0)
+        .expect("the answer on area 1 began the read on area 0");
+    assert_eq!(node.result(), None, "the read is in flight");
+    // (the swap pager reads it and answers: the page is back and the reader ends Ok)
+    ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
+        p.area.as_deref_mut().unwrap().mark_sent(r)
+    })
+    .unwrap();
+    w.answer(0, r).unwrap();
+    assert_eq!(
+        node.result().map(|r| r.is_ok()),
+        Some(true),
+        "the reader is ended Ok"
+    );
+    assert_eq!(w.waiters(0), 0);
+    assert_eq!(ks::writes_all(), 0);
+}
+
+#[test]
+fn a_decommit_ends_the_wait_for_a_swapped_page_and_flushes_the_waiters_behind() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    for p in [0u64, 1] {
+        let i = w.stage(0, v, p);
+        w.answer(0, i).unwrap();
+    }
+    // a write in flight keeps the readers waiting for a frame (S4) with the machine out of frames
+    let i2 = w.stage(0, v, 2);
+    w.exhaust();
+    let (a, b) = (w.read(0, v, 0, 20), w.read(0, v, 1, 21));
+    assert_eq!((a.result(), b.result()), (None, None));
+    kcore::swap::waiting_enter();
+    kcore::swap::waiting_enter();
+    // page 0's slot is taken away (a decommit): its waiter looks again, and the area is flushed
+    {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::swap::swap_slots_taken(&mut w.env, &mut one, v, (0, 1));
+    }
+    kcore::swap::waiting_leave();
+    kcore::swap::waiting_leave();
+    assert_eq!(
+        a.result().map(|r| r.is_ok()),
+        Some(true),
+        "the wait for the page ended: look again"
+    );
+    assert_eq!(b.result(), None, "the other page's reader still waits");
+    assert!(
+        ks::is_starved(w.pagers[0].slot),
+        "and is now the head of the starved area"
+    );
+    // (the write's answer frees the frame: the other reader begins)
+    w.answer(0, i2).unwrap();
+    let r = w
+        .read_io(0, v, 1)
+        .expect("the reader behind it began its read");
+    ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
+        p.area.as_deref_mut().unwrap().mark_sent(r)
+    })
+    .unwrap();
+    w.answer(0, r).unwrap();
+    assert_eq!(
+        b.result().map(|r| r.is_ok()),
+        Some(true),
+        "and it is ended Ok"
+    );
+}
+
+#[test]
+fn a_read_refused_for_no_memory_ends_its_waiters_at_once() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage(0, v, 1);
+    w.answer(0, idx).unwrap();
+    // the request cannot be written for a reason that is neither a full channel nor a closed one: no tick would ever try it again
+    w.env.refuse_writes = Some(Status::NoMemory);
+    let node = w.read(0, v, 1, 30);
+    assert_eq!(
+        node.result().map(|r| r.map_err(|e| e.code())),
+        Some(Err(Status::NoMemory.code())),
+        "the reader is ended NO_MEMORY at once"
+    );
+    assert_eq!(w.waiters(0), 0);
+    assert_eq!(w.read_io(0, v, 1), None, "the read was taken off the area");
+    assert_eq!(ks::reads_all(), 0);
+}
+
+#[test]
+fn a_write_refused_for_bad_state_goes_back_and_wakes_what_waited_for_it() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let _idx = w.stage_as(0, v, 2, false);
+    assert_eq!(ks::writes_all(), 1);
+    w.env.refuse_writes = Some(Status::BadState);
+    {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        pager_flush_as(&mut w.env, &mut one, w.pagers[0].obj, Finder::Flush);
+    }
+    assert_eq!(ks::writes_all(), 0, "the write was undone: none in flight");
+    assert_eq!(w.vmos.swapped_pages(), 0, "the page kept its frame");
+    assert_eq!(w.read_io(0, v, 2), None);
+}
