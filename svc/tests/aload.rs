@@ -1,0 +1,882 @@
+//! AVR3 (OD416): the resumable ELF load, `svc::aload::Machine`, against the one-shot loader, `svc::aload::spawn_sync` (what `rt::spawn_exact` does for a trusted
+//! image). Both drive the same steps against a fake kernel that keeps what is made and counts what is given back: for every image of the corpus the machine, which asks for
+//! its reads one at a time and is given each, yields the same mappings (address, protection, bytes), entry, stack and startup message; an image the one-shot loader refuses
+//! is refused with the same error; and a failure of any read, of any call, or an abort at any step, leaves nothing open.
+use abi::version::{note, MAJOR, MINOR};
+use kcore::elf::{self, Source};
+use std::collections::BTreeMap;
+use svc::aload::{spawn_sync, Env, Fed, Machine, Sink, SpawnError, Step, Want};
+
+// ---- the fake kernel ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mapping {
+    addr: u64,
+    len: u64,
+    flags: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Fake {
+    next: u64,
+    /// open handles: kind
+    open: BTreeMap<u64, &'static str>,
+    vmos: BTreeMap<u64, (u64, bool, Vec<u8>)>, // pages, reserve, bytes
+    procs: BTreeMap<u64, Vec<Mapping>>,
+    /// address -> (process, bytes): a reservation goes with its process
+    reservations: BTreeMap<u64, (u64, u64)>,
+    next_addr: u64,
+    /// the startup message sent: (bytes, handles), and the start: (entry, stack_top)
+    sent: Option<(Vec<u8>, Vec<u64>)>,
+    started: Option<(u64, u64)>,
+    /// fail the n-th fallible call (0-based) with `FAIL`
+    fail_at: Option<usize>,
+    calls: usize,
+    /// how many calls were made that could fail
+    abi: Option<(u32, u32)>,
+    killed: Vec<u64>,
+    /// `process_create` answers QUOTA
+    quota: bool,
+}
+
+const FAIL: i32 = -7;
+
+impl Fake {
+    fn new() -> Fake {
+        Fake {
+            next: 100,
+            next_addr: 0x40_0000_0000,
+            abi: Some((MAJOR, MINOR)),
+            ..Fake::default()
+        }
+    }
+    fn handle(&mut self, kind: &'static str) -> u64 {
+        self.next += 1;
+        self.open.insert(self.next, kind);
+        self.next
+    }
+    /// Whether this fallible call fails.
+    fn trip(&mut self) -> bool {
+        let n = self.calls;
+        self.calls += 1;
+        self.fail_at == Some(n)
+    }
+    /// Nothing is open, no process or VMO lives, no reservation stands.
+    fn is_clean(&self) -> bool {
+        self.open.is_empty()
+            && self.procs.is_empty()
+            && self.vmos.is_empty()
+            && self.reservations.is_empty()
+    }
+}
+
+impl Env for Fake {
+    fn running_abi(&mut self) -> Option<(u32, u32)> {
+        self.abi
+    }
+    fn process_create(&mut self, _job: u64) -> Result<u64, i32> {
+        if self.quota {
+            return Err(abi::status::Status::Quota.code());
+        }
+        if self.trip() {
+            return Err(FAIL);
+        }
+        let h = self.handle("proc");
+        self.procs.insert(h, Vec::new());
+        Ok(h)
+    }
+    fn label(&mut self, _p: u64, _s: &[u8], _h: &[u64]) {}
+    fn reserve(&mut self, p: u64, bytes: u64, _j: u64) -> Result<u64, i32> {
+        if self.trip() {
+            return Err(FAIL);
+        }
+        let a = self.next_addr;
+        self.next_addr += bytes.next_multiple_of(1 << 21) + (1 << 21);
+        self.reservations.insert(a, (p, bytes));
+        Ok(a)
+    }
+    fn unmap_range(&mut self, _p: u64, addr: u64, _b: u64) -> i32 {
+        if self.trip() {
+            return FAIL;
+        }
+        assert!(
+            self.reservations.remove(&addr).is_some(),
+            "a reservation given back"
+        );
+        0
+    }
+    fn vmo_create(&mut self, pages: u64, _j: u64) -> Result<u64, i32> {
+        if self.trip() {
+            return Err(FAIL);
+        }
+        let h = self.handle("vmo");
+        self.vmos
+            .insert(h, (pages, false, vec![0; (pages * 4096) as usize]));
+        Ok(h)
+    }
+    fn vmo_create_reserve(&mut self, pages: u64, _j: u64) -> Result<u64, i32> {
+        if self.trip() {
+            return Err(FAIL);
+        }
+        let h = self.handle("vmo");
+        self.vmos.insert(h, (pages, true, Vec::new()));
+        Ok(h)
+    }
+    fn vmo_commit(&mut self, v: u64, _o: u64, _l: u64) -> i32 {
+        assert!(self.vmos.contains_key(&v));
+        if self.trip() {
+            return FAIL;
+        }
+        0
+    }
+    fn vmo_write(&mut self, v: u64, at: u64, buf: &[u8]) -> i32 {
+        if self.trip() {
+            return FAIL;
+        }
+        let (_, _, bytes) = self
+            .vmos
+            .get_mut(&v)
+            .expect("a write to a VMO that is open");
+        bytes[at as usize..at as usize + buf.len()].copy_from_slice(buf);
+        0
+    }
+    fn relocate(
+        &mut self,
+        v: u64,
+        parsed: &elf::Image,
+        seg: &elf::Segment,
+        _pages: u64,
+        lead: u64,
+        base: u64,
+    ) -> i32 {
+        if self.trip() {
+            return FAIL;
+        }
+        let (_, _, bytes) = self.vmos.get_mut(&v).unwrap();
+        let (a, b) = (lead as usize, (lead + seg.filesz) as usize);
+        parsed.relocate(seg, &mut bytes[a..b], base);
+        0
+    }
+    fn map(&mut self, p: u64, v: u64, addr: u64, len: u64, flags: u64) -> i32 {
+        if self.trip() {
+            return FAIL;
+        }
+        let (_, reserve, bytes) = self.vmos.get(&v).expect("a map of an open VMO").clone();
+        let snapshot = if reserve { Vec::new() } else { bytes };
+        self.procs
+            .get_mut(&p)
+            .expect("a map into a process")
+            .push(Mapping {
+                addr,
+                len,
+                flags,
+                bytes: snapshot,
+            });
+        0
+    }
+    fn channel_create(&mut self) -> Result<(u64, u64), i32> {
+        if self.trip() {
+            return Err(FAIL);
+        }
+        Ok((self.handle("chan"), self.handle("chan")))
+    }
+    fn channel_write(&mut self, _c: u64, bytes: &[u8], handles: &[u64]) -> i32 {
+        if self.trip() {
+            return FAIL;
+        }
+        for h in handles {
+            assert!(
+                self.open.remove(h).is_some(),
+                "a handle moved that was open"
+            );
+        }
+        self.sent = Some((bytes.to_vec(), handles.to_vec()));
+        0
+    }
+    fn process_start(&mut self, p: u64, entry: u64, stack_top: u64, arg: u64) -> i32 {
+        if self.trip() {
+            return FAIL;
+        }
+        assert!(self.procs.contains_key(&p) && self.open.remove(&arg).is_some());
+        self.started = Some((entry, stack_top));
+        0
+    }
+    fn handle_replace(&mut self, h: u64, _r: u32) -> Result<u64, i32> {
+        if self.trip() {
+            return Err(FAIL);
+        }
+        // (the narrowed handle is a new one: the old goes)
+        let procs = self.procs.remove(&h).unwrap();
+        self.open.remove(&h);
+        let n = self.handle("proc");
+        self.procs.insert(n, procs);
+        Ok(n)
+    }
+    fn process_kill(&mut self, p: u64) {
+        self.killed.push(p);
+    }
+    fn close(&mut self, h: u64) {
+        assert!(
+            self.open.remove(&h).is_some(),
+            "a close of an open handle: {h}"
+        );
+        self.vmos.remove(&h);
+        // a process that is closed goes with its mappings (it never ran, or is ended)
+        self.procs.remove(&h);
+        self.reservations.retain(|_, (p, _)| *p != h);
+        // (a VMO closed while mapped lives on in the mapping: the fake keeps the bytes in the mapping)
+    }
+}
+
+/// What a finished spawn left: the process's mappings (sorted), entry, stack, the message.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    mappings: Vec<Mapping>,
+    started: Option<(u64, u64)>,
+    sent: Option<(Vec<u8>, Vec<u64>)>,
+    result: Result<(), SpawnError>,
+}
+
+fn outcome(env: &Fake, r: Result<u64, SpawnError>) -> Outcome {
+    let mut mappings = match &r {
+        Ok(h) => env.procs.get(h).cloned().unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    mappings.sort_by_key(|m| m.addr);
+    Outcome {
+        mappings,
+        started: env.started,
+        sent: env.sent.clone(),
+        result: r.map(|_| ()),
+    }
+}
+
+const STARTUP: &[u8] = b"startup message";
+
+/// The startup handles the caller owns: two, opened in the fake.
+fn with_handles(env: &mut Fake) -> Vec<u64> {
+    vec![env.handle("startup"), env.handle("startup")]
+}
+
+fn one_shot(image: &[u8], fail_at: Option<usize>) -> (Fake, Result<u64, SpawnError>) {
+    let mut env = Fake::new();
+    let hs = with_handles(&mut env);
+    env.fail_at = fail_at;
+    let r = spawn_sync(&mut env, image, STARTUP, &hs, 7);
+    (env, r)
+}
+
+/// The reads the machine asked for, in order: `(offset, len, vmo sink)`.
+type Reads = Vec<(u64, u64, bool)>;
+
+/// Drive the machine over `image`: each read answered at once, one at a time. `fail_read`: the index of a read that fails; `abort_after`: abort after that many steps.
+fn machine(
+    image: &[u8],
+    fail_at: Option<usize>,
+    fail_read: Option<usize>,
+    abort_after: Option<usize>,
+) -> (Fake, Result<u64, SpawnError>, Reads) {
+    let mut env = Fake::new();
+    let hs = with_handles(&mut env);
+    env.fail_at = fail_at;
+    let mut m = Machine::new(image.len() as u64, 7, STARTUP.to_vec(), hs);
+    let mut reads = Reads::new();
+    let mut fed = Fed::Start;
+    let mut steps = 0usize;
+    loop {
+        if abort_after == Some(steps) {
+            m.abort(&mut env);
+            assert!(m.finished());
+            return (env, Err(SpawnError::BadElf), reads);
+        }
+        steps += 1;
+        match m.advance(&mut env, fed) {
+            Step::Read(Want { offset, len, sink }) => {
+                assert!(
+                    len > 0 && offset + len <= image.len() as u64,
+                    "a read inside the image"
+                );
+                reads.push((offset, len, matches!(sink, Sink::Vmo { .. })));
+                if fail_read == Some(reads.len() - 1) {
+                    fed = Fed::Failed(-9);
+                    continue;
+                }
+                let bytes = &image[offset as usize..(offset + len) as usize];
+                fed = match sink {
+                    Sink::Vec => Fed::Vec(bytes.to_vec()),
+                    Sink::Vmo { vmo, at } => {
+                        // (written in the pieces the one-shot loader writes, so that a failure of the n-th call lands on the same write in both)
+                        let mut done = 0;
+                        let mut failed = 0;
+                        for piece in bytes.chunks(svc::aload::COPY_PIECE) {
+                            failed = env.vmo_write(vmo, at + done as u64, piece);
+                            if failed != 0 {
+                                break;
+                            }
+                            done += piece.len();
+                        }
+                        if failed != 0 {
+                            Fed::Sink(failed)
+                        } else {
+                            Fed::Vmo
+                        }
+                    }
+                };
+            }
+            Step::Done(h) => return (env, Ok(h), reads),
+            Step::Failed(e) => {
+                assert!(m.finished());
+                // (after the end nothing more is done)
+                assert!(matches!(m.advance(&mut env, Fed::Start), Step::Failed(_)));
+                return (env, Err(e), reads);
+            }
+        }
+    }
+}
+
+// ---- images ----
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+struct Seg {
+    flags: u32,
+    vaddr: u64,
+    data: Vec<u8>,
+    memsz: u64,
+}
+
+/// An ELF64: the header, the program headers (the segments, then `extra` raw ones, then the ABI note's), then the segments' bytes (each at a file offset congruent to
+/// its address), then `gap` zero bytes, then the note.
+fn image(
+    pie: bool,
+    entry: u64,
+    segs: &[Seg],
+    extra: &[[u8; 56]],
+    note_bytes: Option<&[u8]>,
+    gap: usize,
+) -> Vec<u8> {
+    let n = segs.len() + extra.len() + usize::from(note_bytes.is_some());
+    let mut file = vec![0u8; 64 + 56 * n];
+    file[..4].copy_from_slice(b"\x7fELF");
+    file[4] = 2;
+    file[5] = 1;
+    file[6] = 1;
+    file[16..18].copy_from_slice(&(if pie { 3u16 } else { 2 }).to_le_bytes());
+    file[18..20].copy_from_slice(&243u16.to_le_bytes());
+    file[20..24].copy_from_slice(&1u32.to_le_bytes());
+    file[24..32].copy_from_slice(&entry.to_le_bytes());
+    file[32..40].copy_from_slice(&64u64.to_le_bytes());
+    file[52..54].copy_from_slice(&64u16.to_le_bytes());
+    file[54..56].copy_from_slice(&56u16.to_le_bytes());
+    file[56..58].copy_from_slice(&(n as u16).to_le_bytes());
+    let mut at = 0usize;
+    let mut cursor = file.len().next_multiple_of(4096);
+    let mut body: Vec<(usize, &[u8])> = Vec::new();
+    for s in segs {
+        let off = cursor + (s.vaddr % 4096) as usize;
+        let mut h = [0u8; 56];
+        h[0..4].copy_from_slice(&1u32.to_le_bytes());
+        h[4..8].copy_from_slice(&s.flags.to_le_bytes());
+        h[8..16].copy_from_slice(&(off as u64).to_le_bytes());
+        h[16..24].copy_from_slice(&s.vaddr.to_le_bytes());
+        h[32..40].copy_from_slice(&(s.data.len() as u64).to_le_bytes());
+        h[40..48].copy_from_slice(&s.memsz.to_le_bytes());
+        h[48..56].copy_from_slice(&4096u64.to_le_bytes());
+        file[64 + 56 * at..64 + 56 * (at + 1)].copy_from_slice(&h);
+        at += 1;
+        body.push((off, &s.data));
+        cursor = (off + s.data.len()).next_multiple_of(4096);
+    }
+    for e in extra {
+        file[64 + 56 * at..64 + 56 * (at + 1)].copy_from_slice(e);
+        at += 1;
+    }
+    let note_off = cursor + gap;
+    if let Some(nb) = note_bytes {
+        let mut h = [0u8; 56];
+        h[0..4].copy_from_slice(&4u32.to_le_bytes());
+        h[4..8].copy_from_slice(&PF_R.to_le_bytes());
+        h[8..16].copy_from_slice(&(note_off as u64).to_le_bytes());
+        h[32..40].copy_from_slice(&(nb.len() as u64).to_le_bytes());
+        h[40..48].copy_from_slice(&(nb.len() as u64).to_le_bytes());
+        file[64 + 56 * at..64 + 56 * (at + 1)].copy_from_slice(&h);
+        body.push((note_off, nb));
+    }
+    for (off, data) in body {
+        if file.len() < off + data.len() {
+            file.resize(off + data.len(), 0);
+        }
+        file[off..off + data.len()].copy_from_slice(data);
+    }
+    file
+}
+
+fn ph(kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> [u8; 56] {
+    let mut h = [0u8; 56];
+    h[0..4].copy_from_slice(&kind.to_le_bytes());
+    h[4..8].copy_from_slice(&flags.to_le_bytes());
+    h[8..16].copy_from_slice(&offset.to_le_bytes());
+    h[16..24].copy_from_slice(&vaddr.to_le_bytes());
+    h[32..40].copy_from_slice(&filesz.to_le_bytes());
+    h[40..48].copy_from_slice(&memsz.to_le_bytes());
+    h
+}
+
+fn the_note() -> Vec<u8> {
+    note(MAJOR, MINOR).to_vec()
+}
+
+/// An `ET_EXEC` program: text, data with bss, and a bss-only segment (no file bytes); the note after a gap.
+fn exec_image(seed: u64, text: usize, data: usize, gap: usize) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    image(
+        false,
+        0x1_0010,
+        &[
+            Seg {
+                flags: PF_R | PF_X,
+                vaddr: 0x1_0000,
+                data: r.bytes(text),
+                memsz: text as u64,
+            },
+            Seg {
+                flags: PF_R | PF_W,
+                vaddr: 0x10_0000 + 0x30,
+                data: r.bytes(data),
+                memsz: data as u64 + 0x2000,
+            },
+            Seg {
+                flags: PF_R | PF_W,
+                vaddr: 0x20_0000,
+                data: Vec::new(),
+                memsz: 0x5000,
+            },
+        ],
+        &[],
+        Some(&the_note()),
+        gap,
+    )
+}
+
+/// A static-PIE: text at 0 with a relocated word in it, data at 0x2000 holding the dynamic section, `n + 1` relocations (one in the text) and the `n` words they patch.
+fn pie_image(seed: u64, n: usize, text: usize) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let (table, nrel) = (0x100usize, n + 1);
+    let words = table + 24 * nrel;
+    let len = words + 8 * n + 16;
+    let mut data = r.bytes(len);
+    let dynamic: [(u64, u64); 4] = [
+        (7, 0x2000 + table as u64),
+        (8, 24 * nrel as u64),
+        (9, 24),
+        (0, 0),
+    ];
+    for (i, (t, v)) in dynamic.iter().enumerate() {
+        data[i * 16..i * 16 + 8].copy_from_slice(&t.to_le_bytes());
+        data[i * 16 + 8..i * 16 + 16].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut relas: Vec<(u64, u64)> = (0..n as u64)
+        .map(|i| (0x2000 + words as u64 + 8 * i, 0x40 + i * 8))
+        .collect();
+    relas.push((0x100, 0x800));
+    for (i, (off, add)) in relas.iter().enumerate() {
+        let at = table + 24 * i;
+        data[at..at + 8].copy_from_slice(&off.to_le_bytes());
+        data[at + 8..at + 16].copy_from_slice(&3u64.to_le_bytes());
+        data[at + 16..at + 24].copy_from_slice(&add.to_le_bytes());
+    }
+    let text = text.max(0x200);
+    let mut img = image(
+        true,
+        0x10,
+        &[
+            Seg {
+                flags: PF_R | PF_X,
+                vaddr: 0,
+                data: r.bytes(text),
+                memsz: text as u64,
+            },
+            Seg {
+                flags: PF_R | PF_W,
+                vaddr: 0x2000,
+                data,
+                memsz: len as u64 + 0x1000,
+            },
+        ],
+        &[ph(2, PF_R | PF_W, 0, 0x2000, 64, 64)],
+        Some(&the_note()),
+        0,
+    );
+    // the PT_DYNAMIC header (the third) is at the data segment's file offset (the second header's)
+    let off = u64::from_le_bytes(img[64 + 56 + 8..64 + 56 + 16].try_into().unwrap());
+    img[64 + 112 + 8..64 + 112 + 16].copy_from_slice(&off.to_le_bytes());
+    img
+}
+
+fn corpus() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("exec, small", exec_image(1, 0x800, 0x300, 0)),
+        (
+            "exec, multi-piece segments",
+            exec_image(2, 70_000, 40_000, 0),
+        ),
+        (
+            "exec, the note far from the header",
+            exec_image(3, 0x1000, 0x400, 100_000),
+        ),
+        (
+            "exec, the note a megabyte away",
+            exec_image(4, 0x1000, 0x400, 1_200_000),
+        ),
+        ("pie, two relocations", pie_image(5, 1, 0x800)),
+        (
+            "pie, a table of 3,000 relocations",
+            pie_image(6, 3_000, 0x800),
+        ),
+        (
+            "pie, a table over the window's growth",
+            pie_image(7, 30_000, 0x800),
+        ),
+    ]
+}
+
+fn key_of(env: &Fake, r: Result<u64, SpawnError>) -> Outcome {
+    outcome(env, r)
+}
+
+// ---- the tests ----
+
+#[test]
+fn the_machine_yields_what_the_one_shot_loader_yields_for_every_image() {
+    for (name, img) in corpus() {
+        let (e1, r1) = one_shot(&img, None);
+        assert!(r1.is_ok(), "{name}: the one-shot loader accepts it: {r1:?}");
+        let (e2, r2, reads) = machine(&img, None, None, None);
+        assert!(r2.is_ok(), "{name}: the machine accepts it: {r2:?}");
+        let (o1, o2) = (key_of(&e1, r1), key_of(&e2, r2));
+        assert!(!o1.mappings.is_empty() && o1.started.is_some(), "{name}");
+        assert_eq!(
+            o1, o2,
+            "{name}: the same mappings, protections, entry, stack and message"
+        );
+        // (one read at a time: each is a header window or a segment's bytes, in order)
+        assert!(
+            reads.iter().any(|r| r.2),
+            "{name}: the segments' bytes are read into VMOs"
+        );
+        assert!(
+            reads.iter().filter(|r| !r.2).count() >= 1,
+            "{name}: the header is read into a Vec"
+        );
+        let firsts: Vec<u64> = reads.iter().filter(|r| r.2).map(|r| r.0).collect();
+        assert!(
+            firsts.windows(2).all(|w| w[0] < w[1]),
+            "{name}: the segments in order"
+        );
+        // the message moved the startup handles, and nothing else is open but the process
+        assert_eq!(
+            e2.open.len(),
+            1,
+            "{name}: only the process handle is ours: {:?}",
+            e2.open
+        );
+        assert_eq!(e1.open.len(), 1, "{name}");
+        // the machine read no more than the pieces: a small image's header is one read
+        if name == "exec, small" {
+            assert_eq!(
+                reads.iter().filter(|r| !r.2).count(),
+                1,
+                "one read for the header, the headers and the note"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_table_is_read_in_growing_windows() {
+    let img = pie_image(7, 30_000, 0x800);
+    let (_, r, reads) = machine(&img, None, None, None);
+    assert!(r.is_ok());
+    let vec_reads: Vec<u64> = reads.iter().filter(|r| !r.2).map(|r| r.1).collect();
+    assert!(vec_reads.len() >= 3, "{vec_reads:?}");
+    assert!(vec_reads.iter().all(|&l| l <= 1 << 20), "{vec_reads:?}");
+    assert!(
+        vec_reads.windows(2).any(|w| w[1] > w[0]),
+        "the window grows as the misses go on: {vec_reads:?}"
+    );
+    // (a table of 720 KiB is read in a handful of pieces, not one per 16 KiB)
+    assert!(vec_reads.len() <= 12, "{vec_reads:?}");
+}
+
+/// Bad images: the refusal is the one-shot loader's, with the same error, and nothing is left made.
+#[test]
+fn a_bad_image_fails_with_the_same_error_as_the_one_shot_loader() {
+    let good = exec_image(11, 0x800, 0x300, 0);
+    let pie = pie_image(12, 4, 0x800);
+    let mut bad: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, f) in [
+        ("magic", (0usize, 0x00u8)),
+        ("class", (4, 1)),
+        ("endian", (5, 2)),
+        ("type", (16, 9)),
+        ("machine", (18, 0)),
+        ("version", (20, 7)),
+        ("phentsize", (54, 8)),
+        ("phnum zero", (56, 0)),
+    ] {
+        let mut b = good.clone();
+        b[f.0] = f.1;
+        bad.push((name.to_string(), b));
+    }
+    bad.push(("empty".into(), Vec::new()));
+    bad.push(("short header".into(), good[..40].to_vec()));
+    bad.push(("table cut".into(), good[..64 + 56].to_vec()));
+    bad.push((
+        "a segment outside the file".into(),
+        good[..good.len() - 400].to_vec(),
+    ));
+    // no note, a note for another ABI
+    let mut r = Rng(5);
+    let no_note = image(
+        false,
+        0x1_0010,
+        &[Seg {
+            flags: PF_R | PF_X,
+            vaddr: 0x1_0000,
+            data: r.bytes(0x400),
+            memsz: 0x400,
+        }],
+        &[],
+        None,
+        0,
+    );
+    bad.push(("no note".into(), no_note));
+    let other = image(
+        false,
+        0x1_0010,
+        &[Seg {
+            flags: PF_R | PF_X,
+            vaddr: 0x1_0000,
+            data: r.bytes(0x400),
+            memsz: 0x400,
+        }],
+        &[],
+        Some(&note(MAJOR + 1, 0)),
+        0,
+    );
+    bad.push(("another major".into(), other));
+    let newer = image(
+        false,
+        0x1_0010,
+        &[Seg {
+            flags: PF_R | PF_X,
+            vaddr: 0x1_0000,
+            data: r.bytes(0x400),
+            memsz: 0x400,
+        }],
+        &[],
+        Some(&note(MAJOR, MINOR + 1)),
+        0,
+    );
+    bad.push(("a newer minor".into(), newer));
+    // a write+exec segment, an interpreter, a dynamic section in a fixed image
+    let wx = image(
+        false,
+        0x1_0010,
+        &[Seg {
+            flags: PF_R | PF_X | PF_W,
+            vaddr: 0x1_0000,
+            data: r.bytes(0x400),
+            memsz: 0x400,
+        }],
+        &[],
+        Some(&the_note()),
+        0,
+    );
+    bad.push(("write and execute".into(), wx));
+    let interp = image(
+        false,
+        0x1_0010,
+        &[Seg {
+            flags: PF_R | PF_X,
+            vaddr: 0x1_0000,
+            data: r.bytes(0x400),
+            memsz: 0x400,
+        }],
+        &[ph(3, PF_R, 0, 0, 0, 0)],
+        Some(&the_note()),
+        0,
+    );
+    bad.push(("an interpreter".into(), interp));
+    // a relocation table that is not RELATIVE
+    let mut badrel = pie.clone();
+    let off = u64::from_le_bytes(badrel[64 + 56 + 8..64 + 56 + 16].try_into().unwrap()) as usize;
+    badrel[off + 0x100 + 8] = 9;
+    bad.push(("a symbol relocation".into(), badrel));
+    // seeded single and double byte flips of the headers and of the tables
+    for seed in 1..=300u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let base = if seed % 2 == 0 { &good } else { &pie };
+        let mut b = base.clone();
+        for _ in 0..1 + seed % 3 {
+            let i = (r.next() % 400) as usize;
+            b[i] ^= 1 << (r.next() % 8);
+        }
+        bad.push((format!("flip {seed}"), b));
+    }
+    let mut refused = 0;
+    for (name, img) in &bad {
+        let (e1, r1) = one_shot(img, None);
+        let (e2, r2, _) = machine(img, None, None, None);
+        assert_eq!(r1.map(|_| ()), r2.map(|_| ()), "{name}: the same verdict");
+        if let (Err(a), Err(b)) = (r1, r2) {
+            assert_eq!(a, b, "{name}");
+            refused += 1;
+            assert!(
+                e1.is_clean(),
+                "{name}: the one-shot loader left something: {:?}",
+                e1.open
+            );
+            assert!(
+                e2.is_clean(),
+                "{name}: the machine left something: {:?} {:?}",
+                e2.open,
+                e2.procs.keys()
+            );
+        } else {
+            assert_eq!(key_of(&e1, r1), key_of(&e2, r2), "{name}: accepted alike");
+        }
+    }
+    assert!(refused > 150, "the corpus of refusals is real: {refused}");
+}
+
+#[test]
+fn a_failure_of_any_read_ends_the_load_with_nothing_left() {
+    for (name, img) in corpus() {
+        let (_, r, reads) = machine(&img, None, None, None);
+        assert!(r.is_ok());
+        for k in 0..reads.len() {
+            let (env, r, _) = machine(&img, None, Some(k), None);
+            assert_eq!(r, Err(SpawnError::BadElf), "{name}: read {k} failed");
+            assert!(
+                env.is_clean(),
+                "{name}: read {k}: left {:?} {:?}",
+                env.open,
+                env.procs.keys()
+            );
+            assert!(
+                env.sent.is_none() && env.started.is_none(),
+                "{name}: nothing was started"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_abort_at_any_step_leaves_nothing() {
+    for (name, img) in corpus() {
+        let (_, r, reads) = machine(&img, None, None, None);
+        assert!(r.is_ok());
+        // (every step: the start, each read, up to the one that completes)
+        for k in 0..=reads.len() {
+            let (env, _, _) = machine(&img, None, None, Some(k));
+            assert!(
+                env.is_clean(),
+                "{name}: abort after {k} steps: left {:?} {:?} {:?}",
+                env.open,
+                env.procs.keys(),
+                env.vmos.keys()
+            );
+        }
+    }
+}
+
+/// A call of the kernel that fails, at each point in turn: the machine and the one-shot loader fail with the same error, and neither leaves anything.
+#[test]
+fn a_failure_of_any_call_ends_both_loaders_alike_with_nothing_left() {
+    for (name, img) in corpus().into_iter().take(5) {
+        let (e0, r0) = one_shot(&img, None);
+        assert!(r0.is_ok());
+        let total = e0.calls;
+        assert!(total > 10, "{name}: {total} fallible calls");
+        for k in 0..total {
+            let (e1, r1) = one_shot(&img, Some(k));
+            let (e2, r2, _) = machine(&img, Some(k), None, None);
+            assert_eq!(r1.map(|_| ()), r2.map(|_| ()), "{name}: call {k}");
+            assert!(r1.is_err(), "{name}: call {k} fails the spawn");
+            assert!(
+                e1.is_clean(),
+                "{name}: call {k}: the one-shot loader left {:?} {:?}",
+                e1.open,
+                e1.procs.keys()
+            );
+            assert!(
+                e2.is_clean(),
+                "{name}: call {k}: the machine left {:?} {:?}",
+                e2.open,
+                e2.procs.keys()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_process_limit_is_the_limit_not_a_sys_error() {
+    let img = exec_image(21, 0x800, 0x100, 0);
+    for machine_driver in [false, true] {
+        let mut env = Fake::new();
+        env.quota = true;
+        let hs = with_handles(&mut env);
+        let r = if machine_driver {
+            let mut m = Machine::new(img.len() as u64, 7, STARTUP.to_vec(), hs);
+            let mut fed = Fed::Start;
+            loop {
+                match m.advance(&mut env, fed) {
+                    Step::Read(w) => {
+                        let bytes = img[w.offset as usize..(w.offset + w.len) as usize].to_vec();
+                        fed = Fed::Vec(bytes);
+                    }
+                    Step::Done(h) => break Ok(h),
+                    Step::Failed(e) => break Err(e),
+                }
+            }
+        } else {
+            spawn_sync(&mut env, &img[..], STARTUP, &hs, 7)
+        };
+        assert_eq!(
+            r,
+            Err(SpawnError::ProcessLimit),
+            "machine: {machine_driver}"
+        );
+        assert!(env.is_clean());
+    }
+}
+
+#[test]
+fn the_resident_source_refuses_what_it_has_not_and_says_where() {
+    use svc::aload::Resident;
+    let r = Resident::new(100);
+    let mut b = [0u8; 4];
+    assert!(!r.read(10, &mut b));
+    assert_eq!(r.take_missing(), Some(10));
+    assert_eq!(r.take_missing(), None);
+    assert!(!r.read(98, &mut b), "past the end is a refusal and no hole");
+    assert_eq!(r.take_missing(), None);
+    assert_eq!(Source::len(&r), 100);
+}
