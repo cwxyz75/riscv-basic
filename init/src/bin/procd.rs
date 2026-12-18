@@ -13,6 +13,8 @@
 //! /proc/cpuinfo        one `processor : N` stanza per online hart
 //! /proc/uptime         seconds since boot, and an idle time of 0.00
 //! /proc/loadavg        `0.00 0.00 0.00 <running>/<known> <last pid>`: the averages are not measured (work item T131)
+//! /proc/threads        the live threads of the session's job and every job below it, one decimal number (`object_get_info`'s JOB topic: AVR5's test of the shell: sixteen
+//!                       programs whose requests wait for their pagers cost the shell no thread)
 //! ```
 //!
 //! The shell sends, on the control channel, `A<pid:u32 LE><arguments NUL-separated>` with a duplicate of the process handle,
@@ -58,6 +60,7 @@ enum SysFile {
     Cpuinfo,
     Uptime,
     Loadavg,
+    Threads,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,11 +83,12 @@ const PID_FILES: [(&[u8], PidFile); 3] = [
     (b"cmdline", PidFile::Cmdline),
 ];
 /// (`proto::procfs::SYS_NAMES` lists the same names in the same order, for the page of the root directory.)
-const SYS_FILES: [(&[u8], SysFile); 4] = [
+const SYS_FILES: [(&[u8], SysFile); 5] = [
     (proto::procfs::SYS_NAMES[0], SysFile::Meminfo),
     (proto::procfs::SYS_NAMES[1], SysFile::Cpuinfo),
     (proto::procfs::SYS_NAMES[2], SysFile::Uptime),
     (proto::procfs::SYS_NAMES[3], SysFile::Loadavg),
+    (proto::procfs::SYS_NAMES[4], SysFile::Threads),
 ];
 
 struct Entry {
@@ -341,6 +345,17 @@ impl Procd {
                 Node::Sys(SysFile::Uptime) => {
                     let ms = sys::clock_get();
                     writeln!(out, "{}.{:02} 0.00", ms / 1000, (ms % 1000) / 10)?;
+                }
+                Node::Sys(SysFile::Threads) => {
+                    let n = self.job.map_or(0, |j| {
+                        let r = sys::job_usage(j, sys::Reading::Threads);
+                        if r.status == 0 {
+                            r.a1 as u64
+                        } else {
+                            0
+                        }
+                    });
+                    writeln!(out, "{n}")?;
                 }
                 Node::Sys(SysFile::Loadavg) => {
                     let last = self.entries.last_key_value().map_or(0, |(p, _)| *p);

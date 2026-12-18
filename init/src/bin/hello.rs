@@ -104,10 +104,9 @@ fn read_to_end(h: u64) -> Vec<u8> {
 
 /// T377 `hello shellpager`: the shell serves a program whose pager stalls without holding up another. This program asks the shell for a program that will, once
 /// told, ask it for another (`peer`), then asks it itself for a program with 4,000 arguments whose strings are in a VMO of **its own pager**, no page supplied;
-/// when the shell has asked the pager (it waits for it in a thread of its own), it tells the peer to go. The peer's request is served at once (its answer
+/// when the shell has asked the pager (it waits for it with a read request charged to this program, and has no thread), it tells the peer to go. The peer's request is served at once (its answer
 /// is what this program reads from the peer's output) and only then does this program supply the pages: the shell answers, the child is given every argument.
 fn shell_pager(spawn: u64, stdout: u64) -> i32 {
-    use rt::abi::rights::Rights;
     let say = |m: &str| {
         let _ = io::write_all(stdout, m.as_bytes());
     };
@@ -133,38 +132,19 @@ fn shell_pager(spawn: u64, stdout: u64) -> i32 {
     rt::sys::handle_close(p_in_r);
     rt::sys::handle_close(p_out_w);
     // the request whose strings are in a VMO of this program's own pager
-    let mut args: Vec<Vec<u8>> = alloc::vec![
-        b"hello".to_vec(),
-        b"args".to_vec(),
-        b"child".to_vec(),
-        b"t".to_vec()
-    ];
-    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
-    let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    let Ok(proto::spawn::Encoded::Split { strings, .. }) =
-        proto::spawn::encode(2, b"hello", &refs, &[])
+    let Ok(Held {
+        pager,
+        pch,
+        pv,
+        src,
+        pages,
+        a_in_w,
+        a_out_r,
+    }) = ask_with_pager_strings(spawn)
     else {
         return 83;
     };
-    let pages = strings.len().div_ceil(4096) as u64;
-    let src = rt::sys::vmo_create_bytes(pages * 4096, 0, 0).a1 as u64;
-    if rt::sys::vmo_write_all(src, 0, &strings) != 0 {
-        return 84;
-    }
-    let pg = rt::sys::pager_create();
-    let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
-    let pv = rt::sys::pager_create_vmo(pager, 377, pages * 4096, 0).a1 as u64;
-    let sent =
-        rt::sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0).a1
-            as u64;
-    let (a_in_w, a_in_r) = pair(());
-    let (a_out_r, a_out_w) = pair(());
-    if !send_spawn(spawn, 2, &refs, [a_in_r, a_out_w, a_out_w], Some(sent)) {
-        return 85;
-    }
-    rt::sys::handle_close(a_in_r);
-    rt::sys::handle_close(a_out_w);
-    // the shell asks the pager (it is reading the strings, in a thread of its own)
+    // the shell asks the pager (it is reading the strings with read requests charged to this program, and has no thread for it)
     let w = rt::sys::object_wait(
         pch,
         rt::abi::signals::READABLE,
@@ -244,45 +224,213 @@ fn shell_pager_peer(spawn: u64, stdin: u64, stdout: u64) -> i32 {
     0
 }
 
-/// T377 `hello offload <strings|image>`: a request thread (`rt::offload::Task`) that waits for a pager nobody serves is cancelled, and its thread and stack
-/// go. The thread reads a pager's VMO as a server reads a client's strings (`strings`) or spawns from it as the launcher spawns from a client's image
-/// (`image`). It says `ready` once the pager has been asked (the thread is waiting), cancels when a byte comes on its input and says `cancelled`.
-fn offload_cancel(stdin: u64, stdout: u64, image: bool) -> i32 {
+/// What a request with strings in a VMO of this program's own pager holds (see [`ask_with_pager_strings`]).
+struct Held {
+    pager: u64,
+    pch: u64,
+    pv: u64,
+    src: u64,
+    pages: u64,
+    a_in_w: u64,
+    a_out_r: u64,
+}
+
+/// Ask the shell (`spawn`) for `hello args child t` with 4,000 arguments whose strings are in a VMO of **this program's own pager**, no page supplied: sent, not
+/// waited for. The pager's request channel is `pch`; `src` holds the strings, to be supplied (`pager_supply(pager, pv, 0, pages * 4096, src, 0)`). `Err` is the
+/// number to exit with.
+fn ask_with_pager_strings(spawn: u64) -> Result<Held, i32> {
+    use rt::abi::rights::Rights;
+    let pair = |_: ()| {
+        let s = rt::sys::socket_create();
+        (s.a1 as u64, s.a2 as u64)
+    };
+    let mut args: Vec<Vec<u8>> = alloc::vec![
+        b"hello".to_vec(),
+        b"args".to_vec(),
+        b"child".to_vec(),
+        b"t".to_vec()
+    ];
+    args.extend((0..4000).map(|_| b"0123456789".to_vec()));
+    let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+    let Ok(proto::spawn::Encoded::Split { strings, .. }) =
+        proto::spawn::encode(2, b"hello", &refs, &[])
+    else {
+        return Err(83);
+    };
+    let pages = strings.len().div_ceil(4096) as u64;
+    let src = rt::sys::vmo_create_bytes(pages * 4096, 0, 0).a1 as u64;
+    if rt::sys::vmo_write_all(src, 0, &strings) != 0 {
+        return Err(84);
+    }
+    let pg = rt::sys::pager_create();
+    let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
+    let pv = rt::sys::pager_create_vmo(pager, 377, pages * 4096, 0).a1 as u64;
+    let sent =
+        rt::sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0).a1
+            as u64;
+    let (a_in_w, a_in_r) = pair(());
+    let (a_out_r, a_out_w) = pair(());
+    if !send_spawn(spawn, 2, &refs, [a_in_r, a_out_w, a_out_w], Some(sent)) {
+        return Err(85);
+    }
+    rt::sys::handle_close(a_in_r);
+    rt::sys::handle_close(a_out_w);
+    Ok(Held {
+        pager,
+        pch,
+        pv,
+        src,
+        pages,
+        a_in_w,
+        a_out_r,
+    })
+}
+
+/// Wait until the shell has asked the pager `pch` for a page (the request of [`ask_with_pager_strings`] is reading the strings).
+fn wait_pager_asked(pch: u64) -> bool {
+    rt::sys::object_wait(
+        pch,
+        rt::abi::signals::READABLE,
+        rt::sys::clock_get() + 60_000,
+    )
+    .status
+        == 0
+}
+
+/// The grandchild's output, after the strings were supplied and the shell answered: whether it was given every argument.
+fn child_was_given_every_argument(spawn: u64, a_out_r: u64) -> bool {
+    let Some((0, _child)) = spawn_reply(spawn) else {
+        return false;
+    };
+    read_to_end(a_out_r).starts_with(b"t: argc 4004, envc 0, bytes 40010, fnv ")
+}
+
+/// AVR5 `hello shellpager hold`: asks the shell for a program whose strings are in a VMO of **its own pager**, says `held` once the shell has asked the pager (the
+/// request is pending in the shell, which has no thread for it), and when told to go (a byte on its input) supplies the pages and says whether the program was
+/// started with every argument (`ok`).
+fn shell_pager_hold(spawn: u64, stdin: u64, stdout: u64) -> i32 {
+    let Ok(h) = ask_with_pager_strings(spawn) else {
+        return 83;
+    };
+    if !wait_pager_asked(h.pch) {
+        return 86;
+    }
+    let _ = io::write_all(stdout, b"held\n");
+    let mut b = [0u8; 1];
+    if !matches!(io::read(stdin, &mut b), Ok(1)) {
+        return 91;
+    }
+    if rt::sys::pager_supply(h.pager, h.pv, 0, h.pages * 4096, h.src, 0).status != 0 {
+        return 88;
+    }
+    let ok = child_was_given_every_argument(spawn, h.a_out_r);
+    let _ = io::write_all(stdout, if ok { b"ok\n" } else { b"bad\n" });
+    let _ = h.a_in_w;
+    i32::from(!ok)
+}
+
+/// The most programs `hello shellpager many` holds at once (AVR5: the shell had a thread for each of 16 requests; it has none now).
+const HELD: usize = 16;
+
+/// AVR5 `hello shellpager many`: asks the shell for sixteen `hello shellpager hold` programs, each of which has a request pending in the shell on its own pager, says
+/// `held: ...` when all sixteen say they are held, and when told to go (a line on its input) lets each go and reports whether every request was answered and every
+/// program started with every argument. While it waits, the shell serves a seventeenth command and has made no thread for any of the sixteen.
+fn shell_pager_many(spawn: u64, stdin: u64, stdout: u64) -> i32 {
+    let pair = |_: ()| {
+        let s = rt::sys::socket_create();
+        (s.a1 as u64, s.a2 as u64)
+    };
+    let mut kids: Vec<(u64, u64)> = Vec::new();
+    for i in 0..HELD {
+        let (in_w, in_r) = pair(());
+        let (out_r, out_w) = pair(());
+        if !send_spawn(
+            spawn,
+            1 + i as u32,
+            &[b"hello", b"shellpager", b"hold"],
+            [in_r, out_w, out_w],
+            None,
+        ) {
+            return 81;
+        }
+        rt::sys::handle_close(in_r);
+        rt::sys::handle_close(out_w);
+        let Some((0, _)) = spawn_reply(spawn) else {
+            return 82;
+        };
+        kids.push((in_w, out_r));
+    }
+    for &(_, out_r) in &kids {
+        let mut line = [0u8; 5];
+        if !matches!(io::read(out_r, &mut line), Ok(5)) || &line != b"held\n" {
+            return 87;
+        }
+    }
+    let _ = io::write_all(stdout, b"held: sixteen programs wait for their pagers\n");
+    // (told to go by a line on its input: the terminal's line is taken whole, so that none of it is left for the shell)
+    let mut b = [0u8; 1];
+    loop {
+        if !matches!(io::read(stdin, &mut b), Ok(1)) {
+            return 91;
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+    }
+    for &(in_w, _) in &kids {
+        let _ = io::write_all(in_w, b"g");
+    }
+    let mut all_ok = true;
+    for &(_, out_r) in &kids {
+        all_ok &= read_to_end(out_r) == b"ok\n";
+    }
+    let _ = io::write_all(
+        stdout,
+        if all_ok {
+            b"released: sixteen requests were answered, each program was given every argument\n"
+                .as_slice()
+        } else {
+            b"released: not every request was answered with every argument\n".as_slice()
+        },
+    );
+    i32::from(!all_ok)
+}
+
+/// AVR5 `hello aread`: a read request (`rt::aread::Reader`) on a VMO of this program's own pager that nobody supplies, charged to this program's own job. It says `start`
+/// (before the request, and waits for a byte: the parent has read the job's figures), `ready` (once the pager has been asked: the request is pending), and then does what its input says: `c` drops the reader (the cancel: the request is
+/// closed, and says `cancelled`), `x` ends the program with the request still pending (the kernel cancels it with the process). No thread is made.
+fn aread_request(stdin: u64, stdout: u64) -> i32 {
     let pg = rt::sys::pager_create();
     let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
     let vmo = rt::sys::pager_create_vmo(pager, 7, 65536, 0).a1 as u64;
-    let task = rt::offload::Task::start(move |tok| {
-        if image {
-            let r = rt::spawn::ImageRef {
-                vmo,
-                offset: 0,
-                len: 65536,
-            };
-            i32::from(r.spawn_exact_cancel(&[], &[], 0, tok).is_ok())
-        } else {
-            let mut b = alloc::vec![0u8; 65536];
-            tok.read_all(vmo, 0, &mut b)
-        }
-    });
-    let Ok(task) = task else {
-        return 70;
-    };
-    let w = rt::sys::object_wait(
-        pch,
-        rt::abi::signals::READABLE,
-        rt::sys::clock_get() + 30_000,
-    );
-    if w.status != 0 {
-        return 71;
-    }
-    let _ = io::write_all(stdout, b"ready\n");
+    // (the heap has grown to hold the reader's buffer before the figures are read)
+    drop(alloc::vec![0u8; 65536]);
+    let _ = io::write_all(stdout, b"start\n");
+    // (the parent reads the job's figures now, and sends a byte when it has)
     let mut c = [0u8; 1];
     if !matches!(io::read(stdin, &mut c), Ok(1)) {
+        return 74;
+    }
+    let Ok(sink) = rt::aread::Sink::to_vec(65536) else {
+        return 70;
+    };
+    let Ok(reader) = rt::aread::Reader::start(vmo, 0, 65536, 0, sink) else {
+        return 71;
+    };
+    if !wait_pager_asked(pch) {
         return 72;
     }
-    task.cancel();
+    let _ = io::write_all(stdout, b"ready\n");
+    if !matches!(io::read(stdin, &mut c), Ok(1)) {
+        return 73;
+    }
+    if c[0] == b'x' {
+        core::mem::forget(reader);
+        return 0;
+    }
+    drop(reader);
     let _ = io::write_all(stdout, b"cancelled\n");
-    // (the parent reads the job's thread count now; the end of this input ends the program)
+    // (the parent reads the job's figures now; the end of this input ends the program)
     let _ = io::read(stdin, &mut c);
     0
 }
@@ -400,15 +548,11 @@ pub fn app_main() -> i32 {
             91
         };
     }
-    // (T377) `hello offload <strings|image>`: see `offload_cancel`
-    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"offload") {
-        return offload_cancel(
-            stdin,
-            stdout,
-            env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"image"),
-        );
+    // (AVR5) `hello aread`: see `aread_request`
+    if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"aread") {
+        return aread_request(stdin, stdout);
     }
-    // (T377) `hello shellpager [peer|gone]`: see `shell_pager`
+    // (T377, AVR5) `hello shellpager [peer|hold|many|gone]`: see `shell_pager`
     if env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"shellpager") {
         let Some(spawn) = env.handle(Role::ServiceSpawn) else {
             return 80;
@@ -416,6 +560,10 @@ pub fn app_main() -> i32 {
         let mode = env.startup.args.get(2).map(|a| a.as_slice());
         return if mode == Some(b"peer") {
             shell_pager_peer(spawn, stdin, stdout)
+        } else if mode == Some(b"hold") {
+            shell_pager_hold(spawn, stdin, stdout)
+        } else if mode == Some(b"many") {
+            shell_pager_many(spawn, stdin, stdout)
         } else if mode == Some(b"gone") {
             shell_pager_gone(spawn, stdout)
         } else {

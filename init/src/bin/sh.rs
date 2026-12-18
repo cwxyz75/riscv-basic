@@ -196,7 +196,7 @@ const KEY_PROC: u64 = 5 << KEY_SHIFT;
 /// An output pump's socket (READABLE, PEER_CLOSED), and an input pump's (WRITABLE, PEER_CLOSED).
 const KEY_PUMP_OUT: u64 = 6 << KEY_SHIFT;
 const KEY_PUMP_IN: u64 = 7 << KEY_SHIFT;
-/// The thread reading a pending request's strings (DONE).
+/// The read request that reads a pending spawn request's strings (READABLE, `ONESHOT`): `advance` the broker's `PendingSpawn` (AVR5).
 const KEY_TASK: u64 = 8 << KEY_SHIFT;
 /// The most packets one look at the port takes (the first may wait; the rest are what is ready now).
 const PACKETS_PER_PUMP: usize = 64;
@@ -326,19 +326,23 @@ struct Broker {
     /// The outcomes of the program's recent spawn and signal requests (OD189, `docs/reference/REQUEST-IDS.md`): a retry of one
     /// whose reply the program did not get is answered from here and acts nothing twice.
     ids: svc::Standalone,
-    /// The program's spawn request whose strings a thread of its own is reading from its VMO (T377): the channel is not read again until it is answered.
+    /// The program's spawn request whose strings a read request (charged to the program's job, no thread) is reading from its VMO (T377, AVR5): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
     /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
     /// start has been answered. Closed with the broker, which is when the program is reaped.
     job: u64,
 }
 
-/// A spawn request waiting for its strings (T377). The VMO is the program's, and its pager (or its own page that went to swap) may take as long as it likes, so the
-/// shell reads it in a thread of its own (`rt::offload`): the shell goes on serving every other program, and the program's channel is not read until this is
-/// answered. What the stall holds (the thread, the buffer, the request) is the program's: one request per program. The program closing its channel (or ending)
-/// cancels the thread, which ends the wait; the streams the request carried are closed with the entry.
+/// A spawn request waiting for its strings (T377, AVR5). The VMO is the program's, and its pager (or its own page that went to swap) may take as long as it likes, so the
+/// shell reads it with **read requests** (`rt::aread::Reader`, a sequence of them of at most one message's size each), **charged to the asking program's job** (the handle
+/// the launcher's answer gave, kept in its [`Broker`]) and bound on the shell's port under `KEY_TASK | pid`: the shell has no thread for it and goes on serving every other
+/// program, and the program's channel is not read until this is answered. What the stall holds (the request's record and buffer, the strings' room) is the program's: one
+/// request per program, which costs it one record and at most 64 KiB of buffer. The program closing its channel, or ending, drops this, which closes the request (the cancel);
+/// the streams the request carried are closed with it.
 struct PendingSpawn {
-    task: Option<rt::offload::Task<Option<Vec<u8>>>>,
+    reader: Option<rt::aread::Reader>,
+    /// The strings' VMO the program sent (ours, only read), closed after the reader.
+    vmo: u64,
     /// The request's message (the strings' length and the rest of the head are in it) and its three streams.
     msg: Vec<u8>,
     streams: Vec<u64>,
@@ -348,6 +352,9 @@ struct PendingSpawn {
 
 impl Drop for PendingSpawn {
     fn drop(&mut self) {
+        // (the request first: the cancel; then the VMO it read)
+        self.reader = None;
+        sys::handle_close(self.vmo);
         close_all(&self.streams);
     }
 }
@@ -356,14 +363,16 @@ impl Drop for PendingSpawn {
 enum Strings {
     /// Still in the program's VMO (the request as it arrived).
     Unread,
-    /// Read by the thread of a pending request.
+    /// Read by the read requests of a pending request.
     Read(Vec<u8>),
     /// The read of a pending request failed (not a VMO, too short, no READ right).
     Failed,
 }
 
 impl Broker {
-    fn close(self) {
+    fn close(mut self) {
+        // (a pending request is dropped first: its read request is charged to the job, which is closed after)
+        self.pending = None;
         close_all(&[self.ch, self.sig]);
         if self.job != 0 {
             sys::handle_close(self.job);
@@ -470,20 +479,6 @@ fn close_all(hs: &[u64]) {
     for &h in hs {
         sys::handle_close(h);
     }
-}
-
-/// The strings of a spawn request that did not fit inline (LLIM3): `len` bytes from the start of the VMO `h` (a handle the requester made and sent; the caller
-/// closes it). `None` if it is not a VMO, is shorter than `len`, or cannot be held. `len` is at most `proto::startup::BLOCK_MAX` (the request's decoder
-/// refuses more). **It waits** for as long as the pager of a pager's VMO takes (the program controls its pager; a page that went to swap is waited for too,
-/// T377: a VMO is legal tender whatever backs it): it runs only in the thread [`PendingSpawn`] starts for the request, never in the shell's own.
-fn read_strings_vmo(h: u64, len: usize, tok: &rt::offload::Token) -> Option<Vec<u8>> {
-    if len > proto::startup::BLOCK_MAX {
-        return None;
-    }
-    let mut block: Vec<u8> = Vec::new();
-    block.try_reserve_exact(len).ok()?;
-    block.resize(len, 0);
-    (tok.read_all(h, 0, &mut block) == 0).then_some(block)
 }
 
 /// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
@@ -1034,8 +1029,9 @@ impl Os {
         let mut served = 0;
         let mut keep = true;
         if has_pending {
-            // (T377: the program's request waits for its strings: its channel is read no more until it is answered, so its requests keep their order)
-            keep = self.finish_pending(pid);
+            // (T377: the program's request waits for its strings: its channel is read no more until it is answered, so its requests keep their order; here it is
+            // only looked at for the program leaving)
+            keep = self.broker_open(pid);
             served = 4;
         }
         while keep && served < 4 {
@@ -1093,7 +1089,8 @@ impl Os {
     fn dispatch(&mut self, key: u64, observed: u32) {
         let id = key as u32;
         match key & (0xf << KEY_SHIFT) {
-            KEY_BROKER | KEY_TASK => self.serve_broker(id),
+            KEY_BROKER => self.serve_broker(id),
+            KEY_TASK => self.advance_pending(id),
             KEY_SIG => self.read_notes(id),
             KEY_DESC if observed & signals::TERMINATED != 0 => self.forget_desc(id),
             // (the root of a chain has ended, whether or not the shell has waited for it yet: what it started does not outlive it)
@@ -1186,32 +1183,56 @@ impl Os {
         keep
     }
 
-    /// The program's pending request (T377): has its program gone, or its strings been read? If the channel closed the answer is `false` (the entry, and with it the
-    /// thread, goes); if the thread has ended the request is served now; else it waits (the thread's end is bound by `bind_served`).
-    fn finish_pending(&mut self, pid: u32) -> bool {
-        let Some(ch) = self.chains.broker(pid).map(|b| b.ch) else {
-            return false;
-        };
-        if sys::object_wait(ch, signals::PEER_CLOSED, 0).status == 0 {
-            // (the program is gone: its thread is interrupted, with the entry's drop)
-            return false;
-        }
-        let ready = match self
-            .chains
+    /// The program's channel is open (no PEER_CLOSED): `false` if the program is gone, which ends its broker and with it the pending request (the `PendingSpawn`'s drop
+    /// closes the read request, AVR5).
+    fn broker_open(&self, pid: u32) -> bool {
+        self.chains
             .broker(pid)
-            .and_then(|b| b.pending.as_ref())
-            .and_then(|p| p.task.as_ref())
-        {
-            Some(t) => t.is_done(),
-            None => true,
+            .is_some_and(|b| sys::object_wait(b.ch, signals::PEER_CLOSED, 0).status != 0)
+    }
+
+    /// The read request of a program's pending spawn request completed (`KEY_TASK | pid`): take its result and go on, found by the key, never by a pass over the
+    /// brokers. Another read is bound under the same key (or the binding armed again), or the strings are read and the request is served.
+    fn advance_pending(&mut self, pid: u32) {
+        let port = self.port;
+        let key = KEY_TASK | u64::from(pid);
+        let done = {
+            let Some(p) = self.chains.broker_mut(pid).and_then(|b| b.pending.as_mut()) else {
+                return;
+            };
+            let Some(reader) = p.reader.as_mut() else {
+                return;
+            };
+            let a = reader.advance();
+            match a.poll {
+                core::task::Poll::Pending => {
+                    let bound = if a.rebind {
+                        rt::aread::bind(port, reader, key)
+                    } else {
+                        rt::aread::rearm(port, key)
+                    };
+                    // (no room to bind the next request: the read ends as a failed one, and the program is told)
+                    if bound {
+                        return;
+                    }
+                    Err(Status::NoMemory.code())
+                }
+                core::task::Poll::Ready(Ok(())) => Ok(reader.take()),
+                core::task::Poll::Ready(Err(c)) => Err(c),
+            }
         };
-        if !ready {
-            return true;
-        }
+        self.finish_pending(pid, done);
+    }
+
+    /// The program's pending request's read is over (its strings, or why not): the request is served now (T377).
+    fn finish_pending(&mut self, pid: u32, strings: Result<Vec<u8>, i32>) {
+        let Some(ch) = self.chains.broker(pid).map(|b| b.ch) else {
+            return;
+        };
         let Some(mut p) = self.chains.broker_mut(pid).and_then(|b| b.pending.take()) else {
-            return true;
+            return;
         };
-        // (the request is answered: its channel is read again, and the thread's end is no longer watched)
+        // (the request is answered: its channel is read again, and the read request's end is no longer watched)
         self.unwatch(KEY_TASK | u64::from(pid));
         self.unwatch(KEY_BROKER | u64::from(pid));
         let ch_watched = self.watch(
@@ -1219,9 +1240,9 @@ impl Os {
             signals::READABLE | signals::PEER_CLOSED,
             KEY_BROKER | u64::from(pid),
         );
-        let strings = match p.task.take().and_then(|mut t| t.take()) {
-            Some(Some(b)) => Strings::Read(b),
-            _ => Strings::Failed,
+        let strings = match strings {
+            Ok(b) => Strings::Read(b),
+            Err(_) => Strings::Failed,
         };
         let (msg, streams, id) = (
             core::mem::take(&mut p.msg),
@@ -1237,7 +1258,9 @@ impl Os {
             }
         }
         // (no room to watch the channel again: the program loses it, as for any resource the shell lacks)
-        keep && ch_watched
+        if !(keep && ch_watched) {
+            self.drop_broker(pid);
+        }
     }
 
     fn serve_spawn(
@@ -1284,65 +1307,72 @@ impl Os {
                             reply(proto::file::status::BAD_REQUEST, 0, None);
                             return false;
                         }
-                        // (T377: the VMO is the program's, whatever backs it: read in a thread of its own, the request pending until it has ended)
+                        // (T377, AVR5: the VMO is the program's, whatever backs it: read with read requests, charged to the asking program's job and bound on the shell's
+                        // port, the request pending until the read has ended; the shell makes no thread and names no job of its own)
                         let vmo = hs[proto::spawn::HANDLES];
                         let streams = hs[..proto::spawn::HANDLES].to_vec();
                         let len = head.strings_len;
-                        let task = rt::offload::Task::start(move |tok| {
-                            let r = read_strings_vmo(vmo, len, tok);
+                        let key = u64::from(asker);
+                        let payer = self.chains.broker(asker).map_or(0, |b| b.job);
+                        let refuse = |st: i32, keep: bool| {
                             sys::handle_close(vmo);
-                            r
-                        });
-                        return match task {
-                            Ok(task) => {
-                                // (the thread's end is watched, and the channel only for the program leaving: no room to watch either refuses the
-                                // request as a thread not to be had, and the entry's drop ends the thread)
-                                let ev = task.event();
-                                let pending = PendingSpawn {
-                                    task: Some(task),
-                                    msg: msg.to_vec(),
-                                    streams,
-                                    id,
-                                };
-                                let key = u64::from(asker);
-                                self.unwatch(KEY_BROKER | key);
-                                let armed = self.watch(ev, rt::offload::DONE, KEY_TASK | key)
-                                    & self.watch(ch, signals::PEER_CLOSED, KEY_BROKER | key);
-                                if armed {
-                                    if let Some(b) = self.chains.broker_mut(asker) {
-                                        b.pending = Some(pending);
-                                    }
-                                    true
-                                } else {
-                                    self.unwatch(KEY_TASK | key);
-                                    self.unwatch(KEY_BROKER | key);
-                                    drop(pending);
-                                    // (a channel that cannot be watched again is a program the shell cannot hear: it loses its spawn channel)
-                                    let again = self.watch(
-                                        ch,
-                                        signals::READABLE | signals::PEER_CLOSED,
-                                        KEY_BROKER | key,
-                                    );
-                                    reply(proto::file::status::QUOTA, 0, None);
-                                    again
-                                }
-                            }
-                            Err(st) => {
-                                // (no thread to be had: the request is refused as any the shell has no room for, never made to wait)
-                                sys::handle_close(vmo);
-                                close_all(&streams);
-                                reply(
-                                    if st == Status::Quota.code() {
-                                        proto::file::status::QUOTA
-                                    } else {
-                                        proto::file::status::UNAVAILABLE
-                                    },
-                                    0,
-                                    None,
-                                );
-                                true
-                            }
+                            close_all(&streams);
+                            reply(st, 0, None);
+                            keep
                         };
+                        // (a program whose start gave no job, or strings over the limit: refused as a request the shell cannot take)
+                        if payer == 0 || len > proto::startup::BLOCK_MAX {
+                            return refuse(proto::file::status::BAD_REQUEST, false);
+                        }
+                        let sink = match rt::aread::Sink::to_vec(len as u64) {
+                            Ok(sink) => sink,
+                            Err(_) => return refuse(Status::NoMemory.code(), true),
+                        };
+                        let reader = match rt::aread::Reader::start(vmo, 0, len as u64, payer, sink)
+                        {
+                            Ok(r) => r,
+                            // (the program's job cannot hold the request, or the machine has no room: refused as any the shell has no room for, never made to wait)
+                            Err(c) if c == Status::Quota.code() => {
+                                return refuse(proto::file::status::QUOTA, true)
+                            }
+                            Err(c) if c == Status::NoMemory.code() => {
+                                return refuse(Status::NoMemory.code(), true)
+                            }
+                            // (not a VMO, no READ right, shorter than the strings: a bad request)
+                            Err(_) => return refuse(proto::file::status::BAD_REQUEST, false),
+                        };
+                        // (the read request's end is bound under the broker's key, and the channel only for the program leaving: no room for either refuses the request,
+                        // and the entry's drop closes the read request)
+                        let pending = PendingSpawn {
+                            reader: Some(reader),
+                            vmo,
+                            msg: msg.to_vec(),
+                            streams,
+                            id,
+                        };
+                        self.unwatch(KEY_BROKER | key);
+                        let bound = pending
+                            .reader
+                            .as_ref()
+                            .is_some_and(|r| rt::aread::bind(self.port, r, KEY_TASK | key));
+                        let armed = bound && self.watch(ch, signals::PEER_CLOSED, KEY_BROKER | key);
+                        if armed {
+                            if let Some(b) = self.chains.broker_mut(asker) {
+                                b.pending = Some(pending);
+                            }
+                            return true;
+                        }
+                        self.unwatch(KEY_TASK | key);
+                        self.unwatch(KEY_BROKER | key);
+                        drop(pending);
+                        // (a channel that cannot be watched again is a program the shell cannot hear: it loses its spawn channel)
+                        let again = self.watch(
+                            ch,
+                            signals::READABLE | signals::PEER_CLOSED,
+                            KEY_BROKER | key,
+                        );
+                        reply(proto::file::status::QUOTA, 0, None);
+                        return again;
                     }
                 }
                 hs = &hs[..proto::spawn::HANDLES];

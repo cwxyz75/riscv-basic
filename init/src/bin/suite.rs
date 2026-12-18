@@ -53105,11 +53105,12 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     Ok(())
 }
 
-/// T377: a request thread that waits for a pager nobody serves is cancelled, and **its thread is gone and its memory returned**: `hello offload` (a program in a job
-/// of its own) starts an `rt::offload::Task` that reads a pager's VMO (`strings`: as the shell reads a request's strings) or spawns from it (`image`: as the
-/// launcher spawns from a client's image), says `ready` when its pager has been asked, and cancels the task when told. The job holds two threads while the task waits
-/// and one after the cancel, and the pages its stack was charged are back.
-fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
+/// AVR5 (OD416): a read request that waits for a pager nobody serves is cancelled by its close or by its program's end, and **no thread ever existed**, so the paying job's
+/// ledger is what it was and its thread count one before, while the request waits and after. `hello aread` (a program in a job of its own) makes a `rt::aread::Reader`
+/// on a VMO of its own pager (as a server reads a client's strings), says `start`, `ready` once the pager has been asked and `cancelled` when told `c` (the reader dropped);
+/// told `x` it ends with the request pending (the kernel cancels it with the process). The job's objects, kernel bytes and queued bytes (the request's record and buffer)
+/// are above their start while it waits and exactly what they were after the cancel; its threads are one throughout; and after the `x` the job holds nothing.
+fn a_cancelled_read_request_returns_its_memory() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
     let image = rt::spawn::ImageRef {
@@ -53118,9 +53119,9 @@ fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
         len,
     };
     let root = root_job()?;
-    for mode in [&b"strings"[..], b"image"] {
+    for tell in [&b"c"[..], b"x"] {
         let lj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"offload", mode])?;
+        let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"aread"])?;
         let p = image
             .spawn_in(&bytes, &[in_r, out_w], lj)
             .map_err(|_| msg_at(line!()))?;
@@ -53132,38 +53133,56 @@ fn a_cancelled_request_thread_is_gone_and_its_memory_returned() -> Outcome {
             ensure!(b[..r.a1].starts_with(want), "it says {:?}", want);
             Ok(())
         };
-        say(b"ready")?;
+        say(b"start")?;
+        let before = ledger_of(lj)?;
+        ensure_eq!(before[0], 1, "one thread, the program's own");
         ensure_eq!(
-            job_use(lj, R::Threads)?.0,
-            2,
-            "the thread that waits for the pager"
-        );
-        let busy = job_use(lj, R::Pages)?.0;
-        ensure_eq!(
-            sys::socket_write(in_w, b"c".as_ptr(), 1).status,
+            sys::socket_write(in_w, b"b".as_ptr(), 1).status,
             0,
-            "told to cancel"
+            "told to make the request"
         );
-        say(b"cancelled")?;
-        // (the thread ends on its own time after the interrupt: wait for the count, bounded)
-        let until = sys::clock_get() + 10_000;
-        while job_use(lj, R::Threads)?.0 > 1 && sys::clock_get() < until {
-            rt::io::nap(2);
-        }
+        say(b"ready")?;
+        let during = ledger_of(lj)?;
         ensure_eq!(
-            job_use(lj, R::Threads)?.0,
+            during[0],
             1,
-            "the thread is gone after the cancel"
+            "no thread waits for the pager: one thread while the request is pending"
         );
-        let after = job_use(lj, R::Pages)?.0;
         ensure!(
-            after < busy,
-            "the thread's stack was returned: {after} pages held, {busy} while it waited"
+            during[2] > before[2] && during[3] >= before[3] + 65536,
+            "the request's record and its 64 KiB buffer are charged to the job: kernel bytes {} (were {}), queued bytes {} (were {})",
+            during[2],
+            before[2],
+            during[3],
+            before[3]
         );
-        sys::handle_close(in_w);
+        ensure_eq!(
+            sys::socket_write(in_w, tell.as_ptr(), 1).status,
+            0,
+            "told what to do"
+        );
+        if tell == b"c" {
+            say(b"cancelled")?;
+            ensure_eq!(
+                ledger_of(lj)?,
+                before,
+                "a closed request returns every byte, and there was never a second thread"
+            );
+            sys::handle_close(in_w);
+        } else {
+            // (the program ends with its request pending: the kernel closes it with the process)
+            sys::handle_close(in_w);
+        }
         wait_ended(p, 5000)?;
         sys::handle_close(p);
         sys::handle_close(out_r);
+        job_quiet(lj)?;
+        ensure_eq!(
+            ledger_of(lj)?,
+            [0, 0, 0, 0],
+            "after the program ends (told {:?}) the job holds nothing: threads, objects, kernel bytes, queued bytes",
+            core::str::from_utf8(tell).unwrap_or("?")
+        );
         job_settled(lj, R::Pages, 0)?;
         sys::handle_close(lj);
     }
@@ -61436,8 +61455,8 @@ pub fn app_main() -> i32 {
             a_stalled_strings_pager_ends_with_its_client,
         ),
         (
-            "a_cancelled_request_thread_is_gone_and_its_memory_returned",
-            a_cancelled_request_thread_is_gone_and_its_memory_returned,
+            "a_cancelled_read_request_returns_its_memory",
+            a_cancelled_read_request_returns_its_memory,
         ),
         (
             "a_c_program_polls_1000_pipes_at_a_constant_cost",
