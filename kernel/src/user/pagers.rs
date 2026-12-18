@@ -191,8 +191,15 @@ pub(crate) fn read_request_first_step(addr: usize) {
         return;
     };
     let mut mem = crate::vmofam::Session::local();
+    // (steps never nest: the enders the first step meets queue their requests, which run after it)
+    env.stepping = true;
     ksys::aread::first_step(&mut env, &mut mem, addr, true);
     mem.end();
+    drop(mem);
+    while let Some(next) = env.pop() {
+        env.run_step(next);
+    }
+    env.stepping = false;
     // (KLIM7: a flush may have carried out a swap pager's death, which retires the area's place for the collector's reap)
     if super::collector::unlinks_pending() {
         super::collector::kick();

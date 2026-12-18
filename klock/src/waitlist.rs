@@ -282,9 +282,9 @@ pub fn req_at<'a>(addr: usize) -> &'a kcore::aread::ReadReq {
     unsafe { &*core::ptr::with_exposed_provenance::<kcore::aread::ReadReq>(addr) }
 }
 
-/// Free the read request at `addr` (the one free: AR1). Its box was made by [`req_into_raw`].
+/// Free the read request at `addr` (the one free: AR1). Its cell was leaked by `kcore::aread::leak`.
 pub fn free_req(addr: usize) {
-    // SAFETY: the address came from `req_into_raw` (a leaked one-element box of a `ReadReq`) and the word named the caller the one who frees it (AR1), so no other
+    // SAFETY: the address came from `kcore::aread::leak` (a leaked box of a `ReadReq`, the same layout as the one-element array) and the word named the caller the one who frees it (AR1), so no other
     // reference to it is live and it is freed once.
     drop(unsafe {
         alloc::boxed::Box::from_raw(core::ptr::with_exposed_provenance_mut::<
