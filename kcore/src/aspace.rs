@@ -1906,6 +1906,8 @@ pub struct Vmos {
     /// Pager VMOs that went (the last reference dropped, by whatever path: an unmap, a process's end, a cascade from a child's close, the destruction of the VMO's object), each as
     /// (its uid, its pager's object): the waits for its pages end BAD_HANDLE (`take_gone`; AVR2, the second amendment's item 8). Consumed with the notices, after the family's section.
     /// Its room is made when a pager VMO is made (`reserve_pager_note`: a free never allocates and a note is never lost).
+    /// (AVR2) The room for the notes of pager VMOs that went (16 bytes a pager VMO, one note each at most): made when a pager VMO is made. Kernel bookkeeping of the store, like its slot
+    /// table, which the VMO's own charge stands for; nothing a user chooses the size of beyond the count of pager VMOs, which the job's limits bound.
     gone: alloc::vec::Vec<(u64, crate::object::ObjId)>,
     /// The pager VMOs this store holds now (what `reserve_pager_note` sizes `gone` for).
     pager_vmos: u32,

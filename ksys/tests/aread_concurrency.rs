@@ -16,7 +16,7 @@
 //!
 //! Checked at the end of every schedule: every request is freed exactly once (the stats' count of frees, and a ledger credited once: the job's usage is where it began), none is left
 //! linked in the pager's index, a request nobody closed is complete (never pending for ever: a lost wake is a request left registered) with an outcome one of the events gave, and
-//! after the owner's close the ledger is back. Negative controls (each must FAIL this test, `make os-models-shuttle-controls`): `fault-aread-no-relook` (the registration's look at the
+//! after the owner's close the ledger is back. Negative controls (each must FAIL this test, `make os-models-futex-model`): `fault-aread-no-relook` (the registration's look at the
 //! page under the family's lock is skipped: a lost wake), and the word's three (`fault-aread-complete-closed`, `fault-aread-register-closed`, `fault-aread-free-stepping`).
 #![cfg(shuttle)]
 use abi::status::Status;
@@ -46,6 +46,7 @@ struct World {
     pager: u64,
     pobj: ObjId,
     vmo_h: u64,
+    vmo: u64,
     src_h: u64,
     reqs: Vec<(u64, usize)>,
     tlb: Mutex<Tlb>,
@@ -132,7 +133,13 @@ impl MemAccess<FakeMem> for SharedMem<'_> {
     }
     fn transit(&mut self, _delta: i64) {}
     fn notices(&mut self) -> Option<Sec<'_, FakeMem>> {
-        None
+        // (the store's consumer pop: the one family, when it owes a note or a notice)
+        let due = self.store.lock().unwrap().vmos.has_notices();
+        if due {
+            Some(self.open())
+        } else {
+            None
+        }
     }
     fn reclaimable(&mut self) -> Option<Sec<'_, FakeMem>> {
         None
@@ -143,11 +150,10 @@ impl MemAccess<FakeMem> for SharedMem<'_> {
 }
 
 /// A world of `n` requests of the pager VMO's page 0 (4 pages, one page each read), made and not yet stepped: the store, the user state, and the handles.
-fn world(n: usize) -> (World, kcore::job::Usage, std::sync::MutexGuard<'static, ()>) {
+fn world(n: usize) -> (World, kcore::job::Usage) {
     let mut w = common::aread_rig::world();
     let (vmo, vh) = w.pager_vmo(4);
     let src_h = w.anon(1, 0x77).1;
-    let _ = vmo;
     let rj = w.rj.1;
     // (the root job's usage before any request: what the closes bring it back to, but for the objects, whose handles stay open)
     let u0 = w.jobs.usage(JobId::ROOT).unwrap();
@@ -164,6 +170,8 @@ fn world(n: usize) -> (World, kcore::job::Usage, std::sync::MutexGuard<'static, 
         _serial,
         ..
     } = w;
+    // (the rig's serial lock is let go at once: shuttle abandons a failed execution without unwinding, which would leave it held; the tests take `SERIAL` below, outside the execution)
+    drop(_serial);
     (
         World {
             store: Mutex::new(Store { mm, vmos }),
@@ -172,12 +180,12 @@ fn world(n: usize) -> (World, kcore::job::Usage, std::sync::MutexGuard<'static, 
             pager,
             pobj,
             vmo_h: vh,
+            vmo,
             src_h,
             reqs,
             tlb: Mutex::new(Tlb),
         },
         u0,
-        _serial,
     )
 }
 
@@ -221,7 +229,15 @@ impl World {
                 [self.pager, self.vmo_h, 0, PAGE, self.src_h, 0],
             )
         };
-        assert!(r.is_ok(), "the supply of the page: {r:?}");
+        // (the pager's death or the VMO's release may have come first: the handle or the VMO is gone, and the supply is refused)
+        assert!(
+            r.is_ok()
+                || matches!(
+                    r,
+                    Err(Status::BadHandle | Status::PeerClosed | Status::InvalidArgs)
+                ),
+            "the supply of the page: {r:?}"
+        );
         if let Some(e) = ending {
             end_waits(&mut env, &e);
         }
@@ -275,6 +291,20 @@ impl World {
         }
         self.steps(&mut env, &mut mem);
     }
+    /// The pager VMO's last reference goes (`Vmos::release`: it leaves a note), and the memory worker's notice work takes the note and ends the waits for the VMO's pages BAD_HANDLE.
+    fn release(&self) {
+        {
+            let mut st = self.store.lock().unwrap();
+            let st = &mut *st;
+            let mut jobs = self.jobs.clone();
+            st.vmos.release(&mut st.mm, &mut jobs, self.vmo).unwrap();
+        }
+        let mut env = self.env();
+        let mut mem = SharedMem::new(&self.store, &self.jobs);
+        while ksys::pager::pager_send_notice(&mut env, &mut mem) {}
+        mem.end();
+        self.steps(&mut env, &mut mem);
+    }
     /// The destruction of request `i`'s object (its handle was closed): AR1's close.
     fn close(&self, i: usize) {
         let mut env = self.env();
@@ -282,7 +312,11 @@ impl World {
     }
 }
 
+/// The tests of this file share the rig's global counters: one runs at a time, the lock held outside shuttle's executions.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn explore(f: impl Fn() + Send + Sync + 'static) {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     klock::aslock::shuttle_threads(|| usize::from(shuttle::thread::current().id()));
     let n = 1500;
     let f = Arc::new(f);
@@ -326,7 +360,16 @@ fn check(w: &Arc<World>, closed: &[bool], outcomes: &[Outcome], jobs0: kcore::jo
         env.list(&mut p.waiters, &mut |l| c = kcore::pager::count(l));
         c
     });
-    assert_eq!(left.unwrap_or(0), 0, "a node is left in the index");
+    let states: Vec<_> = w
+        .reqs
+        .iter()
+        .map(|r| klock::waitlist::req_at(r.1).word().state())
+        .collect();
+    assert_eq!(
+        left.unwrap_or(0),
+        0,
+        "a node is left in the index: states {states:?}"
+    );
     let base = ksys_stats_freed();
     // (the ledger, after the threads: the requests' buffers are the queued data the open ones hold, to the byte; the kernel bytes are not compared with the start, which a supply and a
     // pager's death move, but by what the owners' closes bring back)
@@ -378,7 +421,7 @@ fn ksys_stats_freed() -> u64 {
 }
 
 fn once(n: usize, body: impl Fn(&Arc<World>, kcore::job::Usage)) {
-    let (w, u0, _serial) = world(n);
+    let (w, u0) = world(n);
     let w = Arc::new(w);
     body(&w, u0);
 }
@@ -492,6 +535,24 @@ fn closers_alone() {
         once(2, |w, u0| {
             run(w, &[0, 1], vec![], &[0, 1]);
             check(w, &[true, true], &[], u0);
+        });
+    });
+}
+
+/// The pager VMO's last reference goes (the gone note, taken by the notice work) against the first steps and a supplier: each request ends `OK` (supplied first) or `BAD_HANDLE`
+/// (the VMO went first), never pending: the registration looks at the page under the pager's `OBJ`, and the end of the range takes the same `OBJ`.
+#[test]
+#[cfg_attr(miri, ignore = "shuttle's coroutine stacks do not run under Miri")]
+fn a_vmo_release_against_steppers_and_a_supplier() {
+    explore(|| {
+        once(2, |w, u0| {
+            run(
+                w,
+                &[0, 1],
+                vec![Box::new(|w| w.supply()), Box::new(|w| w.release())],
+                &[],
+            );
+            check(w, &[false, false], &[ok(), code(Status::BadHandle)], u0);
         });
     });
 }

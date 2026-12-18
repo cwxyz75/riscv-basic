@@ -336,7 +336,14 @@ fn register<M: PhysMem, E: Env + ?Sized>(
     finder: Finder,
 ) -> Registered {
     let Some(obj) = crate::pager::need_object(mem, &need) else {
-        return Registered::Ends(Status::PeerClosed);
+        // (no pager object to wait on: the pager died (PEER_CLOSED), or the VMO itself went, which the read says as it does for any destroyed VMO: BAD_HANDLE, AVR2 item 8)
+        let tag = mem.fam(need.vmo).vmos.pager_of(need.vmo.id);
+        mem.end();
+        return if tag.is_some() || need.vmo == kcore::swap::ROOM_VMO {
+            Registered::Ends(Status::PeerClosed)
+        } else {
+            Registered::Again
+        };
     };
     // (S8: counted before the look at the page, which is made under the area's lock: a call that frees the slot after the look finds the count)
     let swap_page = kcore::swap::on()
