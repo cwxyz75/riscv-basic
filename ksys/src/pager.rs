@@ -1055,21 +1055,27 @@ fn flush_inner<M: PhysMem, E: Env + ?Sized>(
             }
             Step::Starved { vmo, page, writes } => {
                 match starved_entry(env, mem, obj, (finder, &mut starve), (vmo, page, writes)) {
-                    Step::Stop => return,
-                    Step::Ended => {
+                    Entry::Stop => return,
+                    // (the page's waiters were ended NO_MEMORY, which costs no step: the next page has its own one more try)
+                    Entry::Ended => {
                         starve.entry.began();
                         steps = steps.saturating_sub(1)
                     }
-                    _ => {}
+                    Entry::Go => {}
                 }
-            }
-            Step::Ended => {
-                // (the next page has its own one more try)
-                starve.entry.began();
-                steps = steps.saturating_sub(1);
             }
         }
     }
+}
+
+/// What a starved entry decided for the flush (`starved_entry`).
+enum Entry {
+    /// The flush stops: an answer (S4) or the memory worker's unit (S5, a flush that is nobody's) goes on from here.
+    Stop,
+    /// Go round again (a frame to try for, or the decision no longer held).
+    Go,
+    /// The page's waiters were ended NO_MEMORY (S5).
+    Ended,
 }
 
 /// What a flush remembers of the starved state across its steps (`kcore::starved::Entry`), and how many pages it ended NO_MEMORY (a preemption point
@@ -1099,7 +1105,7 @@ fn starved_entry<M: PhysMem, E: Env + ?Sized>(
     obj: ObjId,
     (finder, st): (Finder, &mut Starve),
     (vmo, page, writes): (kcore::aspace::VmoRef, u64, u64),
-) -> Step {
+) -> Entry {
     use kcore::starved::Next;
     let who = match finder {
         Finder::Waiter { .. } => kcore::starved::Who::Waiter,
@@ -1109,12 +1115,12 @@ fn starved_entry<M: PhysMem, E: Env + ?Sized>(
     let mut next = st.entry.decide(who, writes, (vmo.uid, page));
     loop {
         match next {
-            Next::Stop => return Step::Stop,
-            Next::Retry => return Step::Go,
+            Next::Stop => return Entry::Stop,
+            Next::Retry => return Entry::Go,
             Next::QueueUnit => {
                 // (nobody to write pages out but the unit: the answer that frees a frame is its pass's to cause)
                 env.starved_unit(kcore::swap::starved_best().unwrap_or(0));
-                return Step::Stop;
+                return Entry::Stop;
             }
             Next::Pass => {
                 let in_call = matches!(finder, Finder::Waiter { in_call: true, .. });
@@ -1130,7 +1136,7 @@ fn starved_entry<M: PhysMem, E: Env + ?Sized>(
     // the flush goes round to decide again. Nobody is told NO_MEMORY for a page that has an event)
     env.race_point();
     if !end_starved(env, mem, obj, (vmo, page)) {
-        return Step::Go;
+        return Entry::Go;
     }
     kcore::starved::S5_ENDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // (X7: a preemption point between batches of ended pages, no lock held)
@@ -1138,11 +1144,10 @@ fn starved_entry<M: PhysMem, E: Env + ?Sized>(
     if st.ended % BATCH == 0 {
         env.between();
     }
-    Step::Ended
+    Entry::Ended
 }
 
-/// S5's end (F5): the waiters of `page` are ended NO_MEMORY **in the hold that looks again** at what the decision rested on (`false`: it no longer holds, nobody was
-/// ended): the area is alive, no read of the page is begun, the page is still out on swap at its slot (the family `VMO` under the pager's `OBJ`), and no write is in
+/// S5's end (F5): the waiters of `page` are ended NO_MEMORY **in the hold that looks again** at what the decision rested on (`false`: it no longer holds: nobody was ended in the hold that found it stale, the batches before it were): the area is alive, no read of the page is begun, the page is still out on swap at its slot (the family `VMO` under the pager's `OBJ`), and no write is in
 /// flight. A frame of its own (KT13).
 #[inline(never)]
 fn end_starved<M: PhysMem, E: Env + ?Sized>(
@@ -1152,7 +1157,6 @@ fn end_starved<M: PhysMem, E: Env + ?Sized>(
     (vmo, page): (kcore::aspace::VmoRef, u64),
 ) -> bool {
     let result = kcore::pager::encode(Err(Status::NoMemory));
-    let mut first = true;
     loop {
         let mut out = [0 as Tid; BATCH];
         let mut n = 0usize;
@@ -1160,7 +1164,8 @@ fn end_starved<M: PhysMem, E: Env + ?Sized>(
         {
             let env_r: &E = env;
             let _ = ipc::with_pager(env_r.reg(), obj, |p| {
-                if first && !cfg!(feature = "fault-s5-no-recheck") {
+                // (every hold looks again, not the first only: a batch is a hold, and the area may change between two)
+                if !cfg!(feature = "fault-s5-no-recheck") {
                     let need = PagerNeed {
                         pager: p.id,
                         vmo,
@@ -1192,13 +1197,14 @@ fn end_starved<M: PhysMem, E: Env + ?Sized>(
         if stale {
             return false;
         }
-        first = false;
         if let Some(t) = out.get(..n).filter(|t| !t.is_empty()) {
             env.wake(t);
         }
         if n < BATCH {
             return true;
         }
+        // (a point between two batches where another flusher could run: the host's tests put one there)
+        env.race_point();
     }
 }
 
@@ -1216,8 +1222,6 @@ enum Step {
         page: u64,
         writes: u64,
     },
-    /// The waiters of a page were ended NO_MEMORY (the starved state with nothing in flight): go round, no step counted.
-    Ended,
 }
 
 /// The flush mark on the user end of pager `obj`'s request channel, **under the pager's `OBJ`** and only while the pager has a request unsent: the read that
@@ -1503,7 +1507,12 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
     let mut wprio = 0u8;
     env.list(&mut p.waiters, &mut |w| {
         claimed = kcore::pager::claim(w);
-        wprio = kcore::pager::sending_prio(w);
+        // (the claimed waiter's, and the best of every waiter linked: the waiters linked before the area was marked are not seen by `starved_raise`)
+        wprio = if cfg!(feature = "fault-starved-no-best") {
+            kcore::pager::sending_prio(w)
+        } else {
+            kcore::pager::sending_prio(w).max(kcore::pager::best_prio(w))
+        };
     });
     // (F3: the mark carries the priority of the waiter whose read found no frame, whoever finds it)
     let prio = if cfg!(feature = "fault-wait-prio-zero") {

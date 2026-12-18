@@ -572,31 +572,163 @@ fn the_fresh_try_is_per_page() {
     assert_eq!(e.decide(Who::Worker, 0, (1, 2)), Next::NoMemory);
 }
 
-#[test]
-fn s5_rechecks_under_the_lock() {
+/// The S5 end's look under the pager's `OBJ` has four terms (`alive`, no read begun, no write in flight, the page still out at its slot): each is made false by a race
+/// hook between the entry's decision and the end, and the waiter is not ended NO_MEMORY.
+#[derive(Clone, Copy)]
+enum Race {
+    Dies,
+    ReadBegun,
+    WriteBegun,
+    PageGone,
+}
+
+fn s5_race(which: Race) {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world(1);
     let v = w.vmo(4);
     let idx = w.stage(0, v, 1);
     w.answer(0, idx).unwrap();
     w.exhaust();
-    // between the entry's decision (S5) and the end, the area changes under the reader (here: the pager dies)
+    // between the entry's decision (S5) and the end, the area changes under the reader
     let obj = w.pagers[0].obj;
+    let put = std::sync::Arc::new(std::sync::Mutex::new(None::<usize>));
+    let put2 = put.clone();
     w.env.race = Some(Box::new(move |env: &mut HostEnv| {
-        ipc::with_pager(env.reg(), obj, |p| p.alive = false).unwrap();
+        ipc::with_pager(env.reg(), obj, |p| match which {
+            Race::Dies => p.alive = false,
+            Race::PageGone => p.id = p.id.wrapping_add(1),
+            Race::ReadBegun | Race::WriteBegun => {
+                let kind = if matches!(which, Race::ReadBegun) {
+                    kcore::swap::Kind::Read
+                } else {
+                    kcore::swap::Kind::Write
+                };
+                let io = kcore::swap::Io {
+                    kind,
+                    vmo: v,
+                    page: 1,
+                    slot: 0,
+                    pfn: 0,
+                    sent: kcore::swap::IO_SENT,
+                    seq: 0,
+                };
+                let mut got = put2.lock().unwrap();
+                if got.is_none() {
+                    *got = p.area.as_deref_mut().unwrap().put_for_test(io);
+                }
+            }
+        })
+        .unwrap();
     }));
+    let id = ipc::with_pager(w.env.reg(), obj, |p| p.id).unwrap();
     let node = w.read(0, v, 1, 60);
-    assert_eq!(
+    assert_ne!(
         node.result(),
-        None,
+        Some(Err(Status::NoMemory)),
         "a decision that no longer holds ends nobody NO_MEMORY"
     );
-    ipc::with_pager(w.env.reg(), obj, |p| p.alive = true).unwrap();
+    w.env.race = None;
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        p.alive = true;
+        p.id = id;
+        if let Some(i) = put.lock().unwrap().take() {
+            p.area.as_deref_mut().unwrap().take_for_test(i);
+        }
+    })
+    .unwrap();
     let _ = w.waiters(0);
     // (the waiter is still linked: take it off for the drop)
     ipc::with_pager(w.env.reg(), obj, |p| {
         w.env.list(&mut p.waiters, &mut |l| {
             let _ = klock::waitlist::WaitIndex::remove_own(l, &node);
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn s5_rechecks_under_the_lock() {
+    s5_race(Race::Dies);
+}
+
+#[test]
+fn s5_rechecks_that_no_read_has_begun() {
+    s5_race(Race::ReadBegun);
+}
+
+#[test]
+fn s5_rechecks_that_no_write_is_in_flight() {
+    s5_race(Race::WriteBegun);
+}
+
+#[test]
+fn s5_rechecks_that_the_page_is_still_out_on_swap() {
+    s5_race(Race::PageGone);
+}
+
+/// More waiters of one page than a batch: the look is made in every hold, not the first. A race hook between the batches kills the pager: the batch after it is
+/// not ended.
+#[test]
+fn s5_rechecks_in_every_batch() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage(0, v, 1);
+    w.answer(0, idx).unwrap();
+    w.exhaust();
+    let batch = kcore::pager::BATCH as u64;
+    let nodes: Vec<Box<WaitNode>> = (0..batch + 4)
+        .map(|i| Box::new(WaitNode::new(200 + i, v, 1)))
+        .collect();
+    for n in &nodes[..nodes.len() - 1] {
+        w.link_raw(0, n);
+    }
+    let obj = w.pagers[0].obj;
+    // (the points: one before the end, then one after each full batch: the second is the one that kills)
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen2 = seen.clone();
+    w.env.race = Some(Box::new(move |env: &mut HostEnv| {
+        if seen2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            ipc::with_pager(env.reg(), obj, |p| p.alive = false).unwrap();
+        }
+    }));
+    // (the last waiter's wait begins and flushes as the thread's own: the end is its)
+    let last = nodes.last().unwrap();
+    let need = PagerNeed {
+        pager: w.pagers[0].id,
+        vmo: v,
+        page: 1,
+    };
+    {
+        let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        assert_eq!(
+            pager_wait_begin(&w.env, &mut one, last, need, obj),
+            Begin::Linked
+        );
+        pager_flush_as(
+            &mut w.env,
+            &mut one,
+            obj,
+            Finder::Waiter {
+                prio: 3,
+                in_call: true,
+            },
+        );
+    }
+    let ended = nodes.iter().filter(|n| n.result().is_some()).count();
+    assert_eq!(
+        ended, batch as usize,
+        "the first batch was ended, the second was not: the pager died between them"
+    );
+    w.env.race = None;
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        p.alive = true;
+        w.env.list(&mut p.waiters, &mut |l| {
+            for n in &nodes {
+                if n.result().is_none() {
+                    let _ = klock::waitlist::WaitIndex::remove_own(l, n);
+                }
+            }
         })
     })
     .unwrap();
@@ -633,6 +765,38 @@ fn the_starved_mark_carries_the_waiters_priority() {
         );
     }
     assert_eq!(ks::starved_best(), Some(12));
+    let obj = w.pagers[0].obj;
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        w.env.list(&mut p.waiters, &mut |l| {
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &a);
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &b);
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_starved_mark_carries_the_best_of_the_waiters_linked_before_it() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    for p in [1u64, 2] {
+        let i = w.stage(0, v, p);
+        w.answer(0, i).unwrap();
+    }
+    w.exhaust();
+    // two waiters linked before the area is marked: the flush claims the first (priority 1), and the second (priority 20) is behind it
+    let a = Box::new(WaitNode::with_prio(72, v, 1, 1));
+    let b = Box::new(WaitNode::with_prio(73, v, 2, 20));
+    w.link_raw(0, &a);
+    w.link_raw(0, &b);
+    w.flush(0);
+    assert!(ks::is_starved(w.pagers[0].slot));
+    assert_eq!(
+        ks::starved_best(),
+        Some(20),
+        "the mark carries the best of the area's waiters, not the claimed one's"
+    );
     let obj = w.pagers[0].obj;
     ipc::with_pager(w.env.reg(), obj, |p| {
         w.env.list(&mut p.waiters, &mut |l| {

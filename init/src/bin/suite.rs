@@ -16328,7 +16328,12 @@ fn av_rig_once(
     av_reset();
     let r = body(&mut rig);
     AV_STOP.store(1, Ordering::SeqCst);
-    // (every exit: the VMOs go, and the next test starts when their slots and their commit are back, which is an event of the machine's counters, not a time)
+    // (every exit: the areas' pagers and channels go **first**, so that a pager's death undoes the I/O in flight (a write whose answer nobody will give holds its slot
+    // and its frame); then the VMOs; and the next test starts when their slots are back, an event of the machine's counters, not a time)
+    for a in &rig.areas {
+        sys::handle_close(a.pg);
+        sys::handle_close(a.ch);
+    }
     for v in rig.owned.drain(..) {
         sys::handle_close(v);
     }
@@ -16336,9 +16341,12 @@ fn av_rig_once(
     while sys::debug_stat(296) != 0 && sys::clock_get() < until {
         sys::thread_yield();
     }
-    for a in &rig.areas {
-        sys::handle_close(a.pg);
-        sys::handle_close(a.ch);
+    if sys::debug_stat(296) != 0 {
+        println!(
+            "av_rig: the slots did not come back at the end of the test: {} used ({})",
+            sys::debug_stat(296),
+            av_figs()
+        );
     }
     sys::handle_close(pad);
     r
@@ -16909,7 +16917,7 @@ fn a_starved_entry_marks_before_it_counts() -> Outcome {
         let r0 = av_start_reader_on(0, side, page)?;
         AV_GO[0].store(1, Ordering::SeqCst);
         ensure!(
-            av_until(20_000, &|| sys::debug_stat(406) != 0),
+            av_until(20_000, &|| sys::debug_stat(406) == 1),
             "the second reader's entry is between its two accesses"
         );
         knob.off();
@@ -16941,6 +16949,12 @@ fn a_starved_entry_marks_before_it_counts() -> Outcome {
             av_figs()
         );
         up?;
+        // (406 is 2 when the entry's stop ended by its bound and not by the answer: the interleaving did not happen, and the test must not pass on it)
+        ensure_eq!(
+            sys::debug_stat(406),
+            1,
+            "the entry's stop ended by the answer, not by its bound"
+        );
         stall.off();
         // (the reads: the second area's, and the first reader's own, which the answer's own flush began on the first)
         let i = rig.find_or_poll(rt::abi::swap::READ, 1);

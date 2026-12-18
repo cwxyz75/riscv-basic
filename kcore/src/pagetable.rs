@@ -876,7 +876,7 @@ impl<F: PageTableFormat> PageTable<F> {
         Ok((want, Self::take_chain(mm, want)?))
     }
 
-    /// Take `want` frames, zeroed and linked through their first word (the head returned; `CHAIN_END` ends it), all or nothing: the count `build_tables_by` made is the
+    /// Take `want` frames, linked through their first word (zeroed when used) (the head returned; `CHAIN_END` ends it), all or nothing: the count `build_tables_by` made is the
     /// free count of the moment, and another hart takes frames between the count and the take, so a take that fails is `NoMemory` with nothing built, not a panic.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken < want`, a count of frames
     #[inline(never)]
@@ -892,7 +892,6 @@ impl<F: PageTableFormat> PageTable<F> {
                 }
                 return Err(MapError::NoMemory);
             };
-            mm.mem.zero_frame(f);
             mm.mem.write_u64(f << 12, chain);
             chain = f;
             taken += 1;
@@ -949,8 +948,14 @@ impl<F: PageTableFormat> PageTable<F> {
                 if level == floor {
                     break;
                 }
-                let fresh = *chain;
-                *chain = mm.mem.read_u64(fresh << 12);
+                // (the next frame taken first; the count of tables missing was exact, so the chain is not empty: if it is, one is taken now, and none is a bug)
+                let fresh = if *chain == CHAIN_END {
+                    mm.db.alloc().expect("the tables missing were counted")
+                } else {
+                    let f = *chain;
+                    *chain = mm.mem.read_u64(f << 12);
+                    f
+                };
                 mm.mem.zero_frame(fresh);
                 mm.mem.write_u64(slot, F::table_entry(fresh));
                 built += 1;
@@ -962,7 +967,14 @@ impl<F: PageTableFormat> PageTable<F> {
                 break;
             }
         }
-        debug_assert_eq!(*chain, CHAIN_END, "every frame taken was used");
+        // (frames taken and not used, if the count was high: given back, in a release build as in a debug one)
+        let left = *chain != CHAIN_END;
+        while *chain != CHAIN_END {
+            let f = *chain;
+            *chain = mm.mem.read_u64(f << 12);
+            let _ = mm.db.dec(f);
+        }
+        debug_assert!(!left, "every frame taken was used");
         debug_assert_eq!(built, want, "the tables built are the tables counted");
         built
     }

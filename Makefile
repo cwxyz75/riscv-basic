@@ -215,6 +215,7 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-starved-entry-global was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-starved-entry-global --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-s5-no-recheck was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-s5-no-recheck --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-wait-prio-zero was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-wait-prio-zero --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-starved-no-best was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-starved-no-best --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-settle-skip was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-settle-skip --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-decommit-no-flush was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-decommit-no-flush --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-died-end-first was not caught by pager_calls' cargo test -p ksys --features fault-pager-died-end-first --test pager_calls --target-dir target/neg-host a_death_clears_alive_before_it_ends_the_waiters
@@ -773,7 +774,7 @@ os-ktest-release-content:
 	# AB7: no program makes a system call of its own (only the test programs `crash` and `suite` plant them)
 	python3 scripts/check_ecall.py --self-test
 	python3 scripts/check_ecall.py target/$(KERNEL_TARGET)/release
-	cd kernel && OS_USER_PROFILE=release cargo build --release --features release-suite --target-dir ../target/os-krc
+	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
 	OS_RELEASE_SUITE=1 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
 # AB8: the kernel-only suite on a build whose syscall numbers are shuffled (`ABI_SHUFFLE_SEED`, `abi::syscall::number`): code that writes a number of its own
@@ -1086,7 +1087,7 @@ OS_RELEASE_ELF := target/os-release-run/$(KERNEL_TARGET)/release/kernel
 
 os-release:
 	cd init && cargo build --release
-	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --features release --target-dir ../target/os-release-run
+	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --no-default-features --features release --target-dir ../target/os-release-run
 
 os-release-run: os-release
 	python3 scripts/host_cores.py --exec qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_RELEASE_ELF)

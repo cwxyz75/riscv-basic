@@ -239,7 +239,7 @@ pub trait ListNode {
 }
 
 /// A pager's index of waiters: the words of its head, in the pager object's body under its `OBJ`. Nodes are named by their addresses (0: none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PagerIndex {
     /// The tree's root entry.
     pub root: usize,
@@ -258,6 +258,25 @@ pub struct PagerIndex {
     pub again: bool,
     /// The stall report's diagnostic (T370): the status code of the last request write on the pager's channel (0: written; `i32::MIN`: none yet). Never read by a decision.
     pub last_write: i32,
+    /// The best priority (`Waiters::prio`) among the waiters linked since the index was last empty (AVR6, F3): a swap area first marked starved carries it, whichever
+    /// waiter's request the flusher claimed. It only falls when the index empties (a waiter that left leaves it as it was: a lift that is too high for a while,
+    /// never one that is too low).
+    pub best: u8,
+}
+
+/// (By hand: the derived `Debug` of a struct of eleven fields is a frame over the limit, KT13; the fields that only the reports read are left out.)
+impl core::fmt::Debug for PagerIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PagerIndex")
+            .field("root", &self.root)
+            .field("ufirst", &self.ufirst)
+            .field("ulast", &self.ulast)
+            .field("sending", &self.sending)
+            .field("waiters", &self.waiters)
+            .field("pages", &self.pages)
+            .field("claimed", &self.claimed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PagerIndex {
@@ -279,6 +298,7 @@ impl PagerIndex {
             claimed: false,
             again: false,
             last_write: i32::MIN,
+            best: 0,
         }
     }
 
@@ -640,6 +660,10 @@ pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
     reset(w, id);
     w.mark_linked(id, true);
     w.head_mut().waiters = w.head().waiters.saturating_add(1);
+    let pr = w.prio(id);
+    if pr > w.head().best {
+        w.head_mut().best = pr;
+    }
     let mut cur = w.head().root;
     let (mut parent, mut left) = (0usize, false);
     while cur != 0 {
@@ -675,6 +699,9 @@ pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
 /// next waiter of its page, if one; with none, an unsent request is forgotten (nobody needs the page), and a sending one is the flusher's to finish.
 fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) {
     w.head_mut().waiters = w.head().waiters.saturating_sub(1);
+    if w.head().waiters == 0 {
+        w.head_mut().best = 0;
+    }
     let (p, n) = (w.get(id, Field::RingPrev), w.get(id, Field::RingNext));
     if w.get(id, Field::InTree) == 0 {
         w.set(p, Field::RingNext, n);
@@ -749,6 +776,11 @@ pub fn sending_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
     } else {
         w.prio(id)
     }
+}
+
+/// The best priority among the waiters linked (AVR6, F3; [`PagerIndex::best`]).
+pub fn best_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
+    w.head().best
 }
 
 /// The entry of `key`, if a waiter names it (a descent).

@@ -1017,13 +1017,13 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         #[cfg(any(not(feature = "release"), feature = "release-suite"))]
         402 => Some(kcore::starved::OTHER_FLUSHES.load(Ordering::Relaxed)),
         // (AVR6) 403: the areas' starved marks as a bitmask of their table slots; 404 (`a2` nonzero sets, zero clears; answers the old setting): `in_begin` finds no frame for a
-        // read; 405 (`a2`: the area's slot plus one, 0 clears): the entry/answer handshake of the swap tests, for the entries of that area (it also clears the handshake's flags); 406: an entry is waiting between its two accesses. Test kernels only
+        // read; 405 (`a2`: the area's slot plus one, 0 clears): the entry/answer handshake of the swap tests, for the entries of that area (it also clears the handshake's flags); 406: 0 no entry has stopped, 1 an entry is (or was) stopped between its two accesses, 2 its stop ended by the bound and not by the answer. Test kernels only (the feature `test-knobs`)
         #[cfg(any(not(feature = "release"), feature = "release-suite"))]
         403 => Some(kcore::swap::starved_mask()),
-        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        #[cfg(feature = "test-knobs")]
         404 | 405 => Some(kcore::swap::set_knob(a[1], a[2])),
-        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
-        406 => Some(u64::from(kcore::swap::entry_mid())),
+        #[cfg(feature = "test-knobs")]
+        406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)

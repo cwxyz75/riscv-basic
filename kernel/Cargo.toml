@@ -23,6 +23,9 @@ kcore = { path = "../kcore" }
 abi = { path = "../abi" }
 
 [features]
+# The test kernels (every build but the production `release`): the boot tests' knobs (`kcore/test-knobs`). The production build is `--no-default-features --features release`.
+default = ["test-knobs"]
+test-knobs = ["kcore/test-knobs"]
 # Boot into the interactive system (S4): the supervisor `init`, the serial console bridge and
 # the boot image instead of the user test suite.
 interactive = []

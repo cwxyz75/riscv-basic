@@ -153,50 +153,123 @@ fn count_io(kind: Kind, up: bool) {
 
 /// A write ended (answered, given up or undone): the count of writes in flight goes down. After the frame it frees is free (`crate::starved::write_ended`).
 fn write_ended() {
-    if STALL.load(Ordering::SeqCst) != 0 {
-        // (the boot's handshake: the answer lowers the count, **loads the marks here** (it holds more locks until it gets to `starved_set`, which an entry stopped
-        // between its accesses could keep it from), keeps what it loaded for `starved_set`, and lets the entry go on. The test starts the answer only when the entry
-        // is stopped: `debug_stat` 406)
-        crate::starved::write_ended(&WRITES);
-        let set = crate::starved::answer_set(&STARVED);
-        STASH.store(u64::from(set) | STASHED, Ordering::SeqCst);
-        ANSWER_DONE.store(true, Ordering::SeqCst);
+    #[cfg(feature = "test-knobs")]
+    if knobs::answer() {
         return;
     }
     crate::starved::write_ended(&WRITES);
 }
 
-/// Test knob (`debug_stat2` 404, test kernels): `in_begin` finds no frame for a read, whatever the machine has, so that a read reaches `Fetch::NoFrame` without the
-/// machine being drained (a drained machine fails the call's own allocations first, which is a different state). Inert unless set.
-static WITHHOLD_IN: AtomicBool = AtomicBool::new(false);
-/// Test knob (`debug_stat2` 405, the argument the area's table slot plus one, 0 to clear): the handshake that makes the entry/answer interleaving: an entry stops between its two accesses until an answer has lowered the
-/// count and loaded the marks. `ENTRY_MID` is set by the entry (`debug_stat` 406), `ANSWER_DONE` by the answer.
-static STALL: AtomicU32 = AtomicU32::new(0);
-static ENTRY_MID: AtomicBool = AtomicBool::new(false);
-static ANSWER_DONE: AtomicBool = AtomicBool::new(false);
-/// What the answer loaded from the marks while the handshake was on (`STASHED` set when there is one), for `starved_set` to answer.
-static STASH: AtomicU64 = AtomicU64::new(0);
-const STASHED: u64 = 1 << 32;
-/// The bound of each handshake spin (about a second at the emulator's speed): past it the side goes on, and the test sees the interleaving did not happen.
-const STALL_SPINS: u32 = 1 << 26;
+/// The boot tests' knobs (AVR6, the feature `test-knobs`, which only the test kernels turn on: the production kernel has none of this code, no load in `write_ended`,
+/// `starve`, `starved_set` or `in_begin`).
+///
+/// The handshake (`STALL`) **stops an entry between its two accesses while it holds the area's pager's `OBJ` and its VMO family's lock** (the spin below is inside
+/// `starve`, whose caller holds them): that is the interleaving the no-lost-wake pair is for, made on purpose, and the reason it is test-only: a wait inside a lock hold
+/// is what CONCURRENCY rules 5 and 8 forbid. It is bounded (`STALL_SPINS`), and a stop that ended by the bound and not by the answer is told (`entry_state` is 2), so
+/// that the test does not pass on a handshake that did not happen.
+#[cfg(feature = "test-knobs")]
+mod knobs {
+    use super::{STARVED, WRITES};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// Set or clear the knob `which` (404: `WITHHOLD_IN` on for a nonzero `arg`; 405: `STALL` for the area whose slot is `arg - 1`, 0 clears it; either way the handshake's flags are cleared). Returns the old value.
-pub fn set_knob(which: u64, arg: u64) -> u64 {
-    match which {
-        404 => u64::from(WITHHOLD_IN.swap(arg != 0, Ordering::SeqCst)),
-        _ => {
-            ENTRY_MID.store(false, Ordering::SeqCst);
-            ANSWER_DONE.store(false, Ordering::SeqCst);
-            STASH.store(0, Ordering::SeqCst);
-            u64::from(STALL.swap(u32::try_from(arg).unwrap_or(0), Ordering::SeqCst))
+    /// Test knob (`debug_stat2` 404): `in_begin` finds no frame for a read, whatever the machine has, so that a read reaches `Fetch::NoFrame` without the machine being
+    /// drained (a drained machine fails the call's own allocations first, which is a different state). Inert unless set.
+    static WITHHOLD_IN: AtomicBool = AtomicBool::new(false);
+    /// Test knob (`debug_stat2` 405, the argument the area's table slot plus one, 0 to clear): an entry stops between its two accesses until an answer has lowered the
+    /// count and loaded the marks. `ENTRY_MID` is set by the entry (`debug_stat` 406), `ANSWER_DONE` by the answer, `TIMED_OUT` by an entry whose stop ended by the bound.
+    static STALL: AtomicU32 = AtomicU32::new(0);
+    static ENTRY_MID: AtomicBool = AtomicBool::new(false);
+    static ANSWER_DONE: AtomicBool = AtomicBool::new(false);
+    static TIMED_OUT: AtomicBool = AtomicBool::new(false);
+    /// What the answer loaded from the marks while the handshake was on (`STASHED` set when there is one), for `starved_set` to answer.
+    static STASH: AtomicU64 = AtomicU64::new(0);
+    const STASHED: u64 = 1 << 32;
+    /// The bound of the entry's stop (about a second at the emulator's speed): past it the entry goes on, and the test sees the interleaving did not happen.
+    const STALL_SPINS: u32 = 1 << 26;
+
+    pub(super) fn withhold_in() -> bool {
+        WITHHOLD_IN.load(Ordering::Relaxed)
+    }
+
+    /// The answer's side: with the handshake on, lower the count, **load the marks here** (the answer holds more locks until it gets to `starved_set`, which an entry
+    /// stopped between its accesses could keep it from), keep what it loaded for `starved_set`, and let the entry go on. True when it did all of that.
+    pub(super) fn answer() -> bool {
+        if STALL.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        crate::starved::write_ended(&WRITES);
+        let set = crate::starved::answer_set(&STARVED);
+        STASH.store(u64::from(set) | STASHED, Ordering::SeqCst);
+        ANSWER_DONE.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// The entry's side for area slot `slot`: the entry with its stop, when the handshake is on for that area.
+    pub(super) fn starve(slot: usize, prio: u8) -> Option<u64> {
+        let m = STARVED.get(slot)?;
+        if STALL.load(Ordering::SeqCst) != u32::try_from(slot).unwrap_or(0).saturating_add(1) {
+            return None;
+        }
+        Some(crate::starved::starve_hooked(m, &WRITES, prio, &mut || {
+            // (only an entry that finds a write in flight stops: the first of a reader that is to make its own pass finds none, and the answer the stop waits for is
+            // of the write that pass stages)
+            if WRITES.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            ENTRY_MID.store(true, Ordering::SeqCst);
+            let mut n = 0u32;
+            while !ANSWER_DONE.load(Ordering::SeqCst) {
+                if n >= STALL_SPINS {
+                    TIMED_OUT.store(true, Ordering::SeqCst);
+                    return;
+                }
+                core::hint::spin_loop();
+                n = n.saturating_add(1);
+            }
+        }))
+    }
+
+    /// While the handshake is on, the marks the answer loaded (every look is the answer's one load: an entry that raised its mark after it is not seen by a later look).
+    pub(super) fn stashed() -> Option<u32> {
+        if STALL.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let v = STASH.load(Ordering::SeqCst);
+        if v & STASHED != 0 {
+            Some(u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0))
+        } else {
+            None
+        }
+    }
+
+    /// Set or clear the knob `which` (404: `WITHHOLD_IN` on for a nonzero `arg`; 405: `STALL` for the area whose slot is `arg - 1`, 0 clears it; either way the
+    /// handshake's flags are cleared). Returns the old value.
+    pub fn set_knob(which: u64, arg: u64) -> u64 {
+        match which {
+            404 => u64::from(WITHHOLD_IN.swap(arg != 0, Ordering::SeqCst)),
+            _ => {
+                ENTRY_MID.store(false, Ordering::SeqCst);
+                ANSWER_DONE.store(false, Ordering::SeqCst);
+                TIMED_OUT.store(false, Ordering::SeqCst);
+                STASH.store(0, Ordering::SeqCst);
+                u64::from(STALL.swap(u32::try_from(arg).unwrap_or(0), Ordering::SeqCst))
+            }
+        }
+    }
+
+    /// `debug_stat` 406: 0 no entry has stopped, 1 an entry is stopped between its two accesses (or was let go by the answer), 2 an entry's stop **ended by the bound**,
+    /// not by the answer (the interleaving did not happen: the test fails on it).
+    pub fn entry_state() -> u64 {
+        if TIMED_OUT.load(Ordering::SeqCst) {
+            2
+        } else {
+            u64::from(ENTRY_MID.load(Ordering::SeqCst))
         }
     }
 }
 
-/// Is an entry waiting between its two accesses (`debug_stat` 406)?
-pub fn entry_mid() -> bool {
-    ENTRY_MID.load(Ordering::SeqCst)
-}
+#[cfg(feature = "test-knobs")]
+pub use knobs::{entry_state, set_knob};
 
 /// The swap figures a stall report prints: writes in flight, reads in flight, the waiters registered, the starved marks (a bitmask).
 pub fn stall_figures() -> (u64, u64, u64, u64) {
@@ -220,25 +293,11 @@ pub fn starved_mask() -> u64 {
 /// The entry to the starved state for area slot `slot`: its mark set (to `prio`), then the writes in flight counted (`crate::starved::starve`). Call under the
 /// area's pager's `OBJ` (the mark is only ever set and cleared under it).
 pub fn starve(slot: usize, prio: u8) -> u64 {
+    #[cfg(feature = "test-knobs")]
+    if let Some(n) = knobs::starve(slot, prio) {
+        return n;
+    }
     match STARVED.get(slot) {
-        Some(m)
-            if STALL.load(Ordering::SeqCst)
-                == u32::try_from(slot).unwrap_or(0).saturating_add(1) =>
-        {
-            crate::starved::starve_hooked(m, &WRITES, prio, &mut || {
-                // (only an entry that finds a write in flight stops: the first of a reader that is to make its own pass finds none, and the answer the stop waits for is
-                // of the write that pass stages)
-                if WRITES.load(Ordering::SeqCst) == 0 {
-                    return;
-                }
-                ENTRY_MID.store(true, Ordering::SeqCst);
-                let mut n = 0u32;
-                while !ANSWER_DONE.load(Ordering::SeqCst) && n < STALL_SPINS {
-                    core::hint::spin_loop();
-                    n = n.saturating_add(1);
-                }
-            })
-        }
         Some(m) => crate::starved::starve(m, &WRITES, prio),
         None => crate::starved::in_flight(&WRITES),
     }
@@ -275,12 +334,9 @@ pub fn starved_each(f: &mut dyn FnMut(usize)) {
 
 /// The areas a write's answer flushes (`crate::starved::answer_set`), as bits of the areas' table slots.
 pub fn starved_set() -> u32 {
-    if STALL.load(Ordering::SeqCst) != 0 {
-        // (every look while the handshake is on is the answer's one load of the marks: an entry that raised its mark after it is not seen by a later look)
-        let v = STASH.load(Ordering::SeqCst);
-        if v & STASHED != 0 {
-            return u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0);
-        }
+    #[cfg(feature = "test-knobs")]
+    if let Some(v) = knobs::stashed() {
+        return v;
     }
     crate::starved::answer_set(&STARVED)
 }
@@ -406,6 +462,24 @@ impl Area {
         let io = self.io.get_mut(idx)?.take()?;
         count_io(io.kind, false);
         Some(io)
+    }
+
+    /// Host tests only (`std-cells`: the kernel never turns it on): an I/O put on a free window page as it is, counted, for a race hook that has no memory to begin one
+    /// with. The window index.
+    #[cfg(feature = "std-cells")]
+    pub fn put_for_test(&mut self, io: Io) -> Option<usize> {
+        let idx = self.free_index()?;
+        self.put(idx, io).then_some(idx)
+    }
+
+    /// Host tests only: the I/O `put_for_test` put, taken off again (a write's count goes down as an answer's does).
+    #[cfg(feature = "std-cells")]
+    pub fn take_for_test(&mut self, idx: usize) {
+        if let Some(io) = self.take(idx) {
+            if io.kind == Kind::Write {
+                write_ended();
+            }
+        }
     }
 
     /// The index of the read in flight for page `page` of `vmo`, if one (a second reader of the page joins it).
@@ -780,7 +854,8 @@ pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Area, need: P
     let Some(idx) = swap.free_index() else {
         return Fetch::NoWindow;
     };
-    if WITHHOLD_IN.load(Ordering::Relaxed) {
+    #[cfg(feature = "test-knobs")]
+    if knobs::withhold_in() {
         return Fetch::NoFrame;
     }
     let Some(pfn) = s.mm.db.alloc() else {

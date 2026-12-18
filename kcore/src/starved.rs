@@ -117,12 +117,12 @@ pub fn starve<M: Cell32, W: Cell64>(mark: &M, writes: &W, prio: u8) -> u64 {
 }
 
 /// [`starve`] with `mid` run **between** its two accesses (after the mark is set, or, under `fault-starved-count-first`, after the count was loaded): the boot's
-/// handshake (`kcore::swap::STALL`) holds the entry there until a write's answer has been taken, so that the interleaving the pair is for is made on purpose.
+/// handshake (`kcore::swap::knobs`, the feature `test-knobs`) holds the entry there until a write's answer has been taken, so that the interleaving the pair is for is made on purpose.
 pub fn starve_hooked<M: Cell32, W: Cell64>(
     mark: &M,
     writes: &W,
     prio: u8,
-    mid: &mut dyn FnMut(),
+    mid: &mut impl FnMut(),
 ) -> u64 {
     let v = u32::from(prio).saturating_add(1);
     if cfg!(feature = "fault-starved-count-first") {
