@@ -364,6 +364,31 @@ fn a_page_is_supplied_once_per_request_with_the_files_bytes() {
         .all(|&b| b == 0));
 }
 
+/// IOL3: no count of files of the cache's own (it was 1024: the 1025th `open` was QUOTA). Two thousand files are each opened with a VMO and read, all held at once.
+#[test]
+fn the_cache_has_no_count_of_files() {
+    const FILES: u64 = 2000;
+    let mut f = fs(8000);
+    let mut ids = Vec::new();
+    for i in 0..FILES {
+        let id = f.create_file(ROOT, format!("f{i}").as_bytes()).unwrap();
+        f.write(id, 0, &pattern(100, i as u8)).unwrap();
+        ids.push(id);
+    }
+    let mut k = Kernel::default();
+    let mut c = Cache::new(None);
+    for (i, &id) in ids.iter().enumerate() {
+        c.open(&mut k, id, 100)
+            .unwrap_or_else(|e| panic!("file {i} is refused: {e:?}"));
+        assert_eq!(
+            read_page(&mut c, &mut k, &mut f, id, 0),
+            Some(expect(&pattern(100, i as u8), 0)),
+            "file {i}"
+        );
+    }
+    assert_eq!(k.vmos.len() as u64, FILES, "every file has its VMO at once");
+}
+
 #[test]
 fn many_readers_of_a_page_make_one_request() {
     let (mut f, id, _) = setup(4096);

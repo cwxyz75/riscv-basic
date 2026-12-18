@@ -17162,8 +17162,10 @@ fn a_swap_read_waits_for_its_window_page() -> Outcome {
             go.store(1, Ordering::SeqCst);
         }
         // the window holds two reads; the other two wait for it
+        // (the machine's idle pass may stage writes into the two-page window meanwhile: they are the swap pager's work too, answered as they come, or a window page held by
+        // an unanswered write is a read that waits for it, which is not what is tested)
         ensure!(
-            rig.wait(20_000, &|r| r
+            rig.wait_serving_writes(20_000, &|r| r
                 .pending
                 .iter()
                 .filter(|q| q.kind == rt::abi::swap::READ)
@@ -17176,6 +17178,9 @@ fn a_swap_read_waits_for_its_window_page() -> Outcome {
         let until = sys::clock_get() + 60_000;
         while answered < 4 {
             rig.poll();
+            while let Some(i) = rig.find(rt::abi::swap::WRITE, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a write");
+            }
             let reads = rig
                 .pending
                 .iter()
@@ -30357,6 +30362,20 @@ fn image_entry(vmo: u64, name: &[u8]) -> Result<(u64, u64), Detail> {
     Ok((u64::from(e.offset), u64::from(e.size)))
 }
 
+/// The largest entry of the boot image: (offset, length). (`bin/busybox` is a stub of a few hundred bytes where the third-party sources are not fetched, as in the CI
+/// jobs that do not fetch them: a test that wants an image of many pieces takes the largest entry, which every boot has.)
+fn largest_image_entry(vmo: u64) -> Result<(u64, u64), Detail> {
+    let size = sys::vmo_size(vmo).a1;
+    let prefix = rt::spawn::read_bytes(vmo, 0, (size as u64).min(128 * 1024))
+        .ok_or_else(|| detail("read the boot image table"))?;
+    let entries =
+        bootimg::parse_prefix(&prefix, size).map_err(|e| detail(&format!("parse: {e:?}")))?;
+    let e = entries.iter().max_by_key(|e| e.size);
+    ensure!(e.is_some(), "the boot image has no entries");
+    let e = e.unwrap();
+    Ok((u64::from(e.offset), u64::from(e.size)))
+}
+
 /// Start the launcher from the boot image through `rt::spawn`: (its process handle, our end of
 /// its service channel, the boot image VMO).
 fn start_launcher() -> Result<(u64, u64, u64), Detail> {
@@ -41160,13 +41179,13 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
     rig.finish()
 }
 
-/// IOL3 (OD410): the files that have a VMO have no count of their own (it was 1024: the 1025th `GetVmo` was QUOTA). 1100 one-block files are each given a
+/// IOL3 (OD410): the files that have a VMO have no count of their own (it was 1024: the 1025th `GetVmo` was QUOTA). 1030 one-block files are each given a
 /// VMO and read through it, all held at once, and read again (the volume is the 6 MiB second disk: 1536 blocks, which the 1100 blocks of data and the metadata fit in).
 fn fsd_maps_more_than_1024_files() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdmany")? else {
         return Ok(());
     };
-    const FILES: usize = 1100;
+    const FILES: usize = 1030;
     let (p, mut root, fj) = rig.fsd(&[])?;
     let bytes = |i: usize| -> Vec<u8> { (0..4096).map(|j| (i * 7 + j) as u8).collect() };
     let mut held = Vec::new();
@@ -48418,7 +48437,7 @@ impl Claimed {
 
 /// Claim `rid` on `ch` for a new driver job and bring it up as its driver at slot `k`'s addresses: the BAR, the rings and the data
 /// page mapped here and (the rings and the data page) in the domain, features negotiated, the configuration change and queue 0
-/// mapped to the MSI-X entries `vectors` names, queue 0 of 8 entries enabled, DRIVER_OK.
+/// mapped to the MSI-X entries `vectors` names, queue 0 enabled at 8 entries or the device's smaller size, DRIVER_OK.
 fn claim_and_bring_up(
     ch: u64,
     txid: u32,
@@ -48468,9 +48487,11 @@ fn claim_and_bring_up(
         vio(t.reset(&mut || sys::clock_get() < t0 + 1000), "reset")?;
         vio(t.negotiate(virtio::feature::REQUIRED), "negotiate")?;
         vio(t.set_config_vector(vectors.config), "config_msix_vector")?;
-        let q = vio(virtio::SplitQueue::new(8, rings_io, 4096), "the queue")?;
+        // (IOL4: the size a driver takes is the device's when that is smaller than its own wish; the second disk offers 4)
+        let size = virtio::queue_size(8, t.queue_max(0), 1).ok_or_else(|| msg_at(line!()))?;
+        let q = vio(virtio::SplitQueue::new(size, rings_io, 4096), "the queue")?;
         vio(
-            t.setup_queue(0, 8, q.addresses(), vectors.queue(0)),
+            t.setup_queue(0, size, q.addresses(), vectors.queue(0)),
             "queue 0",
         )?;
         t.driver_ok();
@@ -53295,10 +53316,14 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
 }
 
 /// A read request gives the bytes `vmo_read` gives, at any offset and length (the launch-rate fix: the step copies from the frames a word at a time and the result takes words,
-/// with a part of a word at either end): the whole of the busybox image, read in pieces of random length from random alignments, compared piece by piece with `vmo_read`.
+/// with a part of a word at either end): the largest entry of the boot image, read in pieces of random length from random alignments, compared piece by piece with `vmo_read`.
 fn a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length() -> Outcome {
     let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/busybox")?;
+    let (off, len) = largest_image_entry(bi)?;
+    ensure!(
+        len >= 4 * abi::limits::MAX_MSG_BYTES as u64,
+        "the boot image's largest entry is {len} bytes"
+    );
     let mut sync = vec![0u8; abi::limits::MAX_MSG_BYTES];
     let mut asked = vec![0u8; abi::limits::MAX_MSG_BYTES];
     let (mut at, end) = (off, off + len);
@@ -62705,6 +62730,9 @@ pub fn app_main() -> i32 {
         "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
         "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
     ];
+    // `fsd_maps_more_than_1024_files` (IOL3: 1030 files made, written and mapped one after another: 90 to 115 s of guest time on the CI runner, over the 10 minutes of every job
+    // that ran it with the rest) runs in the swap half of the four-hart boot (`kpart=swap`) and in no other boot. The list is in `scripts/os_boot_test.py` too (TESTING.md, Budgets).
+    const FS_HEAVY: [&str; 1] = ["fsd_maps_more_than_1024_files"];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
     // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
@@ -62764,7 +62792,11 @@ pub fn app_main() -> i32 {
         if (kpart == 1 && in_big_second) || (kpart == 2 && !in_big_second && *name != PREREQ_OF_B) {
             continue;
         }
-        let in_swap_half = SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name);
+        let in_swap_half =
+            SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name) || FS_HEAVY.contains(name);
+        if kpart != 4 && FS_HEAVY.contains(name) {
+            continue;
+        }
         if (kpart == 3 && in_swap_half) || (kpart == 4 && !in_swap_half && *name != PREREQ_OF_B) {
             continue;
         }
@@ -63527,7 +63559,13 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
     );
     job_settled_within(jb, R::KernelBytes, 0, 5000)?;
     job_is(jb, R::IpcBytes, 0)?;
-    let _ = ok(sys::process_kill(started, 7), "end A's process")?;
+    // (A's process is the test program itself, started with nothing to do: it may have ended already by the time of the kill, which then says BAD_STATE)
+    let k = sys::process_kill(started, 7);
+    ensure!(
+        k.status == 0 || k.status == S::BadState.code(),
+        "end A's process: status {}",
+        k.status
+    );
     wait_ended(started, 5000)?;
     sys::handle_close(started);
     for h in [port, v, pager, ch, ja, jb] {
