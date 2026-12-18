@@ -234,6 +234,7 @@ pub const CALLS: &[usize] = &[
     nr::VMO_CREATE,
     nr::VMO_READ,
     nr::VMO_WRITE,
+    nr::VMO_READ_ASYNC,
     nr::VMO_COMMIT,
     nr::JOB_CREATE,
     nr::JOB_SET_LIMITS,
@@ -258,7 +259,7 @@ fn wants(n: usize) -> Option<Kind> {
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
-        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_COMMIT => Kind::Vmo,
+        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_READ_ASYNC | nr::VMO_COMMIT => Kind::Vmo,
         nr::JOB_CREATE | nr::JOB_SET_LIMITS => Kind::Job,
         nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
         nr::IODOMAIN_MAP
@@ -561,6 +562,7 @@ impl Gen {
                         .push((at, (0..len).map(|i| (i ^ 0x5a) as u8).collect()));
                 }
             }
+            nr::VMO_READ_ASYNC => c.args = [handle, self.below(8192), self.below(70), 0, 0, 0],
             nr::VMO_COMMIT => {
                 c.args = [
                     handle,

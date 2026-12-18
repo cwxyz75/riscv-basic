@@ -16,6 +16,7 @@ use kcore::Mm;
 use ksys::{ipc_call, job_call, obj_call, vmo_call, Ctx, Faults, JobCtx, ObjCtx, Reply};
 use std::collections::HashMap;
 
+pub mod aread_rig;
 pub mod iohost;
 pub mod procs;
 

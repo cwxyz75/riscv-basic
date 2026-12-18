@@ -330,6 +330,13 @@ fault-pager-no-handover = []
 fault-pager-end-before-move = []
 fault-pager-link-unchecked = []
 fault-pager-no-claim = []
+# (AVR2) `tests/aread_loom.rs` (loom) must FAIL with each: a step's last move that does not look at the closed mark (`fault-aread-complete-closed`: a request closed during its last step is completed and never freed), a registration that does not
+# look at it (`fault-aread-register-closed`: a closed request is linked in a pager's index and the stepper's record is freed under it), and a close that frees a request a step is running (`fault-aread-free-stepping`: a use after free).
+fault-aread-complete-closed = []
+fault-aread-register-closed = []
+fault-aread-free-stepping = []
+# (AVR2) a pager VMO that goes leaves no note (`fault-aread-no-gone-note`): the requests waiting on it are never ended (the host's `aread_calls` and the suite's mapping-drop test must FAIL)
+fault-aread-no-gone-note = []
 # (OMM2: `tests/fence_model.rs` (loom, shuttle) must FAIL with each) a fence sleeper's join looks at `WALKS_ENDED` and the walker in one hold of the
 # family's lock and links in another (an end between them leaves it linked for good); a walk's end collects its sleepers before its last section bumps
 # `WALKS_ENDED` (a sleeper that looks between them joins a walk whose end has passed)

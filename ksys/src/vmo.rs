@@ -443,6 +443,8 @@ fn pager_vmo_make<M: PhysMem>(
     let uid = c.mem.uids(1)?;
     let f = c.mem.fresh()?;
     f.vmos.reserve_one()?;
+    // (the room for the note of this VMO's going: its free, by any path, never allocates)
+    f.vmos.reserve_pager_note()?;
     let id = f.vmos.create_pager_in(
         f.jobs,
         a[2] / 4096,

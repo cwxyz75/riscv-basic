@@ -867,6 +867,27 @@ pub mod sys {
             [vmo as usize, offset as usize, buf as usize, len, 0, 0],
         )
     }
+    /// `vmo_read_async(vmo, offset, length, job) -> request` (AVR2): a read request (READABLE when complete; closing its handle cancels it). `job` 0 is the caller's own.
+    pub fn vmo_read_async(vmo: u64, offset: u64, length: u64, job: u64) -> Ret {
+        syscall(
+            VMO_READ_ASYNC,
+            [
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                job as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): `a1` is the read's outcome (0 for OK, else the status code) and `a2` the bytes copied.
+    pub fn vmo_read_result(request: u64, buf: *mut u8, capacity: usize) -> Ret {
+        syscall(
+            VMO_READ_RESULT,
+            [request as usize, buf as usize, capacity, 0, 0, 0],
+        )
+    }
     /// `vmo_read` made again for as long as it answers RETRY. A page of a pager's VMO (a client's, or the swap area's for a page that went out) is not there
     /// when the call finds it: the call waits for the page and answers RETRY, which means the page has arrived and nothing was copied (SYSCALLS.md, AC6), so
     /// the caller asks again. Each RETRY follows a wait that ended because a page arrived; a wait that is ended by `thread_interrupt`, a kill or the pager's

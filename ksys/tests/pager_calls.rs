@@ -263,6 +263,7 @@ impl W {
             Begin::Linked => {}
             Begin::Present => return Ok(()),
             Begin::Failed(s) => return Err(s),
+            Begin::Closed => return Err(Status::BadState),
         }
         pager_flush(&mut self.env, &mut mem, obj);
         drop(mem);

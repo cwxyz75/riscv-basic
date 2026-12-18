@@ -158,7 +158,7 @@ fn death(p: &Mutex<Pager>) {
 
 fn end_all(p: &Mutex<Pager>) {
     loop {
-        let mut out = [0u64; pager::BATCH];
+        let mut out = [pager::Woken::default(); pager::BATCH];
         let n = pager::end_all(
             &mut p.lock().unwrap().w,
             pager::encode(Err(abi::status::Status::PeerClosed)),

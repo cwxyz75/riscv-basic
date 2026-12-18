@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -206,6 +206,24 @@ os-models-futex-model:
 	# of the table, and the protocol over `kcore::starved`'s rules with no deadline on the wait (shuttle)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (loom)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (shuttle)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-shuttle
+	# AVR2 (OD416, AR1): the read request's state word: the closer against an ender and a stepper at every boundary (loom, and shuttle), each of the word's three faults must be caught by the loom model
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-aread-complete-closed was not caught by aread_loom (loom)' cargo test -p kcore --release --features fault-aread-complete-closed --test aread_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-aread-register-closed was not caught by aread_loom (loom)' cargo test -p kcore --release --features fault-aread-register-closed --test aread_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-aread-free-stepping was not caught by aread_loom (loom)' cargo test -p kcore --release --features fault-aread-free-stepping --test aread_loom --target-dir target/neg-loom
+	# (the real step, enders and close of `ksys::aread`, over the real pager object, index, records and page state, on shuttle threads: the positive run, then the same four faults; a registration that does not look again is a lost wake)
+	RUSTFLAGS="--cfg shuttle" cargo test -p ksys --release --test aread_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-no-relook was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-no-relook --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-complete-closed was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-complete-closed --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-register-closed was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-register-closed --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-free-stepping was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-free-stepping --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-no-gone-note was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-no-gone-note --test aread_concurrency --target-dir target/neg-shuttle
+	# (the calls over the host's pagers: an ender that hands its requests to no step, a free that credits nothing, a completion that raises no signal, a close that leaves the node in the index)
+	@scripts/neg_control.sh 'fault-aread-no-step was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-step --test aread_calls --test aread_model --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-aread-no-credit was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-credit --test aread_calls --test aread_model --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-aread-no-raise was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-raise --test aread_calls --test aread_model --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-aread-no-unlink was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-unlink --test aread_calls --test aread_model --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-aread-no-gone-note was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-gone-note --test aread_calls --test aread_model --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-aread-walks-index was not caught by aread_steps' cargo test -p ksys --release --features fault-aread-walks-index --test aread_steps --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_events (kcore)' cargo test -p kcore --features fault-swap-keep-s5 --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-tables-count-then-expect was not caught by table_alloc_fail' cargo test -p kcore --features fault-tables-count-then-expect --test table_alloc_fail --target-dir target/neg-host
@@ -327,7 +345,7 @@ os-models-loom-waits:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-asid-uncounted-old was not caught by ran_on_concurrency (loom)' cargo test -p kcore --release --features fault-asid-uncounted-old --test ran_on_concurrency --target-dir target/neg-loom
 	# OMM1: a pager's waiters (`pager_waitlist`, the rules over the list's model) and the intrusive list itself (`klock`'s `waitlist`: link, end and cancel
 	# from threads, the node freed as soon as its result is seen)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test swap_starved_loom --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test swap_starved_loom --test aread_loom --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test waitlist --target-dir target/loom
 	# OMM2: a walk's fence sleepers in the fenced VMO's family (`fence_model`: the join, the walk's last section and end, a kill, a second walker)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
@@ -631,7 +649,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test fence_model --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test fence_model --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
@@ -673,8 +691,8 @@ os-models-shuttle-runs-hot:
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
 MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend stale_ends tag_reuse
-MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
-MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds
+MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
+MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props iova_chunks sim_conformance
@@ -800,6 +818,10 @@ os-ktest-entry-neg:
 # boot, run by hand: in neither smoke nor soak (only the owner adds it to a tier). `init/ktests.txt` is put back after it.
 os-boot-neg-avr6:
 	python3 scripts/os_avr6_neg.py $(NEG)
+
+# AVR2: the read requests' suite tests on one targeted boot each (`NEG=pos`: the ordinary kernel, they pass; `NEG=no-step` and the like: a kernel with one negative control, the guarding test fails). By hand, in no tier.
+os-boot-avr2:
+	python3 scripts/os_avr2_boot.py $(NEG)
 
 # SFU6 (red smoke 47539347817): the negative control of #836. A kernel whose `irq::window` reads the hart's lock record with the caller's interrupts on
 # (`fault-window-irq-on`: the order before the fix, where a tick between the hart read and the record read can resume the thread on another hart) must

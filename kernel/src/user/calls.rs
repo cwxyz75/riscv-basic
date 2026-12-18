@@ -1494,21 +1494,33 @@ fn cow_sync_with(between: Between) {
     copy_sync(between);
 }
 
-/// Write one dirty notice that is owed (T317, `ksys::pager::pager_send_notice`), on the memory worker (OMM4, `deferred::NOTICE_WORK`): the pop of the next family
+/// Write one dirty notice that is owed, or end the waits of a pager VMO that went (T317 and AVR2, `ksys::pager::pager_take_owed` and `pager_tell`), on the memory worker (OMM4, `deferred::NOTICE_WORK`): the pop of the next family
 /// that owes one (`VMOSTORE`, the store's consumer), its section, then its pager's `OBJ` (`alive`, the end) and the write (the channel's two `OBJ`s, `PORTQ` if a
-/// port is bound, the message's charge); no `OBJ0`. Interrupts off for the step (the write's epoch read section asserts them off, and the family's section
+/// port is bound, the message's charge); no `OBJ0`. Interrupts off for the step (the write's and a step's epoch read sections assert them off, and the family's section
 /// opened under the pager's `OBJ` take ends after it). False when nothing is owed. A frame of its own (KT13).
 #[inline(never)]
 pub(crate) fn send_notice() -> bool {
-    irq::off(|| match super::pagers::KernelEnv::new() {
-        Some(mut env) => {
-            let mut mem = crate::vmofam::Session::local();
-            let more = ksys::pager::pager_send_notice(&mut env, &mut mem);
-            drop(mem);
-            more
-        }
-        None => false,
-    })
+    let Some(mut env) = super::pagers::KernelEnv::new() else {
+        return false;
+    };
+    // (the pop and the take, with interrupts off as before)
+    let owed = irq::off(|| {
+        let mut mem = crate::vmofam::Session::local();
+        let owed = ksys::pager::pager_take_owed(&mut mem);
+        drop(mem);
+        owed
+    });
+    let Some(owed) = owed else {
+        return false;
+    };
+    // (interrupts off, as a call's own steps run: a dirty notice's write and a step's epoch read sections assert it, and a step's wait for a walk is the call's own wait, which a thread
+    // with interrupts off makes as it does in a call. AVR2: a pager VMO that went ends the waits for its pages, and the steps of the requests among them run here)
+    irq::off(|| {
+        let mut mem = crate::vmofam::Session::local();
+        ksys::pager::pager_tell(&mut env, &mut mem, owed);
+        drop(mem);
+    });
+    true
 }
 
 /// The running thread's copy sync (T335 section 3 (5), slice E, OD285): its own space's translations a copy-on-write fault replaced are dropped on every
@@ -1617,6 +1629,21 @@ fn pager_caller<'a>(
         handles: handles.ok_or(Status::BadState)?,
         procs: &super::Index,
     })
+}
+
+/// `vmo_read_async(vmo, offset, length, job) -> request` (AVR2, OD416), with no `OBJ0` (OMM3): the request made, charged and its handle inserted in one section of the caller's
+/// `HT` (nothing made on an error), then **its first step** with no lock held. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn vmo_read_async_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let me = thread::current();
+    let who = (me, thread::effective_priority_of(me).unwrap_or(0));
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::aread::create_in(&mut c.objs, (handles, c.job), &mut *c.mem, who, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    super::pagers::read_request_first_step(made.addr);
+    Ok((Some(made.handle.0), None))
 }
 
 /// `pager_create() -> (pager, channel)` (MM9), with no `OBJ0` (OMM3): the caller's `HT` for the call (its two inserts, and the pager listed under its job before

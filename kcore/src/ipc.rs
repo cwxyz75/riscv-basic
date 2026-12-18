@@ -1007,6 +1007,18 @@ pub enum KObj {
     /// The swap resource (T323, S6-SPEC amendment 2026-12-01): a child of the root resource, the authority to set a job's NONPAGED flag (and, with the swap
     /// areas, to register one). Derived from the root resource with `resource_swap`; held by the swap pager and the service that attaches swap areas only.
     Swap,
+    /// A read request (AVR2, OD416): the address of its record (`aread::ReadReq`, a heap cell that never moves, freed once by whoever its state word names, AR1) and whether
+    /// READABLE has been raised.
+    ReadRequest(ReadReqObj),
+}
+
+/// The body of a read request's object: the record is not owned by it (a step in another thread may outlive the object's destruction, AR1).
+#[derive(Debug)]
+pub struct ReadReqObj {
+    /// The record's address (`ReadReq::addr`).
+    pub addr: usize,
+    /// READABLE has been raised (set under the object's `OBJ`, by `read_request_done`).
+    pub done: bool,
 }
 
 impl KObj {
@@ -1030,6 +1042,7 @@ impl KObj {
             KObj::Pressure(_) => 14,
             KObj::Swap => 15,
             KObj::Timer(_) => 16,
+            KObj::ReadRequest(_) => 17,
         }
     }
 
@@ -1055,6 +1068,7 @@ impl KObj {
             KObj::Pressure(_) => kind::PRESSURE,
             KObj::Timer(_) => kind::TIMER,
             KObj::Swap => kind::SWAP,
+            KObj::ReadRequest(_) => kind::READ_REQUEST,
         }
     }
 }
@@ -1338,6 +1352,7 @@ impl Object for KObj {
                 | KObj::IoDomain(_)
                 | KObj::Exception(_)
                 | KObj::Pager(_)
+                | KObj::ReadRequest(_)
         )
     }
 
@@ -3490,6 +3505,13 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             crate::pressure::Level::Low => signals::PRESSURE_LOW,
             crate::pressure::Level::Critical => signals::PRESSURE_CRITICAL,
         },
+        KObj::ReadRequest(r) => {
+            if r.done {
+                signals::READABLE
+            } else {
+                0
+            }
+        }
         KObj::Vmo(_)
         | KObj::Resource
         | KObj::Debug
@@ -7339,4 +7361,199 @@ pub fn channel_pick_probe(
 /// the first is never below the second).
 pub fn channel_room_check(reg: &Registry<KObj>, obj: ObjId, lent: usize) -> Option<(bool, usize)> {
     with_channel(reg, obj, |c| (c.maps_fit(lent), c.entries_for(lent)))
+}
+
+/// The read request `obj` is complete (AVR2: the step stored its outcome and went COMPLETE): READABLE is raised once, settled under the object's own `OBJ`, so a port bound to it
+/// or a thread waiting on it is told. A request whose handle was closed names no object (its id's generation moved on) and nothing is raised. No allocation.
+pub fn read_request_done(v: &mut crate::observe::View<'_, KObj>, obj: ObjId) {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::ReadRequest(r)) if !r.done => {
+            r.done = true;
+            Settled {
+                out: (),
+                changed: true,
+                asserted: signals::READABLE,
+                arrived: None,
+            }
+        }
+        _ => refused(()),
+    });
+}
+
+/// The record of the read request `obj` names, for a call that holds its handle (AVR2): its address, taken under the object's own `OBJ` with `f` run in the same hold, so
+/// the object (and with it the record, which is freed only after the object's destruction) outlives `f`. `None`: not a read request, or gone.
+pub fn with_read_request<R>(
+    reg: &Registry<KObj>,
+    obj: ObjId,
+    f: impl FnOnce(usize) -> R,
+) -> Option<R> {
+    reg.with_obj(obj, |o| match o {
+        KObj::ReadRequest(r) => Some(f(r.addr)),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// A read request (AVR2): the record made from `seed` (the caller has the buffer's room) in a cell of its own, the object, and its one handle with `Rights::READ_REQUEST`.
+/// Charged to `q`'s job: the object as an object, and **the request itself** its record (`KernelBytes`, `seed.kbytes`), its buffer (`IpcBytes`, `seed.ibytes`) and one use of the
+/// job, all or nothing, before anything is linked; the one free (`ksys::aread::free`) gives them back, whenever the last step has ended, which may be after the object (AR1). QUOTA
+/// from a refused charge, NO_MEMORY from the cell, ACCESS_DENIED from the policy; **nothing is made on an error** (the record is dropped). The handle, the object and the record's address.
+pub fn read_request_create_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    seed: crate::aread::Seed,
+) -> Result<(Handle, ObjId, usize), Status> {
+    // (QUOTA first, NO_MEMORY after, as the call's errors are ordered: the handle table's own limit, the charge of the record and the buffer, the job's objects; then every
+    // allocation: the object's room, the table's, the record's cell and the buffer. A refusal after a charge gives it back)
+    if table.room() < 1 {
+        return Err(Status::Quota);
+    }
+    let (job, kbytes, ibytes) = (seed.job, seed.kbytes, seed.ibytes);
+    let charged = read_request_charge(q, (job, kbytes, ibytes))?;
+    if let Err(e) = q.objects_with(reg, 1, 0, abi::deny::READ_REQUEST) {
+        read_request_uncharge(q, charged, (job, kbytes, ibytes));
+        return Err(e);
+    }
+    read_request_built(reg, table, q, seed, charged)
+}
+
+/// Every allocation of a read request's creation, after its charges: the room (a refusal gives the charges back), then the record, the object and the handle. A frame of its own (KT13).
+#[inline(never)]
+fn read_request_built(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    seed: crate::aread::Seed,
+    charged: bool,
+) -> Result<(Handle, ObjId, usize), Status> {
+    let (job, kbytes, ibytes) = (seed.job, seed.kbytes, seed.ibytes);
+    let (room, buf) = match read_request_room(reg, table, seed.length) {
+        Ok(r) => r,
+        Err(e) => {
+            q.give_back(reg);
+            if let Some(j) = q.job() {
+                q.jobs().at(|jobs| uncharge_objects(jobs, j, 1, 0));
+            }
+            read_request_uncharge(q, charged, (job, kbytes, ibytes));
+            return Err(e);
+        }
+    };
+    Ok(read_request_made(reg, table, q, (room, seed, buf)))
+}
+
+/// The record made in its cell, the object and the handle placed (nothing here can fail: the room was made). A frame of its own (KT13).
+#[inline(never)]
+fn read_request_made(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    (room, seed, buf): (
+        crate::fbox::Room<crate::aread::ReadReq>,
+        crate::aread::Seed,
+        crate::aread::Buffer,
+    ),
+) -> (Handle, ObjId, usize) {
+    let cell = room.fill_with(move || crate::aread::ReadReq::from_seed(seed, buf));
+    cell.bind();
+    let addr = crate::aread::leak(cell);
+    let (handle, obj) = read_request_place(reg, table, q, addr);
+    (handle, obj, addr)
+}
+
+/// What a read request's creation allocates, after every quota check: the object's room (`Registry::admit`), the handle table's, the record's cell and the buffer. NO_MEMORY, nothing
+/// changed. A frame of its own (KT13).
+#[inline(never)]
+fn read_request_room(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    length: usize,
+) -> Result<
+    (
+        crate::fbox::Room<crate::aread::ReadReq>,
+        crate::aread::Buffer,
+    ),
+    Status,
+> {
+    if let Err(e) = reg.admit(1) {
+        reg.note_short();
+        return Err(e);
+    }
+    table.reserve(1).map_err(|_| Status::NoMemory)?;
+    let room = crate::fbox::FBox::<crate::aread::ReadReq>::room().ok_or(Status::NoMemory)?;
+    let buf = crate::aread::buffer(length).ok_or(Status::NoMemory)?;
+    Ok((room, buf))
+}
+
+/// The charge of a read request to the job `q` names, all or nothing: the record (`KernelBytes`), the buffer (`IpcBytes`) and one use of the job; whether anything was charged
+/// (no job, no charge). A frame of its own (KT13).
+#[inline(never)]
+fn read_request_charge(
+    q: &mut Quota,
+    (job, kbytes, ibytes): (JobId, u64, u64),
+) -> Result<bool, Status> {
+    if q.job().is_none() {
+        return Ok(false);
+    }
+    q.jobs().at(|j| {
+        j.charge(job, Resource::KernelBytes, kbytes)
+            .map_err(|e| e.status())?;
+        if let Err(e) = j.charge(job, Resource::IpcBytes, ibytes) {
+            j.credit(job, Resource::KernelBytes, kbytes);
+            return Err(e.status());
+        }
+        j.retain(job);
+        Ok(true)
+    })
+}
+
+/// [`read_request_charge`] given back (a creation that failed after it).
+#[inline(never)]
+fn read_request_uncharge(q: &mut Quota, charged: bool, (job, kbytes, ibytes): (JobId, u64, u64)) {
+    if charged {
+        q.jobs().at(|j| {
+            j.credit(job, Resource::KernelBytes, kbytes);
+            j.credit(job, Resource::IpcBytes, ibytes);
+            j.release(job);
+        });
+    }
+}
+
+/// The object of the request whose record is at `addr`, and its one handle (the table's room was checked). A frame of its own (KT13: the object's body is large).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+fn read_request_place(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    addr: usize,
+) -> (Handle, ObjId) {
+    let obj = q.make(reg, KObj::ReadRequest(ReadReqObj { addr, done: false }));
+    (
+        table
+            .insert(reg, obj, Rights::READ_REQUEST)
+            .expect("room was checked"),
+        obj,
+    )
+}
+
+/// The object of the read request behind a handle that carries READ (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED).
+pub fn read_request_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<ObjId, Status> {
+    let (r, out) = resolve_with_id(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::READ_REQUEST),
+        Rights::READ,
+        |o, id| match o {
+            KObj::ReadRequest(_) => Ok(id),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    let _ = r;
+    out
 }

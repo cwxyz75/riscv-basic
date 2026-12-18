@@ -42,9 +42,34 @@ fn no_irq() -> bool {
 }
 fn no_restore(_: bool) {}
 fn hart0() -> usize {
+    // (a shuttle test: the hart is the shuttle thread, as the test says (`shuttle_threads`); the lock's owner is the thread that took it)
+    #[cfg(shuttle)]
+    {
+        let p = SHUTTLE_HART.load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: the pointer was made from an `fn() -> usize` in `shuttle_threads`.
+            return unsafe { core::mem::transmute::<*mut (), fn() -> usize>(p) }();
+        }
+    }
     0
 }
+
+/// A shuttle test's identity of the running thread (`shuttle_threads`), in place of the host's one hart.
+#[cfg(shuttle)]
+static SHUTTLE_HART: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Shuttle tests only: take the running thread's index from `id`, so that the order and ticket checks tell the threads of one test apart (every thread is hart 0 on the
+/// host otherwise), and a spin of a lock yields. Hooks stay uninstalled: the host's worlds' set-up takes no lock for real, as before.
+#[cfg(shuttle)]
+pub fn shuttle_threads(id: fn() -> usize) {
+    SHUTTLE_HART.store(id as *mut (), Ordering::Release);
+}
 fn nothing() {}
+/// (shuttle: a spin yields to the other threads)
+fn relax_default() {
+    #[cfg(shuttle)]
+    kcore::sync::spin_loop();
+}
 fn no_note(_: Class, _: u32) {}
 fn no_cycles() -> u64 {
     0
@@ -59,7 +84,7 @@ static DEFAULT: Hooks = Hooks {
     irq_save: no_irq,
     irq_restore: no_restore,
     hart: hart0,
-    relax: nothing,
+    relax: relax_default,
     acquired: no_note,
     released: no_note,
     cycles: no_cycles,

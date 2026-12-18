@@ -118,7 +118,7 @@ impl World {
     fn supply(&self, page: u64) {
         let n = {
             let mut p = self.pager.lock().unwrap();
-            let mut out = [0u64; pager::BATCH];
+            let mut out = [pager::Woken::default(); pager::BATCH];
             pager::end_pages(
                 &mut p.w,
                 (vmo().uid, page, page + 1),
@@ -141,7 +141,7 @@ impl World {
         self.pager.lock().unwrap().alive = false;
         let n = {
             let mut p = self.pager.lock().unwrap();
-            let mut out = [0u64; pager::BATCH];
+            let mut out = [pager::Woken::default(); pager::BATCH];
             pager::end_all(&mut p.w, pager::encode(Err(Status::PeerClosed)), &mut out)
         };
         if n != 0 {

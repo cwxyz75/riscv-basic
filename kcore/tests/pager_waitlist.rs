@@ -92,7 +92,7 @@ fn begin(s: &World, i: usize) -> bool {
 fn supply(s: &World) {
     let end = |s: &World| {
         let mut p = s.pager.lock().unwrap();
-        let mut out = [0u64; pager::BATCH];
+        let mut out = [pager::Woken::default(); pager::BATCH];
         let Pager { w, ends, .. } = &mut *p;
         // (the records ended are counted through the model's own results: a record whose result went from 0 to set)
         let before: Vec<u32> = (0..ends.len()).map(|i| w.result(i + 1)).collect();

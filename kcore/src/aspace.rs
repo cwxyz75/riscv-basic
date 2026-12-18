@@ -597,6 +597,11 @@ impl ReadAt {
         one: false,
     };
 
+    /// The bytes read so far (a step that met a page it must wait for keeps the bytes before it, AVR2).
+    pub const fn done(&self) -> usize {
+        self.done
+    }
+
     /// A read that is done in one hold (the walk's budget is the family's nodes).
     pub const fn one_hold() -> ReadAt {
         ReadAt {
@@ -1898,6 +1903,14 @@ pub struct Vmos {
     /// Pager VMOs with a dirty notice owed to their pager's channel (T317, `Vmo::notice_due`): the kernel looks for them after every call and fault
     /// (the family's place on the notice queue, then `take_notice`).
     notices_due: u32,
+    /// Pager VMOs that went (the last reference dropped, by whatever path: an unmap, a process's end, a cascade from a child's close, the destruction of the VMO's object), each as
+    /// (its uid, its pager's object): the waits for its pages end BAD_HANDLE (`take_gone`; AVR2, the second amendment's item 8). Consumed with the notices, after the family's section.
+    /// Its room is made when a pager VMO is made (`reserve_pager_note`: a free never allocates and a note is never lost).
+    /// (AVR2) The room for the notes of pager VMOs that went (16 bytes a pager VMO, one note each at most): made when a pager VMO is made. Kernel bookkeeping of the store, like its slot
+    /// table, which the VMO's own charge stands for; nothing a user chooses the size of beyond the count of pager VMOs, which the job's limits bound.
+    gone: alloc::vec::Vec<(u64, crate::object::ObjId)>,
+    /// The pager VMOs this store holds now (what `reserve_pager_note` sizes `gone` for).
+    pager_vmos: u32,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
     /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
@@ -5373,7 +5386,29 @@ impl Vmos {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) {
             v.pager = PagerTag::new(pager, key, obj);
         }
+        self.pager_vmos = self.pager_vmos.saturating_add(1);
+        // (the kernel made the room before, `reserve_pager_note`: a call that did not (a host test's) has the room made here, where nothing is lost for its failing)
+        let _ = self.reserve_gone(0);
         r
+    }
+
+    /// Make the room for the note of one more pager VMO's going (call before `create_pager_in`; NO_MEMORY, nothing changed): the notes owed and the pager VMOs held are all
+    /// within the room, so the free of any of them never allocates.
+    pub fn reserve_pager_note(&mut self) -> Result<(), abi::status::Status> {
+        self.reserve_gone(1)
+    }
+
+    fn reserve_gone(&mut self, more: usize) -> Result<(), abi::status::Status> {
+        let want = (self.pager_vmos as usize).saturating_add(more);
+        self.gone
+            .try_reserve(want)
+            .map_err(|_| abi::status::Status::NoMemory)
+    }
+
+    /// The pager VMO that went whose waits are still to end (its uid and its pager's object), taken: `None` when none is. The caller ends the family's section, then ends the
+    /// waits (`ksys::pager::pager_send_notice`).
+    pub fn take_gone(&mut self) -> Option<(u64, crate::object::ObjId)> {
+        self.gone.pop()
     }
 
     /// The pager, key and pager object of a VMO made by `create_pager_in`.
@@ -7232,9 +7267,9 @@ impl Vmos {
         self.zero
     }
 
-    /// Is a dirty notice owed to some pager (`take_notice`)?
+    /// Is a dirty notice owed to some pager (`take_notice`), or a pager VMO's going to be told to its pager's waiters (`take_gone`)?
     pub fn has_notices(&self) -> bool {
-        self.notices_due != 0
+        self.notices_due != 0 || !self.gone.is_empty()
     }
 
     /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
@@ -7245,6 +7280,7 @@ impl Vmos {
             && self.need.is_none()
             && self.detached == 0
             && self.dma.pages == 0
+            && self.gone.is_empty()
     }
 
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
@@ -7412,6 +7448,24 @@ impl Vmos {
         }
     }
 
+    /// A pager VMO's last reference went (`release_last`): it is no longer counted among the room made for notes, and its note ("gone") is left for the memory worker, which
+    /// ends the waits for its pages BAD_HANDLE after the family's section (the room was made when the VMO was). A frame of its own (KT13).
+    #[inline(never)]
+    fn pager_vmo_left(&mut self, slot_i: usize) {
+        let gone = self
+            .slots
+            .get(slot_i)
+            .and_then(|s| s.vmo.as_ref())
+            .and_then(|v| v.pager.map(|t| (v.uid, t.obj())));
+        if let Some((uid, obj)) = gone {
+            self.pager_vmos = self.pager_vmos.saturating_sub(1);
+            // (negative control `fault-aread-no-gone-note`: no note is left, and the waits for the VMO's pages are never ended)
+            if let (Some(obj), false) = (obj, cfg!(feature = "fault-aread-no-gone-note")) {
+                self.note_gone(uid, obj);
+            }
+        }
+    }
+
     /// The last reference on VMO `cur` went (`release`): it leaves its slot, its pages go back (at once, or in batches by `drain_dying`) with
     /// their credits, and its parent loses it as a child. The parent, which loses the reference the VMO held on it (`Ok(None)`: none, or a
     /// device VMO; `Err`: the VMO is not there). A frame of its own, the one that holds the `Vmo` (KT13).
@@ -7440,6 +7494,7 @@ impl Vmos {
             // (a pager's VMO that goes owes its pager nothing: the notice is not delivered)
             self.notices_due = self.notices_due.saturating_sub(1);
         }
+        self.pager_vmo_left(slot_i);
         if self.live == 0 {
             self.free_zero(mm);
         }
@@ -7466,6 +7521,19 @@ impl Vmos {
             self.free_slot(slot_i);
         }
         Ok(self.leave_parent(parent, place, cur))
+    }
+
+    /// Put the note of a pager VMO that went on the queue. The room is there (`reserve_pager_note`); a store whose room was not made (a host test's) makes it here.
+    #[inline(never)]
+    fn note_gone(&mut self, uid: u64, obj: crate::object::ObjId) {
+        if self.gone.len() == self.gone.capacity() && self.gone.try_reserve(1).is_err() {
+            debug_assert!(
+                false,
+                "a pager VMO's note has no room: its creation made it"
+            );
+            return;
+        }
+        self.gone.push((uid, obj));
     }
 
     /// A device VMO goes (`release_last`): its frames are not ours, so nothing was charged and nothing is freed. A frame of its own (KT13).

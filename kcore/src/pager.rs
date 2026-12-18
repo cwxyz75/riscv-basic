@@ -27,7 +27,7 @@
 
 use crate::aspace::VmoRef;
 use crate::sched::Tid;
-use crate::sync::{AtomicU32, Ordering};
+use crate::sync::{AtomicU32, AtomicU64, Ordering};
 use abi::status::Status;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -103,17 +103,30 @@ pub const FIELDS: usize = 10;
 /// pager's `OBJ`, and never freed while linked (the waiter's exit always unlinks it, or finds it unlinked by an ender: its result is set). The index's words
 /// are written only under that lock (atomics read `Relaxed`, so the record is `Sync`); the result is the one word the waiter reads without it (`Acquire`,
 /// after the ender's `Release`).
-#[derive(Debug)]
 pub struct WaitNode {
     tid: Tid,
-    vmo: VmoRef,
-    page: u64,
+    /// The page waited for: the VMO's place and uid and the page. Fixed for a thread's wait; a read request's changes between its waits (written by its stepper
+    /// while the node is linked nowhere).
+    vmo_id: AtomicU64,
+    vmo_uid: AtomicU64,
+    page: AtomicU64,
     result: AtomicU32,
     words: [AtomicUsize; FIELDS],
     linked: AtomicBool,
     /// The waiter's effective priority when it began its wait (AVR6, F3): what the starved mark of its area carries when its read finds no frame, so that the
     /// memory worker's unit is lifted to it (CONCURRENCY rule 3). 0 for a record made without one.
     prio: u8,
+    /// A read request's record (AVR2): its address, 0 for a thread's wait. The enders of the index do not wake a request's `tid`: they hand its record to
+    /// the step.
+    req: AtomicUsize,
+    /// A read request's state word (AVR2, INVARIANTS AR1); a thread's node never moves it.
+    word: crate::aread::Word,
+}
+
+impl core::fmt::Debug for WaitNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("WaitNode")
+    }
 }
 
 impl WaitNode {
@@ -126,13 +139,48 @@ impl WaitNode {
     pub fn with_prio(tid: Tid, vmo: VmoRef, page: u64, prio: u8) -> WaitNode {
         WaitNode {
             tid,
-            vmo,
-            page,
+            vmo_id: AtomicU64::new(vmo.id),
+            vmo_uid: AtomicU64::new(vmo.uid),
+            page: AtomicU64::new(page),
             result: AtomicU32::new(0),
             words: [const { AtomicUsize::new(0) }; FIELDS],
             linked: AtomicBool::new(false),
             prio,
+            req: AtomicUsize::new(0),
+            word: crate::aread::Word::new(),
         }
+    }
+
+    /// The node of a read request made by thread `tid` at priority `prio` (AVR2): the key is set by [`WaitNode::set_key`] before each registration, and the
+    /// record's address by [`WaitNode::set_req`] once the record is in its cell.
+    pub fn request(tid: Tid, prio: u8) -> WaitNode {
+        let mut n = WaitNode::with_prio(tid, VmoRef::NONE, 0, prio);
+        n.word = crate::aread::Word::stepping();
+        n
+    }
+
+    /// The request's record address (0: a thread's node).
+    pub fn req(&self) -> usize {
+        self.req.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Name the request's record (before the node is shared).
+    pub fn set_req(&self, addr: usize) {
+        self.req.store(addr, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The state word (a request's).
+    pub fn state_word(&self) -> &crate::aread::Word {
+        &self.word
+    }
+
+    /// Set the page the node waits for (a request's stepper, with the node linked nowhere: under the pager's `OBJ`, before the link).
+    pub fn set_key(&self, vmo: VmoRef, page: u64) {
+        self.vmo_id
+            .store(vmo.id, core::sync::atomic::Ordering::Relaxed);
+        self.vmo_uid
+            .store(vmo.uid, core::sync::atomic::Ordering::Relaxed);
+        self.page.store(page, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The waiter's effective priority when it began its wait.
@@ -147,7 +195,14 @@ impl WaitNode {
 
     /// The page waited for: `(vmo, page)`.
     pub fn key(&self) -> (VmoRef, u64) {
-        (self.vmo, self.page)
+        let o = core::sync::atomic::Ordering::Relaxed;
+        (
+            VmoRef {
+                id: self.vmo_id.load(o),
+                uid: self.vmo_uid.load(o),
+            },
+            self.page.load(o),
+        )
     }
 
     /// How the wait ended, if it has (`Acquire`: what the ender wrote before its store is seen; the node is unlinked and the waiter's own once this is
@@ -156,14 +211,28 @@ impl WaitNode {
         decode(self.result.load(Ordering::Acquire))
     }
 
+    /// A request's stepper, which owns the request (STEPPING) and has read the result: clear it for the next wait.
+    pub fn clear_result(&self) {
+        self.result.store(0, Ordering::Relaxed);
+    }
+
     /// The raw result word (`Acquire`).
     pub fn result_word(&self) -> u32 {
         self.result.load(Ordering::Acquire)
     }
 
-    /// The ender's store: the last touch of the node by anyone but its owner (`Release`).
+    /// The ender's store: the last touch of a **thread's** node by anyone but its owner (`Release`).
     pub fn set_result(&self, r: u32) {
         self.result.store(r, Ordering::Release);
+    }
+
+    /// The ender's end of the wait, under the pager's lock, the node already unlinked: a thread's node gets its result (the last touch); a request's
+    /// gets it too, and its word goes `REGISTERED -> STEPPING` (AR1): the ender owns the request now, and its step reads the result.
+    pub fn end(&self, r: u32) {
+        self.set_result(r);
+        if self.req() != 0 {
+            self.word.take();
+        }
     }
 
     /// An index word (under the pager's lock).
@@ -376,14 +445,27 @@ pub trait Waiters {
     fn set(&mut self, id: usize, f: Field, v: usize);
     /// The record's thread and page: `(tid, vmo, page)`.
     fn info(&self, id: usize) -> (Tid, VmoRef, u64);
+    /// The record of the read request the node belongs to (AVR2: its address), 0 for a thread's wait. An ender does not wake a request's thread: it hands the
+    /// record to the step ([`Woken`]).
+    fn req(&self, _id: usize) -> usize {
+        0
+    }
     /// The record's waiter's effective priority when it began its wait (0 where records carry none).
     fn prio(&self, _id: usize) -> u8 {
         0
     }
     /// Mark the record linked (true) or not (false).
     fn mark_linked(&mut self, id: usize, on: bool);
-    /// Store the result of `id`, which was unlinked: the last touch of the record.
+    /// Store the result of `id`, which was unlinked: the last touch of a thread's record (a request's word also goes `REGISTERED -> STEPPING`, `WaitNode::end`).
     fn end(&mut self, id: usize, result: u32);
+}
+
+/// What an ender copies out of a waiter it ended: the thread to wake, or (`req` nonzero) the read request's record, which the ender's thread now owns
+/// (`aread::Word::take`) and steps once the lock is let go (AVR2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Woken {
+    pub tid: Tid,
+    pub req: usize,
 }
 
 /// The order of the index: `(VMO uid, page)`.
@@ -911,7 +993,7 @@ pub fn end_range<W: Waiters + ?Sized>(
     w: &mut W,
     (lo, hi): ((u64, u64), Option<(u64, u64)>),
     result: u32,
-    out: &mut [Tid; BATCH],
+    out: &mut [Woken; BATCH],
 ) -> usize {
     let mut n = 0usize;
     // (negative control `fault-pager-range-from-first`: the range is found by walking from the tree's first entry, not by a descent)
@@ -936,11 +1018,12 @@ pub fn end_range<W: Waiters + ?Sized>(
                 return n;
             }
             let (tid, _, _) = w.info(e);
+            let req = w.req(e);
             let more = w.get(e, Field::RingNext);
             unlink(w, e);
             w.end(e, result);
             if let Some(slot) = out.get_mut(n) {
-                *slot = tid;
+                *slot = Woken { tid, req };
             }
             n = n.saturating_add(1);
             // (the waiter after it took the entry's place; none: the page is done)
@@ -959,13 +1042,13 @@ pub fn end_pages<W: Waiters + ?Sized>(
     w: &mut W,
     (uid, first, end): (u64, u64, u64),
     result: u32,
-    out: &mut [Tid; BATCH],
+    out: &mut [Woken; BATCH],
 ) -> usize {
     end_range(w, ((uid, first), Some((uid, end))), result, out)
 }
 
 /// End up to [`BATCH`] waits of any page (the pager's death or destruction: the first entry each time).
-pub fn end_all<W: Waiters + ?Sized>(w: &mut W, result: u32, out: &mut [Tid; BATCH]) -> usize {
+pub fn end_all<W: Waiters + ?Sized>(w: &mut W, result: u32, out: &mut [Woken; BATCH]) -> usize {
     end_range(w, ((0, 0), None), result, out)
 }
 

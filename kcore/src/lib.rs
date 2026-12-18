@@ -25,6 +25,7 @@
 extern crate alloc;
 
 pub mod aiatree;
+pub mod aread;
 pub mod arena;
 pub mod asid;
 pub mod aspace;
