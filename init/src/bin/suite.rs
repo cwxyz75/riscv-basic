@@ -53294,6 +53294,43 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
     Ok(())
 }
 
+/// A read request gives the bytes `vmo_read` gives, at any offset and length (the launch-rate fix: the step copies from the frames a word at a time and the result takes words,
+/// with a part of a word at either end): the whole of the busybox image, read in pieces of random length from random alignments, compared piece by piece with `vmo_read`.
+fn a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/busybox")?;
+    let mut sync = vec![0u8; abi::limits::MAX_MSG_BYTES];
+    let mut asked = vec![0u8; abi::limits::MAX_MSG_BYTES];
+    let (mut at, end) = (off, off + len);
+    let mut seed = 12345u64;
+    let mut pieces = 0u32;
+    while at < end {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let n = (((seed >> 33) as usize) % abi::limits::MAX_MSG_BYTES + 1).min((end - at) as usize);
+        let r = sys::vmo_read(bi, at, sync.as_mut_ptr(), n);
+        ensure_eq!(r.status, 0, "vmo_read of {n} bytes at {at}");
+        let q = sys::vmo_read_async(bi, at, n as u64, 0);
+        ensure_eq!(q.status, 0, "vmo_read_async of {n} bytes at {at}");
+        let h = q.a1 as u64;
+        let g = sys::vmo_read_result(h, asked.as_mut_ptr(), n);
+        sys::handle_close(h);
+        ensure_eq!(g.status, 0, "vmo_read_result of {n} bytes at {at}");
+        ensure_eq!(g.a2, n, "the result's length at {at}");
+        let at_diff = sync[..n].iter().zip(&asked[..n]).position(|(x, y)| x != y);
+        ensure!(
+            at_diff.is_none(),
+            "the request's bytes differ from vmo_read's at {:?} of {n} bytes at {at}",
+            at_diff
+        );
+        at += n as u64;
+        pieces += 1;
+    }
+    ensure!(pieces >= 3, "the image was read in {pieces} pieces");
+    Ok(())
+}
+
 /// AVR5 (OD416): a read request that waits for a pager nobody serves is cancelled by its close or by its program's end, and **no thread ever existed**, so the paying job's
 /// ledger is what it was and its thread count one before, while the request waits and after. `hello aread` (a program in a job of its own) makes a `rt::aread::Reader`
 /// on a VMO of its own pager (as a server reads a client's strings), says `start`, `ready` once the pager has been asked and `cancelled` when told `c` (the reader dropped);
@@ -61650,6 +61687,10 @@ pub fn app_main() -> i32 {
         (
             "a_stalled_strings_pager_ends_with_its_client",
             a_stalled_strings_pager_ends_with_its_client,
+        ),
+        (
+            "a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length",
+            a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length,
         ),
         (
             "a_cancelled_read_request_returns_its_memory",
