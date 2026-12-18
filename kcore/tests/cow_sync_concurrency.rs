@@ -32,7 +32,7 @@ mod common;
 #[cfg(shuttle)]
 mod real {
     use super::common::FakeMem;
-    use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
+    use kcore::aspace::{Access, AddressSpace, ChildMode, VmoRef, Vmos};
     use kcore::frame::FrameDb;
     use kcore::job::{JobId, Jobs, Limits};
     use kcore::pagetable::{PageTable, Perms};
@@ -57,8 +57,8 @@ mod real {
         mm: Mm<FakeMem>,
         vmos: Vmos,
         jobs: Jobs,
-        root: u64,
-        child: u64,
+        root: VmoRef,
+        child: VmoRef,
     }
 
     struct World {
@@ -82,7 +82,7 @@ mod real {
         let child = vmos
             .child_prepare(
                 &mut jobs,
-                root,
+                root.id,
                 0,
                 PAGES,
                 job,
@@ -90,7 +90,7 @@ mod real {
                 vmos.host_uids(2),
             )
             .unwrap();
-        vmos.child_attach(&mut jobs, child, root, 0, PAGES, ChildMode::Private);
+        vmos.child_attach(&mut jobs, child.id, root.id, 0, PAGES, ChildMode::Private);
         let mut spaces = Vec::new();
         for owner in 1..=3u64 {
             let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
@@ -179,7 +179,7 @@ mod real {
         let spaces: Vec<_> = w.spaces.iter().map(|s| s.lock().unwrap()).collect();
         let f = w.fam.lock().unwrap();
         let zero = f.vmos.zero_pfn();
-        if f.vmos.frame(f.child, page) == zero {
+        if f.vmos.frame(f.child.id, page) == zero {
             return;
         }
         let shown = spaces[2]
@@ -189,7 +189,7 @@ mod real {
         assert!(
             shown.is_none() || shown != zero,
             "a logger reported done while space 3 still shows the zero frame at the child's page {page} (root {:#x})",
-            f.root
+            f.root.id
         );
     }
 

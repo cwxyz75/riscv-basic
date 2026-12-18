@@ -40,7 +40,7 @@
 
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, ChildMode, FaultError, VmoTotals, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, FaultError, VmoRef, VmoTotals, Vmos};
 use kcore::buddy::AuditError;
 use kcore::frame::{FrameDb, FrameSource, Pfn, Record};
 use kcore::job::{JobId, Jobs, JobsAt, Limits, Resource};
@@ -252,6 +252,8 @@ struct Acc {
     /// `FRAME` held to the section's end (`mm`, `jobs_mm`).
     frame: Option<FrameGuard>,
     fam: Option<(usize, MutexGuard<'static, Vmos>)>,
+    /// The empty store a section on a VMO that is gone (its place holds another now, or none) is opened over: `Vmos::default()`, as the kernel's void.
+    void: Vmos,
     transit: i64,
 }
 
@@ -300,6 +302,7 @@ impl Acc {
             open,
             frame: None,
             fam: None,
+            void: Vmos::default(),
             transit: 0,
         }
     }
@@ -366,6 +369,15 @@ impl Acc {
         }
     }
 
+    /// Open family `i`'s section (the one open already stays).
+    fn open_family(&mut self, i: usize) {
+        if self.fam.as_ref().map(|f| f.0) != Some(i) {
+            self.close();
+            self.fam = Some((i, self.sys.fams[i].lock().unwrap()));
+            self.open.store(i, Ordering::Relaxed);
+        }
+    }
+
     /// Hold the gate and `FRAME` to the section's end (what asks for the frame database or the ledger outright).
     fn tail(&mut self) {
         if self.frame.is_none() {
@@ -383,13 +395,24 @@ impl Drop for Acc {
 }
 
 impl MemAccess<SharedMem> for Acc {
-    fn fam_keyed(&mut self, id: u64, key: u64) -> Sec<'_, SharedMem> {
-        // (a family's key is its tag here; a lookup by id reads the tag in its high half)
-        let i = if key != 0 { key } else { id >> 32 } as usize - 1;
-        if self.fam.as_ref().map(|f| f.0) != Some(i) {
+    fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, SharedMem> {
+        // (a family's key is its tag here; a lookup by id reads the tag in its high half. The uid is compared, as the kernel's: a place that holds another
+        // VMO now, or none, is the empty store's section; id 0 names no VMO, so a section opened for none is the family's)
+        let i = if key != 0 {
+            key
+        } else {
+            u64::from(Vmos::tag_of(r.id))
+        } as usize
+            - 1;
+        self.open_family(i);
+        let gone = r.id != 0 && self.fam.as_ref().map(|(_, g)| g.uid(r.id)) != Some(Some(r.uid));
+        if gone {
             self.close();
-            self.fam = Some((i, self.sys.fams[i].lock().unwrap()));
-            self.open.store(i, Ordering::Relaxed);
+            return Sec {
+                mm: &mut self.mm,
+                vmos: &mut self.void,
+                jobs: &mut self.ledger,
+            };
         }
         let (_, g) = self.fam.as_mut().unwrap();
         Sec {
@@ -397,6 +420,19 @@ impl MemAccess<SharedMem> for Acc {
             vmos: &mut **g,
             jobs: &mut self.ledger,
         }
+    }
+    fn family_of(&mut self, r: VmoRef) -> Sec<'_, SharedMem> {
+        // (by the tag in the id's high half, with no uid check)
+        self.open_family(Vmos::tag_of(r.id) as usize - 1);
+        let (_, g) = self.fam.as_mut().unwrap();
+        Sec {
+            mm: &mut self.mm,
+            vmos: &mut **g,
+            jobs: &mut self.ledger,
+        }
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, abi::status::Status> {
+        Ok(self.void.host_uids(n))
     }
     fn fresh(&mut self) -> Result<Sec<'_, SharedMem>, abi::status::Status> {
         Err(abi::status::Status::NoMemory) // (the families are made before the threads start)
@@ -593,7 +629,7 @@ impl Sys {
 
 /// A write of `v` to page `page` of A's member `m` (space `m`), the way hardware does it: a write fault until the translation allows it, the
 /// copy log synced under A after each fault.
-fn store(sys: &'static Sys, a_src: u64, m: usize, page: u64, v: u8) {
+fn store(sys: &'static Sys, a_src: VmoRef, m: usize, page: u64, v: u8) {
     let mut s0 = sys.spaces[0].lock().unwrap();
     let mut s1 = sys.spaces[1].lock().unwrap();
     let mut acc = Acc::new(sys);
@@ -615,6 +651,11 @@ fn store(sys: &'static Sys, a_src: u64, m: usize, page: u64, v: u8) {
         common::sync_every_copy([&mut *s0, &mut *s1].into_iter(), f.mm, f.vmos);
     }
     panic!("the store never resolved");
+}
+
+/// The first of `n` uids never given before, for the VMOs the setup makes (the host counter every store shares).
+fn uids(n: u64) -> u64 {
+    Vmos::default().host_uids(n)
 }
 
 fn run(mutant: u8) {
@@ -644,17 +685,32 @@ fn run(mutant: u8) {
         .map(|_| AddressSpace::new(PageTable::new(&mut mm).unwrap()))
         .collect();
     // A: a source written, a snapshot child of it; each mapped in its own space
-    let a_src = fams[A].create_in(&mut jobs, PAGES, job).unwrap();
+    let a_src = fams[A].create_in(&mut jobs, PAGES, job, uids(1)).unwrap();
     for p in 0..PAGES {
         fams[A]
-            .write(&mut mm, &mut jobs, a_src, p * PAGE, &[10 + p as u8])
+            .write(&mut mm, &mut jobs, a_src.id, p * PAGE, &[10 + p as u8])
             .unwrap();
     }
     fams[A].reserve_n(2).unwrap();
     let a_child = fams[A]
-        .child_prepare(&mut jobs, a_src, 0, PAGES, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            a_src.id,
+            0,
+            PAGES,
+            job,
+            ChildMode::Snapshot,
+            uids(2),
+        )
         .unwrap();
-    fams[A].child_attach(&mut jobs, a_child, a_src, 0, PAGES, ChildMode::Snapshot);
+    fams[A].child_attach(
+        &mut jobs,
+        a_child.id,
+        a_src.id,
+        0,
+        PAGES,
+        ChildMode::Snapshot,
+    );
     spaces[0]
         .map_region(&mut fams[A], BASE[0], PAGES, a_src, 0, Perms::RW)
         .unwrap();
@@ -662,29 +718,31 @@ fn run(mutant: u8) {
         .map_region(&mut fams[A], BASE[1], PAGES, a_child, 0, Perms::RW)
         .unwrap();
     // B: a VMO written (its child is made by a thread)
-    let b_vmo = fams[B].create_in(&mut jobs, PAGES, job).unwrap();
+    let b_vmo = fams[B].create_in(&mut jobs, PAGES, job, uids(1)).unwrap();
     for p in 0..PAGES {
         fams[B]
-            .write(&mut mm, &mut jobs, b_vmo, p * PAGE, &[50 + p as u8])
+            .write(&mut mm, &mut jobs, b_vmo.id, p * PAGE, &[50 + p as u8])
             .unwrap();
     }
     // C: a pager's VMO, mapped in space 2; D: the supply's source, written
     let pager = 7;
-    let c_vmo = fams[C].create_pager_in(&mut jobs, PAGES, job, (pager, None), 0);
+    let c_vmo = fams[C].create_pager_in(&mut jobs, PAGES, job, (pager, None), 0, uids(1));
     spaces[2]
         .map_region(&mut fams[C], BASE[2], PAGES, c_vmo, 0, Perms::R)
         .unwrap();
-    let d_vmo = fams[D].create_in(&mut jobs, PAGES, job).unwrap();
+    let d_vmo = fams[D].create_in(&mut jobs, PAGES, job, uids(1)).unwrap();
     for p in 0..PAGES {
         fams[D]
-            .write(&mut mm, &mut jobs, d_vmo, p * PAGE, &[90 + p as u8])
+            .write(&mut mm, &mut jobs, d_vmo.id, p * PAGE, &[90 + p as u8])
             .unwrap();
     }
     // E: a small DMA VMO, and one of more pages than a range step
     fams[E].set_dma_total_cap(DMA_PAGES + 2);
-    let e_small = fams[E].create_dma_in(&mut mm, &mut jobs, 2, job).unwrap();
+    let e_small = fams[E]
+        .create_dma_in(&mut mm, &mut jobs, 2, job, uids(1))
+        .unwrap();
     let e_vmo = fams[E]
-        .create_dma_in(&mut mm, &mut jobs, DMA_PAGES, job)
+        .create_dma_in(&mut mm, &mut jobs, DMA_PAGES, job, uids(1))
         .unwrap();
     drop(mm);
     // (what the setup made is published, as the sections' ends would have published it)
@@ -740,7 +798,7 @@ fn run(mutant: u8) {
                 .vmos
                 .child_prepare(
                     f.jobs,
-                    b_vmo,
+                    b_vmo.id,
                     0,
                     PAGES,
                     job,
@@ -749,21 +807,21 @@ fn run(mutant: u8) {
                 )
                 .unwrap();
             f.vmos
-                .child_attach(f.jobs, c, b_vmo, 0, PAGES, ChildMode::Snapshot);
+                .child_attach(f.jobs, c.id, b_vmo.id, 0, PAGES, ChildMode::Snapshot);
             c
         };
         sys.check();
         {
             let mut acc = Acc::new(sys);
             let f = acc.fam(b_vmo);
-            f.vmos.decommit(f.mm, f.jobs, b_vmo, 0, 2).unwrap();
+            f.vmos.decommit(f.mm, f.jobs, b_vmo.id, 0, 2).unwrap();
         }
         sys.check();
         let mut acc = Acc::new(sys);
         let f = acc.fam(child);
         for p in 0..PAGES {
             let mut b = [0u8; 1];
-            f.vmos.read(f.mm, child, p * PAGE, &mut b).unwrap();
+            f.vmos.read(f.mm, child.id, p * PAGE, &mut b).unwrap();
             assert_eq!(b[0], 50 + p as u8, "B's child page {p} keeps the snapshot");
         }
         child
@@ -808,14 +866,14 @@ fn run(mutant: u8) {
         for id in [e_small, e_vmo] {
             let mut acc = Acc::new(sys);
             let f = acc.fam(id);
-            f.vmos.release(f.mm, f.jobs, id).unwrap();
+            f.vmos.release(f.mm, f.jobs, id.id).unwrap();
             drop(acc);
             sys.check();
         }
         loop {
             let more = {
                 let mut acc = Acc::new(sys);
-                let f = acc.fam_keyed(0, E as u64 + 1);
+                let f = acc.fam_keyed(VmoRef::NONE, E as u64 + 1);
                 f.vmos.drain_dying(f.mm, f.jobs, 16)
             };
             if !more {
@@ -887,7 +945,7 @@ fn run(mutant: u8) {
         (C, c_vmo),
         (D, d_vmo),
     ] {
-        fams[f].release(&mut mm, jobs, id).unwrap();
+        fams[f].release(&mut mm, jobs, id.id).unwrap();
     }
     for f in fams.iter_mut() {
         f.drain_all(&mut mm, jobs);
