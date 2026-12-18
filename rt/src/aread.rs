@@ -104,8 +104,9 @@ pub struct Advance {
     /// `Pending`: the read goes on (the request that fired was not complete, or the next one was started). `Ready(Ok(()))`: every byte is in the sink. `Ready(Err(c))`:
     /// the read ended with this status; the sink holds what it had.
     pub poll: Poll<Result<(), i32>>,
-    /// Whether the handle to bind is no longer the one that was bound (a binding is `ONESHOT`: it is spent when it fires and ends with its handle): bind
-    /// [`Reader::handle`] again, under the same key. Always true with `Pending`.
+    /// Whether the handle to bind is a new one (the binding of a finished request ended with its handle): bind [`Reader::handle`] under the same key. When it is
+    /// false with `Pending`, the request is the same one and its `ONESHOT` binding is still there, disarmed by its report: arm it again
+    /// ([`crate::service::Core::rearm_read`]).
     pub rebind: bool,
 }
 
@@ -209,7 +210,7 @@ impl Reader {
             Poll::Pending => {
                 return Advance {
                     poll: Poll::Pending,
-                    rebind: true,
+                    rebind: false,
                 }
             }
             Poll::Ready(r) => r,

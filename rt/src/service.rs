@@ -289,6 +289,12 @@ impl<C> Core<C> {
         l.handle().is_some_and(|h| self.bind_request(h, key))
     }
 
+    /// Arm the `ONESHOT` binding of `key` again: the request it names reported and was not complete when taken ([`crate::aread::Advance`] with `Pending` and no
+    /// `rebind`), so its binding, which a report disarms and only the closing of its handle ends, must be armed to report once more.
+    pub fn rearm_read(&mut self, key: u64) -> bool {
+        sys::port_rearm(self.port, key).status == 0
+    }
+
     fn bind_request(&mut self, handle: u64, key: u64) -> bool {
         sys::port_bind_flags(
             self.port,

@@ -479,7 +479,7 @@ fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
 /// What [`Load::advance`] says.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoadStep {
-    /// The load goes on, waiting for the read request [`Load::handle`] names. `rebind`: that is not the handle that was bound (bind it again under the same key).
+    /// The load goes on, waiting for the read request [`Load::handle`] names. `rebind`: that is a new request's handle (bind it under the same key); else the request is the same one and its binding is to be armed again (`Core::rearm_read`).
     Waiting { rebind: bool },
     /// The load is over: the started process's handle (narrowed to [`caller_rights`]), or the error. Everything the load made is released on an error.
     Done(Result<u64, SpawnError>),
@@ -490,7 +490,7 @@ pub enum LoadStep {
 /// of them the machine does what the one-shot loader does between two reads of its source (make the VMOs, relocate, map, build the stack), none of which waits for
 /// the image. The requests are charged to the `job` the program runs in.
 ///
-/// The caller binds [`Load::handle`] under a key of its own (`Core::bind_load`), calls [`Load::advance`] when the key fires, and binds again when it says `rebind`.
+/// The caller binds [`Load::handle`] under a key of its own (`Core::bind_load`), calls [`Load::advance`] when the key fires, and binds again when it says `rebind` (else arms the binding again).
 /// **Dropping a `Load` cancels it**: the pending request is closed and what the load made (the process, the VMOs) is released, its handles closed. The one-shot
 /// `spawn_*` functions, which read a trusted image, do not use it.
 pub struct Load {
@@ -608,7 +608,11 @@ impl Load {
                     Err(c) => {
                         // (a refusal of the request, or of the room for the bytes: the load ends, and releases what it made)
                         self.machine.abort(&mut SysEnv);
-                        Some(Err(SpawnError::Sys(c)))
+                        Some(Err(if c == abi::status::Status::NoMemory.code() {
+                            SpawnError::TooBig
+                        } else {
+                            SpawnError::Sys(c)
+                        }))
                     }
                 }
             }

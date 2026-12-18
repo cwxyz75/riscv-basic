@@ -509,6 +509,11 @@ pub enum Fed {
     Sink(i32),
 }
 
+/// The most bytes of an image the machine holds while it parses (the header, the tables, the notes read so far): a larger header region is `TooBig`. The one-shot
+/// loader holds a window of 4 KiB and walks any size, but each parse here begins again over what is held, and a hostile image (a note segment or a relocation table the
+/// size of the VMO) must not make the server hold and re-walk memory the size of the image. 8 MiB holds 350,000 relocations.
+pub const MAX_RESIDENT: u64 = 8 << 20;
+
 const WINDOW_FIRST: u64 = 16 * 1024;
 const WINDOW_SHIFT_MAX: u32 = 6;
 
@@ -530,6 +535,7 @@ pub struct Machine {
     handles: Vec<u64>,
     moved: bool,
     resident: Resident,
+    held: u64,
     misses: u32,
     /// Asked for last: the `Vec` read's offset and length.
     asked: Option<(u64, u64)>,
@@ -551,6 +557,7 @@ impl Machine {
             handles,
             moved: false,
             resident: Resident::new(len),
+            held: 0,
             misses: 0,
             asked: None,
             parsed: None,
@@ -610,9 +617,11 @@ impl Machine {
                 if bytes.len() as u64 != want || bytes.is_empty() {
                     return self.fail(env, SpawnError::BadElf);
                 }
+                let n = bytes.len() as u64;
                 if !self.resident.insert(at, bytes) {
                     return self.fail(env, SpawnError::TooBig);
                 }
+                self.held += n;
                 self.parse(env)
             }
             (Phase::Segment, Fed::Vmo) => self.after_segment(env),
@@ -627,10 +636,13 @@ impl Machine {
         w
     }
 
-    fn want_vec(&mut self, at: u64) -> Step {
+    fn want_vec<E: Env>(&mut self, env: &mut E, at: u64) -> Step {
         let len = self
             .window()
             .min(self.resident.gap_end(at).saturating_sub(at));
+        if self.held.saturating_add(len) > MAX_RESIDENT {
+            return self.fail(env, SpawnError::TooBig);
+        }
         self.asked = Some((at, len));
         Step::Read(Want {
             offset: at,
@@ -644,14 +656,14 @@ impl Machine {
         self.resident.take_missing();
         let parsed = elf::parse_source(&self.resident);
         if let Some(at) = self.resident.take_missing() {
-            return self.want_vec(at);
+            return self.want_vec(env, at);
         }
         let Ok(parsed) = parsed else {
             return self.fail(env, SpawnError::BadElf);
         };
         let note = elf::abi_note_source(&self.resident);
         if let Some(at) = self.resident.take_missing() {
-            return self.want_vec(at);
+            return self.want_vec(env, at);
         }
         let running = env.running_abi();
         if !abi_ok(note, running) {
@@ -659,6 +671,7 @@ impl Machine {
         }
         // (the header, the tables and the note are checked: nothing of them is kept)
         self.resident = Resident::new(0);
+        self.held = 0;
         let proc = match create_process(env, self.job, &self.startup, &self.handles) {
             Ok(p) => p,
             Err(e) => return self.fail(env, e),

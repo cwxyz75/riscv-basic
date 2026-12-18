@@ -62079,6 +62079,10 @@ pub fn app_main() -> i32 {
             a_long_read_is_a_sequence_of_requests,
         ),
         (
+            "a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing",
+            a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing,
+        ),
+        (
             "a_callers_death_cancels_its_requests",
             a_callers_death_cancels_its_requests,
         ),
@@ -62914,6 +62918,139 @@ fn a_long_read_is_a_sequence_of_requests() -> Outcome {
         "A's sixteen requests and B's three were each freed once"
     );
     for h in [sink_vmo, port, v, pager, ch, ja, jb] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `rt::spawn::Load` over a client's pager VMO: the test program's own image is supplied to a pager VMO a page at a time as the load asks for it, two loads at once
+/// (each in a job of its own, bound on the test's port with `Core::bind_load`); the first starts its process, the second is dropped in the middle of its reads, and its
+/// job has no process and no charge left.
+fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() -> Outcome {
+    use rt::service::Core;
+    use rt::spawn::{ImageRef, Load, LoadStep};
+    let image = IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let root = root_job()?;
+    let (ja, jb) = (
+        job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?,
+        job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?,
+    );
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let pages = size.div_ceil(4096);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    let port = port()?;
+    ok(
+        sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
+        "bind the pager's channel",
+    )?;
+    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let img = ImageRef {
+        vmo: v,
+        offset: 0,
+        len: size,
+    };
+    let mut a =
+        Some(Load::start(img, b"x", &[], ja).map_err(|e| ar_err(&format!("start A {e:?}"), 0))?);
+    let mut b =
+        Some(Load::start(img, b"x", &[], jb).map_err(|e| ar_err(&format!("start B {e:?}"), 0))?);
+    ensure!(
+        a.as_ref().is_some_and(|l| core.bind_load(l, AR_KEY_A)),
+        "bind A"
+    );
+    ensure!(
+        b.as_ref().is_some_and(|l| core.bind_load(l, AR_KEY_B)),
+        "bind B"
+    );
+    let (mut a_steps, mut b_steps) = (0u32, 0u32);
+    let mut started = 0u64;
+    for _ in 0..20_000 {
+        if started != 0 && b.is_none() {
+            break;
+        }
+        let w = sys::port_wait(port, sys::clock_get() + 3000);
+        ensure!(
+            w.status == 0,
+            "the loads stalled: status {}, A {a_steps} steps, B {b_steps}",
+            w.status
+        );
+        match w.a1 as u64 {
+            AR_KEY_PAGER => {
+                let mut asked = Vec::new();
+                loop {
+                    let mut m = [0u8; 40];
+                    let r = sys::channel_read(ch, m.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+                    if r.status != 0 || r.a1 != 40 {
+                        break;
+                    }
+                    asked.push(u64::from_le_bytes(m[8..16].try_into().unwrap_or([0; 8])) / 4096);
+                }
+                for p in asked.into_iter().rev() {
+                    let src = ok(sys::vmo_create(1), "source")?.a1 as u64;
+                    let from = (p * 4096) as usize;
+                    let mut page = [0u8; 4096];
+                    let n = bytes.len().saturating_sub(from).min(4096);
+                    page[..n].copy_from_slice(&bytes[from..from + n]);
+                    ensure_eq!(
+                        st(sys::vmo_write(src, 0, page.as_ptr(), 4096)),
+                        Some(S::Ok),
+                        "fill"
+                    );
+                    let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+                    sys::handle_close(src);
+                    ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
+                }
+            }
+            AR_KEY_A => {
+                let Some(l) = a.as_mut() else { continue };
+                a_steps += 1;
+                match l.advance() {
+                    LoadStep::Waiting { rebind } => {
+                        ensure!(rebind, "a finished read's next is a new request");
+                        ensure!(core.bind_load(l, AR_KEY_A), "bind A's next read");
+                    }
+                    LoadStep::Done(Ok(h)) => {
+                        started = h;
+                        a = None;
+                    }
+                    LoadStep::Done(Err(e)) => return Err(ar_err(&format!("A failed {e:?}"), 0)),
+                }
+            }
+            AR_KEY_B => {
+                let Some(l) = b.as_mut() else { continue };
+                b_steps += 1;
+                match l.advance() {
+                    LoadStep::Waiting { rebind } => {
+                        ensure!(rebind, "a finished read's next is a new request");
+                        ensure!(core.bind_load(l, AR_KEY_B), "bind B's next read");
+                        if b_steps == 2 {
+                            // (in the middle of its reads, with its process made and a segment's VMO filling: dropping the load cancels)
+                            b = None;
+                        }
+                    }
+                    LoadStep::Done(_) => return Err(ar_err("B finished before it was dropped", 0)),
+                }
+            }
+            _ => return Err(ar_err("an event under an unknown key", 0)),
+        }
+    }
+    ensure!(
+        started != 0 && b.is_none(),
+        "A started ({started}) and B was dropped"
+    );
+    job_settled_within(jb, R::KernelBytes, 0, 5000)?;
+    job_is(jb, R::IpcBytes, 0)?;
+    let _ = ok(sys::process_kill(started, 7), "end A's process")?;
+    wait_ended(started, 5000)?;
+    sys::handle_close(started);
+    for h in [port, v, pager, ch, ja, jb] {
         sys::handle_close(h);
     }
     Ok(())

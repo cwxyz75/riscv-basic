@@ -880,3 +880,29 @@ fn the_resident_source_refuses_what_it_has_not_and_says_where() {
     assert_eq!(r.take_missing(), None);
     assert_eq!(Source::len(&r), 100);
 }
+
+/// A hostile image: a note segment the size of the file, filled with empty notes (each well formed), would have the machine hold and re-walk the whole image. The
+/// header region it holds is bounded: the load is `TooBig` after at most `MAX_RESIDENT` bytes read, in a handful of reads, and leaves nothing.
+#[test]
+fn a_header_region_the_size_of_the_image_is_too_big_after_a_bounded_read() {
+    let mut r = Rng(9);
+    let img = image(
+        false,
+        0x1_0010,
+        &[Seg {
+            flags: PF_R | PF_X,
+            vaddr: 0x1_0000,
+            data: r.bytes(0x400),
+            memsz: 0x400,
+        }],
+        &[],
+        Some(&vec![0u8; 40 << 20]),
+        0,
+    );
+    let (env, res, reads) = machine(&img, None, None, None);
+    assert_eq!(res, Err(SpawnError::TooBig));
+    let total: u64 = reads.iter().map(|r| r.1).sum();
+    assert!(total <= svc::aload::MAX_RESIDENT, "{total} bytes read");
+    assert!(reads.len() <= 20, "{} reads", reads.len());
+    assert!(env.is_clean());
+}
