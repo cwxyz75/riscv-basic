@@ -37,6 +37,7 @@ fault-s5-no-recheck = []
 fault-wait-prio-zero = []
 # AVR6 F3: the mark of a first-marked area carries the claimed waiter's priority only, not the best of the waiters linked before it was marked (`the_starved_mark_carries_the_best_of_the_waiters_linked_before_it`).
 fault-starved-no-best = []
+fault-prio-max-ever = ["kcore/fault-prio-max-ever"]
 fault-settle-skip = []
 fault-decommit-no-flush = []
 # AVR6's negative controls (`tests/swap_events.rs` must fail with each): a write's answer flushes only its own area (a read starved in another area is left with no event), the entry to

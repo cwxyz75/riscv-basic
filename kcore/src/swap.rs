@@ -271,6 +271,19 @@ mod knobs {
 #[cfg(feature = "test-knobs")]
 pub use knobs::{entry_state, set_knob};
 
+/// Does a test's knob withhold the frame from a read (`false` in every build without `test-knobs`)? The look that ends a starved read asks it, so that it sees what the
+/// read saw.
+pub fn frames_withheld() -> bool {
+    #[cfg(feature = "test-knobs")]
+    {
+        knobs::withhold_in()
+    }
+    #[cfg(not(feature = "test-knobs"))]
+    {
+        false
+    }
+}
+
 /// The swap figures a stall report prints: writes in flight, reads in flight, the waiters registered, the starved marks (a bitmask).
 pub fn stall_figures() -> (u64, u64, u64, u64) {
     (

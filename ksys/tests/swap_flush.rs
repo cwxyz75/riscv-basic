@@ -808,6 +808,43 @@ fn the_starved_mark_carries_the_best_of_the_waiters_linked_before_it() {
 }
 
 #[test]
+fn the_starved_mark_falls_with_the_waiter_that_had_the_priority() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    for p in [1u64, 2] {
+        let i = w.stage(0, v, p);
+        w.answer(0, i).unwrap();
+    }
+    w.exhaust();
+    // a real-time waiter links and leaves; a normal one stays: the mark's priority is the normal one's (inheritance, not a lift that outlives its cause)
+    let rt = Box::new(WaitNode::with_prio(74, v, 1, 60));
+    let normal = Box::new(WaitNode::with_prio(75, v, 2, 5));
+    w.link_raw(0, &rt);
+    w.link_raw(0, &normal);
+    let obj = w.pagers[0].obj;
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        w.env.list(&mut p.waiters, &mut |l| {
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &rt);
+        })
+    })
+    .unwrap();
+    w.flush(0);
+    assert!(ks::is_starved(w.pagers[0].slot));
+    assert_eq!(
+        ks::starved_best(),
+        Some(5),
+        "the mark carries the best of the waiters that are linked now, not the best that ever was"
+    );
+    ipc::with_pager(w.env.reg(), obj, |p| {
+        w.env.list(&mut p.waiters, &mut |l| {
+            let _ = klock::waitlist::WaitIndex::remove_own(l, &normal);
+        })
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_refused_write_wakes_room_waiters_and_flushes_other_starved_areas() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world(2);

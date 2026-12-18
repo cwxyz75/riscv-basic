@@ -258,10 +258,64 @@ pub struct PagerIndex {
     pub again: bool,
     /// The stall report's diagnostic (T370): the status code of the last request write on the pager's channel (0: written; `i32::MIN`: none yet). Never read by a decision.
     pub last_write: i32,
-    /// The best priority (`Waiters::prio`) among the waiters linked since the index was last empty (AVR6, F3): a swap area first marked starved carries it, whichever
-    /// waiter's request the flusher claimed. It only falls when the index empties (a waiter that left leaves it as it was: a lift that is too high for a while,
-    /// never one that is too low).
-    pub best: u8,
+    /// How many linked waiters have each effective priority (`Waiters::prio`, 63 for anything above), and which priorities have any (AVR6b, F3): a swap area
+    /// first marked starved carries the best of its waiters, whichever waiter's request the flusher claimed, and it falls when the waiter that had it leaves
+    /// (CONCURRENCY rule 3: inheritance, not a lift that outlives its cause). O(1) to link, unlink and read.
+    pub prios: PrioCounts,
+}
+
+/// The counts of [`PagerIndex::prios`]: a byte a priority (the object is as large as its largest body: every kernel object is charged for it). A level that
+/// 255 waiters reached is **sticky**: it stays set until the index is empty (a lift too high for a while, never too low).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PrioCounts {
+    n: [u8; 64],
+    bits: u64,
+    sticky: u64,
+}
+
+impl PrioCounts {
+    const fn new() -> PrioCounts {
+        PrioCounts {
+            n: [0; 64],
+            bits: 0,
+            sticky: 0,
+        }
+    }
+
+    fn up(&mut self, prio: u8) {
+        let i = usize::from(prio.min(63));
+        if let Some(c) = self.n.get_mut(i) {
+            if *c == u8::MAX {
+                self.sticky |= 1u64 << i;
+            } else {
+                *c = c.saturating_add(1);
+            }
+            self.bits |= 1u64 << i;
+        }
+    }
+
+    fn down(&mut self, prio: u8) {
+        let i = usize::from(prio.min(63));
+        if self.sticky & (1u64 << i) != 0 {
+            return;
+        }
+        if let Some(c) = self.n.get_mut(i) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.bits &= !(1u64 << i);
+            }
+        }
+    }
+
+    /// The best priority with a waiter, 0 with none.
+    pub fn best(&self) -> u8 {
+        if self.bits == 0 {
+            0
+        } else {
+            // (63 - leading zeros: the highest set bit)
+            u8::try_from(63u32.saturating_sub(self.bits.leading_zeros())).unwrap_or(0)
+        }
+    }
 }
 
 /// (By hand: the derived `Debug` of a struct of eleven fields is a frame over the limit, KT13; the fields that only the reports read are left out.)
@@ -298,7 +352,7 @@ impl PagerIndex {
             claimed: false,
             again: false,
             last_write: i32::MIN,
-            best: 0,
+            prios: PrioCounts::new(),
         }
     }
 
@@ -661,8 +715,13 @@ pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
     w.mark_linked(id, true);
     w.head_mut().waiters = w.head().waiters.saturating_add(1);
     let pr = w.prio(id);
-    if pr > w.head().best {
-        w.head_mut().best = pr;
+    // (negative control `fault-prio-max-ever`: the best is the greatest priority seen since the index was last empty, as the first form was)
+    if cfg!(feature = "fault-prio-max-ever") {
+        if pr > w.head().prios.best() {
+            w.head_mut().prios.up(pr);
+        }
+    } else {
+        w.head_mut().prios.up(pr);
     }
     let mut cur = w.head().root;
     let (mut parent, mut left) = (0usize, false);
@@ -699,8 +758,13 @@ pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
 /// next waiter of its page, if one; with none, an unsent request is forgotten (nobody needs the page), and a sending one is the flusher's to finish.
 fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) {
     w.head_mut().waiters = w.head().waiters.saturating_sub(1);
+    let pr = w.prio(id);
+    if !cfg!(feature = "fault-prio-max-ever") {
+        w.head_mut().prios.down(pr);
+    }
     if w.head().waiters == 0 {
-        w.head_mut().best = 0;
+        // (empty: the sticky levels go too)
+        w.head_mut().prios = PrioCounts::new();
     }
     let (p, n) = (w.get(id, Field::RingPrev), w.get(id, Field::RingNext));
     if w.get(id, Field::InTree) == 0 {
@@ -778,9 +842,9 @@ pub fn sending_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
     }
 }
 
-/// The best priority among the waiters linked (AVR6, F3; [`PagerIndex::best`]).
+/// The best priority among the waiters linked now (AVR6, F3; [`PagerIndex::prios`]).
 pub fn best_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
-    w.head().best
+    w.head().prios.best()
 }
 
 /// The entry of `key`, if a waiter names it (a descent).

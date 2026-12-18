@@ -16176,6 +16176,25 @@ impl AvRig {
     }
 
     /// Wait (no sleeping: yields) until `cond` holds, looking at the channels as it goes; false at the deadline.
+    /// [`AvRig::wait`], answering every write request that comes (the swap pager's own work: the machine's idle pass may stage writes into the window while the test
+    /// waits for a read, and a window full of unanswered writes is a read that waits for a window page, not the state the test is after).
+    fn wait_serving_writes(&mut self, ms: u64, cond: &dyn Fn(&AvRig) -> bool) -> bool {
+        let until = sys::clock_get() + ms;
+        loop {
+            self.poll();
+            while let Some(i) = self.find(rt::abi::swap::WRITE, None) {
+                let _ = self.answer(i, 0);
+            }
+            if cond(self) {
+                return true;
+            }
+            if sys::clock_get() >= until {
+                return false;
+            }
+            sys::thread_yield();
+        }
+    }
+
     fn wait(&mut self, ms: u64, cond: &dyn Fn(&AvRig) -> bool) -> bool {
         let until = sys::clock_get() + ms;
         loop {
@@ -16341,13 +16360,18 @@ fn av_rig_once(
     while sys::debug_stat(296) != 0 && sys::clock_get() < until {
         sys::thread_yield();
     }
-    if sys::debug_stat(296) != 0 {
-        println!(
-            "av_rig: the slots did not come back at the end of the test: {} used ({})",
-            sys::debug_stat(296),
+    let left = sys::debug_stat(296);
+    let r = if left != 0 && r.is_ok() {
+        // (a test that ends with its slots still held has left the machine as the next test cannot use it: it fails here, with the figures)
+        ensure!(
+            false,
+            "the slots did not come back at the end of the test: {left} used ({})",
             av_figs()
         );
-    }
+        Ok(())
+    } else {
+        r
+    };
     sys::handle_close(pad);
     r
 }
@@ -16782,8 +16806,28 @@ fn a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory() -> Outcome {
         );
         ensure_eq!(sys::debug_stat(398), 0, "(a) nothing stays registered");
         sys::handle_close(rd);
-        // (b) a flush that is no thread's is the finder
         knob.off();
+        Ok(())
+    })
+}
+
+/// S5 (b), the other half of `a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory`: the reader that finds no frame is **not** the finder: a third reader waits for a window page, one of two
+/// reads in flight is answered (failed), and the flush that answer makes is nobody's: the memory worker's unit ends the starved read NO_MEMORY at once. Its own test, so that the negative control
+/// `fault-swap-keep-s5` shows each half failing alone, with its own message.
+fn a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory() -> Outcome {
+    av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
+        let (_v, _pages) = av_fill_vmo(rig, false)?;
+        ensure_eq!(
+            {
+                let used = sys::debug_stat(296);
+                av_precond(used == 2 * AV_S4_SLOTS);
+                used
+            },
+            2 * AV_S4_SLOTS,
+            "every slot is in use"
+        );
+        ensure_eq!(sys::debug_stat(298), 0, "no write is in flight");
+        // (b) a flush that is no thread's is the finder
         let pages = av_on_swap(rig, Some(0), 3);
         ensure_eq!(pages.len(), 3, "three pages are out on the first area");
         let mut ts = Vec::new();
@@ -17184,7 +17228,8 @@ fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
         AV_PAGE[0].store(want[0], Ordering::SeqCst);
         let t = av_spawn(av_reader, 0)?;
         AV_GO[0].store(1, Ordering::SeqCst);
-        let asked = rig.wait(20_000, &|r| r.find(rt::abi::swap::READ, None).is_some());
+        let asked =
+            rig.wait_serving_writes(20_000, &|r| r.find(rt::abi::swap::READ, None).is_some());
         ensure!(
             asked,
             "the read was asked for (reader done {} status {} pending {} writes in flight {} free {})",
@@ -17242,7 +17287,7 @@ fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
         AV_GO[0].store(1, Ordering::SeqCst);
         AV_GO[1].store(1, Ordering::SeqCst);
         ensure!(
-            rig.wait(20_000, &|r| r
+            rig.wait_serving_writes(20_000, &|r| r
                 .pending
                 .iter()
                 .filter(|q| q.kind == rt::abi::swap::READ)
@@ -61229,6 +61274,10 @@ pub fn app_main() -> i32 {
             a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory,
         ),
         (
+            "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory",
+            a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory,
+        ),
+        (
             "a_starved_entry_marks_before_it_counts",
             a_starved_entry_marks_before_it_counts,
         ),
@@ -62087,7 +62136,7 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them, and so do AVR6's four tests of the swap reads' waits, which attach areas of their own)
-    const SWAP_HEAVY: [&str; 11] = [
+    const SWAP_HEAVY: [&str; 12] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
@@ -62096,6 +62145,7 @@ pub fn app_main() -> i32 {
         "a_swap_read_waits_for_its_window_page",
         "a_swap_read_waits_for_a_frame_a_write_frees",
         "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
+        "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory",
         "a_starved_entry_marks_before_it_counts",
         "a_room_wait_ends_by_a_write_answer_or_no_memory",
         "a_decommit_ends_the_wait_for_a_swapped_page",
