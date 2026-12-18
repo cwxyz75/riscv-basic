@@ -383,7 +383,7 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
     let Some(reg) = registry() else {
         return 0;
     };
-    if sec.dying().is_empty() && !force {
+    if sec.dying().is_quiet() && !force {
         return 0;
     }
     if !thread::paying_enter() {
@@ -403,7 +403,7 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
             slices = slices.saturating_add(1);
             wake::publish_slice();
         }
-        if !more && sec.dying().is_empty() {
+        if !more && sec.dying().is_quiet() {
             break;
         }
         // (KW1: a preemption point between two slices; a switch point on a page fault's path, X7: a pager wait's tick that closed a dead pager's end)

@@ -145,6 +145,12 @@ impl Dying {
         }
     }
 
+    /// Nothing to pay and no watched peer's death to tell of: the call may return with nothing done (a destruction the call finished at once leaves the list empty and
+    /// the death's bit set).
+    pub fn is_quiet(&self) -> bool {
+        self.is_empty() && self.dead == 0
+    }
+
     /// The watched peers the list's destructions destroyed since the last call, as `StepOut::dead_peers`.
     pub fn take_dead_peers(&mut self) -> u8 {
         core::mem::take(&mut self.dead)

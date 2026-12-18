@@ -193,7 +193,7 @@ pub(crate) fn publish_slice() {
 
 /// The slices paid (each a section of its own), counted on this hart (`PerHart::slices_paid`).
 fn pay_dying_in(force: bool) -> u64 {
-    if !force && thread::dying_get().is_empty() {
+    if !force && thread::dying_get().is_quiet() {
         return 0;
     }
     // (a thread that pays further up leaves its list to that loop; `call::pay` takes the mark for the payment itself)
