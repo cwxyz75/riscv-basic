@@ -160,7 +160,11 @@ pub fn reclaim_begin<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> Option
     let (a, b) = step.pick.run?;
     let f = c.mem_mut().fam(step.pick.vmo);
     match f.vmos.range_begin(f.jobs, step.pick.vmo.id, a, b, None) {
-        Ok(true) => Some(RangeCall { id: step.pick.vmo }),
+        Ok(true) => Some(RangeCall {
+            id: step.pick.vmo,
+            first: a,
+            end: b,
+        }),
         _ => None,
     }
 }

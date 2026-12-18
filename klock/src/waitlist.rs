@@ -199,6 +199,10 @@ impl Waiters for WaitIndex<'_> {
         (n.tid(), v, p)
     }
 
+    fn prio(&self, id: usize) -> u8 {
+        self.at(id).prio()
+    }
+
     fn mark_linked(&mut self, id: usize, on: bool) {
         self.at(id).set_linked(on);
     }

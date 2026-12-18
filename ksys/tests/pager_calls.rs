@@ -502,10 +502,10 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
 }
 
 /// OMM1 (owner answer 1, review M3/M4): a reader that went after the request was written is found off the call tail, by the payer of the close that destroyed the reader
-/// (the pager was listed: `pagers_reap`), or by a waiter's 10 ms tick (`pager_wait_tick`).
+/// (the pager was listed: `pagers_reap`); AVR6 deleted the waiter's 10 ms tick, which was the other way a death was found.
 #[test]
 fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_newcomers() {
-    for by_tick in [false, true] {
+    {
         let mut w = world();
         let (vmo, _) = w.pager_vmo(1, 4);
         w.begin(10, vmo, 0).unwrap();
@@ -520,11 +520,7 @@ fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_n
             )
             .unwrap();
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        if by_tick {
-            pager_wait_tick(&mut w.env, &mut mem, w.pobj);
-        } else {
-            assert!(pagers_reap(&mut w.env, &mut mem), "a death was listed");
-        }
+        assert!(pagers_reap(&mut w.env, &mut mem), "a death was listed");
         drop(mem);
         assert_eq!(w.woken(), vec![10], "the waiter fails");
         assert_eq!(w.end(10), Some(Err(Status::PeerClosed)));

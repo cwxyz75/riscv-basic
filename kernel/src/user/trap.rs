@@ -670,6 +670,17 @@ fn collector_stat_of(reg: &kcore::object::Registry<ipc::KObj>, a: [u64; 6]) -> O
     if a[1] == 327 {
         return Some(reg.set_cap_checked(a[2] as usize) as u64);
     }
+    // (AVR6) 399: take free frames until `a[2]` are left (0: until none can be had; the frames are the kernel's, held until 400), answers the frames held; 400: give
+    // every held frame back, answers how many. Test kernels and the release-suite kernel only: the suite's swap tests need a machine with no free frame, which a user
+    // program cannot make (the commit is refused before the frames run out, `user_memory_is_refused_before_the_kernel_runs_dry`)
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if a[1] == 399 {
+        return Some(crate::kmem::hold_frames(a[2]));
+    }
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if a[1] == 400 {
+        return Some(crate::kmem::release_held_frames());
+    }
     // (KLIM15) 390 to 392: the channel ends alive, those with their maps' floor, those with room kept for the kernel's messages
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     if (390..=392).contains(&a[1]) {
@@ -997,6 +1008,22 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         395 => Some(kcore::aspace::CHAIN_ONE_HOLDS.load(Ordering::Relaxed)),
         // (AVR1) 397: the reaps of dead pagers' waiters their closes' payers made since boot (a pager's death is the close's own act: no worker runs it)
         397 => Some(super::pagers::reaps()),
+        // (AVR6) 398: the waiters registered on swap areas' pagers (a read for a page out on swap, a room wait): 0 when nothing waits for swap (test kernels and the release-suite kernel only, with 401 and 402)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        398 => Some(super::pagers::swap_waiters()),
+        // (AVR6) 401: the pages' waiters ended NO_MEMORY by the starved entry's S5 branch since boot; 402: the areas flushed by an answer on another area since boot
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        401 => Some(kcore::starved::S5_ENDS.load(Ordering::Relaxed)),
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        402 => Some(kcore::starved::OTHER_FLUSHES.load(Ordering::Relaxed)),
+        // (AVR6) 403: the areas' starved marks as a bitmask of their table slots; 404 (`a2` nonzero sets, zero clears; answers the old setting): `in_begin` finds no frame for a
+        // read; 405 (`a2`: the area's slot plus one, 0 clears): the entry/answer handshake of the swap tests, for the entries of that area (it also clears the handshake's flags); 406: 0 no entry has stopped, 1 an entry is (or was) stopped between its two accesses, 2 its stop ended by the bound and not by the answer. Test kernels only (the feature `test-knobs`)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        403 => Some(kcore::swap::starved_mask()),
+        #[cfg(feature = "test-knobs")]
+        404 | 405 => Some(kcore::swap::set_knob(a[1], a[2])),
+        #[cfg(feature = "test-knobs")]
+        406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)

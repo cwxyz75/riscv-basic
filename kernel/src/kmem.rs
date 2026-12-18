@@ -920,8 +920,10 @@ pub fn cache_flushes() -> (u64, u64) {
 
 /// Give every frame in this hart's cache back to the leaf (a hart going offline, PM1).
 pub fn flush_frame_cache() {
-    crate::lockcheck::check_use(klock::Class::Palloc);
+    // (the order checker's record is the hart's own and is read with interrupts off: the heap's `service` calls this with them on when frames are tight, and the check
+    // came before they were masked; AVR6's frame exhaustion tests are the first to run the machine out of frames with the service running)
     let was = crate::irq::save_and_disable();
+    crate::lockcheck::check_use(klock::Class::Palloc);
     flush_begin();
     with_cache(|c, s| c.flush(s));
     flush_end();
@@ -1856,4 +1858,48 @@ pub fn free_frames_accounted() -> usize {
         last = now;
     }
     last.0
+}
+
+/// AVR6, test kernels only: frames held by `debug_stat` 399 (their numbers plus one, 0 for an empty place) and how many.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+const HELD_MAX: usize = 8192;
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static HELD: [AtomicU64; HELD_MAX] = [const { AtomicU64::new(0) }; HELD_MAX];
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static HELD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// `debug_stat` 399: take frames for the kernel (`frame_alloc`) until `leave` frames are free (0: until none is given) or `HELD_MAX` are held, and hold them
+/// until [`release_held_frames`]. The suite's swap tests use it to make the machine run out of frames, which a user program cannot (the commit is refused first).
+/// Returns the frames held. A frame of its own (KT13).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+#[inline(never)]
+pub fn hold_frames(leave: u64) -> u64 {
+    let mut n = HELD_COUNT.load(Ordering::SeqCst) as usize;
+    while n < HELD_MAX {
+        // (the count of free frames is read every 32 frames: it takes the heap's lock)
+        if n.is_multiple_of(32) && leave != 0 && free_frames_accounted() as u64 <= leave {
+            break;
+        }
+        let Some(pfn) = frame_alloc() else { break };
+        if let Some(c) = HELD.get(n) {
+            c.store(pfn.saturating_add(1), Ordering::SeqCst);
+        }
+        n = n.saturating_add(1);
+        HELD_COUNT.store(n as u64, Ordering::SeqCst);
+    }
+    n as u64
+}
+
+/// `debug_stat` 400: give back every frame [`hold_frames`] holds. Returns how many.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+#[inline(never)]
+pub fn release_held_frames() -> u64 {
+    let n = HELD_COUNT.swap(0, Ordering::SeqCst) as usize;
+    for c in HELD.iter().take(n) {
+        let w = c.swap(0, Ordering::SeqCst);
+        if let Some(pfn) = w.checked_sub(1) {
+            frame_free_sole(pfn);
+        }
+    }
+    n as u64
 }

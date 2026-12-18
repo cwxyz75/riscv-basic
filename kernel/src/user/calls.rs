@@ -632,6 +632,10 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     if let (Some(e), Some(mut env)) = (ending, super::pagers::KernelEnv::new()) {
         ksys::pager::end_waits(&mut env, &e);
     }
+    // (AVR6, S8: a page out on swap whose slot the call took goes back to its area, and a thread waiting for it looks again: one load when none waits)
+    if kcore::swap::waiting() != 0 {
+        super::pagers::swap_slots_taken(call.id, (call.first, call.end));
+    }
     kept
 }
 

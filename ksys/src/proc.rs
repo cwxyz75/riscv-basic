@@ -857,6 +857,9 @@ pub enum ProcState {
 #[derive(Debug, Clone, Copy)]
 pub struct RangeCall {
     pub id: kcore::aspace::VmoRef,
+    /// The pages the call takes away: `first .. end` (a decommit's range, a shrink's tail), whose swap slots go back and whose waiters for them look again (AVR6, S8).
+    pub first: u64,
+    pub end: u64,
 }
 
 fn range_status(e: kcore::aspace::VmoError) -> Status {
@@ -954,7 +957,11 @@ fn range_start<M: PhysMem>(
         .vmos
         .range_begin(f.jobs, id.id, first, first.saturating_add(count), new_size)
     {
-        Ok(true) => Ok(Some(RangeCall { id })),
+        Ok(true) => Ok(Some(RangeCall {
+            id,
+            first,
+            end: first.saturating_add(count),
+        })),
         Ok(false) => Ok(None),
         Err(e) => {
             // (a walk over the VMO's mappings refused it: the kernel waits for its end, lending the walker its priority, and makes the call again,

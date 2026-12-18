@@ -23,6 +23,27 @@ fault-collect-help-whole = []
 fault-pager-no-flush-after-read = []
 fault-pager-no-again = ["kcore/fault-pager-no-again"]
 fault-pager-died-end-first = []
+# AVR6's fix-round negative controls (`tests/swap_flush.rs` must FAIL with each, the test named): `fault-area-refused-two-holds` (a refused area request's claim is given back in one hold and
+# the I/O taken in another: `a_refused_area_write_is_abandoned_in_its_claim`), `fault-flush-steps-return` (a flush stops silently at its step budget:
+# `a_flush_ends_more_pages_than_its_step_budget`), `fault-starved-entry-global` (the one more try is not per page: `the_fresh_try_is_per_page`), `fault-s5-no-recheck` (S5 ends the
+# page's waiters without looking again in the hold: `s5_rechecks_under_the_lock`, `s5_rechecks_that_no_read_has_begun`, `s5_rechecks_that_no_write_is_in_flight`, `s5_rechecks_in_every_batch`), `fault-wait-prio-zero` (the starved mark does not carry the waiter's priority when another
+# finder finds no frame: `the_starved_mark_carries_the_waiters_priority`), `fault-settle-skip` (an undone write wakes and flushes nobody:
+# `a_refused_write_wakes_room_waiters_and_flushes_other_starved_areas`), `fault-decommit-no-flush` (the waiters behind a decommitted page's get no event:
+# `a_decommit_ends_the_wait_for_a_swapped_page_and_flushes_the_waiters_behind`)
+fault-area-refused-two-holds = []
+fault-flush-steps-return = []
+fault-starved-entry-global = ["kcore/fault-starved-entry-global"]
+fault-s5-no-recheck = []
+fault-wait-prio-zero = []
+# AVR6 F3: the mark of a first-marked area carries the claimed waiter's priority only, not the best of the waiters linked before it was marked (`the_starved_mark_carries_the_best_of_the_waiters_linked_before_it`).
+fault-starved-no-best = []
+fault-settle-skip = []
+fault-decommit-no-flush = []
+# AVR6's negative controls (`tests/swap_events.rs` must fail with each): a write's answer flushes only its own area (a read starved in another area is left with no event), the entry to
+# the starved state counts the writes before it sets the mark (kcore's `fault-starved-count-first`), and a read that finds no frame with nothing in flight keeps its waiters (S5)
+fault-swap-flush-own-only = ["kcore/fault-swap-flush-own-only"]
+fault-swap-keep-s5 = ["kcore/fault-swap-keep-s5"]
+fault-starved-count-first = ["kcore/fault-starved-count-first"]
 # ODV3's negative control of the grant's attach test (`tests/iodomain_calls.rs`): the attach does not look at the object, so a dead one is named by the route
 fault-attach-no-live-check = ["kcore/fault-attach-no-live-check"]
 # ODV3's negative control of the grant's refused attach (`tests/iodomain_calls.rs`): the new handle is not closed, and the object and its charge leak

@@ -136,6 +136,40 @@ pub fn queue_notices() {
     MEMORY.queue(&NOTICE_WORK);
 }
 
+/// `SWAP_STARVED` (AVR6, OD417): a read of a page out on swap found no frame with no write in flight, in a flush that was no waiter's thread (a swap pager's answer, the
+/// pager's read of its channel). Its run is one swap-out pass and then the flush of every area marked starved (`user::pagers::starved_unit`): a write the pass queued is
+/// answered by the swap pager, whose answer flushes the areas; with none to queue, the reads that find no frame are ended NO_MEMORY. Once at a time like every item
+/// (a second queue while it is queued does nothing: its run looks at every mark). **Lifted** (CONCURRENCY rule 3: one known thread does the work, so it inherits the
+/// priority of whom it works for): a queue raises the memory worker's lift to the best starved waiter's priority, and the run lowers every raise it was queued
+/// for when it is over. Not helpable: nobody waits on its completion.
+static STARVED_WORK: Item = Item::new(run_starved);
+
+/// The raises of the memory worker's lift made by queues of [`STARVED_WORK`] that its run has not lowered yet.
+static STARVED_LIFTS: AtomicU64 = AtomicU64::new(0);
+
+fn run_starved(_: *const Item) -> Unit {
+    // (every raise counted before this run took the count is lowered after it; a raise made after the swap is for the queue that follows the run, which pushed the item
+    // again since `begin_run` put it back to idle before this ran)
+    let lifts = STARVED_LIFTS.swap(0, Ordering::SeqCst);
+    crate::user::pagers::starved_unit();
+    for _ in 0..lifts {
+        MEMORY.lift.lower();
+    }
+    if lifts != 0 {
+        MEMORY.apply_lift();
+    }
+    Unit::Done
+}
+
+/// Queue `SWAP_STARVED`, lifting the memory worker to priority `prio` (the best of the starved waiters') until the unit has run. Legal in any context with no lock
+/// held by the caller that wants the lift applied at once (the flush's callers hold none); allocates nothing.
+pub fn queue_starved(prio: u8) {
+    MEMORY.lift.raise(prio);
+    STARVED_LIFTS.fetch_add(1, Ordering::SeqCst);
+    MEMORY.apply_lift();
+    MEMORY.queue(&STARVED_WORK);
+}
+
 /// The unit made progress since the worker last ended a batch (a batch that did nothing is no completion: a waiter woken by it would only queue the unit again).
 static PROGRESS: AtomicBool = AtomicBool::new(false);
 

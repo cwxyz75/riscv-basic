@@ -10,6 +10,8 @@ abi = { path = "../abi" }
 iommucore = { path = "../iommucore" }
 
 [features]
+# AVR6: the boot tests' knobs in the swap code (`kcore::swap::knobs`: `debug_stat2` 404 and 405). Only the test kernels turn it on; the production kernel has none of that code.
+test-knobs = []
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []
@@ -302,6 +304,18 @@ fault-dead-peers-store = []
 # `tests/dead_pager_scan.rs` (shuttle) must FAIL with `fault-pager-dead-store`: the stack of dead pagers is taken with a load and a store, not a swap (a pager listed between
 # the two is lost). `tests/pager_index.rs` must FAIL with `fault-pager-range-from-first` (a range end walks from the first entry: the step test at 100,000) and with
 # `fault-pager-no-handover` (an entry that leaves does not pass its request to the next waiter of its page: the model).
+# (AVR6) `tests/swap_starved_loom.rs` (loom, shuttle) must FAIL with `fault-starved-count-first`: the entry to the starved state loads the writes in flight before it sets the
+# area's mark (a write answered between the two sees no mark, and the entry saw the count before the answer lowered it).
+fault-starved-count-first = []
+# (AVR6) `kcore/tests/swap_events.rs` and `ksys/tests/swap_events.rs` (models over `kcore::starved`'s own decision) and `ksys/tests/swap_flush.rs`
+# (`a_read_with_no_frame_and_nothing_in_flight_is_no_memory_at_once`) must FAIL with `fault-swap-keep-s5`: a read that finds no frame with nothing in flight keeps its
+# waiters, which no event will end.
+fault-swap-keep-s5 = []
+# (AVR6) a write's answer flushes only its own area: a read starved on another area is never begun (`kcore::starved::answer_set`; `ksys/tests/swap_events.rs` and
+# `ksys/tests/swap_flush.rs`'s `a_write_answered_on_another_area_begins_the_starved_read` must FAIL).
+fault-swap-flush-own-only = []
+# (AVR6) the entry's one more try is the flush's, not the page's (`kcore::starved::Entry::decide`): `ksys/tests/swap_flush.rs`'s `the_fresh_try_is_per_page` must FAIL.
+fault-starved-entry-global = []
 fault-pager-mark-load-first = []
 fault-pager-no-again = []
 fault-pager-end-before-alive = []
