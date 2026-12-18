@@ -151,3 +151,17 @@ Sections 2 and 3: a port reports user packets (`port_queue`) and ready bindings 
 * **P1** reads: a port's ready list equals the scan of its bindings after every step (a level binding while it is armed, its object lives and `signals & mask != 0`; an EDGE binding as item 5 says), not "at every commit". The scan stays as the test oracle.
 * **PW** stands for the baton as it is kept until `ipc-fast` (a `port_wait` waiter is woken one per port per section while a binding is ready); item 4 of 2026-12-04 replaces the baton's order and limit.
 * The *lost-wakeup argument* that follows section 4 ("check, register and block are one BKL region") reads: check, register as an observer and prepare to block are one section under the object's lock (PK1, per object).
+
+## Amendment 2026-12-17: a call waits on its own record, named by a reply id (OD421) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** Asked "May I add dated amendments to all eight?" (SCHED-SMP-SPEC, W-SPEC, R-SPEC, NET-DESIGN, S4-SPEC, SD-SPEC, OS-ARCHITECTURE, KERNEL-V1-SPEC), the owner answered "Amend all eight". The design is the owner's choice the same day, "Out-of-band reply ids", over keeping OD379's reserved id bit. An agent may not amend a spec without such approval.
+
+`channel_call` registers for its exact reply on its call's record, from the moment the request is queued, not by a transaction id (`Call{txid}` becomes the call's record). An unrelated message never wakes it, because replies do not go through the queue at all.
+
+**A reply is addressed by a reply id the kernel issues, never matched by the message's bytes** (QNX's `rcvid`; OD421, which revises OD379):
+- A request written by `channel_call` is a *call*. A read that takes it also returns a **reply id**: a 64-bit number the kernel issues per channel pair, never reused within it, which names that call. For any other message the reply id is 0.
+- The server answers with `channel_reply(channel, reply_id, bytes, handles)`, or with `channel_reply_wait` naming the reply id. The kernel finds the live call and gives the reply to it. **A reply never enters the channel's queue**, so no other reader can take it and none is left behind.
+- If the call has already ended (it timed out, was abandoned, or its thread died), the reply is not kept. The server is answered CALLER_GONE, and the handles the reply carried are closed, so state the server granted through them comes back to it as PEER_CLOSED.
+- **The kernel never reads a message's bytes to match a call.** There is no transaction id the kernel interprets and no reserved bit. A plain `channel_write` is never a reply. Protocols may keep an id field in their headers for their own use, for example plain-write pipelining (SIO2), and the kernel ignores it. `channel_read_txid` is removed.
+- **An interrupted call.** If the server has not read the request, the kernel withdraws it: the request leaves the server's queue, its handles go back to the caller, and the call answers NOT_DELIVERED. If the server has read it, the call answers INTERRUPTED and is kept, together with its reply when one comes. A thread keeps at most four such calls, and a fifth abandons the oldest. The thread resumes one with `channel_call_resume`, which does not send again. Thread exit, or closing the handle the call was made through, abandons them.
+- **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).

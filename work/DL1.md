@@ -1,18 +1,90 @@
 ---
 id: DL1
 kind: slice
-title: A dynamic loader and a dynamically linked C library (follow-on, after the freeze)
+title: "The dynamic loader in libos.so: PT_INTERP, the loader-service channel, DT_NEEDED, GNU hash and symbol versions, relocations, RELRO sealing, init and fini arrays, libsys preloaded, the ABI-note rule"
 area: libc
 horizon: long
-blocked_by: [FZ1]
-refs: [KERNEL-V1-SPEC, OD128, USER-VIEW-SPEC, PXM0]
+complexity: H
+change_risk: H
+epic: dynlink
+blocked_by: [DL4, DL5, DL6]
+refs: [DL0, DL4, DL5, DL6, OD423, OD128, OD141, KERNEL-V1-SPEC, USER-VIEW-SPEC, AC1b, MM8, MM9, S11-MMAP]
 ---
 
-Not ordered in plan 4. What OD128 leaves for user space: a loader (`ld.so`: `PT_INTERP`, `DT_NEEDED`, symbol resolution, relocation, `dlopen`, ELF TLS), the C library and `rt` as shared objects with versioned symbols, private file mappings of their text through PRIVATE children of pager-backed VMOs (MM8, MM9, S11-MMAP), and the rule that the server protocols are private behind them. Needs its own spec amendment (USER-VIEW-SPEC) and acceptance check before it starts: a dynamically linked program that keeps running across a change of a server protocol it does not know about.
+**History.** This item was "a dynamic loader and a dynamically linked C library (follow-on, after the freeze)", blocked by FZ1 (OD141).
+On 2026-12-17 the owner moved it into the `dynlink` epic, and FZ1 now waits for the epic (OD423). Its library half is DL6, its `dlopen`
+half DL7, and its acceptance check (a dynamically linked program that keeps running across a change of a server protocol it does not
+know about) is DL9.
 
-## Note (2026-12-01, planning posix-memory, PXM0)
+**The owner's rulings (OD423):**
+- The loader lives **in `libos.so`**, as musl puts its loader in its libc.
+- It finds libraries through a **loader-service channel** handed to each program in its startup message.
+- **`dlclose` never unloads** (DL7).
 
-**Not part of the posix-memory epic.** Its only memory needs are a private mapping of a file's text and a writable private
-mapping of its data from a read-only descriptor, which S11-MMAP and T315 (Q-PXM Q2) build; everything else here is the loader,
-the symbol versioning, ELF TLS and the USER-VIEW-SPEC amendment it still needs, none of it memory. It stays a loader and
-C-library item, now also blocked by S11-MMAP; OD141 keeps it after the freeze unless the owner moves it.
+## Today (research of 2026-12-17)
+
+- `kcore::elf` refuses `PT_INTERP`, `DT_NEEDED`, symbol relocations and (until DL2) RELR. The kernel only starts static PIEs.
+- The kernel starts the first thread with `a0` = arg, `a1` = bootstrap (the startup channel) and `a2` = libsys base, with every other
+  register zero (`kernel/src/user/loader.rs:399-401`, `process_start`).
+- `_start` calls `rt_start`. That checks the ABI note, then reads libsys.so's `.dynsym` by hand into a table (`rt::library`,
+  `rt/src/lib.rs:203-345`): the seed of a resolver.
+- The startup message (`proto::startup`: args, env, namespace, roles and handles) is written by the spawner (`rt/src/spawn.rs:540-565`).
+- No `init_array` and no constructors are run today.
+
+## The change
+
+1. **Starting a dynamic program.**
+   - The spawner (`rt::spawn`, the launcher, the shell) reads the program's `PT_INTERP`, which names `libos.so`.
+   - It maps **`libos.so`**, a static PIE, shared exactly as DL4 maps any image, and starts the process at libos's entry.
+   - It passes the **program's executable VMO** and the **loader-service channel** as two new startup roles (`ProgramImage`, `LoaderService`).
+   - A static program starts as today.
+2. **libos's entry:**
+   1. relocates itself (RELR, before any relocated data is touched);
+   2. sets up its own TLS and TCB (DL5);
+   3. maps the program from `ProgramImage` (DL4's plan);
+   4. loads the `DT_NEEDED` closure through the loader service;
+   5. lays out static TLS;
+   6. relocates every module;
+   7. **seals every RELRO** (`vmo_seal`, then maps read-only);
+   8. runs `DT_INIT_ARRAY` in dependency order;
+   9. calls the program's entry with the startup state.
+   - **`fini_array` runs at `exit`.**
+3. **The loader service.** A channel protocol (`proto::ldsvc`):
+   - `Load(name) -> executable VMO handle`, or NOT_FOUND;
+   - `Clone() -> new channel`, so a process can pass one on.
+   - The spawner chooses the service, so **a child loads exactly what its launcher allows**, and a sandbox needs no `/lib`.
+   - Implementations:
+     - the **launcher's** default service, serving `/lib/<name>` from memfsd's exec form (DL4);
+     - in **early boot**, one in `init` serving names from the boot-image VMO by offset, with EXECUTE (DL3);
+     - the shell's spawns get the launcher's.
+   - Requests are answered at once or with NOT_FOUND. Nothing waits on a timer (CONCURRENCY), and an unknown name is NOT_FOUND, never a wait.
+4. **Resolution.**
+   - Symbols are looked up through **`DT_GNU_HASH`** (build with `--hash-style=gnu`), in breadth-first load order (the ELF rule): the executable, then its `DT_NEEDED` in order.
+   - **Symbol versions** (`DT_VERSYM`, `DT_VERNEED`, `DT_VERDEF`): a reference to `name@LIBOS_1` binds only to that version. A missing version is a load failure naming the symbol and the version: this is the ABI check for dynamic programs (step 6).
+   - **Relocations:** `R_RISCV_RELATIVE` (RELR and RELA), `R_RISCV_64`, `R_RISCV_JUMP_SLOT`, `R_RISCV_GLOB_DAT`, and the TLS ones (`TLS_DTPMOD64`, `TLS_DTPREL64`, `TLS_TPREL64`).
+   - All are resolved at load (`-z now`, no lazy binding), so every GOT and PLT page is in RELRO and sealed.
+   - An unknown relocation type is a load failure.
+5. **libsys.so** becomes a preloaded module the loader knows by its `a2` base, with its symbols in the lookup. `rt::library`'s hand table goes.
+   - libsys's symbols carry no versions: the additive `symbols-v1.txt` list remains its contract.
+6. **The ABI-note rule** (AC1b, amended):
+   - static programs and `libos.so` carry the kernel ABI note, checked as today;
+   - a **dynamic program does not need it**: it depends on `libos.so`'s symbol versions, checked by the loader in step 4.
+   - Other shared objects carry no note.
+7. **Failure.** Any load failure (a library NOT_FOUND, a missing symbol or version, NO_MEMORY) ends the process with a `##LOAD` line naming the module and the reason, and an exit status the spawner reports. It never half-runs.
+
+## Acceptance
+
+- **Host:** the resolver and the relocation engine are pure functions over parsed images (`kcore::elf` or a new `elfload` crate):
+  - GNU hash lookup against a reference built with `llvm-readelf`'s output on the corpus;
+  - version binding;
+  - each relocation type;
+  - load order and init order on a diamond dependency;
+  - a negative control: a missing version must fail.
+- **Suite:**
+  - `a_dynamic_hello_runs` (C and Rust);
+  - `a_dynamic_program_with_two_libraries_runs`;
+  - `a_missing_library_ends_the_load_with_its_name`;
+  - `a_program_loads_only_what_its_loader_service_serves`: a sandboxed launch whose service refuses a library;
+  - `relro_is_sealed_after_load`.
+- **Docs:** the startup roles in `proto::startup`; `proto::ldsvc`; the libos ABI document (DL6) gets the loader's contract.
+- **Fable review.**

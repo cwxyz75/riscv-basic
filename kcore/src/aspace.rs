@@ -10265,7 +10265,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     next_gen: u64,
     /// Translations a copy-on-write fault replaced since the last `take_replaced` (MM8): other harts may still cache the old, read-only ones.
     replaced: u64,
-    /// The plan of a grow-down fault's batch commit, kept between the slices of the fault (VID4, OD419; empty, or one: the key of the batch it is for and the plan). The
+    /// The plan of a grow-down fault's batch commit, kept between the slices of the fault (VID4, OD424; empty, or one: the key of the batch it is for and the plan). The
     /// fault holds the address space throughout, so no other fault uses it; a plan for another batch is thrown away.
     grow_plan: alloc::vec::Vec<(GrowKey, PlanAt)>,
     /// Most regions this space may hold: the job's quota as the caller last set it (`set_region_limit`), never above `MAX_REGIONS` (PL8).
@@ -12852,7 +12852,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// A slice of a grow-down batch's commit: the batch committed and the page found again (`Pg::Got`), or `Pg::More`: the plan spent its slice, the caller ends its section and
-    /// asks again (VID4, OD419). A frame of its own (KT13).
+    /// asks again (VID4, OD424). A frame of its own (KT13).
     #[inline(never)]
     fn grow_slice<M: PhysMem>(
         mm: &mut Mm<M>,

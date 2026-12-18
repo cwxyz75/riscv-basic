@@ -1851,3 +1851,46 @@ Rows that change:
    - **A thread sets its slack with `thread_set_sched`'s SLACK flag**, the slack in nanoseconds in its fourth argument. Priority 0 with that flag keeps the thread's base priority and its round-robin bit.
    - **A thread made by another inherits its creator's slack.** A thread the kernel makes has the default.
    - Unchanged: the default is 50 us in the normal band, and a thread whose effective priority is in the real-time band sleeps with a slack of 0, whatever it has set.
+
+## Amendment 2026-12-17: a call held off by another call in progress on the same VMO or address range is a fourth donating wait (OD419) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose "Amend
+both" in answer to "May I add dated amendments to both specs saying no call returns RETRY and recording the new donating wait?". An
+agent may not amend a spec without such approval.
+
+4.8 names three waits that lend through the donation graph: a `channel_call` caller, a PI futex's waiter, and a thread the walks' fence
+holds off (amendment of 2026-12-04). There is a fourth. A thread whose system call or page fault is held off by another call in
+progress lends its effective priority to the thread making that call, by `donate(waiter, holder)`, under DN1-DN3 as written. That call
+may be:
+
+- a `vmo_decommit` or `vmo_set_size` under way on the same VMO, or a memory-pressure drop of its pages;
+- a `process_unmap` or a REPLACE `process_map` under way on the same address range.
+
+The holder names its thread in the record it marks: the VMO's, or the address space's table of calls in flight. The waiter sleeps on
+that holder, and the holder's end wakes exactly the threads it held off. A refused edge means the thread waits without lending. The
+edge is revoked when the holder ends or the waiter leaves its wait, a kill included.
+
+A memory-pressure drop run by a hart's idle thread cannot be switched out before it ends, so it names no thread, and its waiters wait
+without lending. With no thread named, a waiter still waits for the holder's end, never for a time. OD419 records the mechanism.
+
+## Amendment 2026-12-17 (second): donation through `channel_call` follows the reply id (OD421) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** Asked "May I add dated amendments to all eight?" (SCHED-SMP-SPEC, W-SPEC, R-SPEC, NET-DESIGN, S4-SPEC, SD-SPEC, OS-ARCHITECTURE, KERNEL-V1-SPEC), the owner answered "Amend all eight". The design is the owner's choice the same day, "Out-of-band reply ids", over keeping OD379's reserved id bit. An agent may not amend a spec without such approval.
+
+Section 3.8's `Call{txid}` registration becomes a registration on the call's record, made in the hold that queues the request. Section 4.8's donation through `channel_call` changes as follows:
+- The edge `caller -> reader` is made when a read takes the request. It is named by the caller's call number, as DC1 already does, not by a `held[txid]` table, which no longer exists.
+- It ends with `revoke(caller)` when any of these happens:
+  - the reply is given to the call (by `channel_reply` or `channel_reply_wait` naming its reply id);
+  - the call ends for any reason: timeout, kill, interrupt, withdraw;
+  - the reader ends;
+  - the endpoint is destroyed.
+- A message written with the same bytes no longer ends it.
+- An interrupted call that is resumed lends to its reader again, if the request had been read.
+
+**A reply is addressed by a reply id the kernel issues, never matched by the message's bytes** (QNX's `rcvid`; OD421, which revises OD379):
+- A request written by `channel_call` is a *call*. A read that takes it also returns a **reply id**: a 64-bit number the kernel issues per channel pair, never reused within it, which names that call. For any other message the reply id is 0.
+- The server answers with `channel_reply(channel, reply_id, bytes, handles)`, or with `channel_reply_wait` naming the reply id. The kernel finds the live call and gives the reply to it. **A reply never enters the channel's queue**, so no other reader can take it and none is left behind.
+- If the call has already ended (it timed out, was abandoned, or its thread died), the reply is not kept. The server is answered CALLER_GONE, and the handles the reply carried are closed, so state the server granted through them comes back to it as PEER_CLOSED.
+- **The kernel never reads a message's bytes to match a call.** There is no transaction id the kernel interprets and no reserved bit. A plain `channel_write` is never a reply. Protocols may keep an id field in their headers for their own use, for example plain-write pipelining (SIO2), and the kernel ignores it. `channel_read_txid` is removed.
+- **An interrupted call.** If the server has not read the request, the kernel withdraws it: the request leaves the server's queue, its handles go back to the caller, and the call answers NOT_DELIVERED. If the server has read it, the call answers INTERRUPTED and is kept, together with its reply when one comes. A thread keeps at most four such calls, and a fifth abandons the oldest. The thread resumes one with `channel_call_resume`, which does not send again. Thread exit, or closing the handle the call was made through, abandons them.
+- **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).

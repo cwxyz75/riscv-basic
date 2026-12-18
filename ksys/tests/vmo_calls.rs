@@ -648,7 +648,7 @@ fn chain_leaf(w: &mut World, pages: u64, links: usize, bytes: &[u8]) -> kcore::a
     at
 }
 
-/// VID4 (OD419): a `vmo_write` of a page up a chain of 300 links is planned a slice at a time and **the family's section ends between the slices** (the apply is one
+/// VID4 (OD424): a `vmo_write` of a page up a chain of 300 links is planned a slice at a time and **the family's section ends between the slices** (the apply is one
 /// section): `Gapped` counts the sections asked for while one was open (none more for the long chain) and the ends (two more than a chain of one link, at least).
 #[test]
 fn a_vmo_write_up_a_long_chain_ends_its_section_between_the_slices() {
@@ -675,7 +675,7 @@ fn a_vmo_write_up_a_long_chain_ends_its_section_between_the_slices() {
     );
 }
 
-/// VID4 (OD419): the same for `vmo_commit` of the page of the leaf.
+/// VID4 (OD424): the same for `vmo_commit` of the page of the leaf.
 #[test]
 fn a_vmo_commit_up_a_long_chain_ends_its_section_between_the_slices() {
     let mut held = Vec::new();

@@ -369,7 +369,7 @@ fn an_idle_main_stacks_extra_page_tables_are_three_or_four_frames() {
     assert!((3..=4).contains(&extra), "extra {extra}");
 }
 
-/// VID4 (OD419): the batch commit of a grow-down fault on a stack that is 300 links deep (forked 300 times) is planned a slice at a time: the fault returns `None` to
+/// VID4 (OD424): the batch commit of a grow-down fault on a stack that is 300 links deep (forked 300 times) is planned a slice at a time: the fault returns `None` to
 /// its caller (who ends the family's section) between the slices, and ends as the one-hold fault does (the batch committed, 16 pages charged once).
 /// Mutation: `grow_stack` calling `commit_step` with `PlanAt::one_hold()` (the one-hold plan) makes one round do the 16 climbs of the chain: the bound on a round's units fails.
 #[test]

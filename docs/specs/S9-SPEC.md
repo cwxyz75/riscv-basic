@@ -1468,3 +1468,14 @@ Sections 8.2 and 8.4, under the rule of OS-ARCHITECTURE's amendment of 2026-11-2
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-16, answering D19: "amend the spec for go-back-N"); an agent may not amend a spec without it.**
 
 Section 5.5, "On expiry: retransmit the earliest unacknowledged segment". That stays the first act of a timeout, and is now not the only one. After a retransmission timeout the sender goes back to the earliest unacknowledged byte, as the BSD-derived stacks do and RFC 5681 describes: the window is one segment, and as slow start opens it the segments behind the first are sent again in order, skipping none that were acknowledged meanwhile. Without it each lost segment behind the first would cost a timeout of its own. A retransmitted segment is still never timed (Karn). The give-up rule (100 s for the oldest unacknowledged byte) and the doubling of the RTO are unchanged.
+
+## Amendment 2026-12-17: no retry to reach the network stack, and no deadline libc did not get from the program (OD420) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17.** The owner chose the Fuchsia-style open ("we go the Fuschia way here ... a "blessed" list of system services can be baked into rt so that it knows what to wait forever for"), and answered "Amend all five" to the request to amend SD-SPEC, NET-SPEC, NET-DESIGN, FS-SPEC and S9-SPEC for it. An agent may not amend a spec without such approval.
+
+1. The errno table's row "the registry still `UNAVAILABLE` after the retries" goes. libc opens `/svc/net` with the registry's wait (SD-SPEC, amendment of 2026-12-17), so there are no retries to run out of.
+2. **libc adds no deadline and no retry of its own to a socket call.** A blocking socket call waits for the stack's answer.
+   - The network's own timeouts reach the program as the errors the table already gives, for example a connect the stack gives up on: `TimedOut`, ETIMEDOUT.
+   - SO_RCVTIMEO and SO_SNDTIMEO pass the program's own deadline, and answer EAGAIN as POSIX says.
+   - A request the stack never answers because it died ends with its channel peer-closed: ENETDOWN, or ECONNRESET for a stream, as the table says.
+   - `bind`, `listen` and opening an endpoint never answer EAGAIN for a deadline libc made up.
