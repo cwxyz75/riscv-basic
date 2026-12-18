@@ -1508,6 +1508,32 @@ fn fill_queue(w: &mut World, d: DomainId, v: u64) -> (Vec<Mapped>, Mapped) {
     panic!("the queue never filled");
 }
 
+/// The slot-visit counter is the thread's: a destruction that another test's thread runs does not count in this thread's window (the flake of
+/// `a_destroy_walks_the_vectors_granted_and_leaves_the_baseline`, whose counter was the process's).
+#[test]
+fn the_slot_visit_count_is_the_threads_own() {
+    let before = slot_visits();
+    std::thread::spawn(|| {
+        let mem = IoMem::new();
+        let mut w = World::new(&mem, false);
+        let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let d = ready(&mut w, 1, job);
+        for k in 0..16u16 {
+            assert!(grant_in_store(&mut w, d, k).is_ok());
+        }
+        let b = slot_visits();
+        destroy_ok(&mut w, d);
+        assert!(slot_visits() > b, "the destruction visited its vectors");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        slot_visits(),
+        before,
+        "another thread's visits are not ours"
+    );
+}
+
 /// A vector whose fence was abandoned (leaked, IO8) is in the leaked bitmap and out of the granted one: the bitmaps and counts are what a scan of the slots says.
 #[test]
 fn an_abandoned_vector_is_in_the_leaked_bitmap_and_out_of_the_granted_one() {
