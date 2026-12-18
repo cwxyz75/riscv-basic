@@ -580,6 +580,30 @@ pub enum Shows {
     Gone,
 }
 
+/// Where the bytes of a read of a VMO go (`Vmos::read_step_into`): a plain slice (`vmo_read`'s buffer), or a read request's own buffer, which the stepper fills straight from
+/// the frames with no staging copy (AVR2, the launch-rate fix). `at` is the byte's offset in the read's range.
+pub trait ReadDest {
+    /// `n` bytes from physical address `pa` to offset `at`.
+    fn put_frame<M: PhysMem>(&mut self, mem: &M, at: usize, pa: u64, n: usize);
+    /// `n` zero bytes at offset `at` (a page nobody has).
+    fn put_zero(&mut self, at: usize, n: usize);
+}
+
+impl ReadDest for [u8] {
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `at + n` is inside the slice (the read's range was checked against its length)
+    fn put_frame<M: PhysMem>(&mut self, mem: &M, at: usize, pa: u64, n: usize) {
+        if let Some(dest) = self.get_mut(at..at + n) {
+            mem.read_bytes(pa, dest);
+        }
+    }
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `put_frame`
+    fn put_zero(&mut self, at: usize, n: usize) {
+        if let Some(dest) = self.get_mut(at..at + n) {
+            dest.fill(0);
+        }
+    }
+}
+
 /// Where a sliced read of a VMO has got to (`Vmos::read_step`): the bytes done, and the state of the climb in the page it is at.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadAt {
@@ -8244,6 +8268,20 @@ impl Vmos {
         at: &mut ReadAt,
     ) -> Result<bool, VmoError> {
         let len = out.len();
+        self.read_step_into(mm, id, offset, len, out, at)
+    }
+
+    /// [`Vmos::read_step`] for `len` bytes into any [`ReadDest`].
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `read_step`
+    pub fn read_step_into<M: PhysMem, D: ReadDest + ?Sized>(
+        &mut self,
+        mm: &mut Mm<M>,
+        id: u64,
+        offset: u64,
+        len: usize,
+        out: &mut D,
+        at: &mut ReadAt,
+    ) -> Result<bool, VmoError> {
         let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
@@ -8263,8 +8301,13 @@ impl Vmos {
             let byte = offset + at.done as u64;
             let (page, inner) = (byte / PAGE_SIZE, (byte % PAGE_SIZE) as usize);
             let n = (PAGE_SIZE as usize - inner).min(len - at.done);
-            let dest = &mut out[at.done..at.done + n];
-            if !self.read_page(mm, (id, page, inner as u64), dest, (at, &mut left), touches)? {
+            if !self.read_page(
+                mm,
+                (id, page, inner as u64),
+                (out, n),
+                (at, &mut left),
+                touches,
+            )? {
                 return Ok(false);
             }
             at.done += n;
@@ -8298,11 +8341,11 @@ impl Vmos {
     /// need: `NeedPager`). `false`: the climb spent its slice (`at.rs` has the cursor). A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller bounded the range by the VMO's size
     #[inline(never)]
-    fn read_page<M: PhysMem>(
+    fn read_page<M: PhysMem, D: ReadDest + ?Sized>(
         &mut self,
         mm: &mut Mm<M>,
         (id, page, inner): (u64, u64, u64),
-        dest: &mut [u8],
+        (dest, n): (&mut D, usize),
         (at, left): (&mut ReadAt, &mut usize),
         touches: bool,
     ) -> Result<bool, VmoError> {
@@ -8339,12 +8382,12 @@ impl Vmos {
                 entry: Entry::Frame(pfn),
                 ..
             } => {
-                mm.mem.read_bytes((pfn << 12) + inner, dest);
+                dest.put_frame(&mm.mem, at.done, (pfn << 12) + inner, n);
                 if touches {
                     self.touch_at(node, held);
                 }
             }
-            _ => dest.fill(0),
+            _ => dest.put_zero(at.done, n),
         }
         Ok(true)
     }

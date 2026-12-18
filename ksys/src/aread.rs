@@ -3,13 +3,13 @@
 //! `Env::step_requests`), with no lock held; `vmo_read_result` copies the bytes out; closing the handle is the cancel (`close`). The record, the state word and the hand-over
 //! are `kcore::aread`'s: this is what is done under them.
 //!
-//! **A step** reads the bytes from the cursor in sections of the VMO's family (`Vmos::read_step`, sliced as `vmo_read` is), into a staging vector of its own that it copies to
-//! the request's buffer. A page that is not there is waited for as a thread waits: the request registers with the pager the need names (the client's, or the swap area's for a
+//! **A step** reads the bytes from the cursor in sections of the VMO's family (`Vmos::read_step`, sliced as `vmo_read` is), straight from the frames into
+//! the request's buffer (`kcore::aread::ReqDest`: a word at a time, no staging copy, so the step needs no stack chunk and takes one section per `STEP_BYTES`, not one per 512 bytes). A page that is not there is waited for as a thread waits: the request registers with the pager the need names (the client's, or the swap area's for a
 //! page out on swap) in **the hold of that pager's `OBJ` that looked at the page** (`pager::pager_wait_begin`: the word moves `STEPPING -> REGISTERED` there), is flushed, and
 //! the step ends: **nothing of the record is touched after the registration**, an ender owns it (AR1). A page a mapping walk holds off (`Fenced`) is waited for in the thread that
 //! runs the step, as `vmo_read` waits (`Env::fence_wait`: lending priority, OD284). Every outcome of the read is the request's (item 8 of the amendment): OK, the status the pager
 //! failed the page with, PEER_CLOSED (the pager died, or no pager can supply the page), BAD_HANDLE (the VMO went), INVALID_ARGS (the VMO shrank below the range), NO_MEMORY
-//! (the staging, or a read of a swap page that finds no frame with nothing in flight and nothing to write out, S5).
+//! (a read of a swap page that finds no frame with nothing in flight and nothing to write out, S5).
 //!
 //! No lock is held between two sections of a step, nothing waits, nothing is polled: the request waits as a node of its pager's index and is stepped by the event that ends the wait.
 
@@ -244,51 +244,49 @@ pub fn step<M: PhysMem, E: Env + ?Sized>(
     }
 }
 
-/// The bytes a step copies at a time: a fixed chunk on the stack, never within two pages (so each chunk is one page's look), and the step allocates nothing (an ender's step may not
-/// fail for want of memory, and a staging vector would be kernel memory no job pays for).
-const CHUNK: usize = 512;
+/// The bytes one section-run of a read takes (`Vmos::read_step_into`, itself sliced by the walk's budget): the hold of the family's section is bounded by this, as a `vmo_read`'s is
+/// by its slices (KW1).
+const STEP_BYTES: usize = 16 * 1024;
 
-/// Read from the cursor into the buffer as far as the pages are there, a chunk at a time (each chunk's sections are the family's; the bytes go to the request's buffer and the cursor
-/// moves after each). A frame of its own (KT13).
+/// Read from the cursor into the buffer as far as the pages are there, `STEP_BYTES` at a time, **straight from the frames into the buffer** (no staging copy: `ReqDest`). The
+/// cursor moves after each run; the bytes before a page that is not there are kept. A frame of its own (KT13).
 #[inline(never)]
 fn read_some<M: PhysMem>(mem: &mut dyn MemAccess<M>, rq: &ReadReq) -> Got {
-    let mut stage = [0u8; CHUNK];
     loop {
         let cursor = rq.cursor();
         let left = rq.length.saturating_sub(cursor);
         if left == 0 {
             return Got::Done;
         }
+        let n = left.min(STEP_BYTES);
         let from = rq.offset.saturating_add(cursor as u64);
-        let to_page = 4096usize.saturating_sub((from % 4096) as usize);
-        let n = left.min(CHUNK).min(to_page);
-        let Some(chunk) = stage.get_mut(..n) else {
-            return Got::Failed(Status::BadState);
-        };
-        if let Some(got) = read_chunk(mem, rq, (from, cursor), chunk) {
+        if let Some(got) = read_run(mem, rq, (from, cursor), n) {
             return got;
         }
     }
 }
 
-/// The sections of one chunk of [`read_some`]: `chunk` filled from byte `from` of the VMO and put into the buffer at `cursor`. `None`: the chunk is in the buffer and the cursor is
-/// past it; else what ended the read (the bytes before a page that is not there are kept). A frame of its own (KT13).
+/// The sections of one run of [`read_some`]: `n` bytes from byte `from` of the VMO into the buffer at `cursor`. `None`: the run is in the buffer and the cursor is past it; else what ended
+/// the read. A frame of its own (KT13).
 #[inline(never)]
-fn read_chunk<M: PhysMem>(
+fn read_run<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     rq: &ReadReq,
     (from, cursor): (u64, usize),
-    chunk: &mut [u8],
+    n: usize,
 ) -> Option<Got> {
     let mut at = ReadAt::NEW;
     let id = rq.vmo;
     loop {
         let f = mem.fam(id);
-        match f.vmos.read_step(f.mm, id.id, from, chunk, &mut at) {
+        let mut dest = rq.dest(cursor);
+        match f
+            .vmos
+            .read_step_into(f.mm, id.id, from, n, &mut dest, &mut at)
+        {
             Ok(true) => {
                 mem.end();
-                rq.put(cursor, chunk);
-                rq.set_cursor(cursor.saturating_add(chunk.len()));
+                rq.set_cursor(cursor.saturating_add(n));
                 return None;
             }
             // (the slice's budget ended: the section ends and the next opens by the VmoRef, VID4)
@@ -296,11 +294,7 @@ fn read_chunk<M: PhysMem>(
             Err(VmoError::NeedPager | VmoError::Busy) => {
                 let need = f.vmos.take_need();
                 mem.end();
-                let done = at.done().min(chunk.len());
-                if let Some(bytes) = chunk.get(..done) {
-                    rq.put(cursor, bytes);
-                }
-                rq.set_cursor(cursor.saturating_add(done));
+                rq.set_cursor(cursor.saturating_add(at.done().min(n)));
                 return Some(match need {
                     Some(n) => Got::Need(n),
                     None => Got::Failed(Status::BadState),

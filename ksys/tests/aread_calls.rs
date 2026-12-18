@@ -528,10 +528,10 @@ fn a_step_that_met_a_fence_waits_for_the_walk_and_reads_on() {
     w.close(h);
 }
 
-/// The largest read (`MAX_MSG_BYTES`) goes through the step's fixed chunk (512 bytes, within a page) and the result's pieces (4,096 bytes under one hold of the request's `OBJ`): every
-/// byte is where it was, an offset that is not aligned included.
+/// The largest read (`MAX_MSG_BYTES`) goes into the buffer straight from the frames (a word at a time, in runs of `STEP_BYTES`) and out through the result's pieces (under one hold
+/// of the request's `OBJ` each): every byte is where it was, an offset that is not aligned included.
 #[test]
-fn the_largest_read_is_copied_in_chunks_and_pieces_byte_for_byte() {
+fn the_largest_read_is_copied_from_the_frames_and_in_pieces_byte_for_byte() {
     let mut w = world();
     let pages = abi::limits::MAX_MSG_BYTES as u64 / PAGE + 2;
     let (_, vh) = w.anon(pages, 0x10);
@@ -544,6 +544,23 @@ fn the_largest_read_is_copied_in_chunks_and_pieces_byte_for_byte() {
         // (page `p` of the VMO is filled with `0x10 + p`)
         assert_eq!(*b, 0x10u8.wrapping_add((at / PAGE) as u8), "byte {i}");
     }
+    w.close(h);
+}
+
+/// The cost of a read, pinned (the launch-rate fix): a step takes a section of the VMO's family per `STEP_BYTES` (16 KiB, four pages) and not one per 512 bytes, so a read of
+/// `MAX_MSG_BYTES` opens at most four sections and one of a page opens one, whatever the offset's alignment (a read that starts inside a page may touch one more).
+#[test]
+fn a_step_takes_one_section_per_run_not_one_per_chunk() {
+    let mut w = world();
+    let pages = abi::limits::MAX_MSG_BYTES as u64 / PAGE + 2;
+    let (_, vh) = w.anon(pages, 0x10);
+    let len = abi::limits::MAX_MSG_BYTES as u64;
+    let (h, opened) = w.read_async_counting([vh, 0, len, 0, 0, 0]);
+    assert!(opened <= 4, "{opened} sections for {len} bytes");
+    assert_eq!(w.result(h, len).unwrap().actual, len as usize);
+    w.close(h);
+    let (h, opened) = w.read_async_counting([vh, 77, 4096, 0, 0, 0]);
+    assert_eq!(opened, 1, "one run for one page");
     w.close(h);
 }
 

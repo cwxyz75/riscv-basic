@@ -565,4 +565,29 @@ impl W {
         ksys::aread::first_step(&mut self.env, &mut mem, made.addr, true);
         (made.handle.0, made.addr, self.env.fences - before)
     }
+
+    /// `vmo_read_async` whose first step runs over a `MemAccess` that counts the sections it opens: the request's handle and the number of sections the step took (AVR2: the
+    /// launch-rate fix pins how many a read takes).
+    pub fn read_async_counting(&mut self, a: [u64; 6]) -> (u64, usize) {
+        let p = self.us.shared.procs.get(&1).unwrap();
+        let made = {
+            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            ksys::aread::create_in(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                (&p.handles, JobId::ROOT),
+                &mut mem,
+                (7, 3),
+                &a,
+            )
+            .unwrap()
+        };
+        self.live.push((made.handle.0, made.addr));
+        let mut mem = EndsTheWalk {
+            inner: kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            walk: None,
+            opened: 0,
+        };
+        ksys::aread::first_step(&mut self.env, &mut mem, made.addr, true);
+        (made.handle.0, mem.opened)
+    }
 }

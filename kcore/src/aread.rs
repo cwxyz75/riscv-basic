@@ -26,7 +26,7 @@ use crate::aspace::VmoRef;
 use crate::job::JobId;
 use crate::object::ObjId;
 use crate::pager::WaitNode;
-use crate::sync::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use crate::sync::{AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 
 /// A request linked in a pager's index, waiting for a page (the state's number in `abi::info::read_request`).
@@ -243,7 +243,7 @@ pub struct ReadReq {
     /// request's step (its word says STEPPING), which is the one thread that holds the request, so the queue needs no room of its own and no allocation (AR1).
     qnext: AtomicUsize,
     /// The bytes the read has copied: atomics, so the record is shared with no `unsafe`; written only by the one stepper, read by `vmo_read_result` after COMPLETE.
-    buf: Vec<AtomicU8>,
+    buf: Vec<AtomicU64>,
 }
 
 /// What a record is made from (small: the record itself, 264 bytes, is built in its cell and not copied through the frames of the callers, KT13).
@@ -259,14 +259,16 @@ pub struct Seed {
     pub length: usize,
 }
 
-/// A request's buffer: atomic bytes (the record is shared with no `unsafe`).
-pub type Buffer = Vec<AtomicU8>;
+/// A request's buffer: atomic words, little-endian, the first byte the lowest of word 0 (the record is shared with no `unsafe`; a word is eight bytes, so a copy of a page is
+/// 512 stores, not 4096). `length` is the request's, the buffer may hold up to seven bytes more.
+pub type Buffer = Vec<AtomicU64>;
 
 /// The buffer of a read of `length` bytes (zeroed): `None` without memory for it.
 pub fn buffer(length: usize) -> Option<Buffer> {
-    let mut buf: Vec<AtomicU8> = Vec::new();
-    buf.try_reserve_exact(length).ok()?;
-    buf.resize_with(length, || AtomicU8::new(0));
+    let words = length.div_ceil(8);
+    let mut buf: Vec<AtomicU64> = Vec::new();
+    buf.try_reserve_exact(words).ok()?;
+    buf.resize_with(words, || AtomicU64::new(0));
     Some(buf)
 }
 
@@ -364,11 +366,9 @@ impl ReadReq {
         self.cursor.store(n, Ordering::Relaxed);
     }
 
-    /// Copy `bytes` into the buffer at `at` (the stepper, STEPPING): the part that fits.
-    pub fn put(&self, at: usize, bytes: &[u8]) {
-        for (cell, b) in self.buf.iter().skip(at).zip(bytes) {
-            cell.store(*b, Ordering::Relaxed);
-        }
+    /// The destination of a read that goes on from byte `base` of the request: the stepper's, STEPPING (`ReadDest`: bytes go from the frames to the buffer, a word at a time).
+    pub fn dest(&self, base: usize) -> ReqDest<'_> {
+        ReqDest { rq: self, base }
     }
 
     /// Set whether the request is counted as a swap waiter (the stepper, STEPPING); the old value.
@@ -376,12 +376,65 @@ impl ReadReq {
         self.counted.swap(on, Ordering::Relaxed)
     }
 
-    /// The bytes of the buffer from `at`, up to `out.len()` of them, into `out`: how many (the result's copy, under the request's `OBJ`, after COMPLETE).
+    /// The bytes of the buffer from `at`, up to `out.len()` of them, into `out`: how many (the result's copy, under the request's `OBJ`, after COMPLETE). Never past the
+    /// request's length.
     pub fn take_bytes(&self, at: usize, out: &mut [u8]) -> usize {
+        if at.is_multiple_of(8) {
+            self.take_words(at, out)
+        } else {
+            self.take_unaligned(at, out)
+        }
+    }
+
+    /// [`ReadReq::take_bytes`] from a word's start (every piece of a result begins on one): a word for eight bytes, the last one a part.
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `n` counts bytes of `out`
+    fn take_words(&self, at: usize, out: &mut [u8]) -> usize {
+        // (the common case, every piece of a result begins on a word: a word for eight bytes, the last one a part)
+        let room = self.length.saturating_sub(at).min(out.len());
+        let Some(out) = out.get_mut(..room) else {
+            return 0;
+        };
+        let (words, rest) = out.as_chunks_mut::<8>();
+        let mut cells = self.buf.iter().skip(at / 8);
         let mut n = 0usize;
-        for (o, cell) in out.iter_mut().zip(self.buf.iter().skip(at)) {
-            *o = cell.load(Ordering::Relaxed);
-            n = n.saturating_add(1);
+        for (dst, cell) in words.iter_mut().zip(&mut cells) {
+            // (a whole word: a fixed-size store, which is one instruction and not a call of `memcpy`)
+            *dst = cell.load(Ordering::Relaxed).to_le_bytes();
+            n += 8;
+        }
+        if let (false, Some(cell)) = (rest.is_empty(), cells.next()) {
+            let word = cell.load(Ordering::Relaxed).to_le_bytes();
+            let k = rest.len();
+            if let Some(src) = word.get(..k) {
+                rest.copy_from_slice(src);
+            }
+            n += k;
+        }
+        n
+    }
+
+    /// [`ReadReq::take_bytes`] from anywhere in a word.
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `p < length` and `m <= 8 - b` bound every index; the sums are of lengths of live slices
+    fn take_unaligned(&self, at: usize, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        while n < out.len() {
+            let p = at + n;
+            if p >= self.length {
+                break;
+            }
+            let Some(cell) = self.buf.get(p / 8) else {
+                break;
+            };
+            let word = cell.load(Ordering::Relaxed).to_le_bytes();
+            let b = p % 8;
+            let m = (8 - b).min(out.len() - n).min(self.length - p);
+            let (Some(dst), Some(src)) = (out.get_mut(n..n + m), word.get(b..b + m)) else {
+                break;
+            };
+            dst.copy_from_slice(src);
+            n += m;
         }
         n
     }
@@ -454,5 +507,68 @@ pub mod stats {
             .ok()
             .and_then(|i| c.get(i))
             .map_or(u64::MAX, |a| a.load(Ordering::Relaxed))
+    }
+}
+
+/// Where a request's step puts the bytes it reads (`kcore::aspace::ReadDest`): the buffer from `base`, written straight from the frames.
+pub struct ReqDest<'a> {
+    rq: &'a ReadReq,
+    base: usize,
+}
+
+impl crate::aspace::ReadDest for ReqDest<'_> {
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `d < end <= length`, `b + m <= 8`, and `s` is a frame address plus at most a page
+    fn put_frame<M: crate::pagetable::PhysMem>(&mut self, mem: &M, at: usize, pa: u64, n: usize) {
+        let mut d = self.base + at;
+        let end = d + n;
+        let mut s = pa;
+        while d < end {
+            let Some(cell) = self.rq.buf.get(d / 8) else {
+                return;
+            };
+            let b = d % 8;
+            if b == 0 && end - d >= 8 && s.is_multiple_of(8) {
+                // (the whole word, from an aligned word of the frame)
+                cell.store(mem.read_u64(s), Ordering::Relaxed);
+                d += 8;
+                s += 8;
+            } else {
+                // (a part of a word, or a source that is not aligned with it: the bytes are merged into the word the stepper alone writes)
+                let m = (8 - b).min(end - d);
+                let mut tmp = [0u8; 8];
+                let Some(part) = tmp.get_mut(..m) else {
+                    return;
+                };
+                mem.read_bytes(s, part);
+                let mut cur = cell.load(Ordering::Relaxed).to_le_bytes();
+                let Some(into) = cur.get_mut(b..b + m) else {
+                    return;
+                };
+                into.copy_from_slice(part);
+                cell.store(u64::from_le_bytes(cur), Ordering::Relaxed);
+                d += m;
+                s += m as u64;
+            }
+        }
+    }
+
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `put_frame`
+    fn put_zero(&mut self, at: usize, n: usize) {
+        let mut d = self.base + at;
+        let end = d + n;
+        while d < end {
+            let Some(cell) = self.rq.buf.get(d / 8) else {
+                return;
+            };
+            let b = d % 8;
+            let m = (8 - b).min(end - d);
+            let mut cur = cell.load(Ordering::Relaxed).to_le_bytes();
+            let Some(into) = cur.get_mut(b..b + m) else {
+                return;
+            };
+            into.fill(0);
+            cell.store(u64::from_le_bytes(cur), Ordering::Relaxed);
+            d += m;
+        }
     }
 }
