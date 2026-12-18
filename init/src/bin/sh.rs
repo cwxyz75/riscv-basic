@@ -365,8 +365,8 @@ enum Strings {
     Unread,
     /// Read by the read requests of a pending request.
     Read(Vec<u8>),
-    /// The read of a pending request failed (not a VMO, too short, no READ right).
-    Failed,
+    /// The read of a pending request failed: the status to answer (QUOTA or NO_MEMORY keep the channel, anything else is a bad request: not a VMO, too short, no READ right).
+    Failed(i32),
 }
 
 impl Broker {
@@ -1242,7 +1242,7 @@ impl Os {
         );
         let strings = match strings {
             Ok(b) => Strings::Read(b),
-            Err(_) => Strings::Failed,
+            Err(c) => Strings::Failed(c),
         };
         let (msg, streams, id) = (
             core::mem::take(&mut p.msg),
@@ -1296,8 +1296,16 @@ impl Os {
                 match strings {
                     // (the strings are read, in the thread of a pending request: `hs` are the three streams)
                     Strings::Read(b) => block = b,
-                    Strings::Failed => {
+                    Strings::Failed(c) => {
                         close_all(hs);
+                        if c == Status::Quota.code() {
+                            reply(proto::file::status::QUOTA, 0, None);
+                            return true;
+                        }
+                        if c == Status::NoMemory.code() {
+                            reply(Status::NoMemory.code(), 0, None);
+                            return true;
+                        }
                         reply(proto::file::status::BAD_REQUEST, 0, None);
                         return false;
                     }

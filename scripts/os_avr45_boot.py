@@ -4,7 +4,7 @@ kernel as it is: the boot passes when every test passes.
 
     python3 scripts/os_avr45_boot.py a_stalled_strings_pager_ends_with_its_client ...
 
-A mutation (the launcher naming job 0 in its requests, the launcher not dropping a start on GONE, the shell charging its own job, a dropped `PendingSpawn`'s reader kept alive)
+A mutation (the launcher naming job 0 in its requests, the launcher not dropping a start on GONE, `Request::drop` not closing its handle)
 is made by hand in the source, and the boot must then FAIL in the test that guards it (TEST-TOOLS). `init/ktests.txt` is put back whatever happens. Run by hand
 (`make os-boot-avr45 TESTS="..."`): in no tier.
 """
