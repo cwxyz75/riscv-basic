@@ -31250,6 +31250,75 @@ fn memfsd_tmp_is_the_only_writable_place() -> Outcome {
 
 /// `rename` through the file server (T46): within a directory, across subdirectories by path, over an
 /// existing file, the error cases, rights, and the read-only tree.
+/// IOL1 (OD410): `memfsd`'s `/tmp` takes symlinks as `fsd`'s volume does (`ctest paths /tmp` makes one of 4,095 bytes, Linux's longest): a link is made, read back whole
+/// and reported by a walk through it; a target of 4,096 bytes, an absolute one and one that climbs above the connection's root are refused (`BAD_TARGET`), and
+/// a link is not made over a name that exists.
+fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
+    use rt::fs::Stopped;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let make = |tmp: &mut Fs, name: &[u8], target: &[u8]| -> Result<i32, Detail> {
+        let (a, payload) = proto::file::encode_symlink(name, target);
+        Ok(tmp
+            .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
+            .map_err(|e| msg_e(e, line!()))?
+            .status)
+    };
+    // (the figures `paths.c` uses: "x/x/x/..." of 4,095 bytes)
+    let long: Vec<u8> = (0..4095)
+        .map(|j| if j % 2 == 1 { b'/' } else { b'x' })
+        .collect();
+    ensure_eq!(
+        make(&mut tmp, b"lnk", &long)?,
+        0,
+        "a link of 4,095 bytes is made"
+    );
+    ensure_eq!(
+        tmp.readlink(b"lnk"),
+        Ok(long.clone()),
+        "and read back whole"
+    );
+    let mut too_long = long.clone();
+    too_long.push(b'x');
+    ensure_eq!(
+        make(&mut tmp, b"lnk2", &too_long)?,
+        pst::BAD_TARGET,
+        "4,096 bytes is refused"
+    );
+    ensure_eq!(
+        make(&mut tmp, b"abs", b"/etc")?,
+        pst::BAD_TARGET,
+        "an absolute target is refused"
+    );
+    ensure_eq!(
+        make(&mut tmp, b"up", b"../x")?,
+        pst::BAD_TARGET,
+        "a target above the connection's root is refused"
+    );
+    ensure_eq!(tmp.mkdir(b"d"), Ok(()), "mkdir d");
+    ensure_eq!(
+        make(&mut tmp, b"d/rel", b"f")?,
+        0,
+        "a link below a directory"
+    );
+    ensure_eq!(
+        tmp.open_stop(b"d/rel", 0, prt::READ).err(),
+        Some(Stopped::Link {
+            consumed: 2,
+            target: b"f".to_vec()
+        }),
+        "a walk meets it and says what it is"
+    );
+    ensure_eq!(
+        make(&mut tmp, b"d/rel", b"g")?,
+        pst::EXISTS,
+        "a name that exists is not replaced"
+    );
+    Ok(())
+}
+
 fn memfsd_rename() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
@@ -53105,6 +53174,118 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     Ok(())
 }
 
+/// AVR5 (OD416): the shell pays for what it reads on a program's behalf **with that program's job**, and what it holds for a program that ends is gone. The shell
+/// (`bin/sh`, in a job `sj` of the test's) runs a script (`echo ready`, then `hello shellpager hold wait`; the shell reads its whole input before it runs any of it); the program
+/// is started by a launcher (the rig's) in the job `programs`, and asks the shell, on the spawn channel the shell gave it, to start a program whose 40,000 bytes of strings are in
+/// a VMO of **its own pager**, no page supplied. While that request is pending in the shell: `programs` holds the request's buffer (queued bytes at least the strings' length) and
+/// `sj` has one thread and no more queued bytes than before (`payer` of `serve_spawn` is the asking program's job, not the shell's own: with 0 the figures are the other way round).
+/// The program then leaves its request pending and stays (a closed end of its output tells it to close its channel to the shell): the shell drops its `PendingSpawn`, which closes the read request, and `programs` holds nothing again
+/// (a reader kept alive would hold the buffer).
+fn the_shell_charges_the_program_that_asked() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let (tty, tty_theirs) = socket()?;
+    let s = Startup {
+        args: vec![b"sh".to_vec()],
+        roles: vec![
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+        ],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let shell = image
+        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    // (the script, and the end of the input: the shell runs it then)
+    let script = b"echo ready\nhello shellpager hold wait\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    // what the shell and the program say, until `want` has been said
+    let mut said: Vec<u8> = Vec::new();
+    let mut hear = |want: &[u8]| -> Outcome {
+        while !said.windows(want.len()).any(|w| w == want) {
+            let w = sys::object_wait(tty, sig::READABLE, sys::clock_get() + 30_000);
+            ensure!(
+                w.status == 0,
+                "the shell speaks (wanted {:?}; heard {:?}; status {}; the shell's exit {:?})",
+                core::str::from_utf8(want).unwrap_or("?"),
+                core::str::from_utf8(&said).unwrap_or("?"),
+                w.status,
+                {
+                    let e = sys::process_exit_code(shell);
+                    (e.status, e.a1 as i64)
+                }
+            );
+            let mut b = [0u8; 256];
+            let r = ok(sys::socket_read(tty, b.as_mut_ptr(), 256), "read")?;
+            said.extend_from_slice(&b[..r.a1]);
+        }
+        said.clear();
+        Ok(())
+    };
+    hear(b"ready\n")?;
+    let sj0 = ledger_of(sj)?;
+    hear(b"held\n")?;
+    let (sj1, pr1) = (ledger_of(sj)?, ledger_of(rig.programs)?);
+    ensure!(
+        pr1[3] >= 40_000,
+        "the program's job holds the request's buffer: queued bytes {}",
+        pr1[3]
+    );
+    ensure_eq!(sj1[0], 1, "the shell has one thread, none for the request");
+    ensure!(
+        sj1[3] < sj0[3] + 4096,
+        "and no buffer of the request: the shell's queued bytes {} (were {})",
+        sj1[3],
+        sj0[3]
+    );
+    // the program leaves its request (it closes its channel to the shell when our end of its output is closed) and stays: the shell drops the pending request, which closes
+    // the read request, and the program's job holds no queued bytes again though the program, and so its pager, is there
+    sys::handle_close(tty);
+    usage_settles(rig.programs, R::IpcBytes, 0, 20_000)?;
+    ensure_eq!(
+        job_use(rig.programs, R::Processes)?.0,
+        1,
+        "the program is still there (its pager with it)"
+    );
+    // (the end of the program, and with it the shell's wait for it)
+    ensure_eq!(sys::job_kill(rig.programs, -1).status, 0, "end the program");
+    job_quiet(rig.programs)?;
+    for which in [R::Objects, R::KernelBytes, R::Jobs, R::Threads] {
+        usage_settles(rig.programs, which, 0, 20_000)?;
+    }
+    ensure!(
+        ledger_of(sj)?[3] < sj0[3] + 4096,
+        "the shell's queued bytes are where they were"
+    );
+    // (the script is done: the shell ends)
+    wait_ended(shell, 30_000_000_000)?;
+    sys::handle_close(shell);
+    job_settled(sj, R::Processes, 0)?;
+    sys::handle_close(sj);
+    Ok(())
+}
+
 /// AVR5 (OD416): a read request that waits for a pager nobody serves is cancelled by its close or by its program's end, and **no thread ever existed**, so the paying job's
 /// ledger is what it was and its thread count one before, while the request waits and after. `hello aread` (a program in a job of its own) makes a `rt::aread::Reader`
 /// on a VMO of its own pager (as a server reads a client's strings), says `start`, `ready` once the pager has been asked and `cancelled` when told `c` (the reader dropped);
@@ -61039,6 +61220,10 @@ pub fn app_main() -> i32 {
             the_launcher_refuses_bad_images_and_requests_without_leaks,
         ),
         (
+            "the_shell_charges_the_program_that_asked",
+            the_shell_charges_the_program_that_asked,
+        ),
+        (
             "a_launcher_started_program_is_charged_to_a_job_of_its_own",
             a_launcher_started_program_is_charged_to_a_job_of_its_own,
         ),
@@ -61056,6 +61241,10 @@ pub fn app_main() -> i32 {
             memfsd_tmp_is_the_only_writable_place,
         ),
         ("memfsd_rename", memfsd_rename),
+        (
+            "memfsd_takes_symlinks_up_to_4095_bytes",
+            memfsd_takes_symlinks_up_to_4095_bytes,
+        ),
         (
             "memfsd_paths_cannot_escape_a_directory_handle",
             memfsd_paths_cannot_escape_a_directory_handle,
