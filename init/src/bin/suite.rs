@@ -16037,6 +16037,8 @@ struct AvRig {
     loc: Vec<(u8, u32)>,
     /// The requests read from the last area so far.
     ys: u64,
+    /// The VMOs the rig made for the test (`av_make_vmo`, the side VMO): closed by the rig when the test ends, whatever became of it.
+    owned: Vec<u64>,
 }
 
 impl AvRig {
@@ -16321,10 +16323,19 @@ fn av_rig_once(
         pending,
         loc: vec![(0u8, 0u32); (ceiling + over + AV_SIDE_MAX) as usize],
         ys: 0,
+        owned: Vec::new(),
     };
     av_reset();
     let r = body(&mut rig);
     AV_STOP.store(1, Ordering::SeqCst);
+    // (every exit: the VMOs go, and the next test starts when their slots and their commit are back, which is an event of the machine's counters, not a time)
+    for v in rig.owned.drain(..) {
+        sys::handle_close(v);
+    }
+    let until = sys::clock_get() + 60_000;
+    while sys::debug_stat(296) != 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
     for a in &rig.areas {
         sys::handle_close(a.pg);
         sys::handle_close(a.ch);
@@ -16358,6 +16369,7 @@ fn av_make_vmo(rig: &mut AvRig) -> Result<(u64, u64), Detail> {
         made = sys::vmo_create_in(pages, rig.hog);
     }
     let v = ok(made, "a VMO beyond the machine")?.a1 as u64;
+    rig.owned.push(v);
     Ok((v, pages))
 }
 
@@ -16595,6 +16607,7 @@ fn av_s4_setup_with(rig: &mut AvRig, side: u64) -> Result<(u64, u64), Detail> {
     if side > 0 {
         ensure!(side <= AV_SIDE_MAX, "the side VMO fits the table");
         b = ok(sys::vmo_create_in(side, rig.hog), "the side VMO")?.a1 as u64;
+        rig.owned.push(b);
     }
     let (v, pages) = av_make_vmo(rig)?;
     if side > 0 {
@@ -16663,7 +16676,7 @@ const AV_TRIES: usize = 30;
 /// the request never comes.
 fn a_swap_read_waits_for_a_frame_a_write_frees() -> Outcome {
     av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
-        let v = av_s4_setup(rig)?;
+        let _v = av_s4_setup(rig)?;
         let page = av_on_swap(rig, Some(1), 1)[0];
         let knob = AvKnob::on(404);
         // (the reader's own pass writes a page out into the slot the decommit freed: one write in flight, on the first area; the second area is marked starved)
@@ -16712,7 +16725,6 @@ fn a_swap_read_waits_for_a_frame_a_write_frees() -> Outcome {
             "the page's own word"
         );
         sys::handle_close(rd);
-        sys::handle_close(v);
         Ok(())
     })
 }
@@ -16726,7 +16738,7 @@ fn a_swap_read_waits_for_a_frame_a_write_frees() -> Outcome {
 /// `fault-swap-keep-s5`: the reader stays blocked.
 fn a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory() -> Outcome {
     av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
-        let (v, _pages) = av_fill_vmo(rig, false)?;
+        let (_v, _pages) = av_fill_vmo(rig, false)?;
         ensure_eq!(
             {
                 let used = sys::debug_stat(296);
@@ -16847,7 +16859,6 @@ fn a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory() -> Outcome {
         for t in ts {
             sys::handle_close(t);
         }
-        sys::handle_close(v);
         Ok(())
     })
 }
@@ -16951,8 +16962,6 @@ fn a_starved_entry_marks_before_it_counts() -> Outcome {
         ensure_eq!(AV_RES[1].load(Ordering::SeqCst), 0, "the first read is Ok");
         sys::handle_close(r0);
         sys::handle_close(r1);
-        sys::handle_close(side);
-        sys::handle_close(v);
         Ok(())
     })
 }
@@ -16986,7 +16995,7 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             "a VMO of fresh pages",
         )?
         .a1 as u64;
-        let v = av_s4_setup(rig)?;
+        let _v = av_s4_setup(rig)?;
         let _release = AvHeld;
         let leave = sys::debug_stat(240);
         AV_VMO.store(small, Ordering::SeqCst);
@@ -17072,7 +17081,6 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             "no call of {AV_TRIES} was refused ({got} got a frame)"
         );
         sys::handle_close(small);
-        sys::handle_close(v);
         Ok(())
     })
 }
@@ -17146,7 +17154,6 @@ fn a_swap_read_waits_for_its_window_page() -> Outcome {
             );
             sys::handle_close(*t);
         }
-        sys::handle_close(v);
         Ok(())
     })
 }
@@ -17206,7 +17213,6 @@ fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
             "the late answer to the read that was in flight"
         );
         sys::handle_close(t);
-        sys::handle_close(v);
         Ok(())
     })?;
     // (S3: the read waits for a window page: two reads hold the window, the decommit of the third's page ends its wait)
@@ -17267,7 +17273,6 @@ fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
         for t in ts {
             sys::handle_close(t);
         }
-        sys::handle_close(v);
         Ok(())
     })?;
     // (S4: the read found no frame and waits for a write: the decommit of its page ends its wait, and the area is no longer starved)
@@ -17301,7 +17306,6 @@ fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
             ensure_eq!(st(rig.answer(w, 0)), Some(S::Ok), "answer the write");
         }
         ensure_eq!(sys::debug_stat(403), 0, "no area is starved at the end");
-        sys::handle_close(v);
         Ok(())
     })
 }

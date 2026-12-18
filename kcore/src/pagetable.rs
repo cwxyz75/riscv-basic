@@ -296,6 +296,9 @@ fn index(va: u64, level: u32) -> u64 {
 /// The deepest walk any format here has.
 const MAX_LEVELS: usize = 4;
 
+/// The end of the chain of frames `build_tables_by` takes first (a frame number no frame has).
+const CHAIN_END: Pfn = Pfn::MAX;
+
 /// A page-table root. Holds no references: pass the same `Mm` each time.
 #[derive(Debug)]
 pub struct PageTable<F: PageTableFormat = Sv39> {
@@ -857,6 +860,46 @@ impl<F: PageTableFormat> PageTable<F> {
         self.build_tables_by(mm, va, pages, &|_| false)
     }
 
+    /// The tables `[va, va + pages)` need, and the frames for them taken first (AVR6: [`PageTable::take_chain`]): `NoMemory` with nothing changed.
+    #[inline(never)]
+    fn take_for<M: PhysMem>(
+        &self,
+        mm: &mut Mm<M>,
+        va: u64,
+        pages: u64,
+        leaf_slot: &dyn Fn(u64) -> bool,
+    ) -> Result<(u64, Pfn), MapError> {
+        let want = self.tables_missing_by(mm, va, pages, leaf_slot);
+        if want > 0 && (mm.db.free_count() as u64) < want {
+            return Err(MapError::NoMemory);
+        }
+        Ok((want, Self::take_chain(mm, want)?))
+    }
+
+    /// Take `want` frames, zeroed and linked through their first word (the head returned; `CHAIN_END` ends it), all or nothing: the count `build_tables_by` made is the
+    /// free count of the moment, and another hart takes frames between the count and the take, so a take that fails is `NoMemory` with nothing built, not a panic.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken < want`, a count of frames
+    #[inline(never)]
+    fn take_chain<M: PhysMem>(mm: &mut Mm<M>, want: u64) -> Result<Pfn, MapError> {
+        let mut chain = CHAIN_END;
+        let mut taken = 0u64;
+        while taken < want {
+            let Some(f) = mm.db.alloc() else {
+                while chain != CHAIN_END {
+                    let next = mm.mem.read_u64(chain << 12);
+                    let _ = mm.db.dec(chain);
+                    chain = next;
+                }
+                return Err(MapError::NoMemory);
+            };
+            mm.mem.zero_frame(f);
+            mm.mem.write_u64(f << 12, chain);
+            chain = f;
+            taken += 1;
+        }
+        Ok(chain)
+    }
+
     /// `build_tables` where the 2 MiB slots `leaf_slot` names are mapped by block leaves, which have no level-0 table (`tables_missing_by`).
     #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: as `build_tables`
     pub fn build_tables_by<M: PhysMem>(
@@ -866,10 +909,23 @@ impl<F: PageTableFormat> PageTable<F> {
         pages: u64,
         leaf_slot: &dyn Fn(u64) -> bool,
     ) -> Result<u64, MapError> {
-        let want = self.tables_missing_by(mm, va, pages, leaf_slot);
-        if want > 0 && (mm.db.free_count() as u64) < want {
-            return Err(MapError::NoMemory);
-        }
+        let (want, mut chain) = self.take_for(mm, va, pages, leaf_slot)?;
+        let built = self.build_walks(mm, va, pages, leaf_slot, &mut chain, want);
+        Ok(built)
+    }
+
+    /// The walks of `build_tables_by`, with the frames it took (`chain`).
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: as `build_tables`
+    #[inline(never)]
+    fn build_walks<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+        pages: u64,
+        leaf_slot: &dyn Fn(u64) -> bool,
+        chain: &mut Pfn,
+        want: u64,
+    ) -> u64 {
         let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
         let mut built = 0u64;
         let mut block = va & !(Self::table_span(0) - 1);
@@ -893,7 +949,8 @@ impl<F: PageTableFormat> PageTable<F> {
                 if level == floor {
                     break;
                 }
-                let fresh = mm.db.alloc().expect("free count was checked");
+                let fresh = *chain;
+                *chain = mm.mem.read_u64(fresh << 12);
                 mm.mem.zero_frame(fresh);
                 mm.mem.write_u64(slot, F::table_entry(fresh));
                 built += 1;
@@ -905,8 +962,9 @@ impl<F: PageTableFormat> PageTable<F> {
                 break;
             }
         }
+        debug_assert_eq!(*chain, CHAIN_END, "every frame taken was used");
         debug_assert_eq!(built, want, "the tables built are the tables counted");
-        Ok(built)
+        built
     }
 
     /// `prune_tables` for the walk of `at`: the tables on it that go, and the widest span among them. A frame of its own (KT13).
