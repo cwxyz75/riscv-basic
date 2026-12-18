@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: no-retry
-blocked_by: [AVR1]
+blocked_by: []
 refs: [NR0, OD419, MM9, AC6, OD261, OD284, AVR1, AVR0, T354, SYSCALLS, KERNEL-V1-SPEC]
 ---
 
