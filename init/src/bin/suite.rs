@@ -15893,11 +15893,18 @@ fn swap_rig_with(small: bool, body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome
 /// The pages the helper threads of the AVR6 tests work on, and what each reports.
 static AV_VMO: AtomicU64 = AtomicU64::new(0);
 static AV_FILL_N: AtomicU64 = AtomicU64::new(0);
+/// Added to every word the filler writes (the side VMO's pages have words of their own).
+static AV_FILL_BASE: AtomicU64 = AtomicU64::new(0);
+/// The filler waits for this (its statics are set, and the VMO it writes is made) before it writes: the thread is made first, while the machine has room for its
+/// stack, because a call of the thread that serves the areas that needs a frame once a pass has writes in flight waits for an answer only that thread gives.
+static AV_FILL_GO: AtomicU32 = AtomicU32::new(0);
 static AV_STOP: AtomicU32 = AtomicU32::new(0);
 /// The pages the storm thread may still read (0: it stops), and the pages it has read.
 static AV_BUDGET: AtomicU64 = AtomicU64::new(0);
 static AV_PROG: AtomicU64 = AtomicU64::new(0);
 static AV_GO: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// The VMO helper reader `i` reads (0: `AV_VMO`).
+static AV_VMO_OF: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static AV_PAGE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static AV_RES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static AV_GOT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -15909,6 +15916,7 @@ fn av_reset() {
     AV_PROG.store(0, Ordering::SeqCst);
     for i in 0..8 {
         AV_GO[i].store(0, Ordering::SeqCst);
+        AV_VMO_OF[i].store(0, Ordering::SeqCst);
         AV_RES[i].store(0, Ordering::SeqCst);
         AV_GOT[i].store(0, Ordering::SeqCst);
         AV_DONE[i].store(0, Ordering::SeqCst);
@@ -15929,11 +15937,15 @@ fn av_wait_go(i: usize) -> bool {
 /// Helper 0: write every page `p` of the VMO as the word `p + 1` repeated (one call a page; a call the machine had no room for is asked again).
 extern "C" fn av_fill(_arg: usize) -> ! {
     let mut buf = [0u64; 512];
+    buf.fill(0);
+    while AV_FILL_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
     let n = AV_FILL_N.load(Ordering::SeqCst);
     let v = AV_VMO.load(Ordering::SeqCst);
     let mut p = 0;
     while p < n {
-        buf.fill(p + 1);
+        buf.fill(AV_FILL_BASE.load(Ordering::SeqCst) + p + 1);
         let mut tries = 0u64;
         loop {
             let r = sys::vmo_write(v, p * 4096, buf.as_ptr() as *const u8, 4096);
@@ -15969,8 +15981,13 @@ extern "C" fn av_reader(arg: usize) -> ! {
     // (a call whose wait ended with the page there, or gone, answers RETRY: it is made again)
     let mut r;
     loop {
+        let own = AV_VMO_OF[arg].load(Ordering::SeqCst);
         r = sys::vmo_read(
-            AV_VMO.load(Ordering::SeqCst),
+            if own != 0 {
+                own
+            } else {
+                AV_VMO.load(Ordering::SeqCst)
+            },
             p * 4096,
             buf.as_mut_ptr() as *mut u8,
             4096,
@@ -16027,6 +16044,15 @@ impl AvRig {
     fn poll(&mut self) -> usize {
         let mut got = 0;
         for a in 0..self.areas.len() {
+            got += self.poll_area(a);
+        }
+        got
+    }
+
+    /// Read every request waiting on area `a`'s channel (a read of a request channel is a flush of its pager: a test that must not flush another area reads this one only).
+    fn poll_area(&mut self, a: usize) -> usize {
+        let mut got = 0;
+        {
             loop {
                 let mut b = [0u8; 40];
                 let r = sys::channel_read(
@@ -16106,6 +16132,12 @@ impl AvRig {
         self.pending
             .iter()
             .position(|q| q.kind == kind && area.is_none_or(|a| q.area == a))
+    }
+
+    /// The index of a pending request of this kind on area `area`, read from its channel first (the request is there: its channel is readable).
+    fn find_or_poll(&mut self, kind: u64, area: usize) -> usize {
+        self.poll_area(area);
+        self.find(kind, Some(area)).unwrap_or(0)
     }
 
     /// Answer everything that is read, and everything that comes, until `stop` says so and nothing is left in flight. `hold_x` holds the first area's requests until a
@@ -16195,6 +16227,8 @@ fn av_rig_slots(windows: &[u64], slots: u64, body: impl FnOnce(&mut AvRig) -> Ou
     let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
     ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
+    // (the previous test's teardown gives its frames and slots back by deferred work: the room measured below is the machine's when that is over)
+    av_quiet();
     reclaim_settle();
     let until = sys::clock_get() + 20_000;
     while sys::debug_stat(332) < 20_000 && sys::clock_get() < until {
@@ -16247,7 +16281,7 @@ fn av_rig_slots(windows: &[u64], slots: u64, body: impl FnOnce(&mut AvRig) -> Ou
         over,
         areas: ready,
         pending,
-        loc: vec![(0u8, 0u32); (ceiling + over) as usize],
+        loc: vec![(0u8, 0u32); (ceiling + over + AV_SIDE_MAX) as usize],
         ys: 0,
     };
     av_reset();
@@ -16264,9 +16298,17 @@ fn av_rig_slots(windows: &[u64], slots: u64, body: impl FnOnce(&mut AvRig) -> Ou
 /// Fill a VMO of the hog's with `ceiling + SW_OVER` pages (page `p` is the word `p + 1` repeated) while the test serves the areas; the pages the machine could not
 /// keep go to swap. Returns the VMO and its pages. `hold_x`: see `AvRig::serve`.
 fn av_fill_vmo(rig: &mut AvRig, hold_x: bool) -> Result<(u64, u64), Detail> {
-    // (the ceiling was measured before the areas were attached, and the room it names is used up to the page: the kernel's own frames move by a few between the
-    // measure and now (a test before this one is still giving its pages back), so the size is tried down from it in steps. The pass keeps frames free, so the
-    // slots are used all the same: the test asserts they are)
+    let (v, pages) = av_make_vmo(rig)?;
+    av_fill_into(rig, v, pages, hold_x)?;
+    Ok((v, pages))
+}
+
+/// The VMO of [`av_fill_vmo`], made and not written. (The ceiling was measured before the areas were attached, and the room it names is used up to the page: the
+/// kernel's own frames move by a few between the measure and now (a test before this one is still giving its pages back), so the size is tried down from it in
+/// steps. The pass keeps frames free, so the slots are used all the same: the test asserts they are.) A create that is refused for the commit limit asks the machine
+/// to make room, and waits for the writes that it stages: **nothing of the hog's may be in memory when this is called**, or the call waits for answers this thread
+/// gives.
+fn av_make_vmo(rig: &mut AvRig) -> Result<(u64, u64), Detail> {
     let mut pages = rig.ceiling + rig.over;
     let mut made = sys::vmo_create_in(pages, rig.hog);
     for _ in 0..12 {
@@ -16278,9 +16320,17 @@ fn av_fill_vmo(rig: &mut AvRig, hold_x: bool) -> Result<(u64, u64), Detail> {
         made = sys::vmo_create_in(pages, rig.hog);
     }
     let v = ok(made, "a VMO beyond the machine")?.a1 as u64;
+    Ok((v, pages))
+}
+
+/// Write the pages of `v` (`pages` of them) with a helper thread while this one serves the areas.
+fn av_fill_into(rig: &mut AvRig, v: u64, pages: u64, hold_x: bool) -> Result<(), Detail> {
+    // (the thread first, and told to go when its statics are set: its stack is made while the machine has room)
+    AV_FILL_GO.store(0, Ordering::SeqCst);
+    let t = av_spawn(av_fill, 0)?;
     AV_VMO.store(v, Ordering::SeqCst);
     AV_FILL_N.store(pages, Ordering::SeqCst);
-    let t = new_thread(av_fill, 0)?;
+    AV_FILL_GO.store(1, Ordering::SeqCst);
     rig.serve(
         hold_x,
         &|| AV_DONE[0].load(Ordering::SeqCst) != 0,
@@ -16290,7 +16340,7 @@ fn av_fill_vmo(rig: &mut AvRig, hold_x: bool) -> Result<(u64, u64), Detail> {
     wait_signal(t, sig::TERMINATED, 5000, "the filler ended")?;
     sys::handle_close(t);
     AV_DONE[0].store(0, Ordering::SeqCst);
-    Ok((v, pages))
+    Ok(())
 }
 
 /// The first `n` pages that are out on swap, on this area (any area: `None`).
@@ -16394,20 +16444,166 @@ impl Drop for AvHeld {
     }
 }
 
-/// Take every frame the kernel can give, and the ones that come back as it goes (heap shrinking, caches flushing), until a long run of rounds finds no more.
-fn av_hold_all() -> u64 {
-    let mut n = sys::debug_stat2(399, 0);
-    let mut quiet = 0;
-    let mut rounds = 0;
-    while quiet < 1500 && rounds < 200_000 {
-        sys::thread_yield();
-        let m = sys::debug_stat2(399, 0);
-        quiet = if m > n { 0 } else { quiet + 1 };
-        n = m;
-        rounds += 1;
+/// A test knob of the kernel (`debug_stat2` 404: `in_begin` finds no frame; 405: the entry/answer handshake) that is set while this lives, and cleared when it goes.
+struct AvKnob(u64);
+
+impl AvKnob {
+    fn on(which: u64) -> AvKnob {
+        AvKnob::with(which, 1)
     }
-    n
+    /// The knob with an argument (405: the slot of the area plus one).
+    fn with(which: u64, arg: u64) -> AvKnob {
+        sys::debug_stat2(which, arg);
+        AvKnob(which)
+    }
+    fn off(&self) {
+        sys::debug_stat2(self.0, 0);
+    }
 }
+
+impl Drop for AvKnob {
+    fn drop(&mut self) {
+        sys::debug_stat2(self.0, 0);
+    }
+}
+
+/// Start helper reader `i` on page `page` of the test's VMO, to go later (`AV_GO[i]`).
+fn av_start_reader(i: usize, page: u64) -> Result<u64, Detail> {
+    AV_VMO_OF[i].store(0, Ordering::SeqCst);
+    AV_GO[i].store(0, Ordering::SeqCst);
+    AV_DONE[i].store(0, Ordering::SeqCst);
+    AV_RES[i].store(0, Ordering::SeqCst);
+    AV_GOT[i].store(0, Ordering::SeqCst);
+    AV_PAGE[i].store(page, Ordering::SeqCst);
+    av_spawn(av_reader, i)
+}
+
+/// [`av_start_reader`] for a page of VMO `vmo` (not the test's `AV_VMO`).
+fn av_start_reader_on(i: usize, vmo: u64, page: u64) -> Result<u64, Detail> {
+    let t = av_start_reader(i, page)?;
+    AV_VMO_OF[i].store(vmo, Ordering::SeqCst);
+    Ok(t)
+}
+
+/// Start helper reader `i` on page `page` (of `vmo`, 0: `AV_VMO`) with the kernel's no-frame knob on (the caller's), until one of its calls **waits** for a write its own
+/// pass made: one waiter, one write in flight, the starved marks `mark`. A call whose pass found nothing to write (the pages are not aged enough yet: each such pass
+/// ages them a step) is NO_MEMORY at once and is made again, up to `AV_TRIES` times. Returns the thread.
+fn av_reader_waits(i: usize, vmo: u64, page: u64, mark: u64) -> Result<u64, Detail> {
+    let mut refused = 0;
+    for _ in 0..AV_TRIES {
+        let t = av_start_reader_on(i, vmo, page)?;
+        AV_GO[i].store(1, Ordering::SeqCst);
+        let waits = || {
+            sys::debug_stat(398) == 1 && sys::debug_stat(298) == 1 && sys::debug_stat(403) == mark
+        };
+        ensure!(
+            av_until(20_000, &|| waits()
+                || AV_DONE[i].load(Ordering::SeqCst) != 0),
+            "the reader neither waits nor ended ({})",
+            av_figs()
+        );
+        if AV_DONE[i].load(Ordering::SeqCst) == 0 {
+            ensure!(
+                waits(),
+                "the reader waits for its pass's write ({})",
+                av_figs()
+            );
+            return Ok(t);
+        }
+        ensure_eq!(
+            AV_RES[i].load(Ordering::SeqCst) as i64,
+            S::NoMemory.code() as i64,
+            "a reader that did not wait is refused"
+        );
+        refused += 1;
+        wait_signal(t, sig::TERMINATED, 5_000, "the refused reader ended")?;
+        sys::handle_close(t);
+    }
+    ensure!(
+        false,
+        "no read of {AV_TRIES} waited for a write of its own pass ({refused} refused: {})",
+        av_figs()
+    );
+    Ok(0)
+}
+
+/// Wait (by yielding, looking at nothing else) until `cond` holds or `ms` pass.
+fn av_until(ms: u64, cond: &dyn Fn() -> bool) -> bool {
+    let until = sys::clock_get() + ms;
+    while !cond() {
+        if sys::clock_get() >= until {
+            return false;
+        }
+        sys::thread_yield();
+    }
+    true
+}
+
+/// The S4 machine of the swap tests: every slot of the two areas in use (the second area has the pages), and one page of the first area decommitted, so that one
+/// slot is free: a pass writes a page out through the first area's window **when a read finds no frame** (the reader's own pass, `debug_stat2` 404 on), which
+/// `av_held_write` finds on the channel. Nothing waits for the machine's own idle pass: it comes when pages have aged, which is not an event of the test's.
+/// Returns the VMO.
+fn av_s4_setup(rig: &mut AvRig) -> Result<u64, Detail> {
+    av_s4_setup_with(rig, 0).map(|(v, _)| v)
+}
+
+/// [`av_s4_setup`] with a second VMO of `side` pages (0: none) made and written before the fill, so that some of its pages are out on swap when the fill is done: a
+/// page of another VMO **family** than the fill's (the families' locks are not one: a starved entry for the second's page and the answer of a write of the first's do
+/// not meet at a lock). The word of the side VMO's page `p` is `side_base + p + 1`; returns the fill's VMO and the side VMO.
+fn av_s4_setup_with(rig: &mut AvRig, side: u64) -> Result<(u64, u64), Detail> {
+    let mut b = 0;
+    let base = rig.ceiling + rig.over;
+    // (both VMOs are made before either is written: see `av_make_vmo`)
+    if side > 0 {
+        ensure!(side <= AV_SIDE_MAX, "the side VMO fits the table");
+        b = ok(sys::vmo_create_in(side, rig.hog), "the side VMO")?.a1 as u64;
+    }
+    let (v, pages) = av_make_vmo(rig)?;
+    if side > 0 {
+        // (written by the filler while this thread serves the areas: a pass of the machine may ask for a write of its own meanwhile)
+        AV_FILL_BASE.store(base, Ordering::SeqCst);
+        av_fill_into(rig, b, side, false)?;
+        AV_FILL_BASE.store(0, Ordering::SeqCst);
+    }
+    av_fill_into(rig, v, pages, false)?;
+    ensure_eq!(
+        sys::debug_stat(296),
+        2 * AV_S4_SLOTS,
+        "every slot is in use"
+    );
+    let on_first = av_on_swap(rig, Some(0), 1);
+    ensure_eq!(on_first.len(), 1, "a page is out on the first area");
+    ok(
+        sys::vmo_decommit(v, on_first[0] * 4096, 4096),
+        "decommit a page that is out on swap",
+    )?;
+    if let Some(l) = rig.loc.get_mut(on_first[0] as usize) {
+        *l = (0, 0);
+    }
+    Ok((v, b))
+}
+
+/// The write the reader's own pass asked for on the first area, read from its channel (only that channel: a read of the second's is a flush of it); its index in the
+/// rig's pending requests.
+fn av_held_write(rig: &mut AvRig) -> Result<usize, Detail> {
+    let until = sys::clock_get() + 20_000;
+    while sys::clock_get() < until {
+        rig.poll_area(0);
+        if let Some(i) = rig.find(rt::abi::swap::WRITE, Some(0)) {
+            return Ok(i);
+        }
+        sys::thread_yield();
+    }
+    ensure!(
+        false,
+        "no write was asked for on the first area ({})",
+        av_figs()
+    );
+    Ok(0)
+}
+
+/// The most pages of a side VMO (`av_s4_setup_with`): the rig's table of where pages are has room for them.
+const AV_SIDE_MAX: u64 = 64;
 
 /// The slots of each area of the S4 test: fewer than the fill writes out, so that every slot is in use.
 const AV_S4_SLOTS: u64 = 2_500;
@@ -16416,137 +16612,300 @@ const AV_S4_SLOTS: u64 = 2_500;
 const AV_TRIES: usize = 30;
 
 /// S4 (AVR6, OD417): a swap read that finds no frame while a write is in flight waits for that write, and the write's answer, **on another area**, ends the wait.
-/// Two areas: the first (window of two pages) is where a write goes first, the second holds the pages the fill wrote out. Every slot is in use. The test gives one
-/// slot back (it decommits a page that is out on swap), the machine's pass writes a page out through the first area's window, and the test does not answer it.
-/// The test then takes every free frame for the kernel, and a thread reads a page that is out on the second area: it must wait (one waiter registered, no
-/// request on the second area's channel). Only when the write on the first area is answered does the read's request appear on the second: the answer flushes
-/// every starved area, not its own only. A read that got a frame before then (frames can come back as the test runs) is a plain read: it is answered, the frames
-/// go back, and the next page is tried.
-fn a_swap_read_with_no_frame_waits_for_a_write_on_another_area() -> Outcome {
+/// Two areas: the first (window of two pages) has the write in flight, held unanswered; the second holds the pages the fill wrote out. A thread reads a page out on
+/// the second with the kernel's knob on that makes the read's frame unavailable (`debug_stat2` 404; the machine is not drained, so nothing but the read's frame is
+/// short): its flush finds no frame, **marks the second area starved** (`debug_stat` 403) and waits (one waiter, no request on the second's channel). The knob is then
+/// turned off, which is no event: the reader stays blocked. The write's answer on the first area flushes every starved area: the second's channel gets the read's
+/// request (`debug_stat` 402 rises), which the test answers, and the reader ends with the page's own word. The test never reads the second area's channel before
+/// the request is there (a read of a request channel is a flush of its pager). Negative control `fault-swap-flush-own-only`: the answer flushes its own area only, and
+/// the request never comes.
+fn a_swap_read_waits_for_a_frame_a_write_frees() -> Outcome {
+    av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
+        let v = av_s4_setup(rig)?;
+        let page = av_on_swap(rig, Some(1), 1)[0];
+        let knob = AvKnob::on(404);
+        // (the reader's own pass writes a page out into the slot the decommit freed: one write in flight, on the first area; the second area is marked starved)
+        let rd = av_reader_waits(0, 0, page, 0x2)?;
+        ensure_eq!(
+            AV_DONE[0].load(Ordering::SeqCst),
+            0,
+            "the reader waits for the write"
+        );
+        let w = av_held_write(rig)?;
+        ensure_eq!(sys::debug_stat(298), 1, "one write is in flight");
+        ensure!(
+            wait_signal(rig.areas[1].ch, sig::READABLE, 50, "no request yet").is_err(),
+            "no request is on the second area's channel"
+        );
+        // (the frame is there again: no event)
+        knob.off();
+        ensure!(av_blocked(rd), "the reader is still blocked");
+        ensure_eq!(sys::debug_stat(398), 1, "still one waiter");
+        let other0 = sys::debug_stat(402);
+        ensure_eq!(st(rig.answer(w, 0)), Some(S::Ok), "answer the write");
+        wait_signal(
+            rig.areas[1].ch,
+            sig::READABLE,
+            20_000,
+            "the answer on the first area began the read on the second",
+        )?;
+        ensure!(
+            sys::debug_stat(402) > other0,
+            "the answer flushed another area: {} -> {}",
+            other0,
+            sys::debug_stat(402)
+        );
+        ensure_eq!(sys::debug_stat(403), 0, "the starved mark is gone");
+        ensure!(
+            rig.wait(5_000, &|r| r.find(rt::abi::swap::READ, Some(1)).is_some()),
+            "the read is asked for"
+        );
+        let i = rig.find(rt::abi::swap::READ, Some(1)).unwrap_or(0);
+        ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer the read");
+        wait_signal(rd, sig::TERMINATED, 20_000, "the reader ended")?;
+        ensure_eq!(AV_RES[0].load(Ordering::SeqCst), 0, "the read is Ok");
+        ensure_eq!(
+            AV_GOT[0].load(Ordering::SeqCst),
+            page + 1,
+            "the page's own word"
+        );
+        sys::handle_close(rd);
+        sys::handle_close(v);
+        Ok(())
+    })
+}
+
+/// S5 (AVR6, OD417): a swap read that finds no frame with **no write in flight and none to be had** is the machine being out of memory now: it ends NO_MEMORY at
+/// once, nothing stays registered (`debug_stat` 398), and no wait is left for a time to end. The kernel's knob makes the read's frame unavailable (404) and
+/// nothing else short; every slot is in use, so a pass writes nothing out. (a) The reader is the thread beginning its own wait: its own pass writes nothing, and the
+/// starved entry ends the page's waiters (`debug_stat` 401 rises). (b) The finder is a flush that is no thread's: the window is two pages, two reads are held
+/// unanswered, a third reader waits for the window; the answer to one of the two frees a window page and its flush begins the third, finds no frame with nothing
+/// in flight, and queues the memory worker's unit `SWAP_STARVED`, whose pass writes nothing and whose flush ends the third NO_MEMORY. Negative control
+/// `fault-swap-keep-s5`: the reader stays blocked.
+fn a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory() -> Outcome {
     av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
         let (v, _pages) = av_fill_vmo(rig, false)?;
-        let _release = AvHeld;
-        let dbg = |rig: &AvRig, what: &str| {
-            println!(
-                "DIAG2 {what}: resident {} used {} onswap {} inflight {} pend w0 {} w1 {} {}",
-                rig.loc.iter().filter(|l| l.0 == 0).count(),
-                sys::debug_stat(296),
-                sys::debug_stat(297),
-                sys::debug_stat(298),
-                rig.pending.iter().filter(|q| q.area == 0).count(),
-                rig.pending.iter().filter(|q| q.area == 1).count(),
-                av_figs()
-            );
-        };
-        dbg(rig, "after the fill");
-        // (every slot of both areas is in use. A page that is out on the first area is decommitted: its slot is given back, the machine's pass writes a page out
-        // into it, and the write goes to the first area's window. It is not answered: it stays in flight.)
         ensure_eq!(
             sys::debug_stat(296),
             2 * AV_S4_SLOTS,
             "every slot is in use"
         );
-        let on_first = av_on_swap(rig, Some(0), 1);
-        ensure_eq!(on_first.len(), 1, "a page is out on the first area");
-        let gone = on_first[0];
-        ok(
-            sys::vmo_decommit(v, gone * 4096, 4096),
-            "decommit a page that is out on swap",
+        ensure_eq!(sys::debug_stat(298), 0, "no write is in flight");
+        // (a) the waiter is the finder
+        let page = av_on_swap(rig, Some(1), 1)[0];
+        let rd = av_start_reader(0, page)?;
+        let knob = AvKnob::on(404);
+        let ends0 = sys::debug_stat(401);
+        AV_GO[0].store(1, Ordering::SeqCst);
+        wait_signal(
+            rd,
+            sig::TERMINATED,
+            20_000,
+            "the reader was ended at once: no frame, nothing in flight",
         )?;
-        if let Some(l) = rig.loc.get_mut(gone as usize) {
-            *l = (0, 0);
-        }
-        ensure!(
-            rig.wait(30_000, &|r| r.find(rt::abi::swap::WRITE, Some(0)).is_some()),
-            "a write is asked for on the first area ({})",
-            av_figs()
+        ensure_eq!(
+            AV_RES[0].load(Ordering::SeqCst) as i64,
+            -5i64, // (NO_MEMORY)
+            "(a) the read is NO_MEMORY"
         );
-        let inflight = sys::debug_stat(298);
-        dbg(rig, "the write is held");
-        ensure_eq!(inflight, 1, "one write is in flight");
-        let want = av_on_swap(rig, Some(1), AV_TRIES);
-        ensure_eq!(want.len(), AV_TRIES, "pages are out on the second area");
-        let mut proven = false;
-        let mut early = 0;
-        let mut other_flushes = 0;
-        for &page in &want {
-            AV_GO[0].store(0, Ordering::SeqCst);
-            AV_DONE[0].store(0, Ordering::SeqCst);
-            AV_RES[0].store(0, Ordering::SeqCst);
-            AV_GOT[0].store(0, Ordering::SeqCst);
-            AV_PAGE[0].store(page, Ordering::SeqCst);
-            let rd = av_spawn(av_reader, 0)?;
-            av_quiet();
-            let figs = av_figs();
-            let held = av_hold_all();
-            AV_GO[0].store(1, Ordering::SeqCst);
-            let waiting = av_blocked(rd);
+        ensure!(
+            sys::debug_stat(401) > ends0,
+            "(a) the starved entry ended it: {} -> {}",
+            ends0,
+            sys::debug_stat(401)
+        );
+        ensure_eq!(sys::debug_stat(398), 0, "(a) nothing stays registered");
+        sys::handle_close(rd);
+        // (b) a flush that is no thread's is the finder
+        knob.off();
+        let pages = av_on_swap(rig, Some(0), 3);
+        ensure_eq!(pages.len(), 3, "three pages are out on the first area");
+        let mut ts = Vec::new();
+        for (k, &p) in pages.iter().enumerate() {
+            ts.push(av_start_reader(k + 1, p)?);
+        }
+        AV_GO[1].store(1, Ordering::SeqCst);
+        AV_GO[2].store(1, Ordering::SeqCst);
+        ensure!(
+            rig.wait(20_000, &|r| r
+                .pending
+                .iter()
+                .filter(|q| q.kind == rt::abi::swap::READ && q.area == 0)
+                .count()
+                >= 2),
+            "two reads are in flight on the first area"
+        );
+        AV_GO[3].store(1, Ordering::SeqCst);
+        ensure!(
+            av_until(20_000, &|| sys::debug_stat(398) == 3),
+            "the third reader waits for the window: {}",
+            sys::debug_stat(398)
+        );
+        ensure!(av_blocked(ts[2]), "the third reader is blocked");
+        let knob = AvKnob::on(404);
+        let ends1 = sys::debug_stat(401);
+        let i = rig.find(rt::abi::swap::READ, Some(0)).unwrap_or(0);
+        // (answered with a failure: a read that is done frees its slot, and a pass could then write a page out, which is a write in flight, which is not this state)
+        ensure_eq!(
+            st(rig.answer(i, -5)),
+            Some(S::Ok),
+            "answer one read, failed"
+        );
+        if let Err(e) = wait_signal(
+            ts[2],
+            sig::TERMINATED,
+            20_000,
+            "the third reader was ended by the memory worker's unit",
+        ) {
             rig.poll();
-            let got_frame = rig.find(rt::abi::swap::READ, Some(1)).is_some();
-            if waiting && !got_frame && AV_DONE[0].load(Ordering::SeqCst) == 0 {
-                ensure_eq!(sys::debug_stat(398), 1, "the read is registered ({figs})");
-                ensure_eq!(
-                    sys::debug_stat(298),
-                    inflight,
-                    "the writes are still in flight"
-                );
-                // the event: the write is answered on the first area
-                let other0 = sys::debug_stat(402);
-                let w = rig.find(rt::abi::swap::WRITE, Some(0));
-                ensure!(w.is_some(), "the write is still there");
-                ensure_eq!(
-                    st(rig.answer(w.unwrap_or(0), 0)),
-                    Some(S::Ok),
-                    "answer the write"
-                );
-                // (the test does not read the second area's channel before the request is there: a read of a channel flushes its pager, which would end the wait
-                // whatever the answer did)
-                let up = wait_signal(
-                    rig.areas[1].ch,
-                    sig::READABLE,
-                    5_000,
-                    "the answer of the write on the other area started the read",
-                );
-                let other1 = sys::debug_stat(402);
-                // (402 counts the areas flushed by an answer on another area. The read's request came with it unmoved in the boots made (`flush-own-only` passes
-                // this test too): some other event ends the wait, so the counter is printed and not asserted)
-                if up.is_err() {
-                    sys::debug_stat2(400, 0);
-                    println!(
-                        "a_swap_read_with_no_frame_waits...: no request after the answer: 402 {other0} -> {other1}, {held} frames held, before {figs}, now {}",
-                        av_figs()
-                    );
-                }
-                up?;
-                other_flushes = other1 - other0;
-                proven = true;
-            } else {
-                early += 1;
-            }
-            sys::debug_stat2(400, 0);
-            ensure!(
-                rig.wait(5_000, &|r| r.find(rt::abi::swap::READ, Some(1)).is_some()),
-                "the read is asked for"
+            println!(
+                "DIAG s5b: pending {:?} {}",
+                rig.pending
+                    .iter()
+                    .map(|q| (q.area, q.kind, q.idx))
+                    .collect::<Vec<_>>(),
+                av_figs()
             );
-            let i = rig.find(rt::abi::swap::READ, Some(1)).unwrap_or(0);
-            ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer the read");
-            wait_signal(rd, sig::TERMINATED, 20_000, "the reader ended")?;
-            ensure_eq!(AV_RES[0].load(Ordering::SeqCst), 0, "the read is Ok");
-            ensure_eq!(
-                AV_GOT[0].load(Ordering::SeqCst),
-                page + 1,
-                "the page's own word"
+            println!(
+                "DIAG s5b: marks {:#x} 401 {} done {:?}",
+                sys::debug_stat(403),
+                sys::debug_stat(401),
+                (1..4)
+                    .map(|k| AV_DONE[k].load(Ordering::SeqCst))
+                    .collect::<Vec<_>>()
             );
-            sys::handle_close(rd);
-            if proven {
+            return Err(e);
+        }
+        ensure_eq!(
+            AV_RES[3].load(Ordering::SeqCst) as i64,
+            -5i64, // (NO_MEMORY)
+            "(b) the read is NO_MEMORY"
+        );
+        ensure!(
+            sys::debug_stat(401) > ends1,
+            "(b) the starved entry ended it: {} -> {}",
+            ends1,
+            sys::debug_stat(401)
+        );
+        knob.off();
+        let j = rig.find(rt::abi::swap::READ, Some(0)).unwrap_or(0);
+        ensure_eq!(
+            st(rig.answer(j, -5)),
+            Some(S::Ok),
+            "answer the other read, failed"
+        );
+        for t in &ts[..2] {
+            wait_signal(*t, sig::TERMINATED, 20_000, "a read ended")?;
+        }
+        ensure_eq!(sys::debug_stat(398), 0, "(b) nothing stays registered");
+        for t in ts {
+            sys::handle_close(t);
+        }
+        sys::handle_close(v);
+        Ok(())
+    })
+}
+
+/// The no-lost-wake pair of the starved entry, made on purpose (AVR6, PG4; at least two harts). The S4 machine of `a_swap_read_waits_for_a_frame_a_write_frees` with a
+/// second VMO (a family of its own: the lock of the family a stopped entry holds is not the one the answer of a write of the first takes). A first reader, of a page of
+/// the first VMO out on the first area, finds no frame (the kernel's knob, 404), makes its own pass, which writes a page out into the slot the decommit freed, and waits:
+/// one write in flight, the first area marked. The kernel's handshake is then turned on (405) and a second reader reads a page of the second VMO out on the second
+/// area: its **first** entry stops between its two accesses (after it set the area's mark, before it loads the count of writes in flight) until a write's answer has
+/// lowered the count and loaded the marks, and the test answers the write meanwhile. The answer sees the mark and flushes the second area: its request is on the channel
+/// and the reader ends. Negative control `fault-starved-count-first`: the entry loads the count first (one), so the answer, which lowers it and loads the marks in
+/// between, sees no mark, and the reader waits for a write that has been answered.
+fn a_starved_entry_marks_before_it_counts() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    if hart_count(res) < 2 {
+        println!("a_starved_entry_marks_before_it_counts: one hart: skipped");
+        return Ok(());
+    }
+    const SIDE: u64 = 64;
+    av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
+        let base = rig.ceiling + rig.over;
+        let (v, side) = av_s4_setup_with(rig, SIDE)?;
+        let on1: Vec<u64> = (0..SIDE)
+            .filter(|&p| rig.loc[(base + p) as usize].0 == 2)
+            .collect();
+        let first_page = (0..base).find(|&p| rig.loc[p as usize].0 == 1);
+        println!(
+            "a_starved_entry...: side pages on swap: area 0 {} area 1 {}",
+            (0..SIDE)
+                .filter(|&p| rig.loc[(base + p) as usize].0 == 1)
+                .count(),
+            on1.len()
+        );
+        ensure!(
+            !on1.is_empty(),
+            "a page of the side VMO is out on the second area"
+        );
+        ensure!(
+            first_page.is_some(),
+            "a page of the fill's VMO is out on the first area"
+        );
+        let (page, first_page) = (on1[0], first_page.unwrap_or(0));
+        // the first reader: no frame, its own pass writes a page out, it waits for that write
+        let knob = AvKnob::on(404);
+        let r1 = av_reader_waits(1, v, first_page, 0x1)?;
+        // the second reader: its first entry stops between its accesses
+        let stall = AvKnob::with(405, 2);
+        let r0 = av_start_reader_on(0, side, page)?;
+        AV_GO[0].store(1, Ordering::SeqCst);
+        ensure!(
+            av_until(20_000, &|| sys::debug_stat(406) != 0),
+            "the second reader's entry is between its two accesses"
+        );
+        knob.off();
+        // (the first area's channel is **not read** now: a read flushes its pager, and a flush goes on to the areas marked starved, whose lock the entry holds while it
+        // is stopped. The write is answered by its window page: the window has two, the page the pass used is the one that answers, the other is refused)
+        let pg = rig.areas[0].pg;
+        let mut answered = false;
+        for idx in 0..rig.areas[0].win {
+            if st(sys::swap_done(pg, idx, 0)) == Some(S::Ok) {
+                answered = true;
                 break;
             }
         }
-        println!("a_swap_read_with_no_frame_waits...: proven {proven} after {early} reads that got a frame; areas flushed by an answer on another area: {other_flushes}");
         ensure!(
-            proven,
-            "no read of {AV_TRIES} had to wait for the write ({early} got a frame)"
+            answered,
+            "the write in flight was answered by its window page"
         );
+        let up = wait_signal(
+            rig.areas[1].ch,
+            sig::READABLE,
+            20_000,
+            "the answer saw the entry's mark and began the read on the second area",
+        );
+        println!(
+            "DIAGS starved entry: request {} marks {:#x} 402 {} {}",
+            up.is_ok(),
+            sys::debug_stat(403),
+            sys::debug_stat(402),
+            av_figs()
+        );
+        up?;
+        stall.off();
+        // (the reads: the second area's, and the first reader's own, which the answer's own flush began on the first)
+        let i = rig.find_or_poll(rt::abi::swap::READ, 1);
+        ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer the second read");
+        ensure!(
+            rig.wait(20_000, &|r| r.find(rt::abi::swap::READ, Some(0)).is_some()),
+            "the first reader's read is asked for"
+        );
+        let j = rig.find(rt::abi::swap::READ, Some(0)).unwrap_or(0);
+        ensure_eq!(st(rig.answer(j, 0)), Some(S::Ok), "answer the first read");
+        wait_signal(r0, sig::TERMINATED, 20_000, "the second reader ended")?;
+        wait_signal(r1, sig::TERMINATED, 20_000, "the first reader ended")?;
+        ensure_eq!(AV_RES[0].load(Ordering::SeqCst), 0, "the read is Ok");
+        ensure_eq!(
+            AV_GOT[0].load(Ordering::SeqCst),
+            base + page + 1,
+            "the page's own word"
+        );
+        ensure_eq!(AV_RES[1].load(Ordering::SeqCst), 0, "the first read is Ok");
+        sys::handle_close(r0);
+        sys::handle_close(r1);
+        sys::handle_close(side);
         sys::handle_close(v);
         Ok(())
     })
@@ -16568,9 +16927,11 @@ extern "C" fn av_writer(arg: usize) -> ! {
 
 /// S6 (AVR6, OD417): a call that finds no frame and queues what it can waits for room (`swap_make_room`), and its wait ends by the answer of a write in flight
 /// (the call then has the frame the write freed) or, with nothing in flight and nothing to write, at once with NO_MEMORY. The machine is made as the S4 test makes
-/// it (every slot in use, one write held in flight on the first area), and a thread writes a page nobody has touched, with every free frame held by the kernel
-/// (`debug_stat2` 399): it waits (one waiter registered) until the test answers the write, and then the write is Ok. With no write in flight, the same call is
-/// NO_MEMORY at once and nothing stays registered. A call that got a frame (they can come back as the test runs) is Ok at once: the next page is tried.
+/// it (every slot in use); the test holds every free frame but the class-N reserve (`debug_stat2` 399 leaves `debug_stat` 240: the exception messages and the memory
+/// worker's own allocations are served, the calls' are not), and a thread writes a page nobody has touched. (1) A page of the first area is decommitted: the slot is
+/// free, the call's own pass writes a page out into it, and the call waits (one waiter, one write in flight, the write on the first area's channel) until the test
+/// answers the write, and then the call is Ok. (2) With every slot used again and nothing in flight, the same call is NO_MEMORY at once and nothing stays registered.
+/// A call that got a frame (they can come back as the test runs) is Ok at once: the next page is tried.
 fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
     av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
         // (made before the fill, which uses the machine's room up to the page: the fresh pages the writer touches are charged here, and kept by this handle)
@@ -16579,28 +16940,9 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             "a VMO of fresh pages",
         )?
         .a1 as u64;
-        let (v, _pages) = av_fill_vmo(rig, false)?;
+        let v = av_s4_setup(rig)?;
         let _release = AvHeld;
-        ensure_eq!(
-            sys::debug_stat(296),
-            2 * AV_S4_SLOTS,
-            "every slot is in use"
-        );
-        let on_first = av_on_swap(rig, Some(0), 1);
-        ensure_eq!(on_first.len(), 1, "a page is out on the first area");
-        ok(
-            sys::vmo_decommit(v, on_first[0] * 4096, 4096),
-            "decommit a page that is out on swap",
-        )?;
-        if let Some(l) = rig.loc.get_mut(on_first[0] as usize) {
-            *l = (0, 0);
-        }
-        ensure!(
-            rig.wait(30_000, &|r| r.find(rt::abi::swap::WRITE, Some(0)).is_some()),
-            "a write is asked for on the first area ({})",
-            av_figs()
-        );
-        ensure_eq!(sys::debug_stat(298), 1, "one write is in flight");
+        let leave = sys::debug_stat(240);
         AV_VMO.store(small, Ordering::SeqCst);
         let mut next = 0u64;
         let (mut waited, mut early) = (false, 0);
@@ -16613,20 +16955,16 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             let wr = av_spawn(av_writer, 0)?;
             av_quiet();
             let figs = av_figs();
-            let held = av_hold_all();
+            let held = sys::debug_stat2(399, leave);
             AV_GO[0].store(1, Ordering::SeqCst);
             let blocked = av_blocked(wr);
             if blocked && AV_DONE[0].load(Ordering::SeqCst) == 0 {
                 ensure_eq!(sys::debug_stat(398), 1, "the call waits for room ({figs})");
+                ensure_eq!(sys::debug_stat(298), 1, "its own pass wrote a page out");
+                let w = av_held_write(rig)?;
                 // (the frames go back to the machine, which wakes no one: the call is woken by the answer of the write alone)
                 sys::debug_stat2(400, 0);
-                let w = rig.find(rt::abi::swap::WRITE, Some(0));
-                ensure!(w.is_some(), "the write is still there");
-                ensure_eq!(
-                    st(rig.answer(w.unwrap_or(0), 0)),
-                    Some(S::Ok),
-                    "answer the write"
-                );
+                ensure_eq!(st(rig.answer(w, 0)), Some(S::Ok), "answer the write");
                 wait_signal(
                     wr,
                     sig::TERMINATED,
@@ -16651,7 +16989,7 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
         );
         ensure_eq!(sys::debug_stat(398), 0, "nothing waits now");
         ensure_eq!(sys::debug_stat(298), 0, "no write is in flight");
-        // nothing in flight: NO_MEMORY at once
+        // nothing in flight and every slot used again: NO_MEMORY at once
         let mut refused = false;
         let mut got = 0;
         while !refused && next < 2 * AV_TRIES as u64 {
@@ -16663,7 +17001,7 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             let wr = av_spawn(av_writer, 0)?;
             av_quiet();
             let figs = av_figs();
-            let held = av_hold_all();
+            let held = sys::debug_stat2(399, leave);
             AV_GO[0].store(1, Ordering::SeqCst);
             ensure!(
                 rig.wait(5_000, &|_| AV_DONE[0].load(Ordering::SeqCst) != 0),
@@ -16770,6 +17108,7 @@ fn a_swap_read_waits_for_its_window_page() -> Outcome {
 /// S8 (AVR6, OD417): a decommit ends the wait of a thread for a page that is out on swap. A thread reads a page whose read the test has been asked for and does not
 /// answer; `vmo_decommit` of the page takes its slot away, and the reader's wait ends with it, with no answer from the pager (the page is a decommitted one now: zero).
 fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
+    // (S2: the read is in flight)
     av_rig(&[4], |rig| {
         let (v, _pages) = av_fill_vmo(rig, false)?;
         av_free_frames(rig, v, 64)?;
@@ -16821,6 +17160,101 @@ fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
             "the late answer to the read that was in flight"
         );
         sys::handle_close(t);
+        sys::handle_close(v);
+        Ok(())
+    })?;
+    // (S3: the read waits for a window page: two reads hold the window, the decommit of the third's page ends its wait)
+    av_rig(&[2], |rig| {
+        let (v, _pages) = av_fill_vmo(rig, false)?;
+        av_free_frames(rig, v, 64)?;
+        let want = av_on_swap(rig, None, 3);
+        ensure_eq!(want.len(), 3, "three pages are out on swap");
+        let mut ts = Vec::new();
+        for (k, &p) in want.iter().enumerate() {
+            ts.push(av_start_reader(k, p)?);
+        }
+        AV_GO[0].store(1, Ordering::SeqCst);
+        AV_GO[1].store(1, Ordering::SeqCst);
+        ensure!(
+            rig.wait(20_000, &|r| r
+                .pending
+                .iter()
+                .filter(|q| q.kind == rt::abi::swap::READ)
+                .count()
+                >= 2),
+            "two reads hold the window"
+        );
+        AV_GO[2].store(1, Ordering::SeqCst);
+        ensure!(
+            av_until(20_000, &|| sys::debug_stat(398) == 3),
+            "the third reader waits for a window page: {}",
+            sys::debug_stat(398)
+        );
+        ensure!(av_blocked(ts[2]), "the third reader is blocked");
+        ensure_eq!(
+            st(sys::vmo_decommit(v, want[2] * 4096, 4096)),
+            Some(S::Ok),
+            "decommit the page it waits for"
+        );
+        wait_signal(
+            ts[2],
+            sig::TERMINATED,
+            20_000,
+            "the third reader's wait ended by the decommit (S3)",
+        )?;
+        ensure_eq!(AV_RES[2].load(Ordering::SeqCst), 0, "the read is Ok");
+        ensure_eq!(
+            AV_GOT[2].load(Ordering::SeqCst),
+            0,
+            "of a decommitted page: zero"
+        );
+        while let Some(i) = rig.find(rt::abi::swap::READ, None) {
+            ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a read");
+        }
+        rig.poll();
+        while let Some(i) = rig.find(rt::abi::swap::READ, None) {
+            ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a read");
+        }
+        for t in &ts[..2] {
+            wait_signal(*t, sig::TERMINATED, 20_000, "a read ended")?;
+        }
+        for t in ts {
+            sys::handle_close(t);
+        }
+        sys::handle_close(v);
+        Ok(())
+    })?;
+    // (S4: the read found no frame and waits for a write: the decommit of its page ends its wait, and the area is no longer starved)
+    av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
+        let v = av_s4_setup(rig)?;
+        let page = av_on_swap(rig, Some(1), 1)[0];
+        let _knob = AvKnob::on(404);
+        let rd = av_reader_waits(0, 0, page, 0x2)?;
+        ensure_eq!(
+            st(sys::vmo_decommit(v, page * 4096, 4096)),
+            Some(S::Ok),
+            "decommit the page it waits for"
+        );
+        wait_signal(
+            rd,
+            sig::TERMINATED,
+            20_000,
+            "the reader's wait ended by the decommit (S4)",
+        )?;
+        ensure_eq!(AV_RES[0].load(Ordering::SeqCst), 0, "the read is Ok");
+        ensure_eq!(
+            AV_GOT[0].load(Ordering::SeqCst),
+            0,
+            "of a decommitted page: zero"
+        );
+        ensure_eq!(sys::debug_stat(398), 0, "nothing stays registered");
+        sys::handle_close(rd);
+        // (the write that was held is answered at last)
+        rig.poll_area(0);
+        if let Some(w) = rig.find(rt::abi::swap::WRITE, Some(0)) {
+            ensure_eq!(st(rig.answer(w, 0)), Some(S::Ok), "answer the write");
+        }
+        ensure_eq!(sys::debug_stat(403), 0, "no area is starved at the end");
         sys::handle_close(v);
         Ok(())
     })
@@ -60723,8 +61157,16 @@ pub fn app_main() -> i32 {
             a_swap_read_waits_for_its_window_page,
         ),
         (
-            "a_swap_read_with_no_frame_waits_for_a_write_on_another_area",
-            a_swap_read_with_no_frame_waits_for_a_write_on_another_area,
+            "a_swap_read_waits_for_a_frame_a_write_frees",
+            a_swap_read_waits_for_a_frame_a_write_frees,
+        ),
+        (
+            "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
+            a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory,
+        ),
+        (
+            "a_starved_entry_marks_before_it_counts",
+            a_starved_entry_marks_before_it_counts,
         ),
         (
             "a_room_wait_ends_by_a_write_answer_or_no_memory",
@@ -61581,14 +62023,16 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them, and so do AVR6's four tests of the swap reads' waits, which attach areas of their own)
-    const SWAP_HEAVY: [&str; 9] = [
+    const SWAP_HEAVY: [&str; 11] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
         "passes_take_no_global_lock",
         "a_swapped_out_strings_vmo_is_taken",
         "a_swap_read_waits_for_its_window_page",
-        "a_swap_read_with_no_frame_waits_for_a_write_on_another_area",
+        "a_swap_read_waits_for_a_frame_a_write_frees",
+        "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
+        "a_starved_entry_marks_before_it_counts",
         "a_room_wait_ends_by_a_write_answer_or_no_memory",
         "a_decommit_ends_the_wait_for_a_swapped_page",
     ];

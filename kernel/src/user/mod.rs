@@ -690,6 +690,11 @@ pub fn report_stall() {
         let _ = writeln!(out, "stalldiag: {l}");
     }
     let _ = writeln!(out, "stalldiag: futex sleepers {}", futex_sleepers());
+    let (w, r, q, m) = kcore::swap::stall_figures();
+    let _ = writeln!(
+        out,
+        "stalldiag: swap writes in flight {w} reads {r} waiters {q} starved marks {m:#x}"
+    );
 }
 
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).

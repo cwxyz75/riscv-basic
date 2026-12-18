@@ -113,16 +113,29 @@ impl Cell64 for crate::sync::AtomicU64 {
 /// The entry to the starved state: the area's `mark` is raised to `prio` (an effective priority, stored plus one), **then** the writes in flight are counted. The
 /// count seen: nonzero is state S4 (an answer will flush the area), zero is S5's candidate.
 pub fn starve<M: Cell32, W: Cell64>(mark: &M, writes: &W, prio: u8) -> u64 {
+    starve_hooked(mark, writes, prio, &mut || {})
+}
+
+/// [`starve`] with `mid` run **between** its two accesses (after the mark is set, or, under `fault-starved-count-first`, after the count was loaded): the boot's
+/// handshake (`kcore::swap::STALL`) holds the entry there until a write's answer has been taken, so that the interleaving the pair is for is made on purpose.
+pub fn starve_hooked<M: Cell32, W: Cell64>(
+    mark: &M,
+    writes: &W,
+    prio: u8,
+    mid: &mut dyn FnMut(),
+) -> u64 {
     let v = u32::from(prio).saturating_add(1);
     if cfg!(feature = "fault-starved-count-first") {
         let n = writes.load_sc();
         crate::sync::fence(crate::sync::Ordering::SeqCst);
+        mid();
         mark.raise_sc(v);
         return n;
     }
     mark.raise_sc(v);
     // (a store then a load of another word: the fence is the store-load order, which loom's `SeqCst` accesses alone do not give; the kernel's accesses are `SeqCst`)
     crate::sync::fence(crate::sync::Ordering::SeqCst);
+    mid();
     writes.load_sc()
 }
 
