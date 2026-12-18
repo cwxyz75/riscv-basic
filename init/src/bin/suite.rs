@@ -31248,8 +31248,6 @@ fn memfsd_tmp_is_the_only_writable_place() -> Outcome {
     Ok(())
 }
 
-/// `rename` through the file server (T46): within a directory, across subdirectories by path, over an
-/// existing file, the error cases, rights, and the read-only tree.
 /// IOL1 (OD410): `memfsd`'s `/tmp` takes symlinks as `fsd`'s volume does (`ctest paths /tmp` makes one of 4,095 bytes, Linux's longest): a link is made, read back whole
 /// and reported by a walk through it; a target of 4,096 bytes, an absolute one and one that climbs above the connection's root are refused (`BAD_TARGET`), and
 /// a link is not made over a name that exists.
@@ -31319,6 +31317,8 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
     Ok(())
 }
 
+/// `rename` through the file server (T46): within a directory, across subdirectories by path, over an
+/// existing file, the error cases, rights, and the read-only tree.
 fn memfsd_rename() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
@@ -53178,7 +53178,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
 /// (`bin/sh`, in a job `sj` of the test's) runs a script (`echo ready`, then `hello shellpager hold wait`; the shell reads its whole input before it runs any of it); the program
 /// is started by a launcher (the rig's) in the job `programs`, and asks the shell, on the spawn channel the shell gave it, to start a program whose 40,000 bytes of strings are in
 /// a VMO of **its own pager**, no page supplied. While that request is pending in the shell: `programs` holds the request's buffer (queued bytes at least the strings' length) and
-/// `sj` has one thread and no more queued bytes than before (`payer` of `serve_spawn` is the asking program's job, not the shell's own: with 0 the figures are the other way round).
+/// `sj` has one thread and no more queued bytes than before (`payer` of `serve_spawn` is the asking program's job, not the shell's own: a payer of 0 is refused, and one that is the shell's own job shows as the figures the other way round).
 /// The program then leaves its request pending and stays (a closed end of its output tells it to close its channel to the shell): the shell drops its `PendingSpawn`, which closes the read request, and `programs` holds nothing again
 /// (a reader kept alive would hold the buffer).
 fn the_shell_charges_the_program_that_asked() -> Outcome {
@@ -53240,7 +53240,11 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
             let r = ok(sys::socket_read(tty, b.as_mut_ptr(), 256), "read")?;
             said.extend_from_slice(&b[..r.a1]);
         }
-        said.clear();
+        let at = said
+            .windows(want.len())
+            .position(|w| w == want)
+            .map_or(0, |i| i + want.len());
+        said.drain(..at);
         Ok(())
     };
     hear(b"ready\n")?;
@@ -53271,6 +53275,7 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
     // (the end of the program, and with it the shell's wait for it)
     ensure_eq!(sys::job_kill(rig.programs, -1).status, 0, "end the program");
     job_quiet(rig.programs)?;
+    // (polls, T308: the credits come from the shell's drop of what it held for the program, which has no event of its own)
     for which in [R::Objects, R::KernelBytes, R::Jobs, R::Threads] {
         usage_settles(rig.programs, which, 0, 20_000)?;
     }
@@ -53279,10 +53284,13 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
         "the shell's queued bytes are where they were"
     );
     // (the script is done: the shell ends)
-    wait_ended(shell, 30_000_000_000)?;
+    wait_ended(shell, 30_000)?;
     sys::handle_close(shell);
     job_settled(sj, R::Processes, 0)?;
     sys::handle_close(sj);
+    sys::handle_close(rig.ch2);
+    sys::handle_close(rig.programs);
+    sys::handle_close(rig.own);
     Ok(())
 }
 

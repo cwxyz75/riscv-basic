@@ -306,7 +306,7 @@ fn child_was_given_every_argument(spawn: u64, a_out_r: u64) -> bool {
 }
 
 /// AVR5 `hello shellpager hold [wait]`: asks the shell for a program whose strings are in a VMO of **its own pager**, says `held` once the shell has asked the pager (the
-/// request is pending in the shell, which has no thread for it), and when told to go (a byte `g` on its input) supplies the pages and says whether the program was
+/// request is pending in the shell, which has no thread for it), and when told to go (a byte on its input) supplies the pages and says whether the program was
 /// started with every argument (`ok`). With `wait` it ends when the other end of its output is closed (the answer never comes): a test closes it and sees what the shell held for
 /// the request come back.
 fn shell_pager_hold(spawn: u64, stdin: u64, stdout: u64, wait: bool) -> i32 {
