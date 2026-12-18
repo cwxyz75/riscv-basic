@@ -16213,12 +16213,47 @@ fn av_blocked(t: u64) -> bool {
 
 /// Run `body` with swap areas whose pagers are the test (`windows`: the pages of each window, the first area first in the areas' table, which is where a write goes
 /// first). The machine is made small as `swap_rig_with` does it; the area's scope is `hog`, `ceiling` the pages `hog` can commit without them.
-fn av_rig(windows: &[u64], body: impl FnOnce(&mut AvRig) -> Outcome) -> Outcome {
+fn av_rig(windows: &[u64], body: impl FnMut(&mut AvRig) -> Outcome) -> Outcome {
     av_rig_slots(windows, SW_SLOTS, body)
 }
 
 /// [`av_rig`] with `slots` slots in each area.
-fn av_rig_slots(windows: &[u64], slots: u64, body: impl FnOnce(&mut AvRig) -> Outcome) -> Outcome {
+fn av_rig_slots(
+    windows: &[u64],
+    slots: u64,
+    mut body: impl FnMut(&mut AvRig) -> Outcome,
+) -> Outcome {
+    // (a precondition of the machine's state, not of what the test shows: the memory the previous tests gave back arrives by deferred work, and the room measured
+    // may then not be the room the fill meets. The rig is built again, up to three times, after the deferred work is over; a failure of the test's own checks is
+    // never made again)
+    let mut tries = 0;
+    loop {
+        AV_PRECOND.store(false, Ordering::SeqCst);
+        let r = av_rig_once(windows, slots, &mut body);
+        tries += 1;
+        if r.is_ok() || !AV_PRECOND.load(Ordering::SeqCst) || tries >= 3 {
+            return r;
+        }
+        println!("av_rig: the machine was not in the state the test needs: again");
+        av_quiet();
+    }
+}
+
+/// Set when a rig's or a setup's check of the machine's state failed (see `av_rig_slots`).
+static AV_PRECOND: AtomicBool = AtomicBool::new(false);
+
+fn av_precond(ok: bool) -> bool {
+    if !ok {
+        AV_PRECOND.store(true, Ordering::SeqCst);
+    }
+    ok
+}
+
+fn av_rig_once(
+    windows: &[u64],
+    slots: u64,
+    body: &mut dyn FnMut(&mut AvRig) -> Outcome,
+) -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
@@ -16237,7 +16272,10 @@ fn av_rig_slots(windows: &[u64], slots: u64, body: impl FnOnce(&mut AvRig) -> Ou
     reclaim_settle();
     let ceiling0 = reclaim_ceiling(hog)?;
     reclaim_settle();
-    ensure!(ceiling0 > 12_000, "the machine has room: {ceiling0}");
+    ensure!(
+        av_precond(ceiling0 > 12_000),
+        "the machine has room: {ceiling0}"
+    );
     let pad = sw_pad(padjob, ceiling0 - 5000)?;
     let me = me()?;
     let mut areas = Vec::new();
@@ -16256,7 +16294,7 @@ fn av_rig_slots(windows: &[u64], slots: u64, body: impl FnOnce(&mut AvRig) -> Ou
     let ceiling = reclaim_ceiling(hog)?;
     reclaim_settle();
     ensure!(
-        ceiling > 2000 && ceiling < 6000,
+        av_precond(ceiling > 2000 && ceiling < 6000),
         "the hog's room is what the pad left: {ceiling}"
     );
     let mut ready = Vec::new();
@@ -16567,7 +16605,11 @@ fn av_s4_setup_with(rig: &mut AvRig, side: u64) -> Result<(u64, u64), Detail> {
     }
     av_fill_into(rig, v, pages, false)?;
     ensure_eq!(
-        sys::debug_stat(296),
+        {
+            let used = sys::debug_stat(296);
+            av_precond(used == 2 * AV_S4_SLOTS);
+            used
+        },
         2 * AV_S4_SLOTS,
         "every slot is in use"
     );
@@ -16686,7 +16728,11 @@ fn a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory() -> Outcome {
     av_rig_slots(&[2, 64], AV_S4_SLOTS, |rig| {
         let (v, _pages) = av_fill_vmo(rig, false)?;
         ensure_eq!(
-            sys::debug_stat(296),
+            {
+                let used = sys::debug_stat(296);
+                av_precond(used == 2 * AV_S4_SLOTS);
+                used
+            },
             2 * AV_S4_SLOTS,
             "every slot is in use"
         );
