@@ -324,7 +324,12 @@ fn a_close_frees_the_request_once_in_every_state() {
     assert_eq!(w.rusage(), u0, "the requests' job is where it began");
 }
 
-/// The destruction of the VMO a request waits on ends it BAD_HANDLE (the spec's item 8), through the pager's index by the VMO's key range; a VMO that other references keep ends nothing.
+fn outcome_is_bad_handle(w: &mut W, h: u64) -> bool {
+    w.result(h, PAGE).unwrap().outcome == Status::BadHandle.code() as i64 as u64
+}
+
+/// The destruction of the VMO a request waits on ends it BAD_HANDLE (the spec's item 8), through the pager's index by the VMO's key range; a VMO that other references keep ends
+/// nothing. The path is the object's destruction: the last reference is the creator's.
 #[test]
 fn the_destruction_of_a_vmo_ends_the_requests_waiting_on_it() {
     let mut w = world();
@@ -341,12 +346,227 @@ fn the_destruction_of_a_vmo_ends_the_requests_waiting_on_it() {
     w.destroy_vmo(vmo);
     w.run_steps(|_| 0);
     for h in [a, b] {
-        assert_eq!(
-            w.result(h, PAGE).unwrap().outcome,
-            Status::BadHandle.code() as i64 as u64
-        );
+        assert!(outcome_is_bad_handle(&mut w, h));
     }
     assert_eq!(w.waits(), 0);
     w.close(a);
     w.close(b);
+}
+
+/// The last reference of a pager VMO may be a **mapping's**: the creator's went first (the object's close), and the VMO lives on while a region maps it; the unmap (or the
+/// process's end) drops the last reference, in `Vmos::release`, far from the object's destruction. The requests waiting for its pages end BAD_HANDLE then, and not before.
+#[test]
+fn the_last_reference_dropped_by_an_unmap_ends_the_requests_waiting() {
+    use kcore::aspace::AddressSpace;
+    use kcore::pagetable::{PageTable, Perms};
+    const BASE: u64 = 0x10_0000_0000;
+    let mut w = world();
+    let (vmo, vh) = w.pager_vmo(4);
+    let vr = w.vmos_ref(vmo);
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(9);
+    a.map_region(&mut w.vmos, BASE, 4, vr, 0, Perms::RW)
+        .unwrap();
+    let h = w.read_async([vh, PAGE, PAGE, 0, 0, 0]).unwrap();
+    assert_eq!(w.result(h, PAGE).unwrap_err(), Status::ShouldWait);
+    // (the object's destruction: the creator's reference goes, the region's stays: nothing ends)
+    w.destroy_vmo(vmo);
+    w.run_steps(|_| 0);
+    assert_eq!(w.result(h, PAGE).unwrap_err(), Status::ShouldWait);
+    assert_eq!(w.drain_notices(), 0, "no note while a reference is held");
+    // (the unmap drops the last reference)
+    a.unmap_range(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, 4 * PAGE)
+        .unwrap();
+    assert_eq!(
+        w.waits(),
+        1,
+        "nothing has ended the wait yet: the note is queued"
+    );
+    assert_eq!(w.drain_notices(), 1, "one note, told once");
+    w.run_steps(|_| 0);
+    assert!(outcome_is_bad_handle(&mut w, h));
+    assert_eq!(w.waits(), 0);
+    w.close(h);
+}
+
+/// A family's last VMO is released by a **cascade**: a PRIVATE child holds a reference on its pager parent, so the parent goes when the child's close drops the last. A request
+/// on the child waits for the page under the **parent's** key (the pager VMO is the root the access went through) and ends BAD_HANDLE when the parent goes.
+#[test]
+fn a_childs_close_freeing_its_pager_parent_ends_the_requests_waiting() {
+    use kcore::aspace::ChildMode;
+    let mut w = world();
+    let (vmo, _vh) = w.pager_vmo(4);
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            vmo,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Private,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, child.id, vmo, 0, 4, ChildMode::Private);
+    let ch = w.vmo_handle(child.id, Rights::VMO);
+    let h = w.read_async([ch, PAGE, PAGE, 0, 0, 0]).unwrap();
+    assert_eq!(w.result(h, PAGE).unwrap_err(), Status::ShouldWait);
+    let parent_key = klock::waitlist::req_at(w.live[0].1).node.key().0.uid;
+    assert_eq!(
+        parent_key,
+        w.vmos_ref(vmo).uid,
+        "the request on the child waits under the pager VMO's key"
+    );
+    // (the pager VMO's creator reference goes: the child still holds it)
+    w.destroy_vmo(vmo);
+    w.run_steps(|_| 0);
+    assert_eq!(w.result(h, PAGE).unwrap_err(), Status::ShouldWait);
+    // (the child's last reference goes: its parent's last goes with it)
+    w.destroy_vmo(child.id);
+    w.run_steps(|_| 0);
+    assert!(outcome_is_bad_handle(&mut w, h));
+    assert_eq!(w.waits(), 0);
+    w.close(h);
+}
+
+/// A private child that goes while its pager parent lives ends no wait: the request waits under the parent's key, and the index finds waiters by key range, never by the VMO
+/// that reads (no act looks at another page's waiter). The request ends BAD_HANDLE at the page's event, when its step finds the child gone; it is cancelled by its owner's close at any time.
+#[test]
+fn a_child_going_alone_ends_its_request_at_the_pages_event() {
+    use kcore::aspace::ChildMode;
+    let mut w = world();
+    let (vmo, vh) = w.pager_vmo(4);
+    let src = w.anon(1, 0x33).1;
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            vmo,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Private,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, child.id, vmo, 0, 4, ChildMode::Private);
+    let ch = w.vmo_handle(child.id, Rights::VMO);
+    let h = w.read_async([ch, 0, PAGE, 0, 0, 0]).unwrap();
+    w.destroy_vmo(child.id);
+    assert_eq!(w.drain_notices(), 0, "the pager VMO still lives: no note");
+    assert_eq!(w.result(h, PAGE).unwrap_err(), Status::ShouldWait);
+    w.supply(vh, 0, src);
+    w.run_steps(|_| 0);
+    assert!(outcome_is_bad_handle(&mut w, h));
+    w.close(h);
+}
+
+/// The buffer is charged as the allocator holds it (its class, or the run of frames: ticket item 7), and the record likewise; the close gives exactly that back. A job whose queued-data
+/// limit is below the rounded size but above the length refuses the call QUOTA, nothing made.
+#[test]
+fn the_buffer_is_charged_rounded_to_the_allocators_class() {
+    let mut w = world();
+    let (_, vh) = w.anon(3, 0x10);
+    let u0 = w.rusage();
+    let rj = w.rj.1;
+    for len in [1u64, 100, 2048, 2049, 5000, 3 * PAGE] {
+        let h = w.read_async([vh, 0, len, rj, 0, 0]).unwrap();
+        let u = w.rusage();
+        assert_eq!(
+            u.ipc_bytes - u0.ipc_bytes,
+            kcore::job::charged_bytes(len),
+            "length {len}"
+        );
+        assert!(kcore::job::charged_bytes(len) >= len);
+        assert_eq!(
+            u.kernel_bytes - u0.kernel_bytes,
+            kcore::aread::record_bytes() + ipc::OBJECT_BYTES,
+            "the record's charge"
+        );
+        w.close(h);
+        assert_eq!(w.rusage(), u0);
+    }
+    // a limit of the length itself is not enough: the buffer is 8192 bytes for 5000
+    let tight = w.jobs.create(JobId::ROOT, {
+        let mut l = lim();
+        l.ipc_bytes = 5000;
+        l
+    });
+    let tight = tight.unwrap();
+    let th = w.job_handle(tight, Rights::JOB);
+    assert_eq!(
+        w.read_async([vh, 0, 5000, th, 0, 0]).unwrap_err(),
+        Status::Quota
+    );
+    assert_eq!(w.jobs.usage(tight).unwrap().ipc_bytes, 0);
+}
+
+/// A page a SNAPSHOT's walk holds off is waited for **in the thread that runs the step**, whatever that thread's fate: the step has no way out of the wait but the walk's end (a request
+/// is never ended by an interruption, the second amendment's item 8; the kernel's wait for it is not ended by a kill: `fence::wait_for_the_walk`), then reads again and completes
+/// with the bytes. Here the host's wait returns at once and the walk's end is made by the memory accessor in the next section.
+#[test]
+fn a_step_that_met_a_fence_waits_for_the_walk_and_reads_on() {
+    let mut w = world();
+    let (src, child, ch) = w.fenced_snapshot();
+    let (h, addr, waits) = w.read_async_over_a_walk([ch, PAGE - 4, 16, 0, 0, 0], (src, child));
+    assert_eq!(waits, 1, "the step waited for the walk once");
+    assert_eq!(w.state(addr), abi::info::read_request::COMPLETE);
+    let r = w.result(h, 16).unwrap();
+    assert_eq!(r.outcome, 0, "complete OK, not interrupted");
+    // (the child's pages are the source's own, as the walk ended with them)
+    assert_eq!(&r.bytes[..4], &[0; 4], "the end of page 0");
+    assert_eq!(
+        r.bytes[4], 0x11,
+        "the first byte of page 1: the source's own, not the hidden node's 0x41"
+    );
+    assert!(r.bytes[5..].iter().all(|&b| b == 0));
+    w.close(h);
+}
+
+/// The largest read (`MAX_MSG_BYTES`) goes through the step's fixed chunk (512 bytes, within a page) and the result's pieces (4,096 bytes under one hold of the request's `OBJ`): every
+/// byte is where it was, an offset that is not aligned included.
+#[test]
+fn the_largest_read_is_copied_in_chunks_and_pieces_byte_for_byte() {
+    let mut w = world();
+    let pages = abi::limits::MAX_MSG_BYTES as u64 / PAGE + 2;
+    let (_, vh) = w.anon(pages, 0x10);
+    let len = abi::limits::MAX_MSG_BYTES as u64;
+    let h = w.read_async([vh, 77, len, 0, 0, 0]).unwrap();
+    let r = w.result(h, len).unwrap();
+    assert_eq!(r.actual, len as usize);
+    for (i, b) in r.bytes.iter().enumerate() {
+        let at = 77 + i as u64;
+        // (page `p` of the VMO is filled with `0x10 + p`)
+        assert_eq!(*b, 0x10u8.wrapping_add((at / PAGE) as u8), "byte {i}");
+    }
+    w.close(h);
+}
+
+/// `vmo_read_result` needs READ on the request's handle (ACCESS_DENIED): the one handle a request has carries it, so the machine cannot make the case (no DUPLICATE, no TRANSFER: the handle
+/// has no weaker twin); the host puts a second handle with WAIT alone on the same object. And the handle's rights are WAIT and READ, no more.
+#[test]
+fn a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_read() {
+    let mut w = world();
+    let (_, vh) = w.anon(1, 7);
+    let h = w.read_async([vh, 0, 8, 0, 0, 0]).unwrap();
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let obj = ipc::read_request_of(&w.us.shared.reg, &p.handles, abi::Handle(h)).unwrap();
+    let weak = p
+        .handles
+        .held_mut()
+        .insert(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            obj,
+            Rights::WAIT,
+        )
+        .unwrap();
+    assert_eq!(w.result(weak.0, 8).unwrap_err(), Status::AccessDenied);
+    assert!(w.result(h, 8).is_ok());
+    w.close(weak.0);
+    w.close(h);
 }

@@ -204,6 +204,22 @@ impl W {
         self.first(made.addr);
         Ok(made.handle.0)
     }
+    /// `vmo_read_async` with its first step **not** run (the request is STEPPING, its creator's): the handle and the record's address.
+    pub fn create_only(&mut self, a: [u64; 6]) -> Result<(u64, usize), Status> {
+        let p = self.us.shared.procs.get(&1).unwrap();
+        let made = {
+            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            ksys::aread::create_in(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                (&p.handles, JobId::ROOT),
+                &mut mem,
+                (7, 3),
+                &a,
+            )?
+        };
+        self.live.push((made.handle.0, made.addr));
+        Ok((made.handle.0, made.addr))
+    }
     pub fn first(&mut self, addr: usize) {
         let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
         ksys::aread::first_step(&mut self.env, &mut mem, addr, true);
@@ -344,25 +360,209 @@ impl W {
 }
 
 impl W {
-    /// The last reference on VMO `vmo` goes, as the destruction of its object does (`kernel::vmofam::release_vmo`): the waits for its pages end BAD_HANDLE.
+    /// The last reference on VMO `vmo` goes, as the destruction of its object does (`kernel::vmofam::release_vmo`): the release leaves a note (`Vmos::release_last`), and the
+    /// notice queue's consumer ends the waits for its pages BAD_HANDLE ([`W::drain_notices`]).
     pub fn destroy_vmo(&mut self, vmo: u64) {
-        let vr = self.vmos_ref(vmo);
-        let pager = {
-            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-            ksys::pager::pager_of_vmo(&mut mem, vr)
-        };
         self.vmos
             .release(&mut self.mm, &mut self.jobs, vmo)
             .unwrap();
-        let ending = {
+        self.drain_notices();
+    }
+    /// The memory worker's `NOTICE_WORK`: every family's owed notice (a pager VMO that went, a dirty notice) taken and told.
+    pub fn drain_notices(&mut self) -> usize {
+        let mut n = 0;
+        loop {
             let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-            ksys::pager::pager_vmo_gone(&mut mem, vr, pager)
-        };
-        if let Some(e) = ending {
-            end_waits(&mut self.env, &e);
+            if !ksys::pager::pager_send_notice(&mut self.env, &mut mem) {
+                return n;
+            }
+            n += 1;
         }
     }
     pub fn waits(&mut self) -> usize {
         pager_leftovers(&mut self.env).0
+    }
+}
+
+/// A `MemAccess` over a `Single` that **ends a SNAPSHOT's walk when the second section opens** (the first is the read that met the fence; the second is the read after the
+/// step's wait for the walk): the host has no walker thread, so the walk's end is made here, in the section the walker's last would make.
+pub struct EndsTheWalk<'a, M: kcore::pagetable::PhysMem> {
+    pub inner: kcore::vmofam::Single<'a, M>,
+    pub walk: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
+    pub opened: usize,
+}
+
+impl<M: kcore::pagetable::PhysMem> kcore::vmofam::MemAccess<M> for EndsTheWalk<'_, M> {
+    fn fam_keyed(&mut self, r: kcore::aspace::VmoRef, key: u64) -> kcore::vmofam::Sec<'_, M> {
+        self.opened += 1;
+        if self.opened == 2 {
+            if let Some((src, child)) = self.walk.take() {
+                let s = self.inner.family_of(kcore::aspace::VmoRef::NONE);
+                s.vmos.snapshot_unfence(s.mm, s.jobs, src, child);
+            }
+        }
+        self.inner.fam_keyed(r, key)
+    }
+    fn family_of(&mut self, r: kcore::aspace::VmoRef) -> kcore::vmofam::Sec<'_, M> {
+        self.inner.family_of(r)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        self.inner.uids(n)
+    }
+    fn fresh(&mut self) -> Result<kcore::vmofam::Sec<'_, M>, Status> {
+        self.inner.fresh()
+    }
+    fn jobs(&mut self) -> &Jobs {
+        self.inner.jobs()
+    }
+    fn ledger(&mut self) -> &mut dyn kcore::job::JobsAt {
+        self.inner.ledger()
+    }
+    fn end(&mut self) {
+        self.inner.end()
+    }
+    fn mm(&mut self) -> &mut kcore::Mm<M> {
+        self.inner.mm()
+    }
+    fn jobs_mm(&mut self) -> (&mut dyn kcore::job::JobsAt, &mut kcore::Mm<M>) {
+        self.inner.jobs_mm()
+    }
+    fn transit(&mut self, delta: i64) {
+        self.inner.transit(delta)
+    }
+    fn notices(&mut self) -> Option<kcore::vmofam::Sec<'_, M>> {
+        self.inner.notices()
+    }
+    fn reclaimable(&mut self) -> Option<kcore::vmofam::Sec<'_, M>> {
+        self.inner.reclaimable()
+    }
+    fn swappable(&mut self) -> Option<kcore::vmofam::Sec<'_, M>> {
+        self.inner.swappable()
+    }
+}
+
+impl W {
+    /// A SNAPSHOT with **its fence up** (shallow: VID5): a root of 8 pages (page `p` filled with `0x40 + p`) that has been snapshotted once (so its parent is a hidden node) and then
+    /// written on pages 0..4 (`0x10 + p`, its own), and a second SNAPSHOT of those four pages whose frames are staged in the child's index and not filled until the walk ends:
+    /// a read of the child is held off (`Fenced`) until `snapshot_unfence`. The source, the child and the handle to the child.
+    pub fn fenced_snapshot(&mut self) -> (kcore::aspace::VmoRef, kcore::aspace::VmoRef, u64) {
+        use kcore::aspace::ChildMode;
+        self.vmos.reserve_one().unwrap();
+        let root = self
+            .vmos
+            .create_in(&mut self.jobs, 8, JobId::ROOT, self.vmos.host_uids(1))
+            .unwrap();
+        for p in 0..8u64 {
+            self.vmos
+                .write(
+                    &mut self.mm,
+                    &mut self.jobs,
+                    root.id,
+                    p * PAGE,
+                    &[0x40 + p as u8],
+                )
+                .unwrap();
+        }
+        // (the first SNAPSHOT, whole: the root's parent is a hidden node from now on)
+        let first = self.snapshot_step(root, 0, 8, true);
+        let _ = first;
+        for p in 0..4u64 {
+            self.vmos
+                .write(
+                    &mut self.mm,
+                    &mut self.jobs,
+                    root.id,
+                    p * PAGE,
+                    &[0x10 + p as u8],
+                )
+                .unwrap();
+        }
+        let child = self.snapshot_step(root, 0, 4, false);
+        let _ = ChildMode::Snapshot;
+        let ch = self.vmo_handle(child.id, Rights::VMO);
+        (root, child, ch)
+    }
+
+    /// One SNAPSHOT of `src`'s pages `0 .. pages`: prepared, staged, settled and attached, with its fence up; `end` takes the fence down at once.
+    fn snapshot_step(
+        &mut self,
+        src: kcore::aspace::VmoRef,
+        off: u64,
+        pages: u64,
+        end: bool,
+    ) -> kcore::aspace::VmoRef {
+        use kcore::aspace::ChildMode;
+        self.vmos.reserve_n(2).unwrap();
+        let child = self
+            .vmos
+            .child_prepare_as(
+                &mut self.jobs,
+                src.id,
+                off,
+                pages,
+                JobId::ROOT,
+                ChildMode::Snapshot,
+                true,
+                self.vmos.host_uids(2),
+            )
+            .unwrap();
+        self.vmos.child_stage(
+            &mut self.mm,
+            &mut self.jobs,
+            (child.id, src.id),
+            (off, pages),
+        );
+        self.vmos.child_settle(
+            &mut self.mm,
+            &mut self.jobs,
+            (child.id, src.id),
+            (off, pages),
+        );
+        self.vmos
+            .child_attach_paid(
+                &mut self.jobs,
+                child.id,
+                src.id,
+                off,
+                pages,
+                ChildMode::Snapshot,
+            )
+            .unwrap();
+        self.vmos.snapshot_fence(src.id, child.id);
+        if end {
+            self.vmos
+                .snapshot_unfence(&mut self.mm, &mut self.jobs, src, child);
+        }
+        child
+    }
+
+    /// `vmo_read_async`, whose first step runs over a `MemAccess` that ends the SNAPSHOT walk `(src, child)` when the step has waited for it: the request's handle, the record's
+    /// address, and how many times the step waited for the walk.
+    pub fn read_async_over_a_walk(
+        &mut self,
+        a: [u64; 6],
+        walk: (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
+    ) -> (u64, usize, usize) {
+        let p = self.us.shared.procs.get(&1).unwrap();
+        let made = {
+            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            ksys::aread::create_in(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                (&p.handles, JobId::ROOT),
+                &mut mem,
+                (7, 3),
+                &a,
+            )
+            .unwrap()
+        };
+        self.live.push((made.handle.0, made.addr));
+        let before = self.env.fences;
+        let mut mem = EndsTheWalk {
+            inner: kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            walk: Some(walk),
+            opened: 0,
+        };
+        ksys::aread::first_step(&mut self.env, &mut mem, made.addr, true);
+        (made.handle.0, made.addr, self.env.fences - before)
     }
 }

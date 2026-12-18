@@ -12,9 +12,9 @@
 //! counts and their mirrors.
 
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use kcore::fbox::FBox;
 use kcore::sched::Tid;
+use kcore::sync::{AtomicBool, AtomicU8, Ordering};
 use klock::aslock::HookMachine;
 use klock::{Class, Guard, Spin};
 

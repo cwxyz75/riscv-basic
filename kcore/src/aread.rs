@@ -255,11 +255,15 @@ pub struct Seed {
     pub ibytes: u64,
     pub tid: crate::sched::Tid,
     pub prio: u8,
-    pub buf: Vec<AtomicU8>,
+    /// The bytes asked for (the buffer is made after the charge, by the creating call: QUOTA comes before NO_MEMORY).
+    pub length: usize,
 }
 
+/// A request's buffer: atomic bytes (the record is shared with no `unsafe`).
+pub type Buffer = Vec<AtomicU8>;
+
 /// The buffer of a read of `length` bytes (zeroed): `None` without memory for it.
-pub fn buffer(length: usize) -> Option<Vec<AtomicU8>> {
+pub fn buffer(length: usize) -> Option<Buffer> {
     let mut buf: Vec<AtomicU8> = Vec::new();
     buf.try_reserve_exact(length).ok()?;
     buf.resize_with(length, || AtomicU8::new(0));
@@ -276,12 +280,12 @@ impl ReadReq {
     /// A record for a read of the buffer's length from `seed.vmo` at `seed.offset`, charged `kbytes` and `ibytes` to `job`, made by thread `tid` (priority `prio`, what a swap
     /// area's starved mark carries). Its word says STEPPING: the creating call's step is to run. Not yet placed: the caller builds it in its cell (`FBox::fill_with`) and calls
     /// [`ReadReq::bind`].
-    pub fn from_seed(seed: Seed) -> ReadReq {
+    pub fn from_seed(seed: Seed, buf: Buffer) -> ReadReq {
         ReadReq {
             node: WaitNode::request(seed.tid, seed.prio),
             vmo: seed.vmo,
             offset: seed.offset,
-            length: seed.buf.len(),
+            length: seed.length,
             job: seed.job,
             kbytes: seed.kbytes,
             ibytes: seed.ibytes,
@@ -291,7 +295,7 @@ impl ReadReq {
             pager: [AtomicU64::new(0), AtomicU64::new(0)],
             counted: crate::sync::AtomicBool::new(false),
             qnext: AtomicUsize::new(0),
-            buf: seed.buf,
+            buf,
         }
     }
 
@@ -409,7 +413,12 @@ pub fn leak(cell: crate::fbox::FBox<ReadReq>) -> usize {
 
 /// The bytes of kernel heap one request's record costs (`KernelBytes`).
 pub fn record_bytes() -> u64 {
-    (core::mem::size_of::<ReadReq>().saturating_add(16)) as u64
+    crate::job::charged_bytes(core::mem::size_of::<ReadReq>() as u64)
+}
+
+/// The queued data a read of `length` bytes is charged: its buffer as the allocator holds it (the class or run of frames the heap gives it, `charged_bytes`).
+pub fn buffer_bytes(length: usize) -> u64 {
+    crate::job::charged_bytes(length as u64)
 }
 
 /// Counters the boot tests read (`debug_stat`): how often each part of the protocol ran, so that a test can see it reached the code it means to test.

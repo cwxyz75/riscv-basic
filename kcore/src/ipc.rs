@@ -7404,21 +7404,85 @@ pub fn read_request_create_in(
     q: &mut Quota,
     seed: crate::aread::Seed,
 ) -> Result<(Handle, ObjId, usize), Status> {
-    create_room(reg, table, 1)?;
-    let Some(room) = crate::fbox::FBox::<crate::aread::ReadReq>::room() else {
-        return Err(Status::NoMemory);
-    };
+    // (QUOTA first, NO_MEMORY after, as the call's errors are ordered: the handle table's own limit, the charge of the record and the buffer, the job's objects; then every
+    // allocation: the object's room, the table's, the record's cell and the buffer. A refusal after a charge gives it back)
+    if table.room() < 1 {
+        return Err(Status::Quota);
+    }
     let (job, kbytes, ibytes) = (seed.job, seed.kbytes, seed.ibytes);
     let charged = read_request_charge(q, (job, kbytes, ibytes))?;
     if let Err(e) = q.objects_with(reg, 1, 0, abi::deny::READ_REQUEST) {
         read_request_uncharge(q, charged, (job, kbytes, ibytes));
         return Err(e);
     }
-    let cell = room.fill_with(move || crate::aread::ReadReq::from_seed(seed));
+    read_request_built(reg, table, q, seed, charged)
+}
+
+/// Every allocation of a read request's creation, after its charges: the room (a refusal gives the charges back), then the record, the object and the handle. A frame of its own (KT13).
+#[inline(never)]
+fn read_request_built(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    seed: crate::aread::Seed,
+    charged: bool,
+) -> Result<(Handle, ObjId, usize), Status> {
+    let (job, kbytes, ibytes) = (seed.job, seed.kbytes, seed.ibytes);
+    let (room, buf) = match read_request_room(reg, table, seed.length) {
+        Ok(r) => r,
+        Err(e) => {
+            q.give_back(reg);
+            if let Some(j) = q.job() {
+                q.jobs().at(|jobs| uncharge_objects(jobs, j, 1, 0));
+            }
+            read_request_uncharge(q, charged, (job, kbytes, ibytes));
+            return Err(e);
+        }
+    };
+    Ok(read_request_made(reg, table, q, (room, seed, buf)))
+}
+
+/// The record made in its cell, the object and the handle placed (nothing here can fail: the room was made). A frame of its own (KT13).
+#[inline(never)]
+fn read_request_made(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+    (room, seed, buf): (
+        crate::fbox::Room<crate::aread::ReadReq>,
+        crate::aread::Seed,
+        crate::aread::Buffer,
+    ),
+) -> (Handle, ObjId, usize) {
+    let cell = room.fill_with(move || crate::aread::ReadReq::from_seed(seed, buf));
     cell.bind();
     let addr = crate::aread::leak(cell);
     let (handle, obj) = read_request_place(reg, table, q, addr);
-    Ok((handle, obj, addr))
+    (handle, obj, addr)
+}
+
+/// What a read request's creation allocates, after every quota check: the object's room (`Registry::admit`), the handle table's, the record's cell and the buffer. NO_MEMORY, nothing
+/// changed. A frame of its own (KT13).
+#[inline(never)]
+fn read_request_room(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    length: usize,
+) -> Result<
+    (
+        crate::fbox::Room<crate::aread::ReadReq>,
+        crate::aread::Buffer,
+    ),
+    Status,
+> {
+    if let Err(e) = reg.admit(1) {
+        reg.note_short();
+        return Err(e);
+    }
+    table.reserve(1).map_err(|_| Status::NoMemory)?;
+    let room = crate::fbox::FBox::<crate::aread::ReadReq>::room().ok_or(Status::NoMemory)?;
+    let buf = crate::aread::buffer(length).ok_or(Status::NoMemory)?;
+    Ok((room, buf))
 }
 
 /// The charge of a read request to the job `q` names, all or nothing: the record (`KernelBytes`), the buffer (`IpcBytes`) and one use of the job; whether anything was charged

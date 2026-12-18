@@ -52,6 +52,7 @@ fault-aread-no-unlink = ["ksys/fault-aread-no-unlink"]
 fault-aread-complete-closed = ["ksys/fault-aread-complete-closed"]
 fault-aread-register-closed = ["ksys/fault-aread-register-closed"]
 fault-aread-free-stepping = ["ksys/fault-aread-free-stepping"]
+fault-aread-no-gone-note = ["ksys/fault-aread-no-gone-note"]
 fault-starved-count-first = ["ksys/fault-starved-count-first"]
 fault-starved-entry-global = ["ksys/fault-starved-entry-global"]
 # Make one self-test fail on purpose, so the boot test can prove it sees failures.

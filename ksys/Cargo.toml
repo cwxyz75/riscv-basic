@@ -70,6 +70,7 @@ fault-aread-walks-index = []
 fault-aread-complete-closed = ["kcore/fault-aread-complete-closed"]
 fault-aread-register-closed = ["kcore/fault-aread-register-closed"]
 fault-aread-free-stepping = ["kcore/fault-aread-free-stepping"]
+fault-aread-no-gone-note = ["kcore/fault-aread-no-gone-note"]
 
 [dev-dependencies]
 ksys = { path = ".", features = ["host"] }

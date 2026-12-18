@@ -94,7 +94,15 @@ fn model(seed: u64) {
             end_waits(&mut w.env, &e);
         }
         2 => w.destroy_pager(),
-        3 => w.destroy_vmo(vmo),
+        3 => {
+            // (half the seeds: a second reference, a region's, outlives the creator's: the first release ends nothing, the last, whichever path drops it, does)
+            if rnd(2) == 0 {
+                w.vmos.retain(vmo).unwrap();
+                w.destroy_vmo(vmo);
+                w.run_steps(|_| 0);
+            }
+            w.destroy_vmo(vmo)
+        }
         _ => {}
     }
     w.run_steps(|_| 0);
@@ -161,18 +169,25 @@ fn model(seed: u64) {
             );
         }
     }
-    // (the ledger holds what the requests that are still open cost: the buffers, exactly, so a credit made twice or not at all shows before the closes)
-    let held: u64 = reqs.iter().map(|r| r.3).sum();
+    // (the ledger holds what the requests that are still open cost, exactly, before the closes: a credit made twice or not at all shows here. The buffer as the allocator holds it,
+    // the record and the object as kernel bytes, one object each)
+    let n = reqs.len() as u64;
+    let held: u64 = reqs
+        .iter()
+        .map(|r| kcore::aread::buffer_bytes(r.3 as usize))
+        .sum();
+    let (u, d) = (w.rusage(), |a: u64, b: u64| a - b);
     assert_eq!(
-        w.rusage().ipc_bytes - u0.ipc_bytes,
+        d(u.ipc_bytes, u0.ipc_bytes),
         held,
-        "seed {seed}: the queued data charged is the open requests' buffers"
+        "seed {seed}: the queued data charged is the open requests' buffers, to the byte"
     );
-    assert!(
-        w.rusage().kernel_bytes - u0.kernel_bytes
-            >= reqs.len() as u64 * kcore::aread::record_bytes(),
-        "seed {seed}: the kernel bytes charged are at least the open requests' records"
+    assert_eq!(
+        d(u.kernel_bytes, u0.kernel_bytes),
+        n * (kcore::aread::record_bytes() + kcore::ipc::OBJECT_BYTES),
+        "seed {seed}: the kernel bytes charged are the open requests' records and objects, to the byte"
     );
+    assert_eq!(d(u.objects, u0.objects), n, "seed {seed}: one object each");
     for (h, ..) in reqs.drain(..) {
         w.close(h);
     }
@@ -183,6 +198,12 @@ fn model(seed: u64) {
         made,
         "seed {seed}: every request freed once"
     );
-    assert_eq!(w.rusage(), u0, "seed {seed}: the ledger is where it began");
+    let u = w.rusage();
+    assert_eq!(
+        (u.ipc_bytes, u.kernel_bytes, u.objects),
+        (u0.ipc_bytes, u0.kernel_bytes, u0.objects),
+        "seed {seed}: queued data, kernel bytes and objects are where they began"
+    );
+    assert_eq!(u, u0, "seed {seed}: the ledger is where it began");
     let _ = vmo;
 }

@@ -1674,8 +1674,8 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::R,
             teardown: pager_teardown,
         },
-        // AVR2: the first step's staging that cannot be had ends the request NO_MEMORY (an outcome: the call that made it returned long before); whichever allocation
-        // fails, the request is complete and nothing aborts (class `Best`: the call succeeds, its allocations fallible)
+        // AVR2: the step allocates nothing (it copies through a chunk on the stack into the request's own buffer, an ender's step may not fail for want of memory): it completes
+        // with the page's bytes with every allocation failing (class N)
         UScenario {
             name: "vmo_read_async_step",
             created: false,
@@ -1702,14 +1702,14 @@ fn uscenarios() -> Vec<UScenario> {
                         ksys::aread::first_step(&mut env, &mut mem, addr as usize, true);
                         PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
                         match klock::waitlist::req_at(addr as usize).outcome() {
-                            Some(Ok(())) | Some(Err(abi::status::Status::NoMemory)) => Ok(()),
-                            other => panic!("the stepped request is not complete: {other:?}"),
+                            Some(Ok(())) => Ok(()),
+                            other => panic!("the stepped request is not complete OK: {other:?}"),
                         }
                     },
                     made.addr as u64,
                 )
             },
-            class: Class::Best,
+            class: Class::N,
             teardown: pager_teardown,
         },
         // AVR2: `vmo_read_result`'s one allocation (the room for the bytes, made with no lock held) is reportable: NO_MEMORY, and the same call again succeeds

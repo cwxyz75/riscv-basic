@@ -575,8 +575,9 @@ fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Repl
     r
 }
 
-/// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): a look at the request's state (its `OBJ`), the room for the bytes made with no lock held, a second look that
-/// copies them into the room (its `OBJ`), and the copy to the buffer under the caller's address-space lock (nothing is taken: a buffer that fails changes nothing).
+/// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): a look at the request's state (its `OBJ`; **the handle is resolved there, once**), the room for the bytes
+/// made with no lock held, the bytes copied into the room a piece at a time (the request's `OBJ` retaken for each, with interrupts off for a piece alone, KW1), and the copy to the
+/// buffer under the caller's address-space lock (nothing is taken: a buffer that fails changes nothing).
 #[inline(never)]
 fn vmo_read_result_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     read_result_in(cx, a)
@@ -587,43 +588,66 @@ fn vmo_read_result_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 /// The steps of [`vmo_read_result_call`]. A frame of its own (KT13).
 #[inline(never)]
 fn read_result_in(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, usize), Status> {
-    let (outcome, len) = read_result_look(cx, a, None)?;
+    let (obj, outcome, len) = read_result_look(cx, a)?;
     if len == 0 {
         return Ok((outcome, 0));
     }
-    let mut bytes = ksys::aread::result_room(len)?;
-    let n = read_result_look(cx, a, Some(&mut bytes))?.1;
+    let (bytes, n) = read_result_pieces(cx, obj, len)?;
     let out = bytes.get(..n).ok_or(Status::BadState)?;
     read_result_copy(cx.aspace(), a[1], out)?;
     Ok((outcome, n))
 }
 
-/// A look of `vmo_read_result`, under the request's `OBJ` alone (interrupts off, a pin on the epoch): the state and length (`out` none) or the bytes (`out` the room). A frame of its own (KT13).
+/// The bytes of `vmo_read_result`, copied into room made with no lock held, a piece at a time: the room and the count read. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_pieces(
+    cx: &mut super::call::CallCx,
+    obj: kcore::object::ObjId,
+    len: usize,
+) -> Result<(Vec<u8>, usize), Status> {
+    let mut bytes = ksys::aread::result_room(len)?;
+    let mut n = 0usize;
+    while n < len {
+        let end = n.saturating_add(ksys::aread::RESULT_CHUNK).min(len);
+        let piece = bytes.get_mut(n..end).ok_or(Status::BadState)?;
+        let got = read_result_piece(cx, obj, (n, len), piece)?;
+        n = n.saturating_add(got);
+        if got == 0 {
+            break;
+        }
+    }
+    Ok((bytes, n))
+}
+
+/// The first look of `vmo_read_result`, under the request's `OBJ` alone (interrupts off, a pin on the epoch): the object, the state and the length. A frame of its own (KT13).
 #[inline(never)]
 fn read_result_look(
     cx: &mut super::call::CallCx,
     a: [u64; 6],
-    out: Option<&mut [u8]>,
-) -> Result<(u64, usize), Status> {
+) -> Result<(kcore::object::ObjId, u64, usize), Status> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
         let _pin = klock::kdomain::pin();
-        match out {
-            None => ksys::aread::result_len(
-                objs.registry_for_call(),
-                caller.handles,
-                Handle(a[0]),
-                a[2],
-            ),
-            Some(out) => ksys::aread::result_bytes(
-                objs.registry_for_call(),
-                caller.handles,
-                Handle(a[0]),
-                out,
-            )
-            .map(|n| (0, n)),
-        }
+        ksys::aread::result_look(objs.registry_for_call(), caller.handles, Handle(a[0]), a[2])
+    };
+    crate::irq::restore(was);
+    r
+}
+
+/// One piece of the copy of `vmo_read_result`: the request's `OBJ` alone for the piece (interrupts off, a pin on the epoch), no handle looked up. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_piece(
+    cx: &mut super::call::CallCx,
+    obj: kcore::object::ObjId,
+    at: (usize, usize),
+    out: &mut [u8],
+) -> Result<usize, Status> {
+    let (objs, _) = cx.split();
+    let was = crate::irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        ksys::aread::result_piece(objs.registry_for_call(), obj, at, out)
     };
     crate::irq::restore(was);
     r

@@ -210,16 +210,18 @@ os-models-futex-model:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-aread-complete-closed was not caught by aread_loom (loom)' cargo test -p kcore --release --features fault-aread-complete-closed --test aread_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-aread-register-closed was not caught by aread_loom (loom)' cargo test -p kcore --release --features fault-aread-register-closed --test aread_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-aread-free-stepping was not caught by aread_loom (loom)' cargo test -p kcore --release --features fault-aread-free-stepping --test aread_loom --target-dir target/neg-loom
-	# (the same four faults on the real index and records under shuttle, in the host tests of ksys: `aread_concurrency`; a registration that does not look again is a lost wake)
-	@scripts/neg_control.sh 'fault-aread-no-relook was not caught by aread_concurrency' cargo test -p ksys --features fault-aread-no-relook --test aread_concurrency --target-dir target/neg-host
-	@scripts/neg_control.sh 'fault-aread-complete-closed was not caught by aread_concurrency' cargo test -p ksys --features fault-aread-complete-closed --test aread_concurrency --target-dir target/neg-host
-	@scripts/neg_control.sh 'fault-aread-register-closed was not caught by aread_concurrency' cargo test -p ksys --features fault-aread-register-closed --test aread_concurrency --target-dir target/neg-host
-	@scripts/neg_control.sh 'fault-aread-free-stepping was not caught by aread_concurrency' cargo test -p ksys --features fault-aread-free-stepping --test aread_concurrency --target-dir target/neg-host
+	# (the real step, enders and close of `ksys::aread`, over the real pager object, index, records and page state, on shuttle threads: the positive run, then the same four faults; a registration that does not look again is a lost wake)
+	RUSTFLAGS="--cfg shuttle" cargo test -p ksys --release --test aread_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-no-relook was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-no-relook --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-complete-closed was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-complete-closed --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-register-closed was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-register-closed --test aread_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-aread-free-stepping was not caught by aread_concurrency' cargo test -p ksys --release --features fault-aread-free-stepping --test aread_concurrency --target-dir target/neg-shuttle
 	# (the calls over the host's pagers: an ender that hands its requests to no step, a free that credits nothing, a completion that raises no signal, a close that leaves the node in the index)
 	@scripts/neg_control.sh 'fault-aread-no-step was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-step --test aread_calls --test aread_model --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-aread-no-credit was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-credit --test aread_calls --test aread_model --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-aread-no-raise was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-raise --test aread_calls --test aread_model --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-aread-no-unlink was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-unlink --test aread_calls --test aread_model --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-aread-no-gone-note was not caught by aread_calls' cargo test -p ksys --features fault-aread-no-gone-note --test aread_calls --test aread_model --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-aread-walks-index was not caught by aread_steps' cargo test -p ksys --release --features fault-aread-walks-index --test aread_steps --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_events (kcore)' cargo test -p kcore --features fault-swap-keep-s5 --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_flush --target-dir target/neg-host

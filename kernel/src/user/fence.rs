@@ -27,11 +27,24 @@ pub(crate) static FENCE_JOINS: AtomicU64 = AtomicU64::new(0);
 /// bounded). Whether the walk ended (false: the thread was killed, and the caller gives up). The wait holds no lock.
 #[inline(never)]
 pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
+    wait_for(need, true)
+}
+
+/// [`wait`] for a read request's step (AVR2): **a kill does not end it** (KERNEL-V1-SPEC's second amendment, item 8: a request is never ended by an interruption; the request is
+/// another process's, and its step is run by whichever thread ended the wait). The walk is bounded (KW1), so the wait is; the thread, killed or not, leaves it when the walk has ended.
+#[inline(never)]
+pub(super) fn wait_for_the_walk(need: kcore::aspace::PagerNeed) {
+    let _ = wait_for(need, false);
+}
+
+/// The wait of [`wait`]; `killable`: a kill of the thread ends it (false returned).
+#[inline(never)]
+fn wait_for(need: kcore::aspace::PagerNeed, killable: bool) -> bool {
     let me = thread::current();
     let (vmo, seen) = (need.vmo, need.page);
     let aspace = own_pid().and_then(proc_space);
     loop {
-        if super::lifecycle::killed_now().is_some() {
+        if killable && super::lifecycle::killed_now().is_some() {
             return false;
         }
         // (no family has the VMO's tag: the VMO went with its family, and no walk fences it)
@@ -47,15 +60,19 @@ pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
                 thread::DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        thread::wait_prepared(
-            || node.is_woken() || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0),
-            || thread::Registered::Yes,
-            u64::MAX,
-        );
+        let ready = || {
+            node.is_woken() || (killable && aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0))
+        };
+        if killable {
+            thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
+        } else {
+            // (a request's step stops for nothing: a `thread_suspend` of the stepper would hold another process's request)
+            thread::wait_unstopping(ready, || thread::Registered::Yes, u64::MAX);
+        }
         // (woken by the walk's end, or killed: the thread leaves the walk, and its lend goes if the end has not taken it back already)
         leave(&pin, &node);
         drop(pin);
-        if super::lifecycle::killed_now().is_some() {
+        if killable && super::lifecycle::killed_now().is_some() {
             return false;
         }
         if kcore::aspace::WALKS_ENDED.load(Ordering::SeqCst) != seen {

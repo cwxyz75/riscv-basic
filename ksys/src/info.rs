@@ -182,7 +182,13 @@ fn checked<M: PhysMem, X: Machine>(
     if !kind_fits {
         return Err(Status::WrongType);
     }
-    if topic != info::HANDLE_BASIC && !entry.rights.contains(Rights::INSPECT) {
+    // (a read request's handle has WAIT and READ alone, as the second amendment says: its diagnostic topic is read with READ, the right to its bytes; every other topic needs INSPECT)
+    let need = if topic == info::READ_REQUEST {
+        Rights::READ
+    } else {
+        Rights::INSPECT
+    };
+    if topic != info::HANDLE_BASIC && !entry.rights.contains(need) {
         return Err(Status::AccessDenied);
     }
     if topic == info::HANDLE_BASIC {

@@ -62079,8 +62079,28 @@ pub fn app_main() -> i32 {
             a_callers_death_cancels_its_requests,
         ),
         (
-            "a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo",
-            a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo,
+            "a_read_request_ends_with_its_pager",
+            a_read_request_ends_with_its_pager,
+        ),
+        (
+            "a_read_request_ends_with_a_failed_page",
+            a_read_request_ends_with_a_failed_page,
+        ),
+        (
+            "a_read_request_ends_with_a_shrunk_vmo",
+            a_read_request_ends_with_a_shrunk_vmo,
+        ),
+        (
+            "a_read_request_ends_with_a_destroyed_vmo",
+            a_read_request_ends_with_a_destroyed_vmo,
+        ),
+        (
+            "a_read_request_ends_when_a_mapping_drops_the_last_reference",
+            a_read_request_ends_when_a_mapping_drops_the_last_reference,
+        ),
+        (
+            "a_read_request_ends_when_a_childs_close_frees_its_pager_parent",
+            a_read_request_ends_when_a_childs_close_frees_its_pager_parent,
         ),
         (
             "read_requests_are_bounded_by_quota_alone",
@@ -62482,10 +62502,45 @@ fn a_stalled_pager_holds_only_its_request() -> Outcome {
     );
     let (r, _, _, _) = rr_result(req, 3 * 4096);
     ensure_eq!(st(r), Some(S::ShouldWait), "the result is not there yet");
+    // (the object's diagnostics: the rights are WAIT and READ, and its READ_REQUEST topic is read with READ alone: state, offset, length, cursor, the page waited for)
+    let mut hb = [0u8; 32];
+    ensure_eq!(
+        st(sys::object_get_info(
+            req,
+            rt::abi::info::HANDLE_BASIC,
+            &mut hb
+        )),
+        Some(S::Ok),
+        "HANDLE_BASIC of a request"
+    );
+    let rights = u32::from_le_bytes([hb[24], hb[25], hb[26], hb[27]]);
+    ensure_eq!(
+        rights,
+        Rights::WAIT.0 | Rights::READ.0,
+        "a request's handle has WAIT and READ and nothing else"
+    );
+    let mut rec = [0u8; 40];
+    let gi = sys::object_get_info(req, rt::abi::info::READ_REQUEST, &mut rec);
+    ensure_eq!(
+        st(gi),
+        Some(S::Ok),
+        "the READ_REQUEST topic needs READ, not INSPECT"
+    );
+    let w = |i: usize| u64::from_le_bytes(rec[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    ensure_eq!(
+        (w(0), w(1), w(2), w(3), w(4)),
+        (rt::abi::info::read_request::REGISTERED, 0, 3 * 4096, 0, 0),
+        "registered, at offset 0, of 3 pages, nothing copied, waiting for page 0"
+    );
     let (kb, _) = job_use(j, R::KernelBytes)?;
     let (ib, _) = job_use(j, R::IpcBytes)?;
     ensure!(kb > 0, "the job is charged the record: {kb}");
-    ensure_eq!(ib, 3 * 4096, "and the buffer, as queued bytes");
+    // (the buffer is charged as the allocator holds it: 12 KiB is a run of 16 KiB)
+    ensure_eq!(
+        ib,
+        4 * 4096,
+        "and the buffer, as queued bytes, rounded to the allocator's class"
+    );
     let (key, off, len, kind) = pager_request(ch)?;
     ensure_eq!(
         (key, off, len, kind),
@@ -62624,11 +62679,31 @@ fn a_callers_death_cancels_its_requests() -> Outcome {
     Ok(())
 }
 
-/// A request ends with what ends its page's wait, in the status that ends it: a page the pager failed (`pager_fail`), a shrunk VMO (`vmo_set_size`: the range is gone,
-/// OUT_OF_RANGE) and a dead pager (its handle closed). The request is complete, READABLE is up, the outcome says why and a failed read returns no byte.
-fn a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo() -> Outcome {
+/// A request waiting on a page of a pager that dies (its handle closed) ends PEER_CLOSED: complete, READABLE up, the outcome says why and a failed read returns no byte.
+fn a_read_request_ends_with_its_pager() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
-    // a failed page: page 0 is served, page 1 fails
+    let r1 = ok(sys::vmo_read_async(v, 5 * 4096, 4096, 0), "a read")?.a1 as u64;
+    ensure!(
+        wait_signal(r1, sig::READABLE, 100, "not yet").is_err(),
+        "waiting for the pager"
+    );
+    sys::handle_close(pager);
+    wait_signal(r1, sig::READABLE, 2000, "the pager's death ends the read")?;
+    let (r, outcome, actual, bytes) = rr_result(r1, 4096);
+    ensure_eq!(st(r), Some(S::Ok), "the result call");
+    ensure_eq!(outcome, S::PeerClosed as i32 as i64, "PEER_CLOSED");
+    ensure_eq!(actual, 0, "no byte");
+    ensure!(bytes.is_empty(), "and returns none");
+    for h in [r1, v, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A request ends with the status the pager failed its page with (`pager_fail`); the pages before it were served and the read still returns no byte.
+fn a_read_request_ends_with_a_failed_page() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    // page 0 is served, page 1 fails
     let r0 = ok(sys::vmo_read_async(v, 0, 8192, 0), "a read")?.a1 as u64;
     ensure_eq!(rr_serve_one(pager, ch, v)?, 0, "page 0 is asked for first");
     let (_, off, _, _) = pager_request(ch)?;
@@ -62648,22 +62723,14 @@ fn a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo() -> Outcome
     );
     ensure_eq!(actual, 0, "a failed read has no bytes");
     ensure!(bytes.is_empty(), "and returns none");
-    sys::handle_close(r0);
-    // a dead pager: a read waiting on page 5 ends when the pager's handle is closed
-    let r1 = ok(sys::vmo_read_async(v, 5 * 4096, 4096, 0), "a read")?.a1 as u64;
-    ensure!(
-        wait_signal(r1, sig::READABLE, 100, "not yet").is_err(),
-        "waiting for the pager"
-    );
-    sys::handle_close(pager);
-    wait_signal(r1, sig::READABLE, 2000, "the pager's death ends the read")?;
-    let (_, outcome, actual, _) = rr_result(r1, 4096);
-    ensure_eq!(outcome, S::PeerClosed as i32 as i64, "PEER_CLOSED");
-    ensure_eq!(actual, 0, "no byte");
-    sys::handle_close(r1);
-    sys::handle_close(v);
-    sys::handle_close(ch);
-    // a shrunk VMO
+    for h in [r0, pager, ch, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A request waiting on a page a shrink takes ends INVALID_ARGS (`vmo_set_size`: the range is gone), whatever else the VMO still holds.
+fn a_read_request_ends_with_a_shrunk_vmo() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
@@ -62687,11 +62754,20 @@ fn a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo() -> Outcome
         "shrink the VMO"
     );
     wait_signal(r2, sig::READABLE, 2000, "the shrink ends the read")?;
-    let (_, outcome, actual, _) = rr_result(r2, 4096);
+    let (r, outcome, actual, bytes) = rr_result(r2, 4096);
+    ensure_eq!(st(r), Some(S::Ok), "the result call");
     ensure_eq!(outcome, S::InvalidArgs as i32 as i64, "INVALID_ARGS");
     ensure_eq!(actual, 0, "no byte");
-    sys::handle_close(r2);
-    // a destroyed VMO: the last handle of the VMO goes while a read waits on it
+    ensure!(bytes.is_empty(), "and returns none");
+    for h in [r2, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A request waiting on a page of a VMO whose last handle is closed ends BAD_HANDLE (the destruction of the VMO's object drops the last reference).
+fn a_read_request_ends_with_a_destroyed_vmo() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
     let r3 = ok(sys::vmo_read_async(v, 2 * 4096, 4096, 0), "a read")?.a1 as u64;
     ensure!(
         wait_signal(r3, sig::READABLE, 100, "not yet").is_err(),
@@ -62704,10 +62780,68 @@ fn a_read_request_ends_with_its_pager_a_failed_page_or_a_shrunk_vmo() -> Outcome
         2000,
         "the VMO's destruction ends the read",
     )?;
-    let (_, outcome, actual, _) = rr_result(r3, 4096);
+    let (r, outcome, actual, _) = rr_result(r3, 4096);
+    ensure_eq!(st(r), Some(S::Ok), "the result call");
     ensure_eq!(outcome, S::BadHandle as i32 as i64, "BAD_HANDLE");
     ensure_eq!(actual, 0, "no byte");
     for h in [r3, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The last reference of a VMO may be a **mapping's**: its handle is closed first (the VMO lives on, nothing ends), and the unmap drops the last reference: the request waiting on
+/// its page ends BAD_HANDLE then (the note queued by the release, told by the memory worker).
+fn a_read_request_ends_when_a_mapping_drops_the_last_reference() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let at = map_anywhere(me, v, PG_PAGES * 4096, PF_R, "the pager VMO")?;
+    let r = ok(sys::vmo_read_async(v, 2 * 4096, 4096, 0), "a read")?.a1 as u64;
+    sys::handle_close(v);
+    ensure!(
+        wait_signal(r, sig::READABLE, 100, "the mapping keeps the VMO").is_err(),
+        "the last handle's close ends nothing while a region maps the VMO"
+    );
+    ensure_eq!(
+        st(sys::process_unmap_range(me, at, PG_PAGES * 4096)),
+        Some(S::Ok),
+        "unmap"
+    );
+    wait_signal(r, sig::READABLE, 2000, "the unmap ends the read")?;
+    let (_, outcome, actual, _) = rr_result(r, 4096);
+    ensure_eq!(outcome, S::BadHandle as i32 as i64, "BAD_HANDLE");
+    ensure_eq!(actual, 0, "no byte");
+    for h in [r, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A PRIVATE child holds a reference on its pager VMO, which goes when the child's close drops the last: a read of the child waits for the page under the pager VMO's key and ends
+/// BAD_HANDLE when the child's close frees the parent.
+fn a_read_request_ends_when_a_childs_close_frees_its_pager_parent() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    let c = ok(
+        sys::vmo_create_child(v, 0, PG_PAGES * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child of the pager VMO",
+    )?
+    .a1 as u64;
+    let r = ok(
+        sys::vmo_read_async(c, 2 * 4096, 4096, 0),
+        "a read of the child",
+    )?
+    .a1 as u64;
+    sys::handle_close(v);
+    ensure!(
+        wait_signal(r, sig::READABLE, 100, "the child keeps the parent").is_err(),
+        "the parent's handle closed: the child still holds it"
+    );
+    sys::handle_close(c);
+    wait_signal(r, sig::READABLE, 2000, "the child's close frees the parent")?;
+    let (_, outcome, actual, _) = rr_result(r, 4096);
+    ensure_eq!(outcome, S::BadHandle as i32 as i64, "BAD_HANDLE");
+    ensure_eq!(actual, 0, "no byte");
+    for h in [r, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())

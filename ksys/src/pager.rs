@@ -70,11 +70,10 @@ pub trait Env {
             "an env that owns no read requests was handed some"
         );
     }
-    /// Wait for the walk that holds a page off (`FaultError::Fenced`, OD283/OD284) to end, lending the thread's priority to the walker; `false`: the thread was killed meanwhile
-    /// (the caller gives up). The host's has no walks: it returns at once.
-    fn fence_wait(&mut self, need: PagerNeed) -> bool {
+    /// Wait for the walk that holds a page off (`FaultError::Fenced`, OD283/OD284) to end, lending the thread's priority to the walker. **A kill of the thread does not end it**: the
+    /// step is a read request's, which nothing ends but its own outcomes (the second amendment's item 8); the walk is bounded (KW1). The host's has no walks: it returns at once.
+    fn fence_wait(&mut self, need: PagerNeed) {
         let _ = need;
-        true
     }
     /// A request is complete: raise READABLE on the object `obj` (a request's handle may be closed already: the id then names nothing and nothing is raised).
     fn raise_readable(&mut self, obj: ObjId) {
@@ -937,7 +936,8 @@ fn begin_look<M: PhysMem>(mem: &mut dyn MemAccess<M>, p: &ipc::PagerObj, need: P
         // (a page out on an area that is gone: its pager died and the area was removed with its last slot's pages still here)
         return Begin::Failed(Status::PeerClosed);
     }
-    if !mem.fam(need.vmo).vmos.still_needed(need) {
+    // (negative control `fault-aread-no-relook`: the look at the page under the family's lock is skipped: a page supplied since the step found it missing is waited for, a lost wake)
+    if !cfg!(feature = "fault-aread-no-relook") && !mem.fam(need.vmo).vmos.still_needed(need) {
         // (a page supplied since the call found it missing, or a VMO that is gone, is nothing to wait for)
         return Begin::Present;
     }
@@ -1881,34 +1881,24 @@ pub fn pager_shrunk<M: PhysMem>(
     }
 }
 
-/// The pager object a VMO is backed by (the client's, or none), read **before** the release that may free it: what [`pager_vmo_gone`] needs after it.
-pub fn pager_of_vmo<M: PhysMem>(
-    mem: &mut dyn MemAccess<M>,
-    vmo: kcore::aspace::VmoRef,
-) -> Option<ObjId> {
-    mem.fam(vmo).vmos.pager_of(vmo.id).and_then(|(_, _, o)| o)
-}
-
-/// A reference on VMO `vmo` went (the destruction of its object): if that was the last, the waits for any page of it (a thread's, a read request's) end BAD_HANDLE (KERNEL-V1-SPEC
-/// 4.4 and the second amendment, item 8): nothing is left that could supply the page. `pager` is [`pager_of_vmo`]'s answer from before the release. The caller ends the family's section,
-/// then the waits (`end_waits`: the pager's `OBJ` is never taken inside a family's `VMO`).
-pub fn pager_vmo_gone<M: PhysMem>(
-    mem: &mut dyn MemAccess<M>,
-    vmo: kcore::aspace::VmoRef,
-    pager: Option<ObjId>,
-) -> Option<Ending> {
-    let obj = pager?;
-    // (the section is still open: the place cannot have been made again, so a VMO there now is the one that remains with other references)
-    if mem.fam(vmo).vmos.pages(vmo.id).is_some() {
-        return None;
-    }
-    Some(Ending {
-        obj,
-        vmo,
-        first: 0,
-        end: u64::MAX,
-        result: kcore::pager::encode(Err(Status::BadHandle)),
-    })
+/// A pager VMO went (its last reference dropped, by whatever path: the destruction of its object, an unmap, a process's end, the cascade of a child's close; `Vmos::release_last`
+/// queued the note, `take_gone`): the waits for any page of it (a thread's, a read request's) end BAD_HANDLE (KERNEL-V1-SPEC 4.4 and the second amendment, item 8): nothing is
+/// left that could supply the page. After the family's section, under the pager's `OBJ` alone, a range of the pager's index (`end_waits`).
+///
+/// A request on a **private child** of the pager VMO waits under the pager VMO's key (the root of the family the access went through), so it ends here when the pager VMO goes. The
+/// child alone going, with the pager VMO still there, ends no wait: such a request waits under the ancestor's key, and the index finds waiters by key range, never by their reader
+/// (spec item 6: no act looks at a waiter of another page); its read ends BAD_HANDLE when the page's event comes (`read_step` finds the child gone), and its owner closes it any time.
+pub fn pager_vmo_gone<E: Env + ?Sized>(env: &mut E, uid: u64, pager: ObjId) {
+    end_waits(
+        env,
+        &Ending {
+            obj: pager,
+            vmo: kcore::aspace::VmoRef { id: 0, uid },
+            first: 0,
+            end: u64::MAX,
+            result: kcore::pager::encode(Err(Status::BadHandle)),
+        },
+    );
 }
 
 /// The most dirty runs one `pager_query_dirty` reports: a larger buffer is used up to this (`avail` says how many there were, and a narrower window
@@ -2083,37 +2073,73 @@ pub fn pager_send_notices<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dy
     while pager_send_notice(env, mem) {}
 }
 
-/// One step of [`pager_send_notices`] (OMM4: the memory worker's `NOTICE_WORK` runs it a notice at a time, with interrupts off for each and a preemption point
-/// between two): pop the next family that owes a notice (the store's consumer pop), take its notice and end the section, then write it under the pager's
-/// `OBJ` and the channel's. False when no family owes one.
+/// What the notice queue's consumer found owing: a pager VMO that went (its waits are to end), or a dirty notice (and the pager's object to write it to).
+pub enum Owed {
+    Gone(u64, ObjId),
+    Dirty(kcore::aspace::DirtyNotice, Option<ObjId>),
+    /// A family was queued but nothing is owed now (a notice that was written or shrunk away meanwhile).
+    Nothing,
+}
+
+/// Pop the next family on the notice queue (the store's consumer pop) and take what it owes, ending its section: a pager VMO that went first (**its note is taken, so the family may
+/// go with it**), else a dirty notice. `None` when no family is queued.
+pub fn pager_take_owed<M: PhysMem>(mem: &mut dyn MemAccess<M>) -> Option<Owed> {
+    let f = mem.notices()?;
+    let owed = if let Some((uid, pager)) = f.vmos.take_gone() {
+        Owed::Gone(uid, pager)
+    } else if let Some(n) = f.vmos.take_notice() {
+        let obj = f.vmos.pager_of(n.vmo.id).and_then(|t| t.2);
+        Owed::Dirty(n, obj)
+    } else {
+        Owed::Nothing
+    };
+    // (the section ends before the pager and its channel are taken: OBJ comes first)
+    mem.end();
+    Some(owed)
+}
+
+/// Do what [`pager_take_owed`] found: end the waits of a pager VMO that went (BAD_HANDLE, a range of the pager's index, steps run for the requests), or write a dirty notice under
+/// the pager's `OBJ` and the channel's.
+pub fn pager_tell<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    owed: Owed,
+) {
+    match owed {
+        Owed::Gone(uid, pager) => pager_vmo_gone(env, uid, pager),
+        Owed::Nothing => {}
+        Owed::Dirty(n, obj) => {
+            let end = obj.and_then(|o| {
+                ipc::with_pager(env.reg(), o, |p| p.alive.then_some(p.end_obj)).flatten()
+            });
+            let msg = request_bytes([
+                n.key,
+                n.page.saturating_mul(4096),
+                n.pages.saturating_mul(4096),
+                abi::pager::WRITEBACK,
+                0,
+            ]);
+            let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
+            if !sent {
+                mem.fam(n.vmo).vmos.notice_undelivered(n.vmo.id);
+            }
+        }
+    }
+}
+
+/// One step of [`pager_send_notices`] (OMM4: the memory worker's `NOTICE_WORK` runs it an item at a time with a preemption point between two): [`pager_take_owed`] then
+/// [`pager_tell`]. False when no family is queued.
 pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
 ) -> bool {
-    let (n, obj) = match mem.notices() {
-        Some(f) => {
-            let n = f.vmos.take_notice();
-            let obj = n.and_then(|n| f.vmos.pager_of(n.vmo.id)).and_then(|t| t.2);
-            (n, obj)
+    match pager_take_owed(mem) {
+        Some(owed) => {
+            pager_tell(env, mem, owed);
+            true
         }
-        None => return false,
-    };
-    let Some(n) = n else { return true };
-    mem.end(); // (the notice's section ends before its pager and its channel are taken: OBJ comes first)
-    let end =
-        obj.and_then(|o| ipc::with_pager(env.reg(), o, |p| p.alive.then_some(p.end_obj)).flatten());
-    let msg = request_bytes([
-        n.key,
-        n.page.saturating_mul(4096),
-        n.pages.saturating_mul(4096),
-        abi::pager::WRITEBACK,
-        0,
-    ]);
-    let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
-    if !sent {
-        mem.fam(n.vmo).vmos.notice_undelivered(n.vmo.id);
+        None => false,
     }
-    true
 }
 
 /// What a host test runs at [`Env::race_point`].
@@ -2141,6 +2167,8 @@ pub struct HostEnv {
     pub betweens: usize,
     /// Run at `Env::race_point` (a second flusher's step between two holds), or none.
     pub race: Option<RaceHook>,
+    /// The waits for a walk's end the steps made (`Env::fence_wait`).
+    pub fences: usize,
 }
 
 #[cfg(feature = "host")]
@@ -2159,6 +2187,7 @@ impl HostEnv {
             refuse_once: None,
             betweens: 0,
             race: None,
+            fences: 0,
         }
     }
 
@@ -2184,6 +2213,11 @@ impl Env for HostEnv {
 
     fn list(&self, head: &mut PagerIndex, f: &mut dyn FnMut(&mut WaitIndex<'_>)) {
         klock::waitlist::with_index_host(head, |l| f(l));
+    }
+
+    fn fence_wait(&mut self, need: PagerNeed) {
+        let _ = need;
+        self.fences = self.fences.saturating_add(1);
     }
 
     fn between(&mut self) {

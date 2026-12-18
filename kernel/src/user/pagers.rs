@@ -126,8 +126,8 @@ impl ksys::pager::Env for KernelEnv {
         read_request_done(obj);
     }
 
-    fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) -> bool {
-        super::fence::wait(need)
+    fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) {
+        super::fence::wait_for_the_walk(need)
     }
 
     // (X7: a preemption point, but a switch point on a page fault's path: a fault's own flush may meet a closed peer and end a batch of waiters)

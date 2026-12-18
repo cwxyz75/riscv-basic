@@ -433,8 +433,8 @@ pub mod rights {
                 | Self::SET_NAME.0
                 | TimerRights::MASK.bits(),
         );
-        /// A read request (AVR2, OD416): wait for it (WAIT), take its bytes (READ), look at it (INSPECT). **Neither DUPLICATE nor TRANSFER**: the one handle's close is the cancel.
-        pub const READ_REQUEST: Rights = Rights(Self::WAIT.0 | Self::READ.0 | Self::INSPECT.0);
+        /// A read request (AVR2, OD416): wait for it (WAIT), take its bytes and look at it (READ). **Neither DUPLICATE nor TRANSFER**: the one handle's close is the cancel.
+        pub const READ_REQUEST: Rights = Rights(Self::WAIT.0 | Self::READ.0);
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(

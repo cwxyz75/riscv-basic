@@ -134,7 +134,7 @@ fn make_seeded(
     ipc::read_request_create_in(objs, handles.held_mut(), q, seed)
 }
 
-/// The material of a record (its buffer included: NO_MEMORY). A frame of its own (KT13).
+/// The material of a record: the charge's amounts (the buffer's rounded to the allocator's class); the buffer itself is made by the creation after the charge (QUOTA before NO_MEMORY). A frame of its own (KT13).
 #[inline(never)]
 fn seed_of(
     (id, offset, length): (kcore::aspace::VmoRef, u64, usize),
@@ -145,10 +145,10 @@ fn seed_of(
         offset,
         job,
         kbytes: kcore::aread::record_bytes(),
-        ibytes: length as u64,
+        ibytes: kcore::aread::buffer_bytes(length),
         tid: who.0,
         prio: who.1,
-        buf: kcore::aread::buffer(length).ok_or(Status::NoMemory)?,
+        length,
     })
 }
 
@@ -223,11 +223,9 @@ pub fn step<M: PhysMem, E: Env + ?Sized>(
                 return;
             }
             Got::Need(need) if need.pager == kcore::aspace::FENCE_PAGER => {
-                // (a walk holds the page off: this thread waits for it, as `vmo_read` does, and reads again; a thread that was killed meanwhile ends the read)
-                if !env.fence_wait(need) {
-                    finish(env, addr, Err(Status::Interrupted));
-                    return;
-                }
+                // (a walk holds the page off: this thread waits for it, as `vmo_read` does, and reads again. A kill of this thread does not end the wait and so not the read:
+                // the request is another process's, and nothing but its own outcomes end it)
+                env.fence_wait(need);
             }
             Got::Need(need) => match register(env, mem, rq, need, finder) {
                 Registered::Waiting => return,
@@ -246,60 +244,71 @@ pub fn step<M: PhysMem, E: Env + ?Sized>(
     }
 }
 
-/// Read from the cursor into the buffer as far as the pages are there: the staging is the step's own, the sections are the family's. A frame of its own (KT13).
+/// The bytes a step copies at a time: a fixed chunk on the stack, never within two pages (so each chunk is one page's look), and the step allocates nothing (an ender's step may not
+/// fail for want of memory, and a staging vector would be kernel memory no job pays for).
+const CHUNK: usize = 512;
+
+/// Read from the cursor into the buffer as far as the pages are there, a chunk at a time (each chunk's sections are the family's; the bytes go to the request's buffer and the cursor
+/// moves after each). A frame of its own (KT13).
 #[inline(never)]
 fn read_some<M: PhysMem>(mem: &mut dyn MemAccess<M>, rq: &ReadReq) -> Got {
-    let cursor = rq.cursor();
-    let left = rq.length.saturating_sub(cursor);
-    if left == 0 {
-        return Got::Done;
+    let mut stage = [0u8; CHUNK];
+    loop {
+        let cursor = rq.cursor();
+        let left = rq.length.saturating_sub(cursor);
+        if left == 0 {
+            return Got::Done;
+        }
+        let from = rq.offset.saturating_add(cursor as u64);
+        let to_page = 4096usize.saturating_sub((from % 4096) as usize);
+        let n = left.min(CHUNK).min(to_page);
+        let Some(chunk) = stage.get_mut(..n) else {
+            return Got::Failed(Status::BadState);
+        };
+        if let Some(got) = read_chunk(mem, rq, (from, cursor), chunk) {
+            return got;
+        }
     }
-    let mut stage: Vec<u8> = Vec::new();
-    if stage.try_reserve_exact(left).is_err() {
-        return Got::Failed(Status::NoMemory);
-    }
-    stage.resize(left, 0);
-    read_into(mem, rq, (cursor, left), &mut stage)
 }
 
-/// The sections of [`read_some`]: `stage` filled from the cursor as far as the pages are there. A frame of its own (KT13).
+/// The sections of one chunk of [`read_some`]: `chunk` filled from byte `from` of the VMO and put into the buffer at `cursor`. `None`: the chunk is in the buffer and the cursor is
+/// past it; else what ended the read (the bytes before a page that is not there are kept). A frame of its own (KT13).
 #[inline(never)]
-fn read_into<M: PhysMem>(
+fn read_chunk<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     rq: &ReadReq,
-    (cursor, left): (usize, usize),
-    stage: &mut [u8],
-) -> Got {
+    (from, cursor): (u64, usize),
+    chunk: &mut [u8],
+) -> Option<Got> {
     let mut at = ReadAt::NEW;
     let id = rq.vmo;
-    let from = rq.offset.saturating_add(cursor as u64);
     loop {
         let f = mem.fam(id);
-        match f.vmos.read_step(f.mm, id.id, from, stage, &mut at) {
+        match f.vmos.read_step(f.mm, id.id, from, chunk, &mut at) {
             Ok(true) => {
                 mem.end();
-                rq.put(cursor, stage);
-                rq.set_cursor(rq.length);
-                return Got::Done;
+                rq.put(cursor, chunk);
+                rq.set_cursor(cursor.saturating_add(chunk.len()));
+                return None;
             }
             // (the slice's budget ended: the section ends and the next opens by the VmoRef, VID4)
             Ok(false) => mem.end(),
             Err(VmoError::NeedPager | VmoError::Busy) => {
                 let need = f.vmos.take_need();
                 mem.end();
-                let done = at.done().min(left);
-                if let Some(bytes) = stage.get(..done) {
+                let done = at.done().min(chunk.len());
+                if let Some(bytes) = chunk.get(..done) {
                     rq.put(cursor, bytes);
                 }
                 rq.set_cursor(cursor.saturating_add(done));
-                return match need {
+                return Some(match need {
                     Some(n) => Got::Need(n),
                     None => Got::Failed(Status::BadState),
-                };
+                });
             }
             Err(e) => {
                 mem.end();
-                return Got::Failed(crate::vmo::read_status(e));
+                return Some(Got::Failed(crate::vmo::read_status(e)));
             }
         }
     }
@@ -448,18 +457,21 @@ pub struct ResultOut {
     pub bytes: Vec<u8>,
 }
 
-/// `vmo_read_result`'s first look, under the request's `OBJ` (the object, and so the record, outlives it): the outcome (0 for OK, else the status code) and the length the read
-/// returns (0 for a failed read). BAD_HANDLE, WRONG_TYPE, SHOULD_WAIT (not complete), BUFFER_TOO_SMALL (the read succeeded and `capacity` is below its length).
-/// Allocates nothing and changes nothing.
+/// The bytes `vmo_read_result` copies out under one hold of the request's `OBJ`: a bounded piece (KW1), the hold retaken for each.
+pub const RESULT_CHUNK: usize = 4096;
+
+/// `vmo_read_result`'s first look, under the request's `OBJ` (the object, and so the record, outlives it): **the handle is resolved here, once**: its object, the outcome (0 for OK,
+/// else the status code) and the length the read returns (0 for a failed read). BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), SHOULD_WAIT (not complete), BUFFER_TOO_SMALL (the read
+/// succeeded and `capacity` is below its length). Allocates nothing and changes nothing.
 #[inline(never)]
-pub fn result_len(
+pub fn result_look(
     reg: &kcore::object::Registry<ipc::KObj>,
     handles: &dyn kcore::hview::Lookup,
     h: Handle,
     capacity: u64,
-) -> Result<(u64, usize), Status> {
+) -> Result<(ObjId, u64, usize), Status> {
     let obj = ipc::read_request_of(reg, handles, h)?;
-    ipc::with_read_request(reg, obj, |addr| {
+    let (outcome, len) = ipc::with_read_request(reg, obj, |addr| {
         let rq = req_at(addr);
         match rq.outcome() {
             None => Err(Status::ShouldWait),
@@ -468,37 +480,49 @@ pub fn result_len(
             Some(Err(s)) => Ok((i64::from(s.code()) as u64, 0)),
         }
     })
+    .ok_or(Status::BadHandle)??;
+    Ok((obj, outcome, len))
+}
+
+/// One piece of the result's copy: up to `out.len()` bytes from `at`, into `out`, under the request's `OBJ` (taken by `obj`, the look's: the handle is not resolved again). The request
+/// must still be what the look saw: complete, successful, of length `len` (a request is complete for good, so only its closing can change the answer). BAD_HANDLE when the object is
+/// gone (the handle was closed between the look and now: the caller's own doing). Bounded by `out`; the caller retakes the hold for each piece.
+#[inline(never)]
+pub fn result_piece(
+    reg: &kcore::object::Registry<ipc::KObj>,
+    obj: ObjId,
+    (at, len): (usize, usize),
+    out: &mut [u8],
+) -> Result<usize, Status> {
+    ipc::with_read_request(reg, obj, |addr| {
+        let rq = req_at(addr);
+        if rq.length != len || !matches!(rq.outcome(), Some(Ok(()))) {
+            return Err(Status::BadState);
+        }
+        Ok(rq.take_bytes(at, out))
+    })
     .ok_or(Status::BadHandle)?
 }
 
-/// `vmo_read_result`'s second look, after the caller has made its room (outside any lock: NO_MEMORY is the caller's): the bytes into `out`, under the request's `OBJ`; how many.
-/// BAD_HANDLE when the handle was closed between the two looks (a close racing the call that uses the handle: the caller's own doing).
-#[inline(never)]
-pub fn result_bytes(
-    reg: &kcore::object::Registry<ipc::KObj>,
-    handles: &dyn kcore::hview::Lookup,
-    h: Handle,
-    out: &mut [u8],
-) -> Result<usize, Status> {
-    let obj = ipc::read_request_of(reg, handles, h)?;
-    ipc::with_read_request(reg, obj, |addr| req_at(addr).take_bytes(0, out))
-        .ok_or(Status::BadHandle)
-}
-
-/// `vmo_read_result`'s whole look for the host tests: the two looks with the room made between them.
+/// `vmo_read_result`'s whole look for the host tests: the first look, the room made, then the pieces.
 pub fn result_in(
     reg: &kcore::object::Registry<ipc::KObj>,
     handles: &dyn kcore::hview::Lookup,
     h: Handle,
     capacity: u64,
 ) -> Result<ResultOut, Status> {
-    let (outcome, len) = result_len(reg, handles, h, capacity)?;
+    let (obj, outcome, len) = result_look(reg, handles, h, capacity)?;
     let mut bytes = result_room(len)?;
-    let n = if len == 0 {
-        0
-    } else {
-        result_bytes(reg, handles, h, &mut bytes)?
-    };
+    let mut n = 0usize;
+    while n < len {
+        let end = n.saturating_add(RESULT_CHUNK).min(len);
+        let piece = bytes.get_mut(n..end).ok_or(Status::BadState)?;
+        let got = result_piece(reg, obj, (n, len), piece)?;
+        n = n.saturating_add(got);
+        if got == 0 {
+            break;
+        }
+    }
     bytes.truncate(n);
     Ok(ResultOut {
         outcome,
