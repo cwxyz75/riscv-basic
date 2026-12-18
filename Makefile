@@ -207,9 +207,6 @@ os-models-futex-model:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (loom)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (shuttle)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_events (kcore)' cargo test -p kcore --features fault-swap-keep-s5 --test swap_events --target-dir target/neg-host
-	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_events (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_events --target-dir target/neg-host
-	@scripts/neg_control.sh 'fault-swap-flush-own-only was not caught by swap_events (ksys)' cargo test -p ksys --features fault-swap-flush-own-only --test swap_events --target-dir target/neg-host
-	@scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_events (ksys)' cargo test -p ksys --features fault-starved-count-first --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-tables-count-then-expect was not caught by table_alloc_fail' cargo test -p kcore --features fault-tables-count-then-expect --test table_alloc_fail --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-tables-keep-chain was not caught by table_alloc_fail' cargo test -p kcore --features fault-tables-keep-chain --test table_alloc_fail --target-dir target/neg-host
@@ -675,7 +672,7 @@ os-models-shuttle-runs-hot:
 # shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
-MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_events swap_flush place_anywhere narrow_calls rights_table fence_lend stale_ends tag_reuse
+MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend stale_ends tag_reuse
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order

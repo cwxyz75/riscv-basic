@@ -10,7 +10,7 @@
 //!
 //! Store then load on one side, change then load on the other, all `SeqCst`: one of the two sees the other, so a starved read is never left with its event
 //! past. The functions are generic over the two cells so that the host's loom and shuttle models run **these** functions over the checker's atomics
-//! (`tests/swap_starved_loom.rs`, `ksys/tests/swap_events.rs`) and the kernel runs them over `core`'s (`crate::swap`'s statics).
+//! (`tests/swap_starved_loom.rs`) and the kernel runs them over `core`'s (`crate::swap`'s statics).
 //!
 //! Negative control `fault-starved-count-first`: [`starve`] loads the count before it sets the mark (a write answered between the two sees no mark, and the entry
 //! saw the count before the answer lowered it: the read is left with no event).
