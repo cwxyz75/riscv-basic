@@ -12,6 +12,11 @@ iommucore = { path = "../iommucore" }
 [features]
 # AVR6: the boot tests' knobs in the swap code (`kcore::swap::knobs`: `debug_stat2` 404 and 405). Only the test kernels turn it on; the production kernel has none of that code.
 test-knobs = []
+# AVR6b's negative controls (`tests/table_alloc_fail.rs` must fail with each): the tables' frames are not taken first (a refusal in the walk panics), and the frames taken before a refusal are not given back.
+fault-tables-count-then-expect = []
+fault-tables-keep-chain = []
+# AVR6b: a pager index's best priority is the greatest seen since it was last empty, not the best of the waiters linked now (`ksys/tests/swap_flush.rs` must fail).
+fault-prio-max-ever = []
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []

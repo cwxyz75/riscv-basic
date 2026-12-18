@@ -54,6 +54,8 @@ lint-target:
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
+	# AVR6b: the production configuration (no `test-knobs`: the knobs' code is out, the `cfg`s that gate it are checked as they are built)
+	cd kernel && cargo clippy --no-default-features --features release --target-dir ../target/clippy-prod -- -D warnings
 
 # The kernel crate's own clippy run (the panic-finding lints of KT3 are denied in its syscall, trap, memory and scheduler modules); `lint` runs it too.
 lint-kernel:
@@ -209,6 +211,8 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-swap-flush-own-only was not caught by swap_events (ksys)' cargo test -p ksys --features fault-swap-flush-own-only --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_events (ksys)' cargo test -p ksys --features fault-starved-count-first --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-tables-count-then-expect was not caught by table_alloc_fail' cargo test -p kcore --features fault-tables-count-then-expect --test table_alloc_fail --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-tables-keep-chain was not caught by table_alloc_fail' cargo test -p kcore --features fault-tables-keep-chain --test table_alloc_fail --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-flush-own-only was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-flush-own-only --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-area-refused-two-holds was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-area-refused-two-holds --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-flush-steps-return was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-flush-steps-return --test swap_flush --target-dir target/neg-host
@@ -216,6 +220,7 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-s5-no-recheck was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-s5-no-recheck --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-wait-prio-zero was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-wait-prio-zero --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-starved-no-best was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-starved-no-best --test swap_flush --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-prio-max-ever was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-prio-max-ever --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-settle-skip was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-settle-skip --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-decommit-no-flush was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-decommit-no-flush --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-died-end-first was not caught by pager_calls' cargo test -p ksys --features fault-pager-died-end-first --test pager_calls --target-dir target/neg-host a_death_clears_alive_before_it_ends_the_waiters

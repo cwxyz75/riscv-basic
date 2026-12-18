@@ -1021,7 +1021,7 @@ SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests, and some of `BIG_SEC
 SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot",
               "passes_take_no_global_lock", "a_swapped_out_strings_vmo_is_taken",
               # (AVR6: the swap reads' waits, each with swap areas of its own)
-              "a_swap_read_waits_for_its_window_page", "a_swap_read_waits_for_a_frame_a_write_frees", "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory", "a_starved_entry_marks_before_it_counts", "a_room_wait_ends_by_a_write_answer_or_no_memory", "a_decommit_ends_the_wait_for_a_swapped_page"]
+              "a_swap_read_waits_for_its_window_page", "a_swap_read_waits_for_a_frame_a_write_frees", "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory", "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory", "a_starved_entry_marks_before_it_counts", "a_room_wait_ends_by_a_write_answer_or_no_memory", "a_decommit_ends_the_wait_for_a_swapped_page"]
 # The five heavy lifecycle tests (80 to 95 s of guest time on a slow runner; TESTING.md, Budgets): they run in the swap half of the four-hart boot, not the noswap half,
 # and in smoke shard `b`, not `a`, so that neither of the jobs that ran them meets its 10 minutes. The same list is in `init/src/bin/suite.rs`.
 LIFECYCLE_HEAVY = [

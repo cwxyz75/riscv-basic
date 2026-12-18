@@ -1178,7 +1178,10 @@ fn end_starved<M: PhysMem, E: Env + ?Sized>(
                     stale = !p.alive
                         || begun
                         || kcore::swap::writes_all() != 0
-                        || mem.fam(vmo).vmos.swap_still_needed(need).is_none();
+                        || mem.fam(vmo).vmos.swap_still_needed(need).is_none()
+                        // (a frame freed by something that is not a write's answer: the read is tried again, not ended; the allocator is the oracle, not its free count, which
+                        // counts frames a reserve keeps from this class)
+                        || frame_free_now(mem, vmo);
                     mem.end();
                     if stale {
                         return;
@@ -1203,8 +1206,26 @@ fn end_starved<M: PhysMem, E: Env + ?Sized>(
         if n < BATCH {
             return true;
         }
-        // (a point between two batches where another flusher could run: the host's tests put one there)
+        // (a point between two batches where another flusher could run: the host's tests put one there; and a preemption point, no lock held: a page with many waiters is many batches)
         env.race_point();
+        env.between();
+    }
+}
+
+/// Is a frame to be had now? One is taken and given back (the allocation the read itself makes, in the family of `vmo`). A frame of its own (KT13).
+#[inline(never)]
+fn frame_free_now<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: kcore::aspace::VmoRef) -> bool {
+    // (the same refusal the read made: a test's knob withholds the frame from the read whatever the machine has)
+    if kcore::swap::frames_withheld() {
+        return false;
+    }
+    let s = mem.fam(vmo);
+    match s.mm.db.alloc() {
+        Some(f) => {
+            let _ = s.mm.db.dec(f);
+            true
+        }
+        None => false,
     }
 }
 

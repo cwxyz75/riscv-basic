@@ -873,6 +873,10 @@ impl<F: PageTableFormat> PageTable<F> {
         if want > 0 && (mm.db.free_count() as u64) < want {
             return Err(MapError::NoMemory);
         }
+        // (negative control `fault-tables-count-then-expect`: no frames taken first, as before AVR6: each is taken as the walk needs it, and a refusal there is a panic)
+        if cfg!(feature = "fault-tables-count-then-expect") {
+            return Ok((want, CHAIN_END));
+        }
         Ok((want, Self::take_chain(mm, want)?))
     }
 
@@ -885,7 +889,8 @@ impl<F: PageTableFormat> PageTable<F> {
         let mut taken = 0u64;
         while taken < want {
             let Some(f) = mm.db.alloc() else {
-                while chain != CHAIN_END {
+                // (negative control `fault-tables-keep-chain`: the frames taken so far are not given back)
+                while chain != CHAIN_END && !cfg!(feature = "fault-tables-keep-chain") {
                     let next = mm.mem.read_u64(chain << 12);
                     let _ = mm.db.dec(chain);
                     chain = next;

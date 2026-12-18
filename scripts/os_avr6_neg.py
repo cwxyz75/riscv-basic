@@ -21,6 +21,7 @@ PREREQ = "fetch_the_program_image"
 CONTROLS = [
     ("flush-own-only", "fault-swap-flush-own-only", "a_swap_read_waits_for_a_frame_a_write_frees"),
     ("keep-s5", "fault-swap-keep-s5", "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory"),
+    ("keep-s5-b", "fault-swap-keep-s5", "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory"),
     ("count-first", "fault-starved-count-first", "a_starved_entry_marks_before_it_counts"),
 ]
 

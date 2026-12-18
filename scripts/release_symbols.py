@@ -10,7 +10,7 @@ import struct, sys
 
 # ("fault_" is not on it: the negative controls are `cfg!` branches of the features, not functions named so, and the word is inside `page_fault_quiet` and
 # `default_ignorable_code_point`)
-DENY = ["selftest", "user_tests", "smp_tests", "sched_tests", "expect_refused", "chaos", "ktest_", "run_all_tests"]
+DENY = ["selftest", "user_tests", "smp_tests", "sched_tests", "expect_refused", "chaos", "ktest_", "run_all_tests", "knobs"]
 
 
 def symbols(data):
@@ -45,6 +45,8 @@ def main(argv):
         assert violations(["kernel::main", "kernel::heap::alloc"]) == []
         assert violations(["kernel::user::trap::expect_refused", "kernel::selftest::TESTS"]) == [
             "kernel::selftest::TESTS", "kernel::user::trap::expect_refused"]
+        # (AVR6b: the swap tests' knobs, `kcore::swap::knobs`, the feature `test-knobs`)
+        assert violations(["kcore::swap::knobs::set_knob", "kernel::main"]) == ["kcore::swap::knobs::set_knob"]
         print("release_symbols self-test passed")
         return 0
     if len(argv) != 1:

@@ -10754,6 +10754,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let r = self.table.build_tables_by(mm, start, pages, &leaf);
         if let Ok(built) = r {
             self.tables.add(built);
+            // (charged for `n`, built `built`: the difference is credited back, so that the job pays for the tables there are; the two are equal, the count and the build being one
+            // hold of the space's lock)
+            if built < n {
+                jobs.ledger().credit_frames(job, n.saturating_sub(built));
+            }
         }
         mm.db.frames_release(held);
         match r {
