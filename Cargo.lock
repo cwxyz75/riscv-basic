@@ -443,6 +443,7 @@ dependencies = [
  "kfuzz-gen",
  "klock",
  "ksys",
+ "shuttle",
 ]
 
 [[package]]

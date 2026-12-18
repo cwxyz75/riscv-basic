@@ -430,7 +430,12 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
     if ans.needs_full_after() {
         finish_full(ans);
     }
+    // (AVR1: a read made room in a pager's request channel that carried the flush mark: its refused requests are written now, with no lock held)
+    let flush = ans.take_flush();
     ans.clear();
+    if flush != 0 {
+        super::pagers::flush_marked(flush);
+    }
 }
 
 /// `finish_full` for a call that has no context (its process is being killed while the heap has no room for a section: `CallCx::new_patient` gave up): the

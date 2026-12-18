@@ -66,7 +66,7 @@ fn finish(waiters: &Waiters) {
 
 /// The device worker: `iommu::device_unit`.
 pub static DEVICE: Worker = Worker::new("device_worker", KIND_DEVICE);
-/// The memory worker: the pagers' deaths (OMM1, `PAGER_DEATHS`), the drain of the dying VMOs and the pagers' dirty notices (OMM4, `DRAIN_WORK` and `NOTICE_WORK`).
+/// The memory worker: the drain of the dying VMOs and the pagers' dirty notices (OMM4, `DRAIN_WORK` and `NOTICE_WORK`).
 /// Helpable: a call refused for room while a drain is pending runs the drain's units itself (`vmofam::help_drain`).
 pub static MEMORY: Worker = Worker::new("memory_worker", KIND_MEMORY);
 /// The teardown worker (OLF3): the teardowns that are no thread's own last act (a process killed before it started, a start that lost to a kill),
@@ -83,28 +83,9 @@ pub fn any_pending() -> bool {
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
 
-/// Is the running thread the memory worker?
-pub fn on_memory_worker() -> bool {
-    crate::thread::current() == MEMORY.tid.load(Ordering::Acquire)
-}
-
 /// The memory worker's census entries, for the suite (`debug_stat` 378: items run by the memory worker).
 pub fn memory_ran() -> u64 {
     MEMORY.ran.load(Ordering::Relaxed)
-}
-
-/// The memory worker's walk for the pagers whose request channel lost its reader (OMM1: `user::pagers::pager_deaths_unit`, queued by the payer of the dying list
-/// that destroyed the reader; a death during the run queues it again).
-static PAGER_DEATHS: Item = Item::new(run_pager_deaths);
-
-fn run_pager_deaths(_: *const Item) -> Unit {
-    let _ = crate::user::pagers::pager_deaths_unit();
-    Unit::Done
-}
-
-/// A watched pager's reader was destroyed (`StepOut::dead_peers`): queue the memory worker's walk. Legal in any context: no lock, no allocation.
-pub fn queue_pager_deaths() {
-    MEMORY.queue(&PAGER_DEATHS);
 }
 
 /// The drain of the dying VMOs (OMM4): queued by a section's end that put a family on the drain list or counted a dead family's place for the scrub

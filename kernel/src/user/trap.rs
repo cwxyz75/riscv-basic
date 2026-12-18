@@ -995,6 +995,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         376..=378 => Some(drain_stat(a[1])),
         // (VID4, OD418 (3)) 395: the walks up a chain that finished in one hold of the family's lock after two restarts (a run that leans on them shows up here)
         395 => Some(kcore::aspace::CHAIN_ONE_HOLDS.load(Ordering::Relaxed)),
+        // (AVR1) 397: the reaps of dead pagers' waiters their closes' payers made since boot (a pager's death is the close's own act: no worker runs it)
+        397 => Some(super::pagers::reaps()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
@@ -2203,7 +2205,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     }
     super::wake::pay_dying();
     debug_assert!(
-        crate::thread::dying_get().is_empty(),
+        crate::thread::dying_get().is_quiet(),
         "a call returned to user mode with its dying list unpaid (ORG1)"
     );
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
