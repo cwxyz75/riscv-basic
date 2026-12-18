@@ -167,6 +167,9 @@ pub enum Role {
     MemdAttach = 58,
     /// The job the program runs in, INSPECT only: for reading its limits (the stack's memory budget is derived from the room its job has).
     OwnJob = 59,
+    /// A second client's channel to the launcher (AVR4): the launcher serves every connection it is given, each with one start at a time. The session gives it
+    /// one (the shell's, `ServiceLaunch`); the suite gives it two, to show that a start waiting on a client's pager stalls that client's connection and no other.
+    ServiceLaunchSecond = 60,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -248,6 +251,7 @@ impl Role {
             Role::MemdControl => 57,
             Role::MemdAttach => 58,
             Role::OwnJob => 59,
+            Role::ServiceLaunchSecond => 60,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -311,6 +315,7 @@ impl Role {
             57 => Role::MemdControl,
             58 => Role::MemdAttach,
             59 => Role::OwnJob,
+            60 => Role::ServiceLaunchSecond,
             _ => return None,
         })
     }

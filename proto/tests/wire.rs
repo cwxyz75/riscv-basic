@@ -859,6 +859,37 @@ fn launch_golden_and_errors() {
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
     assert_eq!(launch::MAX_HANDLES, 253);
+    // AVR4: the reply, golden (txid 9, status -108, version 2), and what is refused
+    assert_eq!(
+        launch::encode_reply(9, -108),
+        hex("09 00 00 00 94 ff ff ff 02 00 00 00")
+    );
+    assert_eq!(
+        launch::encode_reply(0x0102_0304, 0),
+        hex("04 03 02 01 00 00 00 00 02 00 00 00")
+    );
+    assert_eq!(
+        launch::decode_reply(&hex("04 03 02 01 00 00 00 00 02 00 00 00")),
+        Some((0x0102_0304, 0))
+    );
+    // the old reply (`txid, status`, eight bytes) is refused, as is any other version or length
+    assert_eq!(launch::decode_reply(&hex("09 00 00 00 94 ff ff ff")), None);
+    assert_eq!(
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 01 00 00 00")),
+        None
+    );
+    assert_eq!(
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 03 00 00 00")),
+        None
+    );
+    assert_eq!(
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 02 00 00 00 00")),
+        None
+    );
+    // success carries the process and the program's job; a refusal none
+    assert_eq!(launch::reply_handles(0), 2);
+    assert_eq!(launch::reply_handles(-108), 0);
+    assert_eq!(launch::reply_handles(3), 0);
 }
 
 #[test]
@@ -1916,6 +1947,9 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::from_u32(57), Some(Role::MemdControl));
     assert_eq!(Role::from_u32(58), Some(Role::MemdAttach));
     assert_eq!(Role::from_u32(59), Some(Role::OwnJob));
+    assert_eq!(Role::from_u32(60), Some(Role::ServiceLaunchSecond));
+    assert_eq!(Role::ServiceLaunchSecond.to_u32(), 60);
+    assert_eq!(Role::from_u32(61), None);
     assert_eq!(
         Role::from_u32(13),
         None,

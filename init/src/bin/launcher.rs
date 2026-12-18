@@ -1,7 +1,18 @@
 //! The launcher service (S4b, S4-SPEC section 6): builds and starts processes for its client. It
 //! holds no filesystem authority of its own (the caller supplies the program as a VMO extent, and it only re-roots the directory
 //! connections it is forwarded, each in an account of its own on its server). One client
-//! channel (role `SERVICE_LAUNCH`); one request at a time.
+//! channel (role `SERVICE_LAUNCH`, and a second, `ServiceLaunchSecond`, when it is given one); one request at a time a connection.
+//!
+//! **A start is a state machine on the service loop** (AVR4, OD416, S4-SPEC amendment of 2026-12-16 items 1 and 2): `Start`, kept in a map by id, goes
+//! decoding, accounting (the namespace's directory connections), the program's job, **copying the strings** (`rt::aread::Reader` into a VMO of the program's job, when
+//! the startup's strings are over the inline limit and came in a VMO), **loading the image** (`rt::spawn::Load`), the answer. Everything that is not a read of the
+//! client's memory runs on the loop as it always did; the reads are read requests bound on the loop's port under `TASK | id`, one outstanding at a time, so a
+//! pager the client controls (or a page of its own that went to swap) stalls its own start and nothing else: the loop serves its other connections, and the
+//! launcher has **no thread but its loop's**. Every request is **charged to the program's new job** (made before the first read): what a stalled start holds, one
+//! buffer and one record, and the job, the process and the copied strings it had made, is the asker's and its ancestors' (OD409). The connection is parked while
+//! its start waits and the client's PEER_CLOSED is bound under `GONE | id`. **Cancel is dropping the `Start`**: its `Drop` closes the pending request, the process, the
+//! job and the copied VMO, in that order; there is no flag, no interrupt and no thread to wait for. The answer carries the process and the program's job
+//! (MANAGE and TRANSFER only), for the asker to name as the payer of what it reads on the program's behalf.
 #![no_std]
 #![no_main]
 
@@ -9,15 +20,16 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::task::Poll;
 use proto::file::status;
-use proto::launch::{self, LaunchError};
+use proto::launch;
 use proto::startup::{Head, Role, Startup};
 use rt::abi;
 use rt::abi::signals;
+use rt::aread::{Reader, Sink};
 use rt::fs::Fs;
-use rt::offload::{Task, DONE};
 use rt::service::{self, Core, Service};
-use rt::spawn::{self, SpawnError};
+use rt::spawn::{self, Load, LoadStep, SpawnError};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
@@ -77,8 +89,8 @@ const HOLD_TIMEOUT: u64 = 30_000;
 
 struct Launcher {
     core: Core<()>,
-    /// The requests being built, by the number their keys carry (T377).
-    pending: BTreeMap<u64, Pending>,
+    /// The starts being served, by the number their keys carry.
+    pending: BTreeMap<u64, Start>,
     next: u64,
     /// The job each program's job is made under.
     jobs: u64,
@@ -102,274 +114,418 @@ impl Service for Launcher {
 
     fn closed(&mut self, _conn: ()) {}
 
-    /// A request's thread ended (`TASK | n`), or its client's channel closed while it ran (`GONE | n`).
+    /// A start's read request completed (`TASK | n`), or its client's channel closed while it waited (`GONE | n`).
     fn other_event(&mut self, key: u64, _observed: u32) {
         if key & GONE == GONE {
-            self.settle(key & !GONE, true);
+            self.cancel(key & !GONE);
         } else if key & TASK != 0 {
-            self.settle(key & !TASK, false);
-        }
-    }
-
-    /// A connection that ended with its request still being built: the thread is cancelled (the client's closing is also seen by its watch; this is for
-    /// a connection the loop ended for another reason).
-    fn tick(&mut self) {
-        let gone: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| !self.core.has_conn(p.conn))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in gone {
-            self.settle(id, true);
+            self.step(key & !TASK);
         }
     }
 }
 
-/// What a spawn's thread hands the loop: the answer, and the process handle it carries (closed here if the answer is never sent).
-struct Done {
-    txid: u32,
-    status: i32,
-    proc: Option<u64>,
-}
-
-impl Drop for Done {
-    fn drop(&mut self) {
-        if let Some(h) = self.proc.take() {
-            sys::handle_close(h);
-        }
-    }
-}
-
-/// A request being served: its connection, and the thread that builds the program.
-struct Pending {
-    conn: u64,
-    task: Task<Done>,
-}
-
-/// The loop's keys for what a request waits on (the top bit set, as every key that is not a connection's): `TASK | n` is the thread's end,
+/// The loop's keys for what a start waits on (the top bit set, as every key that is not a connection's): `TASK | n` is the read request's completion,
 /// `GONE | n` the client's channel closing meanwhile.
 const TASK: u64 = 1 << 63;
 const GONE: u64 = (1 << 63) | (1 << 62);
 
-impl Launcher {
-    fn reply(&mut self, key: u64, txid: u32, status: i32, handle: Option<u64>) {
-        let _ = self
-            .core
-            .send_copy(key, &launch::reply_bytes(txid, status), handle);
+/// The statuses a start's steps answer with.
+fn status_of(e: SpawnError) -> i32 {
+    match e {
+        SpawnError::BadElf => status::BAD_ELF,
+        SpawnError::AbiMismatch => status::ABI_MISMATCH,
+        SpawnError::TooBig => abi::status::Status::TooBig.code(),
+        SpawnError::Sys(s) => s,
+        // (a limit on processes: the program's `EAGAIN`; the kernel's QUOTA of memory passes as it is and is `ENOMEM`, OD188)
+        SpawnError::ProcessLimit => status::QUOTA,
+    }
+}
+
+/// Where a start is. (The load is big and the variants are never moved once a start is in the map: a box would be an allocation the heap may refuse.)
+#[allow(clippy::large_enum_variant)]
+enum Stage {
+    /// Nothing is being read (the start is not begun, or is over).
+    Idle,
+    /// The startup's strings are being copied from the client's VMO to a VMO of the program's job.
+    Strings(Reader),
+    /// The image is being read and the process built.
+    Image(Load),
+}
+
+/// The strings of a request that did not fit inline: the handle the client sent (index into `Start::fwd`), and the copy being made (a VMO of the program's job,
+/// with every right until the copy is done; 0 once it is given away).
+struct Strings {
+    at: usize,
+    copy: u64,
+}
+
+/// The status a failed read of the client's VMO answers: the kernel's own for a refusal of memory (`QUOTA` of the program's job, `NO_MEMORY`), BAD_REQUEST for
+/// anything the client's VMO did (not a VMO, no READ right, shorter than the strings, its pager failed).
+fn read_status(c: i32) -> i32 {
+    if c == abi::status::Status::Quota.code() || c == abi::status::Status::NoMemory.code() {
+        c
+    } else {
+        status::BAD_REQUEST
+    }
+}
+
+/// What a step of a start says.
+enum Next {
+    /// A read is outstanding: bind it (`rebind`: a new request's handle), or arm the binding again.
+    Waiting { rebind: bool },
+    /// The start is over: the process, or the status to answer.
+    Answer(Result<u64, i32>),
+}
+
+/// One request being served (AVR4). Everything it holds is closed by its `Drop`, in the order that matters: the pending read request first (the cancel), then
+/// the process the image's load made, then the program's job, then the copied strings.
+struct Start {
+    conn: u64,
+    txid: u32,
+    stage: Stage,
+    /// The program's job, with MANAGE (ours): 0 until it is made.
+    job: u64,
+    /// The image's VMO (element 0 of the request's handles; ours), and the extent in it.
+    image_vmo: u64,
+    image: spawn::ImageRef,
+    /// The startup message, for the load (it is delivered to the program).
+    startup: Vec<u8>,
+    /// The handles the program is given, the request's after the image's; consumed by the load.
+    fwd: Vec<u64>,
+    strings: Option<Strings>,
+}
+
+impl Drop for Start {
+    fn drop(&mut self) {
+        // (the request, then the process the load made: the `Load`'s own drop does both, in that order)
+        drop(core::mem::replace(&mut self.stage, Stage::Idle));
+        if self.job != 0 {
+            sys::handle_close(self.job);
+        }
+        if let Some(s) = self.strings.take() {
+            if s.copy != 0 {
+                sys::handle_close(s.copy);
+            }
+        }
+        close_all(&self.fwd);
+        if self.image_vmo != 0 {
+            sys::handle_close(self.image_vmo);
+        }
+    }
+}
+
+impl Start {
+    /// Decode the request, account the namespace, make the program's job and make the first read request; or the status to answer, with every handle of the
+    /// request closed. A malformed request is BAD_REQUEST (the runtime already ended a connection whose message did not even fit the buffers). Nothing here waits for
+    /// the client's memory.
+    fn begin(
+        jobs: u64,
+        conn: u64,
+        txid: u32,
+        msg: &[u8],
+        hs: &[u64],
+    ) -> Result<(Start, Next), i32> {
+        let no_memory = abi::status::Status::NoMemory.code();
+        // (the copies the start owns are asked of the heap before anything is made: a refusal is NO_MEMORY and the connection lives)
+        let mut fwd: Vec<u64> = Vec::new();
+        if fwd.try_reserve_exact(hs.len().saturating_sub(1)).is_err() {
+            close_all(hs);
+            return Err(no_memory);
+        }
+        fwd.extend_from_slice(hs.get(1..).unwrap_or(&[]));
+        let mut st = Start {
+            conn,
+            txid,
+            stage: Stage::Idle,
+            job: 0,
+            image_vmo: hs.first().copied().unwrap_or(0),
+            image: spawn::ImageRef {
+                vmo: 0,
+                offset: 0,
+                len: 0,
+            },
+            startup: Vec::new(),
+            fwd,
+            strings: None,
+        };
+        // (from here every handle is the start's: a refusal drops it)
+        let req = launch::decode_spawn(msg).map_err(|_| status::BAD_REQUEST)?;
+        // Element 0 is the image VMO; the rest are forwarded and must all be named by the
+        // startup message (an unnamed handle would be authority handed over by mistake).
+        let startup = (!hs.is_empty())
+            .then(|| Startup::decode_head(req.startup, hs.len() - 1))
+            .and_then(Result::ok)
+            // (an inline message's strings are checked here too; a split one's are in a VMO the program checks the copy of)
+            .filter(|h| {
+                h.strings_handle.is_some() || h.with_strings(&req.startup[h.head_len..]).is_ok()
+            })
+            .ok_or(status::BAD_REQUEST)?;
+        // (KLIM4: the image is streamed from its VMO as the program is made, never copied whole into this heap: a request that names bytes past the VMO's
+        // end is BAD_REQUEST, and what the program's job cannot hold is refused where its memory is made. The handle stays open until the start is over)
+        if spawn::VmoSource::new(st.image_vmo, req.image_offset, req.image_len).is_none() {
+            return Err(status::BAD_REQUEST);
+        }
+        st.image = spawn::ImageRef {
+            vmo: st.image_vmo,
+            offset: req.image_offset,
+            len: req.image_len,
+        };
+        st.startup = service::try_copy(req.startup).ok_or(no_memory)?;
+        // Every directory connection the program is given becomes the root of an account of its own on its file server (OD186,
+        // R-SPEC section 3): what the program opens or clones is charged to that account and stops at its limit.
+        account_namespace(&startup, &mut st.fwd)?;
+        // Every program gets a job of its own under the launcher's (S4.5): it can make no more processes than its allowance (OD247) and no jobs, and
+        // everything else is bounded by the job above and the machine (OD406: no per-program count or quota of the launcher's own).
+        let (words, deny) = launch::program_limits(req.processes);
+        let j = sys::job_create_with(jobs, &sys::JobLimits::new(words).with_deny(deny));
+        if j.status != 0 {
+            return Err(j.status);
+        }
+        st.job = j.a1 as u64;
+        // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
+        // real-time budget. (Without this every job inherits the root's 63.)
+        let _ = sys::job_set_sched(st.job, PROGRAM_MAX_PRIO, 0, 1024);
+        // (LLIM3: the strings of a request over the inline limit are in a VMO the sender made, in its own job: they are copied into one of the new program's job, so
+        // the program pays for what it was given, and the sender's is closed at once. The copy is a read request a piece at a time, charged to the program's job,
+        // whatever backs the sender's VMO (a pager the sender controls, or its own page that went to swap): the launcher waits for none of it)
+        if let Some(n) = startup.strings_handle.map(|n| n as usize) {
+            let len = startup.strings_len;
+            if len > proto::startup::BLOCK_MAX {
+                return Err(status::BAD_REQUEST);
+            }
+            let v = sys::vmo_create_bytes(len as u64, st.job, 0);
+            if v.status != 0 {
+                return Err(v.status);
+            }
+            let copy = v.a1 as u64;
+            st.strings = Some(Strings { at: n, copy });
+            let src = *st.fwd.get(n).ok_or(status::BAD_REQUEST)?;
+            let rd = Reader::start(src, 0, len as u64, st.job, Sink::ToVmo { vmo: copy, at: 0 })
+                .map_err(read_status)?;
+            st.stage = Stage::Strings(rd);
+        } else {
+            st.begin_load()?;
+        }
+        let next = st.first();
+        Ok((st, next))
     }
 
-    /// Start one request in a thread of its own (T377). What it reads of the client's VMOs (the image, the strings) may wait on a pager the client controls, for as
-    /// long as that client likes, so the loop does not do it: the connection is parked (read no more, as a request waits for its answer), the client's
-    /// channel is watched for its closing, and the loop goes on. The client leaving cancels the thread (a wait for a pager's page ends when it is interrupted);
-    /// the thread's end answers. A request the machine has no thread for is answered with the kernel's status (NO_MEMORY or QUOTA), never made to wait.
+    /// Start the image's load (`Load::start` consumes the forwarded handles, whatever it answers).
+    fn begin_load(&mut self) -> Result<(), i32> {
+        let fwd = core::mem::take(&mut self.fwd);
+        match Load::start(self.image, &self.startup, &fwd, self.job) {
+            Ok(l) => {
+                self.stage = Stage::Image(l);
+                Ok(())
+            }
+            Err(e) => Err(status_of(e)),
+        }
+    }
+
+    /// What the first step says: the read the stage made is outstanding, or (a read of no bytes) go on.
+    fn first(&mut self) -> Next {
+        let outstanding = match &self.stage {
+            Stage::Strings(r) => r.handle().is_some(),
+            Stage::Image(l) => l.handle().is_some(),
+            Stage::Idle => false,
+        };
+        if outstanding {
+            Next::Waiting { rebind: true }
+        } else {
+            self.advance()
+        }
+    }
+
+    /// The bound request completed (or the caller says so): take its result and go on.
+    fn advance(&mut self) -> Next {
+        match &mut self.stage {
+            Stage::Idle => Next::Answer(Err(status::BAD_REQUEST)),
+            Stage::Strings(rd) => {
+                let a = rd.advance();
+                match a.poll {
+                    Poll::Pending => Next::Waiting { rebind: a.rebind },
+                    // (the sender's VMO failing is a bad request; ours refusing the write is the kernel's)
+                    Poll::Ready(Err(c)) => {
+                        Next::Answer(Err(if rd.sink_failed() { c } else { read_status(c) }))
+                    }
+                    Poll::Ready(Ok(())) => self.strings_done(),
+                }
+            }
+            Stage::Image(l) => match l.advance() {
+                LoadStep::Waiting { rebind } => Next::Waiting { rebind },
+                LoadStep::Done(Ok(p)) => Next::Answer(Ok(p)),
+                LoadStep::Done(Err(e)) => Next::Answer(Err(status_of(e))),
+            },
+        }
+    }
+
+    /// The strings are copied: the program is given the copy (READ, TRANSFER and INSPECT) in place of the client's VMO, which is closed; the load begins.
+    fn strings_done(&mut self) -> Next {
+        // (the reader and its request are over: the load's first request is bound under the same key)
+        self.stage = Stage::Idle;
+        let Some(s) = self.strings.as_mut() else {
+            return Next::Answer(Err(status::BAD_REQUEST));
+        };
+        let d = sys::handle_duplicate(
+            s.copy,
+            abi::rights::Rights::READ.0
+                | abi::rights::Rights::TRANSFER.0
+                | abi::rights::Rights::INSPECT.0,
+        );
+        if d.status != 0 {
+            return Next::Answer(Err(d.status));
+        }
+        sys::handle_close(s.copy);
+        s.copy = 0;
+        sys::handle_close(self.fwd[s.at]);
+        self.fwd[s.at] = d.a1 as u64;
+        match self.begin_load() {
+            Ok(()) => self.first(),
+            Err(st) => Next::Answer(Err(st)),
+        }
+    }
+}
+
+impl Launcher {
+    fn reply(&mut self, key: u64, txid: u32, status: i32) {
+        let _ = self
+            .core
+            .send_copy(key, &launch::reply_bytes(txid, status), None);
+    }
+
+    /// Begin one request: everything up to the first read runs here, and then the connection is parked (read no more, as a request waits for its answer), the
+    /// request's completion and the client's channel closing are bound, and the loop goes on (AVR4). A refusal is answered with its status, never made to wait.
     fn spawn_for(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
-        // (the copies the thread owns, and the node of `pending` it will be put in, are asked of the heap before any thread is made: a refusal is NO_MEMORY
-        // and the connection lives)
-        let mut h: Vec<u64> = Vec::new();
-        let m = service::try_copy(msg).filter(|_| {
-            h.try_reserve_exact(hs.len()).is_ok()
-                && svc::tree_ask(
-                    &mut service::HeapRoom,
-                    8 + core::mem::size_of::<Pending>(),
-                    self.pending.len(),
-                )
-        });
-        let Some(m) = m else {
+        // (the map's node is asked of the heap before anything is made)
+        if !svc::tree_ask(
+            &mut service::HeapRoom,
+            8 + core::mem::size_of::<Start>(),
+            self.pending.len(),
+        ) {
             close_all(hs);
-            return self.reply(key, txid, abi::status::Status::NoMemory.code(), None);
-        };
-        h.extend_from_slice(hs);
-        let jobs = self.jobs;
-        let task = Task::start(move |tok| {
-            let (status, proc) = spawn_job(jobs, &m, &h, tok);
-            Done { txid, status, proc }
-        });
-        let Ok(task) = task else {
-            let st = task.err().unwrap_or(abi::status::Status::NoMemory.code());
-            close_all(hs);
-            return self.reply(key, txid, st, None);
+            return self.reply(key, txid, abi::status::Status::NoMemory.code());
+        }
+        let (start, next) = match Start::begin(self.jobs, key, txid, msg, hs) {
+            Ok(x) => x,
+            Err(st) => return self.reply(key, txid, st),
         };
         let id = self.next;
         self.next += 1;
-        let port = self.core.port();
-        let watched = sys::port_bind(port, task.event(), DONE, TASK | id).status == 0;
-        // (the client's end, for its closing: the parked connection is not watched by the loop)
-        let gone = self.core.channel_of(key).is_some_and(|ch| {
-            sys::port_bind(port, ch, signals::PEER_CLOSED, GONE | id).status == 0
-        });
-        if !watched || !gone {
-            sys::port_unbind(port, TASK | id);
-            sys::port_unbind(port, GONE | id);
-            task.cancel();
-            return self.reply(key, txid, abi::status::Status::NoMemory.code(), None);
+        match next {
+            Next::Answer(res) => self.answer(start, res),
+            Next::Waiting { .. } => {
+                self.pending.insert(id, start);
+                let port = self.core.port();
+                // (the client's end, for its closing: the parked connection is not watched by the loop)
+                let gone = self.core.channel_of(key).is_some_and(|ch| {
+                    sys::port_bind(port, ch, signals::PEER_CLOSED, GONE | id).status == 0
+                });
+                if gone && self.bind(id, true) {
+                    self.core.park(key);
+                } else {
+                    self.finish(id, Err(abi::status::Status::NoMemory.code()));
+                }
+            }
         }
-        self.core.park(key);
-        self.pending.insert(id, Pending { conn: key, task });
     }
 
-    /// A request's thread ended, or its client's channel closed.
-    fn settle(&mut self, id: u64, client_gone: bool) {
-        let port = self.core.port();
-        let Some(mut p) = self.pending.remove(&id) else {
+    /// Bind (or arm again) the request start `id` waits for, under `TASK | id`.
+    fn bind(&mut self, id: u64, rebind: bool) -> bool {
+        let Some(st) = self.pending.get(&id) else {
+            return false;
+        };
+        let key = TASK | id;
+        if !rebind {
+            return self.core.rearm_read(key);
+        }
+        match &st.stage {
+            Stage::Strings(r) => self.core.bind_read(r, key),
+            Stage::Image(l) => self.core.bind_load(l, key),
+            Stage::Idle => false,
+        }
+    }
+
+    /// A start's read request completed.
+    fn step(&mut self, id: u64) {
+        let Some(st) = self.pending.get_mut(&id) else {
             return;
         };
-        sys::port_unbind(port, TASK | id);
-        sys::port_unbind(port, GONE | id);
-        if client_gone {
-            // (its pager's page, or any wait, ends with the interrupt; whatever the thread made is dropped with its result)
-            p.task.cancel();
-        } else if let Some(mut d) = p.task.take() {
-            let (txid, status, proc) = (d.txid, d.status, d.proc.take());
-            self.reply(p.conn, txid, status, proc);
-        }
-        self.core.resume(p.conn);
-    }
-}
-
-/// Build one program (T377: in a thread of its own, so what waits for a client's pager waits there): the status to answer and the process handle. The handles are
-/// ours to close or forward; a malformed request is BAD_REQUEST (the runtime already ended a connection whose message did not even fit the buffers).
-fn spawn_job(jobs: u64, msg: &[u8], hs: &[u64], tok: &rt::offload::Token) -> (i32, Option<u64>) {
-    let req = match launch::decode_spawn(msg) {
-        Ok(q) => q,
-        Err(e) => {
-            close_all(hs);
-            let st = match e {
-                LaunchError::BadImage | LaunchError::BadStartup => status::BAD_REQUEST,
-                _ => status::BAD_REQUEST,
-            };
-            return (st, None);
-        }
-    };
-    // Element 0 is the image VMO; the rest are forwarded and must all be named by the
-    // startup message (an unnamed handle would be authority handed over by mistake).
-    let startup = match (!hs.is_empty())
-        .then(|| Startup::decode_head(req.startup, hs.len() - 1))
-        .and_then(Result::ok)
-        // (an inline message's strings are checked here too; a split one's are in a VMO the launcher never reads: the program checks its copy)
-        .filter(|h| {
-            h.strings_handle.is_some() || h.with_strings(&req.startup[h.head_len..]).is_ok()
-        }) {
-        Some(s) => s,
-        None => {
-            close_all(hs);
-            return (status::BAD_REQUEST, None);
-        }
-    };
-    let image_vmo = hs[0];
-    let mut fwd: Vec<u64> = hs[1..].to_vec();
-    // (KLIM4: the image is streamed from its VMO as the program is made, never copied whole into this heap: a request that names bytes past the VMO's
-    // end is BAD_REQUEST, and what the program's job cannot hold is refused where its memory is made. The handle stays open until the spawn is done)
-    if spawn::VmoSource::new(image_vmo, req.image_offset, req.image_len).is_none() {
-        close_all(hs);
-        return (status::BAD_REQUEST, None);
-    }
-    let image = spawn::ImageRef {
-        vmo: image_vmo,
-        offset: req.image_offset,
-        len: req.image_len,
-    };
-    // Every directory connection the program is given becomes the root of an account of its own on its file server (OD186,
-    // R-SPEC section 3): what the program opens or clones is charged to that account and stops at its limit.
-    if let Err(st) = account_namespace(&startup, &mut fwd) {
-        close_all(&fwd);
-        sys::handle_close(image_vmo);
-        return (st, None);
-    }
-    // Every program gets a job of its own under the launcher's (S4.5): it can make no more processes than its allowance (OD247) and no jobs, and
-    // everything else is bounded by the job above and the machine (OD406: no per-program count or quota of the launcher's own).
-    let (words, deny) = launch::program_limits(req.processes);
-    let j = sys::job_create_with(jobs, &sys::JobLimits::new(words).with_deny(deny));
-    if j.status != 0 {
-        close_all(&fwd);
-        sys::handle_close(image_vmo);
-        return (j.status, None);
-    }
-    let job = j.a1 as u64;
-    // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
-    // real-time budget. (Without this every job inherits the root's 63.)
-    let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
-    // (LLIM3: the strings of a request over the inline limit are in a VMO the sender made, in its own job: here they are copied into one of the new
-    // program's job, so the program pays for what it was given, and the sender's is closed at once; the copy is in pieces of one message's size, and any
-    // wait for a page of the sender's VMO (a pager the sender controls, or its own page that went to swap) is this request's thread's, T377)
-    if let Some(n) = startup.strings_handle.map(|n| n as usize) {
-        match rehome_strings(fwd[n], startup.strings_len, job, tok) {
-            Ok(h) => {
-                sys::handle_close(fwd[n]);
-                fwd[n] = h;
+        match st.advance() {
+            Next::Waiting { rebind } => {
+                if !self.bind(id, rebind) {
+                    self.finish(id, Err(abi::status::Status::NoMemory.code()));
+                }
             }
-            Err(st) => {
-                close_all(&fwd);
-                sys::handle_close(job);
-                sys::handle_close(image_vmo);
-                return (st, None);
-            }
+            Next::Answer(res) => self.finish(id, res),
         }
     }
-    let result = image.spawn_exact_cancel(req.startup, &fwd, job, tok);
-    // (the process holds the job now; ours is not needed, and must not be kept: a
-    // handle to its own job's MANAGE would let the launcher outlive nothing useful)
-    sys::handle_close(job);
-    sys::handle_close(image_vmo);
-    match result {
-        // (the runtime owns the process handle from here: it closes it if the reply cannot go)
-        Ok(proc) => (0, Some(proc)),
-        Err(e) => {
-            // (`spawn` consumed the forwarded handles)
-            let st = match e {
-                SpawnError::BadElf => status::BAD_ELF,
-                SpawnError::AbiMismatch => status::ABI_MISMATCH,
-                SpawnError::TooBig => abi::status::Status::TooBig.code(),
-                SpawnError::Sys(s) => s,
-                // (a limit on processes: the program's `EAGAIN`; the kernel's QUOTA of memory passes as it is and is `ENOMEM`, OD188)
-                SpawnError::ProcessLimit => status::QUOTA,
-            };
-            (st, None)
-        }
-    }
-}
 
-/// A copy of the `len` bytes of VMO `src` in a VMO charged to `job` (READ, TRANSFER and INSPECT), or the status to answer: BAD_REQUEST for a length over `BLOCK_MAX`, the kernel's for a job that cannot hold it.
-fn rehome_strings(src: u64, len: usize, job: u64, tok: &rt::offload::Token) -> Result<u64, i32> {
-    if len > proto::startup::BLOCK_MAX {
-        return Err(status::BAD_REQUEST);
-    }
-    let mut buf: Vec<u8> = Vec::new();
-    if buf.try_reserve_exact(abi::limits::MAX_MSG_BYTES).is_err() {
-        return Err(abi::status::Status::NoMemory.code());
-    }
-    buf.resize(abi::limits::MAX_MSG_BYTES, 0);
-    let v = sys::vmo_create_bytes(len as u64, job, 0);
-    if v.status != 0 {
-        return Err(v.status);
-    }
-    let dst = v.a1 as u64;
-    let mut at = 0usize;
-    while at < len {
-        let n = (len - at).min(buf.len());
-        // (a VMO that cannot be read (not a VMO, no READ right, shorter than the strings, its pager failed) is a bad request; the thread's own write is the kernel's)
-        let st = match tok.read_all(src, at as u64, &mut buf[..n]) {
-            0 => sys::vmo_write_all(dst, at as u64, &buf[..n]),
-            _ => status::BAD_REQUEST,
+    /// The client's channel closed while its start waited: the `Start` is dropped (the request, the process, the job and the copied strings are closed, in that
+    /// order), and the connection is read again, which finds its end.
+    fn cancel(&mut self, id: u64) {
+        let Some(st) = self.pending.remove(&id) else {
+            return;
         };
-        if st != 0 {
-            sys::handle_close(dst);
-            return Err(st);
+        let conn = st.conn;
+        drop(st);
+        sys::port_unbind(self.core.port(), GONE | id);
+        sys::port_unbind(self.core.port(), TASK | id);
+        self.core.resume(conn);
+    }
+
+    /// A parked start is over with `res`.
+    fn finish(&mut self, id: u64, res: Result<u64, i32>) {
+        let Some(st) = self.pending.remove(&id) else {
+            return;
+        };
+        sys::port_unbind(self.core.port(), GONE | id);
+        sys::port_unbind(self.core.port(), TASK | id);
+        let conn = st.conn;
+        self.answer(st, res);
+        self.core.resume(conn);
+    }
+
+    /// Answer the start's client: the status, or on success the process and the program's job (MANAGE and TRANSFER only, S4-SPEC amendment item 2). The `Start` is
+    /// dropped first, so that what a refused start made is gone before the client sees the answer.
+    fn answer(&mut self, st: Start, res: Result<u64, i32>) {
+        let (conn, txid) = (st.conn, st.txid);
+        let no_memory = abi::status::Status::NoMemory.code();
+        let proc = match res {
+            Ok(p) => p,
+            Err(s) => {
+                drop(st);
+                return self.reply(conn, txid, s);
+            }
+        };
+        let job = sys::handle_duplicate(
+            st.job,
+            abi::rights::Rights::MANAGE.0 | abi::rights::Rights::TRANSFER.0,
+        );
+        // (the program holds its job now; ours, and the image's handle, are closed with the start)
+        drop(st);
+        let mut hv: Vec<u64> = Vec::new();
+        let bytes = service::try_copy(&launch::reply_bytes(txid, 0));
+        if job.status != 0
+            || bytes.is_none()
+            || hv.try_reserve_exact(launch::REPLY_HANDLES).is_err()
+        {
+            // (the program is ended with its last handle, and its job with it)
+            sys::handle_close(proc);
+            if job.status == 0 {
+                sys::handle_close(job.a1 as u64);
+            }
+            let s = if job.status != 0 {
+                job.status
+            } else {
+                no_memory
+            };
+            return self.reply(conn, txid, s);
         }
-        at += n;
+        hv.push(proc);
+        hv.push(job.a1 as u64);
+        let _ = self.core.send_handles(conn, bytes.unwrap_or_default(), hv);
     }
-    let d = sys::handle_duplicate(
-        dst,
-        abi::rights::Rights::READ.0
-            | abi::rights::Rights::TRANSFER.0
-            | abi::rights::Rights::INSPECT.0,
-    );
-    sys::handle_close(dst);
-    if d.status != 0 {
-        return Err(d.status);
-    }
-    Ok(d.a1 as u64)
 }
 
 #[no_mangle]
@@ -406,6 +562,12 @@ pub fn app_main() -> i32 {
     if launcher.core.add_conn(ch, svc::ROOT, ()).is_none() {
         return 9;
     }
-    // (a violation by the client ends its connection, and with it the service: it has no other client)
+    // (a second client, when the starter gave one: each connection has one start at a time, and a start waiting on one's pager stalls that connection alone)
+    if let Some(second) = env.handle(Role::ServiceLaunchSecond) {
+        if launcher.core.add_conn(second, svc::ROOT, ()).is_none() {
+            return 9;
+        }
+    }
+    // (a violation by the client ends its connection, and the service ends with its last)
     service::run(&mut launcher)
 }

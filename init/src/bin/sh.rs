@@ -328,6 +328,9 @@ struct Broker {
     ids: svc::Standalone,
     /// The program's spawn request whose strings a thread of its own is reading from its VMO (T377): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
+    /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
+    /// start has been answered. Closed with the broker, which is when the program is reaped.
+    job: u64,
 }
 
 /// A spawn request waiting for its strings (T377). The VMO is the program's, and its pager (or its own page that went to swap) may take as long as it likes, so the
@@ -362,6 +365,9 @@ enum Strings {
 impl Broker {
     fn close(self) {
         close_all(&[self.ch, self.sig]);
+        if self.job != 0 {
+            sys::handle_close(self.job);
+        }
         self.accts.close();
     }
 }
@@ -2353,6 +2359,7 @@ impl Os {
                             handles_int: false,
                             ids: svc::Standalone::new(BROKER_IDS_BYTES),
                             pending: None,
+                            job: 0,
                         });
                     }
                     _ => {
@@ -2375,7 +2382,16 @@ impl Os {
         );
         sys::handle_close(vmo);
         match r {
-            Ok(p) => Ok(p),
+            Ok(l) => {
+                // (the program's job: kept in its broker, to pay for what the shell reads for it; a program with no spawn channel asks for nothing)
+                match self.pending_broker.as_mut() {
+                    Some(b) => b.job = l.job,
+                    None => {
+                        sys::handle_close(l.job);
+                    }
+                }
+                Ok(l.proc)
+            }
             Err(e) => {
                 if let Some(b) = self.pending_broker.take() {
                     b.close();

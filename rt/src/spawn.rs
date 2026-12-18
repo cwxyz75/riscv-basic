@@ -622,7 +622,8 @@ impl Load {
 
 impl Drop for Load {
     fn drop(&mut self) {
-        // (the reader's own drop closes the pending request)
+        // (the pending request is closed first (the cancel), then what the load made: the process and its VMOs)
+        self.reader = None;
         self.machine.abort(&mut SysEnv);
     }
 }
