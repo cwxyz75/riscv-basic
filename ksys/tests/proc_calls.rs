@@ -6415,3 +6415,73 @@ fn a_free_in_the_gap_after_the_check_is_a_redo_not_a_retry_for_the_caller() {
         ksys::MapRound::Made(Ok(_))
     ));
 }
+
+/// VID5 (review F3): the holds a shallow SNAPSHOT's fence adds are the fence's existing contract (T335 C): `vmo_read` of a page staged in the child, and `vmo_write` to
+/// any page of the source (its own pages are mapped read-only until the copy is made), answer RETRY with the fence's need posted and change nothing, so the trap path sleeps
+/// on the fence and makes the call again (`fence_restart`: the caller never sees RETRY). Once the walk has ended both complete, and the read finds the source's page as it
+/// was at the snapshot.
+#[test]
+fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_and_then_complete() {
+    let (mut w, _ph, _ph3) = world_of_four(800);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let (v2, id2) = w.vmo_and_id(1, JobId::ROOT);
+    let va2 = VA + 0x10_0000;
+    w.ok(nr::PROCESS_MAP, [ph1, v2, va2, 0, 4096, W | R]);
+    let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    // (the first SNAPSHOT makes the hidden node; the source then owns one page, written after it)
+    w.ok(nr::VMO_CREATE_CHILD, a);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 4096, &[7])
+        .unwrap();
+    w.tlb.defer_snapshots = true;
+    let (_, (r, walk)) = w.section((nr::VMO_CREATE_CHILD, &a), |c| {
+        let r = proc_call(nr::VMO_CREATE_CHILD, a, c).expect("handled");
+        (r, c.machine.snapshot.take())
+    });
+    r.unwrap();
+    let walk = walk.expect("the write-protect is left for a walk");
+    assert!(w.vmos.is_snapshotting(id));
+    assert_eq!(
+        w.vmos.committed_pages(walk.1.id),
+        Some(1),
+        "the child's copy of the source's page is staged"
+    );
+    let rw = |w: &mut W, writing: bool, vmo: kcore::aspace::VmoRef, offset: u64| {
+        let t = w.procs.get(&1).unwrap();
+        ksys::vmo_rw_resolved(
+            writing,
+            t.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            vmo,
+            [0, offset, va2, 1, 0, 0],
+        )
+    };
+    let child = walk.1;
+    for (writing, vmo, offset, what) in [
+        (false, child, 4096, "a read of a staged page of the child"),
+        (true, walk.0, 4096, "a write to the source's own page"),
+        (
+            true,
+            walk.0,
+            3 * 4096,
+            "a write to a page the source inherits",
+        ),
+    ] {
+        assert_eq!(
+            rw(&mut w, writing, vmo, offset).expect_err(what).0,
+            Status::Retry,
+            "{what}"
+        );
+        let need = w.vmos.take_need().expect("the refusal posted a need");
+        assert_eq!(need.pager, kcore::aspace::FENCE_PAGER, "{what}");
+        assert_eq!(need.vmo, vmo, "{what}");
+    }
+    w.run_walk(walk);
+    assert!(!w.vmos.is_snapshotting(id), "the fence is down");
+    rw(&mut w, false, child, 4096).expect("the read completes once the walk has ended");
+    let mut b = [0u8; 1];
+    w.vmos.read(&mut w.mm, id2, 0, &mut b).unwrap();
+    assert_eq!(b[0], 7, "the page the source held at the snapshot");
+    rw(&mut w, true, walk.0, 4096).expect("so does the write");
+}
