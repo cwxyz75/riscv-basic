@@ -30,7 +30,7 @@ def main():
     with open(KTESTS) as f:
         full = f.read()
     heads = [l for l in full.splitlines() if l.startswith("#")]
-    env = dict(os.environ, OS_SHARD="k", OS_SMP="4")
+    env = dict(os.environ, OS_SHARD="k", OS_SMP=os.environ.get("AVR_SMP", "4"))
     try:
         with open(KTESTS, "w") as f:
             f.write("\n".join(heads + [t + " slow" for t in TESTS]) + "\n")
