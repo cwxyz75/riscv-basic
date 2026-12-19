@@ -360,10 +360,12 @@ fn check(w: &Arc<World>, closed: &[bool], outcomes: &[Outcome], jobs0: kcore::jo
         env.list(&mut p.waiters, &mut |l| c = kcore::pager::count(l));
         c
     });
+    // (only the open requests' words: a request that was closed is freed by then, and its record is not read again, which an allocator that scribbles freed memory shows)
     let states: Vec<_> = w
         .reqs
         .iter()
-        .map(|r| klock::waitlist::req_at(r.1).word().state())
+        .enumerate()
+        .map(|(i, r)| (!closed[i]).then(|| klock::waitlist::req_at(r.1).word().state()))
         .collect();
     assert_eq!(
         left.unwrap_or(0),

@@ -361,11 +361,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The attention word and IPF2's port hook under loom, and the attention, port hook, clock, collector, futex-model, dead-pager, pager waitlist and fence negative controls
+      - name: The attention word and IPF2's port hook under loom, and the attention, clock, collector, futex-model and starved-state negative controls
         run: make os-models-futex-model
 
   # The read request's models (AVR2, AVR6) and the pager's and swap's controls the io-vmo-async epic added, two jobs of their own (they were controls of
-  # `models (futex, attention and model)`, which they took past its 10 minutes: run 50394917376).
+  # `models (futex, attention and model)`, which they took past its 10 minutes: run 50394917376). `models (port hook, waits)` took the pager wait list's, the dead-pager scan's, the fence model's, the port hook's and the hot creation's controls from it and from `models (shuttle, runs, hot)` (run 50413327280: both had been cancelled at 10 minutes; each control is a rebuild of about 30 s on the runner).
   models-aread:
     name: models (aread)
     needs: changes
@@ -393,6 +393,20 @@ jobs:
         run: rustup toolchain install
       - name: The pager's and the swap's negative controls (events, index, flush, table allocation, pager calls)
         run: make os-models-pager-swap
+
+  models-port-waits:
+    name: models (port hook, waits)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The port hook under loom, the pager wait list, dead-pager scan, fence model and hot creation under shuttle, and their negative controls
+        run: make os-models-port-waits
 
   models-futex-requeue:
     name: models (futex, requeue)
