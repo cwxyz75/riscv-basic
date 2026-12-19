@@ -1001,8 +1001,9 @@ fn once_take(
                 (room, have_table, &|| cx.shared.lent_wanted(me)),
                 read,
             );
-            let changed = read.live;
-            if changed {
+            // (a reply's read changes no signal word: it locked the caller's end alone, and the word of an end follows its peer too)
+            let changed = read.live && matches!(read.src, Src::Queue(_));
+            if read.live {
                 once_taken(cx.shared, read, jobs);
                 // (a call's request: its call is marked read, on the caller's end, in the same take, so a reply is accepted from here on)
                 if let (Src::Queue(_), Some(tag)) = (read.src, read.msg.caller) {

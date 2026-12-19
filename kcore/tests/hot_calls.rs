@@ -394,7 +394,7 @@ fn server_reads(
 }
 
 /// CALL2: a reply is staged in its call's record (`hot::channel_reply`, by the id the server's read returned) and wakes the call; the caller reads it from the
-/// record by its id, and the caller's own queue never holds it. A copy that fails puts the reply back **and wakes the call** (the record keeps it). Mutations:
+/// record by its id, and the caller's own queue never holds it. A copy that fails ends the call and drops the reply (no resume until CALL3); the abort wakes nobody. Mutations:
 /// the reply queued as a message too fails the last assert; `HeldRead::abort` without its settle fails the wake assert.
 #[test]
 fn a_reply_is_staged_in_its_calls_record_and_an_aborted_read_puts_it_back() {
@@ -603,6 +603,49 @@ fn a_request_read_in_one_section_is_read_and_a_restored_one_is_not() {
     }
     reply(&mut reg, &mut t, &mut jobs)
         .expect("the call was read in one section: the reply is accepted");
+}
+
+/// CALL2 (review): the caller's one-section read of its call's reply locks its own end alone, so it changes no signal word: the stored word of the end follows its
+/// state still (`obs_audit`), the reply is delivered, and one put back (`restore`) is staged again, to be read afresh. Mutation: `changed` true for a reply's read fails
+/// the audit.
+#[test]
+fn a_reply_read_in_one_section_leaves_the_stored_word_and_a_restored_one_is_staged() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.cx().obs_enable().unwrap();
+    reg.cx().obs_admit(CALLER).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
+    let id = start_call(&mut reg, &mut t, &mut jobs, a, 51);
+    let _ = channel_read_in(&mut reg.cx(), &mut t, b, 64, 4, &mut jobs).unwrap();
+    channel_reply_in(
+        &mut reg.cx(),
+        &mut t,
+        b,
+        id,
+        b"reply",
+        &[],
+        &mut jobs,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let mut ans = Answer::new();
+    let ask = hot::OnceAsk {
+        reply: Some(id),
+        max: (64, 4),
+        calls_only: false,
+    };
+    for keep in [false, true] {
+        let mut read = hot::OnceRead::new();
+        let mut v = view(&reg.reg, &mut ans);
+        let at = hot::once_end(&v, &t, a).unwrap();
+        hot::read_once(&mut v, None, at, &ask, &mut jobs, &mut read).unwrap();
+        assert_eq!(read.data(), b"reply");
+        if keep {
+            let _ = read.done(&mut v, None, &mut jobs);
+        } else {
+            read.restore(&mut v, None, &mut jobs);
+        }
+        reg.cx().obs_audit().unwrap();
+    }
 }
 
 /// IPF1: while a one-section read has the last message of a closed peer's end out, a second read is not told PEER_CLOSED; its handles are named by no

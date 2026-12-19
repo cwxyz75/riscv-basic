@@ -697,19 +697,28 @@ fn reply_locked(
     (data, room): (Vec<u8>, hot::WriteRoom),
     handles: &[Handle],
 ) -> Result<(), HotError> {
-    let mut g = cx.ht.lock();
-    let _pin = klock::kdomain::pin();
-    let mut v = View::new(cx.shared, cx.timers, ans);
-    hot::channel_reply(
-        &mut v,
-        &mut g,
-        ch,
-        id,
-        (data, room),
-        handles,
-        &mut kmem::lazy_jobs(),
-        &mut |tid, call_no| thread::pi_call_replied(tid as Tid, call_no),
-    )
+    // (the lend of the call's reader ends after `HT` and the pin are given up: the revoke takes the priority-inheritance locks, which a per-call path does not take
+    // under `HT` for no reason, CONCURRENCY rule 8)
+    let mut ended = None;
+    let r = {
+        let mut g = cx.ht.lock();
+        let _pin = klock::kdomain::pin();
+        let mut v = View::new(cx.shared, cx.timers, ans);
+        hot::channel_reply(
+            &mut v,
+            &mut g,
+            ch,
+            id,
+            (data, room),
+            handles,
+            &mut kmem::lazy_jobs(),
+            &mut |tid, call_no| ended = Some((tid, call_no)),
+        )
+    };
+    if let Some((tid, call_no)) = ended {
+        thread::pi_call_replied(tid as Tid, call_no);
+    }
+    r
 }
 
 /// `channel_reply_wait(record, size)` with no `OBJ0` (IPF1, OD364): the record staged, the write as `channel_write_hot` makes it (one section of the

@@ -1850,7 +1850,7 @@ Work: const. Tests: `channel_set_capacity_checks_its_arguments`, `a_channel_capa
 ### channel_read(channel, max_bytes, max_handles) -> status, bytes, handles
 
 Dequeues the oldest message. Its handles are inserted into the caller's table (rights
-unchanged) and returned. **`a3` is the message's reply id** (CALL2, OD421): for the request of a `channel_call` the id the kernel issued for that call, which the reader names in `channel_reply` or `channel_reply_wait` to answer it; 0 for any other message (set on OK only). **The kernel reads no message's bytes**: nothing in a message's bytes marks it as a request or a reply, and a read never skips, matches or picks a message by them (`channel_read_txid` is gone). A reply to a call is never in the queue to read: it goes to the call's record.
+unchanged) and returned. **`a3` is the message's reply id** (CALL2, OD421): for the request of a `channel_call` the id the kernel issued for that call, which the reader names in `channel_reply` or `channel_reply_wait` to answer it; 0 for any other message (a failed read also sets it to 0). **The kernel reads no message's bytes**: nothing in a message's bytes marks it as a request or a reply, and a read never skips, matches or picks a message by them (`channel_read_txid` is gone). A reply to a call is never in the queue to read: it goes to the call's record.
 Rights: `channel` needs READ. Blocking: never (the syscall layer adds a blocking
 variant with a wait; see `object_wait`).
 Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; SHOULD_WAIT (queue empty and the peer is

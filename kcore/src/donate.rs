@@ -878,12 +878,24 @@ pub fn revoke_begin<G: Graph>(
     want: impl Fn(&Out) -> bool,
     sink: &mut dyn FnMut(Change),
 ) -> (Option<Out>, Walk) {
+    revoke_begin_in(g, from, want, None, sink)
+}
+
+/// [`revoke_begin`], ending the edge only while `from` is still in call `only` (`Some`), checked in the same hold of its node as the look at the edge: a call that
+/// ended and a later one begun in between is not this one's to end (CALL2).
+fn revoke_begin_in<G: Graph>(
+    g: &G,
+    from: Tid,
+    want: impl Fn(&Out) -> bool,
+    only: Option<u64>,
+    sink: &mut dyn FnMut(Change),
+) -> (Option<Out>, Walk) {
     loop {
         let Some(fs) = g.slot(from) else {
             return (None, Walk::none());
         };
         // (the first look, under the donor's own lock alone: nothing to end is the common case of a call's end)
-        let Some((out, gen)) = first_look(fs, &want) else {
+        let Some((out, gen)) = first_look(fs, &want, only) else {
             return (None, Walk::none());
         };
         match unlink_locked(g, from, out.to, gen) {
@@ -913,8 +925,15 @@ fn unlink_donor_only<M: NodeMutex>(fs: &Slot<M>, gen: u64) -> bool {
 
 /// The out-edge of a node and its generation, if `want` says it is the one to end (a look under the node's own lock alone).
 #[inline(never)]
-fn first_look<M: NodeMutex>(s: &Slot<M>, want: &impl Fn(&Out) -> bool) -> Option<(Out, u64)> {
+fn first_look<M: NodeMutex>(
+    s: &Slot<M>,
+    want: &impl Fn(&Out) -> bool,
+    only: Option<u64>,
+) -> Option<(Out, u64)> {
     let n = s.node.lock();
+    if only.is_some_and(|c| n.call != c) {
+        return None;
+    }
     n.out
         .filter(|o| want(o))
         .map(|o| (o, s.side.gen.load(Ordering::Acquire)))
@@ -975,11 +994,8 @@ pub fn call_next<G: Graph>(g: &G, tid: Tid) -> u64 {
 /// The reply to `tid`'s call `call` was staged (CALL2): what the call's reader lent goes back, if `tid` is still in that call (a call that ended already has had
 /// its lend revoked, and the thread may be in a later one, whose lend is not this reply's to end).
 pub fn call_replied<G: Graph>(g: &G, (tid, call): (Tid, u64), sink: &mut dyn FnMut(Change)) {
-    let Some(s) = g.slot(tid) else { return };
-    if s.node.lock().call != call {
-        return;
-    }
-    revoke_edge(g, tid, |o| o.kind == Kind::Call, sink);
+    let (_, w) = revoke_begin_in(g, tid, |o| o.kind == Kind::Call, Some(call), sink);
+    w.run(g, sink);
 }
 
 /// `tid`'s call ended (DC1): it is in none, and whatever it lent goes back.

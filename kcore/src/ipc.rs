@@ -2584,6 +2584,7 @@ fn channel_enqueue(
 ) -> Result<u64, Status> {
     let (bytes, entries, gone) = stage_message(data, handles.len())?;
     let mut v = reg.view();
+    call_forget(&mut v, caller);
     enqueue_staged(
         &mut v,
         table,
@@ -2594,6 +2595,14 @@ fn channel_enqueue(
         caller,
     )
     .map_err(HotError::own)
+}
+
+/// A call's thread record is on no list when its registration is made (as the hot path's `call_enqueue` has it).
+#[inline(never)]
+fn call_forget(v: &mut View<'_, KObj>, caller: Option<CallStart>) {
+    if let Some(rec) = caller.and_then(|c| c.rec) {
+        v.forget(rec);
+    }
 }
 
 /// `channel_enqueue` over a view (the one implementation of the registry's write and the hot write, OSP4 part 3), the bytes staged and the room for
@@ -2616,6 +2625,7 @@ pub(crate) fn enqueue_staged(
     }
     detach_all(v, table, handles, &mut entries, &mut gone);
     // (a call's request: the take that queues it makes the call's record on the sender's end, registers the wait and says the reply id: `Answer::call`)
+    // (the thread's record is on no list when it makes the call's registration, as the hot path's `call_enqueue` has it)
     v.answer().call = caller;
     v.answer().call_id = 0;
     let queued = queue_or_restore(v, (table, handles), jobs, route, (bytes, entries));
