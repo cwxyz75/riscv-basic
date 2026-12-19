@@ -998,7 +998,12 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             }
             6 if !chans.is_empty() => {
                 let h = pick_pair(&mut rng, &chans);
-                let _ = channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, 4);
+                let obj = w.tables[t].get(h).map(|e| e.obj).ok();
+                let closed = channel_peer_closed(&w.reg.reg, &w.tables[t], h);
+                if channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, 4).is_ok() && closed {
+                    // (NR8: the read held the message, which took PEER_CLOSED of a closed peer's end down, and its commit raised it: asserted again)
+                    explicit.push((obj.unwrap(), signals::PEER_CLOSED));
+                }
             }
             7 | 8 if !socks.is_empty() => {
                 let h = pick_pair(&mut rng, &socks);

@@ -23241,6 +23241,168 @@ fn killing_a_reader_waiting_for_a_pager_leaks_nothing() -> Outcome {
     Ok(())
 }
 
+/// Where `a_second_reader_of_an_end_sleeps_while_the_only_message_is_held` maps its pager's VMO (the first reader's buffer), the end the readers share, and what they saw.
+const NR8_MAP: u64 = 0x7c0_0000;
+static NR8_END: AtomicU64 = AtomicU64::new(0);
+/// The first reader's answer: `u64::MAX` until it has one, then the status.
+static NR8_A_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The second reader's wakeups, and how each ended: a message, SHOULD_WAIT, anything else; and the length of the message it took.
+static NR8_B_WOKEN: AtomicU32 = AtomicU32::new(0);
+static NR8_B_GOT: AtomicU32 = AtomicU32::new(0);
+static NR8_B_SHOULD_WAIT: AtomicU32 = AtomicU32::new(0);
+static NR8_B_OTHER: AtomicU32 = AtomicU32::new(0);
+static NR8_B_LEN: AtomicU64 = AtomicU64::new(0);
+static mut NR8_B_BUF: [u8; MAX_MSG_BYTES] = [0; MAX_MSG_BYTES];
+
+/// The first reader: a read of the end into a buffer in a pager's VMO whose pages the pager has not supplied. Its copy meets the absent page, so the call stops with the
+/// message put back and the kernel waits for the page after the call; the call is then made again.
+extern "C" fn nr8_reader_a(_arg: usize) -> ! {
+    // (the call that waited for a page answers RETRY, "the page is there now" (AC6): NR1 and NR9 move that into the kernel; until then it is made again here)
+    let r = retrying(|| {
+        sys::channel_read(
+            NR8_END.load(Ordering::SeqCst),
+            NR8_MAP as *mut u8,
+            MAX_MSG_BYTES,
+            core::ptr::null_mut(),
+            0,
+        )
+    });
+    NR8_A_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The second reader: waits for READABLE or PEER_CLOSED, reads (no wait) when woken, and counts how the wakeup ended.
+extern "C" fn nr8_reader_b(_arg: usize) -> ! {
+    let end = NR8_END.load(Ordering::SeqCst);
+    let buf = core::ptr::addr_of_mut!(NR8_B_BUF);
+    let w = sys::object_wait(
+        end,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    if w.status == 0 {
+        NR8_B_WOKEN.fetch_add(1, Ordering::SeqCst);
+        let r = sys::channel_read(end, buf.cast(), MAX_MSG_BYTES, core::ptr::null_mut(), 0);
+        match st(r) {
+            Some(S::Ok) => {
+                NR8_B_LEN.store(r.a1 as u64, Ordering::SeqCst);
+                NR8_B_GOT.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(S::ShouldWait) => {
+                NR8_B_SHOULD_WAIT.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {
+                NR8_B_OTHER.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// NR8 (OD419, the SHOULD_WAIT audit of 2026-12-17): READABLE of a channel end counts only what a read can take, so a reader woken by it is never answered
+/// SHOULD_WAIT. The ticket's scenario (a read whose copy waits for a slow pager while it holds the only message) does not arise on this kernel: a copy that meets an absent
+/// page of a pager's VMO stops the call with the message put back and the kernel waits for the page after the call (`pager_after_call`), and a message is 64 KiB
+/// (`MAX_MSG_BYTES`), a copy of a few microseconds, so no read holds a message across a wait. What the machine shows is the put-back: A's read of a 64 KiB message into
+/// absent pager pages stops and waits for its page with the message put back (the hold, settled when it was made, and the put-back are the hot path's own); the end is
+/// READABLE again, B (a second reader, which waits on READABLE | PEER_CLOSED) is woken and takes the message, no wakeup of B ends in SHOULD_WAIT, and A's read, made again
+/// when the pager supplies its page, finds the end empty and says SHOULD_WAIT. The held window itself, with a second reader and a closed peer, is the host's
+/// (`kcore/tests/channel_readable.rs`: after every step the stored word agrees with what a read answers).
+fn a_second_reader_of_an_end_sleeps_while_the_only_message_is_held() -> Outcome {
+    let me = me()?;
+    let pages = (MAX_MSG_BYTES / 4096) as u64;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR8_MAP,
+            0,
+            pages * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    NR8_END.store(end, Ordering::SeqCst);
+    for a in [&NR8_B_WOKEN, &NR8_B_GOT, &NR8_B_SHOULD_WAIT, &NR8_B_OTHER] {
+        a.store(0, Ordering::SeqCst);
+    }
+    NR8_A_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let msg = vec![0x5au8; MAX_MSG_BYTES];
+    ensure_eq!(
+        st(sys::channel_write(
+            w,
+            msg.as_ptr(),
+            msg.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the message"
+    );
+    let a = new_thread(nr8_reader_a, 0)?;
+    // (A's copy has met the absent page: the call stopped, and the pager is asked for it)
+    let asked = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(asked.status, 0, "A's copy asks the pager for a page");
+    ensure_eq!(
+        NR8_A_STATUS.load(Ordering::SeqCst),
+        u64::MAX,
+        "A's call waits for the page"
+    );
+    let b = new_thread(nr8_reader_b, 0)?;
+    sys::object_wait(b, sig::TERMINATED, sys::clock_get() + 5000);
+    ensure_eq!(
+        (
+            NR8_B_WOKEN.load(Ordering::SeqCst),
+            NR8_B_GOT.load(Ordering::SeqCst),
+            NR8_B_LEN.load(Ordering::SeqCst),
+        ),
+        (1, 1, MAX_MSG_BYTES as u64),
+        "B is woken once and takes the message A's read put back"
+    );
+    ensure_eq!(
+        NR8_B_SHOULD_WAIT.load(Ordering::SeqCst),
+        0,
+        "a wakeup of B ended in SHOULD_WAIT"
+    );
+    ensure_eq!(
+        NR8_B_OTHER.load(Ordering::SeqCst),
+        0,
+        "B met no other answer"
+    );
+    // the pager supplies every page: A's call is made again and finds the end empty
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    sys::object_wait(a, sig::TERMINATED, sys::clock_get() + 60_000);
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
+    ensure_eq!(
+        NR8_A_STATUS.load(Ordering::SeqCst),
+        u64::from(S::ShouldWait.code() as u32),
+        "A's read, made again, finds the end empty"
+    );
+    for h in [a, b, server] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR8_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: a pager that goes away fails the reader waiting for it with a PAGER fault.
 fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
@@ -62495,6 +62657,10 @@ pub fn app_main() -> i32 {
         (
             "a_big_message_is_copied_outside_the_lock",
             a_big_message_is_copied_outside_the_lock,
+        ),
+        (
+            "a_second_reader_of_an_end_sleeps_while_the_only_message_is_held",
+            a_second_reader_of_an_end_sleeps_while_the_only_message_is_held,
         ),
         (
             "programs_are_placed_at_random",

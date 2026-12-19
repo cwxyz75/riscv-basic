@@ -388,7 +388,7 @@ fn server_reads(
     let mut ans = Answer::new();
     let mut lent = None;
     let mut v = view(reg, &mut ans);
-    let held = hot::read_begin(&v, t, server, None, (64, 0), usize::MAX).unwrap();
+    let held = hot::read_begin(&mut v, t, server, None, (64, 0), usize::MAX).unwrap();
     let got = held.commit(&mut v, jobs, &mut |c| lent = Some(c));
     (got.data, lent)
 }
@@ -432,14 +432,14 @@ fn a_reply_is_staged_in_its_calls_record_and_an_aborted_read_puts_it_back() {
     );
     // the caller's first read of it fails to copy: the reply goes back to the record, and the call is woken to read it
     let held = {
-        let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
+        let mut v = view(&reg.reg, &mut ans);
+        hot::read_begin(&mut v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
     };
     assert_eq!(held.data(), b"reply");
     {
-        let v = view(&reg.reg, &mut ans);
+        let mut v = view(&reg.reg, &mut ans);
         assert_eq!(
-            hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).err(),
+            hot::read_begin(&mut v, &t, a, Some(id), (64, 0), usize::MAX).err(),
             Some(HotError::Status(Status::ShouldWait)),
             "a reply held by a read is not taken twice"
         );
@@ -452,8 +452,8 @@ fn a_reply_is_staged_in_its_calls_record_and_an_aborted_read_puts_it_back() {
     // (the caller is the one reader of its reply and is awake: nobody is left to wake)
     assert!(ans2.threads().is_empty(), "the abort woke nobody");
     let got = {
-        let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
+        let mut v = view(&reg.reg, &mut ans);
+        hot::read_begin(&mut v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
     };
     assert_eq!(got.data(), b"reply");
     {
@@ -506,13 +506,13 @@ fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
     }
     t.close(&mut reg.cx(), a).unwrap();
     let held = {
-        let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, b, None, (64, 0), usize::MAX).unwrap()
+        let mut v = view(&reg.reg, &mut ans);
+        hot::read_begin(&mut v, &t, b, None, (64, 0), usize::MAX).unwrap()
     };
     {
-        let v = view(&reg.reg, &mut ans);
+        let mut v = view(&reg.reg, &mut ans);
         assert_eq!(
-            hot::read_begin(&v, &t, b, None, (64, 0), usize::MAX).err(),
+            hot::read_begin(&mut v, &t, b, None, (64, 0), usize::MAX).err(),
             Some(HotError::Status(Status::ShouldWait)),
             "a read was told PEER_CLOSED while the end's last message may still come back"
         );
@@ -1050,8 +1050,8 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
         "the reply woke the call registered with its request"
     );
     let got = {
-        let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
+        let mut v = view(&reg.reg, &mut ans);
+        hot::read_begin(&mut v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
     };
     assert_eq!(got.data(), b"reply");
     {

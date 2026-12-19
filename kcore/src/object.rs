@@ -220,7 +220,8 @@ pub trait Object: Send + 'static {
         None
     }
     /// Called when the peer has been destroyed.
-    fn peer_destroyed(&mut self) {}
+    /// `lent`: the survivor has a message out with a one-section read (`Shared::lent_wanted`, which also arms the settle that ends the last of them: NR8).
+    fn peer_destroyed(&mut self, _lent: bool) {}
     /// The owner's watch of this object's peer (KSC4), while it is armed: `(kind, tag)`. When the peer is destroyed the registry counts it under `kind`
     /// (`Shared::dead_peers`, ORG1: a counter, no log), so the owner's reaper looks at the objects it keeps once for the deaths since its last look.
     /// `peer_destroyed` disarms it.
@@ -3705,7 +3706,7 @@ fn take_with_peer<T: Object>(
         asserted: 0,
         arrived: None,
     };
-    v.with_pair_settled(id, Some(peer), |_, a, b| {
+    v.with_pair_settled(id, Some(peer), |cx, a, b| {
         if a.refs > 1 {
             a.refs = a.refs.saturating_sub(1);
             return no(FirstTake::Dropped);
@@ -3720,7 +3721,7 @@ fn take_with_peer<T: Object>(
         }
         let taken = take_out(a);
         if let Some(o) = survivor {
-            o.peer_destroyed();
+            o.peer_destroyed(cx.shared.lent_wanted(peer));
         }
         Settled {
             out: FirstTake::Taken(taken),

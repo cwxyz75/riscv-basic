@@ -1720,6 +1720,7 @@ holds no reference: when the object is destroyed the binding disappears.
 | Object | Operation | Asserts |
 |---|---|---|
 | channel end | a message arrives at it (`channel_write`, `channel_call`'s request, a reply written to it) | READABLE of the receiving end, for every message |
+| channel end | a held message is put back (a read whose copy failed) | READABLE of the end |
 | socket end | bytes arrive at it (`socket_write` that stores at least one byte) | READABLE of the receiving end, for every write |
 | event | `event_signal` | the bits of `set`, each time, whether or not they were up |
 | timer | an expiry that sets SIGNALED, a `timer_set` whose deadline is already reached (it fires in the call, up already or not), and the firing of a CPU clock's timer when its subject ends (a periodic timer's later periods are only counted while it is pending, not asserted) | SIGNALED |
@@ -1860,6 +1861,7 @@ allocate the message or, for the first message, the floor; nothing changed). On 
 from that point no other thread of the caller can use them (a lookup through one is BAD_HANDLE) and the reader of the message never shares one with
 the sender. A write refused after that point (SHOULD_WAIT, QUOTA, NO_MEMORY, PEER_CLOSED from the queue) puts every handle back at the same value
 with the same rights; another thread that used one of them during that window got BAD_HANDLE.
+**READABLE and PEER_CLOSED** (NR8) of a channel end count only what a read can take now: READABLE is up exactly while a queued message is neither held nor out with a read, PEER_CLOSED while the peer is closed and none is ("Two readers of one end", under `channel_read`).
 **WRITABLE** (OF3, OD266 D3, OD269): the signal on an end is up exactly while the peer exists and **the peer's queue has room for `CHANNEL_CAPACITY_MIN` of cost** (KLIM14: one message of the largest size the ABI allows, `MAX_MSG_BYTES` 65,536 bytes of data and `MAX_MSG_HANDLES` 253 handles at 24 bytes each, with the message's overhead: 72,256 today; the queue is its capacity, `channel_set_capacity`, which is never below it): one threshold, the rule of a pipe's POLLOUT, which means that a write of `PIPE_BUF` will not block. (Before ABI 19 it meant room for some message, so a 32 KiB reply to a client whose queue held 230 KiB was refused with SHOULD_WAIT while WRITABLE was up, and every service polled on a timer.) **WRITABLE observed means that a write of up to the maximum size would have succeeded then**: another writer to the same endpoint may take the room first, so the guarantee is per writer, as a pipe's (and a message a failed read copy puts back takes room too); **the guarantee is for any message the ABI allows**, handles included (KLIM14): a write after WRITABLE is never refused for room (it may still be refused for the other reasons the call lists), so a waiter that retries on WRITABLE cannot loop without sleeping. It reflects the peer's queue only, never a job's quota: a write refused with QUOTA or NO_MEMORY has no signal that says the quota has room again. A writer that waits for room waits on WRITABLE and writes again when it sees it; a service's held reply is sent that way (`rt::service`: no timer, except the retry of a reply refused for QUOTA or NO_MEMORY). Sockets are unchanged: they take short writes, and their WRITABLE is room for some byte. Tests: `a_writable_channel_takes_a_maximum_message`, `a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity`, `kcore/tests/channel_model.rs` (WRITABLE exactly when the queue has room for `CHANNEL_CAPACITY_MIN`; mutation: the old rule, `fault-writable-some-room`).
 
 Invariants: H1, H3, H4. Tests: `channel_basics`, `channel_errors`, `channel_model`.
@@ -1909,17 +1911,22 @@ order. A process killed during the copy takes nothing; the message goes back, fi
 is closed by another thread during the copy finishes, as it would have had the close come after it; one whose endpoint is destroyed meanwhile
 (its last handle closed) answers BAD_HANDLE. Tests: `ksys/tests/read_commit.rs`, the `*_big_deferred` scenarios of `ksys/tests/allocfail.rs`.
 
-**Two readers of one end** (OSP4). A read holds the message it found from that moment until it is taken (OSP4 part 3): another read of the same
-end skips it (it delivers the message behind it, or answers SHOULD_WAIT if there is none, while READABLE stays up), and the message's handles move
+**Two readers of one end** (OSP4, NR8). A read holds the message it found from that moment until it is taken (OSP4 part 3): another read of the same
+end skips it (it delivers the message behind it, or answers SHOULD_WAIT if there is none; "would block" is true), and the message's handles move
 from the message to the reader's table in one step, so a handle is held by one holder at a time. A read whose copy then fails puts the message back
 and it stays first in the queue; a read that skipped it may meanwhile have delivered a later message. With one reader per end the order is the
-order of the queue. A second reader that waits on READABLE while the only queued message is held may be answered SHOULD_WAIT again and again for
-the length of the first read's copy (the bytes, up to `MAX_MSG_BYTES` in pieces of 16 KiB, then the handle numbers). While a held message is queued
-on an end whose peer is closed, a read that finds nothing else answers **SHOULD_WAIT**, not PEER_CLOSED (the message may come back: OSP4 part 3,
-review M5; the same while a message is out with a one-section read, IPF1); a put-back asserts READABLE (the end's waiters and EDGE bindings are told) and wakes the `channel_call`s waiting for its number. A
+order of the queue. **The signals count what a read can take now (NR8).** READABLE of a channel end is up exactly while the queue holds a message no read holds or has out
+(`takeable`: the queued messages less the held ones, kept with the queue and never a walk), so a reader that waited on READABLE is never answered SHOULD_WAIT: while the only queued message is
+held, READABLE is down, and the second reader sleeps until the put-back of that message (which raises READABLE and asserts it: the end's waiters and EDGE
+bindings are told, and the `channel_call`s waiting for its number are woken) or until another message arrives. PEER_CLOSED is up exactly while the peer is closed **and no message is held or out
+with a read** (a held one, `Message::held`, or one taken out by a one-section read, `Shared::lent`, IPF1): a read that finds nothing else while one is held or out answers **SHOULD_WAIT**, not
+PEER_CLOSED (the message may come back: OSP4 part 3, review M5), and a waiter on PEER_CLOSED is not told early. A held or out message taken for good (the last one) raises PEER_CLOSED, and
+an EDGE binding of it reports that rise; a put-back raises READABLE and, nothing being held then, PEER_CLOSED with it. The take that holds the last takeable message
+(or the first held on a closed peer's end) and the commit, the put-back and the end of a one-section read each settle the end in their own take, so the stored word follows the state at every step. A
 `channel_call` whose reply another read of the caller's end holds waits for it (its reply is not there to take until that read puts it back), and
 its reply half never answers SHOULD_WAIT: nothing to take before the deadline is waited for again (review M1, m4), except by a caller whose
-process is killed or ending, whose call ends at once with TIMED_OUT (re-review A1).
+process is killed or ending, whose call ends at once with TIMED_OUT (re-review A1). A socket end's READABLE is `buf` not empty and a read claims bytes without taking them from
+`buf` until its commit (which starts again if another read took them first), so there is no state of a socket that READABLE counts and a read cannot take.
 
 ### channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles) -> status
 
