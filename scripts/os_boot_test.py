@@ -379,6 +379,21 @@ LAST_DISK = [None]
 LAST_DISK2 = [None]
 
 
+# Which test of the suite writes which sectors of the scratch disk: a boot that runs only a slice of the Kernel tests (OS_KSLICE) leaves the sectors of a test it
+# does not run at zero, so `check_disk` expects zeros there (the red gate 50457297198: the part-2 jobs found zeros at 9000, the pattern the kill-mid-write test writes).
+DISK_OWNERS = [
+    (lambda s, last: 100 <= s < 228 or s == last or 8024 <= s < 8040, "blk_round_trip"),
+    (lambda s, last: 4000 <= s < 4064 or 5000 <= s < 5016, "blk_driver_restart"),
+    (lambda s, last: 9000 <= s < 9016 or 9100 <= s < 9116 or s == 9200, "blk_driver_killed_mid_write"),
+    (lambda s, last: s == 9300, "blk_driver_cannot_reach_outside"),
+]
+
+
+def disk_owner(s, last):
+    """The test that writes sector `s` of the scratch disk (None: none does)."""
+    return next((t for f, t in DISK_OWNERS if f(s, last)), None)
+
+
 def check_disk(path):
     """The independent oracle for the block-driver tests (T44): after QEMU exits, look at the image
     itself. Expected (see `blk_round_trip`, `blk_driver_restart`, `blk_driver_killed_mid_write` and
@@ -403,7 +418,10 @@ def check_disk(path):
     zero = bytes(512)
     for s in range(SECTORS):
         got = data[s * 512:(s + 1) * 512]
-        if s == 0:
+        owner = disk_owner(s, SECTORS - 1)
+        if owner is not None and not in_slice(owner):
+            want = [zero]  # (its test is in another slice of this run: nothing wrote here)
+        elif s == 0:
             want = [bytes((i * 7 + 3) & 0xFF for i in range(512))]
         elif 7000 <= s < 7032 and SHARD == "k":
             want = [pat(s), zero]
@@ -1901,7 +1919,7 @@ def expect_panic(kernel, needle):
 
 def selftest_k() -> int:
     """The harness must fail a kernel-only boot that lacks a Kernel test or ran a System test (KT1 acceptance)."""
-    global SHARD
+    global SHARD, SLICE
     SHARD = "k"
     need = shard_required(None)
     assert need and all(not is_system_test(n) for n in need), "the required list of a k boot holds a System test"
@@ -1939,6 +1957,54 @@ def selftest_k() -> int:
     SLICE = None
     results["a complete slice passes"] = not any("required" in f or "slice" in f for f in slice_ok)
     results["a test of another slice is reported"] = any("another slice" in f for f in slice_extra)
+    # (the scratch disk's check follows the slice: a sector a test of another slice writes is zero, and one of this slice's tests is not allowed to leave zeros)
+    last = 16 * 1024 * 2 - 1
+    import tempfile
+    def disk_with(patterned):
+        pat = lambda s: bytes((s * 31 + i * 7 + 5) & 0xFF for i in range(512))
+        img = bytearray(16 * 1024 * 2 * 512)
+        img[0:512] = bytes((i * 7 + 3) & 0xFF for i in range(512))
+        for sec in range(16 * 1024 * 2):
+            o = disk_owner(sec, last)
+            if o in patterned:
+                img[sec * 512:(sec + 1) * 512] = pat(sec)
+        img[5000 * 512:5016 * 512] = bytes(16 * 512)  # (zeros, or the in-flight write's data: either is allowed)
+        # (the sectors no test of this list owns: the zero default or the fixed patterns of the other tests)
+        for sec in range(8024, 8032):
+            if "blk_round_trip" in patterned:
+                img[sec * 512:(sec + 1) * 512] = bytes(((sec - 8024) * 512 + i) % 253 for i in range(512))
+        for sec in range(8032, 8040):
+            if "blk_round_trip" in patterned:
+                img[sec * 512:(sec + 1) * 512] = bytes(((sec - 8032) * 512 + i) % 241 for i in range(512))
+        if "blk_driver_killed_mid_write" in patterned:
+            img[9200 * 512:9201 * 512] = bytes((i * 17 + 9) & 0xFF for i in range(512))
+        f = tempfile.NamedTemporaryFile(delete=False)
+        f.write(img)
+        f.close()
+        return f.name
+    owners = [t for _, t in DISK_OWNERS]
+    saved = SLICE
+    try:
+        SLICE = None
+        every = disk_with(set(owners))
+        results["a whole run's disk holds every test's sectors"] = check_disk(every) == []
+        results["a whole run with a test's sectors zero fails"] = bool(check_disk(disk_with(set(owners) - {"blk_driver_killed_mid_write"})))
+        ok_all = True
+        bad_all = True
+        for n in (2, 3):
+            for i in range(n):
+                SLICE = (i, n)
+                mine = {t for t in owners if in_slice(t)}
+                ok_all &= check_disk(disk_with(mine)) == []
+                if mine != set(owners):
+                    # a slice's disk with a test of another slice's sectors written is wrong: nothing of this run wrote them
+                    bad_all &= bool(check_disk(disk_with(set(owners))))
+                for t in mine - {"blk_driver_cannot_reach_outside"}:  # (its sector may be zero: the IOMMU may have refused the write)
+                    bad_all &= bool(check_disk(disk_with(mine - {t})))
+        results["in every slice the disk holds the sectors of its tests and zeros elsewhere"] = ok_all
+        results["a slice that lacks a test's sectors, or has another's, fails"] = bad_all
+    finally:
+        SLICE = saved
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
