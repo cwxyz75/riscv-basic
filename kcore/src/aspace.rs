@@ -10539,7 +10539,7 @@ struct SpaceOps {
 }
 
 /// What one operation's record is charged in kernel bytes (OD201).
-const OP_RECORD_BYTES: u64 = core::mem::size_of::<Op>() as u64;
+const _OP_RECORDS_ARE_NOT_CHARGED: () = (); // (NR5: an operation is one call of one thread, and the thread's record is charged: `THREAD_RECORD_BYTES`)
 
 impl SpaceOps {
     const fn new() -> SpaceOps {
@@ -10787,14 +10787,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.split_at(s.vmos, va)
     }
 
-    /// Begin an operation of `kind` run by thread `tid` on this space (NR5): made room for (`try_reserve`) and charged to the space's job in kernel bytes, as a region's
-    /// record is, before the call changes anything. Returns its token, which the call's regions carry (`Region::held`). `TooMany` (NO_MEMORY) or `Quota`: nothing changed.
-    pub fn op_begin(
-        &mut self,
-        jobs: &mut dyn JobsAt,
-        kind: OpKind,
-        tid: crate::sched::Tid,
-    ) -> Result<u32, RegionError> {
+    /// Begin an operation of `kind` run by thread `tid` on this space (NR5): made room for (`try_reserve`) before the call changes anything, not charged (it is one call of
+    /// one thread). Returns its token, which the call's regions carry (`Region::held`). `TooMany` (NO_MEMORY): nothing changed.
+    pub fn op_begin(&mut self, kind: OpKind, tid: crate::sched::Tid) -> Result<u32, RegionError> {
         let mut token = self.ops.next;
         // (at most one step per operation there is: each step passes one that has the token, and the two reserved values are skipped)
         loop {
@@ -10811,17 +10806,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .ops
             .try_reserve(1)
             .map_err(|_| RegionError::TooMany)?;
-        if let Some(job) = self.meter {
-            jobs.ledger()
-                .charge(job, Resource::KernelBytes, OP_RECORD_BYTES)
-                .map_err(|e| {
-                    if e == crate::job::JobError::Exceeded {
-                        RegionError::Quota
-                    } else {
-                        RegionError::TooMany
-                    }
-                })?;
-        }
         self.ops.ops.insert(
             at,
             Op {
@@ -10834,6 +10818,43 @@ impl<F: PageTableFormat> AddressSpace<F> {
         );
         self.ops.next = token.wrapping_add(1);
         Ok(token)
+    }
+
+    /// `op_begin` for an unmap, which never fails for want of a record (NR5): a process at its limit can unmap to give memory back. The record is not charged (it is one
+    /// call of one thread, whose record is), and the table keeps its room once made (a space makes its first slot with its first region, `map_region_obj`), so a
+    /// second concurrent operation is the only one that allocates; if that finds no memory the unmap waits for an operation already there (`Held`) and goes again.
+    /// `TooMany` only for a space with no operation and no slot (nothing was ever mapped in it: no memory for its first, and nothing to free).
+    pub fn op_begin_unmap(&mut self, tid: crate::sched::Tid) -> Result<u32, RegionError> {
+        match self.op_begin(OpKind::Unmap, tid) {
+            // (a live operation is waited for: one that has ended only waits for its sleepers to be collected, and the unmapper would find it ended at once)
+            Err(RegionError::TooMany) => match self
+                .ops
+                .ops
+                .iter()
+                .find(|o| !o.ended)
+                .or(self.ops.ops.first())
+            {
+                Some(o) => {
+                    self.refused_by = o.token;
+                    Err(RegionError::Held)
+                }
+                None => Err(RegionError::TooMany),
+            },
+            r => r,
+        }
+    }
+
+    /// The room for one more region, and for the space's first operation (NR5), made with its first region. A frame of its own (KT13).
+    #[inline(never)]
+    fn reserve_entry(&mut self) -> Result<(), RegionError> {
+        self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
+        if self.ops.ops.capacity() == 0 {
+            self.ops
+                .ops
+                .try_reserve(1)
+                .map_err(|_| RegionError::TooMany)?;
+        }
+        Ok(())
     }
 
     /// `token` if it names a live operation (begun, not ended): the call it names is under way. An orphan's token, or 0, names none.
@@ -10870,7 +10891,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Drop the record of operation `token` once it has ended and holds no sleeper, and give its charge back. Whether it went.
-    pub fn op_release(&mut self, jobs: &mut dyn JobsAt, token: u32) -> bool {
+    pub fn op_release(&mut self, token: u32) -> bool {
         let Ok(i) = self.ops.find(token) else {
             return false;
         };
@@ -10882,31 +10903,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
         {
             return false;
         }
-        self.drop_op(jobs, i);
+        self.drop_op(i);
         true
     }
 
     /// An operation that was begun and then refused before it marked a region (a conflict, a refusal for room): its record goes with no sleeper, for none knew its token.
-    pub fn op_cancel(&mut self, jobs: &mut dyn JobsAt, token: u32) {
+    pub fn op_cancel(&mut self, token: u32) {
         if let Ok(i) = self.ops.find(token) {
             debug_assert!(
                 self.ops.ops.get(i).is_some_and(|o| o.sleepers.is_empty()),
                 "a cancelled operation has sleepers"
             );
-            self.drop_op(jobs, i);
+            self.drop_op(i);
         }
     }
 
-    fn drop_op(&mut self, jobs: &mut dyn JobsAt, i: usize) {
+    fn drop_op(&mut self, i: usize) {
         self.ops.ops.remove(i);
-        if let Some(job) = self.meter {
-            jobs.ledger()
-                .credit(job, Resource::KernelBytes, OP_RECORD_BYTES);
-        }
-        // (the vector is not kept at the size of its busiest moment: a space with no call in flight holds none)
-        if self.ops.ops.is_empty() {
-            self.ops.ops = alloc::vec::Vec::new();
-        }
+        // (the vector keeps its room: an unmap of a space that has regions finds a slot already made, so it never fails for one: `AddressSpace::op_begin_unmap`)
     }
 
     /// The operation whose range the last call refused with `Held` met (NR5); 0 if none.
@@ -11051,7 +11065,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Err(RegionError::TooMany);
         }
         // (KT9: the room for the entry before anything changes; no memory is `TooMany` as well, and reaches the caller as NO_MEMORY just the same)
-        self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
+        // (NR5: and the room for the first operation on the space, so that an unmap of what is mapped never fails for want of a record)
+        self.reserve_entry()?;
         vmos.maps_reserve(vmo.id)
             .map_err(|_| RegionError::TooMany)?;
         // Overlap with the previous region or any region starting inside this one.
@@ -12832,11 +12847,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         start: u64,
         len: u64,
     ) -> Result<u32, RegionError> {
-        let token = self.op_begin(mem.ledger(), OpKind::Replace, 0)?;
+        let token = self.op_begin(OpKind::Replace, 0)?;
         match self.replace_begin_op_in(mem, start, len, token) {
-            Ok(()) => Ok(token),
+            Ok(_) => Ok(token),
             Err(e) => {
-                self.op_cancel(mem.ledger(), token);
+                self.op_cancel(token);
                 Err(e)
             }
         }
@@ -12850,7 +12865,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         start: u64,
         len: u64,
         token: u32,
-    ) -> Result<(), RegionError> {
+    ) -> Result<u32, RegionError> {
         let end = Self::range_end(start, len)?;
         if !self.large_cuts_ok(start, end) {
             return Err(RegionError::Block);
@@ -12883,9 +12898,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(e);
         }
+        Ok(self.adopt_range(start, end, token))
+    }
+
+    /// Mark every region of `[start, end)` as held by replacement `token`, adopting the dying ones (orphans); how many were. A frame of its own (KT13).
+    #[inline(never)]
+    fn adopt_range(&mut self, start: u64, end: u64, token: u32) -> u32 {
         let mut from = start;
+        let mut adopted = 0u32;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             if let Some(r) = self.regions.get_mut(&s) {
+                adopted = adopted.saturating_add(u32::from(r.dying));
                 // (an orphan, a dying region whose unmapper was killed, is adopted: it is one of the old regions the swap takes, and an abort makes it an orphan again)
                 r.shape = r.shape.with_adopted(r.dying);
                 r.dying = false;
@@ -12893,7 +12916,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
             from = s.saturating_add(1);
         }
-        Ok(())
+        adopted
     }
 
     /// Merge back what a replacement split at `start` and `end` (T306), with no allocation (`merge_near_in` needs a list, and a refused

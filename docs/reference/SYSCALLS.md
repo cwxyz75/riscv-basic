@@ -1358,10 +1358,12 @@ another call that holds part of the range, a `process_map` with REPLACE under wa
 **A range a REPLACE holds (NR5, OD419):** a call over part of a range that a `process_map` with REPLACE holds, checked before any split, **waits for the REPLACE to end,
 lending it its priority** (it sleeps on that call's list in the target's address space and the kernel makes it again, so the caller never sees a refusal); it is judged
 against what the REPLACE left (Linux's order). The wait is bounded by the REPLACE (KW1). **An unmap is an operation of the space** (`AddressSpace::op_begin`) for the length of
-its call: the thread that runs it, the range it marks and the list of the threads it holds off are in a record of the target space under its `AS` lock, charged to the job in
-kernel bytes like a region's record (`kcore::aspace::OP_RECORD_BYTES`; NO_MEMORY or QUOTA before anything changes). Its end, at the last of its steps, or on the way out when its
+its call: the thread that runs it, the range it marks and the list of the threads it holds off are in a record of the target space under its `AS` lock. **The record is not charged** (it is one call of one
+thread, whose record is: `THREAD_RECORD_BYTES`), and the table keeps its room once made, which a space makes with its first mapping, so **an unmap never fails for want of
+a record**: a process at its job's limit can unmap to give memory back, and the error list of the call is as it was. (If a second concurrent operation finds no memory for its
+record it waits for one already there and tries again; only a space that never had a mapping can answer NO_MEMORY, and it has nothing to unmap.) Its end, at the last of its steps, or on the way out when its
 caller was killed (the steps stop; the regions it had not cleared keep a mark that names no live call: **orphans**, which a later unmap clears as it clears any dying region and a
-REPLACE adopts), wakes exactly the threads it held off, 16 at a time with no lock held. The target's teardown ends every operation of the space and wakes what each holds off.
+REPLACE adopts: while it holds them, a sibling sees them as the old mapping until the swap, as for any mapping it takes, and an abort makes them orphans again), wakes exactly the threads it held off, 16 at a time with no lock held. The target's teardown ends every operation of the space and wakes what each holds off.
 Unmaps do not wait for each other: a second unmap over a dying range takes the mark over and clears it too.
 
 ### process_protect(process, vaddr, length, flags) -> status
