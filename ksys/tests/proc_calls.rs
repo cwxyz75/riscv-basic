@@ -6955,3 +6955,80 @@ fn vmo_seal_refuses_what_is_not_a_private_child_with_write() {
     // the good one seals once
     w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
 }
+
+#[test]
+fn vmo_seal_waits_for_a_decommit_under_way_with_retry() {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    let cid = ipc::vmo_of(
+        &w.objs.cx(),
+        w.procs[&1].handles.held_ref(),
+        abi::Handle(c),
+        Rights::NONE,
+    )
+    .unwrap()
+    .id;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, cid, 0, &[1; 4 * 4096])
+        .unwrap();
+    // a chunked decommit of the child is under way (another thread's call between its sections)
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, cid, 0, 4, None), Ok(true));
+    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), Status::Retry);
+}
+
+#[test]
+fn under_the_policy_narrowed_copies_of_one_w_x_handle_cannot_be_mapped_w_and_x() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    let wr = narrow(
+        &mut w,
+        v,
+        Rights(Rights::VMO.0 & !VmoRights::EXECUTE.bits()),
+    )
+    .0;
+    let ex = narrow(
+        &mut w,
+        v,
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | VmoRights::EXECUTE.bits()),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, wr, VA, 0, len, W | R]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, ex, VA + 0x10_0000, 0, len, X | R]),
+        Status::AccessDenied,
+        "the same VMO, writable elsewhere, whatever the handle holds"
+    );
+    // a read-only mapping through the executable handle is no code
+    w.ok(nr::PROCESS_MAP, [ph, ex, VA + 0x10_0000, 0, len, R]);
+}
+
+#[test]
+fn a_clone_of_a_writable_region_of_a_sealed_vmo_is_refused() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    w.ok(nr::PROCESS_MAP, [ph1, c, VA, 0, len, W | R]);
+    // the region is writable in the source; sealing downgrades it (its walk visits every owner)
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    assert!(!region(&w, 1, VA).perms.write);
+    // (a region that was not reached yet is modelled by a read-only one with a write ceiling: the clone strips the ceiling)
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert!(!region(&w, 2, VA).max_perms.write);
+}

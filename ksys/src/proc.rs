@@ -2904,7 +2904,8 @@ fn map_policy<M: PhysMem, X: Machine>(
         ..max
     };
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
-    if !(max.write && max.exec) || c.mem.ledger().at(|j| j.may_make_exec(tjob)) {
+    // (the check is on the VMO, not on the handle: a W+X handle narrowed twice, one copy without EXECUTE and one without WRITE, is the same VMO)
+    if c.mem.ledger().at(|j| j.may_make_exec(tjob)) {
         return Ok(max);
     }
     let f = c.mem.fam(vid);
@@ -2917,7 +2918,9 @@ fn map_policy<M: PhysMem, X: Machine>(
     if other {
         return Err(Status::AccessDenied);
     }
-    Ok(if perms.exec {
+    Ok(if !(max.write && max.exec) {
+        max
+    } else if perms.exec {
         Perms {
             write: false,
             ..max
@@ -4325,7 +4328,15 @@ fn clone_policy<M: PhysMem>(
     region: &kcore::aspace::RegionInfo,
     (job, map_vmo): (JobId, kcore::aspace::VmoRef),
 ) -> (Perms, bool) {
-    let max = region.max_perms;
+    let sealed = mem.fam(map_vmo).vmos.is_read_only(map_vmo.id);
+    let max = Perms {
+        write: region.max_perms.write && !sealed,
+        ..region.max_perms
+    };
+    // (a region of a VMO sealed while this clone ran may still be writable in a space the seal's walk has not reached: it is not carried over)
+    if sealed && region.perms.write {
+        return (max, true);
+    }
     if mem.ledger().at(|j| j.may_make_exec(job)) {
         return (max, false);
     }
