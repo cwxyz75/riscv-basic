@@ -166,20 +166,8 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
             .map_err(|e| format!("seed {seed}, call {i} ({call:?}): {e}"))?;
         at.set(("observe", i));
         model.observe(&call, ok, a1, a2);
-        if ok
-            && matches!(
-                call.nr,
-                abi::syscall::CHANNEL_READ | abi::syscall::CHANNEL_READ_TXID
-            )
-        {
-            let (list, n) = (
-                if call.nr == abi::syscall::CHANNEL_READ {
-                    call.args[3]
-                } else {
-                    call.args[4]
-                },
-                a2.unwrap_or(0) as usize,
-            );
+        if ok && call.nr == abi::syscall::CHANNEL_READ {
+            let (list, n) = (call.args[3], a2.unwrap_or(0) as usize);
             if n > 0 {
                 if let Ok(raw) = kcore::usercopy::copy_from_user(
                     &mut io.w.aspace,

@@ -39,10 +39,6 @@ fn wide_arguments_are_refused_not_truncated_but_handles_are_full_registers() {
         wide_argument_error(nr::EVENT_SIGNAL, &a(2)),
         Some(Status::InvalidArgs)
     );
-    assert_eq!(
-        wide_argument_error(nr::CHANNEL_READ_TXID, &a(1)),
-        Some(Status::InvalidArgs)
-    );
     // handle arguments: nothing refused by width (the table says BAD_HANDLE for a value that names nothing)
     for (n, i) in [
         (nr::HANDLE_CLOSE, 0),
@@ -312,7 +308,6 @@ const SIG0: u64 = 1 << 24;
 fn every_wide_argument_is_refused_table_driven() {
     // (call, argument index, status): the whole table of `wide_argument_error`, probed one entry at a time, and a clean value passes.
     let table: &[(usize, usize, Status)] = &[
-        (nr::CHANNEL_READ_TXID, 1, Status::InvalidArgs),
         (nr::HANDLE_DUPLICATE, 1, Status::AccessDenied),
         (nr::HANDLE_REPLACE, 1, Status::AccessDenied),
         (nr::EVENT_SIGNAL, 1, Status::InvalidArgs),
@@ -336,61 +331,52 @@ fn every_wide_argument_is_refused_table_driven() {
 }
 
 #[test]
-fn channel_read_txid_picks_its_message_and_orders_its_errors() {
+fn channel_reply_names_its_call_by_id_and_orders_its_errors() {
+    // CALL2: `channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles)`. The id is a whole 64-bit word (no width check); a reply to an id that names no
+    // live call is CALLER_GONE, nothing queued anywhere; a plain message of the same first word is not a call's id.
     let mut w = world();
     let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    w.poke(BASE + 0x800, b"hello!");
     assert_eq!(
-        w.err(nr::CHANNEL_READ_TXID, [y, 7, BASE, 64, BASE + 0x400, 0]),
+        w.err(nr::CHANNEL_REPLY, [y, 7, BASE + 0x800, 6, BASE, 0]),
+        Status::CallerGone,
+        "no call has that id"
+    );
+    assert_eq!(
+        w.err(nr::CHANNEL_REPLY, [y, u64::MAX, BASE + 0x800, 6, BASE, 0]),
+        Status::CallerGone,
+        "the whole word is the id"
+    );
+    // (a plain message with the id's bytes first is not an answer to anything)
+    let mut m = 7u64.to_le_bytes().to_vec();
+    m.extend_from_slice(b"plain");
+    w.poke(BASE + 0x900, &m);
+    w.ok(nr::CHANNEL_WRITE, [x, BASE + 0x900, 13, BASE, 0, 0]);
+    assert_eq!(
+        w.err(nr::CHANNEL_REPLY, [y, 7, BASE + 0x800, 6, BASE, 0]),
+        Status::CallerGone,
+        "a message is not a call"
+    );
+    // nothing reached the caller's end: it is empty, and the plain message is in the server's
+    assert_eq!(
+        w.err(nr::CHANNEL_READ, [x, BASE + 0x100, 64, BASE + 0x200, 0, 0]),
         Status::ShouldWait,
-        "nothing matches, peer alive"
-    );
-    for (tx, body) in [(5u32, b"five"), (7, b"sevn")] {
-        let mut m = tx.to_le_bytes().to_vec();
-        m.extend_from_slice(body);
-        w.poke(BASE + 0x800, &m);
-        w.ok(nr::CHANNEL_WRITE, [x, BASE + 0x800, 8, BASE, 0, 0]);
-    }
-    // the arguments are shifted by one against channel_read: txid, bytes, max_bytes, handles, max_handles
-    let r = w.ok(
-        nr::CHANNEL_READ_TXID,
-        [y, 7, BASE + 0x100, 64, BASE + 0x200, 0],
-    );
-    assert_eq!(r, (Some(8), Some(0)));
-    assert_eq!(
-        &w.peek(BASE + 0x100, 8)[4..],
-        b"sevn",
-        "the later message was taken, the earlier one skipped"
-    );
-    let small = w
-        .call(
-            nr::CHANNEL_READ_TXID,
-            [y, 5, BASE + 0x100, 4, BASE + 0x200, 0],
-        )
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(small, (Status::BufferTooSmall, Some(8), Some(0)));
-    assert_eq!(
-        w.err(nr::CHANNEL_READ_TXID, [y, 5, 0x10, 64, BASE + 0x200, 0]),
-        Status::InvalidArgs
+        "nothing queued at the other end"
     );
     assert_eq!(
-        w.ok(
-            nr::CHANNEL_READ_TXID,
-            [y, 5, BASE + 0x100, 64, BASE + 0x200, 0]
-        )
-        .0,
-        Some(8),
-        "the failures lost nothing"
+        w.err(nr::CHANNEL_REPLY, [y, 7, 0x10, 6, BASE, 0]),
+        Status::InvalidArgs,
+        "an unreadable buffer"
     );
-    // no match and the peer gone: PEER_CLOSED, not a wait that never ends
+    assert_eq!(
+        w.err(nr::CHANNEL_REPLY, [0x999, 7, BASE + 0x800, 6, BASE, 0]),
+        Status::BadHandle
+    );
+    // the peer gone: PEER_CLOSED
     w.ok(nr::HANDLE_CLOSE, [x, 0, 0, 0, 0, 0]);
     assert_eq!(
-        w.err(nr::CHANNEL_READ_TXID, [y, 9, BASE, 64, BASE + 0x200, 0]),
+        w.err(nr::CHANNEL_REPLY, [y, 7, BASE + 0x800, 6, BASE, 0]),
         Status::PeerClosed
-    );
-    assert_eq!(
-        w.err(nr::CHANNEL_READ_TXID, [0x999, 9, BASE, 64, BASE + 0x200, 0]),
-        Status::BadHandle
     );
 }
 

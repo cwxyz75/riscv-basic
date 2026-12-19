@@ -190,7 +190,6 @@ fn model() {
                 b"e".to_vec(),
                 &[ev],
                 &mut jobs,
-                None,
             )
             .unwrap();
         })

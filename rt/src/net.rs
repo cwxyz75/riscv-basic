@@ -250,23 +250,7 @@ impl Net {
                 continue;
             }
             let expired = sys::clock_get() >> 10 > entry >> 32;
-            // (no room for the buffer: the late reply stays in the channel until the next call)
-            let Some(mut buf) = reply_buffer() else {
-                return;
-            };
-            loop {
-                let r = sys::channel_read_txid(
-                    self.ch,
-                    entry as u32,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    core::ptr::null_mut(),
-                    0,
-                );
-                if r.status != 0 && r.status != Status::Retry.code() {
-                    break;
-                }
-            }
+            // (CALL2: a late reply never enters the channel's queue: the kernel answers its sender CALLER_GONE, so there is nothing to take out; the entry only ages)
             if expired {
                 let _ = slot.compare_exchange(entry, 0, Ordering::Relaxed, Ordering::Relaxed);
             }

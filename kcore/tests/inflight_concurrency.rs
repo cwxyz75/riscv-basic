@@ -170,16 +170,8 @@ fn model() {
             let mut ans = Answer::new();
             ans.fit(&shared).unwrap();
             let mut view = View::new(&shared, &timers, &mut ans);
-            hot::channel_write(
-                &mut view,
-                &mut wtable,
-                wa,
-                b"e".to_vec(),
-                &[ev],
-                &mut jobs,
-                None,
-            )
-            .unwrap();
+            hot::channel_write(&mut view, &mut wtable, wa, b"e".to_vec(), &[ev], &mut jobs)
+                .unwrap();
             wtable
         })
     };

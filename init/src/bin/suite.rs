@@ -903,7 +903,14 @@ extern "C" fn big_reply_server(arg: usize) -> ! {
         let r = sys::channel_read(ch, req.as_mut_ptr(), req.len(), core::ptr::null_mut(), 0);
         if r.status == 0 {
             rep[..4].copy_from_slice(&req[..4]);
-            sys::channel_write(ch, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+            sys::channel_reply(
+                ch,
+                r.a3 as u64,
+                rep.as_ptr(),
+                rep.len(),
+                core::ptr::null(),
+                0,
+            );
         } else if st(r) != Some(S::ShouldWait) {
             break;
         }
@@ -6009,10 +6016,12 @@ extern "C" fn reply_wait_server(_: usize) -> ! {
     let mut handle = [0u64; 1];
     let mut handles = 0;
     let mut reply = false;
+    let mut id = 0u64;
     loop {
         let r = if reply {
-            sys::channel_reply_wait(
+            sys::channel_reply_wait_id(
                 b,
+                id,
                 &request,
                 &handle[..handles],
                 port,
@@ -6028,6 +6037,7 @@ extern "C" fn reply_wait_server(_: usize) -> ! {
         let read = sys::channel_read(b, request.as_mut_ptr(), 8, handle.as_mut_ptr(), 1);
         reply = read.status == 0;
         handles = read.a2;
+        id = read.a3 as u64;
         if !reply && st(read) != Some(S::ShouldWait) {
             break;
         }
@@ -6282,11 +6292,18 @@ fn reply_and_wait_write_errors_come_before_the_wait() -> Outcome {
     };
     let r = raw(rt::abi::reply_wait::BYTES_V1 - 8);
     ensure_eq!((st(r), r.a2), (Some(S::InvalidArgs), 0), "a short record");
-    let r = raw(rt::abi::reply_wait::BYTES_V1 + 8);
+    let r = raw(rt::abi::reply_wait::BYTES_V2 + 8);
     ensure_eq!(
         (st(r), r.a2),
         (Some(S::NotSupported), 0),
         "a tail that is not zero"
+    );
+    // (a V1 record, 80 bytes, is still taken: the kernel treats the words past it as zero, so its write is a plain one, CALL2)
+    let r = raw(rt::abi::reply_wait::BYTES_V1);
+    ensure!(
+        st(r) != Some(S::InvalidArgs) && st(r) != Some(S::NotSupported),
+        "a V1 record is a record: {:?}",
+        st(r)
     );
     sys::handle_close(port);
     sys::handle_close(client);
@@ -6367,7 +6384,7 @@ extern "C" fn handle_reply_server(_: usize) -> ! {
             break;
         }
         let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
-        sys::channel_write(b, request.as_ptr(), read.a1, h.as_ptr(), 1);
+        sys::channel_reply(b, read.a3 as u64, request.as_ptr(), read.a1, h.as_ptr(), 1);
     }
     sys::thread_exit(0)
 }
@@ -6406,18 +6423,18 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
         );
         let mut buf = [0u8; 8];
         let mut h = [0u64; 1];
-        let r = sys::channel_read_txid(client, 7, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+        // (the call ended with the refusal: its reply, with the handle, was freed with the record, and none reaches the caller's queue)
+        let r = sys::channel_read(client, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
         ensure_eq!(
-            (r.status, r.a1, r.a2),
-            (0, 4, 1),
-            "the reply survived the refused call, with its handle"
+            st(r),
+            Some(S::ShouldWait),
+            "no reply is queued after the refused call"
         );
         ensure_eq!(
-            st(sys::event_signal(h[0], 0, 1 << 24)),
+            st(sys::event_signal(e, 0, 1 << 24)),
             Some(S::Ok),
-            "the handle is the event"
+            "the event the reply's handle duplicated is still there"
         );
-        ensure_eq!(st(sys::handle_close(h[0])), Some(S::Ok), "and closes");
     }
     sys::handle_close(client);
     ensure_eq!(
@@ -6477,7 +6494,7 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
         "the handle is the event"
     );
     ok(
-        sys::channel_write(server, buf.as_ptr(), 4, core::ptr::null(), 0),
+        sys::channel_reply(server, r.a3 as u64, buf.as_ptr(), 4, core::ptr::null(), 0),
         "the reply",
     )?;
     ensure_eq!(
@@ -6488,6 +6505,194 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
     ensure_eq!(INTR_R1.load(Ordering::SeqCst), 0, "its call succeeded");
     for x in [t, h[0], client, server] {
         sys::handle_close(x);
+    }
+    Ok(())
+}
+
+/// The caller of `a_reply_never_enters_the_callers_queue`: one `channel_call` on the end in [`ACT_B`], its status in `INTR_R1` and the first byte of its reply in `INTR_R2`.
+extern "C" fn reply_id_caller(_: usize) -> ! {
+    let client = ACT_B.load(Ordering::SeqCst);
+    let req = *b"ask!";
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(client, &args);
+    INTR_R1.store(r.status as u32, Ordering::SeqCst);
+    INTR_R2.store(u32::from(reply[0]) | ((r.a1 as u32) << 8), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// CALL2 (acceptance): a call's reply is `channel_reply` by the id `channel_read` gave (a3), staged in the call's record: it never enters the caller's queue, a
+/// reply by an id that names no call (or the call's own after it was answered) is CALLER_GONE, and a plain message does not answer the call.
+fn a_reply_never_enters_the_callers_queue() -> Outcome {
+    let (client, server) = channel()?;
+    ACT_B.store(client, Ordering::SeqCst);
+    INTR_R1.store(u32::MAX, Ordering::SeqCst);
+    let t = new_thread(reply_id_caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 8];
+    let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "the request");
+    ensure_eq!(&buf[..4], b"ask!", "its bytes");
+    let id = r.a3 as u64;
+    ensure!(id != 0, "a call's request has a reply id");
+    // (a plain message the other way, whatever it says, is not the answer; neither is a reply that names another id)
+    ok(
+        sys::channel_write(server, b"\x01\0\0\0plain".as_ptr(), 9, core::ptr::null(), 0),
+        "a plain message",
+    )?;
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id + 1000,
+            b"no".as_ptr(),
+            2,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "an id that names no call"
+    );
+    nap_ticks(3);
+    ensure_eq!(
+        INTR_R1.load(Ordering::SeqCst),
+        u32::MAX,
+        "the caller still waits"
+    );
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id,
+            b"ok".as_ptr(),
+            2,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the reply by its id"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ended"
+    );
+    ensure_eq!(
+        (
+            INTR_R1.load(Ordering::SeqCst),
+            INTR_R2.load(Ordering::SeqCst)
+        ),
+        (0, u32::from(b'o') | (2 << 8)),
+        "the call returned the reply, 2 bytes"
+    );
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id,
+            b"again".as_ptr(),
+            5,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "a second reply to the call that has ended"
+    );
+    // (nothing of the reply is in the caller's queue: only the plain message)
+    let mut got = [0u8; 16];
+    let r = sys::channel_read(client, got.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a3),
+        (0, 9, 0),
+        "the plain message, reply id 0"
+    );
+    ensure_eq!(
+        st(sys::channel_read(
+            client,
+            got.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "and nothing else: the reply never entered the queue"
+    );
+    for h in [t, client, server] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// CALL2 (acceptance): a caller killed while its call waits leaves nothing queued: the request may stay in the server's queue (read or not), a reply to it is
+/// CALLER_GONE, and nothing reaches the caller's end, which the test keeps alive through a handle of its own.
+fn a_killed_caller_leaves_nothing_queued() -> Outcome {
+    for read_first in [true, false] {
+        let (cb, mc) = launch(154)?;
+        let (cl, sv) = channel()?;
+        let keep = ok(
+            sys::handle_duplicate(cl, Rights::SAME.0),
+            "keep the caller's end",
+        )?
+        .a1 as u64;
+        // (the child's server is `cl`: the call goes out on it, and this test is the server on `sv`)
+        ensure_eq!(
+            st(sys::channel_write(mc, b"srv".as_ptr(), 3, &cl, 1)),
+            Some(S::Ok),
+            "hand the child its channel"
+        );
+        ensure!(reports_arrive(sv, 2000), "the child's request arrives");
+        let mut buf = [0u8; 8];
+        let mut id = 0;
+        if read_first {
+            let r = sys::channel_read(sv, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 8), "the request");
+            id = r.a3 as u64;
+        }
+        ok(sys::process_kill(cb, 9), "kill the caller")?;
+        wait_ended(cb, 2000)?;
+        if !read_first {
+            // (a request nobody read stays queued after its caller is gone: it is the server's to read)
+            let r = sys::channel_read(sv, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!(
+                (r.status, r.a1),
+                (0, 8),
+                "the request is still in the queue"
+            );
+            id = r.a3 as u64;
+        }
+        ensure!(id != 0, "the request had a reply id");
+        let handle = event()?;
+        ensure_eq!(
+            st(sys::channel_reply(sv, id, b"late".as_ptr(), 4, &handle, 1)),
+            Some(S::CallerGone),
+            "a reply to the killed caller's call"
+        );
+        ensure_eq!(
+            st(sys::handle_close(handle)),
+            Some(S::BadHandle),
+            "its handle was closed with the refused reply"
+        );
+        ensure_eq!(
+            st(sys::channel_read(
+                keep,
+                buf.as_mut_ptr(),
+                8,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::ShouldWait),
+            "nothing is queued at the caller's end"
+        );
+        for h in [cb, mc, keep, sv] {
+            sys::handle_close(h);
+        }
     }
     Ok(())
 }
@@ -10567,27 +10772,81 @@ fn buffers_are_validated_before_a_read() -> Outcome {
     Ok(())
 }
 
-fn channel_txid_read() -> Outcome {
+/// CALL2 (acceptance): a plain message never answers a call, whatever its first bytes say: the kernel reads no message's bytes. A call's reply is a
+/// `channel_reply` by the id `channel_read` returned (a3, 0 for a plain message).
+fn a_plain_message_with_a_txid_wakes_no_call() -> Outcome {
     let (a, b) = channel()?;
-    let m1 = [7u8, 0, 0, 0, b'f'];
-    let m2 = [9u8, 0, 0, 0, b'r'];
-    sys::channel_write(a, m1.as_ptr(), 5, core::ptr::null(), 0);
-    sys::channel_write(a, m2.as_ptr(), 5, core::ptr::null(), 0);
-    let mut buf = [0u8; 8];
-    let r = sys::channel_read_txid(b, 5, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-    ensure_eq!(st(r), Some(S::ShouldWait), "no message with txid 5");
-    let r = sys::channel_read_txid(b, 9, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    // (the old transaction id of the call, and other first words: all plain)
+    let mut buf = [0u8; 16];
+    let plain = [1u8, 0, 0, 0, b'r', b'e', b'p'];
+    for n in 0..3 {
+        ensure_eq!(
+            st(sys::channel_write(
+                b,
+                plain.as_ptr(),
+                plain.len(),
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "a plain message {n}"
+        );
+    }
+    let req = [1u8, 0, 0, 0, b'q'];
+    let mut reply = [0u8; 16];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 16,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5,
+    };
+    let r = sys::channel_call(a, &args);
     ensure_eq!(
-        (r.status, r.a1, buf[4]),
-        (0, 5, b'r'),
-        "txid 9 skips the older message"
+        st(r),
+        Some(S::TimedOut),
+        "the plain messages did not answer the call"
     );
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    // (the plain messages are still queued, each with reply id 0; the request is in the server's queue, with an id)
+    for n in 0..3 {
+        let r = sys::channel_read(a, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        ensure_eq!(
+            (r.status, r.a1, r.a3),
+            (0, plain.len(), 0),
+            "plain message {n} is still queued, with reply id 0"
+        );
+    }
+    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
     ensure_eq!(
-        (r.status, buf[4]),
-        (0, b'f'),
-        "the skipped message is still first in line"
+        (r.status, r.a1),
+        (0, req.len()),
+        "the request is in the server's queue"
     );
+    ensure!(r.a3 != 0, "a request has a reply id");
+    // (the call has ended: the reply is refused)
+    let r = sys::channel_reply(b, r.a3 as u64, b"x".as_ptr(), 1, core::ptr::null(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::CallerGone),
+        "a reply to a call that has ended"
+    );
+    ensure_eq!(
+        st(sys::channel_read(
+            a,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "nothing reached the caller's queue"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
     Ok(())
 }
 
@@ -10628,19 +10887,13 @@ fn channel_peer_closed() -> Outcome {
         Some(S::PeerClosed),
         "writing to a closed peer"
     );
-    let r = sys::channel_read_txid(b, 1, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-    ensure_eq!(
-        st(r),
-        Some(S::PeerClosed),
-        "a txid read does not wait forever on a closed channel"
-    );
     Ok(())
 }
 
 // --- Waiting and calling, against the kernel-side helper on the bootstrap channel. The
 // helper reads each request (first 4 bytes: a transaction id; 5th byte: the operation) and
 // answers: 'E' echo, 'D' echo after 3 ticks, 'S' stay silent, 'N' send an unrelated message
-// first and then echo, 'C' close its end.
+// first and then echo, 'R' report the status of the last reply it made (CALLER_GONE when the call had ended: CALL2), 'C' close its end.
 
 use rt::abi::signals as sig;
 use rt::{CallArgs, BOOTSTRAP};
@@ -10909,14 +11162,7 @@ fn wait_is_woken_by_a_message() -> Outcome {
         "the reply was due after 3 ticks, wait took {elapsed}"
     );
     let mut buf = [0u8; 64];
-    let r = sys::channel_read_txid(
-        BOOTSTRAP,
-        77,
-        buf.as_mut_ptr(),
-        64,
-        core::ptr::null_mut(),
-        0,
-    );
+    let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
     ensure_eq!(
         (r.status, r.a1, &buf[..7]),
         (0, 7, &m[..7]),
@@ -10945,10 +11191,10 @@ fn channel_call_skips_unrelated_messages() -> Outcome {
     ensure_eq!(
         (r.status, r.a1),
         (0, n),
-        "the call returns the message with its transaction id"
+        "the call returns the reply to its own request, by its reply id"
     );
-    ensure_eq!(&reply[..4], &2u32.to_le_bytes(), "txid 2");
-    // the noise (txid 0xdead) the helper sent first is still queued for an ordinary read
+    ensure_eq!(&reply[..4], &2u32.to_le_bytes(), "the echo of request 2");
+    // the noise (a plain message) the helper sent first is still queued for an ordinary read
     let mut buf = [0u8; 32];
     let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
     ensure_eq!(
@@ -10969,21 +11215,31 @@ fn channel_call_times_out_but_the_request_was_sent() -> Outcome {
         within(sys::clock_get() - t0, 1, 3),
         "it waited about 1 tick"
     );
-    // the request was sent, so the reply still arrives and can be read later
+    // the request was sent; the late reply is refused (CALLER_GONE, to the server) and nothing reaches this end
     ensure_eq!(
-        sys::object_wait(BOOTSTRAP, sig::READABLE, t0 + 100).status,
-        0,
-        "the late reply arrives"
+        sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 20).status,
+        S::TimedOut.code(),
+        "the late reply does not arrive"
     );
-    let r = sys::channel_read_txid(
-        BOOTSTRAP,
-        3,
-        reply.as_mut_ptr(),
-        32,
-        core::ptr::null_mut(),
-        0,
+    let (q, qn) = request(14, b'R', b"");
+    let r = call(&q[..qn], &mut reply, sys::clock_get() + 200);
+    ensure_eq!((r.status, r.a1), (0, qn + 4), "the helper's report");
+    ensure_eq!(
+        i32::from_le_bytes([reply[qn], reply[qn + 1], reply[qn + 2], reply[qn + 3]]),
+        S::CallerGone.code(),
+        "the server's late reply was answered CALLER_GONE"
     );
-    ensure_eq!((r.status, r.a1), (0, n), "and reads");
+    ensure_eq!(
+        st(sys::channel_read(
+            BOOTSTRAP,
+            reply.as_mut_ptr(),
+            32,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "and nothing was queued on this end"
+    );
     let (s, ns) = request(4, b'S', b""); // never answered
     let t1 = sys::clock_get();
     let r = call(&s[..ns], &mut reply, t1 + 4);
@@ -11002,9 +11258,10 @@ fn channel_call_buffer_too_small() -> Outcome {
         (S::BufferTooSmall.code(), n, 0),
         "sizes come back"
     );
+    // (the call ended with the status: the reply that did not fit is dropped with the call's record, never queued)
     let mut buf = [0u8; 32];
-    let r = sys::channel_read_txid(BOOTSTRAP, 5, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
-    ensure_eq!((r.status, r.a1), (0, n), "the reply stayed queued");
+    let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::ShouldWait), "the reply was not queued");
     Ok(())
 }
 
@@ -11073,14 +11330,7 @@ fn channel_call_argument_errors() -> Outcome {
         S::TimedOut.code(),
         "no request was sent: nothing came back"
     );
-    ensure_eq!(
-        st(sys::channel_call(
-            BOOTSTRAP,
-            &args(&m[..3], reply.as_mut_ptr() as u64)
-        )),
-        Some(S::InvalidArgs),
-        "a request under 4 bytes"
-    );
+    // (a request may be any length: the kernel reads no message's bytes, CALL2)
     let bad_record = rt::syscall(
         rt::abi::syscall::CHANNEL_CALL,
         [BOOTSTRAP as usize, 0x10, 0, 0, 0, 0],
@@ -11101,11 +11351,11 @@ fn channel_call_argument_errors() -> Outcome {
     let r = sys::channel_call(BOOTSTRAP, &args(&m[..n], 0x10));
     ensure_eq!(st(r), Some(S::InvalidArgs), "unmapped reply buffer");
     let mut buf = [0u8; 32];
-    let r = sys::channel_read_txid(BOOTSTRAP, 6, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
+    let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
     ensure_eq!(
-        (r.status, r.a1),
-        (0, n),
-        "the reply survived the refused call"
+        st(r),
+        Some(S::ShouldWait),
+        "the refused call's reply was not queued"
     );
     Ok(())
 }
@@ -11161,19 +11411,10 @@ fn wait_and_call_argument_edges() -> Outcome {
         Some(S::Ok) => {}
         Some(S::TimedOut) => {
             ensure_eq!(
-                sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 100).status,
-                0,
-                "the reply still arrives"
+                sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 20).status,
+                S::TimedOut.code(),
+                "the late reply is refused and never queued"
             );
-            let r = sys::channel_read_txid(
-                BOOTSTRAP,
-                11,
-                reply.as_mut_ptr(),
-                32,
-                core::ptr::null_mut(),
-                0,
-            );
-            ensure_eq!((r.status, r.a1), (0, n), "and reads");
         }
         other => ensure!(false, "channel_call with a deadline in the past: {other:?}"),
     }
@@ -27099,7 +27340,8 @@ fn a_reply_wakes_only_its_caller() -> Outcome {
         );
         let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
         if r.status == 0 {
-            asked.push((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), buf[5]));
+            // (the reply id, a3, is what the answer names, not the request's first word)
+            asked.push((r.a3 as u64, buf[5]));
         } else {
             sys::object_wait(server, sig::READABLE, sys::clock_get() + 50);
         }
@@ -27108,15 +27350,15 @@ fn a_reply_wakes_only_its_caller() -> Outcome {
     let before = (sys::debug_stat(1), sys::debug_stat(2));
     let mut spurious_total = 0;
     let mut wakes_total = 0;
-    for (round, &(txid, who)) in asked.iter().rev().enumerate() {
+    for (round, &(id, who)) in asked.iter().rev().enumerate() {
         let mut rep = [0u8; 6];
-        rep[..4].copy_from_slice(&txid.to_le_bytes());
         rep[4] = b'r';
         rep[5] = who;
         let a = (sys::debug_stat(1), sys::debug_stat(2));
         ensure_eq!(
-            st(sys::channel_write(
+            st(sys::channel_reply(
                 server,
+                id,
                 rep.as_ptr(),
                 6,
                 core::ptr::null(),
@@ -37282,6 +37524,7 @@ impl Hostile {
             status: w(0) as i64 as i32,
             a1: w(1) as usize,
             a2: w(2) as usize,
+            a3: 0,
         };
         Ok((st(ret), w(1), w(2)))
     }
@@ -50790,9 +51033,16 @@ extern "C" fn cd_server(_: usize) -> ! {
             };
             let body = proto::net::encode_info(&info);
             let reply = proto::net::encode_reply(txid, 0, &body);
-            sys::channel_write(b, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+            sys::channel_reply(
+                b,
+                r.a3 as u64,
+                reply.as_ptr(),
+                reply.len(),
+                core::ptr::null(),
+                0,
+            );
         } else {
-            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+            sys::channel_reply(b, r.a3 as u64, req.as_ptr(), 4, core::ptr::null(), 0);
         }
     }
     sys::thread_exit(0)
@@ -50963,7 +51213,7 @@ extern "C" fn act_server(_: usize) -> ! {
         }
         let r = sys::channel_read(b, req.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
         if r.status == 0 {
-            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+            sys::channel_reply(b, r.a3 as u64, req.as_ptr(), 4, core::ptr::null(), 0);
             ACT_SERVED.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -58944,7 +59194,7 @@ extern "C" fn bench_call_server(arg: usize) -> ! {
         if r.status != 0 {
             break;
         }
-        sys::channel_write(ch, buf.as_ptr(), r.a1, core::ptr::null(), 0);
+        sys::channel_reply(ch, r.a3 as u64, buf.as_ptr(), r.a1, core::ptr::null(), 0);
     }
     sys::thread_exit(0)
 }
@@ -61154,7 +61404,7 @@ pub fn app_main() -> i32 {
             "buffers_are_validated_before_a_read",
             buffers_are_validated_before_a_read,
         ),
-        ("channel_txid_read", channel_txid_read),
+        ("a_plain_message_with_a_txid_wakes_no_call", a_plain_message_with_a_txid_wakes_no_call),
         ("channel_peer_closed", channel_peer_closed),
         ("registers_survive_a_syscall", registers_survive_a_syscall),
         (
@@ -61260,6 +61510,14 @@ pub fn app_main() -> i32 {
         (
             "a_failed_copy_of_a_reply_puts_it_back_with_its_handles",
             a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
+        ),
+        (
+            "a_reply_never_enters_the_callers_queue",
+            a_reply_never_enters_the_callers_queue,
+        ),
+        (
+            "a_killed_caller_leaves_nothing_queued",
+            a_killed_caller_leaves_nothing_queued,
         ),
         (
             "reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent",

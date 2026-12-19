@@ -1152,7 +1152,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "handle_replace"
         | "channel_write"
         | "channel_read"
-        | "channel_read_txid"
+        | "channel_reply"
         | "channel_call"
         | "event_signal"
         | "timer_set"

@@ -227,30 +227,6 @@ fn two_deferred_readers_of_one_message_deliver_it_once() {
 }
 
 #[test]
-fn a_txid_read_commits_its_own_message_when_another_read_takes_an_earlier_one() {
-    let mut w = world();
-    let (x, y) = w.pair(nr::CHANNEL_CREATE);
-    let mut reply = pattern(2000, 6);
-    reply[..4].copy_from_slice(&9u32.to_le_bytes());
-    send(&mut w, x, b"other", &[]);
-    send(&mut w, x, &reply, &[]);
-    let (r, d) = w.call_split(
-        nr::CHANNEL_READ_TXID,
-        [y, 9, DST, 65536, DST_HANDLES, 8],
-        None,
-        true,
-    );
-    r.unwrap().unwrap();
-    let d = d.unwrap();
-    // another reader takes the front message, which moves the reply's index but not its serial
-    assert_eq!(read_now(&mut w, y).0, b"other");
-    w.copy_out(&d).unwrap();
-    assert_eq!(w.commit(d), Some(Ok((Some(2000), Some(0)))));
-    assert_eq!(w.peek(DST, 2000), reply);
-    check(&mut w);
-}
-
-#[test]
 fn a_peer_that_closes_between_claim_and_commit_changes_nothing() {
     let mut w = world();
     let (x, y) = w.pair(nr::CHANNEL_CREATE);

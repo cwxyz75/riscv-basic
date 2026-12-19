@@ -73,8 +73,6 @@ pub struct Rec {
     /// The next and the previous record on the object's list (arrival order).
     pub next: u32,
     pub prev: u32,
-    /// The next waiter for the same call (same end, same transaction id): the chain of a call entry.
-    pub cnext: u32,
     /// The record is on a list kept under the object's second lock (a port's waiters, `PORTQ`), not in its slot.
     pub q: bool,
 }
@@ -86,7 +84,6 @@ impl Rec {
             on: None,
             next: NIL,
             prev: NIL,
-            cnext: NIL,
             q: false,
         }
     }
@@ -105,7 +102,8 @@ struct Cell {
     via_handle: AtomicU64,
     next: AtomicU32,
     prev: AtomicU32,
-    cnext: AtomicU32,
+    /// The call a `Call` registration waits for (CALL2: the call's reply id, 64 bits; the kind word holds only its tag).
+    call: AtomicU64,
     /// A wake of this record found no room in a caller's answer (`Shared::take_owed`).
     owed: AtomicBool,
     /// The signal word that matched the record's `Mask` and removed it (OLF5; 0: none). Written by the mutation that unlinks the record, under the
@@ -134,7 +132,7 @@ impl Cell {
             via_handle: AtomicU64::new(0),
             next: AtomicU32::new(NIL),
             prev: AtomicU32::new(NIL),
-            cnext: AtomicU32::new(NIL),
+            call: AtomicU64::new(0),
             owed: AtomicBool::new(false),
             matched: latch::Word::new(0),
             bucket: AtomicU32::new(0),
@@ -149,16 +147,16 @@ fn kind_word(k: ObsKind) -> u64 {
     match k {
         ObsKind::Mask(m) => u64::from(m),
         ObsKind::Poller(m) => (1u64 << 32) | u64::from(m),
-        ObsKind::Call(t) => (2u64 << 32) | u64::from(t),
+        ObsKind::Call(_) => 2u64 << 32,
     }
 }
 
-fn kind_of(w: u64) -> ObsKind {
+fn kind_of(w: u64, call: u64) -> ObsKind {
     let arg = w as u32;
     match w >> 32 {
         0 => ObsKind::Mask(arg),
         1 => ObsKind::Poller(arg),
-        _ => ObsKind::Call(arg),
+        _ => ObsKind::Call(call),
     }
 }
 
@@ -310,7 +308,7 @@ impl RecArena {
         let c = self.cell(i as usize)?;
         let on = c.on.load(latch::Ordering::Relaxed).then(|| On {
             obj: ObjId::from_parts(c.obj_index.load(Relaxed), c.obj_gen.load(Relaxed)),
-            kind: kind_of(c.kind.load(Relaxed)),
+            kind: kind_of(c.kind.load(Relaxed), c.call.load(Relaxed)),
             via: Via {
                 table: c.via_table.load(Relaxed),
                 handle: c.via_handle.load(Relaxed),
@@ -321,7 +319,6 @@ impl RecArena {
             on,
             next: c.next.load(Relaxed),
             prev: c.prev.load(Relaxed),
-            cnext: c.cnext.load(Relaxed),
             q: c.q.load(Relaxed),
         })
     }
@@ -335,7 +332,6 @@ impl RecArena {
         self.set_on(i, r.on);
         c.next.store(r.next, Relaxed);
         c.prev.store(r.prev, Relaxed);
-        c.cnext.store(r.cnext, Relaxed);
         c.q.store(r.q, Relaxed);
     }
 
@@ -355,6 +351,9 @@ impl RecArena {
             c.obj_index.store(on.obj.index(), Relaxed);
             c.obj_gen.store(on.obj.gen(), Relaxed);
             c.kind.store(kind_word(on.kind), Relaxed);
+            if let ObsKind::Call(id) = on.kind {
+                c.call.store(id, Relaxed);
+            }
             c.via_table.store(on.via.table, Relaxed);
             c.via_handle.store(on.via.handle, Relaxed);
         }
@@ -451,14 +450,6 @@ impl RecArena {
     pub fn set_prev(&self, i: u32, v: u32) {
         if let Some(c) = self.cell(i as usize) {
             c.prev.store(v, Relaxed);
-        }
-    }
-    pub fn cnext(&self, i: u32) -> u32 {
-        self.cell(i as usize).map_or(NIL, |c| c.cnext.load(Relaxed))
-    }
-    pub fn set_cnext(&self, i: u32, v: u32) {
-        if let Some(c) = self.cell(i as usize) {
-            c.cnext.store(v, Relaxed);
         }
     }
 

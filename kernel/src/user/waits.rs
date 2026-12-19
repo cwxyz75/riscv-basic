@@ -4,9 +4,6 @@ use super::*;
 use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
-/// The next call number of a full-path `channel_call` (U13: call ids need only be unique; the hot calls' own range has the top bit set, `hot::HOT_CALLS`).
-static NEXT_CALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
 /// An R point of the blocking calls (T177): make the calling thread known to the observers, with room for everything it can register or be woken by.
 /// Idempotent; no memory is `NoMemory` and nothing has changed.
 pub(super) fn admit_caller(cx: &mut super::call::CallCx) -> Result<(), ReplyErr> {
@@ -67,7 +64,8 @@ fn register_wait_kind(
         debug_assert!(false, "a thread registers only after it is admitted");
         return thread::Registered::Poll;
     };
-    if matches!(kind, ObsKind::Mask(_)) {
+    if matches!(kind, ObsKind::Mask(_) | ObsKind::Call(_)) {
+        // (CALL2: a call's wait is registered by the request's own take and kept until the call ends; the same look: registered, it stays)
         // (OLF5: a wait that goes round after a wake of another kind may still be listed: it stays listed, so no signal can fall between leaving and
         // joining again. The registration is still right: a match, a handle's removal and a destroyed object all unlink it)
         if objs.view().still_registered(rec) {
@@ -75,7 +73,7 @@ fn register_wait_kind(
             return thread::Registered::Yes;
         }
         // (unlinked: by a match since the look, whose word the registration below would clear? The next look takes it)
-        if objs.view().shared().obs_matched(rec).is_some() {
+        if matches!(kind, ObsKind::Mask(_)) && objs.view().shared().obs_matched(rec).is_some() {
             return thread::Registered::Met;
         }
     }
@@ -1067,18 +1065,44 @@ fn port_wait_many_until(
 /// `channel_reply_wait(record, size)` on the full path (IPF1, OD364): the record read, the message written as `channel_write` writes it, then the wait
 /// of `port_wait_many` ([`reply_wait_wait`]). The write's errors come first and nothing is waited for; `a2` says whether the message was sent.
 pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let rw = match reply_wait_read(cx, a) {
-        Ok(rw) => rw,
-        Err(e) => return Err((e, Some(0), Some(0))),
-    };
-    let mut lent = None;
-    if let Err((e, _, _)) = super::trap::dispatch_free(cx, nr::CHANNEL_WRITE, rw.write, &mut lent) {
-        return Err((e, Some(0), Some(0)));
-    }
+    let wait = reply_wait_send(cx, a)?;
     // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
-    reply_wait_wait(cx, rw.wait)
+    reply_wait_wait(cx, wait)
+}
+
+/// `channel_reply_wait`'s record read and its write half made: the wait half's arguments. The errors say the message was not sent (`a1`, `a2` 0). A frame of its own
+/// (KT13).
+#[inline(never)]
+fn reply_wait_send(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<[u64; 6], ReplyErr> {
+    let (n, args, wait) = match reply_wait_halves(cx, a) {
+        Ok(x) => x,
+        Err(e) => return Err((e, Some(0), Some(0))),
+    };
+    let mut lent = None;
+    if let Err((e, _, _)) = super::trap::dispatch_free(cx, n, args, &mut lent) {
+        return Err((e, Some(0), Some(0)));
+    }
+    if let Some(tag) = lent {
+        // (the reply is staged: what its reader was lent goes back)
+        thread::pi_call_replied(tag.tid as Tid, tag.call_no);
+    }
+    Ok(wait)
+}
+
+/// The record of `channel_reply_wait` split in its halves: the write half's call and arguments, and the wait half's. A frame of its own (KT13).
+#[inline(never)]
+fn reply_wait_halves(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+) -> Result<(usize, [u64; 6], [u64; 6]), Status> {
+    match &reply_wait_read(cx, a) {
+        // (CALL2: a record with a reply id answers that call: the write half is a `channel_reply`)
+        Ok(rw) if rw.reply_id != 0 => Ok((nr::CHANNEL_REPLY, rw.reply_args(), rw.wait)),
+        Ok(rw) => Ok((nr::CHANNEL_WRITE, rw.write, rw.wait)),
+        Err(e) => Err(*e),
+    }
 }
 
 /// The record of `channel_reply_wait` (a frame of its own: KT13).
@@ -1140,9 +1164,13 @@ fn reply_wait_page() -> Result<(), Status> {
 pub(super) fn channel_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // (T215: a big request is copied in before the table's lock, a big reply is copied out after it)
     let staged = super::trap::stage_call_in(a);
-    let r = channel_call_inner(cx, a, staged);
-    // the call is over, whichever way: the priority it lent to the server that read its request goes back (L22; DC1: one take of the donation graph, so after it no
-    // donation for this call can be made)
+    let mut call = None;
+    let r = channel_call_inner(cx, a, staged, &mut call);
+    // the call is over, whichever way: its record is removed from the caller's end (with the wait's registration, and a reply no read took freed: CALL2), and the
+    // priority it lent to the server that read its request goes back (L22; DC1: one take of the donation graph, so after it no donation for this call can be made)
+    if let Some(call) = call {
+        call_end_free(cx, &call);
+    }
     let me = thread::current();
     thread::push_owed(); // (the server the request woke for a hand-off is on this hart: if the caller did not block, other harts are offered it, L24)
     thread::pi_call_end(me);
@@ -1153,15 +1181,24 @@ fn channel_call_inner(
     cx: &mut super::call::CallCx,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
+    made: &mut Option<ksys::Call>,
 ) -> Reply {
     // (before anything is sent: the wait below registers without allocating)
     admit_caller(cx)?;
-    let call = call_send_free(cx, a, staged)?;
+    let call = made.insert(call_send_free(cx, a, staged)?);
     // (the request is queued and this thread blocks next: the server it wakes, made now, runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
-    // Wait for the reply with that transaction id (or the peer closing, or the deadline).
-    call_reply(cx, &call)
+    // Wait for the reply to this call (or the peer closing, or the deadline).
+    call_reply(cx, call)
+}
+
+/// The call's end on the full path: its record out of the caller's end (`ksys::channel_call_end`). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn call_end_free(cx: &mut super::call::CallCx, call: &ksys::Call) {
+    let mut objs = cx.objs();
+    let mut mem = crate::vmofam::Session::call();
+    ksys::channel_call_end(&mut objs, &mut mem, call);
 }
 
 /// The request half of `channel_call`: the call is this thread's in the donation graph **before** its request is queued (a hot read takes no `OBJ0`, so it could
@@ -1174,8 +1211,8 @@ fn call_send_free(
     staged: Option<ksys::Staged>,
 ) -> Result<ksys::Call, ReplyErr> {
     let me = thread::current();
-    let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
-    thread::pi_call_begin(me, id);
+    // (the call's number is the thread's own next: a counter in its donation node, CALL2)
+    let id = thread::pi_call_begin(me);
     call_send_held(cx, (me, id), a, staged).inspect_err(|_| thread::pi_call_end(me))
 }
 
@@ -1196,7 +1233,8 @@ fn call_send_held(
         &mut objs,
         &mut handles,
         (&mut space, &mut mem),
-        (me, id),
+        // (the wait's record: the request's own take registers it on the caller's end, CALL2)
+        (me, id, thread::obs_rec(me)),
         a,
         staged,
         take_interrupt,
@@ -1266,10 +1304,11 @@ fn call_sleep(cx: &mut super::call::CallCx, call: &ksys::Call, me: Tid) {
             let _g = cell.lock();
             ksys::channel_call_ready(reg, cell.held_ref(), call, false)
         },
-        || register_wait_kind(&mut objs, &handles, me, call.ch, ObsKind::Call(call.txid)),
+        || register_wait_kind(&mut objs, &handles, me, call.ch, ObsKind::Call(call.id)),
         call.deadline,
     );
-    forget_wait(&mut objs, me);
+    // (the registration stays until the call ends: `call_end_free`; only the room the sleep gave back is made again)
+    awake(&mut objs);
 }
 
 /// The take of `call_reply`: the reply into the caller's buffers (or claimed for the copy after), and whether the wait goes round again.

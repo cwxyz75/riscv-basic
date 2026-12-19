@@ -26,7 +26,7 @@ use common::Rng;
 use kcore::collect::Pass;
 use kcore::handle::HandleTable;
 use kcore::ipc::{
-    channel_create, channel_read, channel_read_txid, channel_write_from, event_create, hot,
+    channel_create, channel_read, channel_reply_in, channel_write_from, event_create, hot,
 };
 use kcore::job::Jobs;
 use kcore::object::{ObjId, Object, SweepStep};
@@ -183,10 +183,12 @@ enum Op {
         h: Handle,
         handles: usize,
     },
-    ReadTxid {
+    /// A reply to the call with id `id` (usually no call: refused, and what it carries closed).
+    Reply {
         t: usize,
         h: Handle,
-        txid: u32,
+        id: u64,
+        give: Vec<Handle>,
     },
     /// A read whose copy-out of the handle numbers fails: its handles go back into the message.
     ReadFails {
@@ -240,10 +242,11 @@ fn choose(rng: &mut Rng, a: &World) -> Op {
             h: pick(rng, table),
             handles: rng.below(4) as usize,
         },
-        8 => Op::ReadTxid {
+        8 => Op::Reply {
             t,
             h: pick(rng, table),
-            txid: rng.below(3) as u32,
+            id: rng.below(3),
+            give: Vec::new(),
         },
         9 => Op::ReadFails {
             t,
@@ -309,7 +312,15 @@ fn apply(w: &mut World, op: &Op) {
             give,
             call,
         } => {
-            let caller = call.then_some((7, 1));
+            let caller = call.then(|| kcore::observe::CallStart {
+                tid: 7,
+                call_no: 1,
+                rec: None,
+                via: kcore::observe::Via {
+                    table: w.tables[t].id(),
+                    handle: h.0,
+                },
+            });
             let _ = channel_write_from(
                 &mut w.reg.cx(),
                 &mut w.tables[t],
@@ -323,8 +334,17 @@ fn apply(w: &mut World, op: &Op) {
         Op::Read { t, h, handles } => {
             let _ = channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, handles);
         }
-        Op::ReadTxid { t, h, txid } => {
-            let _ = channel_read_txid(&mut w.reg.cx(), &mut w.tables[t], h, txid, 64, 4);
+        Op::Reply { t, h, id, give } => {
+            let _ = channel_reply_in(
+                &mut w.reg.cx(),
+                &mut w.tables[t],
+                h,
+                id,
+                b"r",
+                &give,
+                &mut w.jobs,
+                &mut |_, _| {},
+            );
         }
         Op::ReadFails { t, h } => {
             let r = hot::channel_read(

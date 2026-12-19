@@ -2673,16 +2673,18 @@ fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
     Some(r)
 }
 
-/// The requests the call just read (`channel_read`, `channel_read_txid`) were sent by threads blocked in `channel_call`: each lends its priority to
-/// the calling thread, the one that read the request (L22). Skipped for a caller whose call has ended (its request stayed queued after a timeout).
-fn lend_to_reader(lent: Option<(u64, u64)>) {
-    let Some((caller, call)) = lent else {
-        return;
+/// The request the call just read (`channel_read`) was sent by a thread blocked in `channel_call`: it lends its priority to the calling thread, the one that
+/// read the request (L22). Skipped for a caller whose call has ended (its request stayed queued after a timeout). The request's reply id (0 for a message that
+/// is no call's), which the read returns in `a3` (CALL2).
+fn lend_to_reader(lent: Option<kcore::ipc::CallTag>) -> u64 {
+    let Some(tag) = lent else {
+        return 0;
     };
     let me = thread::current();
     // (DC1: the check that the call is still the caller's and the edge are one take of the graph's lock; the caller's end of the call clears its call
     // and revokes in one take too (`pi_call_end`), so a donation cannot outlive the call it was made for)
-    thread::pi_donate_for_call(caller as Tid, call, me);
+    thread::pi_donate_for_call(tag.tid as Tid, tag.call_no, me);
+    tag.id
 }
 
 pub(super) fn reply(frame: &mut crate::trap::TrapFrame, r: Reply) {
@@ -2787,7 +2789,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_CREATE
         | nr::CHANNEL_WRITE
         | nr::CHANNEL_READ
-        | nr::CHANNEL_READ_TXID
+        | nr::CHANNEL_REPLY
         // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
         | nr::CHANNEL_SET_CAPACITY
         | nr::EVENT_CREATE
@@ -2984,7 +2986,7 @@ pub(super) fn dispatch_free(
     cx: &mut super::call::CallCx,
     n: usize,
     a: [u64; 6],
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
     let mut staged = stage_in(n, a);
     loop {
@@ -3017,10 +3019,19 @@ fn free_object_call(
     // (L22, DC1: the `channel_call` request a read took, returned by the read itself)
     let mut lent = None;
     let result = dispatch_free(cx, n, a, &mut lent);
-    if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
-        lend_to_reader(lent);
-    }
+    let ok = result.is_ok();
     reply(frame, result);
+    match n {
+        // (the request's reply id, in `a3`, for a read that succeeded: 0 for a plain message and for every refusal)
+        nr::CHANNEL_READ => frame.set_a3(if ok { lend_to_reader(lent) } else { 0 }),
+        // (CALL2: the reply is staged in the call's record; the priority its reader was lent goes back)
+        nr::CHANNEL_REPLY => {
+            if let (Some(tag), true) = (lent, ok) {
+                thread::pi_call_replied(tag.tid as Tid, tag.call_no);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The object calls over the call's context (ORG4): the `ksys` entry points over the registry (shared, with the call's own section), the caller's
@@ -3031,7 +3042,10 @@ pub(super) fn dispatch_view(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     let creating = is_creating(n);
     if creating {
@@ -3084,7 +3098,10 @@ fn dispatch_view_routed(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     if let Some(r) = super::proccalls::route(cx, n, a) {
         return r;
@@ -3130,7 +3147,10 @@ fn dispatch_view_in(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     let (mut objs, caller) = cx.split();
     // (`HT` for a call that changes the caller's table: the cell is the caller's own, which lives for the call)
@@ -3162,7 +3182,10 @@ fn view_other(
     caller: &Caller<'_>,
     n: usize,
     a: [u64; 6],
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     match n {
         nr::TIMER_SET => timer_set_call(objs, caller, a),
@@ -3179,7 +3202,7 @@ fn view_other(
 fn commit_free(
     cx: &mut super::call::CallCx,
     d: ksys::Deferred,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> ksys::Committed {
     let (mut objs, caller) = cx.split();
     if caller.aspace.killed().is_some() {
@@ -3206,7 +3229,7 @@ fn commit_free(
 pub(super) fn finish_read_free(
     cx: &mut super::call::CallCx,
     d: ksys::Deferred,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Option<Reply> {
     if let Err(e) = copy_deferred(&d) {
         ksys::deferred_abort(&mut cx.objs(), d);
@@ -3289,7 +3312,10 @@ fn ksys_section(
     p: &Caller<'_>,
     n: usize,
     a: [u64; 6],
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Option<Reply> {
     // (the caller's address space, taken at each reach of its memory and let go after it: after the objects' locks, before the memory locks, OSP4 part 2)
     let mut space = ksys::Spaces::of_cell(p.aspace);
@@ -3303,7 +3329,10 @@ fn ksys_section_in(
     p: &Caller<'_>,
     space: &mut ksys::Spaces,
     (n, a): (usize, [u64; 6]),
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Option<Reply> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
@@ -3329,7 +3358,10 @@ fn ksys_calls(
     n: usize,
     a: [u64; 6],
     ctx: &mut ksys::Ctx<'_, kmem::DirectMap>,
-    (deferred, lent): (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    (deferred, lent): (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Option<Reply> {
     let r = ksys::ipc_call(n, a, ctx);
     if r.is_some() {
