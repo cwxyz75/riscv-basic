@@ -756,10 +756,9 @@ impl Os {
             sys::clock_get() + 2000,
         ) {
             Ok((n, _)) => Some((rb, n)),
-            Err(e) => {
-                if e.not_sent() {
-                    close_all(handles);
-                }
+            Err(_) => {
+                // (a refused request left them ours, a sent one left values that name nothing: closing is right in both cases)
+                close_all(handles);
                 None
             }
         }

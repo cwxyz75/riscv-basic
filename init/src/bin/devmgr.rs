@@ -1060,8 +1060,13 @@ impl DevMgr {
                 let reply = devmgr::encode_claim_pci_reply(txid, &claim).unwrap_or_default();
                 if let rt::service::Sent::Sent = self.core.reply_handles(rq, reply, handles) {
                     // 6. bus mastering last, then the claimant is told the device may start
+                    // (a notice after the reply, not a second reply: the call is answered, so this goes through the claimant's queue)
                     self.bus_master(i);
-                    self.reply(rq, txid, Status::Ok, None);
+                    let _ = self.core.send(
+                        rq.key,
+                        devmgr::reply_bytes(txid, Status::Ok).to_vec(),
+                        None,
+                    );
                 }
                 // (not sent: the connection is closed, and `closed` releases the claim)
             }
