@@ -16039,6 +16039,9 @@ struct AvRig {
     ys: u64,
     /// The VMOs the rig made for the test (`av_make_vmo`, the side VMO): closed by the rig when the test ends, whatever became of it.
     owned: Vec<u64>,
+    /// The pad's VMO (`sw_pad`: committed pages of a job that is not swapped, which leave the hog its room): the rig gives pages of it back where a fill left too little room.
+    pad: u64,
+    pad_pages: u64,
 }
 
 impl AvRig {
@@ -16343,6 +16346,8 @@ fn av_rig_once(
         loc: vec![(0u8, 0u32); (ceiling + over + AV_SIDE_MAX) as usize],
         ys: 0,
         owned: Vec::new(),
+        pad,
+        pad_pages: ceiling0 - 5000,
     };
     av_reset();
     let r = body(&mut rig);
@@ -16381,6 +16386,9 @@ fn av_rig_once(
 fn av_fill_vmo(rig: &mut AvRig, hold_x: bool) -> Result<(u64, u64), Detail> {
     let (v, pages) = av_make_vmo(rig)?;
     av_fill_into(rig, v, pages, hold_x)?;
+    if !hold_x {
+        av_wait_slots_full(rig);
+    }
     Ok((v, pages))
 }
 
@@ -16636,6 +16644,28 @@ fn av_s4_setup(rig: &mut AvRig) -> Result<u64, Detail> {
     av_s4_setup_with(rig, 0).map(|(v, _)| v)
 }
 
+/// The pages of room the tests' helper threads (stacks, records) have after a fill, at least.
+const AV_ROOM_FOR_THREADS: u64 = 128;
+
+/// After a fill: wait, answering the writes, until every slot of the two areas is in use and no write is in flight (the fill ends
+/// when the filler has written its last page; the pages the machine still holds beyond the hog's room are written out by its idle harts, a batch at a time, as they wake, and the
+/// slots fill up as that goes). The checks that follow are exact: this waits for the machine's own counts to get there, up to 30 s, and they fail as before if
+/// it does not (T382).
+fn av_wait_slots_full(rig: &mut AvRig) {
+    rig.wait_serving_writes(30_000, &|_| {
+        sys::debug_stat(296) >= 2 * AV_S4_SLOTS && sys::debug_stat(298) == 0
+    });
+    // (the room the tests' own threads need, their stacks and records charged to the commit: unloaded a fill leaves about 200 pages, loaded 30 to 50, which the first test's
+    // helpers use up. The pad is the rig's own and committed with frames: pages of it given back are room, whatever the noise of the measure was)
+    let room = sys::debug_stat(332);
+    if room < AV_ROOM_FOR_THREADS && rig.pad_pages > 0 {
+        let n = (AV_ROOM_FOR_THREADS - room).min(rig.pad_pages);
+        let _ = sys::vmo_decommit(rig.pad, (rig.pad_pages - n) * 4096, n * 4096);
+        rig.pad_pages -= n;
+        reclaim_settle();
+    }
+}
+
 /// [`av_s4_setup`] with a second VMO of `side` pages (0: none) made and written before the fill, so that some of its pages are out on swap when the fill is done: a
 /// page of another VMO **family** than the fill's (the families' locks are not one: a starved entry for the second's page and the answer of a write of the first's do
 /// not meet at a lock). The word of the side VMO's page `p` is `side_base + p + 1`; returns the fill's VMO and the side VMO.
@@ -16656,6 +16686,7 @@ fn av_s4_setup_with(rig: &mut AvRig, side: u64) -> Result<(u64, u64), Detail> {
         AV_FILL_BASE.store(0, Ordering::SeqCst);
     }
     av_fill_into(rig, v, pages, false)?;
+    av_wait_slots_full(rig);
     ensure_eq!(
         {
             let used = sys::debug_stat(296);
