@@ -2656,6 +2656,19 @@ impl<T: Object> Registry<T> {
             .collect()
     }
 
+    /// [`Registry::live_ids`] that is refused rather than aborting: `None` when the heap has no room for the list (a report built on a machine with no memory left
+    /// must not panic the kernel, which `live_ids`'s infallible pushes do).
+    pub fn try_live_ids(&self) -> Option<ChunkVec<ObjId>> {
+        let mut out = ChunkVec::new();
+        for i in 0..self.cells.len() {
+            if let Some(id) = self.live_at(i) {
+                out.try_reserve(1).ok()?;
+                out.push(id);
+            }
+        }
+        Some(out)
+    }
+
     pub fn live(&self) -> usize {
         self.shared.live()
     }
