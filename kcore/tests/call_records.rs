@@ -1078,3 +1078,165 @@ fn a_claimed_call_put_back_and_resumed_is_never_withdrawn() {
     );
     w.end(id);
 }
+
+// ---- follow-up to the CALL3 review: audits, spent values, the job's credit, the handle a resume names ----
+
+impl World {
+    /// Every channel end's own audit (the parked list, its count, the staged replies' count: `CallMap::audit`) and the bound index's.
+    fn audit_ends(&self, what: &str) {
+        if let Err(e) = kcore::ipc::audit_bound_index(&self.reg.reg) {
+            panic!("{what}: {e}");
+        }
+    }
+
+    /// `h` closed, as the kernel's close does: its bindings end, and the parked calls made through it are abandoned.
+    fn close_handle(&mut self, h: Handle) {
+        let mut c = self.reg.cx();
+        self.caller.close(&mut c, h).unwrap();
+        c.release_noted();
+        let gone = c.take_gone();
+        end_bindings_made_through(&mut c, &mut self.jobs, &gone);
+        c.put_gone(gone);
+        c.release_noted();
+    }
+}
+
+/// The end's list of parked calls, its count and the count of staged replies stay the records' own through park, reply, resume, end and abandon (the audit of
+/// `CallMap`, reached through the channels' audit: a mutation that leaves a removed record on the list or in the count fails here).
+#[test]
+fn the_ends_audit_follows_a_call_through_park_reply_resume_end_and_abandon() {
+    let mut w = world();
+    let end = w.caller_end();
+    w.audit_ends("start");
+    let ids: Vec<u64> = (1..=3u64)
+        .map(|n| {
+            let id = w.call_with(n, &[]);
+            assert_eq!(w.serve(), id);
+            assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+            w.audit_ends("parked");
+            id
+        })
+        .collect();
+    w.reply(ids[0], &[]).unwrap();
+    w.audit_ends("a parked call with its reply");
+    // one resumed, one ended by hand (a fifth park's eviction), one abandoned by the close of its handle
+    assert!(call_resume(&w.reg.cx().view(), end, ids[0], CALLER).is_ok());
+    w.audit_ends("resumed");
+    {
+        let mut c = w.reg.cx();
+        call_end(&mut c.view(), end, ids[0], &mut w.jobs);
+        c.release_noted();
+    }
+    w.audit_ends("a resumed call ended");
+    {
+        let mut c = w.reg.cx();
+        call_end(&mut c.view(), end, ids[1], &mut w.jobs);
+        c.release_noted();
+    }
+    w.audit_ends("a parked call ended");
+    let a = w.a;
+    w.close_handle(a);
+    w.audit_ends("a parked call abandoned by the close");
+}
+
+/// A held slot stays behind in a clone with its value **spent**: a handle made in the clone afterwards is never the value the source's call holds the slot for (H2).
+#[test]
+fn a_held_slots_value_is_spent_in_a_clone() {
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let _id = w.call_with(1, &[ev]);
+    let mut clone = HandleTable::new(w.caller.handle_limit());
+    clone
+        .clone_begin(w.caller.slot_count(), w.caller.handle_limit())
+        .unwrap();
+    while !clone.clone_reserve(|_| Ok(())).unwrap() {}
+    {
+        let mut c = w.reg.cx();
+        while !clone.clone_slice(&w.caller, &mut c, None).unwrap() {}
+    }
+    for _ in 0..8 {
+        let h = event_create(&mut w.reg.cx(), &mut clone).unwrap();
+        assert_ne!(h, ev, "the clone issued the value the source's call holds");
+    }
+}
+
+/// A withdraw gives the queued request's charge back to the receiving end's job, as a read's take does.
+#[test]
+fn a_withdraw_credits_the_job_that_paid_for_the_queued_request() {
+    use kcore::job::{JobId, Limits, Payer, Resource};
+    let mut w = world();
+    let j = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    // (both ends of a channel made in the job `j`: the receiving end's job pays for what is queued in it)
+    let mut reg = KOwned::new();
+    reg.cx().obs_enable().unwrap();
+    reg.cx().obs_admit(CALLER).unwrap();
+    let mut caller = HandleTable::new(64);
+    let (a, hb) = {
+        let mut q = Quota::new(&mut w.jobs, Payer::unpoliced(j));
+        channel_create_in(&mut reg.cx(), &mut caller, &mut q).unwrap()
+    };
+    let mut server = HandleTable::new(64);
+    let e = caller.remove_for_transfer(&mut reg, hb).unwrap();
+    let b = server.insert(&mut reg, e.obj, e.rights).unwrap();
+    w.reg = reg;
+    w.caller = caller;
+    w.server = server;
+    w.a = a;
+    w.b = b;
+    let used = |w: &World| w.jobs.usage(j).unwrap().get(Resource::IpcBytes);
+    assert_eq!(used(&w), 0);
+    let id = w.call_with(1, &[]);
+    assert!(used(&w) > 0, "the queued request is charged to the job");
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Withdrawn);
+    assert_eq!(used(&w), 0, "the withdraw credited the job");
+    w.audit_ends("withdrawn");
+}
+
+/// A resume through another handle of the end makes the call that handle's: closing the handle it was first made through leaves it, closing the one it was resumed
+/// through (and parked again) abandons it.
+#[test]
+fn a_call_resumed_through_another_handle_is_abandoned_with_that_handle() {
+    for close_resumed_handle in [false, true] {
+        let mut w = world();
+        let other = w
+            .caller
+            .duplicate(&mut w.reg.cx(), w.a, abi::rights::Rights::SAME)
+            .unwrap();
+        let end = w.caller_end();
+        let id = w.call_with(1, &[]);
+        assert_eq!(w.serve(), id);
+        assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+        let via = Via {
+            table: w.caller.id(),
+            handle: other.0,
+        };
+        call_resume_via(&w.reg.cx().view(), end, id, CALLER, Some(via)).unwrap();
+        assert_eq!(
+            w.interrupt(id, &[]),
+            Interrupt::Parked,
+            "a resumed call that was read parks again, never withdrawn"
+        );
+        let (closed, kept) = if close_resumed_handle {
+            (other, w.a)
+        } else {
+            (w.a, other)
+        };
+        w.close_handle(closed);
+        w.audit_ends("closed");
+        if close_resumed_handle {
+            assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
+        } else {
+            w.reply(id, &[]).unwrap();
+            assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+        }
+        let _ = kept;
+    }
+}

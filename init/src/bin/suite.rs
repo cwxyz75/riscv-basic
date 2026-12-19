@@ -25312,6 +25312,11 @@ fn an_unread_request_is_withdrawn_with_its_handles() -> Outcome {
         NOT_DELIVERED,
         "NOT_DELIVERED: the server had not read the request"
     );
+    ensure_eq!(
+        S::from_code(CP_ST[0].load(Ordering::SeqCst) as i32),
+        Some(S::NotDelivered),
+        "the status is NOT_DELIVERED by name"
+    );
     ensure_eq!(CP_A3[0].load(Ordering::SeqCst), 0, "nothing is kept");
     ensure_eq!(
         CP_ST[1].load(Ordering::SeqCst),
@@ -25533,6 +25538,73 @@ fn closing_the_channel_abandons_its_parked_calls() -> Outcome {
         "with its reply"
     );
     sys::handle_close(other);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// CALL3: an interrupt after the server read the request answers INTERRUPTED, with the call's id in `a1` and in `a3` (the call is kept: the resume tests take its reply).
+fn an_interrupted_call_after_the_read_answers_interrupted_with_its_id() -> Outcome {
+    extern "C" fn caller(_: usize) -> ! {
+        let mut rep = [0u8; 8];
+        let args = CallArgs {
+            req_bytes: b"ask!".as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 4,
+            req_nhandles: 0,
+            rep_bytes: rep.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 20_000,
+        };
+        let r = sys::channel_call(CP_CH[0].load(Ordering::SeqCst), &args);
+        CP_ST[0].store(r.status as u32, Ordering::SeqCst);
+        CP_ID[0].store(r.a1 as u64, Ordering::SeqCst);
+        CP_A3[0].store(r.a3 as u64, Ordering::SeqCst);
+        CP_END.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    cp_reset();
+    let (client, server) = channel()?;
+    CP_CH[0].store(client, Ordering::SeqCst);
+    let t = new_thread(caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 16];
+    let r = ok(
+        sys::channel_read(server, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    cp_finish(t)?;
+    ensure_eq!(
+        S::from_code(CP_ST[0].load(Ordering::SeqCst) as i32),
+        Some(S::Interrupted),
+        "a call the server read is interrupted, not withdrawn"
+    );
+    ensure_eq!(
+        CP_ID[0].load(Ordering::SeqCst),
+        r.a3 as u64,
+        "its id is in a1"
+    );
+    ensure_eq!(CP_A3[0].load(Ordering::SeqCst), r.a3 as u64, "and in a3");
+    // (the thread has ended: its parked call went with it)
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            r.a3 as u64,
+            b"x".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "the thread's exit abandoned the call"
+    );
+    sys::handle_close(client);
     sys::handle_close(server);
     Ok(())
 }
@@ -63171,6 +63243,10 @@ pub fn app_main() -> i32 {
         (
             "an_unread_request_is_withdrawn_with_its_handles",
             an_unread_request_is_withdrawn_with_its_handles,
+        ),
+        (
+            "an_interrupted_call_after_the_read_answers_interrupted_with_its_id",
+            an_interrupted_call_after_the_read_answers_interrupted_with_its_id,
         ),
         (
             "an_interrupted_call_is_resumed_and_gets_its_reply",
