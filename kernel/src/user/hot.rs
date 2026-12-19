@@ -993,9 +993,9 @@ fn read_take(
     max: (usize, usize),
 ) -> Result<hot::HeldRead, HotError> {
     let _pin = klock::kdomain::pin();
-    let v = View::new(cx.shared, cx.timers, ans);
+    let mut v = View::new(cx.shared, cx.timers, ans);
     hot::read_begin(
-        &v,
+        &mut v,
         cx.ht,
         ch,
         (reply != 0).then_some(reply),

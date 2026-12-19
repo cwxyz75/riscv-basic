@@ -1362,7 +1362,7 @@ fn a_call_is_numbered_by_the_number_it_is_given() {
         let mut oc = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
         let mut v = oc.view();
         let r = kcore::ipc::hot::read_begin(
-            &v,
+            &mut v,
             p.handles.held_ref(),
             abi::Handle(server),
             None,
