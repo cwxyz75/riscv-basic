@@ -6769,6 +6769,83 @@ fn reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent() -> O
         "INTERRUPTED, the message sent"
     );
     sys::handle_close(t);
+    // CALL2, CALL4: with the record's reply id (its V2 word) the write half answers the call of that id: the caller gets it from its call record (nothing is
+    // queued at its end), the reply is `sent`, and the wait ends as before (here at its deadline).
+    static CALL_R: AtomicU32 = AtomicU32::new(u32::MAX);
+    static CALL_CH: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn calls_once(_: usize) -> ! {
+        let client = CALL_CH.load(Ordering::SeqCst);
+        let mut rep = [0u8; 16];
+        let r = rt::rpc::call(
+            client,
+            b"ask!",
+            &[],
+            &mut rep,
+            &mut [],
+            sys::clock_get() + 5000,
+        );
+        match r {
+            Ok((n, _)) if &rep[..n] == b"answer" => CALL_R.store(0, Ordering::SeqCst),
+            Ok(_) => CALL_R.store(1, Ordering::SeqCst),
+            Err(e) => CALL_R.store(e.status() as u32, Ordering::SeqCst),
+        }
+        sys::thread_exit(0)
+    }
+    CALL_CH.store(client, Ordering::SeqCst);
+    CALL_R.store(u32::MAX, Ordering::SeqCst);
+    let t = new_thread(calls_once, 0)?;
+    ensure_eq!(
+        sys::object_wait(server, sig::READABLE, sys::clock_get() + 5000).status,
+        0,
+        "the call's request arrives"
+    );
+    let mut rb = [0u8; 16];
+    let rr = sys::channel_read(server, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
+    ensure!(
+        rr.status == 0 && &rb[..rr.a1] == b"ask!" && rr.a3 != 0,
+        "the request comes with its reply id"
+    );
+    let t0 = sys::clock_get();
+    let r = sys::channel_reply_wait_id(
+        server,
+        rr.a3 as u64,
+        b"answer",
+        &[],
+        port,
+        &mut packets,
+        t0 + 20,
+    );
+    ensure_eq!(
+        (st(r), r.a1, r.a2),
+        (Some(S::TimedOut), 0, 1),
+        "the reply with a reply id is sent, and the wait ends at its deadline"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ends"
+    );
+    ensure_eq!(CALL_R.load(Ordering::SeqCst), 0, "the call got the reply");
+    // (the same id again: the call has its reply and is over)
+    let again =
+        sys::channel_reply_wait_id(server, rr.a3 as u64, b"twice", &[], port, &mut packets, 0);
+    ensure_eq!(
+        (st(again), again.a2),
+        (Some(S::CallerGone), 0),
+        "a second reply to the call is CALLER_GONE, and nothing is waited for"
+    );
+    ensure_eq!(
+        st(sys::channel_read(
+            client,
+            rb.as_mut_ptr(),
+            rb.len(),
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "nothing was queued at the caller's end"
+    );
+    sys::handle_close(t);
     sys::handle_close(port);
     sys::handle_close(client);
     sys::handle_close(server);
@@ -18847,7 +18924,8 @@ struct FakeRing {
 }
 
 enum FakeHeld {
-    Channel(Vec<u8>),
+    /// A request read from the channel and the reply id of its call.
+    Channel(Vec<u8>, u64),
     Ring(blk::ring::Entry),
 }
 
@@ -18880,8 +18958,9 @@ impl FakeDisk {
         blk::Status::Ok
     }
 
-    fn reply(&self, bytes: &[u8]) {
-        let _ = sys::channel_write(self.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+    /// The reply to the call `rid` (the driver's client calls, CALL2: a reply never goes through the caller's queue).
+    fn reply(&self, rid: u64, bytes: &[u8]) {
+        let _ = rt::service::answer(self.ch, rid, bytes, &[]);
     }
 
     fn sectors(&self) -> u64 {
@@ -18902,6 +18981,7 @@ impl FakeDisk {
             return r.status() == Some(S::ShouldWait);
         }
         msg.truncate(r.a1);
+        let rid = r.a3 as u64;
         let Ok(req) = blk::decode_request(&msg) else {
             return false;
         };
@@ -18915,19 +18995,19 @@ impl FakeDisk {
             blk::Op::Flush => Vec::new(),
             blk::Op::Read { sector, count } => {
                 if FAKE_HOLD.load(Ordering::SeqCst) {
-                    held.push(FakeHeld::Channel(msg.clone()));
+                    held.push(FakeHeld::Channel(msg.clone(), rid));
                     FAKE_HELD.fetch_add(1, Ordering::SeqCst);
                     return true;
                 }
                 let Some(data) = self.read(sector, count) else {
-                    self.reply(&blk::encode_reply(req.txid, blk::Status::IoError, &[]));
+                    self.reply(rid, &blk::encode_reply(req.txid, blk::Status::IoError, &[]));
                     return true;
                 };
                 data
             }
             blk::Op::Write { sector, data, .. } => {
                 let st = self.write(sector, data);
-                self.reply(&blk::encode_reply(req.txid, st, &[]));
+                self.reply(rid, &blk::encode_reply(req.txid, st, &[]));
                 return true;
             }
             blk::Op::Attach { data_bytes } => {
@@ -18947,7 +19027,7 @@ impl FakeDisk {
                 return true;
             }
         };
-        self.reply(&blk::encode_reply(req.txid, blk::Status::Ok, &body));
+        self.reply(rid, &blk::encode_reply(req.txid, blk::Status::Ok, &body));
         true
     }
 
@@ -19028,14 +19108,17 @@ impl FakeDisk {
                     let _ = sys::event_signal(self.wake, rt::ring::DOORBELL, 0);
                     for h in core::mem::take(&mut held) {
                         match h {
-                            FakeHeld::Channel(msg) => {
+                            FakeHeld::Channel(msg, rid) => {
                                 if let Ok(blk::Request {
                                     txid,
                                     op: blk::Op::Read { sector, count },
                                 }) = blk::decode_request(&msg)
                                 {
                                     let data = self.read(sector, count).unwrap_or_default();
-                                    self.reply(&blk::encode_reply(txid, blk::Status::Ok, &data));
+                                    self.reply(
+                                        rid,
+                                        &blk::encode_reply(txid, blk::Status::Ok, &data),
+                                    );
                                 }
                             }
                             FakeHeld::Ring(e) => {
@@ -34468,7 +34551,7 @@ fn memfsd_refuses_endpoints_it_cannot_serve_and_orphans() -> Outcome {
         "mkdir in an orphan"
     );
     d.close();
-    // a reply that arrives after its caller gave up is not taken for the next answer
+    // a reply to a plain write is not taken for a call's answer
     let mut f = tmp
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
@@ -34488,8 +34571,16 @@ fn memfsd_refuses_endpoints_it_cannot_serve_and_orphans() -> Outcome {
     ensure_eq!(
         f.size(),
         Ok(5),
-        "the stale reply was discarded, not returned"
+        "a call is answered by its own reply id: the plain write's reply, queued, is not taken for it"
     );
+    // (and that reply waits in the queue for whoever wrote the request: a call's reply never goes there, a plain exchange's always does)
+    let w = sys::object_wait(f.ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "the plain write's reply is queued");
+    let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(f.ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "read it");
+    let queued = proto::file::decode_reply(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(queued.txid, 0xffff_ffff, "it is the plain write's own");
     Ok(())
 }
 
@@ -35539,12 +35630,24 @@ fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
         sys::clock_get() - t0
     );
     // the slow client eventually reads every reply, in order
+    // (its requests were plain writes, so its replies are plain writes: it reads them from its own queue, as a client that writes and reads does; a
+    // `channel_call` has no queue of replies to be slow about)
     let mut got = 0u32;
-    let mut slow = slow;
     while got < 12 {
-        let a = slow.read_next_reply().map_err(|e| msg_e(e, line!()))?;
-        ensure_eq!(a.status, 0, "reply {got}");
-        ensure_eq!(a.payload.len(), 32 * 1024, "its length");
+        let w = sys::object_wait(
+            slow.ch,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 10_000,
+        );
+        ensure_eq!(w.status, 0, "a reply {got}");
+        let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read(slow.ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), 1);
+        ensure_eq!(r.status, 0, "read reply {got}");
+        let reply = proto::file::decode_reply(&buf[..r.a1]).map_err(|_| msg_e(-4, line!()))?;
+        ensure_eq!(reply.txid, 1000 + got, "in order");
+        ensure_eq!(reply.status, 0, "reply {got}");
+        ensure_eq!(reply.payload.len(), 32 * 1024, "its length");
         got += 1;
     }
     Ok(())
@@ -54178,8 +54281,9 @@ fn serve_spawns(
                     }
                 };
                 let m = proto::spawn::encode_reply(txid, status, 0);
+                // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
                 ensure_eq!(
-                    sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0).status,
+                    rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
                     0,
                     "the signal reply"
                 );
@@ -54209,7 +54313,7 @@ fn serve_spawns(
         };
         let m = proto::spawn::encode_reply(req.txid, 0, pid);
         ensure_eq!(
-            sys::channel_write(ch, m.as_ptr(), m.len(), &p, 1).status,
+            rt::service::answer(ch, r.a3 as u64, &m, &[p]).status,
             0,
             "the spawn reply"
         );
@@ -55572,6 +55676,247 @@ fn fork_shares_file_offsets() -> Outcome {
         code,
         0,
         "ctest fork offsets exits 0 (4/7/9: a child's check failed, 5: the child's read did not move our offset, 8: its seek did not, 10: its close closed ours)"
+    );
+    Ok(())
+}
+
+/// CALL4, CALL3 (OD421, OD379): an interrupted file call. Interrupted before the server read the request, it is withdrawn: NOT_DELIVERED, nothing kept, nothing
+/// left in the server's queue, and the call may be made again. Interrupted after the server read it, it is kept: INTERRUPTED, the connection names the call
+/// (`Fs::kept`), and `Fs::resume` waits for its reply again, sending nothing, and gives the reply the server made.
+fn an_interrupted_file_call_resumes() -> Outcome {
+    static CH: AtomicU64 = AtomicU64::new(0);
+    static SRV: AtomicU64 = AtomicU64::new(0);
+    static SERVER_READ: AtomicU32 = AtomicU32::new(0);
+    static STATUS: AtomicU32 = AtomicU32::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static RESUMED: AtomicU32 = AtomicU32::new(u32::MAX);
+    static RESUMED_A: AtomicU64 = AtomicU64::new(0);
+    static ENDED: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn caller(arg: usize) -> ! {
+        let mut fs = rt::fs::Fs::new(CH.load(Ordering::SeqCst));
+        let r = fs.call(proto::file::op::SYNC, 0, 0, 0, 0, &[], None);
+        STATUS.store(r.map_or_else(|e| e as u32, |_| 0), Ordering::SeqCst);
+        KEPT.store(fs.kept().unwrap_or(0), Ordering::SeqCst);
+        if arg == 1 && fs.kept().is_some() {
+            match fs.resume() {
+                Ok(a) => {
+                    RESUMED_A.store(a.a, Ordering::SeqCst);
+                    RESUMED.store(a.status as u32, Ordering::SeqCst);
+                }
+                Err(e) => RESUMED.store(e as u32, Ordering::SeqCst),
+            }
+        }
+        ENDED.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    extern "C" fn file_server(_: usize) -> ! {
+        let ch = SRV.load(Ordering::SeqCst);
+        let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 20_000);
+        let mut buf = [0u8; 64];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if w.status != 0 || r.status != 0 {
+            sys::thread_exit(1)
+        }
+        SERVER_READ.store(1, Ordering::SeqCst);
+        // (the reply comes after the caller has been interrupted)
+        nap_ticks(100);
+        let txid = proto::file::peek_txid(&buf[..r.a1]).unwrap_or(0);
+        let reply = proto::file::Reply {
+            txid,
+            status: 0,
+            a: 42,
+            payload: &[],
+        }
+        .encode()
+        .unwrap_or_default();
+        rt::service::answer(ch, r.a3 as u64, &reply, &[]);
+        sys::thread_exit(0)
+    }
+    let (client, server) = channel()?;
+    CH.store(client, Ordering::SeqCst);
+    SRV.store(server, Ordering::SeqCst);
+    // (1) nobody has read the request: the interrupt takes it back
+    let t = new_thread(caller, 0)?;
+    nap_ticks(30);
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the interrupt ended the call"
+    );
+    sys::handle_close(t);
+    ensure_eq!(
+        STATUS.load(Ordering::SeqCst) as i32,
+        S::NotDelivered.code(),
+        "NOT_DELIVERED: nothing was sent"
+    );
+    ensure_eq!(KEPT.load(Ordering::SeqCst), 0, "and nothing is kept");
+    let mut b = [0u8; 64];
+    let r = sys::channel_read(server, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::ShouldWait),
+        "the request left the server's queue"
+    );
+    // (2) the server has read it: the call is kept, and resumed
+    ENDED.store(0, Ordering::SeqCst);
+    let srv = new_thread(file_server, 0)?;
+    let t = new_thread(caller, 1)?;
+    let until = sys::clock_get() + 5000;
+    while SERVER_READ.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        nap_ticks(5);
+    }
+    ensure_eq!(
+        SERVER_READ.load(Ordering::SeqCst),
+        1,
+        "the server read the request"
+    );
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000).status,
+        0,
+        "the caller ends (interrupted, then resumed)"
+    );
+    ensure_eq!(ENDED.load(Ordering::SeqCst), 1, "it ran to its end");
+    ensure_eq!(
+        STATUS.load(Ordering::SeqCst) as i32,
+        S::Interrupted.code(),
+        "INTERRUPTED: the server had begun to read"
+    );
+    ensure!(
+        KEPT.load(Ordering::SeqCst) != 0,
+        "the connection names the kept call"
+    );
+    ensure_eq!(
+        RESUMED.load(Ordering::SeqCst),
+        0,
+        "the resumed call's reply status"
+    );
+    ensure_eq!(
+        RESUMED_A.load(Ordering::SeqCst),
+        42,
+        "the server's own reply, not a second one"
+    );
+    // nothing was sent again: the server read one request in all
+    let r = sys::channel_read(server, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::ShouldWait), "the request was not sent again");
+    sys::object_wait(srv, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(t);
+    sys::handle_close(srv);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// CALL4 (OD421): a server's reply to a call that has timed out is no error: the kernel answers CALLER_GONE, the runtime drops the reply, counts it
+/// (`Core::callers_gone`) and serves on. A `Core` runs in a thread here, its one connection the server end of a channel; a call that the server answers
+/// at once is answered, one that it answers after the caller's deadline times out and is counted, and a call after that is answered as the first was.
+fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
+    use rt::service::{Core, Service};
+    static GONE: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SERVE_PORT: AtomicU64 = AtomicU64::new(0);
+    static SERVE_CH: AtomicU64 = AtomicU64::new(0);
+    struct Slow {
+        core: Core<()>,
+    }
+    impl Service for Slow {
+        type Conn = ();
+        fn core(&mut self) -> &mut Core<()> {
+            &mut self.core
+        }
+        fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            // (the second byte says how long the server takes)
+            if msg.get(4) == Some(&1) {
+                nap_ticks(300);
+            }
+            let _ = self.core.reply_copy(key, msg, None);
+        }
+        fn closed(&mut self, _conn: ()) {}
+        fn tick(&mut self) {
+            GONE.store(self.core.callers_gone(), Ordering::SeqCst);
+        }
+    }
+    extern "C" fn serve(_: usize) -> ! {
+        let mut s = Slow {
+            core: Core::new(
+                SERVE_PORT.load(Ordering::SeqCst),
+                svc::Limits::NONE,
+                256,
+                4,
+                30_000,
+            ),
+        };
+        let _ = s
+            .core
+            .add_conn(SERVE_CH.load(Ordering::SeqCst), svc::ROOT, ());
+        let code = rt::service::run(&mut s);
+        sys::thread_exit(code)
+    }
+    let call = |ch: u64, slow: u8, ms: u64| {
+        let req = [7u8, 0, 0, 0, slow, 0, 0, 0];
+        let mut rep = [0u8; 16];
+        let r = rt::rpc::call(ch, &req, &[], &mut rep, &mut [], sys::clock_get() + ms);
+        r.map(|(n, _)| rep[..n].to_vec()).map_err(|e| e.status())
+    };
+    let (client, server) = channel()?;
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    GONE.store(u64::MAX, Ordering::SeqCst);
+    SERVE_PORT.store(port, Ordering::SeqCst);
+    SERVE_CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    ensure_eq!(
+        call(client, 0, 5000),
+        Ok(alloc::vec![7u8, 0, 0, 0, 0, 0, 0, 0]),
+        "a call the server answers at once"
+    );
+    ensure_eq!(
+        call(client, 1, 40),
+        Err(S::TimedOut.code()),
+        "a call the server answers late times out"
+    );
+    // (the server wakes from its nap, replies to a call that has ended, and counts it)
+    let until = sys::clock_get() + 5000;
+    while GONE.load(Ordering::SeqCst) != 1 && sys::clock_get() < until {
+        nap_ticks(10);
+    }
+    ensure_eq!(GONE.load(Ordering::SeqCst), 1, "the late reply was counted");
+    ensure_eq!(
+        call(client, 0, 5000),
+        Ok(alloc::vec![7u8, 0, 0, 0, 0, 0, 0, 0]),
+        "the server serves on"
+    );
+    ensure_eq!(GONE.load(Ordering::SeqCst), 1, "and counted nothing more");
+    // (the client leaves: the connection ends, and the loop with it)
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the server ends with its last connection"
+    );
+    sys::handle_close(t);
+    sys::handle_close(port);
+    Ok(())
+}
+
+/// CALL4 (OD421): a parent and its forked child call one server over the connection they share, at the same time, with no scheme of request ids between them
+/// (the fork's id prefixes and the clients' id ranges are gone): each call is answered by the reply id the kernel gave it, so each gets its own file's size back.
+fn a_forked_child_and_its_parent_call_one_server_with_no_id_scheme() -> Outcome {
+    let code = ctest_fork_case(b"calls", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork calls exits 0 (5: the parent got another's size, 11 to 99: the child did: 11 its start, 12 a size)"
     );
     Ok(())
 }
@@ -57526,8 +57871,6 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
 
 #[path = "../net_tests.rs"]
 mod net_tests;
-#[path = "../request_ids_tests.rs"]
-mod request_ids_tests;
 #[path = "../stream_proto.rs"]
 mod stream_proto;
 
@@ -62744,13 +63087,6 @@ pub fn app_main() -> i32 {
         ),
         ("memfsd_rights_only_shrink", memfsd_rights_only_shrink),
         ("memfsd_protocol_violations", memfsd_protocol_violations),
-        ("request_ids_memfsd", request_ids_tests::request_ids_memfsd),
-        ("request_ids_registry", request_ids_tests::request_ids_registry),
-        ("request_ids_launcher", request_ids_tests::request_ids_launcher),
-        ("request_ids_devmgr", request_ids_tests::request_ids_devmgr),
-        ("request_ids_fsd", request_ids_tests::request_ids_fsd),
-        ("request_ids_consoled", request_ids_tests::request_ids_consoled),
-        ("request_ids_are_charged_to_the_account", request_ids_tests::request_ids_are_charged_to_the_account),
         (
             "registry_publish_open_unavailable_and_views",
             registry_publish_open_unavailable_and_views,
@@ -63135,6 +63471,18 @@ pub fn app_main() -> i32 {
         (
             "fork_shares_file_offsets",
             fork_shares_file_offsets,
+        ),
+        (
+            "an_interrupted_file_call_resumes",
+            an_interrupted_file_call_resumes,
+        ),
+        (
+            "a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone",
+            a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone,
+        ),
+        (
+            "a_forked_child_and_its_parent_call_one_server_with_no_id_scheme",
+            a_forked_child_and_its_parent_call_one_server_with_no_id_scheme,
         ),
         (
             "killing_a_fork_child_leaks_nothing",
@@ -63817,7 +64165,6 @@ pub fn app_main() -> i32 {
             "net_udp_echo_through_hostfwd",
             net_tests::net_udp_echo_through_hostfwd,
         ),
-        ("net_request_ids", net_tests::net_request_ids),
         ("net_stream_cookies", net_tests::net_stream_cookies),
         (
             "net_listener_is_told_when_room_returns",

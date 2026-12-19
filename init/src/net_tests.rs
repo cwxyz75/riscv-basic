@@ -3521,110 +3521,19 @@ fn counter_ns(cycles: u64) -> u64 {
     (u128::from(cycles) * 1_000_000_000 / u128::from(sys::debug_stat(105).max(1))) as u64
 }
 
-/// T296 (OD189): the stack's `SetConfig`, `ClearConfig` and `Open` on a lost reply. Each is sent, its reply dropped, another client
-/// changes the state, and the same request is sent again with the retry mark: the stack answers with the first reply and does not
-/// do it a second time (the other client's change stands; an `Open` of the same port is not `ADDR_IN_USE`).
-pub fn net_request_ids() -> Outcome {
-    use super::request_ids_tests::{fresh, message, quiet, status_of};
-    use proto::net::{self as pn, Request};
-    let Some(mut f) = start_full()? else {
-        sys::debug_write(b"s8: no network device on this machine: net tests skipped\n");
-        return Ok(());
-    };
-    let r = (|| -> Outcome {
-        let t = |n: u64| sys::clock_get() + n;
-        let set_req = |txid: u32| {
-            pn::encode_request(
-                txid,
-                0,
-                &Request::SetConfig {
-                    addr: [10, 0, 2, 15],
-                    mask: [255, 255, 255, 0],
-                    gateway: [10, 0, 2, 2],
-                    dns: [10, 0, 2, 3],
-                },
-            )
-        };
-        let open_req = |txid: u32| {
-            pn::encode_request(
-                txid,
-                0,
-                &Request::Open {
-                    kind: pn::kind::UDP,
-                    local_port: 5555,
-                    local_addr: [0; 4],
-                    oflags: 0,
-                    backlog: 0,
-                    snd_buf: 0,
-                    rcv_buf: 0,
-                },
-            )
-        };
-        let cfg = f.connect(b"net-config")?;
-        let other = f.connect(b"net-config")?;
-        let ch = cfg.channel();
-        // SetConfig: dropped reply; the other client clears; the retry must not set it again
-        let set = set_req(9001);
-        raw_request(ch, &set, &[])?;
-        let first = message(ch)?;
-        ensure_eq!(status_of(&first)?, 0, "configured");
-        other.clear_config(t(3000)).map_err(|_| msg_at(line!()))?;
-        raw_request(ch, &proto::retry::marked(&set), &[])?;
-        ensure_eq!(message(ch)?, first, "the retry gets the first reply");
-        quiet(ch)?;
-        ensure!(
-            !cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
-            "the retry did not set the configuration again"
-        );
-        // control: the same request afresh does it again
-        ensure_eq!(fresh(ch, &set_req(9002), &[])?, 0, "control: set afresh");
-        ensure!(
-            cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
-            "control: and configured"
-        );
-        // ClearConfig: dropped reply; the other client sets; the retry must not clear again
-        let clear = pn::encode_request(9003, 0, &Request::ClearConfig);
-        raw_request(ch, &clear, &[])?;
-        let first = message(ch)?;
-        ensure_eq!(status_of(&first)?, 0, "cleared");
-        other
-            .set_config(
-                [10, 0, 2, 15],
-                [255, 255, 255, 0],
-                [10, 0, 2, 2],
-                [10, 0, 2, 3],
-                t(3000),
-            )
-            .map_err(|_| msg_at(line!()))?;
-        raw_request(ch, &proto::retry::marked(&clear), &[])?;
-        ensure_eq!(message(ch)?, first, "the retry gets the first reply");
-        quiet(ch)?;
-        ensure!(
-            cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
-            "the retry did not clear the configuration again"
-        );
-        // Open (UDP port 5555): the endpoint is made once; a second bind of the port would be ADDR_IN_USE
-        let net = f.connect(b"net")?;
-        let nch = net.channel();
-        let open = open_req(9004);
-        let (mine, theirs) = channel()?;
-        raw_request(nch, &open, &[theirs])?;
-        let first = message(nch)?;
-        ensure_eq!(status_of(&first)?, 0, "the endpoint is made");
-        raw_request(nch, &proto::retry::marked(&open), &[])?;
-        ensure_eq!(message(nch)?, first, "the retry gets the first reply");
-        quiet(nch)?;
-        let (_m2, t2) = channel()?;
-        ensure_eq!(
-            fresh(nch, &open_req(9005), &[t2])?,
-            pn::status::ADDR_IN_USE,
-            "control: the port is taken, so a second open is refused"
-        );
-        sys::handle_close(mine);
-        Ok(())
-    })();
-    f.close();
-    r
+/// The next message on `ch`, as the bytes it came in.
+fn raw_message(ch: u64) -> Result<Vec<u8>, Detail> {
+    let w = sys::object_wait(
+        ch,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    ensure_eq!(w.status, 0, "an answer");
+    let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "read the answer");
+    buf.truncate(r.a1);
+    Ok(buf)
 }
 
 /// One `Accept` of cookie `cookie` posted by hand on a listener's channel: a fresh channel and socket pair whose far ends travel with
@@ -3646,7 +3555,6 @@ fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
 /// the repeat are closed, and a repeat after the answer gets the same `Accepted` again without a second accept being posted. A fresh
 /// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
 pub fn net_stream_cookies() -> Outcome {
-    use super::request_ids_tests::message as raw_message;
     // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
     // waits for an accept: neither is what these checks are about)
     let starved = |m: &[u8]| {
@@ -4066,7 +3974,6 @@ fn queue_notice(m: &[u8]) -> bool {
 
 /// The next message on `ch` that is not a queue notice (it waits for one, with the test's own deadline as the only backstop).
 fn next_answer(ch: u64) -> Result<Vec<u8>, Detail> {
-    use super::request_ids_tests::message as raw_message;
     loop {
         let m = raw_message(ch)?;
         if !queue_notice(&m) {
@@ -4133,7 +4040,7 @@ pub fn net_listener_is_told_when_room_returns() -> Outcome {
         held.clear();
         let w = sys::object_wait(lch, sig::READABLE, t(10_000));
         ensure_eq!(w.status, 0, "ROOM wakes the waiting listener");
-        match pn::decode_ep_event(&super::request_ids_tests::message(lch)?) {
+        match pn::decode_ep_event(&raw_message(lch)?) {
             Some(EpEvent::Notice {
                 code: pn::notice::ROOM,
                 ..

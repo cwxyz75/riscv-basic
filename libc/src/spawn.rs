@@ -343,8 +343,8 @@ fn ended_child(code: i32) -> c_int {
 }
 
 /// In a `fork` child: it has no children (the handles it copied of its parent's are closed here, in its own table), no `vfork` is running, and its
-/// requests to the shell are numbered from a range of its own (`prefix`), since the channel is the parent's too.
-pub fn fork_child(prefix: u32) {
+/// requests to the shell go on the channel it shares with its parent, each call getting its own reply.
+pub fn fork_child() {
     // (the parent's stopped children are not this process's: left here, every signal check would ask about a closed handle)
     for place in &STOPPED {
         place.store(0, Ordering::Release);
@@ -364,12 +364,6 @@ pub fn fork_child(prefix: u32) {
         VFORK_TURN.post();
     }
     FORWARD_TO.store(0, Ordering::Relaxed);
-    rebase_tx(prefix);
-}
-
-/// Number the requests to the shell from `prefix`'s range.
-pub fn rebase_tx(prefix: u32) {
-    NEXT_TX.store((prefix << 16) | 1, Ordering::Relaxed);
 }
 
 /// Stop the calling process (the default action of SIGSTOP and its kin): the shell that holds its handle suspends it, and the reply to
@@ -432,53 +426,75 @@ fn status_errno(st: i32) -> c_int {
     }
 }
 
-/// One request to the shell and the reply to it: a `channel_call` (the kernel takes the reply with this request's transaction id and leaves the
-/// others for whoever waits for them: after a `fork` the parent and the child both hold this channel). Unanswered at the first half of `total_ms`
-/// the request is sent again, once, with the same id and the retry mark and no handles (they went with the first): the shell answers a request
-/// it already did with the first outcome and does nothing twice (OD189). The reply's bytes (at most 16) and its handle; on an error whether the
-/// request had left (its handles are then gone), and the `errno`.
-fn shell_call(
+/// How a call to the shell failed.
+pub struct ShellError {
+    /// The `errno`.
+    pub errno: c_int,
+    /// Whether the request had left (its handles are then gone). NOT_DELIVERED (a call interrupted before the shell read it, CALL3) is **not sent**: the
+    /// request was taken back with its handles, and a caller may send it again.
+    pub sent: bool,
+    /// The call the shell had begun to read when the wait was interrupted (INTERRUPTED, CALL3), or whose reply could not be copied: [`shell_resume`] waits
+    /// for its reply again, and sends nothing. Nothing interrupts these calls until SIG4.
+    #[allow(dead_code)] // (SIG4's restart reads it)
+    pub kept: Option<u64>,
+}
+
+/// A call's result as this module's callers want it.
+fn shell_result(
+    r: Result<(usize, usize), rt::rpc::CallError>,
+    buf: &[u8; 16],
+    got: &[u64; 1],
+) -> Result<(Vec<u8>, Option<u64>), ShellError> {
+    use rt::abi::status::Status;
+    match r {
+        Ok((n, nh)) => Ok((buf[..n.min(16)].to_vec(), (nh == 1).then_some(got[0]))),
+        Err(e) => {
+            let status = e.status();
+            let kept = match e {
+                rt::rpc::CallError::Interrupted(id) | rt::rpc::CallError::Kept(_, id) => Some(id),
+                rt::rpc::CallError::Status(_) => None,
+            };
+            // (no memory for the request is ENOMEM, as `posix_spawn` says on Linux; only what has no errno of its own is EIO)
+            let errno = if status == Status::TimedOut.code() {
+                110
+            } else if status == Status::Interrupted.code() || status == Status::NotDelivered.code()
+            {
+                4 // EINTR
+            } else {
+                status_errno(status)
+            };
+            Err(ShellError {
+                errno,
+                sent: rt::rpc::sent(status),
+                kept,
+            })
+        }
+    }
+}
+
+/// One request to the shell and the reply to it: a `channel_call`, made **once** (OD421): the kernel gives the reply to this call by the reply id it
+/// issued, so after a `fork` the parent and the child, which both hold this channel, each get their own, and nothing is sent again. A timeout means the
+/// outcome is unknown, and a program that needs to know asks the shell about the state. The reply's bytes (at most 16) and its handle; on an error, see
+/// [`ShellError`].
+pub fn shell_call(
     ch: u64,
     req: &[u8],
     hs: &[u64],
     total_ms: u64,
-) -> Result<(Vec<u8>, Option<u64>), (c_int, bool)> {
-    let start = sys::clock_get();
+) -> Result<(Vec<u8>, Option<u64>), ShellError> {
     let mut buf = [0u8; 16];
     let mut got = [0u64; 1];
-    let call = |bytes: &[u8], hs: &[u64], until: u64, buf: &mut [u8; 16], got: &mut [u64; 1]| {
-        let args = rt::CallArgs {
-            req_bytes: bytes.as_ptr() as u64,
-            req_handles: hs.as_ptr() as u64,
-            req_nbytes: bytes.len() as u32,
-            req_nhandles: hs.len() as u32,
-            rep_bytes: buf.as_mut_ptr() as u64,
-            rep_handles: got.as_mut_ptr() as u64,
-            rep_max_bytes: buf.len() as u32,
-            rep_max_handles: 1,
-            deadline: until,
-        };
-        sys::channel_call(ch, &args)
-    };
-    let timed_out = rt::abi::status::Status::TimedOut.code();
-    let mut r = call(req, hs, start + total_ms / 2, &mut buf, &mut got);
-    if r.status == timed_out {
-        let again = proto::retry::marked(req);
-        r = call(&again, &[], start + total_ms, &mut buf, &mut got);
-    }
-    if r.status != 0 {
-        let sent = r.status == timed_out || r.status == rt::abi::status::Status::PeerClosed.code();
-        // (no memory for the request is ENOMEM, as `posix_spawn` says on Linux; only what has no errno of its own is EIO)
-        return Err((
-            if r.status == timed_out {
-                110
-            } else {
-                status_errno(r.status)
-            },
-            sent,
-        ));
-    }
-    Ok((buf[..r.a1.min(16)].to_vec(), (r.a2 == 1).then_some(got[0])))
+    let r = rt::rpc::call(ch, req, hs, &mut buf, &mut got, sys::clock_get() + total_ms);
+    shell_result(r, &buf, &got)
+}
+
+/// Wait again for the reply of the call `id` that a [`ShellError`] kept (`channel_call_resume`): it sends nothing.
+#[allow(dead_code)] // (nothing interrupts these calls until SIG4, which resumes them with this)
+pub fn shell_resume(ch: u64, id: u64, total_ms: u64) -> Result<(Vec<u8>, Option<u64>), ShellError> {
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 1];
+    let r = rt::rpc::resume(ch, id, &mut buf, &mut got, sys::clock_get() + total_ms);
+    shell_result(r, &buf, &got)
 }
 
 /// A VMO that holds `strings` (read and transfer only), charged to this program's own job: the strings of a request too long to send inline. An `errno`
@@ -611,8 +627,8 @@ fn start(
     };
     match shell_call(ch, &req, &hs, 120_000) {
         Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {
-            Some((id, 0, pid)) if id == txid && h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
-            Some((id, st, _)) if id == txid => {
+            Some((_, 0, pid)) if h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
+            Some((_, st, _)) => {
                 if let Some(x) = h {
                     sys::handle_close(x);
                 }
@@ -625,14 +641,14 @@ fn start(
                 Err(5)
             }
         },
-        Err((e, sent)) => {
-            if !sent {
+        Err(e) => {
+            if !e.sent {
                 // E2BIG-like refusals before anything left: the duplicated handles were not sent
                 for &h in &hs {
                     sys::handle_close(h);
                 }
             }
-            Err(e)
+            Err(e.errno)
         }
     }
 }
@@ -653,12 +669,12 @@ fn signal_via_shell(pid: c_int, sig: c_int) -> Result<(), c_int> {
                 sys::handle_close(x);
             }
             match proto::spawn::decode_reply(&reply) {
-                Some((id, 0, _)) if id == txid => Ok(()),
-                Some((id, st, _)) if id == txid => Err(if st == ps::NOT_FOUND { 3 } else { 22 }),
+                Some((_, 0, _)) => Ok(()),
+                Some((_, st, _)) => Err(if st == ps::NOT_FOUND { 3 } else { 22 }),
                 _ => Err(5),
             }
         }
-        Err((e, sent)) => Err(if sent { e } else { 3 }),
+        Err(e) => Err(if e.sent { e.errno } else { 3 }),
     }
 }
 
@@ -753,19 +769,18 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
     let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_term(txid, what, value);
-    // (a terminal request is repeatable: the shell does it again, so a second send does no harm)
     match shell_call(ch, &req, &[], 30_000) {
         Ok((reply, h)) => {
             if let Some(x) = h {
                 sys::handle_close(x);
             }
             match proto::spawn::decode_reply(&reply) {
-                Some((id, 0, v)) if id == txid => Ok(v),
-                Some((id, _, _)) if id == txid => Err(25),
+                Some((_, 0, v)) => Ok(v),
+                Some((_, _, _)) => Err(25),
                 _ => Err(5),
             }
         }
-        Err((e, sent)) => Err(if sent { e } else { 25 }),
+        Err(e) => Err(if e.sent { e.errno } else { 25 }),
     }
 }
 

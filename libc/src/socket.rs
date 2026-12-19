@@ -23,7 +23,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use rt::abi::signals as sig;
 use rt::fs::Fs;
 use rt::net::{Listener, Net, NetError, Stream, Udp};
@@ -38,7 +38,6 @@ pub static SVC: AtomicU64 = AtomicU64::new(0);
 /// The process's connection to the stack (null: not open). A call reads it with no lock; a published `Net` is never freed, so the
 /// reference stays good, and a dead one only has its handle closed (a restart of the stack costs a process a few bytes).
 static NET: AtomicPtr<Net> = AtomicPtr::new(core::ptr::null_mut());
-static NET_TXIDS: AtomicU32 = AtomicU32::new(1 << 20);
 
 const NEVER: u64 = u64::MAX;
 
@@ -68,10 +67,7 @@ fn net_connection() -> Result<&'static Net, c_int> {
     if h == 0 {
         return Err(EACCES);
     }
-    let mut svc = Fs::new_at(
-        h,
-        NET_TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed),
-    );
+    let mut svc = Fs::new(h);
     match Net::connect(&mut svc, b"net", now() + 10_000) {
         Ok(n) => {
             let n = Box::into_raw(Box::new(n));

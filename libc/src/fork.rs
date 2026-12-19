@@ -261,20 +261,6 @@ fn pid_of(h: u64) -> Option<u32> {
     (r.status == 0 && r.a1 != 0).then_some(r.a1 as u32)
 }
 
-/// The prefix of the numbers a child's requests start at on connections it shares with its parent: `0x8000 | (pid & 0x7fff)`, never 0.
-fn prefix_of(pid: u32) -> u32 {
-    0x8000 | (pid & 0x7fff)
-}
-
-/// Number this process's requests on connections it may share from a range of its own (the top 16 bits of the transaction id): processes with
-/// neighbouring pids have different prefixes, and one with no prefix yet (a parent before its first fork) has none of the 0x8000 range.
-fn adopt_prefix(pid: u32) {
-    let prefix = prefix_of(pid);
-    rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
-    crate::spawn::rebase_tx(prefix);
-    crate::fd::fork_child(prefix);
-}
-
 #[no_mangle]
 unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
     if !crate::thread::single_threaded() {
@@ -284,9 +270,6 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
     if IN_FORK.swap(true, Ordering::SeqCst) {
         errno::set(11);
         return -1;
-    }
-    if rt::fs::TXID_PREFIX.load(Ordering::Relaxed) == 0 {
-        adopt_prefix(crate::sig::getpid() as u32);
     }
     let hs = handlers();
     run(hs.iter().rev().map(|h| h.0));
@@ -518,10 +501,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::sig::renew_signalfds();
     crate::sig::fork_child(pid, ppid);
     crate::reactor::fork_child();
-    let prefix = prefix_of(pid);
-    rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
-    crate::spawn::fork_child(prefix);
-    crate::fd::fork_child(prefix);
+    crate::spawn::fork_child();
+    crate::fd::fork_child();
     crate::socket::fork_child();
     // (after the sockets are gone: what an epoll set still has is bound to a port of the child's own)
     crate::poll::fork_child();

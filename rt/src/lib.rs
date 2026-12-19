@@ -35,7 +35,7 @@ pub mod pipeline;
 pub mod random;
 pub mod resolve;
 pub mod ring;
-mod rpc;
+pub mod rpc;
 #[cfg(feature = "heap")]
 pub mod service;
 #[cfg(feature = "heap")]

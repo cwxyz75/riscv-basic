@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub struct Limits {
     /// Open connections.
     pub conns: u32,
-    /// Bytes a server keeps for the account's clients: replies held for slow readers, request-id outcomes, sub-account records.
+    /// Bytes a server keeps for the account's clients: replies held for slow readers, cookie outcomes, sub-account records.
     pub held_bytes: u32,
     /// Requests being served at once.
     pub inflight: u32,

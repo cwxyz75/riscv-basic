@@ -27,7 +27,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # change that touches those files need the code tests; every other reader does.
 DOCS_CHECK_SCRIPTS = {
     "scripts/check_docs.py", "scripts/ci_changes.py", "scripts/work.py", "scripts/syscall_tests.py", "scripts/file_status.py",
-    "scripts/request_ids.py", "scripts/stack_allows.py", "scripts/kernel_allows.py", "scripts/unsafe_inventory.py",
+    "scripts/stack_allows.py", "scripts/kernel_allows.py", "scripts/unsafe_inventory.py",
 }
 SOURCE_SUFFIXES = (".rs", ".py", ".sh", ".c", ".h", ".S", ".mk")  # (not .yml: workflows and actions only name documents in messages)
 # The pure crates the OS track shares with the home computer (a change to one is an OS change).

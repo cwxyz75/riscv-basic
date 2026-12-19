@@ -5,7 +5,7 @@
 //! the effect (one per acted-on request); `closed_handles` counts the handles of requests that were not acted on.
 
 use svc::cookies::MAX_ANSWERED;
-use svc::ids::{ENTRY_BYTES, RESERVE};
+use svc::cookies::{ENTRY_BYTES, RESERVE};
 use svc::{Accounts, ConnTable, CookieBegin, Limits, ROOT};
 
 const POOL: Limits = Limits {

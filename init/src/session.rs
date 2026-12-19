@@ -885,7 +885,7 @@ pub fn supervise(
 /// The channel to `authd` and the process behind it.
 pub struct Authd {
     pub ch: u64,
-    /// The next request id for a request that changes state (OD208): `authd` remembers the reply to each of the last 16.
+    /// The next number for a request that changes state (OD208): `authd` checks that it is there and nothing more (OD421).
     next_id: core::cell::Cell<u32>,
 }
 
@@ -949,9 +949,8 @@ impl Authd {
         String::from_utf8_lossy(&buf[..r.a1]).into_owned()
     }
 
-    /// One credential set, `authd`'s only request that changes state: it carries a fresh request id first (OD208), so a repeat of it
-    /// (this client waits for the reply without a timeout and never resends, but the protocol allows it) is answered with the first
-    /// reply and acts once.
+    /// One credential set, `authd`'s only request that changes state: it carries a number first (OD208), which `authd` checks and nothing more
+    /// (this client waits for the reply without a timeout and never sends a request again).
     pub fn set(&self, name: &str, pw: &str) -> String {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1).max(1));

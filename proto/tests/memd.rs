@@ -308,13 +308,6 @@ fn requests_and_replies_round_trip() {
     assert_eq!(decode_request(&[1, 2, 3]).err(), Some(None));
     // a header too short for an operation still tells which request it was
     assert_eq!(decode_request(&[5, 0, 0, 0, 1]).err(), Some(Some(5)));
-    // a retry mark is not part of the operation
-    let mut m = encode_request(9, OP_STAT, &[]);
-    proto::retry::mark(&mut m);
-    assert!(
-        decode_request(&m).is_err(),
-        "the server clears the mark before the decoder"
-    );
 }
 
 #[test]

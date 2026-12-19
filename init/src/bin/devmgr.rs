@@ -797,7 +797,7 @@ impl DevMgr {
     fn reply(&mut self, key: u64, txid: u32, status: Status, handle: Option<u64>) {
         let _ = self
             .core
-            .send_copy(key, &devmgr::reply_bytes(txid, status), handle);
+            .reply_copy(key, &devmgr::reply_bytes(txid, status), handle);
     }
 }
 
@@ -807,11 +807,6 @@ impl Service for DevMgr {
 
     fn core(&mut self) -> &mut Core<u64> {
         &mut self.core
-    }
-
-    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        proto::devmgr::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
@@ -954,7 +949,7 @@ impl Service for DevMgr {
                         .collect();
                     match devmgr::encode_list_pci_reply(txid, &entries) {
                         Some(b) => {
-                            let _ = self.core.send(key, b, None);
+                            let _ = self.core.reply(key, b, None);
                         }
                         None => self.reply(key, txid, Status::Failed, None),
                     }
@@ -1061,7 +1056,7 @@ impl DevMgr {
             Ok((i, (claim, handles))) => {
                 // (`claim_function` checked that the reply encodes)
                 let reply = devmgr::encode_claim_pci_reply(txid, &claim).unwrap_or_default();
-                if let rt::service::Sent::Sent = self.core.send_handles(key, reply, handles) {
+                if let rt::service::Sent::Sent = self.core.reply_handles(key, reply, handles) {
                     // 6. bus mastering last, then the claimant is told the device may start
                     self.bus_master(i);
                     self.reply(key, txid, Status::Ok, None);
