@@ -1030,9 +1030,18 @@ LIFECYCLE_HEAVY = [
     "lifecycle_calls_take_no_global_lock", "a_thread_runs_only_after_its_record_is_complete",
     "process_calls_take_no_global_lock", "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
     "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked"]
-# The IOL3 test that makes 1030 files (90 to 115 s of guest time on the CI runner: every job that ran it with the rest went over its 10 minutes) runs in the swap half of the
-# four-hart boot and in no other boot. The same list is in `init/src/bin/suite.rs`.
-FS_HEAVY = ["fsd_maps_more_than_1024_files"]
+# Tests that run in the swap half of the four-hart boot and in no other boot: the IOL3 test that makes 1030 files (90 to 115 s of guest time on the CI runner: every job that ran
+# it with the rest went over its 10 minutes), and the seven AVR6 swap tests whose rig needs a machine as a boot with nothing before it leaves it (T382: in a full boot the fill swaps
+# out 750 to 4,250 pages fewer than the slots, however often the rig is rebuilt; the cascade of failing tests ran four jobs out of their 10 minutes). The same list is in `init/src/bin/suite.rs`.
+SWAP_HALF_ONLY = [
+    "fsd_maps_more_than_1024_files",
+    "a_swap_read_waits_for_a_frame_a_write_frees",
+    "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
+    "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory",
+    "a_starved_entry_marks_before_it_counts",
+    "a_room_wait_ends_by_a_write_answer_or_no_memory",
+    "a_decommit_ends_the_wait_for_a_swapped_page",
+    "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
 if KPART not in ("", "rest", "threads", "noswap", "swap"):
     sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":
@@ -1146,7 +1155,7 @@ def shard_required(required):
     """The required tests of this run: the whole list, or the part the shard runs (the kernel's own tests run in both)."""
     names = REQUIRED if required is None else required
     if KPART != "swap":
-        names = [n for n in names if n not in FS_HEAVY]
+        names = [n for n in names if n not in SWAP_HALF_ONLY]
     if RELEASE_SUITE:
         names = [n for n in names if n in RELEASE_SUITE_KEEP or n.startswith("lua_upstream_")]
     if SHARD == "x":
@@ -1163,7 +1172,7 @@ def shard_required(required):
     if SHARD == "k" and KPART == "threads":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + BIG_SECOND_HALF
     if SHARD == "k" and KPART == "swap":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY + LIFECYCLE_HEAVY + FS_HEAVY
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY + LIFECYCLE_HEAVY + SWAP_HALF_ONLY
     if SHARD == "k":
         return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n in BIG_SECOND_HALF)
                 and not (KPART == "noswap" and n in SWAP_HEAVY + LIFECYCLE_HEAVY)]
@@ -1729,10 +1738,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append(f"the second half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in BIG_SECOND_HALF and n != SWAP_PREREQ]}")
     if KPART == "noswap" and any(n in SWAP_HEAVY + LIFECYCLE_HEAVY for n, _, _ in tests):
         found.append(f"the first half of the four-hart boot ran a test of the second: {[n for n, _, _ in tests if n in SWAP_HEAVY + LIFECYCLE_HEAVY]}")
-    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY + FS_HEAVY and n != SWAP_PREREQ for n, _, _ in tests):
-        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY + FS_HEAVY and n != SWAP_PREREQ]}")
-    if KPART != "swap" and any(n in FS_HEAVY for n, _, _ in tests):
-        found.append(f"a boot other than the swap half of the four-hart boot ran {FS_HEAVY}")
+    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY + SWAP_HALF_ONLY and n != SWAP_PREREQ for n, _, _ in tests):
+        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY + SWAP_HALF_ONLY and n != SWAP_PREREQ]}")
+    if KPART != "swap" and any(n in SWAP_HALF_ONLY for n, _, _ in tests):
+        found.append(f"a boot other than the swap half of the four-hart boot ran {SWAP_HALF_ONLY}")
     if SHARD == "k" and any(is_system_test(n) for n, _, _ in tests):
         found.append(f"a kernel-only boot ran System tests: {[n for n, _, _ in tests if is_system_test(n)]}")
     if missing:

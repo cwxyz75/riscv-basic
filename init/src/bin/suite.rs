@@ -62730,9 +62730,20 @@ pub fn app_main() -> i32 {
         "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
         "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked",
     ];
-    // `fsd_maps_more_than_1024_files` (IOL3: 1030 files made, written and mapped one after another: 90 to 115 s of guest time on the CI runner, over the 10 minutes of every job
-    // that ran it with the rest) runs in the swap half of the four-hart boot (`kpart=swap`) and in no other boot. The list is in `scripts/os_boot_test.py` too (TESTING.md, Budgets).
-    const FS_HEAVY: [&str; 1] = ["fsd_maps_more_than_1024_files"];
+    // Tests that run in the swap half of the four-hart boot (`kpart=swap`) and in no other boot (TESTING.md, Budgets; the list is in `scripts/os_boot_test.py` too):
+    // `fsd_maps_more_than_1024_files` (IOL3: 1030 files made, written and mapped one after another: 90 to 115 s of guest time on the CI runner), and the seven swap tests
+    // whose rig needs a machine as a boot with nothing before it leaves it (T382: after the tests before them in a full boot the fill swaps out 750 to 4,250 pages
+    // fewer than the 5,000 slots, three rebuilds of the rig do not move it, and each failing test costs 5 to 10 s: the cascade ran four jobs out of their 10 minutes).
+    const SWAP_HALF_ONLY: [&str; 8] = [
+        "fsd_maps_more_than_1024_files",
+        "a_swap_read_waits_for_a_frame_a_write_frees",
+        "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
+        "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory",
+        "a_starved_entry_marks_before_it_counts",
+        "a_room_wait_ends_by_a_write_answer_or_no_memory",
+        "a_decommit_ends_the_wait_for_a_swapped_page",
+        "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
+    ];
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
     // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
@@ -62792,9 +62803,10 @@ pub fn app_main() -> i32 {
         if (kpart == 1 && in_big_second) || (kpart == 2 && !in_big_second && *name != PREREQ_OF_B) {
             continue;
         }
-        let in_swap_half =
-            SWAP_HEAVY.contains(name) || LIFECYCLE_HEAVY.contains(name) || FS_HEAVY.contains(name);
-        if kpart != 4 && FS_HEAVY.contains(name) {
+        let in_swap_half = SWAP_HEAVY.contains(name)
+            || LIFECYCLE_HEAVY.contains(name)
+            || SWAP_HALF_ONLY.contains(name);
+        if kpart != 4 && SWAP_HALF_ONLY.contains(name) {
             continue;
         }
         if (kpart == 3 && in_swap_half) || (kpart == 4 && !in_swap_half && *name != PREREQ_OF_B) {
