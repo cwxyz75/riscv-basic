@@ -11,6 +11,8 @@ pub(super) fn kernel_call<R>(
 ) -> Result<R, Status> {
     crate::irq::off(|| {
         let mut cx = CallCx::kernel()?;
+        // (a kernel read of a call's request has no user thread to lend to: the answer's reader, left by an earlier user read, is cleared, CALL3)
+        cx.objs().answer().set_reader(0);
         let r = f(&mut cx.objs(), ktable());
         call_end(cx);
         Ok(r)

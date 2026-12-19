@@ -3149,11 +3149,25 @@ pub fn call_resume(
     id: u64,
     tid: crate::sched::Tid,
 ) -> Result<Resumed, Status> {
+    call_resume_via(v, end, id, tid, None)
+}
+
+/// [`call_resume`], the call made through the handle `via` from now on (the handle the resume names: closing it abandons the call if it is parked again).
+pub fn call_resume_via(
+    v: &View<'_, KObj>,
+    end: ObjId,
+    id: u64,
+    tid: crate::sched::Tid,
+    via: Option<crate::observe::Via>,
+) -> Result<Resumed, Status> {
     v.with_obj(end, |o| {
         let map = o.call_map().ok_or(Status::BadState)?;
-        let r = map.get(&id).ok_or(Status::BadState)?;
+        let r = map.get_mut(&id).ok_or(Status::BadState)?;
         if !r.parked || r.tid != tid {
             return Err(Status::BadState);
+        }
+        if let Some(via) = via {
+            r.via = via;
         }
         let out = Resumed {
             call_no: r.call_no,
