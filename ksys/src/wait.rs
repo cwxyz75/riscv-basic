@@ -660,6 +660,31 @@ pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord
     }
 }
 
+/// The loop of a PI call whose step found the word changing under every try (NR7, `kcore::pifutex::PiError::Unsettled`): `step` runs with every lock let go
+/// at its end and answers `None` when it changed nothing for that reason; the call then passes a preemption point (`window`) and, before the step is made
+/// again, ends on a kill or `thread_interrupt` (`interrupted`: INTERRUPTED, taken once) or at `deadline` (`None`: no deadline; TIMED_OUT, `now` reads the clock).
+/// Each round follows sixteen swaps lost to other threads' stores, so it is progress made by others, not a spin on time.
+pub fn pi_make_again<T>(
+    deadline: Option<u64>,
+    mut step: impl FnMut() -> Result<Option<T>, Status>,
+    mut window: impl FnMut(),
+    mut interrupted: impl FnMut() -> bool,
+    mut now: impl FnMut() -> u64,
+) -> Result<T, Status> {
+    loop {
+        if let Some(t) = step()? {
+            return Ok(t);
+        }
+        window();
+        if interrupted() {
+            return Err(Status::Interrupted);
+        }
+        if deadline.is_some_and(|d| now() >= d) {
+            return Err(Status::TimedOut);
+        }
+    }
+}
+
 /// Does process `pid` map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a thread of such a process, F5.) Read from
 /// the VMO's list of mappings under the family's lock (NR7: a lookup over `pid`'s mappings of this VMO, no look at `pid`'s space, so no `AS` of the owner's
 /// is held and nothing is rechecked). The caller holds the bucket lock of the futex: `FUTEX` is before `VMO` in the order.

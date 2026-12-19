@@ -1576,7 +1576,7 @@ fn still_queued(
 /// three processes passing one PI lock never see RETRY or SHOULD_WAIT (there is no recheck to count and the settle limit is the kernel's own loop), and the
 /// answer follows each process's permissions.
 #[test]
-fn three_processes_passing_one_pi_lock_never_see_retry_or_should_wait() {
+fn the_owner_of_a_shared_pi_lock_is_asked_of_the_index_for_any_process() {
     let mut w = world();
     let vmo = w.vmos.vr(w.vmo);
     // processes 2 and 3 map the same VMO (the world's process 1 maps it already, writable); 3 read-only
@@ -1615,17 +1615,73 @@ fn three_processes_passing_one_pi_lock_never_see_retry_or_should_wait() {
         !ksys::futex_pi_maps_shared(&mut mem, 2, (vmo, 5 * 4096)),
         "a word past the mapping"
     );
-    // the status codes of the two calls: none of them is RETRY or SHOULD_WAIT any more (`Unsettled` is never answered: `pi_status` makes the step again)
-    for s in [
-        Status::Ok,
-        Status::BadState,
-        Status::AccessDenied,
-        Status::TimedOut,
-        Status::Interrupted,
-        Status::NoMemory,
-    ] {
-        assert!(s != Status::Retry && s != Status::ShouldWait);
-    }
+}
+
+/// NR7: the loop of a PI call whose step found the word changing every time (`ksys::pi_make_again`): the step is made again with a preemption point between
+/// the rounds; a step that settles ends it with its answer; a signal (a kill or `thread_interrupt`) ends it with INTERRUPTED, taken once; the deadline ends
+/// it with TIMED_OUT, checked before the step is made again, and no deadline (`None`) never does; an error of the step is the call's.
+#[test]
+fn a_pi_call_whose_word_keeps_changing_makes_its_step_again_until_it_settles_a_signal_or_the_deadline(
+) {
+    use ksys::pi_make_again;
+    use std::cell::Cell;
+    // settles on the fifth round: four windows between
+    let (rounds, windows) = (Cell::new(0), Cell::new(0));
+    let r = pi_make_again(
+        None,
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok((rounds.get() == 5).then_some("done"))
+        },
+        || windows.set(windows.get() + 1),
+        || false,
+        || 0,
+    );
+    assert_eq!((r, rounds.get(), windows.get()), (Ok("done"), 5, 4));
+    // a signal after the second round ends it, and is asked once a round
+    let (rounds, asked) = (Cell::new(0), Cell::new(0));
+    let r: Result<(), _> = pi_make_again(
+        Some(u64::MAX),
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok(None)
+        },
+        || {},
+        || {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        },
+        || 0,
+    );
+    assert_eq!((r, rounds.get()), (Err(Status::Interrupted), 2));
+    // the deadline: checked after the window and before the step is made again; a poll (0) is over at once
+    let (rounds, clock) = (Cell::new(0), Cell::new(0u64));
+    let r: Result<(), _> = pi_make_again(
+        Some(3),
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok(None)
+        },
+        || clock.set(clock.get() + 1),
+        || false,
+        || clock.get(),
+    );
+    assert_eq!((r, rounds.get()), (Err(Status::TimedOut), 3));
+    let rounds = Cell::new(0);
+    let r: Result<(), _> = pi_make_again(
+        Some(0),
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok(None)
+        },
+        || {},
+        || false,
+        || 0,
+    );
+    assert_eq!((r, rounds.get()), (Err(Status::TimedOut), 1));
+    // an error of the step is the call's
+    let r: Result<(), _> = pi_make_again(None, || Err(Status::BadState), || {}, || false, || 0);
+    assert_eq!(r, Err(Status::BadState));
 }
 
 /// KSC3: a process's first `futex_wait` makes its index of buckets (the room the enqueue needs, so the enqueue allocates nothing for it); each sleeper's

@@ -442,7 +442,17 @@ fn pi_lock_step(
 ) -> Result<PiStep, Status> {
     let word = kmem::PhysWord(w.pa);
     let key = w.key;
-    let live = |t: Tid| pi_owner_live(s, t, me, key);
+    // (the answer for the owner the word names is asked once a step, not once a try: the step may go round its tries sixteen times against a word that keeps
+    // changing, and `refused` asks again; each ask opens the VMO family's section under the bucket lock)
+    let known = core::cell::Cell::new(None::<(Tid, Owner)>);
+    let live = |t: Tid| match known.get() {
+        Some((k, o)) if k == t => o,
+        _ => {
+            let o = pi_owner_live(s, t, me, key);
+            known.set(Some((t, o)));
+            o
+        }
+    };
     let r = futex_table().with_key(key, |f| {
         let r = thread::pi_op(|d, sink| {
             match f.pi.lock(d, &word, key, who, live, deadline != 0, sink) {
@@ -498,17 +508,9 @@ fn pi_lock_section(a: [u64; 6], who: Tid) -> Result<Option<(Key, Option<bool>)>,
     })
 }
 
-/// A call that made its step again (`PiStep::Unsettled`, NR7) passes a preemption point, then ends on a kill, on `thread_interrupt` (INTERRUPTED) or at
-/// the deadline it was given (TIMED_OUT; `None`: no deadline), checked before the step is made again. Each round follows `SETTLE_TRIES` swaps lost to other
-/// threads' stores, so it is progress made by others, not a spin on time. Nothing is held.
-fn pi_settle_again(deadline: Option<u64>) -> Option<Status> {
-    irq::window();
-    if take_interrupt() || killed_now().is_some() {
-        return Some(Status::Interrupted);
-    }
-    deadline
-        .filter(|&d| thread::now_ns() >= d)
-        .map(|_| Status::TimedOut)
+/// A kill or `thread_interrupt` ends a PI call that is making its step again (`ksys::pi_make_again`).
+fn pi_ended_by_signal() -> bool {
+    take_interrupt() || killed_now().is_some()
 }
 
 /// `futex_lock_pi(addr, deadline, flags)` (L23, SYSCALLS.md): own the lock word at `addr`, or wait for it while lending the caller's priority to its owner.
@@ -519,15 +521,15 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     // translate the word (for writing), then, under its bucket lock and the donation graph's, take it, queue, or (a poll)
     // find it held. A poll is decided here and nothing is queued, so a hand-over cannot land between a queue and a cancel.
     // (a word that other threads keep storing to is tried again here, with every lock let go and a preemption point between the tries; NR7)
-    let (key, acquired) = loop {
-        match futex_region(|| pi_lock_section(a, who)).map_err(|e| (e, None, None))? {
-            Some(step) => break step,
-            None => {
-                if let Some(e) = pi_settle_again(Some(deadline)) {
-                    return fail(e);
-                }
-            }
-        }
+    let (key, acquired) = match ksys::pi_make_again(
+        Some(deadline),
+        || futex_region(|| pi_lock_section(a, who)),
+        irq::window,
+        pi_ended_by_signal,
+        thread::now_ns,
+    ) {
+        Ok(step) => step,
+        Err(e) => return fail(e),
     };
     match acquired {
         Some(true) => return Ok((None, None)),
@@ -585,17 +587,15 @@ fn pi_ended(who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
 /// storing to is tried again here (NR7), with every lock let go and a preemption point between the tries; a kill or `thread_interrupt` ends the call.
 pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     let who = thread::current();
-    loop {
-        match futex_region(|| pi_unlock(a, who)) {
-            Ok(true) => return Ok((None, None)),
-            Ok(false) => {
-                if let Some(e) = pi_settle_again(None) {
-                    return fail(e);
-                }
-            }
-            Err(e) => return Err((e, None, None)),
-        }
-    }
+    ksys::pi_make_again(
+        None,
+        || futex_region(|| pi_unlock(a, who)).map(|done| done.then_some(())),
+        irq::window,
+        pi_ended_by_signal,
+        thread::now_ns,
+    )
+    .map(|()| (None, None))
+    .map_err(|e| (e, None, None))
 }
 
 /// `futex_unlock_pi`'s step (a frame of its own: KT13). `false`: the word kept changing and nothing changed.

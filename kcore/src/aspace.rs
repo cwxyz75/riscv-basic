@@ -12450,19 +12450,30 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// The old regions of `[start, end)` go, each with its entry in its VMO's list of mappings and its reference on the VMO (a frame of its own,
-    /// KT13; the caller made sure no hart holds a translation of them).
+    /// KT13; the caller made sure no hart holds a translation of them). The regions of VMO `last` (the new region's) go **last**, so that the new region's entry, which
+    /// `replace_swap_in` makes next in the same family, follows the last removal in one hold of that family's lock: a locker of a shared PI futex whose owner
+    /// is this space's process reads the family's list alone, and must never find the owner's mapping of the word missing between the two (NR7).
     #[inline(never)]
     fn replace_drop_old_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
-        start: u64,
-        end: u64,
+        (start, end): (u64, u64),
+        last: VmoRef,
     ) {
-        while let Some(s) = self.regions.range(start..end).next().map(|(&s, _)| s) {
-            if let Some(old) = self.regions.remove(&s) {
-                let sec = mem.fam_keyed(old.vmo, old.fam);
-                sec.vmos.maps_remove(old.vmo.id, (self.owner, s));
-                let _ = sec.vmos.release(sec.mm, sec.jobs, old.vmo.id);
+        for pass in [false, true] {
+            let mut from = start;
+            while let Some(s) = self
+                .regions
+                .range(from..end)
+                .find(|(_, r)| (r.vmo == last) == pass)
+                .map(|(&s, _)| s)
+            {
+                from = s.saturating_add(1);
+                if let Some(old) = self.regions.remove(&s) {
+                    let sec = mem.fam_keyed(old.vmo, old.fam);
+                    sec.vmos.maps_remove(old.vmo.id, (self.owner, s));
+                    let _ = sec.vmos.release(sec.mm, sec.jobs, old.vmo.id);
+                }
             }
         }
     }
@@ -12485,7 +12496,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             "a replacement swaps regions whose translations are not all gone"
         );
         let pages = (end - start) / PAGE_SIZE;
-        self.replace_drop_old_in(mem, start, end);
+        self.replace_drop_old_in(mem, (start, end), vmo);
         let large = mem.fam_keyed(vmo, fam).vmos.is_large(vmo.id);
         self.regions.insert_reserved(
             start,
