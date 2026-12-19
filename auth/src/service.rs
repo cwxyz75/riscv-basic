@@ -3,27 +3,22 @@
 //!
 //! * `check <name> <password>` -> `ok` or `no`.
 //! * `set <id> <name> <password>` -> `ok` or `refused`: set a credential (allowed while the store is empty, and after that only when
-//!   the physical console asked for recovery at this boot). **A request that changes state carries a client-chosen request id as its
-//!   first argument**; the service remembers the replies to the client's last [`svc::ids::MAX_IDS`] ids and answers a repeated id
-//!   with the first reply, without acting again (a client that stopped waiting and sent the `set` again could otherwise not tell its
-//!   own success, which empties the "store is empty" allowance, from a refusal). A state-changing request without an id is refused.
-//! * `reset-allowed` -> `ok` or `no`, `count` -> the number of credentials held: read-only, no id, always safe to repeat.
-//!
-//! The memory is `svc::Standalone` (the bound and the charge of `docs/reference/REQUEST-IDS.md`): a pool of its own, 16 entries.
+//!   the physical console asked for recovery at this boot). The request carries a client-chosen number as its first argument, which
+//!   USER-VIEW-SPEC's amendment of 2026-11-30 gave it so that the service could answer a repeat with the first reply. **Nothing sends a
+//!   request again (OD421), so the service keeps no table of ids and the number is only checked**: a `set` without one is refused, and
+//!   every `set` that has one acts. A client that stopped waiting does not repeat it: it asks `count` or `check` for the state.
+//! * `reset-allowed` -> `ok` or `no`, `count` -> the number of credentials held: read-only.
 
 use crate::{Params, Store, Verifier, SALT_LEN};
 use alloc::format;
 use alloc::string::String;
-use svc::ids::{ENTRY_BYTES, MAX_IDS, RESERVE};
-use svc::{Begin, Standalone};
 
-/// `authd`'s state: the credentials, how they are made, and the replies it remembers.
+/// `authd`'s state: the credentials and how they are made.
 pub struct Authd {
     store: Store,
     params: Params,
     recovery: bool,
     salts: u64,
-    ids: Standalone,
 }
 
 impl Authd {
@@ -33,7 +28,6 @@ impl Authd {
             params,
             recovery,
             salts: 0,
-            ids: Standalone::new((MAX_IDS as u32) * (ENTRY_BYTES + RESERVE)),
         }
     }
 
@@ -78,8 +72,8 @@ impl Authd {
                 let mut it = r.splitn(3, ' ');
                 match (it.next(), it.next(), it.next()) {
                     (Some(id), Some(name), Some(pw)) => match id.parse::<u32>() {
-                        Ok(id) => self.set(now, id, name, pw),
-                        // the first argument is not an id: a `set` as it was before ids, which changes state without one
+                        Ok(_id) => self.set(now, name, pw),
+                        // the first argument is not a number: a `set` as it was before ids
                         Err(_) => "refused".into(),
                     },
                     _ => "refused".into(),
@@ -98,24 +92,8 @@ impl Authd {
         }
     }
 
-    fn set(&mut self, now: u64, id: u32, name: &str, pw: &str) -> String {
-        // (the fingerprint is the arguments: an id reused with others is a new request, not a repeat)
-        let fp = name
-            .bytes()
-            .chain(core::iter::once(0))
-            .chain(pw.bytes())
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-            });
-        match self.ids.begin(id, fp, true) {
-            Begin::Replay(bytes) => return String::from_utf8_lossy(&bytes).into_owned(),
-            // (a request is served to the end before the next is read: nothing is in flight)
-            Begin::InFlight => return "refused".into(),
-            // no room for the entry, or an outcome the table could not keep: nothing was done
-            Begin::Quota | Begin::NoMemory | Begin::Lost => return "refused".into(),
-            Begin::New => {}
-        }
-        let out: String = if !self.may_set() {
+    fn set(&mut self, now: u64, name: &str, pw: &str) -> String {
+        if !self.may_set() {
             "refused".into()
         } else {
             let salt = self.salt(now, name);
@@ -126,8 +104,6 @@ impl Authd {
                 }
                 Err(_) => "refused".into(),
             }
-        };
-        let _ = self.ids.record(id, out.as_bytes());
-        out
+        }
     }
 }

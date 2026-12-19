@@ -832,7 +832,7 @@ impl Service for BlkServer {
                 // (the full reply, or the header alone with NO_MEMORY: a refusal that carries a VMO would hand over what the client did not get an
                 // answer for, so the attach is undone: the handle is closed and the connection ends)
                 Some(b) if b.len() == blk::REPLY_HEADER + body.len() => {
-                    let _ = self.core.send(key, b, vmo);
+                    let _ = self.core.reply(key, b, vmo);
                 }
                 Some(_) | None if vmo.is_some() => {
                     if let Some(v) = vmo {
@@ -841,7 +841,7 @@ impl Service for BlkServer {
                     self.core.close_conn(key);
                 }
                 Some(b) => {
-                    let _ = self.core.send(key, b, None);
+                    let _ = self.core.reply(key, b, None);
                 }
                 None => {
                     if let Some(v) = vmo {
@@ -870,7 +870,7 @@ impl Service for BlkServer {
                 Ok((st, body)) => reply_bytes(req.txid, st, &body),
                 Err(()) => {
                     if let Some(b) = reply_bytes(req.txid, Status::Timeout, &[]) {
-                        let _ = self.core.send(key, b, None);
+                        let _ = self.core.reply(key, b, None);
                     }
                     // the device is not answering: end, so the supervisor tears the claim down and restarts us
                     self.core.exit_with(10);
@@ -885,7 +885,7 @@ impl Service for BlkServer {
         // (out of memory even for the header: the connection ends, the server does not)
         match reply {
             Some(b) => {
-                let _ = self.core.send(key, b, None);
+                let _ = self.core.reply(key, b, None);
             }
             None => self.core.close_conn(key),
         }

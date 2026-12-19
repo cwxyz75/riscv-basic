@@ -119,7 +119,7 @@ impl Memd {
         // (built without an abort: a reply that does not fit is NO_ROOM, and if not even that fits the connection ends)
         match pm::try_encode_reply(txid, status, payload, &mut proto::reserve_exact) {
             Some(b) => {
-                let _ = self.core.send(key, b, None);
+                let _ = self.core.reply(key, b, None);
             }
             None => self.core.close_conn(key),
         }
@@ -360,18 +360,6 @@ impl Service for Memd {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
-    }
-
-    fn request_key(&mut self, key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        // (a scope's listener carries forwarded opens, not requests of this protocol)
-        if self
-            .core
-            .conn(key)
-            .is_some_and(|c| matches!(c.class, Class::Listener(_)))
-        {
-            return None;
-        }
-        pm::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {

@@ -14,7 +14,6 @@
 //! pager, no request behind it) is a reply with `txid` 0 whose payload is the level that asks for a trim (`1` LOW, `2` CRITICAL).
 //! Little endian throughout.
 
-use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -33,26 +32,6 @@ pub const OP_PAGER: u16 = 4;
 pub const OP_REPORT: u16 = 5;
 /// Client: the scope's memory (reply payload: a [`Stat`]).
 pub const OP_STAT: u16 = 6;
-
-/// Every request of this protocol (OD189, OD193). `MARK` and `SCOPE` carry handles, which a retry does not, so each needs an id the server
-/// remembers; the others set a value only their one connection uses, or read.
-pub const REQUESTS: &[(&str, u16, Retry)] = &[
-    ("memd::OP_MARK", OP_MARK, Retry::Id),
-    ("memd::OP_POLICY", OP_POLICY, Retry::Idempotent),
-    ("memd::OP_SCOPE", OP_SCOPE, Retry::Id),
-    ("memd::OP_PAGER", OP_PAGER, Retry::Idempotent),
-    ("memd::OP_REPORT", OP_REPORT, Retry::Idempotent),
-    ("memd::OP_STAT", OP_STAT, Retry::ReadOnly),
-];
-
-fn retry_class(op: u16) -> Option<Retry> {
-    crate::retry::class_in(REQUESTS, op)
-}
-
-/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
-pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
-    crate::retry::key_for(msg, retry_class)
-}
 
 /// The policy flag: honour the jobs the session manager offers through `SCOPE` (`init`'s manifest says `oom: kill` for the session's programs).
 pub const HONOR_OFFERS: u8 = 1;

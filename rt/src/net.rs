@@ -16,14 +16,11 @@ use crate::sys;
 use abi::signals;
 use abi::status::Status;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The registry's "the service behind this name is gone, try again" (`proto::file::status::UNAVAILABLE`).
 const UNAVAILABLE: i32 = -109;
-
-/// The shortest half of a wait (ticks) worth a retry; a deadline closer than twice this is waited for once.
-const MIN_HALF: u64 = 50;
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
 /// be more than 341 pairs, which `const _` below holds to).
@@ -38,30 +35,10 @@ fn reply_buffer() -> Option<alloc::vec::Vec<u8>> {
     Some(v)
 }
 
-/// How many requests with replies that may still come (given up, or sent twice) are remembered, to drop those replies.
-const LATE: usize = 16;
-
-/// How long such a request is remembered (ms). There may be no reply at all (the stack drops a retry of a request it is still
-/// serving), so a slot is not kept until one comes.
-const LATE_FOR: u64 = 30_000;
-
-/// A retry is sent only while fewer than this many other requests that need an id can have reached the stack after the one it
-/// repeats (those under way when it started, and those started since): the stack remembers a connection's 16 last
-/// (`svc::ids::MAX_IDS`) and would do a forgotten one again. The threads of a process share a connection, so there can be that
-/// many. Half the table is the margin for requests that go between this count and the retry.
-const RETRY_WINDOW: u32 = 8;
-
 /// A request/reply connection to the stack.
 pub struct Net {
     ch: u64,
     txid: AtomicU32,
-    /// Requests that need an id sent so far, and how many of them are under way.
-    tracked: AtomicU32,
-    in_flight: AtomicU32,
-    /// Replies that may still arrive for requests nobody waits for: the id in the low half, above it when to stop looking
-    /// (`clock_get` / 1024); 0 is a free slot.
-    late: [AtomicU64; LATE],
-    next_late: AtomicU32,
 }
 
 /// What a datagram receive returns.
@@ -99,10 +76,6 @@ impl Net {
         Net {
             ch,
             txid: AtomicU32::new(0),
-            tracked: AtomicU32::new(0),
-            in_flight: AtomicU32::new(0),
-            late: [const { AtomicU64::new(0) }; LATE],
-            next_late: AtomicU32::new(0),
         }
     }
 
@@ -148,72 +121,29 @@ impl Net {
         send: &[u64],
         deadline: u64,
     ) -> Result<(i32, Vec<u8>), NetError> {
-        self.drop_late_replies();
-        let txid = loop {
-            let t = self.txid.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            if t != 0 {
-                break t; // (0 marks a free slot of `late`)
-            }
-        };
+        let txid = self.txid.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let req = pn::encode_request(txid, 0, r);
-        // A request that needs an id is waited for in two halves: unanswered at the middle it is sent again, once, with the same id,
-        // the retry mark and no handles (they went with the first): the stack answers one it already did with the first outcome and
-        // does nothing twice (OD189). Any other is waited for once.
-        let now = sys::clock_get();
-        let tracked = pn::request_key(&req).is_some_and(|k| k.track);
-        let (mine, before) = if tracked {
-            let before = self.in_flight.fetch_add(1, Ordering::Relaxed);
-            (self.tracked.fetch_add(1, Ordering::Relaxed), before)
-        } else {
-            (0, 0)
-        };
-        // (with that many under way already there will be no retry, so the whole deadline is waited for at once)
-        let first = if tracked && before < RETRY_WINDOW && deadline > now + 2 * MIN_HALF {
-            now + (deadline - now) / 2
-        } else {
-            deadline
-        };
         let Some(mut rep) = reply_buffer() else {
             for &h in send {
                 sys::handle_close(h);
             }
             return Err(NetError::Sys(Status::NoMemory.code()));
         };
-        let mut got = rpc::call(self.ch, &req, send, &mut rep, &mut [], first);
-        let mut twice = false;
-        // (not sent: the call gives up at the middle of its wait; a wait with no send does not exist)
-        let after = || {
-            before
-                + self
-                    .tracked
-                    .load(Ordering::Relaxed)
-                    .wrapping_sub(mine)
-                    .wrapping_sub(1)
-        };
-        if got == Err(Status::TimedOut.code()) && first < deadline && after() < RETRY_WINDOW {
-            twice = true;
-            let again = proto::retry::marked(&req);
-            got = rpc::call(self.ch, &again, &[], &mut rep, &mut [], deadline);
-        }
-        if tracked {
-            self.in_flight.fetch_sub(1, Ordering::Relaxed);
-        }
-        match got {
+        // One call, once (OD421): a stack that does not answer by the deadline leaves the outcome unknown (`TimedOut`), and a program that needs to know asks
+        // the stack about the state; nothing is sent again.
+        match rpc::call(self.ch, &req, send, &mut rep, &mut [], deadline) {
             Ok((len, _)) => {
-                if twice {
-                    self.expect_late(txid); // (the other copy's reply, if there is one)
-                }
                 let Some((_, status, body)) = pn::decode_reply(&rep[..len]) else {
                     return Err(NetError::Garbled);
                 };
                 Ok((status, body.to_vec()))
             }
-            Err(s) => {
+            Err(e) => {
                 for &h in send {
                     sys::handle_close(h);
                 }
-                if rpc::gave_up(s) {
-                    self.expect_late(txid);
+                let s = e.status();
+                if s == Status::TimedOut.code() || s == Status::Interrupted.code() {
                     Err(NetError::TimedOut)
                 } else if s == Status::PeerClosed.code()
                     || (s == Status::BadHandle.code() && self.is_gone())
@@ -222,37 +152,6 @@ impl Net {
                 } else {
                     Err(NetError::Sys(s))
                 }
-            }
-        }
-    }
-
-    fn expect_late(&self, txid: u32) {
-        let until = (sys::clock_get() + LATE_FOR) >> 10;
-        let entry = u64::from(txid) | until << 32;
-        for slot in &self.late {
-            if slot
-                .compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-        }
-        // (all in use: one is forgotten)
-        let i = self.next_late.fetch_add(1, Ordering::Relaxed) as usize % LATE;
-        self.late[i].store(entry, Ordering::Relaxed);
-    }
-
-    /// Take the replies that nobody waits for any more out of the channel (they count against its queue).
-    fn drop_late_replies(&self) {
-        for slot in &self.late {
-            let entry = slot.load(Ordering::Relaxed);
-            if entry == 0 {
-                continue;
-            }
-            let expired = sys::clock_get() >> 10 > entry >> 32;
-            // (CALL2: a late reply never enters the channel's queue: the kernel answers its sender CALLER_GONE, so there is nothing to take out; the entry only ages)
-            if expired {
-                let _ = slot.compare_exchange(entry, 0, Ordering::Relaxed, Ordering::Relaxed);
             }
         }
     }

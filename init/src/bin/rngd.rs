@@ -300,7 +300,7 @@ impl Service for Rngd {
                     &mut proto::reserve_exact,
                 ) {
                     Some(b) => {
-                        let _ = self.core.send(key, b, None);
+                        let _ = self.core.reply(key, b, None);
                     }
                     None => self.core.close_conn(key),
                 }
@@ -330,7 +330,7 @@ impl Service for Rngd {
         };
         match reply {
             Some(b) => {
-                let _ = self.core.send(key, b, None);
+                let _ = self.core.reply(key, b, None);
             }
             None => self.core.close_conn(key),
         }

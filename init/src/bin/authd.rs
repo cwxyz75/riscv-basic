@@ -4,16 +4,14 @@
 //! * `check <name> <password>` -> `ok` or `no`: may this password obtain a session for that profile?
 //! * `set <id> <name> <password>` -> `ok` or `refused`: set a credential. Allowed while the store is empty (the setup session
 //!   making the first profile's credential, which makes it non-empty: once) and, after that, only when the physical console asked for recovery at this boot.
-//!   **A request that changes state carries a client-chosen request id first** (OD208, USER-VIEW-SPEC's amendment of 2026-11-30): the reply
-//!   to each of the client's last 16 ids is remembered (`svc::Standalone`, the table of `docs/reference/REQUEST-IDS.md`), and a repeated id
-//!   is answered with the first reply without acting again, so a client that stopped waiting and sent the `set` again does not mistake
-//!   its own success for the refusal a second `set` would get. A `set` without an id is refused. The logic is `auth::service`, host-tested;
-//!   this file is the channel loop.
+//!   The request carries a client-chosen number first (OD208, USER-VIEW-SPEC's amendment of 2026-11-30), which is checked and nothing more:
+//!   nothing sends a request again (OD421), so `authd` keeps no table of ids and every `set` acts as the store allows. A `set` without a
+//!   number is refused. The logic is `auth::service`, host-tested; this file is the channel loop.
 //! * `reset-allowed` -> `ok` or `no`: would a `set` be honoured now (the manager asks before prompting for a new password).
 //! * `count` -> the number of credentials held.
 //!
-//! `check`, `reset-allowed` and `count` change nothing and carry no id. The session manager (`init/src/session.rs`) waits for each reply
-//! without a timeout (a dead `authd` is the end of the channel), so it never resends; it chooses a new id for each `set` all the same.
+//! `check`, `reset-allowed` and `count` change nothing and carry no number. The session manager (`init/src/session.rs`) writes its request and
+//! reads the reply, without a timeout (a dead `authd` is the end of the channel), so this server answers with plain writes: its client is not in a `channel_call`.
 //!
 //! The reply never carries a verifier, a hash or a salt. The seed credentials come from the boot image (`etc/credentials`,
 //! read here, never by the manager) and the cost from the manifest (`etc/boot`, line `cost=test` for development images).

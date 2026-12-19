@@ -213,9 +213,6 @@ fn refused(what: &str, status: i32) -> HostError {
     )
 }
 
-/// What the outcomes of one program's recent spawn and signal requests may hold in all (`svc::ids`: sixteen small replies).
-const BROKER_IDS_BYTES: u32 = 2048;
-
 /// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
 /// program is not given connections outside its account (the launcher does the same).
 fn refuses_room(e: i32) -> bool {
@@ -323,9 +320,6 @@ struct Broker {
     tmp: Option<Vec<u8>>,
     /// The program has said it handles SIGINT (a handler or ignoring it): Ctrl-C is passed on to it as a signal.
     handles_int: bool,
-    /// The outcomes of the program's recent spawn and signal requests (OD189, `docs/reference/REQUEST-IDS.md`): a retry of one
-    /// whose reply the program did not get is answered from here and acts nothing twice.
-    ids: svc::Standalone,
     /// The program's spawn request whose strings a read request (charged to the program's job, no thread) is reading from its VMO (T377, AVR5): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
     /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
@@ -346,8 +340,8 @@ struct PendingSpawn {
     /// The request's message (the strings' length and the rest of the head are in it) and its three streams.
     msg: Vec<u8>,
     streams: Vec<u64>,
-    /// The request's id, to record its outcome when it is answered.
-    id: Option<u32>,
+    /// The reply id of the request's call (`channel_read`'s `a3`, CALL2): the answer goes to it. 0: the program wrote its request and reads the reply.
+    rid: u64,
 }
 
 impl Drop for PendingSpawn {
@@ -794,12 +788,9 @@ impl Os {
             close_all(handles);
             return false;
         }
-        // Unanswered at the half of the time, the request is sent again once, with the same id, the retry mark and no handles (they
-        // went with the first): the console server answers a request it already did with the first outcome (OD189).
-        let start = sys::clock_get();
-        let deadline = start + 2000;
-        let mut wait_until = start + 1000;
-        let mut retried = false;
+        // One request, once (OD421): the reply is the next message that is not an event, and a console server that does not answer in time leaves the outcome
+        // unknown (`false`). The channel carries the console's events too, so this is a write and a read, not a `channel_call`: the server answers it plainly.
+        let deadline = sys::clock_get() + 2000;
         loop {
             let mut rb = [0u8; 16];
             let r = sys::channel_read(
@@ -811,8 +802,9 @@ impl Os {
             );
             if r.status == 0 {
                 match ctl::decode_reply(&rb[..r.a1]) {
+                    // (a reply that came after an earlier request gave up is not this one's: the id says which)
                     Some((t, st)) if t == self.txid => return st == 0,
-                    Some(_) => continue, // a late reply to an earlier call: skip it
+                    Some(_) => {}
                     None => {
                         match ctl::decode_event(&rb[..r.a1]) {
                             Some(ctl::Event::Interrupt) => self.interrupt = true,
@@ -829,24 +821,9 @@ impl Os {
             if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
                 return false;
             }
-            let w = sys::object_wait(
-                self.ctl,
-                signals::READABLE | signals::PEER_CLOSED,
-                wait_until,
-            );
+            let w = sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline);
             if w.status != 0 {
-                if retried {
-                    return false;
-                }
-                retried = true;
-                wait_until = deadline;
-                let again = proto::retry::marked(&msg);
-                if sys::channel_write(self.ctl, again.as_ptr(), again.len(), core::ptr::null(), 0)
-                    .status
-                    != 0
-                {
-                    return false;
-                }
+                return false;
             }
         }
     }
@@ -1050,7 +1027,7 @@ impl Os {
                 }
             }
             served += 1;
-            if !self.answer_spawn(pid, &buf[..r.a1], &hs[..r.a2]) {
+            if !self.answer_spawn(pid, &buf[..r.a1], &hs[..r.a2], r.a3 as u64) {
                 keep = false;
                 break;
             }
@@ -1121,66 +1098,9 @@ impl Os {
         self.unwatch(KEY_WAIT | 0xffff_ffff);
     }
 
-    /// One request of a program: through the table of request ids first (a retry of a request already answered gets the first
-    /// outcome and nothing is done twice; its handles, which travel once, went with the first reply), then served.
-    fn answer_spawn(&mut self, pid: u32, msg: &[u8], hs: &[u64]) -> bool {
-        let mut owned;
-        let mut msg = msg;
-        let mut id = None;
-        if let Some(k) = proto::spawn::request_key(msg) {
-            if k.retry {
-                owned = msg.to_vec();
-                proto::retry::clear(&mut owned);
-                msg = &owned;
-            }
-            if k.track {
-                let begun = match self.chains.broker_mut(pid) {
-                    Some(b) => b.ids.begin(k.id, k.fp, k.retry),
-                    None => return false,
-                };
-                match begun {
-                    svc::Begin::New => id = Some(k.id),
-                    svc::Begin::Replay(again) => {
-                        close_all(hs);
-                        if let Some(b) = self.chains.broker(pid) {
-                            sys::channel_write(
-                                b.ch,
-                                again.as_ptr(),
-                                again.len(),
-                                core::ptr::null(),
-                                0,
-                            );
-                        }
-                        return true;
-                    }
-                    svc::Begin::Quota | svc::Begin::NoMemory => {
-                        // (no room to remember the request: it is refused, and not recorded, so that the program is told ENOMEM now and not by a timeout)
-                        close_all(hs);
-                        if let Some(b) = self.chains.broker(pid) {
-                            let m = proto::spawn::encode_reply(
-                                proto::file::peek_txid(msg).unwrap_or(0),
-                                Status::NoMemory.code(),
-                                0,
-                            );
-                            sys::channel_write(b.ch, m.as_ptr(), m.len(), core::ptr::null(), 0);
-                        }
-                        return true;
-                    }
-                    svc::Begin::InFlight | svc::Begin::Lost => {
-                        close_all(hs);
-                        return true;
-                    }
-                }
-            }
-        }
-        let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(pid, msg, hs, &sent, Strings::Unread, id);
-        if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
-            if let Some(b) = self.chains.broker_mut(pid) {
-                let _ = b.ids.record(id, &bytes);
-            }
-        }
-        keep
+    /// One request of a program, `rid` the reply id its call came with (0: a plain write).
+    fn answer_spawn(&mut self, pid: u32, msg: &[u8], hs: &[u64], rid: u64) -> bool {
+        self.serve_spawn(pid, msg, hs, Strings::Unread, rid)
     }
 
     /// The program's channel is open (no PEER_CLOSED): `false` if the program is gone, which ends its broker and with it the pending request (the `PendingSpawn`'s drop
@@ -1244,19 +1164,13 @@ impl Os {
             Ok(b) => Strings::Read(b),
             Err(c) => Strings::Failed(c),
         };
-        let (msg, streams, id) = (
+        let (msg, streams, rid) = (
             core::mem::take(&mut p.msg),
             core::mem::take(&mut p.streams),
-            p.id,
+            p.rid,
         );
         drop(p);
-        let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(pid, &msg, &streams, &sent, strings, id);
-        if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
-            if let Some(b) = self.chains.broker_mut(pid) {
-                let _ = b.ids.record(id, &bytes);
-            }
-        }
+        let keep = self.serve_spawn(pid, &msg, &streams, strings, rid);
         // (no room to watch the channel again: the program loses it, as for any resource the shell lacks)
         if !(keep && ch_watched) {
             self.drop_broker(pid);
@@ -1268,20 +1182,20 @@ impl Os {
         asker: u32,
         msg: &[u8],
         hs: &[u64],
-        sent: &core::cell::RefCell<Option<Vec<u8>>>,
         strings: Strings,
-        id: Option<u32>,
+        rid: u64,
     ) -> bool {
         let ch = self.chains.broker(asker).map_or(u64::MAX, |b| b.ch);
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         let reply = |status: i32, pid: u32, h: Option<u64>| {
             let m = proto::spawn::encode_reply(txid, status, pid);
-            *sent.borrow_mut() = Some(m.clone());
             let hv: &[u64] = match &h {
                 Some(x) => core::slice::from_ref(x),
                 None => &[],
             };
-            if sys::channel_write(ch, m.as_ptr(), m.len(), hv.as_ptr(), hv.len()).status != 0 {
+            // (a call that has ended, CALLER_GONE, had the handles closed by the kernel)
+            let st = rt::service::answer(ch, rid, &m, hv).status;
+            if st != 0 && st != Status::CallerGone.code() {
                 if let Some(x) = h {
                     sys::handle_close(x);
                 }
@@ -1356,7 +1270,7 @@ impl Os {
                             vmo,
                             msg: msg.to_vec(),
                             streams,
-                            id,
+                            rid,
                         };
                         self.unwatch(KEY_BROKER | key);
                         let bound = pending
@@ -2395,7 +2309,6 @@ impl Os {
                             confined: confined.clone(),
                             tmp: chain_tmp.clone(),
                             handles_int: false,
-                            ids: svc::Standalone::new(BROKER_IDS_BYTES),
                             pending: None,
                             job: 0,
                         });

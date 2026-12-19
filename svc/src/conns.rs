@@ -5,7 +5,6 @@
 //! connection's account; and a hold older than the timeout ends the connection.
 
 use crate::cookies::{CookieBegin, CookieTable};
-use crate::ids::{Begin, IdTable};
 use crate::room::Room;
 use crate::{AccountId, Accounts, Refuse};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -81,8 +80,6 @@ struct Conn<C> {
     state: C,
     account: AccountId,
     held: Option<Held>,
-    /// The recent outcomes of the connection's requests that need an id (OD189).
-    ids: IdTable,
     /// The cookies of the connection's `Connect` and `Accept` requests (OD207).
     cookies: CookieTable,
     /// The server asked to hear when the held reply is delivered (`watch_unheld`).
@@ -149,7 +146,6 @@ impl<C> ConnTable<C> {
                 state,
                 account,
                 held: None,
-                ids: IdTable::new(),
                 cookies: CookieTable::new(),
                 watch_unheld: false,
             },
@@ -161,7 +157,6 @@ impl<C> ConnTable<C> {
     pub fn remove(&mut self, accounts: &mut Accounts, key: u64) -> Option<C> {
         let mut c = self.map.remove(&key)?;
         self.by_acct.remove(&(c.account, key));
-        c.ids.release_all(accounts, c.account);
         c.cookies.release_all(accounts, c.account);
         if let Some(h) = &c.held {
             accounts.release_held(c.account, h.bytes.len() as u32);
@@ -169,32 +164,6 @@ impl<C> ConnTable<C> {
         }
         accounts.release_conn(c.account);
         Some(c.state)
-    }
-
-    /// A request that needs an id has arrived on the connection (see [`IdTable::begin`]). `None`: no such connection.
-    pub fn begin_request(
-        &mut self,
-        accounts: &mut Accounts,
-        room: &mut dyn Room,
-        key: u64,
-        id: u32,
-        fp: u64,
-        retry: bool,
-    ) -> Option<Begin> {
-        let c = self.map.get_mut(&key)?;
-        Some(c.ids.begin(accounts, room, c.account, id, fp, retry))
-    }
-
-    /// The reply to request `id` is about to be sent: remember it (see [`IdTable::record`]).
-    pub fn record_outcome(
-        &mut self,
-        accounts: &mut Accounts,
-        key: u64,
-        id: u32,
-        reply: &[u8],
-    ) -> Result<(), Refuse> {
-        let c = self.map.get_mut(&key).ok_or(Refuse::NoSuchConn)?;
-        c.ids.record(accounts, c.account, id, reply)
     }
 
     /// A `Connect` or `Accept` with `cookie` has arrived (see [`CookieTable::begin`]). `None`: no such connection.
@@ -227,11 +196,6 @@ impl<C> ConnTable<C> {
         self.map
             .get(&key)
             .map(|c| (c.cookies.len(), c.cookies.charged()))
-    }
-
-    /// How many request outcomes the connection remembers, and what they are charged.
-    pub fn ids_held(&self, key: u64) -> Option<(usize, u32)> {
-        self.map.get(&key).map(|c| (c.ids.len(), c.ids.charged()))
     }
 
     pub fn get(&self, key: u64) -> Option<&C> {

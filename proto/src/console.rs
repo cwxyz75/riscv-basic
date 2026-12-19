@@ -1,7 +1,6 @@
 //! The console control protocol (S4-SPEC section 8): the shell registers the foreground job
 //! (`KILL|WAIT|TRANSFER` process handles) so Ctrl-C can end it.
 
-use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
@@ -19,38 +18,6 @@ pub const OP_HOLD_FOREGROUND: u16 = 8;
 /// The same message as `SetForeground` (1 to `MAX_MSG_HANDLES` job handles), but the handles are **added** to the foreground set: a job of more
 /// handles than one message carries is declared by a `SetForeground` and `AddForeground`s after it (QDEF3).
 pub const OP_ADD_FOREGROUND: u16 = 9;
-/// Every request of the console control protocol and how it is made safe to repeat after a timeout (OD189, OD193).
-pub const REQUESTS: &[(&str, u16, Retry)] = &[
-    ("console::OP_SET_FOREGROUND", OP_SET_FOREGROUND, Retry::Id),
-    (
-        "console::OP_CLEAR_FOREGROUND",
-        OP_CLEAR_FOREGROUND,
-        Retry::Idempotent,
-    ),
-    ("console::OP_SET_MODE", OP_SET_MODE, Retry::Idempotent),
-    ("console::OP_GET_MODE", OP_GET_MODE, Retry::ReadOnly),
-    ("console::OP_SET_SIZE", OP_SET_SIZE, Retry::Id),
-    ("console::OP_GET_SIZE", OP_GET_SIZE, Retry::ReadOnly),
-    ("console::OP_QUERY_SIZE", OP_QUERY_SIZE, Retry::Idempotent),
-    (
-        "console::OP_HOLD_FOREGROUND",
-        OP_HOLD_FOREGROUND,
-        Retry::Idempotent,
-    ),
-    // (not idempotent: a repeat that did run again would add the handles twice; the handles travel once, so it needs an id)
-    ("console::OP_ADD_FOREGROUND", OP_ADD_FOREGROUND, Retry::Id),
-];
-
-/// How `op` is made safe to repeat (`None`: not an operation).
-pub fn retry_class(op: u16) -> Option<Retry> {
-    crate::retry::class_in(REQUESTS, op)
-}
-
-/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
-pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
-    crate::retry::key_for(msg, retry_class)
-}
-
 /// A `SetForeground` or `AddForeground` carries at most `abi::limits::MAX_MSG_HANDLES` job handles (what one message carries); a foreground
 /// set of more is declared in several messages. There is no count of jobs of its own.
 const MAX_JOBS: usize = abi::limits::MAX_MSG_HANDLES;
@@ -310,7 +277,6 @@ mod tests {
         assert_eq!(decode(&add, MAX_JOBS), Ok((8, Control::AddForeground)));
         assert_eq!(decode(&add, 0), Err(ControlError::BadHandles));
         assert_eq!(decode(&add, MAX_JOBS + 1), Err(ControlError::BadHandles));
-        assert_eq!(retry_class(OP_ADD_FOREGROUND), Some(Retry::Id));
         let hold = encode(11, Control::HoldForeground);
         assert_eq!(decode(&hold, 0), Ok((11, Control::HoldForeground)));
         assert_eq!(decode(&hold, 1), Err(ControlError::BadHandles));
@@ -509,7 +475,6 @@ mod tests {
 /// test harness) attaches a new byte socket, lets go of the current one, or reports that its user hung up. A backend that
 /// merely closes its socket is a **detach**; only `HANGUP` ends the session.
 pub mod term {
-    use crate::retry::Retry;
     use alloc::vec::Vec;
 
     /// Attach the socket in the message's handle as the terminal's backend (the previous one, if any, is closed). The new
@@ -519,24 +484,6 @@ pub mod term {
     pub const OP_DETACH: u16 = 2;
     /// The user hung up: the owner gets a `Hangup` event, the foreground job is killed and the terminal ends.
     pub const OP_HANGUP: u16 = 3;
-
-    /// Every request of the provider channel and how it is made safe to repeat after a timeout (OD189, OD193). An attach carries
-    /// the new socket, which travels once, so it needs an id; letting go and hanging up leave the same state done twice.
-    pub const REQUESTS: &[(&str, u16, Retry)] = &[
-        ("console::term::OP_ATTACH", OP_ATTACH, Retry::Id),
-        ("console::term::OP_DETACH", OP_DETACH, Retry::Idempotent),
-        ("console::term::OP_HANGUP", OP_HANGUP, Retry::Idempotent),
-    ];
-
-    /// How `op` is made safe to repeat (`None`: not an operation).
-    pub fn retry_class(op: u16) -> Option<Retry> {
-        crate::retry::class_in(REQUESTS, op)
-    }
-
-    /// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
-    pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
-        crate::retry::key_for(msg, retry_class)
-    }
 
     pub fn encode(txid: u32, op: u16) -> Vec<u8> {
         let mut v = Vec::with_capacity(8);

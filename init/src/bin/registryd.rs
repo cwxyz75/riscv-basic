@@ -60,7 +60,7 @@ impl Registry {
     fn send(&mut self, key: u64, txid: u32, status: i32, a: u64, payload: &[u8]) {
         match encode_reply(txid, status, a, payload) {
             Some(bytes) => {
-                let _ = self.core.send(key, bytes, None);
+                let _ = self.core.reply(key, bytes, None);
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
             None if !payload.is_empty() => {
@@ -123,11 +123,6 @@ impl Service for Registry {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
-    }
-
-    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        proto::file::request_key(msg)
     }
 
     fn closed(&mut self, conn: Conn) {

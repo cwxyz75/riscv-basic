@@ -238,7 +238,7 @@ impl Devd {
             }
             None => self.core.close_conn(key),
             Some(Ok(b)) => {
-                if self.core.send(key, b, None) == Sent::Closed {
+                if self.core.reply(key, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
@@ -252,11 +252,6 @@ impl Service for Devd {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
-    }
-
-    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        proto::file::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {

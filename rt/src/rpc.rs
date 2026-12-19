@@ -1,21 +1,62 @@
 //! One request and its reply on a channel, by `channel_call`: one system call, the thread that reads the request runs at the caller's
-//! priority while the call lasts (DC1), and the kernel picks the reply by the request's transaction id (its first four bytes), so
-//! replies to other callers of the same channel stay queued for them.
+//! priority while the call lasts (DC1), and the kernel gives the reply to this call by the reply id it issued (CALL2): nothing in the
+//! request or the reply matters to it, and a reply never waits in the channel's queue. A call is made **once**: nothing here sends a request
+//! again (OD421). A timeout means the outcome is unknown, and a program that needs to know asks the server about the state.
 
 use crate::sys;
 use abi::status::Status;
 
+/// How a call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallError {
+    /// The wait ended with INTERRUPTED after the server had begun to read the request (CALL3): the call is **kept**, under this id, and [`resume`] waits for
+    /// its reply again. It sends nothing. Nothing interrupts these calls until SIG4.
+    Interrupted(u64),
+    /// The reply came and could not be copied out (BUFFER_TOO_SMALL, NO_MEMORY: `status`): the reply stays in its record and the call is kept under `id`; [`resume`]
+    /// with a larger buffer takes it.
+    Kept(i32, u64),
+    /// Any other status. NOT_DELIVERED means the call was withdrawn before the server read it: nothing was sent, and the request may be made again.
+    Status(i32),
+}
+
+impl CallError {
+    /// The status the call answered (INTERRUPTED for a kept call).
+    pub fn status(self) -> i32 {
+        match self {
+            CallError::Interrupted(_) => Status::Interrupted.code(),
+            CallError::Kept(s, _) | CallError::Status(s) => s,
+        }
+    }
+
+    /// Whether the request is known not to have been sent: refused before it was queued, or withdrawn (NOT_DELIVERED).
+    pub fn not_sent(self) -> bool {
+        match self {
+            CallError::Interrupted(_) | CallError::Kept(..) => false,
+            CallError::Status(s) => !sent(s),
+        }
+    }
+}
+
+/// Whether a call that ended with `status` had sent its request: TIMED_OUT and PEER_CLOSED come after the request was queued, INTERRUPTED after the server
+/// read it, and every other status (NOT_DELIVERED among them) before it left or after it was taken back.
+pub fn sent(status: i32) -> bool {
+    status == 0
+        || status == Status::TimedOut.code()
+        || status == Status::PeerClosed.code()
+        || status == Status::Interrupted.code()
+}
+
 /// Send `req` with the handles `send` and wait until `deadline` (milliseconds on the `clock_get` clock) for the reply: its length and
 /// handle count, in `rep` and `got`. An error leaves a handle of `send` either still the caller's (the request did not go) or a value
 /// that names nothing (it went): closing it is right in both cases, a handle value being never used again.
-pub(crate) fn call(
+pub fn call(
     ch: u64,
     req: &[u8],
     send: &[u64],
     rep: &mut [u8],
     got: &mut [u64],
     deadline: u64,
-) -> Result<(usize, usize), i32> {
+) -> Result<(usize, usize), CallError> {
     let args = crate::CallArgs {
         req_bytes: req.as_ptr() as u64,
         req_handles: send.as_ptr() as u64,
@@ -27,35 +68,43 @@ pub(crate) fn call(
         rep_max_handles: got.len() as u32,
         deadline,
     };
-    let r = sys::channel_call(ch, &args);
-    if r.status != 0 {
-        return Err(r.status);
-    }
-    Ok((r.a1, r.a2))
+    finish(sys::channel_call(ch, &args))
 }
 
-/// Whether a failed call gave up its wait: the request went and the reply may still arrive.
-pub(crate) fn gave_up(status: i32) -> bool {
-    status == Status::TimedOut.code() || status == Status::Interrupted.code()
+/// Wait again for the reply of the call `id` that a [`CallError::Interrupted`] kept (`channel_call_resume`): it sends nothing. The reply goes to `rep` and
+/// `got` as for [`call`], `deadline` is a new one, and an interrupt or a failed copy keeps the call again under the id the error names.
+pub fn resume(
+    ch: u64,
+    id: u64,
+    rep: &mut [u8],
+    got: &mut [u64],
+    deadline: u64,
+) -> Result<(usize, usize), CallError> {
+    let args = crate::CallArgs {
+        req_bytes: 0,
+        req_handles: 0,
+        req_nbytes: 0,
+        req_nhandles: 0,
+        rep_bytes: rep.as_mut_ptr() as u64,
+        rep_handles: got.as_mut_ptr() as u64,
+        rep_max_bytes: rep.len() as u32,
+        rep_max_handles: got.len() as u32,
+        deadline,
+    };
+    finish(sys::channel_call_resume(ch, id, &args))
 }
 
-/// Read and drop every message queued on a channel that has one user and no call under way, so that whatever is there is a late
-/// reply to a call that gave up; the handles that came with it are closed. `buf` is at least as large as the largest reply.
-/// Returns how many messages it dropped.
-pub(crate) fn discard_queued(ch: u64, buf: &mut [u8]) -> u32 {
-    let mut hs = [0u64; 4];
-    let mut dropped = 0;
-    loop {
-        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
-        if r.status == Status::Retry.code() {
-            continue; // (AC6: nothing was taken: read again)
-        }
-        if r.status != 0 {
-            return dropped;
-        }
-        dropped += 1;
-        for &h in &hs[..r.a2.min(hs.len())] {
-            sys::handle_close(h);
-        }
+fn finish(r: crate::Ret) -> Result<(usize, usize), CallError> {
+    if r.status == 0 {
+        return Ok((r.a1, r.a2));
     }
+    // (a call that is kept, an interrupted one or a reply that could not be copied, names its id in `a3`; 0 for none)
+    if r.a3 != 0 {
+        return Err(if r.status == Status::Interrupted.code() {
+            CallError::Interrupted(r.a3 as u64)
+        } else {
+            CallError::Kept(r.status, r.a3 as u64)
+        });
+    }
+    Err(CallError::Status(r.status))
 }

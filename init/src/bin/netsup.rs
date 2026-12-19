@@ -924,13 +924,8 @@ pub fn app_main() -> i32 {
                         }
                         _ => reply[4..8].copy_from_slice(&(-4i32).to_le_bytes()),
                     }
-                    let _ = sys::channel_write(
-                        ctl_parent,
-                        reply.as_ptr(),
-                        reply.len(),
-                        core::ptr::null(),
-                        0,
-                    );
+                    // (by the call's reply id when the client is in a `channel_call`, plainly when it writes and reads)
+                    let _ = rt::service::answer(ctl_parent, rd.a3 as u64, &reply, &[]);
                 }
                 if sys::object_signals(ctl_parent).a1 as u32 & signals::PEER_CLOSED != 0 {
                     // whoever started us is gone: end the stack and leave
