@@ -32,7 +32,7 @@ pub use conns::{
     ask_conn, ask_nodes, chain_count, conn_bytes, split_bytes, tree_ask, ConnTable, Held,
 };
 pub use cookies::{CookieBegin, CookieTable};
-pub use directory::{Directory, Gone, Lookup, View};
+pub use directory::{Directory, Gone, Lookup, Pass, Pending, Route, Sent, View};
 pub use posted::PostedSet;
 pub use room::{Always, Budget, Room};
 pub use watch::DeliveryWatch;

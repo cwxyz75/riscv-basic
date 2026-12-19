@@ -514,10 +514,11 @@ pub fn app_main() -> i32 {
     let Some(root_ch) = env.handle(Role::ServiceFs) else {
         return 3;
     };
-    // `urandom` exists only if the random service answers
+    // `urandom` exists only if the view has the random service. The open returns at once and the registry holds it until `rngd` publishes (OD420):
+    // a read of `urandom` before that waits for the service, as any call to a local service does, and is not given a deadline of this server's.
     let random = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::random::Random::connect(&mut v, sys::clock_get() + 300)
+        rt::random::Random::connect(&mut v)
             .ok()
             .map(|r| Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ))
     });

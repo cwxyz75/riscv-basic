@@ -24,20 +24,13 @@ pub struct Random {
 }
 
 impl Random {
-    /// Open `random` in `svc` (a view or the registry root), retrying while the registry says the service is gone or not
-    /// there yet, until `give_up` (ticks).
-    pub fn connect(svc: &mut Fs, give_up: u64) -> Result<Random, RandomError> {
-        let mut wait = 50;
-        loop {
-            match svc.open(b"random", 0, proto::file::rights::READ) {
-                Ok(f) => return Ok(Random { ch: f.ch, txid: 0 }),
-                Err(e) if sys::clock_get() + wait < give_up => {
-                    let _ = e;
-                    crate::io::nap(wait);
-                    wait = (wait * 2).min(500);
-                }
-                Err(e) => return Err(RandomError::Sys(e.status())),
-            }
+    /// Open `random` in `svc` (a view or the registry root): one open, which returns at once. A service that has not published the name yet, or is
+    /// restarting, holds the open in the registry (OD420): the first call on the connection is answered when it is there, under that call's own
+    /// deadline. The error is whatever the registry said (no `random` in the view is NOT_FOUND), and is not a reason to try again.
+    pub fn connect(svc: &mut Fs) -> Result<Random, RandomError> {
+        match svc.open(b"random", 0, proto::file::rights::READ) {
+            Ok(f) => Ok(Random { ch: f.ch, txid: 0 }),
+            Err(e) => Err(RandomError::Sys(e.status())),
         }
     }
 
