@@ -62,6 +62,9 @@ pub mod status {
         /// `channel_reply` named a reply id whose call is not waiting any more (it timed out, was abandoned, its thread ended, or it was never a call, or it
         /// has its reply already). The reply was not kept and the handles it carried were closed (OD421, CALL2). -17; -16 stays retired (OD419).
         CallerGone = -17,
+        /// A `channel_call` was interrupted before the server read its request: the kernel took the request back out of the server's queue and its handles back into
+        /// the caller's table, in the slots they left. **Nothing happened**, so the call may be made again (OD421, CALL3). -18.
+        NotDelivered = -18,
     }
 
     impl Status {
@@ -89,6 +92,7 @@ pub mod status {
                 -15 => Status::Quota,
                 -16 => Status::Retry,
                 -17 => Status::CallerGone,
+                -18 => Status::NotDelivered,
                 _ => return None,
             })
         }
@@ -1433,6 +1437,10 @@ pub mod syscall {
         CHANNEL_REPLY_WAIT = 25,
         /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): set the capacity of this end's inbound queue, in cost bytes; needs READ (SO_RCVBUF's meaning).
         CHANNEL_SET_CAPACITY = 26,
+        /// `channel_call_resume(channel, id, args)` (CALL3, OD421): wait again for the reply of an interrupted (or reply-copy-failed) `channel_call` the calling thread
+        /// still keeps, by the id that call returned, and take it. Sends nothing; BAD_STATE for an id the thread does not keep. `args` is `channel_call`'s record
+        /// (its request fields are not read).
+        CHANNEL_CALL_RESUME = 27,
         EVENT_CREATE = 30,
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,

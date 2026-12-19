@@ -123,7 +123,7 @@ fn channel_call_reply_deferred(
     c: &ksys::Call,
     deferred: &mut Option<ksys::Deferred>,
     defer_out: bool,
-    take_interrupt: impl FnOnce() -> bool,
+    take_interrupt: impl Fn() -> bool,
 ) -> ksys::Reply {
     let UserState { shared, sec, .. } = us;
     let ksys::Shared { reg, procs, .. } = &**shared;
@@ -139,7 +139,7 @@ fn channel_call_reply_deferred(
         c,
         deferred,
         defer_out,
-        take_interrupt,
+        (&take_interrupt, &take_interrupt),
     )
 }
 
@@ -151,7 +151,7 @@ fn channel_call_reply(
     ),
     me: u64,
     c: &ksys::Call,
-    take_interrupt: impl FnOnce() -> bool,
+    take_interrupt: impl Fn() -> bool,
 ) -> ksys::Reply {
     let UserState { shared, sec, .. } = us;
     let ksys::Shared { reg, procs, .. } = &**shared;
@@ -160,7 +160,13 @@ fn channel_call_reply(
         return Err((Status::BadState, None, None));
     };
     let mut handles = ksys::Handles::new(&p.handles);
-    ksys::channel_call_reply(objs, &mut handles, (space, mem), c, take_interrupt)
+    ksys::channel_call_reply(
+        objs,
+        &mut handles,
+        (space, mem),
+        c,
+        (&take_interrupt, &take_interrupt),
+    )
 }
 
 fn channel_call_ready(us: &UserState, me: u64, c: &ksys::Call, interrupted: bool) -> bool {
@@ -1255,8 +1261,8 @@ fn the_request_half_checks_in_order() {
     let a = call_record(&mut w, client, 8, 9);
     assert_eq!(
         send(&mut w, a, true),
-        Err(Status::Interrupted),
-        "an interrupt ends it before anything is sent"
+        Err(Status::NotDelivered),
+        "an interrupt ends it before anything is sent: nothing happened (CALL3)"
     );
     let a = call_record(&mut w, client, 8, 0);
     assert!(send(&mut w, a, true).is_ok(), "a poll is not interrupted");
@@ -1294,17 +1300,31 @@ fn the_reply_half_reports_by_what_is_there() {
         call_reply(&mut w, &call, false),
         Err((Status::TimedOut, None, None))
     );
+    // an interrupt before the server read the request withdraws it: NOT_DELIVERED, the queue is as it was (CALL3)
     assert_eq!(
         call_reply(&mut w, &call, true),
-        Err((Status::Interrupted, None, None))
+        Err((Status::NotDelivered, None, None))
     );
-    // a reply too big for the buffer: the sizes come back, the reply stays in the record
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
     let req = server_reads(&mut w, server);
     assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    // an interrupt after the server read it parks the call: INTERRUPTED with the call's id in `a1`, kept for a resume
+    assert_eq!(
+        call_reply(&mut w, &call, true),
+        Err((Status::Interrupted, Some(call.id), None))
+    );
+    assert!(call.kept.get());
+    call.kept.set(false);
+    // a reply too big for the buffer: the sizes come back, the reply stays in the record
     server_replies(&mut w, server, call.id, &[0u8; 100]).unwrap();
     assert_eq!(
         call_reply(&mut w, &call, false),
         Err((Status::BufferTooSmall, Some(100), Some(0)))
+    );
+    assert!(
+        call.kept.get(),
+        "a reply that did not fit is kept for a resume (CALL3)"
     );
     // a bad reply buffer loses nothing: the checks come before the message is taken
     let mut c2 = ksys::Call {

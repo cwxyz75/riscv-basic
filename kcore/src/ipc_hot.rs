@@ -739,6 +739,7 @@ fn read_commit(
     donate: &mut dyn FnMut(CallTag),
 ) -> Option<CallTag> {
     let shared = v.shared();
+    let reader = v.answer().reader();
     // (a reply's take needs this end alone)
     let peer = if matches!(src, Src::Reply(_)) {
         None
@@ -763,7 +764,7 @@ fn read_commit(
             }
             // (a request's reader marks its call read, on the caller's end: the reply is then accepted; the caller's end is the peer's, locked with this one)
             if let Some(tag) = caller {
-                mark_read(ps, tag.id);
+                mark_read(ps, tag.id, reader);
             }
             Settled {
                 out: caller,
@@ -812,16 +813,17 @@ fn reply_done(c: &mut Channel, id: u64) -> Option<(usize, Option<CallTag>)> {
     let out = (rec.reply.charged(), rec.reply.caller);
     rec.state = CallState::Done;
     rec.reply.clear();
+    c.calls.replied_sub();
     Some(out)
 }
 
 /// The call `id` of the channel end in `slot` (the caller's end) is read: its record's state becomes `Read`, so that a reply is accepted (CALL2). A call that
 /// ended has no record: nothing changes (the reply to it will say CALLER_GONE).
-fn mark_read(slot: Option<&mut crate::object::Slot<KObj>>, id: u64) {
+fn mark_read(slot: Option<&mut crate::object::Slot<KObj>>, id: u64, reader: crate::sched::Tid) {
     if let Some(KObj::Channel(c)) = slot.and_then(|s| s.obj.as_mut()) {
         if let Some(rec) = c.calls.get_mut(&id) {
             if matches!(rec.state, CallState::Queued { .. }) {
-                rec.state = CallState::Read;
+                rec.state = CallState::Read { reader };
             }
         }
     }
@@ -831,7 +833,7 @@ fn mark_read(slot: Option<&mut crate::object::Slot<KObj>>, id: u64) {
 fn unmark_read(slot: Option<&mut crate::object::Slot<KObj>>, id: u64, serial: u64) {
     if let Some(KObj::Channel(c)) = slot.and_then(|s| s.obj.as_mut()) {
         if let Some(rec) = c.calls.get_mut(&id) {
-            if matches!(rec.state, CallState::Read) {
+            if matches!(rec.state, CallState::Read { .. }) {
                 rec.state = CallState::Queued { serial };
             }
         }
@@ -990,6 +992,7 @@ fn once_take(
     read: &mut OnceRead,
 ) -> Result<(), HotError> {
     let shared = v.shared();
+    let reader = v.answer().reader();
     // (a call's reply is in the caller's own end: its take needs that end alone, one take of one lock, CALL2)
     let locked = if ask.reply.is_some() { None } else { peer };
     let (r, mark) = shared.marked_after(me, || {
@@ -1007,7 +1010,7 @@ fn once_take(
                 once_taken(cx.shared, read, jobs);
                 // (a call's request: its call is marked read, on the caller's end, in the same take, so a reply is accepted from here on)
                 if let (Src::Queue(_), Some(tag)) = (read.src, read.msg.caller) {
-                    mark_read(ps, tag.id);
+                    mark_read(ps, tag.id, reader);
                 }
                 // (the room the queue does not need now is given back, the place of the message out kept: a queue drained by these reads holds no more than its
                 // messages are charged for, as one drained by `read_commit` does; allocates nothing)
@@ -1110,6 +1113,7 @@ fn reply_swap_out(c: &mut Channel, id: u64, into: &mut Message) -> Result<(), Ho
     }
     core::mem::swap(&mut rec.reply, into);
     rec.state = CallState::Done;
+    c.calls.replied_sub();
     Ok(())
 }
 
@@ -1332,6 +1336,7 @@ fn put_back_reply(
         shared.shade(e.obj);
     }
     rec.state = CallState::Replied;
+    c.calls.replied_add();
     true
 }
 
@@ -2050,6 +2055,11 @@ pub fn reply_step(e: &HotError, fallback: bool, registered: bool) -> ReplyStep {
         HotError::Status(Status::ShouldWait) if !registered => ReplyStep::Cold,
         HotError::Status(Status::ShouldWait) => ReplyStep::Again,
         HotError::Full(_) => ReplyStep::Cold,
+        // (a copy the caller can mend: the full path keeps the call parked with the reply, CALL3)
+        HotError::TooSmall { .. }
+        | HotError::Status(Status::InvalidArgs | Status::Quota | Status::NoMemory) => {
+            ReplyStep::Cold
+        }
         _ => ReplyStep::Report,
     }
 }

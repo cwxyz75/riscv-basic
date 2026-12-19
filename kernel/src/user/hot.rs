@@ -292,6 +292,8 @@ fn cold_end(
 ) {
     let r = call_cold(call);
     reply(frame, r);
+    // (CALL3: the id of the call this one kept, or 0)
+    frame.set_a3(thread::take_kept());
     settle_handle_table(growth);
     full_tail(frame);
     windows_end();
@@ -774,6 +776,8 @@ fn reply_wait_staged(cx: &mut Ctx, a: [u64; 6]) -> Option<ksys::ReplyWait> {
 fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     let me = thread::current();
+    // (CALL3: the request this read takes records its reader, for a resume to lend to it again)
+    ans.set_reader(me as u64);
     let mut fallback = false;
     let mut id = 0u64;
     let r = read_message(
@@ -1768,16 +1772,15 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
         req_handles: le64(8),
         nbytes,
         nhandles,
-        call: ksys::Call {
-            ch: Handle(a[0]),
-            end: kcore::object::ObjId::NONE,
-            id: 0,
-            rd_bytes: le64(24),
-            rd_handles: le64(32),
-            rd_max_bytes: (le32(40) as usize).min(MAX_MSG_BYTES),
-            rd_max_handles: (le32(44) as usize).min(MAX_MSG_HANDLES),
-            deadline: le64(48),
-        },
+        call: ksys::Call::new(
+            (Handle(a[0]), kcore::object::ObjId::NONE, 0),
+            (le64(24), le64(32)),
+            (
+                (le32(40) as usize).min(MAX_MSG_BYTES),
+                (le32(44) as usize).min(MAX_MSG_HANDLES),
+            ),
+            (le64(48), None),
+        ),
     })
 }
 
@@ -1828,9 +1831,21 @@ fn call_send_wait(
     rec: u32,
 ) -> Out {
     let me = thread::current();
+    // (a3 of a call that was not kept is 0, whatever the caller left in it: CALL3)
+    cx.a3 = Some(0);
+    // (the box that keeps the held slots is made before anything is sent; none: the full path, with nothing changed)
+    let Ok(room) = ksys::HeldSlots::room(handles.len()) else {
+        return Out::Fallback;
+    };
     // (DC1: the call is this thread's in the donation graph before a reader can take its request; its number is the thread's own next, CALL2)
     let call = thread::pi_call_begin(me);
     let sent = send_call(cx, ans, (c.ch, data, &handles), (me as u64, call), rec);
+    // (the slots of the handles the request carried stay held for a withdraw, until the call ends or is parked: `release_held`)
+    let held = if sent.is_ok() {
+        ksys::HeldSlots::fill(room, handles)
+    } else {
+        None
+    };
     // (the request is queued and this thread blocks next: the server it woke runs on this hart, L24)
     deliver(cx, ans, sent.is_ok());
     let (id, registered, end) = match sent {
@@ -1840,17 +1855,27 @@ fn call_send_wait(
             return reply_of(Err(e));
         }
     };
-    let made = ksys::Call {
-        ch: c.ch,
-        end,
-        id,
-        rd_bytes: c.rd_bytes,
-        rd_handles: c.rd_handles,
-        rd_max_bytes: c.rd_max_bytes,
-        rd_max_handles: c.rd_max_handles,
-        deadline: c.deadline,
-    };
-    let out = call_wait_reply(cx, ans, rec, &made, registered);
+    call_awaited(cx, ans, (c, me, rec), ((id, end, registered), held))
+}
+
+/// The reply of a hot call whose request was sent, waited for, and the call's end if it is not the full path's (a frame of its own, KT13).
+#[inline(never)]
+fn call_awaited(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    (c, me, rec): (&ksys::Call, Tid, u32),
+    ((id, end, registered), held): (
+        (u64, kcore::object::ObjId, bool),
+        Option<kcore::fbox::FBox<ksys::HeldSlots>>,
+    ),
+) -> Out {
+    let mut made = ksys::Call::new(
+        (c.ch, end, id),
+        (c.rd_bytes, c.rd_handles),
+        (c.max_bytes(), c.max_handles()),
+        (c.deadline, held),
+    );
+    let out = call_wait_reply(cx, ans, rec, &mut made, registered);
     if !matches!(out, Out::CallCold(_)) {
         // (the call is over: its record leaves the caller's end, with the wait's registration and a reply no read took, CALL2)
         call_record_end(cx, ans, &made);
@@ -1868,6 +1893,14 @@ fn call_record_end(cx: &mut Ctx, ans: &mut Answer, call: &ksys::Call) {
         ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
     }
     deliver(cx, ans, false);
+    // (the call can no longer be withdrawn: the slots its request held are freed, under the caller's `HT` alone; nothing for a call with no handles)
+    if !call.held().is_empty() {
+        cx.ht.with_table_mut(|t| {
+            for &h in call.held() {
+                t.release_held(h);
+            }
+        });
+    }
 }
 
 /// The request queued and the reply's wait registered, under the caller's `HT` in one pin (a frame of its own, KT13).
@@ -1910,24 +1943,14 @@ fn call_wait_reply(
     cx: &mut Ctx,
     ans: &mut Answer,
     rec: u32,
-    call: &ksys::Call,
+    call: &mut ksys::Call,
     mut registered: bool,
 ) -> Out {
-    let cold = || {
-        Out::CallCold(ksys::Call {
-            ch: call.ch,
-            end: call.end,
-            id: call.id,
-            rd_bytes: call.rd_bytes,
-            rd_handles: call.rd_handles,
-            rd_max_bytes: call.rd_max_bytes,
-            rd_max_handles: call.rd_max_handles,
-            deadline: call.deadline,
-        })
-    };
+    // (the full path takes the call over with its slots to free: `Call::handed`)
+    let cold = |call: &mut ksys::Call| Out::CallCold(call.handed());
     loop {
         if registered && sleep_registered(cx, ans, rec, call.deadline) {
-            return cold();
+            return cold(call);
         }
         let mut fallback = false;
         let r = read_message(
@@ -1935,7 +1958,7 @@ fn call_wait_reply(
             ans,
             (call.ch, call.id),
             (call.rd_bytes, call.rd_handles),
-            (call.rd_max_bytes, call.rd_max_handles),
+            (call.max_bytes(), call.max_handles()),
             &mut fallback,
             // (a reply is read here, not a request: it lends nothing, L22)
             (false, &mut |_| {}),
@@ -1947,14 +1970,14 @@ fn call_wait_reply(
         match r {
             Ok(x) => return Out::Done(Ok(x)),
             Err(e) => match hot::reply_step(&e, fallback, registered) {
-                hot::ReplyStep::Cold => return cold(),
+                hot::ReplyStep::Cold => return cold(call),
                 hot::ReplyStep::Again => {}
                 hot::ReplyStep::Report => return reply_of(Err(e)),
             },
         }
         if thread::now_ns() >= call.deadline {
             if thread::interrupt_pending_own() {
-                return cold();
+                return cold(call);
             }
             return Out::Done(fail(Status::TimedOut));
         }
@@ -1965,7 +1988,7 @@ fn call_wait_reply(
         };
         registered = match reg {
             Ok(r) => r,
-            Err(_) => return cold(),
+            Err(_) => return cold(call),
         };
     }
 }
@@ -1978,19 +2001,41 @@ fn call_cold(call: &ksys::Call) -> Reply {
     let r = match super::call::CallCx::new_patient() {
         Ok(mut cx) => {
             let r = super::waits::call_reply(&mut cx, call);
-            // (the call is over, whichever way: its record leaves the caller's end, CALL2)
-            super::waits::call_end_free(&mut cx, call);
+            // (the call is over, whichever way: its record leaves the caller's end, CALL2; or it is kept, parked, for a resume, CALL3)
+            super::waits::call_finish(&mut cx, call);
             super::call::call_end(cx);
             r
         }
-        // (the caller's process is being killed while the heap has no room for the call's section: the request is queued and stays so; the call ends with the status)
+        // (the caller's process is being killed while the heap has no room for the call's section: the call ends with the status; its record leaves the caller's
+        // end here, over the hart's own answer, as the hot path's end does (CALL2 review), and the slots its request held go with the table's teardown)
         Err(e) => {
+            end_without_cx(call);
             notify();
             fail(e)
         }
     };
     call_end(thread::current());
     r
+}
+
+/// A call's record out of the caller's end with no call context (`call_cold`'s last resort), over this hart's own answer: what it freed is released as
+/// `finish_without_cx` does. No memory for the answer: the record stays until its end is destroyed (the end's destruction frees it).
+#[cold]
+#[inline(never)]
+fn end_without_cx(call: &ksys::Call) {
+    let (Some(shared), Some(timers)) = (obj_shared(), hot_timers()) else {
+        return;
+    };
+    let Some(mut ans) = take_answer(shared) else {
+        return;
+    };
+    {
+        let _pin = klock::kdomain::pin();
+        let mut v = View::new(shared, timers, &mut ans);
+        ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
+    }
+    finish_without_cx(&mut ans);
+    give_answer(ans);
 }
 
 /// `handle_close(h)` with no `OBJ0` (OSP5). A memory-pressure level other than NORMAL falls back first (SFU7: the full path's close runs the

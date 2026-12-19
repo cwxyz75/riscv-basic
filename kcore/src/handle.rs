@@ -37,6 +37,12 @@ pub const MAX_SLOTS: usize = SLOT_MASK as usize;
 /// bits), so no lookup, close, duplicate or transfer of any value finds the slot, whoever asks.
 const HIDDEN: u64 = 1 << 63;
 
+/// The bit of a slot's generation word that marks a slot **held for a call's request** ([`HandleTable::hold_transfer`], CALL3): the entry left for the request, which
+/// the server may not have read yet, so the call can still be withdrawn and the handle put back in its own slot ([`HandleTable::restore_held`]). The slot is no handle (no
+/// value has the bit, the entry is empty), is not on the free list, and counts as live (the table's limit and room count it), until [`HandleTable::release_held`] frees
+/// it, at the call's end or when the call is parked (a request the server has begun to read cannot be withdrawn).
+const RESERVED: u64 = 1 << 62;
+
 struct Slot {
     gen: u64,
     entry: Option<Entry>,
@@ -731,7 +737,8 @@ impl HandleTable {
         reg: &mut crate::object::ObjsCx<'_, T>,
         skip: Option<crate::object::ObjId>,
     ) {
-        let gen = sgen & !HIDDEN;
+        let held = sgen & RESERVED != 0;
+        let gen = sgen & !(HIDDEN | RESERVED);
         // (a slot of a first generation above the source's cannot hold a handle here: its value would be one this table could already have issued)
         let keep = entry.filter(|e| {
             sgen & HIDDEN == 0
@@ -745,7 +752,8 @@ impl HandleTable {
             debug_assert!(held, "a live handle's object was gone");
             held
         });
-        let gen = if entry.is_some() && keep.is_none() {
+        // (a slot held for a call's request is a handle that stays behind too: the clone has no such handle, and the value is spent in it)
+        let gen = if (entry.is_some() && keep.is_none()) || held {
             // (a handle that stays behind: its value is spent in the clone, as if it had been closed there)
             gen.saturating_add(1).min(GENERATIONS)
         } else {
@@ -847,6 +855,69 @@ impl HandleTable {
         self.publish_clear(slot, gen);
         reg.shade(entry.obj);
         Ok(entry)
+    }
+
+    /// A call's request carrying the handle was queued (CALL3): as [`finish_transfer`](Self::finish_transfer) for what the handle was (`handle_gone`: the waits and
+    /// bindings made through it end), but the **slot stays held** (marked [`RESERVED`]), not freed: the request may be withdrawn, which puts the entry back here
+    /// ([`restore_held`](Self::restore_held)). The slot is freed by [`release_held`](Self::release_held).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `h` was detached from this table, so its slot is in range
+    pub fn hold_transfer<B: Barrier + ?Sized>(&mut self, reg: &mut B, h: Handle, obj: ObjId) {
+        let slot = ((h.0 & SLOT_MASK) as usize).saturating_sub(1);
+        let s = &mut self.slots[slot];
+        debug_assert!(
+            s.entry.is_none() && s.gen == h.0 >> SLOT_BITS,
+            "a detached slot"
+        );
+        s.gen |= RESERVED;
+        reg.note_transfer();
+        reg.handle_gone(obj, self.id, h.0);
+    }
+
+    /// The slot `hold_transfer` held for `h` is freed (its generation moves on, so the value never names anything again): the call's request can no longer be
+    /// withdrawn (it ended, or the server began to read it). False, and nothing changed, for a slot that is not held for `h` (it was freed or restored already: the
+    /// call of this is made once per handle of a call, whatever way it went).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot is in range when `get_mut` found it and live is counted for it; gen is below GENERATIONS while the slot is in use
+    pub fn release_held(&mut self, h: Handle) -> bool {
+        let slot = Self::slot_of(h);
+        let Some(s) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        if s.entry.is_some() || s.gen != (h.0 >> SLOT_BITS) | RESERVED {
+            return false;
+        }
+        s.gen = (s.gen & !RESERVED) + 1;
+        if s.gen < GENERATIONS {
+            self.free.push(slot as u32);
+        }
+        let next = s.gen;
+        self.live -= 1;
+        self.publish_clear(slot, next);
+        true
+    }
+
+    /// A call's request was withdrawn (CALL3): the entry comes back to the slot `hold_transfer` held for `h`, the same value, with its reference (the message's, given
+    /// back). False, and nothing changed, for a slot that is not held for `h`.
+    pub fn restore_held(&mut self, h: Handle, entry: Entry) -> bool {
+        let slot = Self::slot_of(h);
+        let Some(s) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        if s.entry.is_some() || s.gen != (h.0 >> SLOT_BITS) | RESERVED {
+            return false;
+        }
+        s.gen &= !RESERVED;
+        s.entry = Some(entry);
+        let gen = s.gen;
+        self.publish_set(slot, gen, entry);
+        true
+    }
+
+    /// Slots held for calls' requests ([`hold_transfer`](Self::hold_transfer)): a walk, for the tests and audits.
+    pub fn held_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.gen & RESERVED != 0 && s.entry.is_none())
+            .count()
     }
 
     /// A refused transfer: the handle `detach_for_transfer` took out is back, the same value with the same entry and its reference (the caller's).
@@ -968,6 +1039,11 @@ impl HandleTable {
             let slot = self.drain_next;
             self.drain_next += 1;
             looked += 1;
+            // (a slot held for a call's request: the process is ending, so the call can no longer be withdrawn; the slot is freed, as `release_held` would)
+            if self.slots[slot].entry.is_none() && self.slots[slot].gen & RESERVED != 0 {
+                let h = Self::encode(slot, self.slots[slot].gen & !RESERVED);
+                self.release_held(h);
+            }
             if self.slots[slot].entry.is_some() {
                 self.slots[slot].gen &= !HIDDEN;
                 let gone = Self::encode(slot, self.slots[slot].gen);

@@ -129,6 +129,10 @@ fault-unbind-frees-first = []
 # them is lost); and a put-back that relinks each item in a take of its own, in reverse (another poll takes the items out of their order).
 fault-putback-told-apart = []
 fault-putback-per-entry = []
+# CALL3's negative controls (`hot_concurrency` must fail with each): a withdraw that takes a request a read holds (it ignores the message's `held` and `out`), and a
+# call's end that does not give a staged reply's charge back.
+fault-withdraw-ignores-out = []
+fault-call-end-leaks-reply = []
 # KSC2's negative controls (`attention_concurrency`, loom, must fail with each): the process's word bumped before the mark; a quiet return that compares before it
 # publishes the process (the marker's scan then misses the hart)
 fault-attention-bump-first = []

@@ -89,6 +89,7 @@ pub mod pager;
 pub mod pagetable;
 pub mod palloc;
 pub mod park;
+pub mod parkedset;
 pub mod pause;
 pub mod pifutex;
 pub mod portwait;
