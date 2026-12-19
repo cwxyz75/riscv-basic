@@ -363,6 +363,28 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
             // ML1: every region is in its VMO's list of mappings with the same window, and nothing else is
             vmos.audit_maps(&[&a])
                 .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            // NR7: the VMO's index answers "does this process map (VMO, offset) writable" as the scan of the space's regions does, for every offset (the scan
+            // is the oracle: it is what `AddressSpace::maps_writable` did); another process maps nothing
+            for &id in &ids {
+                let v = vmos.vr(id);
+                for off in (0..(VPAGES + 1) * PAGE).step_by(PAGE as usize / 2) {
+                    let scan = infos.iter().any(|r| {
+                        r.vmo == v
+                            && r.perms.write
+                            && off >= r.vmo_page * PAGE
+                            && off < (r.vmo_page + r.pages) * PAGE
+                    });
+                    assert_eq!(
+                        vmos.maps_writable_by(v, a.owner(), off),
+                        scan,
+                        "{ctx}: the index and the scan differ for VMO {id} offset {off:#x}"
+                    );
+                    assert!(
+                        !vmos.maps_writable_by(v, a.owner() + 1, off),
+                        "{ctx}: another process maps nothing"
+                    );
+                }
+            }
             // translations: the model's permissions, the VMO's frame, and each frame's references
             let mut mappers: std::collections::BTreeMap<u64, u64> = Default::default();
             for p in 0..WIN {
@@ -867,4 +889,116 @@ fn an_abandoned_replacement_merges_what_a_sibling_mapped_beside_it() {
     let r = a.region_at_or_after(BASE).unwrap();
     assert_eq!((r.start, r.pages, r.vmo_page), (BASE, 4, 0));
     vmos.audit_maps(&[&a]).unwrap();
+}
+
+/// NR7: an accessor that looks at a VMO's list of mappings at every change of section (what another hart can see between two sections: a locker of a shared PI
+/// futex reads the family's list alone) and says whether the watched mapping was ever missing.
+struct Probe<'a> {
+    inner: Single<'a, FakeMem>,
+    last: Option<u64>,
+    watch: (kcore::aspace::VmoRef, u64, u64),
+    missing: bool,
+}
+
+impl kcore::vmofam::MemAccess<FakeMem> for Probe<'_> {
+    fn fam_keyed(&mut self, r: kcore::aspace::VmoRef, key: u64) -> kcore::vmofam::Sec<'_, FakeMem> {
+        let switch = self.last != Some(r.id);
+        self.last = Some(r.id);
+        let sec = self.inner.fam_keyed(r, key);
+        let (v, o, off) = self.watch;
+        if switch && !sec.vmos.maps_writable_by(v, o, off) {
+            self.missing = true;
+        }
+        sec
+    }
+    fn family_of(&mut self, r: kcore::aspace::VmoRef) -> kcore::vmofam::Sec<'_, FakeMem> {
+        self.last = Some(r.id);
+        self.inner.family_of(r)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, abi::status::Status> {
+        self.inner.uids(n)
+    }
+    fn fresh(&mut self) -> Result<kcore::vmofam::Sec<'_, FakeMem>, abi::status::Status> {
+        self.last = None;
+        self.inner.fresh()
+    }
+    fn jobs(&mut self) -> &Jobs {
+        self.inner.jobs()
+    }
+    fn ledger(&mut self) -> &mut dyn kcore::job::JobsAt {
+        self.inner.ledger()
+    }
+    fn end(&mut self) {
+        self.last = None;
+        self.inner.end()
+    }
+    fn mm(&mut self) -> &mut Mm<FakeMem> {
+        self.inner.mm()
+    }
+    fn jobs_mm(&mut self) -> (&mut dyn kcore::job::JobsAt, &mut Mm<FakeMem>) {
+        self.inner.jobs_mm()
+    }
+    fn transit(&mut self, delta: i64) {
+        self.inner.transit(delta)
+    }
+    fn notices(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
+        self.inner.notices()
+    }
+    fn reclaimable(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
+        self.inner.reclaimable()
+    }
+    fn swappable(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
+        self.inner.swappable()
+    }
+}
+
+/// NR7: a REPLACE that maps the same VMO again over a range that also holds a region of another family never leaves the owner's list of mappings without its
+/// writable mapping of the word between two sections (a locker that found it missing would poison a healthy shared PI lock): the swap removes the entries of
+/// the new region's family last and inserts the new one in the same hold.
+#[test]
+fn a_replacement_never_leaves_the_vmos_list_without_the_owners_mapping_between_sections() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 500),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let (ida, idb) = (vmos.create(&mut jobs, 4).id, vmos.create(&mut jobs, 4).id);
+    let (va, vb) = (vmos.vr(ida), vmos.vr(idb));
+    let rw = Perms::RW.user();
+    a.map_region(&mut vmos, BASE, 1, va, 0, rw).unwrap();
+    a.map_region(&mut vmos, BASE + PAGE, 1, vb, 0, rw).unwrap();
+    assert!(vmos.maps_writable_by(va, a.owner(), 0));
+    let token = a
+        .replace_begin_in(
+            &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+            BASE,
+            2 * PAGE,
+        )
+        .unwrap();
+    let mut cursor = BASE;
+    a.replace_clear_step(&mut mm, &mut cursor, BASE + 2 * PAGE, 64, 4096);
+    let owner = a.owner();
+    let mut probe = Probe {
+        inner: Single::new(&mut mm, &mut vmos, &mut jobs),
+        last: None,
+        watch: (va, owner, 0),
+        missing: false,
+    };
+    let fam = a
+        .replace_prepare_in(&mut probe, (BASE, 2 * PAGE, token), (va, 0), rw)
+        .unwrap();
+    a.replace_swap_in(
+        &mut probe,
+        (BASE, BASE + 2 * PAGE),
+        (va, 0, 0, fam),
+        (rw, rw),
+    );
+    assert!(
+        !probe.missing,
+        "the owner's mapping of the VMO was missing from its list between two sections"
+    );
+    drop(probe);
+    assert!(vmos.maps_writable_by(va, owner, 0) && vmos.maps_writable_by(va, owner, PAGE));
 }

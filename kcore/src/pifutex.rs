@@ -15,7 +15,8 @@
 //! at a time: the owner's donors name the futexes, `donate::first_donor`, so nothing looks in the buckets). The kernel never guesses a recovery.
 //!
 //! The compare-and-swap loops of `lock` and `unlock` try at most [`SETTLE_TRIES`] times against a word that other harts keep changing, and then
-//! answer [`PiError::Unsettled`] (SHOULD_WAIT) before they have changed anything; `poison` gives up after as many.
+//! answer [`PiError::Unsettled`] before they have changed anything: that is no answer of a system call (NR7): the kernel lets every lock go, passes a
+//! preemption point and makes the step again, and each round follows sixteen swaps lost to other threads' stores. `poison` gives up after as many.
 
 use crate::chunkvec::ChunkVec;
 use crate::donate::{self, Change, Graph, Kind};
@@ -57,8 +58,8 @@ pub enum PiError {
     /// `lock` could not reserve the room it needs to queue the caller: NO_MEMORY, nothing changed (the word included). Everything after a
     /// successful reservation (hand-over, cancel, death) allocates nothing (T248).
     NoMemory,
-    /// The word changed under the call `SETTLE_TRIES` times in a row (another hart kept storing to it): SHOULD_WAIT, try again. Nothing was queued or
-    /// handed over.
+    /// The word changed under the call `SETTLE_TRIES` times in a row (another hart kept storing to it). Nothing was queued or handed over, so there is
+    /// nothing to undo: the caller lets its locks go, passes a preemption point and makes the step again (NR7). Never the answer of a system call.
     Unsettled,
 }
 
@@ -72,9 +73,6 @@ pub enum Lock {
     /// The caller is queued and donating to the owner: block until the lock is handed over, a kill, an interrupt or the deadline. The effective
     /// priorities the donation moved went to the sink.
     Blocked,
-    /// The word names an owner the caller did not prepare for (`live` answered `Owner::Recheck`: a shared futex's lock holds the address space of the
-    /// owner it read before its locks, and a process rewrote the word since, T335 slice D). Nothing was changed: the caller starts again with this owner.
-    Recheck(Tid),
 }
 
 /// What the caller of `lock` knows of the thread a lock word names (`live`).
@@ -84,9 +82,6 @@ pub enum Owner {
     Live,
     /// Not a live thread that may own it: the lock is poisoned (`OWNER_DIED`) and the call answers BAD_STATE.
     Gone,
-    /// The caller cannot tell (it does not hold what it needs to ask: a shared futex's owner in a process whose address space it did not lock): `lock`
-    /// answers `Lock::Recheck` and changes nothing.
-    Recheck,
 }
 
 impl From<bool> for Owner {
@@ -255,8 +250,6 @@ impl PiFutexes {
                     let _ = w.cas(v, (v | OWNER_DIED) & !WAITERS);
                     return Err(PiError::BadState);
                 }
-                // (an owner the caller cannot ask about: nothing is changed, the caller starts again with it)
-                Owner::Recheck => return Ok(Lock::Recheck(owner)),
             }
             if !wait {
                 return Ok(Lock::WouldBlock);

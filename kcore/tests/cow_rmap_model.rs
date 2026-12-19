@@ -344,7 +344,7 @@ impl W {
             }
             let (lo, hi) = (first.saturating_sub(base), end - base);
             for ((o, _), m) in self.vmos.mappings(d) {
-                if m.vmo_page < hi && lo < m.vmo_page + m.pages {
+                if m.vmo_page() < hi && lo < m.vmo_page() + m.pages() {
                     out.insert((d, o));
                 }
             }
@@ -722,7 +722,7 @@ fn owner_major_next(
         }
         let (lo, hi) = (first.saturating_sub(base), end - base);
         for ((o, _), m) in vmos.mappings(d) {
-            let meets = m.vmo_page < hi && lo < m.vmo_page + m.pages;
+            let meets = m.vmo_page() < hi && lo < m.vmo_page() + m.pages();
             if o > *cursor && o <= bound && meets && best.as_ref().is_none_or(|b| o < b.owner) {
                 best = Some(Step {
                     owner: o,

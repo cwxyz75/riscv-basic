@@ -1572,45 +1572,115 @@ fn still_queued(
         .map(|(cost, _)| cost.saturating_sub(if cost == 0 { 0 } else { ipc::MSG_OVERHEAD }))
 }
 
-/// T335 slice D: the loop of a shared `futex_lock_pi`. Each try holds the owner the last recheck named (the first, the one read before the locks); a try
-/// that runs ends the loop with its outcome; the `PI_RECHECKS`th recheck answers RETRY, and an error ends the loop as it is.
+/// NR7 (F5): the owner of a shared PI futex is asked of the VMO's list of mappings (`ksys::futex_pi_maps_shared`), under the family's lock, for any process:
+/// three processes passing one PI lock never see RETRY or SHOULD_WAIT (there is no recheck to count and the settle limit is the kernel's own loop), and the
+/// answer follows each process's permissions.
 #[test]
-fn a_shared_pi_lock_starts_again_with_the_owner_it_finds_and_answers_retry_after_eight_rechecks() {
-    use ksys::{pi_lock_rechecking, PiTry, PI_RECHECKS};
-    assert_eq!(PI_RECHECKS, 8);
-    // the word names owner 3, then 5: two tries, the second holding 5's space
-    let mut held = Vec::new();
-    let r = pi_lock_rechecking(Some(3), |o| {
-        held.push(o);
-        Ok(if o == Some(5) {
-            PiTry::Done("locked")
-        } else {
-            PiTry::Recheck(Some(5))
-        })
-    });
-    assert_eq!(r, Ok("locked"));
-    assert_eq!(held, vec![Some(3), Some(5)]);
-    // a word rewritten under every try: eight rechecks, then RETRY
-    let mut tries = 0;
-    let r: Result<(), _> = pi_lock_rechecking(None, |o| {
-        tries += 1;
-        Ok(PiTry::Recheck(Some(o.map_or(1, |p| p + 1))))
-    });
-    assert_eq!(r, Err(Status::Retry));
-    assert_eq!(tries, PI_RECHECKS, "the eighth recheck answers RETRY");
-    // seven rechecks, then the step runs
-    let mut tries = 0;
-    let r = pi_lock_rechecking(None, |_| {
-        tries += 1;
-        Ok(if tries == PI_RECHECKS {
-            PiTry::Done(())
-        } else {
-            PiTry::Recheck(None)
-        })
-    });
-    assert_eq!(r, Ok(()));
-    // an error of a try is the call's
-    let r: Result<(), _> = pi_lock_rechecking(Some(2), |_| Err(Status::BadState));
+fn the_owner_of_a_shared_pi_lock_is_asked_of_the_index_for_any_process() {
+    let mut w = world();
+    let vmo = w.vmos.vr(w.vmo);
+    // processes 2 and 3 map the same VMO (the world's process 1 maps it already, writable); 3 read-only
+    let mut spaces = Vec::new();
+    for (pid, perms) in [(2u64, Perms::RW.user()), (3, Perms::R.user())] {
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(pid);
+        a.map_region(&mut w.vmos, MEM + 0x10_0000 * pid, 4, vmo, 0, perms)
+            .unwrap();
+        spaces.push(a);
+    }
+    let word = 0x40u64;
+    // (the world's process 1 was built with `AddressSpace::new`, which gives a space an owner id of no process, from a counter: the one the list has besides 2 and 3)
+    let first = w
+        .vmos
+        .mappings(w.vmo)
+        .iter()
+        .map(|((o, _), _)| *o)
+        .find(|o| *o != 2 && *o != 3)
+        .expect("the first process's mapping");
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    for pid in [first, 2, 3] {
+        // (the lock passes around the processes: each in turn is the owner a locker in another one asks about)
+        let answer = ksys::futex_pi_maps_shared(&mut mem, pid, (vmo, word));
+        assert_eq!(
+            answer,
+            pid != 3,
+            "process {pid} maps the word writable: {answer}"
+        );
+    }
+    assert!(
+        !ksys::futex_pi_maps_shared(&mut mem, 4, (vmo, word)),
+        "a process that maps nothing"
+    );
+    assert!(
+        !ksys::futex_pi_maps_shared(&mut mem, 2, (vmo, 5 * 4096)),
+        "a word past the mapping"
+    );
+}
+
+/// NR7: the loop of a PI call whose step found the word changing every time (`ksys::pi_make_again`): the step is made again with a preemption point between
+/// the rounds; a step that settles ends it with its answer; a signal (a kill or `thread_interrupt`) ends it with INTERRUPTED, taken once; the deadline ends
+/// it with TIMED_OUT, checked before the step is made again, and no deadline (`None`) never does; an error of the step is the call's.
+#[test]
+fn a_pi_call_whose_word_keeps_changing_makes_its_step_again_until_it_settles_a_signal_or_the_deadline(
+) {
+    use ksys::pi_make_again;
+    use std::cell::Cell;
+    // settles on the fifth round: four windows between
+    let (rounds, windows) = (Cell::new(0), Cell::new(0));
+    let r = pi_make_again(
+        None,
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok((rounds.get() == 5).then_some("done"))
+        },
+        || windows.set(windows.get() + 1),
+        || false,
+        || 0,
+    );
+    assert_eq!((r, rounds.get(), windows.get()), (Ok("done"), 5, 4));
+    // a signal after the second round ends it, and is asked once a round
+    let (rounds, asked) = (Cell::new(0), Cell::new(0));
+    let r: Result<(), _> = pi_make_again(
+        Some(u64::MAX),
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok(None)
+        },
+        || {},
+        || {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        },
+        || 0,
+    );
+    assert_eq!((r, rounds.get()), (Err(Status::Interrupted), 2));
+    // the deadline: checked after the window and before the step is made again; a poll (0) is over at once
+    let (rounds, clock) = (Cell::new(0), Cell::new(0u64));
+    let r: Result<(), _> = pi_make_again(
+        Some(3),
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok(None)
+        },
+        || clock.set(clock.get() + 1),
+        || false,
+        || clock.get(),
+    );
+    assert_eq!((r, rounds.get()), (Err(Status::TimedOut), 3));
+    let rounds = Cell::new(0);
+    let r: Result<(), _> = pi_make_again(
+        Some(0),
+        || {
+            rounds.set(rounds.get() + 1);
+            Ok(None)
+        },
+        || {},
+        || false,
+        || 0,
+    );
+    assert_eq!((r, rounds.get()), (Err(Status::TimedOut), 1));
+    // an error of the step is the call's
+    let r: Result<(), _> = pi_make_again(None, || Err(Status::BadState), || {}, || false, || 0);
     assert_eq!(r, Err(Status::BadState));
 }
 

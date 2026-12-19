@@ -1563,11 +1563,67 @@ impl core::ops::AddAssign for VmoTotals {
     }
 }
 
-/// What a region says about its window onto the VMO (a copy kept in the VMO's `maps`; ML1 says it equals the region's own).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a region says about its window onto the VMO (a copy kept in the VMO's `maps`; ML1 says it equals the region's own): its pages, the first VMO page it shows
+/// and whether its permissions allow writing now (NR7: kept current by whoever makes or changes the region: map, split, protect, replace; a shared PI futex's
+/// owner is asked of this, not of the owner's space, `Vmos::maps_writable_by`). The bit is the top bit of the page count, so the entry keeps its 16 bytes
+/// (a region's record is charged by its size, `REGION_ENTRIES_BYTES`, and a VMO's slot is held at its own, KT13).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MapRef {
-    pub pages: u64,
-    pub vmo_page: u64,
+    pages_and_write: u64,
+    vmo_page: u64,
+}
+
+impl MapRef {
+    const WRITABLE: u64 = 1 << 63;
+
+    /// A window of `pages` pages from VMO page `vmo_page`, writable or not.
+    pub const fn new(pages: u64, vmo_page: u64, writable: bool) -> MapRef {
+        debug_assert!(pages & Self::WRITABLE == 0, "a page count has no top bit");
+        MapRef {
+            pages_and_write: pages | if writable { Self::WRITABLE } else { 0 },
+            vmo_page,
+        }
+    }
+
+    /// How many pages of the VMO the region maps.
+    #[inline(always)]
+    pub const fn pages(&self) -> u64 {
+        self.pages_and_write & !Self::WRITABLE
+    }
+
+    /// The first VMO page the region shows.
+    pub const fn vmo_page(&self) -> u64 {
+        self.vmo_page
+    }
+
+    /// Does the region's permission allow writing?
+    pub const fn writable(&self) -> bool {
+        self.pages_and_write & Self::WRITABLE != 0
+    }
+
+    /// Does the window show any of the VMO's pages `lo .. hi`?
+    #[inline(always)]
+    pub(crate) const fn shows(&self, lo: u64, hi: u64) -> bool {
+        self.vmo_page < hi && lo < self.vmo_page.saturating_add(self.pages())
+    }
+
+    fn set_pages(&mut self, pages: u64) {
+        *self = MapRef::new(pages, self.vmo_page, self.writable());
+    }
+
+    fn set_writable(&mut self, writable: bool) {
+        *self = MapRef::new(self.pages(), self.vmo_page, writable);
+    }
+}
+
+impl core::fmt::Debug for MapRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MapRef")
+            .field("pages", &self.pages())
+            .field("vmo_page", &self.vmo_page)
+            .field("writable", &self.writable())
+            .finish()
+    }
 }
 
 struct VmoSlot {
@@ -3103,7 +3159,16 @@ impl Vmos {
     fn maps_set_pages(&mut self, id: u64, key: (u64, u64), pages: u64) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
-                m.pages = pages;
+                m.set_pages(pages);
+            }
+        }
+    }
+
+    /// A region's permissions changed (`protect`): whether it allows writing now.
+    fn maps_set_writable(&mut self, id: u64, key: (u64, u64), writable: bool) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(m) = v.maps.get_mut(&key) {
+                m.set_writable(writable);
             }
         }
     }
@@ -3368,7 +3433,7 @@ impl Vmos {
                 continue;
             }
             let (lo, hi) = (l.key.first.saturating_sub(base), end.saturating_sub(base));
-            if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
+            if m.shows(lo, hi) {
                 l.noted.add(id, owner);
             }
         }
@@ -3662,10 +3727,7 @@ impl Vmos {
         if let Some(a) = cur.after {
             if let Some((&(o, _), m)) = v.maps.range((Unbounded, Included(a))).next_back() {
                 *left = left.saturating_sub(1);
-                if lo < m.vmo_page.saturating_add(m.pages)
-                    && m.vmo_page < hi
-                    && job_of(o).is_some_and(|j| j != key.job)
-                {
+                if m.shows(lo, hi) && job_of(o).is_some_and(|j| j != key.job) {
                     return Some(Strangers::Found);
                 }
             }
@@ -3673,10 +3735,7 @@ impl Vmos {
         let from = cur.after.map_or(Unbounded, Excluded);
         for (&(o, b), m) in v.maps.range((from, Unbounded)) {
             *left = left.saturating_sub(1);
-            if lo < m.vmo_page.saturating_add(m.pages)
-                && m.vmo_page < hi
-                && job_of(o).is_some_and(|j| j != key.job)
-            {
+            if m.shows(lo, hi) && job_of(o).is_some_and(|j| j != key.job) {
                 return Some(Strangers::Found);
             }
             cur.after = Some((o, b));
@@ -3818,7 +3877,7 @@ impl Vmos {
                 return true;
             }
             left = left.saturating_sub(1);
-            if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
+            if m.shows(lo, hi) {
                 return true;
             }
         }
@@ -3886,7 +3945,7 @@ impl Vmos {
                     )
                 })?;
                 match v.maps.get(&(sp.owner, base)) {
-                    Some(m) if *m == (MapRef { pages: r.pages, vmo_page: r.vmo_page }) => {}
+                    Some(m) if *m == MapRef::new(r.pages, r.vmo_page, r.perms.get().write) => {}
                     other => {
                         return Err(format!(
                             "ML1: region {base:#x} of owner {} says {} pages from {} but the VMO lists {other:?}",
@@ -7314,6 +7373,21 @@ impl Vmos {
         }
     }
 
+    /// Does process `owner` have a **writable** mapping that covers byte `offset` of VMO `vmo`? (NR7, F5: the owner of a shared PI futex is a thread of a process that
+    /// has, and a thread that holds no such mapping is not lent a priority by the lock: OF4.) Read from the VMO's list of mappings, which is kept in (owner, base)
+    /// order: one range lookup, over the owner's mappings of **this VMO** only, not over the regions of its space. The caller holds the VMO's family.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages and the VMO's offsets were checked when it was inserted
+    pub fn maps_writable_by(&self, vmo: VmoRef, owner: u64, offset: u64) -> bool {
+        self.uid(vmo.id) == Some(vmo.uid)
+            && self.vmo(vmo.id).is_some_and(|v| {
+                v.maps.range((owner, 0)..=(owner, u64::MAX)).any(|(_, m)| {
+                    m.writable()
+                        && offset >= m.vmo_page() * PAGE_SIZE
+                        && offset < (m.vmo_page() + m.pages()) * PAGE_SIZE
+                })
+            })
+    }
+
     /// The frame of page `page` of VMO `id` when the VMO itself owns it (in its own index: not inherited, not out on swap, no walk over the VMO's
     /// mappings under way): where a dead PI owner's word is found when no mapping of it is left (F5, T335 slice D). A caller that then writes it
     /// through the kernel's map says so first (`word_written`). `None`: the VMO does not own a frame there.
@@ -10608,7 +10682,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos.maps_insert(
             vmo.id,
             (self.owner, start),
-            MapRef { pages, vmo_page },
+            MapRef::new(pages, vmo_page, perms.write),
             self.meter,
         );
         Ok(())
@@ -10713,22 +10787,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         })
     }
 
-    /// Does this space have a **writable** mapping of byte `offset` of VMO `vmo`? (The owner of a shared PI futex is a thread of a process that has: the
-    /// word is a lock both processes write, and a thread that holds no such mapping is not lent a priority by it, OF4.)
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages and the VMO's offsets were checked when it was inserted
-    pub fn maps_writable(&self, vmo: VmoRef, offset: u64) -> bool {
-        self.regions.values().any(|r| {
-            r.vmo == vmo
-                && !r.dying
-                && r.perms.get().write
-                && offset >= r.vmo_page * PAGE_SIZE
-                && offset < (r.vmo_page + r.pages) * PAGE_SIZE
-        })
-    }
-
     /// The address in this space of byte `offset` of VMO `vmo`, in a region that maps it **writable** (the word of a shared PI futex whose owner has
     /// died, found in a space that still maps it).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `maps_writable`; the address is inside the region
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages and the VMO's offsets were checked when it was inserted; the address is inside the region
     pub fn address_of_writable(&self, vmo: VmoRef, offset: u64) -> Option<u64> {
         self.regions.iter().find_map(|(&start, r)| {
             (r.vmo == vmo
@@ -11178,10 +11239,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos.maps_insert(
             vmo.id,
             (self.owner, va),
-            MapRef {
-                pages: pages - lower_pages,
-                vmo_page: vmo_page + lower_pages,
-            },
+            MapRef::new(
+                pages - lower_pages,
+                vmo_page + lower_pages,
+                perms.get().write,
+            ),
             self.meter,
         );
     }
@@ -11504,10 +11566,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             if let Some(r) = self.regions.get_mut(&start) {
                 r.pages -= n;
                 r.vmo_page += n;
-                let moved = MapRef {
-                    pages: r.pages,
-                    vmo_page: r.vmo_page,
-                };
+                let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write);
                 let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);
@@ -11592,7 +11651,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(ProtectError::TooMany);
         }
-        self.protect_set(start, end, perms);
+        self.protect_set(mem, start, end, perms);
         self.merge_near_in(mem, start, end);
         self.settle_regions(mem.ledger());
         Ok(())
@@ -11629,7 +11688,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// `protect_begin`'s change of the regions in `start..end` (split at both ends already): the new permissions, each region a new generation.
     /// A frame of its own (KT13).
     #[inline(never)]
-    fn protect_set(&mut self, start: u64, end: u64, perms: Perms) {
+    fn protect_set<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+        perms: Perms,
+    ) {
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             from = s.saturating_add(1);
@@ -11643,6 +11708,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 ..perms
             });
             r.gen = gen;
+            // (NR7: the VMO's list of mappings says whether the region is writable; the family's lock, after the space's, for this one entry)
+            let (vmo, fam) = (r.vmo, r.fam);
+            mem.fam_keyed(vmo, fam)
+                .vmos
+                .maps_set_writable(vmo.id, (self.owner, s), perms.write);
         }
     }
 
@@ -12380,19 +12450,30 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// The old regions of `[start, end)` go, each with its entry in its VMO's list of mappings and its reference on the VMO (a frame of its own,
-    /// KT13; the caller made sure no hart holds a translation of them).
+    /// KT13; the caller made sure no hart holds a translation of them). The regions of VMO `last` (the new region's) go **last**, so that the new region's entry, which
+    /// `replace_swap_in` makes next in the same family, follows the last removal in one hold of that family's lock: a locker of a shared PI futex whose owner
+    /// is this space's process reads the family's list alone, and must never find the owner's mapping of the word missing between the two (NR7).
     #[inline(never)]
     fn replace_drop_old_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
-        start: u64,
-        end: u64,
+        (start, end): (u64, u64),
+        last: VmoRef,
     ) {
-        while let Some(s) = self.regions.range(start..end).next().map(|(&s, _)| s) {
-            if let Some(old) = self.regions.remove(&s) {
-                let sec = mem.fam_keyed(old.vmo, old.fam);
-                sec.vmos.maps_remove(old.vmo.id, (self.owner, s));
-                let _ = sec.vmos.release(sec.mm, sec.jobs, old.vmo.id);
+        for pass in [false, true] {
+            let mut from = start;
+            while let Some(s) = self
+                .regions
+                .range(from..end)
+                .find(|(_, r)| (r.vmo == last) == pass)
+                .map(|(&s, _)| s)
+            {
+                from = s.saturating_add(1);
+                if let Some(old) = self.regions.remove(&s) {
+                    let sec = mem.fam_keyed(old.vmo, old.fam);
+                    sec.vmos.maps_remove(old.vmo.id, (self.owner, s));
+                    let _ = sec.vmos.release(sec.mm, sec.jobs, old.vmo.id);
+                }
             }
         }
     }
@@ -12415,7 +12496,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             "a replacement swaps regions whose translations are not all gone"
         );
         let pages = (end - start) / PAGE_SIZE;
-        self.replace_drop_old_in(mem, start, end);
+        self.replace_drop_old_in(mem, (start, end), vmo);
         let large = mem.fam_keyed(vmo, fam).vmos.is_large(vmo.id);
         self.regions.insert_reserved(
             start,
@@ -12437,7 +12518,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mem.fam_keyed(vmo, fam).vmos.maps_insert(
             vmo.id,
             (self.owner, start),
-            MapRef { pages, vmo_page },
+            MapRef::new(pages, vmo_page, perms.write),
             self.meter,
         );
         self.settle_regions(mem.ledger());
