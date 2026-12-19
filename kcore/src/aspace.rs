@@ -892,6 +892,21 @@ pub enum ChildMode {
     Private,
 }
 
+/// A region of a space of job `meter` that could write VMO `id` goes away or stops being writable (T384, the code-creation policy): when the job is under
+/// `abi::deny::MAKE_EXEC` now, the VMO is marked written, as a mapping made writable under the policy marks it. The mapping may have been made before the bit was set, so
+/// the mark was not made at the map. An unmetered space has no job and no policy. A frame of its own (KT13).
+#[inline(never)]
+fn note_writable_gone(
+    (meter, was_writable): (Option<JobId>, bool),
+    vmos: &mut Vmos,
+    jobs: &mut dyn JobsAt,
+    id: u64,
+) {
+    if was_writable && meter.is_some_and(|job| !jobs.at(|j| j.may_make_exec(job))) {
+        vmos.mark_code_written(id);
+    }
+}
+
 /// A VMO's parent: the node it inherits unwritten pages from, and where its page 0 sits in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
@@ -1157,6 +1172,10 @@ struct Vmo {
     /// with `vmo_write` (`Vmos::claim_code_write`). Set once and cleared by nothing, not by an unmap, a protect or the end of the mapping: a job under the policy never
     /// maps it executable (`Vmos::code_written`).
     code_written: bool,
+    /// Some VMO below this one (a child, or a node over which one hangs) was made executable under the code-creation policy (T384): it shows this VMO's pages that it has not
+    /// written itself, so a write here would change what it runs. Set once, on every ancestor within `mapwalk::WALK_BUDGET` links, by `Vmos::claim_code_exec`, and cleared by
+    /// nothing; `Vmos::claim_code_write` is refused while it is set.
+    exec_view: bool,
     /// A shallow SNAPSHOT's pending copy (VID5, `Pend`): `Source` for the source (a reference of the walk's is held on it, and a write to it is held off until the copy is made),
     /// `Child` for the child whose staged frames are not filled yet. Set when the child is attached under the source's hidden parent with frames staged, cleared by
     /// `snapshot_unfence`; one byte, in the padding beside `walk` (a VMO's slot keeps its size, KT13).
@@ -4070,10 +4089,52 @@ impl Vmos {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
             return true;
         };
-        if v.exec_maps > 0 {
+        if v.exec_maps > 0 || v.exec_view {
             return false;
         }
         v.code_written = true;
+        true
+    }
+
+    /// Mark VMO `id` written without asking (T384): a region that could write it goes away in a space of a job under the code-creation policy (an unmap, a replace, a
+    /// protect away from writable, a seal), so what the mapping stored is in the VMO and no job under the policy may run it. Nothing is refused: the mapping existed.
+    pub fn mark_code_written(&mut self, id: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.code_written = true;
+        }
+    }
+
+    /// A job under the code-creation policy (`abi::deny::MAKE_EXEC`) makes VMO `id` executable: an X mapping, or a raise to X (T384). Refused (`false`, nothing changed) when
+    /// the VMO or any ancestor of it was written under the policy (`code_written`: a child shows its ancestors' bytes), or when the chain is longer than
+    /// `mapwalk::WALK_BUDGET` links (the bound of the walk; a deeper VMO is not made executable under the policy). Otherwise every ancestor gets `exec_view`, so that no job
+    /// under the policy writes it any more (`claim_code_write`), and the answer is `true`. Two walks of at most `WALK_BUDGET` links in one section of the family; made at
+    /// a map or a protect to execute, never at a fault. A VMO that is gone answers `true`.
+    pub fn claim_code_exec(&mut self, id: u64) -> bool {
+        let cap = crate::mapwalk::WALK_BUDGET;
+        let mut at = id;
+        let mut links = 0u64;
+        loop {
+            let Some(v) = self.vmo(at) else {
+                return true;
+            };
+            if v.code_written {
+                return false;
+            }
+            let Some(l) = v.parent else { break };
+            if links >= cap {
+                return false;
+            }
+            links = links.saturating_add(1);
+            at = l.id;
+        }
+        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id);
+        while let Some(a) = at {
+            let Some(mut v) = Self::vmo_in(&mut self.slots, a) else {
+                break;
+            };
+            v.exec_view = true;
+            at = v.parent.map(|l| l.id);
+        }
         true
     }
 
@@ -4466,6 +4527,7 @@ impl Vmos {
             exec_maps: 0,
             write_maps: 0,
             code_written: false,
+            exec_view: false,
             pend: Pend::None,
             name: None,
         })
@@ -4517,6 +4579,7 @@ impl Vmos {
             exec_maps: 0,
             write_maps: 0,
             code_written: false,
+            exec_view: false,
             pend: Pend::None,
             name: None,
         })
@@ -6837,6 +6900,7 @@ impl Vmos {
             exec_maps: 0,
             write_maps: 0,
             code_written: false,
+            exec_view: false,
             pend: Pend::None,
             name: None,
         })
@@ -12104,6 +12168,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) {
         if let Some(region) = self.regions.remove(&start) {
             let s = mem.fam_keyed(region.vmo, region.fam);
+            note_writable_gone(
+                (
+                    self.meter,
+                    region.shape.written() || region.perms.get().write,
+                ),
+                s.vmos,
+                s.jobs,
+                region.vmo.id,
+            );
             s.vmos.maps_remove(region.vmo.id, (self.owner, start));
             gone.push(region.vmo, region.fam);
         }
@@ -12305,7 +12378,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             // (a region made writable marks its VMO here, in the section that looked: a mapping of it made executable in another space meanwhile is refused by the mark.
             // The mark stays if a later check of the call refuses: it only ever refuses more)
             if perms.write && !cur.write && !vmos.claim_code_write(r.vmo.id)
-                || perms.exec && !cur.exec && vmos.code_written(r.vmo.id)
+                || perms.exec && !cur.exec && !vmos.claim_code_exec(r.vmo.id)
             {
                 return Err(ProtectError::Denied);
             }
@@ -12344,6 +12417,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             let Some(r) = self.regions.get_mut(&s) else {
                 continue;
             };
+            // (T384: a region that could write goes read-only or none: what it stored is the VMO's, and no job under the policy runs it. The mapping may predate the bit)
+            if no_make_exec && r.perms.get().write && !perms.write {
+                let (vmo, fam) = (r.vmo, r.fam);
+                mem.fam_keyed(vmo, fam).vmos.mark_code_written(vmo.id);
+            }
             r.perms = PermBits::new(Perms {
                 user: r.perms.get().user,
                 ..perms
@@ -12685,8 +12763,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             (r.perms, r.max_perms, r.gen) = (PermBits::new(now), PermBits::new(max), gen);
             let (v, fam) = (r.vmo, r.fam);
             self.next_gen = self.next_gen.saturating_add(1);
-            mem.fam_keyed(v, fam)
-                .vmos
+            let sec = mem.fam_keyed(v, fam);
+            note_writable_gone((self.meter, true), sec.vmos, sec.jobs, v.id);
+            sec.vmos
                 .maps_set_perms(v.id, (self.owner, start), false, now.exec);
         }
         let f = mem.fam(vmo);
@@ -12833,6 +12912,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(), RegionError> {
         let region = self.regions.remove(&start).ok_or(RegionError::NoRegion)?;
         let Sec { mm, vmos, jobs } = mem.fam_keyed(region.vmo, region.fam);
+        note_writable_gone(
+            (
+                self.meter,
+                region.shape.written() || region.perms.get().write,
+            ),
+            vmos,
+            &mut *jobs,
+            region.vmo.id,
+        );
         vmos.maps_remove(region.vmo.id, (self.owner, start));
         let end_va = start + region.pages * PAGE_SIZE;
         let mut va = start;
@@ -13192,6 +13280,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 from = s.saturating_add(1);
                 if let Some(old) = self.regions.remove(&s) {
                     let sec = mem.fam_keyed(old.vmo, old.fam);
+                    note_writable_gone(
+                        (self.meter, old.shape.written() || old.perms.get().write),
+                        sec.vmos,
+                        sec.jobs,
+                        old.vmo.id,
+                    );
                     sec.vmos.maps_remove(old.vmo.id, (self.owner, s));
                     let _ = sec.vmos.release(sec.mm, sec.jobs, old.vmo.id);
                 }

@@ -9999,10 +9999,18 @@ fn end_policy_child(p: u64) -> Outcome {
 /// afterwards (the writable mapping that is unmapped before the executable one is made is the same, a VMO that a writable mapping of the job's once held is never executable).
 fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
     use rt::abi::deny as d;
+    use rt::abi::rights::VmoRights as VR;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 87, j)?;
     child_ready(p, mine)?;
+    // a VMO the child maps writable before the bit is added (T384, F4)
+    let old = vmo(4)?;
+    let old_at = ok(
+        sys::process_map_anywhere(p, old, 0, 0x4000, PF_R | PF_W),
+        "map W in the child, before the policy",
+    )?
+    .a1 as u64;
     let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
     ensure_eq!(
         st(rt::sys::job_set_limits_with(j, &l)),
@@ -10053,6 +10061,35 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
         Some(S::AccessDenied),
         "a VMO the job once mapped writable is not mapped executable in it"
     );
+    // the mapping that predates the bit goes after it: the VMO is marked
+    ok(sys::process_unmap(p, old_at), "unmap the old W mapping")?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, old, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a writable mapping older than the bit marks its VMO when it goes"
+    );
+    // a child shows its source: executable in the job, the source is closed to its writes (T384, F1)
+    let src = vmo(4)?;
+    let src_w = ok(sys::handle_duplicate(src, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let src_ro = weaker(
+        src,
+        VR::EXECUTE.rights().0 | Rights::READ.0 | VR::MAP.rights().0 | Rights::DUPLICATE.0,
+    )?;
+    let kid = ok(
+        sys::vmo_create_child(src_ro, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child of an executable handle",
+    )?
+    .a1 as u64;
+    ok(
+        sys::process_map_anywhere(p, kid, 0, 0x4000, PF_R | PF_X),
+        "map the child executable in the job",
+    )?;
+    ensure_eq!(policy_child_send(mine, Some(src_w)), 0, "send the source");
+    ensure_eq!(
+        answer("the child's vmo_write into the source")?,
+        denied,
+        "the source shows through the child's executable mapping"
+    );
     // (and a VMO nothing under the policy wrote is as it was: a received handle with EXECUTE maps executable)
     let fresh = vmo(4)?;
     ok(
@@ -10060,7 +10097,7 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
         "map X of a VMO nobody under the policy wrote",
     )?;
     end_policy_child(p)?;
-    for h in [v, w, fresh, mine, p, j] {
+    for h in [v, w, fresh, old, src, src_ro, kid, mine, p, j] {
         sys::handle_close(h);
     }
     Ok(())

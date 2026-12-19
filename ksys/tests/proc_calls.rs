@@ -6860,6 +6860,111 @@ fn under_the_policy_a_vmo_mapped_writable_is_never_mapped_executable_after_it_is
     w.ok(nr::PROCESS_MAP, [ph, t, VA + 0x30_0000, 0, len, X | R]);
 }
 
+fn exec_read_only(w: &mut W, h: u64) -> u64 {
+    narrow(
+        w,
+        h,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0
+}
+
+/// T384 (review F1): a PRIVATE child shows the pages of its source that it has not written. A child made before the mark, mapped executable by a job under the policy,
+/// closes the source to that job's writes (`vmo_write` and a writable mapping); and a child of a source written under the policy is not mapped executable, whether it
+/// was made before the write or after. The ancestors are walked at the X map only, and a chain longer than `mapwalk::WALK_BUDGET` is refused.
+#[test]
+fn under_the_policy_what_a_child_runs_is_not_written_through_its_source() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    buffer_in_p1(&mut w);
+    let len = 4 * 4096;
+    let (va2, va3) = (VA + 0x10_0000, VA + 0x20_0000);
+    // the child is executable first; the source is then not written by the job
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let ro = exec_read_only(&mut w, v);
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert!(
+        has_exec(&w, c),
+        "(a read-only child of an executable handle)"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, X | R]);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied,
+        "the source shows through the child's executable mapping"
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, W | R]),
+        Status::AccessDenied,
+        "and no writable mapping of it is made"
+    );
+    write_by(&mut w, id, JobId::ROOT).expect("a job outside the policy writes as ever");
+    // unmapping the child's executable mapping does not let the source be written: the mark is sticky
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied
+    );
+    // a child made before the source was written under the policy is not executable after
+    let (u, uid) = w.vmo_and_id(4, JobId::ROOT);
+    let uro = exec_read_only(&mut w, u);
+    let (d, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [uro, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let d = d.unwrap();
+    write_by(&mut w, uid, sub).expect("nothing executes it yet");
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, d, va3, 0, len, X | R]),
+        Status::AccessDenied,
+        "the child shows what the job wrote into its source"
+    );
+}
+
+/// T384 (review F4): a writable mapping made before the policy and gone after it leaves its VMO marked: map W, the bit is added, unmap (or protect away from writable),
+/// map X is refused. A VMO no writable mapping of the job held is executable through a received handle as ever. (A replace and a seal take the same `note_writable_gone`.)
+#[test]
+fn a_writable_mapping_older_than_the_policy_marks_its_vmo_when_it_goes() {
+    let (mut w, ph) = world();
+    let len = 4 * 4096;
+    let (va2, va3) = (VA + 0x10_0000, VA + 0x20_0000);
+    let (a, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (b, _) = w.vmo_and_id(4, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, a, VA, 0, len, W | R]);
+    w.ok(nr::PROCESS_MAP, [ph, b, va2, 0, len, W | R]);
+    // the bit is added to the job of the running process
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    let (a_x, b_x) = (exec_read_only(&mut w, a), exec_read_only(&mut w, b));
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, a_x, va3, 0, len, X | R]),
+        Status::AccessDenied,
+        "an unmap of a writable mapping marks"
+    );
+    // (the read-only mapping stays: it is the protect that marks)
+    w.ok(nr::PROCESS_PROTECT, [ph, va2, len, R, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, b_x, va3, 0, len, X | R]),
+        Status::AccessDenied,
+        "a protect away from writable marks"
+    );
+    let (fresh, _) = w.vmo_and_id(4, JobId::ROOT);
+    let fresh_x = exec_read_only(&mut w, fresh);
+    w.ok(nr::PROCESS_MAP, [ph, fresh_x, va3, 0, len, X | R]);
+}
+
 #[test]
 fn a_mapping_made_before_the_policy_and_able_to_write_is_not_raised_to_execute_after_it() {
     let (mut w, ph) = world();

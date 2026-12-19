@@ -2362,7 +2362,7 @@ fn replace_policy<M: PhysMem>(
         return true;
     }
     let vmos = &mut *mem.fam(vid).vmos;
-    !(perms.exec && vmos.code_written(vid.id) || perms.write && !vmos.claim_code_write(vid.id))
+    !(perms.exec && !vmos.claim_code_exec(vid.id) || perms.write && !vmos.claim_code_write(vid.id))
 }
 
 /// `replace_swap` once the target's job is known (a frame of its own: KT13).
@@ -3108,7 +3108,9 @@ fn map_policy<M: PhysMem, X: Machine>(
     }
     // (T384: the VMO's own memory of what a job under the policy wrote: executable only if it never was, and writable marks it, in this same section as the mapping
     // that follows. The mark stays if a later step of the call fails: it only ever refuses more)
-    if perms.exec && vmos.code_written(vid.id) || perms.write && !f.vmos.claim_code_write(vid.id) {
+    if perms.exec && !f.vmos.claim_code_exec(vid.id)
+        || perms.write && !f.vmos.claim_code_write(vid.id)
+    {
         return Err(Status::AccessDenied);
     }
     Ok(if !(max.write && max.exec) {
@@ -4551,7 +4553,7 @@ fn clone_policy<M: PhysMem>(
             || region.perms.exec && vmos.is_write_mapped(map_vmo.id));
     // (T384: the VMO's own mark, as `map_policy`: a region executable here is refused for a VMO a job under the policy wrote, and a region writable here marks it)
     let refused = refused
-        || region.perms.exec && vmos.code_written(map_vmo.id)
+        || region.perms.exec && !vmos.claim_code_exec(map_vmo.id)
         || region.perms.write && !vmos.claim_code_write(map_vmo.id);
     (max, refused)
 }
