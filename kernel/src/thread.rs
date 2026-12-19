@@ -3182,6 +3182,18 @@ fn lock_path_stat(which: u64) -> u64 {
     }
 }
 
+/// The slice of the run the kernel line asks for (`kslice=<i>/<n>`; `debug_stat` 440), apart so that `wake_stat`'s frame stays small.
+#[inline(never)]
+fn kslice_arg() -> u64 {
+    crate::dtb::boot_arg_value("kslice=")
+        .and_then(|v| {
+            let (i, n) = v.split_once('/')?;
+            let (i, n) = (i.parse::<u64>().ok()?, n.parse::<u64>().ok()?);
+            ((2..=255).contains(&n) && i < n).then_some(n << 8 | i)
+        })
+        .unwrap_or(0)
+}
+
 /// The counter `which` (0 sleeps, 1 spurious wakes, 2 wakes); 0 for an unknown index.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sums are on `which` in the arms that match a range (16..=23 and the like) and on a hart index below the hart count
 pub fn wake_stat(which: u64) -> u64 {
@@ -3253,6 +3265,9 @@ pub fn wake_stat(which: u64) -> u64 {
                 0
             }
         }
+        // 440: the slice of the suite the kernel line asks for (`kslice=<i>/<n>`: the tests whose name hashes to `i` of `n`, and the images the others fetch; TESTING.md,
+        // Budgets): `n << 8 | i`, 0 for a boot that runs every slice (`n` is at least 2 and at most 255, `i` below it; anything else reads as 0, and the harness refuses it)
+        440 => kslice_arg(),
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
         // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite); CI runs a, b and c as parallel jobs (TESTING.md, OD121, Budgets)
         13 => {
@@ -3262,6 +3277,8 @@ pub fn wake_stat(which: u64) -> u64 {
                 2
             } else if crate::dtb::boot_arg_present("shard=c") {
                 7
+            } else if crate::dtb::boot_arg_present("shard=d") {
+                8
             } else if crate::dtb::boot_arg_present("shard=x") {
                 5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
             } else if crate::dtb::boot_arg_present("shard=e") {

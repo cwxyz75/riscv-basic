@@ -16493,13 +16493,20 @@ fn av_figs() -> String {
 /// Until the deferred work of earlier tests is over, by events: the device worker idle, no drain pending, no process dying, the memory worker's items
 /// and the available figure unchanged over a long run of yields.
 fn av_quiet() {
+    // (the objects earlier tests left unreachable are the collector's, and each pass gives their frames back (a pad's worth, thousands of pages, after the whole
+    // suite): a sweep of the whole graph runs now, so that no pass of the machine's own does it during the fill, which then meets more room than was measured)
+    sys::debug_stat(205);
     let mut same = 0;
     let mut last = (0, 0);
     for _ in 0..200_000 {
         sys::thread_yield();
         let now = (sys::debug_stat(378), sys::debug_stat(285));
-        let idle =
-            sys::debug_stat(363) == 0 && sys::debug_stat(376) == 0 && sys::debug_stat(387) == 0;
+        let idle = sys::debug_stat(363) == 0
+            && sys::debug_stat(376) == 0
+            && sys::debug_stat(387) == 0
+            && sys::debug_stat(367) == 0
+            && sys::debug_stat(326) == 0
+            && sys::debug_stat(366) == 0;
         same = if idle && now == last { same + 1 } else { 0 };
         last = now;
         if same >= 2000 {
@@ -30292,6 +30299,16 @@ use proto::launch;
 /// The boot image VMO, fetched once: the kernel makes a fresh copy of the whole image (about a
 /// thousand pages) for every request, so asking in every test left a dozen copies behind and
 /// the suite ran the machine out of memory on a runner whose image was a little larger.
+/// 32-bit FNV-1a of a test's name: which slice of a run it belongs to (`scripts/os_boot_test.py` has the same function).
+fn slice_hash(name: &str) -> u64 {
+    let mut h: u32 = 2_166_136_261;
+    for b in name.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16_777_619);
+    }
+    u64::from(h)
+}
+
 fn boot_image_vmo() -> Result<u64, Detail> {
     static CACHED: AtomicU64 = AtomicU64::new(0);
     let have = CACHED.load(Ordering::Relaxed);
@@ -62769,6 +62786,33 @@ pub fn app_main() -> i32 {
         "process_clone_handles_takes_windows_in_slices",
         "a_fork_with_100000_handles_works",
     ];
+    // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
+    // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
+    const SHARD_D: [&str; 22] = [
+        "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
+        "a_c_program_passes_linux_sized_arguments",
+        "a_server_out_of_memory_refuses_and_lives",
+        "a_c_programs_mmap_rounds_leak_no_objects",
+        "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+        "fenced_writers_wake_at_the_walks_end_on_four_harts",
+        "channel_call_takes_two_sections",
+        "diagnostics_take_no_global_lock",
+        "a_c_program_polls_1000_pipes_at_a_constant_cost",
+        "memory_calls_take_no_global_lock",
+        "a_fork_bomb_stops_at_the_allowance",
+        "a_swap_read_waits_for_its_window_page",
+        "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
+        "jobs_do_not_leak",
+        "a_call_lends_its_priority_to_the_server",
+        "a_thread_spawned_during_a_process_channel_install_is_covered",
+        "a_read_request_reads_swapped_pages_with_no_thread_waiting",
+        "swapd_death_fails_only_the_pages_on_swap",
+        "killing_a_job_of_200_processes_tears_them_all_down",
+        "the_process_backstop_is_exact_with_stock_on_other_harts",
+        "a_client_at_quota_stalls_only_itself",
+        // (from shard b: 52 s of its 273, the red gate's `smoke b` at 500 s)
+        "a_fork_child_on_swap_sees_its_snapshot",
+    ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -62781,18 +62825,36 @@ pub fn app_main() -> i32 {
                 "a_thread_hog_cannot_exhaust_the_kernel",
                 "cycles_do_not_grow_memory",
                 "committed_memory_beyond_ram_survives_on_swap",
-                "a_fork_child_on_swap_sees_its_snapshot",
             ]
             .contains(&n)
             || LIFECYCLE_HEAVY.contains(&n)
+    };
+    // A slice of the run (`kslice=<i>/<n>` on the kernel line, `debug_stat` 440: `n << 8 | i`, 0 for none; TESTING.md, Budgets): the boot runs the tests whose name hashes (32-bit FNV-1a)
+    // to `i` of `n`, and every test that fetches an image the others use (`fetch_...`). The union of the slices is the whole run, which the harness checks (it applies the same rule
+    // to the list of required tests). A slice is a rule on the name, so a test added later lands in one of them and the slices stay about as long as each other.
+    // (the hash is the harness's: a figure both sides pin, so that a slice runs the tests the harness expects of it)
+    assert_eq!(
+        slice_hash("fetch_the_program_image"),
+        304_218_950,
+        "slice_hash is os_boot_test.py's"
+    );
+    let slice = sys::debug_stat(440);
+    let in_slice = |name: &str| {
+        slice == 0
+            || name.starts_with("fetch_")
+            || (slice_hash(name) % (slice >> 8)) == (slice & 0xff)
     };
     for (name, test) in tests {
         if lossy && !LOSSY_TESTS.contains(name) {
             continue;
         }
-        if (shard == 1 && (in_b(name) || SHARD_C.contains(name)))
+        if !in_slice(name) {
+            continue;
+        }
+        if (shard == 1 && (in_b(name) || SHARD_C.contains(name) || SHARD_D.contains(name)))
             || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
             || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
+            || (shard == 8 && !SHARD_D.contains(name) && *name != PREREQ_OF_B)
         {
             continue;
         }
