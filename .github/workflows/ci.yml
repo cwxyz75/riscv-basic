@@ -132,13 +132,61 @@ jobs:
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
-      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc
+
+  # The second half of `host (rest)`, a job of its own since 2026-12-19 (the io-vmo-async epic's gate, run 50483247698: the job ran past its 10 minutes
+  # with the host tests, the transcripts and the controls in one): the crates that do not build `kcore`.
+  host-rest-2:
+    name: host (rest, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
+      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
       - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children, limits) are what this Linux host prints
         run: python3 scripts/posix_tests.py --wait-self-test
-      - name: Host negative controls from the models jobs (OF3's port and channel models, ODV4's fence look)
-        run: make os-models-host-controls-rest
       - name: Check the demo pictures against the independent renderer
         run: python3 home/scripts/verify_demo_images.py
+
+  # OF3's port and channel models' host negative controls and ODV4's fence look (no model checker; `make os-models-host-controls-rest`: six rebuilds of
+  # `kcore`, `iommucore` and `ksys`, about 30 s each on the runner), a job of its own since 2026-12-19 (a step of `host (rest)` met its 10 minutes).
+  host-controls:
+    name: host (controls)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Warnings are errors (OD405)
+        run: sh scripts/ci_deny_warnings.sh
+      - name: Host negative controls from the models jobs (OF3's port and channel models, ODV4's fence look)
+        run: make os-models-host-controls-rest
+
+  # The fence and handle-table loom and shuttle blocks of `models (loom, waits)` (which ran 540 s of its 600, run 50483247698).
+  models-fence-hview:
+    name: models (fence, hview)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The fence's sleepers under loom and the handle table's published copy under shuttle, with their controls
+        run: make os-models-fence-hview
 
   # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here and in `models (loom, waits)`
   # and `models (loom, observers)` (as one job they ran 6 to 9.5 minutes and met its 10 on the ledger-scale smoke, so three since OD343), the

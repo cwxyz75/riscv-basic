@@ -20,7 +20,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
-    posix_tests.py --wait-self-test   (the epic gate, job `host (rest)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
+    posix_tests.py --wait-self-test   (the epic gate, job `host (rest, 2)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
     posix_tests.py --args-c           print the host's transcript of `libc/tests/c/args.c` (`ctest args`, a Linux host's: `args.expected`; `--args-env-c`: `args_env.expected`)
     posix_tests.py --paths-c          print the host's transcript of `libc/tests/c/paths.c` (`ctest paths`, a Linux host's: `paths.expected`)
     posix_tests.py --limits-c         print the host's transcript of `libc/tests/c/limits.c` (`ctest limits`, a Linux host's: `limits.expected`)
