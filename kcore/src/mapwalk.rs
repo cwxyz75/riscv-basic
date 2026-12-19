@@ -379,7 +379,7 @@ impl MapperWalk {
             if o > self.bound {
                 break;
             }
-            if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
+            if m.shows(lo, hi) {
                 // (the owner's other entries in this node are passed: one visit of an owner for each node)
                 self.set_after((o, u64::MAX));
                 return InNode::Found(self.visit(o));

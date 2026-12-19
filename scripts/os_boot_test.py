@@ -1213,7 +1213,7 @@ SHARD_C_PREREQ = "fetch_the_program_image"
 # the plain ones, as shard c's. The tests carry `fetch_the_program_image` with them like shard c does.
 SHARD_D_TESTS = [
     "memfsd_tmp_is_sized_from_the_ram_of_the_machine", "a_c_program_passes_linux_sized_arguments", "a_server_out_of_memory_refuses_and_lives",
-    "a_c_programs_mmap_rounds_leak_no_objects", "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+    "a_c_programs_mmap_rounds_leak_no_objects", "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
     "fenced_writers_wake_at_the_walks_end_on_four_harts", "channel_call_takes_two_sections", "diagnostics_take_no_global_lock",
     "a_c_program_polls_1000_pipes_at_a_constant_cost", "memory_calls_take_no_global_lock", "a_fork_bomb_stops_at_the_allowance",
     "a_swap_read_waits_for_its_window_page", "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails", "jobs_do_not_leak",

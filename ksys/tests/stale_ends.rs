@@ -154,6 +154,7 @@ fn a_clone_attach_releases_the_childs_reference_when_the_source_went() {
         perms: Perms::RW.user(),
         max_perms: Perms::RW.user(),
         grows: false,
+        written: false,
     };
     vmos.release(&mut mm, &mut jobs, src.id).unwrap();
     let live = vmos.totals().live;

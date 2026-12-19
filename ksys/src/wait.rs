@@ -10,7 +10,6 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::AddressSpace;
 use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
 #[allow(unused_imports)]
@@ -673,47 +672,40 @@ pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord
     }
 }
 
-/// How many times a shared `futex_lock_pi` starts again because the word named an owner of a process whose space it did not hold (T335 slice D, OD283):
-/// the 8th such recheck answers RETRY (T354 covers it). Only a process that maps the word writable, and so shares the lock,
-/// can rewrite it so.
-pub const PI_RECHECKS: u32 = 8;
-
-/// One try of a shared `futex_lock_pi` (`pi_lock_rechecking`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PiTry<T> {
-    /// The step ran: its outcome.
-    Done(T),
-    /// The word named an owner whose process's space the try did not hold: nothing changed; try again holding this process's (`None`: the owner names
-    /// no live thread, and the caller's space alone is held).
-    Recheck(Option<u64>),
-}
-
-/// The loop of a shared `futex_lock_pi` (T335 slice D): `attempt(owner)` holds the caller's space and process `owner`'s (read from the word before the
-/// locks, `first`) as a pair and runs the step; a recheck starts again with the process it names; the `PI_RECHECKS`th recheck answers RETRY.
-pub fn pi_lock_rechecking<T>(
-    first: Option<u64>,
-    mut attempt: impl FnMut(Option<u64>) -> Result<PiTry<T>, Status>,
+/// The loop of a PI call whose step found the word changing under every try (NR7, `kcore::pifutex::PiError::Unsettled`): `step` runs with every lock let go
+/// at its end and answers `None` when it changed nothing for that reason; the call then passes a preemption point (`window`) and, before the step is made
+/// again, ends on a kill or `thread_interrupt` (`interrupted`: INTERRUPTED, taken once) or at `deadline` (`None`: no deadline; TIMED_OUT, `now` reads the clock).
+/// Each round follows sixteen swaps lost to other threads' stores, so it is progress made by others, not a spin on time.
+pub fn pi_make_again<T>(
+    deadline: Option<u64>,
+    mut step: impl FnMut() -> Result<Option<T>, Status>,
+    mut window: impl FnMut(),
+    mut interrupted: impl FnMut() -> bool,
+    mut now: impl FnMut() -> u64,
 ) -> Result<T, Status> {
-    let mut owner = first;
-    let mut rechecks = 0u32;
     loop {
-        match attempt(owner)? {
-            PiTry::Done(t) => return Ok(t),
-            PiTry::Recheck(next) => {
-                rechecks = rechecks.saturating_add(1);
-                if rechecks >= PI_RECHECKS {
-                    return Err(Status::Retry);
-                }
-                owner = next;
-            }
+        if let Some(t) = step()? {
+            return Ok(t);
+        }
+        window();
+        if interrupted() {
+            return Err(Status::Interrupted);
+        }
+        if deadline.is_some_and(|d| now() >= d) {
+            return Err(Status::TimedOut);
         }
     }
 }
 
-/// Does `space` (a process's, held by the caller) map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a
-/// thread of such a process.)
-pub fn futex_pi_maps_shared(space: &AddressSpace, vmo: kcore::aspace::VmoRef, offset: u64) -> bool {
-    space.maps_writable(vmo, offset)
+/// Does process `pid` map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a thread of such a process, F5.) Read from
+/// the VMO's list of mappings under the family's lock (NR7: a lookup over `pid`'s mappings of this VMO, no look at `pid`'s space, so no `AS` of the owner's
+/// is held and nothing is rechecked). The caller holds the bucket lock of the futex: `FUTEX` is before `VMO` in the order.
+pub fn futex_pi_maps_shared<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pid: u64,
+    (vmo, offset): (kcore::aspace::VmoRef, u64),
+) -> bool {
+    mem.fam(vmo).vmos.maps_writable_by(vmo, pid, offset)
 }
 
 /// The arguments of `futex_wake(addr, count, flags, bitset)`, checked. Nothing here touches shared state (L14: the call runs without the big kernel

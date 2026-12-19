@@ -1168,6 +1168,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "vmo_commit"
         | "vmo_decommit"
         | "vmo_set_size"
+        | "vmo_seal"
         | "process_map"
         | "process_unmap"
         | "process_kill"

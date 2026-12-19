@@ -9742,6 +9742,234 @@ fn every_creating_call_names_its_payer() -> Outcome {
     r
 }
 
+/// DL3 (OD423): the rights of a VMO handle.
+fn vmo_rights(h: u64) -> Result<u32, Detail> {
+    Ok(rt::sys::handle_basic(h)
+        .map_err(|x| detail_of("HANDLE_BASIC", x))?
+        .rights as u32)
+}
+
+/// DL3: a job under `MAKE_EXEC` makes no executable memory: its `vmo_create` gives a handle without EXECUTE, a writable child of its charge likewise, a read-only child of an
+/// executable VMO keeps it; one VMO is never writable here and executable there; a mapping that could be written is never raised to execute; a job beside it, or the root, is as before.
+fn a_job_that_may_not_make_code_cannot_make_code() -> Outcome {
+    use rt::abi::deny as d;
+    use rt::abi::rights::VmoRights as VR;
+    let root = root_job()?;
+    let jail = job_denying(root, d::MAKE_EXEC)?;
+    let below = job(jail, u64::MAX, u64::MAX, u64::MAX)?;
+    let beside = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let exec = VR::EXECUTE.bits();
+    let me = me()?;
+    // the VMOs the policy covers have no EXECUTE, whoever the caller is; the others have it
+    for (j, want, what) in [
+        (jail, false, "the jailed job"),
+        (below, false, "a job below it"),
+        (beside, true, "a job beside it"),
+    ] {
+        let v = ok(sys::vmo_create_in(4, j), "vmo_create_in")?.a1 as u64;
+        ensure_eq!(vmo_rights(v)? & exec != 0, want, "EXECUTE of {what}'s VMO");
+        // (making is refused, not the VMO: it maps, reads and writes)
+        let at = next_fixed(0x4000)?;
+        ok(sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_W), "map W")?;
+        ok(sys::process_unmap(me, at), "unmap")?;
+        let r = st(sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_X));
+        ensure_eq!(
+            r,
+            if want {
+                Some(S::Ok)
+            } else {
+                Some(S::AccessDenied)
+            },
+            "map X of {what}'s VMO"
+        );
+        if want {
+            ok(sys::process_unmap(me, at), "unmap")?;
+        }
+    }
+    // a child: the source handle's EXECUTE is the child's only if the child cannot be written, or the job it is charged to may make code
+    let src = vmo(4)?; // the root job's: has EXECUTE
+    let writable = ok(
+        sys::vmo_create_child(src, 0, 0x4000, jail, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child charged to the jailed job",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_rights(writable)? & exec,
+        0,
+        "a writable child under the policy"
+    );
+    let free = ok(
+        sys::vmo_create_child(src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child charged to the caller's job",
+    )?
+    .a1 as u64;
+    ensure!(
+        vmo_rights(free)? & exec != 0,
+        "the caller's job may make code"
+    );
+    let ro = weaker(
+        src,
+        VR::EXECUTE.rights().0 | Rights::READ.0 | VR::MAP.rights().0 | Rights::DUPLICATE.0,
+    )?;
+    let kept = ok(
+        sys::vmo_create_child(ro, 0, 0x4000, jail, rt::abi::child_flags::PRIVATE),
+        "a read-only child of an executable handle",
+    )?
+    .a1 as u64;
+    ensure!(
+        vmo_rights(kept)? & exec != 0,
+        "a read-only child of an executable VMO keeps EXECUTE (receiving is not making)"
+    );
+    let plain = weaker(src, Rights::VMO.0 & !exec)?;
+    let none = ok(
+        sys::vmo_create_child(plain, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a child of a handle without EXECUTE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_rights(none)? & exec,
+        0,
+        "a child never has what its source handle lacked"
+    );
+    // the policy of a job that was made without it can be added to, never taken away
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(beside, &l)),
+        Some(S::Ok),
+        "the bit is added"
+    );
+    let v = ok(sys::vmo_create_in(1, beside), "vmo_create_in")?.a1 as u64;
+    ensure_eq!(vmo_rights(v)? & exec, 0, "the added bit binds at once");
+    let clear = rt::sys::JobLimits::new(rt::sys::NO_LIMITS);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(beside, &clear)),
+        Some(S::AccessDenied),
+        "the bit cannot be cleared"
+    );
+    // one VMO is writable or executable in a process, never both; a mapping that could be written is never made executable
+    let both = vmo(4)?; // W+X handle
+    let a = next_fixed(0x4000)?;
+    let b = next_fixed(0x4000)?;
+    ok(
+        sys::process_map(me, both, a, 0, 0x4000, PF_R | PF_W),
+        "map W",
+    )?;
+    ok(
+        sys::process_map(me, both, b, 0, 0x4000, PF_R | PF_X),
+        "map X of a VMO mapped W (the policy does not cover this job)",
+    )?;
+    ok(sys::process_unmap(me, a), "unmap")?;
+    ok(sys::process_unmap(me, b), "unmap")?;
+    for h in [writable, free, kept, none, src, ro, plain, both, v] {
+        sys::handle_close(h);
+    }
+    for j in [jail, below, beside] {
+        sys::handle_close(j);
+    }
+    Ok(())
+}
+
+/// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
+fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let src = ok(sys::vmo_create_in(4, j), "the source, in its own job")?.a1 as u64;
+    let me = me()?;
+    let before = job_use(j, R::Pages)?.0;
+    let child = ok(
+        sys::vmo_create_child(src, 0, 0x4000, j, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 4,
+        "charged its whole size (OD192)"
+    );
+    let at = next_fixed(0x4000)?;
+    ok(
+        sys::process_map(me, child, at, 0, 0x4000, PF_R | PF_W),
+        "map it writable",
+    )?;
+    // SAFETY: `at` is a 4-page writable mapping of the child, mapped above
+    unsafe {
+        (at as *mut u8).write_volatile(1);
+        ((at + 4096) as *mut u8).write_volatile(2);
+    }
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 4,
+        "a write is paid for already"
+    );
+    ok(sys::vmo_seal(child), "vmo_seal")?;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 2,
+        "sealed: the two frames it owns, and not the two it never touched"
+    );
+    ensure_eq!(st(sys::vmo_seal(child)), Some(S::BadState), "a second seal");
+    // its writable mapping is read-only now: a store is refused (the mapping reads, and the ceiling cannot be raised)
+    ensure_eq!(
+        st(sys::process_protect(me, at, 0x4000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "a sealed mapping cannot be made writable"
+    );
+    // SAFETY: `at` is mapped readable
+    let (x, y) = unsafe {
+        (
+            (at as *const u8).read_volatile(),
+            ((at + 4096) as *const u8).read_volatile(),
+        )
+    };
+    ensure_eq!((x, y), (1, 2), "it still reads what it held");
+    let w = [9u8];
+    ensure_eq!(
+        st(sys::vmo_write(child, 0, w.as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "no write reaches it"
+    );
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            child,
+            next_fixed(0x4000)?,
+            0,
+            0x4000,
+            PF_R | PF_W
+        )),
+        Some(S::AccessDenied),
+        "no new writable mapping"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(src)),
+        Some(S::NotSupported),
+        "the source is no child"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(0x7777)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    let ev = ok(sys::event_create(), "event_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_seal(ev)),
+        Some(S::WrongType),
+        "an event is no VMO"
+    );
+    sys::handle_close(ev);
+    let reader = weaker(child, Rights::READ.0 | Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::vmo_seal(reader)),
+        Some(S::AccessDenied),
+        "sealing needs WRITE"
+    );
+    sys::handle_close(reader);
+    ok(sys::process_unmap(me, at), "unmap")?;
+    sys::handle_close(child);
+    sys::handle_close(src);
+    Ok(())
+}
+
 /// AC4 (P5, INVARIANTS J5 and the policy row): a job's creation policy denies a kind to the job and every job below it. A denied create is ACCESS_DENIED with nothing
 /// charged (the object counts of the jobs it could have touched are as they were), whichever job the call names or the caller's own job is; a kind the policy does not
 /// deny is made; a grandchild inherits the denial; a job below does not leak a denial upward or sideways; `job_set_limits` may add a bit and a clear is ACCESS_DENIED, as is
@@ -51965,7 +52193,7 @@ fn shared_pi_owner_death() -> Outcome {
     Ok(())
 }
 
-/// The lock word of the SHOULD_WAIT tests (SFU3), the live threads whose ids the rewriter stores into it, and the rewriter's controls.
+/// The lock word of the word-that-keeps-changing test (SFU3, NR7), the live threads whose ids the rewriter stores into it, and the rewriter's controls.
 static SHP_WORD: AtomicU64 = AtomicU64::new(0);
 static SHP_TIDS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 static SHP_N: AtomicU32 = AtomicU32::new(0);
@@ -52010,19 +52238,19 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// SFU3 (`futex_lock_pi` SHOULD_WAIT, `futex_unlock_pi` SHOULD_WAIT): "the word changed under the call `SETTLE_TRIES` times in a row: nothing was queued or
-/// handed over, call again". It is not "would block" (a poll of a held lock is TIMED_OUT): it needs another hart that keeps storing to the word, so the test
-/// runs only with two or more, and it ends at the first answer. **Lock**: the word names one of 24 live threads of the process and changes, with the waiters bit
-/// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
-/// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
-/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is about one call in 65,000, and far
-/// fewer when the rewriter's vCPU shares host cores (SFU8: one CI boot made 1.7 million calls in a minute and never saw it): so the unlock row is not required
-/// to answer SHOULD_WAIT here (it is reported when it comes; the kcore model decides it) and every answer it gives must be one the call may give. The lock row
-/// is required, and depends on the rewriter running on a hart of its own at the same time as the call. Every other answer is a failure of the test.
-fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Outcome {
-    if job_use(root_job()?, R::Processors)?.0 < 2 {
-        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
-    }
+/// NR7 (`futex_lock_pi`, `futex_unlock_pi`): a word that other threads keep storing to is tried again inside the kernel, with a preemption point every 16
+/// tries (the answer is never SHOULD_WAIT, and never RETRY). It needs another hart that keeps storing to the word to make the loop run (on one hart nothing
+/// runs beside the call, so the word cannot change under it; the rest of the test runs there too, shorter). **Lock**: the word names one of 24 live threads of
+/// the process and changes, with the waiters bit clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed
+/// 23 times in 24, so about half the calls go round the kernel's loop): each call has a deadline of a millisecond and ends with TIMED_OUT, whichever way it
+/// went, and in less than a second (the deadline ends a lock that cannot settle). **Unlock**: the caller owns the word and the rewriter toggles its waiters
+/// bit, so each try of the clearing compare-and-swap fails about half the time: each call answers OK (it freed the word, which the rewriter's next store gives
+/// back) or ACCESS_DENIED (the word is not the caller's meanwhile), never SHOULD_WAIT. **Once the stores stop** the word is free, the lock takes it and the
+/// unlock frees it. The loop's own bound (the 16 tries, the preemption point, the kill, the interrupt and the deadline) is decided by the kcore model and the
+/// kernel's code; this test is the machine's view: nothing a caller can see is a refusal.
+fn pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock(
+) -> Outcome {
+    let harts = job_use(root_job()?, R::Processors)?.0;
     let ev = event()?;
     SHP_N.store(0, Ordering::SeqCst);
     SHP_GO.store(0, Ordering::SeqCst);
@@ -52048,29 +52276,43 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         )?;
         SHP_WORD.store(SHP_TIDS[0].load(Ordering::SeqCst), Ordering::SeqCst);
         SHP_GO.store(1, Ordering::SeqCst);
-        let (mut seen, mut calls) = (false, 0u32);
-        let until = sys::clock_get() + 60_000;
-        while !seen && sys::clock_get() < until {
+        let (mut calls, mut slowest) = (0u32, 0u64);
+        let until = sys::clock_get() + if harts < 2 { 500 } else { 4_000 };
+        while sys::clock_get() < until {
             calls += 1;
-            match st(sys::futex_lock_pi(SHP_WORD.as_ptr(), sys::clock_get() + 1)) {
-                Some(S::ShouldWait) => seen = true,
-                Some(S::TimedOut) => {}
-                other => {
-                    SHP_STOP.store(1, Ordering::SeqCst);
-                    let _ = sys::thread_set_sched(0, 10, 0);
-                    return Err(detail(&format!(
-                        "futex_lock_pi of a word that keeps changing answered {other:?}"
-                    )));
-                }
+            let t0 = sys::clock_get();
+            let r = st(sys::futex_lock_pi(SHP_WORD.as_ptr(), t0 + 1));
+            slowest = slowest.max(sys::clock_get() - t0);
+            if r != Some(S::TimedOut) {
+                SHP_STOP.store(1, Ordering::SeqCst);
+                let _ = sys::thread_set_sched(0, 10, 0);
+                return Err(detail(&format!(
+                    "futex_lock_pi of a word that keeps changing answered {r:?} (call {calls}), not TIMED_OUT"
+                )));
             }
         }
         SHP_STOP.store(1, Ordering::SeqCst);
         ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
         ensure!(
-            seen,
-            "futex_lock_pi never answered SHOULD_WAIT in {calls} calls on a word that keeps changing"
+            slowest < 1_000,
+            "a lock with a deadline of 1 ms took {slowest} ms on a word that keeps changing"
         );
         sys::object_wait(rewriter, sig::TERMINATED, sys::clock_get() + 5_000);
+        // the stores have stopped: the word is free, and the lock takes it, the unlock frees it
+        SHP_WORD.store(0, Ordering::SeqCst);
+        ensure_eq!(
+            st(sys::futex_lock_pi(
+                SHP_WORD.as_ptr(),
+                sys::clock_get() + 1_000
+            )),
+            Some(S::Ok),
+            "the lock takes the word once the stores have stopped"
+        );
+        ensure_eq!(
+            st(sys::futex_unlock_pi(SHP_WORD.as_ptr())),
+            Some(S::Ok),
+            "and the unlock frees it"
+        );
         // the unlock: the caller owns the word, a rewriter toggles its waiters bit
         let me_tid = pi_my_tid();
         SHP_ME.store(me_tid, Ordering::SeqCst);
@@ -52084,18 +52326,12 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         )?;
         SHP_WORD.store(me_tid, Ordering::SeqCst);
         SHP_GO.store(1, Ordering::SeqCst);
-        // (SHOULD_WAIT here needs 16 compare-and-swaps in a row to lose to the rewriter, about one call in 65,000, and the odds fall off
-        // steeply with the share of the time the rewriter's vCPU runs beside this one: on a loaded host it is never seen in minutes, SFU8. So the call is not
-        // required to answer it: the calls go on for a while, every answer must be one the call may give, and an answer of SHOULD_WAIT is reported when it
-        // comes. The unlock's SHOULD_WAIT is decided, deterministically, by `a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed`
-        // (kcore: a word that changes under every compare-and-swap), and its status is the lock row's `pi_status`, which this test does require.)
-        let (mut seen, mut calls, mut freed, mut denied) = (false, 0u32, 0u32, 0u32);
-        let until = sys::clock_get() + 8_000;
+        let (mut calls, mut freed, mut denied) = (0u32, 0u32, 0u32);
+        let until = sys::clock_get() + if harts < 2 { 500 } else { 3_000 };
         let t0 = sys::clock_get();
-        while !seen && sys::clock_get() < until {
+        while sys::clock_get() < until {
             calls += 1;
             match st(sys::futex_unlock_pi(SHP_WORD.as_ptr())) {
-                Some(S::ShouldWait) => seen = true,
                 // (a compare-and-swap that found the word as it had loaded it freed it: the next call may find the word 0 or the rewriter's again)
                 Some(S::Ok) => freed += 1,
                 Some(S::AccessDenied) => denied += 1,
@@ -52111,8 +52347,15 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         SHP_STOP.store(1, Ordering::SeqCst);
         ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
         println!(
-            "pi_unlock_should_wait: seen={seen} calls={calls} freed={freed} denied={denied} ms={}",
+            "pi_lock_unlock_churn: harts={harts} lock_slowest_ms={slowest} unlock_calls={calls} freed={freed} denied={denied} ms={}",
             sys::clock_get() - t0
+        );
+        sys::object_wait(rewriter, sig::TERMINATED, sys::clock_get() + 5_000);
+        SHP_WORD.store(me_tid, Ordering::SeqCst);
+        ensure_eq!(
+            st(sys::futex_unlock_pi(SHP_WORD.as_ptr())),
+            Some(S::Ok),
+            "the unlock frees the word once the stores have stopped"
         );
         Ok(())
     })();
@@ -52127,15 +52370,14 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
     r
 }
 
-/// T335 slice D: a shared PI futex's lock holds the caller's address space and the word's owner's process's, read from the word before the locks. A
-/// third process that keeps rewriting the word (two live owners of two other processes, by turns) makes the owner under the bucket lock differ from
-/// the one whose space is held: the call starts again with it, and after 8 such rechecks answers RETRY, having changed nothing. Every answer is a poll's
-/// TIMED_OUT (the lock is held) or RETRY; RETRY is seen. This thread runs at the top of the normal band meanwhile, so that the rewriter runs on another hart
-/// at the same time; on one hart nothing runs beside the call, so the word cannot change under it.
-fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
-    if job_use(root_job()?, R::Processors)?.0 < 2 {
-        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
-    }
+/// NR7 (F5): a shared PI lock passed among three processes never refuses. The word is in a VMO that this process and two peers map writable, so its owner
+/// is a thread of any of the three: the kernel finds the owner's process by its thread id and asks the VMO's list of mappings whether it maps the word
+/// writable, holding no space but the caller's. **First** a peer rewrites the word with the ids of two owners (the two peers', in two other processes) by
+/// turns while this process polls the lock: the owner the call read first differs from the one under the bucket lock again and again, which used to be
+/// RETRY after eight rechecks; every answer is now the poll's TIMED_OUT (the lock is held), and there are many polls. **Then** the lock is passed on:
+/// peer 1 holds it, peer 2 and this process wait for it (peer 2 first), and each hand-over wakes the next owner, who is in another process; every call
+/// answers OK, never RETRY or SHOULD_WAIT.
+fn a_shared_pi_lock_passed_among_three_processes_never_refuses() -> Outcome {
     let (v, base) = shared_page()?;
     let w = (base + 256) as *const u64;
     let (p1, p2) = (start_fpeer(v, 3)?, start_fpeer(v, 3)?);
@@ -52177,15 +52419,12 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
         "main to the top of the normal band",
     )?;
     p1.send(b'F', 0, [256, 272, 0, 20_000, 0])?;
-    let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
-    // (RETRY needs eight rewrites in a row to land between a try's look and its step: about one poll in 256 with the two running at once; a loaded
-    // host runs them at once less often, so the polls may go on for up to 15 s, and the rewriter is told to stop as soon as one is seen)
-    let until = sys::clock_get() + 15_000;
-    while retries == 0 && sys::clock_get() < until {
+    let mut polls = 0u32;
+    let until = sys::clock_get() + 3_000;
+    while sys::clock_get() < until {
         polls += 1;
         match st(sys::futex_lock_pi_flags(w, 0, FUTEX_SHARED)) {
-            Some(S::Retry) => retries += 1,
-            Some(S::TimedOut) => held += 1,
+            Some(S::TimedOut) => {}
             other => {
                 let _ = sys::thread_set_sched(0, 10, 0);
                 // SAFETY: as above.
@@ -52193,7 +52432,7 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
                 p1.end();
                 p2.end();
                 return Err(detail(&format!(
-                    "a poll of a lock whose owner keeps changing answered {other:?}"
+                    "poll {polls} of a lock whose owner keeps changing answered {other:?}, not TIMED_OUT"
                 )));
             }
         }
@@ -52202,14 +52441,52 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile(stop, 1) };
     let flips = p1.reply(30_000)?.1;
+    ensure!(
+        polls > 10,
+        "only {polls} polls while the word changed {flips} times"
+    );
+    // the lock passed among the three processes: the word is free, peer 1 takes it, peer 2 and this process queue behind it (peer 2 first)
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(w as *mut u64, 0) };
+    ensure_eq!(
+        p1.call(b'L', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
+        0,
+        "peer 1 takes the free lock"
+    );
+    // (peer 2 waits for it, then lets it go 100 ms after it has it; peer 1 lets it go 300 ms from now)
+    p2.send(b'L', FUTEX_SHARED, [256, 0, 0, 5_000, 0])?;
+    p2.send(b'D', FUTEX_SHARED, [256, 0, u32::from(b'U'), 100, 0])?;
+    nap(100)?;
+    p1.send(b'D', FUTEX_SHARED, [256, 0, u32::from(b'U'), 300, 0])?;
+    nap(100)?;
+    // this process queues too (it lends its priority across the processes) and is handed the lock by peer 2
+    let t0 = sys::clock_get();
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 10_000,
+            FUTEX_SHARED
+        )),
+        Some(S::Ok),
+        "the lock passed from peer 1 to peer 2 to this process"
+    );
+    ensure!(
+        sys::clock_get() >= t0 + 100,
+        "the lock was not waited for ({} ms)",
+        sys::clock_get() - t0
+    );
+    ensure_eq!(
+        st(sys::futex_unlock_pi_flags(w, FUTEX_SHARED)),
+        Some(S::Ok),
+        "this process lets it go"
+    );
+    ensure_eq!(p1.reply(5_000)?.0, 0, "peer 1 let it go");
+    ensure_eq!(p2.reply(5_000)?.0, 0, "peer 2 took it");
+    ensure_eq!(p2.reply(5_000)?.0, 0, "and let it go");
     p1.end();
     p2.end();
     unmap_here(base);
     sys::handle_close(v);
-    ensure!(
-        retries > 0,
-        "no RETRY in {polls} polls ({held} found it held) while the word changed {flips} times"
-    );
     Ok(())
 }
 
@@ -61284,12 +61561,12 @@ pub fn app_main() -> i32 {
         ("a_requeued_sleeper_is_not_put_back_by_an_event", a_requeued_sleeper_is_not_put_back_by_an_event),
         ("shared_pi_owner_death", shared_pi_owner_death),
         (
-            "a_shared_pi_lock_whose_word_keeps_changing_answers_retry",
-            a_shared_pi_lock_whose_word_keeps_changing_answers_retry,
+            "a_shared_pi_lock_passed_among_three_processes_never_refuses",
+            a_shared_pi_lock_passed_among_three_processes_never_refuses,
         ),
         (
-            "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
-            pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing,
+            "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
+            pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock,
         ),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
@@ -62779,6 +63056,14 @@ pub fn app_main() -> i32 {
             "a_job_policy_denies_a_kind_to_the_job_and_below",
             a_job_policy_denies_a_kind_to_the_job_and_below,
         ),
+        (
+            "a_job_that_may_not_make_code_cannot_make_code",
+            a_job_that_may_not_make_code_cannot_make_code,
+        ),
+        (
+            "a_sealed_child_is_charged_what_it_owns",
+            a_sealed_child_is_charged_what_it_owns,
+        ),
         ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
         (
             "a_periodic_timer_counts_missed_expiries",
@@ -63120,7 +63405,7 @@ pub fn app_main() -> i32 {
         "a_c_program_passes_linux_sized_arguments",
         "a_server_out_of_memory_refuses_and_lives",
         "a_c_programs_mmap_rounds_leak_no_objects",
-        "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+        "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
         "fenced_writers_wake_at_the_walks_end_on_four_harts",
         "channel_call_takes_two_sections",
         "diagnostics_take_no_global_lock",

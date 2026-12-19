@@ -787,12 +787,9 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                 }
                 return EINVAL;
             }
-            // (woken to look again, or the kernel had no room for a queue: nothing changed)
-            // (SHOULD_WAIT: the word changed under the kernel's look every time, another thread keeps storing to it: nothing was queued, look again)
-            Some(Status::Interrupted)
-            | Some(Status::NoMemory)
-            | Some(Status::Retry)
-            | Some(Status::ShouldWait) => {
+            // (woken to look again, or the kernel had no room for a queue: nothing changed; RETRY: a page of a pager's VMO the kernel waited for, which NR1 moves into
+            // the kernel's own remake and NR9 takes out of here)
+            Some(Status::Interrupted) | Some(Status::NoMemory) | Some(Status::Retry) => {
                 rt::sys::thread_yield();
             }
             _ => return EINVAL,
@@ -822,13 +819,13 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
     if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
         .is_err()
     {
-        // (RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again, or the waiters are never woken. SHOULD_WAIT: the
-        // word changed under the kernel's look every time and nothing was handed over: the same)
+        // (INTERRUPTED: a `thread_interrupt` ended the call before it handed over, with nothing changed; the interrupt is taken, so the call is made again, or
+        // the waiters are never woken. RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again; NR1 and NR9 take it out of here)
         while matches!(
             Status::from_code(
                 rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
             ),
-            Some(Status::Retry) | Some(Status::ShouldWait)
+            Some(Status::Interrupted) | Some(Status::Retry)
         ) {
             rt::sys::thread_yield();
         }

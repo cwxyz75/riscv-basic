@@ -11,7 +11,7 @@ or a row says UNTESTED for a pair a test now covers (so the table only gets bett
 
 A pair the machine cannot decide (a race that no user-mode program can win with certainty) is covered by a host test instead: it is
 listed in HOST_COVERS below, its row names `host:<file>::<fn>`, and the check requires that file to hold a `#[test]` of that name
-(SFU8: `futex_unlock_pi` SHOULD_WAIT; the machine test only checks that the call gives no wrong answer).
+(AVR2's rows below).
 """
 import os, re, sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -19,11 +19,12 @@ DOC = os.path.join(ROOT, "docs/reference/SYSCALLS.md")
 TSV = os.path.join(ROOT, "docs/reference/syscall-tests.tsv")
 SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs"]
 HOST_COVERS = {
+    # DL3: a chunked decommit under way on another thread cannot be held still from the machine without a second thread; the host makes the state directly
+    ("vmo_seal", "RETRY"): "host:ksys/tests/proc_calls.rs::vmo_seal_waits_for_a_decommit_under_way_with_retry",
     # AVR2: the machine cannot make the kernel run out of room for an object or for the room of a result; the host's tests make exactly that (the registry's cap, a failing allocation in turn)
     ("vmo_read_async", "NO_MEMORY"): "host:ksys/tests/aread_calls.rs::vmo_read_async_errors_in_order_and_makes_nothing",
     ("vmo_read_result", "ACCESS_DENIED"): "host:ksys/tests/aread_calls.rs::a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_read",
     ("vmo_read_result", "NO_MEMORY"): "host:ksys/tests/allocfail.rs::every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean",
-    ("futex_unlock_pi", "SHOULD_WAIT"): "host:kcore/tests/pifutex_model.rs::a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed",
 }
 
 

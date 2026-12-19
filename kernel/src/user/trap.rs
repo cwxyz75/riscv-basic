@@ -2411,6 +2411,7 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
+        | nr::VMO_SEAL
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP
         | nr::PROCESS_PROTECT
@@ -2582,6 +2583,7 @@ fn syscall_special(
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
+        | nr::VMO_SEAL
         | nr::PROCESS_CLONE_REGION
         | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_START

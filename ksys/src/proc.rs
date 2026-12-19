@@ -1250,6 +1250,32 @@ pub fn visit_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
     (visit, shoot): (&Visit, Shoot),
     apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
 ) -> u64 {
+    // (`fam` checks the uid: a node that went, or whose place was made again, opens the void, whose section has no family to publish frame operations to
+    // (`kernel::vmofam::frames_moved`). `apply` then frees no frame: it acts on the regions that map `visit.node`, compared as a `VmoRef`, and a region
+    // holds a reference on its VMO, so there is none for a node that is not the live one; the walk (`MapperWalk::in_node`) does not offer a node whose uid
+    // is not its place's either)
+    let node = visit.node;
+    visit_with(
+        (owners, spaces),
+        mem,
+        machine,
+        (visit, shoot),
+        |space, mem| {
+            let mm = mem.fam(node).mm;
+            apply(space, mm)
+        },
+    )
+}
+
+/// [`visit_in`] for a change that needs the memory's families as well as the frames (a seal's, which updates the VMO's list of mappings as it changes the regions):
+/// `apply` gets the memory itself, with this space's `AS` lock held and no other, and takes the families' locks as it needs them.
+pub fn visit_with<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (owners, spaces): (&O, &mut crate::Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    (visit, shoot): (&Visit, Shoot),
+    apply: impl FnOnce(&mut AddressSpace, &mut dyn MemAccess<M>) -> u64,
+) -> u64 {
     if !spaces.holds(visit.owner) {
         return 0;
     }
@@ -1259,12 +1285,7 @@ pub fn visit_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
         return 0;
     }
     let (cell, space) = spaces.parts(visit.owner);
-    // (`fam` checks the uid: a node that went, or whose place was made again, opens the void, whose section has no family to publish frame operations to
-    // (`kernel::vmofam::frames_moved`). `apply` then frees no frame: it acts on the regions that map `visit.node`, compared as a `VmoRef`, and a region
-    // holds a reference on its VMO, so there is none for a node that is not the live one; the walk (`MapperWalk::in_node`) does not offer a node whose uid
-    // is not its place's either)
-    let mm = mem.fam(visit.node).mm;
-    let changed = apply(space, mm);
+    let changed = apply(space, mem);
     if changed != 0 {
         match shoot {
             Shoot::Call(n) => machine.shootdown_of_call((cell, space), n),
@@ -2055,6 +2076,7 @@ fn replace_check<M: PhysMem, X: Machine>(
 ) -> Result<(u64, kcore::aspace::VmoRef, Perms, Perms, u64), Status> {
     let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
     let perms = replace_admitted(c, a, (tpid, vid), caller_job)?;
+    let max_perms = map_policy(c, (tpid, vid), (perms, max_perms))?;
     Ok((tpid, vid, perms, max_perms, koid))
 }
 
@@ -2398,6 +2420,16 @@ pub struct ProtectCall {
     exec_pages: u64,
 }
 
+/// Does the creation policy of process `tpid`'s job forbid it to make executable memory (DL3, OD423)? A frame of its own (KT13).
+#[inline(never)]
+fn target_forbids_code<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    tpid: u64,
+) -> Result<bool, Status> {
+    let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
+    Ok(!c.mem.ledger().at(|j| j.may_make_exec(tjob)))
+}
+
 /// `process_protect`, first part: every check, the split, and the new permissions of the regions. Every failure is here.
 pub fn process_protect_begin<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
@@ -2415,11 +2447,13 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
         return Err(Status::InvalidArgs);
     }
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
+    // (DL3, OD423: whether the target's job may make executable memory: a read of the lock-free policy; a protect that raises a mapping to execute asks it)
+    let no_make_exec = target_forbids_code(c, tpid)?;
     let CallCtx { mem, spaces, .. } = c;
     let perms = flag_perms(flags);
     spaces
         .get_mut(tpid)
-        .protect_begin_in(mem, vaddr, length, perms)
+        .protect_begin_policed(mem, vaddr, length, perms, no_make_exec)
         .map_err(|x| match x {
             kcore::aspace::ProtectError::Denied => Status::AccessDenied,
             kcore::aspace::ProtectError::TooMany => Status::NoMemory,
@@ -2708,6 +2742,7 @@ pub fn is_mem_call(n: usize) -> bool {
             | nr::PROCESS_MAP_INFO
             | nr::PROCESS_SYNC_ICACHE
             | nr::VMO_CREATE_CHILD
+            | nr::VMO_SEAL
             | nr::VMO_DECOMMIT
             | nr::VMO_SET_SIZE
             | nr::RESOURCE_SWAP
@@ -2728,6 +2763,9 @@ pub fn mem_call<M: PhysMem, X: Machine>(
     }
     if n == nr::PROCESS_PROTECT {
         return Some(process_protect_all(c, n, a));
+    }
+    if n == nr::VMO_SEAL {
+        return Some(vmo_seal_all(c, a));
     }
     if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
         // (T306: the old mappings' translations cleared in steps, then the swap in one section, as the kernel does it with switch points between)
@@ -2842,6 +2880,56 @@ fn map_where<M: PhysMem, X: Machine>(
     Ok((anywhere, perms, vaddr))
 }
 
+/// What a mapping of VMO `vid` with permissions `perms` into process `tpid` may later be raised to (`max`, from the handle's rights), after the kernel's own limits on
+/// executable and writable memory (DL3, OD423), or a refusal. Receiving is never affected: a handle that carries EXECUTE maps executable as it always did.
+/// * **A sealed child is never writable** (`vmo_seal`): its handle may still carry WRITE, but a mapping of it with write is ACCESS_DENIED and its ceiling has none.
+/// * **The code-creation policy** (`abi::deny::MAKE_EXEC` of the target's job; a read of the lock-free policy): a handle with both WRITE and EXECUTE would let one VMO be
+///   written in one place and executed in another, which is making code, so the mapping's ceiling has one of the two, and which is chosen by this call's flags (X, or
+///   else W: a protect cannot switch it); and the call is ACCESS_DENIED if the VMO already has a mapping of the other kind (a writable one for an X request, an
+///   executable one for a W request): one look at the VMO's list of mappings, which is only made for such a handle.
+///
+/// A frame of its own (KT13).
+#[inline(never)]
+fn map_policy<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    (tpid, vid): (u64, kcore::aspace::VmoRef),
+    (perms, max): (Perms, Perms),
+) -> Result<Perms, Status> {
+    let sealed = c.mem.fam(vid).vmos.is_read_only(vid.id);
+    if sealed && perms.write {
+        return Err(Status::AccessDenied);
+    }
+    let max = Perms {
+        write: max.write && !sealed,
+        ..max
+    };
+    let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
+    // (the check is on the VMO, not on the handle: a W+X handle narrowed twice, one copy without EXECUTE and one without WRITE, is the same VMO)
+    if c.mem.ledger().at(|j| j.may_make_exec(tjob)) {
+        return Ok(max);
+    }
+    let f = c.mem.fam(vid);
+    let vmos = &*f.vmos;
+    let other = if perms.exec {
+        vmos.maps_live(vid.id).any(|(_, m)| m.writable())
+    } else {
+        perms.write && vmos.maps_live(vid.id).any(|(_, m)| m.executable())
+    };
+    if other {
+        return Err(Status::AccessDenied);
+    }
+    Ok(if !(max.write && max.exec) {
+        max
+    } else if perms.exec {
+        Perms {
+            write: false,
+            ..max
+        }
+    } else {
+        Perms { exec: false, ..max }
+    })
+}
+
 /// `map_commit` into process `tpid`'s held space (a frame of its own: KT13).
 #[inline(never)]
 fn map_commit_target<M: PhysMem, X: Machine>(
@@ -2851,6 +2939,8 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     how: (&[u64; 6], Perms, Perms),
     prebuilt: Option<u32>,
 ) -> Result<(), Status> {
+    let max = map_policy(c, (tpid, at.0), (how.1, how.2))?;
+    let how = (how.0, how.1, max);
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
     // (the tables built before this section are the ones it needs only if no free of tables touched the range since: the spaces were let go between the
     // check (`tables_current`) and here, T372; nothing is changed, and the caller builds what went and asks again)
@@ -3254,17 +3344,23 @@ fn child_finish<M: PhysMem, X: Machine>(
     )
 }
 
-/// The rights of the handle `vmo_create_child` returns, from the source handle's `src` and whether the child is writable (OD213 (9): the child of a source
-/// handle without WRITE gets the VMO rights without WRITE and COMMIT, and rights only shrink, so no handle to it can ever write or commit it; T326, OD241:
-/// and RESIZE only if the source handle had it, as a duplicate would, and never on a read-only child). A frame of its own (KT13).
+/// The rights of the handle `vmo_create_child` returns, from the source handle's `src`, whether the child is writable and whether the child's job may make executable
+/// memory (OD213 (9): the child of a source handle without WRITE gets the VMO rights without WRITE and COMMIT, and rights only shrink, so no handle to it can ever
+/// write or commit it; T326, OD241: and RESIZE only if the source handle had it, as a duplicate would, and never on a read-only child; **DL3, OD423: and EXECUTE only if
+/// the source handle had it**, as a duplicate would, so a child never has an authority its source handle lacked; a **writable** child, which can hold code that
+/// was never in the source, loses it too when its job's code-creation policy says it may not make executable memory, `abi::deny::MAKE_EXEC`; a read-only child can
+/// hold only the source's bytes, which receiving does not change). A frame of its own (KT13).
 #[inline(never)]
-fn child_rights(src: Rights, writable: bool) -> Rights {
+fn child_rights(src: Rights, writable: bool, may_make_exec: bool) -> Rights {
     let mut rights = Rights::VMO.0;
     if !writable {
         rights &= !(Rights::WRITE.0 | VmoRights::COMMIT.bits() | VmoRights::RESIZE.bits());
     }
     if !src.has(VmoRights::RESIZE) {
         rights &= !VmoRights::RESIZE.bits();
+    }
+    if !src.has(VmoRights::EXECUTE) || (writable && !may_make_exec) {
+        rights &= !VmoRights::EXECUTE.bits();
     }
     Rights(rights)
 }
@@ -3283,9 +3379,11 @@ fn child_publish<M: PhysMem, X: Machine>(
         objs, handles, mem, ..
     } = c;
     let caller = handles.ok_or(Status::BadState)?;
+    let may_make_exec = mem.ledger().at(|j| j.may_make_exec(payer.job()));
     let rights = child_rights(
         ipc::resolve_entry(caller, Handle(source), Rights::NONE).map_or(Rights::NONE, |e| e.rights),
         writable,
+        may_make_exec,
     );
     // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate), and its handle published only once the
     // child is attached: nothing reaches the child before)
@@ -3377,6 +3475,55 @@ fn child_object<M: PhysMem>(
             Err(x)
         }
     }
+}
+
+/// What a refusal of `vmo_seal` is to a program: BAD_HANDLE (the VMO went), RETRY (a walk or a range call of it is under way: the kernel waits for it and calls again,
+/// the fence's need is posted), NOT_SUPPORTED (not a PRIVATE child), BAD_STATE (sealed already).
+fn seal_status(e: kcore::aspace::VmoError) -> Status {
+    use kcore::aspace::VmoError;
+    match e {
+        VmoError::Gone => Status::BadHandle,
+        VmoError::Busy => Status::Retry,
+        VmoError::NotCopyable => Status::NotSupported,
+        _ => Status::BadState,
+    }
+}
+
+/// `vmo_seal(vmo)`, first section (DL3, OD423): the handle (WRITE) and, in one hold of the VMO's family, the seal (`Vmos::seal`: the child read-only for good, charged
+/// what it owns, the VMO marked as walked) and the beginning of the walk (`walk`, over the child's own node) that takes the write permission off its mappings. The kernel
+/// runs the walk a space at a time and then its end, `crate::walks::walk_end`, before the call answers. Nothing changes on an error. A frame of its own (KT13).
+#[inline(never)]
+pub fn vmo_seal_start<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    a: [u64; 6],
+    walk: &mut crate::VmoWalk,
+) -> Result<(), Status> {
+    let caller = c.handles.ok_or(Status::BadState)?;
+    let id = ipc::vmo_of(&c.objs, caller, Handle(a[0]), Rights::WRITE)?;
+    let f = c.mem.fam(id);
+    f.vmos.seal(f.jobs, id.id).map_err(seal_status)?;
+    let pages = f.vmos.pages(id.id).unwrap_or(0);
+    walk.begin_own(f.vmos, (id.id, 0, pages), crate::WalkEnd::Seal);
+    Ok(())
+}
+
+/// `vmo_seal` in one go (the host tests: the walk runs in this section, which holds every space it visits).
+#[inline(never)]
+fn vmo_seal_all<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, a: [u64; 6]) -> Reply {
+    let c = &mut c.call();
+    c.end();
+    let mut w = crate::VmoWalk::EMPTY;
+    if let Err(s) = vmo_seal_start(c, a, &mut w) {
+        return Err(e(s));
+    }
+    crate::walks::walk_all(
+        (c.procs, &mut *c.spaces),
+        &mut *c.mem,
+        &mut *c.machine,
+        &mut w,
+    );
+    crate::walks::walk_end(&mut *c.mem, &w);
+    Ok((None, None))
 }
 
 /// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and
@@ -4171,6 +4318,47 @@ fn region_status(x: kcore::aspace::RegionError) -> Status {
     }
 }
 
+/// `clone_place`'s ceiling for the region in the target (DL3, OD423) and whether the clone is refused: when the target's job `job` may not make executable memory
+/// (`abi::deny::MAKE_EXEC`), a region whose ceiling has both write and execute keeps the one it has now (execute, else write), and a SHARE (`map_vmo` is the
+/// source's own VMO) of a writable region is refused while another mapping of the VMO is executable, and of an executable one while another is writable. Anything
+/// else is as the source has it. A frame of its own (KT13).
+#[inline(never)]
+fn clone_policy<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    region: &kcore::aspace::RegionInfo,
+    (job, map_vmo): (JobId, kcore::aspace::VmoRef),
+) -> (Perms, bool) {
+    let sealed = mem.fam(map_vmo).vmos.is_read_only(map_vmo.id);
+    let max = Perms {
+        write: region.max_perms.write && !sealed,
+        ..region.max_perms
+    };
+    // (a region of a VMO sealed while this clone ran may still be writable in a space the seal's walk has not reached: it is not carried over)
+    if sealed && region.perms.write {
+        return (max, true);
+    }
+    if mem.ledger().at(|j| j.may_make_exec(job)) {
+        return (max, false);
+    }
+    let max = if max.write && max.exec {
+        if region.perms.exec {
+            Perms {
+                write: false,
+                ..max
+            }
+        } else {
+            Perms { exec: false, ..max }
+        }
+    } else {
+        max
+    };
+    let vmos = &*mem.fam(map_vmo).vmos;
+    let refused = map_vmo == region.vmo
+        && (region.perms.write && vmos.maps_live(map_vmo.id).any(|(_, m)| m.executable())
+            || region.perms.exec && vmos.maps_live(map_vmo.id).any(|(_, m)| m.writable()));
+    (max, refused)
+}
+
 /// The region mapped in `target` at `vaddr`, and then its page tables built and charged (T297: nothing can fail after a table is built, so none that was
 /// reachable is ever freed again, and no walk of one is cached by a hart). On an error nothing is left. A frame of its own (KT13).
 #[inline(never)]
@@ -4180,7 +4368,15 @@ fn clone_place<M: PhysMem>(
     region: &kcore::aspace::RegionInfo,
     (vaddr, job, map_vmo, map_page, prebuilt): (u64, JobId, kcore::aspace::VmoRef, u64, bool),
 ) -> Result<(), Status> {
+    // (DL3: a clone is a mapping in the target, and the target's job may not make executable memory: the ceiling keeps one of write and execute, the one the region
+    // has now, and a SHARE of a writable region of a VMO that is executable elsewhere, or of an executable one that is writable elsewhere, is refused)
+    let (max_perms, refused) = clone_policy(mem, region, (job, map_vmo));
     let f = mem.fam(map_vmo);
+    if refused {
+        // (the record `clone_tables` charged for the region goes back, as a refused `map_region_obj` gives it)
+        aspace.settle_regions(f.jobs);
+        return Err(Status::AccessDenied);
+    }
     // (a shared mapping is of the same VMO object as the source's; the copy-on-write child of a snapshot is a VMO of the kernel's own, with no object: koid 0)
     let koid = if map_vmo == region.vmo {
         region.koid
@@ -4192,7 +4388,7 @@ fn clone_place<M: PhysMem>(
         vaddr,
         region.pages,
         (map_vmo, koid, map_page),
-        (region.perms, region.max_perms),
+        (region.perms, max_perms),
     ) {
         aspace.settle_regions(f.jobs);
         return Err(match x {
@@ -4200,6 +4396,10 @@ fn clone_place<M: PhysMem>(
             kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
+    }
+    // (DL3: the clone of a mapping that was writable was writable too, whatever it is now)
+    if region.written {
+        aspace.note_written(vaddr);
     }
     if !prebuilt {
         let geo = f.vmos.large_geo(map_vmo.id, vaddr, region.pages, map_page);

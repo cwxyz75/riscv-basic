@@ -39,6 +39,16 @@ fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
     )
 }
 
+/// What a handle to a VMO this call made carries: `rights`, without EXECUTE when the code-creation policy of the job that owns the new object (`payer`'s) says it may
+/// not make executable memory (DL3, OD423, `abi::deny::MAKE_EXEC`). Not a refusal: the VMO is made, it just cannot be executed. A read of the lock-free policy.
+pub fn made_rights<M: PhysMem>(mem: &mut dyn MemAccess<M>, payer: Payer, rights: Rights) -> Rights {
+    if mem.ledger().at(|j| j.may_make_exec(payer.job())) {
+        rights
+    } else {
+        Rights(rights.0 & !VmoRights::EXECUTE.bits())
+    }
+}
+
 /// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `payer`; without them the VMO goes again.
 #[inline(never)]
 fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: VmoRef, rights: Rights, payer: Payer) -> Reply {
@@ -128,13 +138,17 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     // (the handle's object is charged to the job the memory is charged to)
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
-    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
-    let rights = if reserve {
-        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
-    } else {
-        Rights::VMO
-    };
+    let rights = made_rights(
+        c.mem,
+        payer,
+        if reserve {
+            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+        } else {
+            Rights::VMO
+        },
+    );
+    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
@@ -169,11 +183,15 @@ pub fn vmo_create_store<M: PhysMem>(
         (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
     )?;
     mem.end();
-    let rights = if reserve {
-        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
-    } else {
-        Rights::VMO
-    };
+    let rights = made_rights(
+        mem,
+        payer,
+        if reserve {
+            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+        } else {
+            Rights::VMO
+        },
+    );
     Ok((id, rights))
 }
 
@@ -229,14 +247,9 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     };
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
+    let rights = made_rights(c.mem, payer, large_rights());
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
-    match ipc::vmo_object_create_with(
-        &mut c.objs,
-        c.handles.table(),
-        id,
-        large_rights(),
-        &mut quota,
-    ) {
+    match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             vmo_create_unmake(c.mem, id);
@@ -337,7 +350,7 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let payer = make.payer;
-    let rights = large_rights();
+    let rights = made_rights(&mut *c.mem, payer, large_rights());
     // (OMM3: the object made the hot way under the caller's `HT` and a pin, `ipc::hot::vmo_object_create`, or on the full path when the hot one cannot)
     let made = crate::iodomain::make_object(
         &mut c.objs,
@@ -429,7 +442,8 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    vmo_publish(c, id, Rights::PAGER_VMO, payer)
+    let rights = made_rights(c.mem, payer, Rights::PAGER_VMO);
+    vmo_publish(c, id, rights, payer)
 }
 
 /// `pager_create_vmo`'s VMO in a fresh family (its room made first). A frame of its own (KT13).
