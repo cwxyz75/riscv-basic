@@ -425,6 +425,11 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
                     vmos.maps_live(id).any(|(_, m)| m.executable()),
                     "{ctx}: VMO {id}'s count of executable mappings"
                 );
+                assert_eq!(
+                    vmos.is_write_mapped(id),
+                    vmos.maps_live(id).any(|(_, m)| m.writable()),
+                    "{ctx}: VMO {id}'s count of writable mappings"
+                );
             }
         }
         // everything back

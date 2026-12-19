@@ -754,7 +754,29 @@ fn supply_sides<M: PhysMem>(
     let src_job = f.vmos.job_of(src.id).ok_or(Status::BadHandle)?;
     // (the stranger check, a bounded look: RETRY when its budget ends, nothing changed, KW1)
     crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
-    kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)
+    kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)?;
+    supply_code_mark(mem, vmo, (src, src_job))
+}
+
+/// A supply is a write into the pager's VMO of bytes the source holds (T384, the code-creation policy): when the source is charged to a job under
+/// `abi::deny::MAKE_EXEC`, or was itself written under it (`Vmos::code_written`), the destination is claimed as a `vmo_write` claims it: ACCESS_DENIED while it
+/// has an executable mapping, else marked written for good, so that a job under the policy never maps it executable. The mark is made before the frames move and
+/// stays if the supply fails after: it only ever refuses more. A frame of its own (KT13).
+#[inline(never)]
+fn supply_code_mark<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (src, src_job): (kcore::aspace::VmoRef, kcore::job::JobId),
+) -> Result<(), Status> {
+    let covered = !mem.ledger().at(|j| j.may_make_exec(src_job));
+    if !covered && !mem.fam(src).vmos.code_written(src.id) {
+        return Ok(());
+    }
+    if mem.fam(vmo).vmos.claim_code_write(vmo.id) {
+        Ok(())
+    } else {
+        Err(Status::AccessDenied)
+    }
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)`'s checks (in the caller's section of handles): the waits it ends. The caller ends them with no section

@@ -1151,6 +1151,8 @@ struct Vmo {
     /// How many of the VMO's live mappings are executable (T384): kept with its list of mappings (`maps_insert`, `maps_remove`, `maps_set_perms`, `maps_shift`), so that
     /// the code-creation policy asks "is it executable anywhere" in constant time (`Vmos::claim_code_write`). Saturating: a count the list could not hold.
     exec_maps: u32,
+    /// How many of the VMO's live mappings are writable (T384), kept as `exec_maps` is: the policy asks "is it writable anywhere" in constant time.
+    write_maps: u32,
     /// Written under the code-creation policy (T384, `abi::deny::MAKE_EXEC`): a job under the policy mapped it writable, raised a mapping of it to writable, or wrote it
     /// with `vmo_write` (`Vmos::claim_code_write`). Set once and cleared by nothing, not by an unmap, a protect or the end of the mapping: a job under the policy never
     /// maps it executable (`Vmos::code_written`).
@@ -3229,15 +3231,18 @@ impl Vmos {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(old) = v.maps.insert_reserved(key, m) {
                 v.exec_maps = v.exec_maps.saturating_sub(u32::from(old.executable()));
+                v.write_maps = v.write_maps.saturating_sub(u32::from(old.writable()));
             }
             v.exec_maps = v.exec_maps.saturating_add(u32::from(m.executable()));
+            v.write_maps = v.write_maps.saturating_add(u32::from(m.writable()));
         }
     }
 
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            if v.maps.remove(&key).is_some_and(|m| m.executable()) {
-                v.exec_maps = v.exec_maps.saturating_sub(1);
+            if let Some(m) = v.maps.remove(&key) {
+                v.exec_maps = v.exec_maps.saturating_sub(u32::from(m.executable()));
+                v.write_maps = v.write_maps.saturating_sub(u32::from(m.writable()));
             }
             // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
             v.maps.trim();
@@ -3257,12 +3262,16 @@ impl Vmos {
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
-                let was = m.executable();
+                let (was_x, was_w) = (m.executable(), m.writable());
                 m.set_perms(writable, exec);
                 v.exec_maps = v
                     .exec_maps
                     .saturating_add(u32::from(exec))
-                    .saturating_sub(u32::from(was));
+                    .saturating_sub(u32::from(was_x));
+                v.write_maps = v
+                    .write_maps
+                    .saturating_add(u32::from(writable))
+                    .saturating_sub(u32::from(was_w));
             }
         }
     }
@@ -3278,12 +3287,16 @@ impl Vmos {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if v.maps.rekey(&(owner, old), (owner, new)) {
                 if let Some(e) = v.maps.get_mut(&(owner, new)) {
-                    let was = e.executable();
+                    let (was_x, was_w) = (e.executable(), e.writable());
                     *e = m;
                     v.exec_maps = v
                         .exec_maps
                         .saturating_add(u32::from(m.executable()))
-                        .saturating_sub(u32::from(was));
+                        .saturating_sub(u32::from(was_x));
+                    v.write_maps = v
+                        .write_maps
+                        .saturating_add(u32::from(m.writable()))
+                        .saturating_sub(u32::from(was_w));
                 }
             }
         }
@@ -4039,6 +4052,11 @@ impl Vmos {
         self.vmo(id).is_some_and(|v| v.exec_maps > 0)
     }
 
+    /// Does VMO `id` have a live writable mapping, in any space (T384)? Constant time.
+    pub fn is_write_mapped(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.write_maps > 0)
+    }
+
     /// Was VMO `id` written under the code-creation policy (T384, `claim_code_write`)? Nothing clears it.
     pub fn code_written(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.code_written)
@@ -4446,6 +4464,7 @@ impl Vmos {
             large: false,
             swap_windows: 0,
             exec_maps: 0,
+            write_maps: 0,
             code_written: false,
             pend: Pend::None,
             name: None,
@@ -4496,6 +4515,7 @@ impl Vmos {
             large: false,
             swap_windows: 0,
             exec_maps: 0,
+            write_maps: 0,
             code_written: false,
             pend: Pend::None,
             name: None,
@@ -6815,6 +6835,7 @@ impl Vmos {
             large: false,
             swap_windows: 0,
             exec_maps: 0,
+            write_maps: 0,
             code_written: false,
             pend: Pend::None,
             name: None,
@@ -12210,7 +12231,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(ProtectError::TooMany);
         }
-        self.protect_set(mem, start, end, perms);
+        self.protect_set(mem, start, end, (perms, no_make_exec));
         self.merge_near_in(mem, start, end);
         self.settle_regions(mem.ledger());
         Ok(())
@@ -12301,11 +12322,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         end: u64,
-        perms: Perms,
+        (perms, no_make_exec): (Perms, bool),
     ) {
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             from = s.saturating_add(1);
+            let Some(r) = self.regions.get_mut(&s) else {
+                continue;
+            };
+            // (T384: under the code-creation policy a region raised to execute asks its VMO's mark again, in the section that changes the entry: `protect_code_check` looked,
+            // and the families of other regions were opened since, which let this one's go, so a `vmo_write` of the job may have marked the VMO meanwhile. Such a region
+            // stays as it is, which is safe: its page-table entries are what its permissions say. Only a program racing its own write against its own protect sees it)
+            if no_make_exec && perms.exec && !r.perms.get().exec {
+                let (vmo, fam) = (r.vmo, r.fam);
+                if mem.fam_keyed(vmo, fam).vmos.code_written(vmo.id) {
+                    continue;
+                }
+            }
             let gen = self.next_gen;
             self.next_gen = self.next_gen.saturating_add(1);
             let Some(r) = self.regions.get_mut(&s) else {
