@@ -1481,10 +1481,9 @@ fn flush_claim_done<E: Env + ?Sized>(
     ipc::with_pager(env.reg(), obj, |p| match area_idx {
         Some((idx, seq)) => {
             p.waiters.last_write = code;
-            if let Some(a) = p.area.as_deref_mut() {
-                a.claim_done(idx, seq, written);
-            }
-            false
+            p.area
+                .as_deref_mut()
+                .is_some_and(|a| a.claim_done(idx, seq, written))
         }
         None => {
             p.waiters.last_write = code;
@@ -2165,6 +2164,8 @@ pub struct HostEnv {
     pub refuse_writes: Option<Status>,
     /// A refusal the **next** write only answers (taken), or none.
     pub refuse_once: Option<Status>,
+    /// The next this many writes are refused as a full queue is (`ShouldWait`), the race hook run at each, between the refusal and the claim given back.
+    pub full_for: usize,
     /// The preemption points taken (`Env::between`).
     pub betweens: usize,
     /// Run at `Env::race_point` (a second flusher's step between two holds), or none.
@@ -2187,6 +2188,7 @@ impl HostEnv {
             steps: Vec::new(),
             refuse_writes: None,
             refuse_once: None,
+            full_for: 0,
             betweens: 0,
             race: None,
             fences: 0,
@@ -2235,6 +2237,11 @@ impl Env for HostEnv {
     }
 
     fn write(&mut self, end: ObjId, msg: &[u8]) -> Result<(), Status> {
+        if self.full_for > 0 {
+            self.full_for = self.full_for.saturating_sub(1);
+            self.race_point();
+            return Err(Status::ShouldWait);
+        }
         if let Some(s) = self.refuse_once.take() {
             return Err(s);
         }

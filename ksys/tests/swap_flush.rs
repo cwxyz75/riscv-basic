@@ -488,6 +488,44 @@ fn a_write_refused_for_bad_state_goes_back_and_wakes_what_waited_for_it() {
     assert_eq!(w.read_io(0, v, 2), None);
 }
 
+/// A flusher turned away while an area's claim is held (a reader's flush that came for room) is told to the holder, whose write was refused before that room
+/// was made: it looks again, once (the rule AVR1 gave the pagers' waiters, `kcore::pager::claim`). Without it the request stays unsent with nobody to flush it and
+/// the slot's write is never answered: `committed_memory_beyond_ram_survives_on_swap` stalled 30 s with 4 writes in flight and its slots out of balance (run
+/// 50488944029, T382). Negative control `fault-area-no-again`.
+#[test]
+fn a_flusher_turned_away_from_an_areas_claim_makes_the_holder_look_again() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(4);
+    let idx = w.stage_as(0, v, 2, false);
+    // the first write is refused (full): the mark is stored, the second try is refused too, and while it is refused a reader's flush comes, finds the claim held and
+    // is turned away: only the holder can write the request now
+    w.env.full_for = 2;
+    let obj = w.pagers[0].obj;
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c2 = calls.clone();
+    w.env.race = Some(Box::new(move |env: &mut HostEnv| {
+        if c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let turned = ipc::with_pager(env.reg(), obj, |p| {
+                p.area.as_deref_mut().unwrap().claim().is_none()
+            })
+            .unwrap();
+            assert!(turned, "the claim is held");
+        }
+    }));
+    w.flush(0);
+    let unsent = ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
+        p.area.as_deref().unwrap().has_unsent()
+    })
+    .unwrap();
+    assert!(
+        !unsent,
+        "the holder wrote the request the turned-away flusher could not"
+    );
+    w.answer(0, idx).unwrap();
+    assert_eq!(ks::writes_all(), 0);
+}
+
 #[test]
 fn a_refused_area_write_is_abandoned_in_its_claim() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
