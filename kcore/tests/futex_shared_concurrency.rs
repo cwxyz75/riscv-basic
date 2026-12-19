@@ -10,12 +10,13 @@
 //! (`make os-models-loom-waits` does). Without the cfg this file is empty.
 #![cfg(loom)]
 
+use kcore::aspace::VmoRef;
 use kcore::futex::{Futexes, Key};
 use kcore::sync::{AtomicU32, Ordering};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
 
-const VMO: u64 = 7;
+const VMO: VmoRef = VmoRef { id: 7, uid: 7 };
 const WAITER: u64 = 1;
 
 /// What the model keeps: the waiter's translation of the word's page (its `AS` lock), the VMO's family (does it have a child: `futex_stable`), the two

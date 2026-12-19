@@ -23,7 +23,7 @@ use abi::Handle;
 use kcore::collect::Pass;
 use kcore::dying::Dying;
 use kcore::handle::HandleTable;
-use kcore::ipc::{channel_create, channel_write_from, event_create, hot, Kobjs};
+use kcore::ipc::{channel_create, channel_write_from, event_create, hot};
 use kcore::job::Jobs;
 use kcore::object::{Cx, ObjId, Reach, Shared, SweepStep};
 use kcore::observe::{Answer, View};
@@ -273,6 +273,19 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 712328166026054835,
                 11697171012290933150,
                 512168387858662786,
+                // (the io-vmo-async epic moved them again: twelve more, found by replaying 6,000,000 seeds one schedule each, about one in 28,000)
+                16468336021570250948,
+                11598806924761732308,
+                5923857326907208484,
+                12690582525878027289,
+                13178875937483309218,
+                4157521255489694494,
+                7238078324787066891,
+                11493683857966494936,
+                16920811609412054967,
+                6011482741176662150,
+                8472840580547401962,
+                16862335659055208490,
             ],
         );
         shuttle::check_random(move || f(), 1000);
