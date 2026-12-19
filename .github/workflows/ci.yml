@@ -898,6 +898,34 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
+  kernel-only-4-swap-2:
+    name: kernel (ktest 4 harts, swap, part 2)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-swap-2
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)
     needs: [changes, qemu]
@@ -979,6 +1007,34 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
+  kernel-only-release-2:
+    name: kernel (ktest release, part 2)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-release-2
       - name: The lock census of the boots (LA1; one file per job)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
