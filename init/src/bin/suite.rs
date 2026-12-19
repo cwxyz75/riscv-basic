@@ -14434,6 +14434,279 @@ fn kw1_mapping(p: u64) -> Result<(u64, u64), Detail> {
     Ok((v, at))
 }
 
+// ---- NR5: an unmap, a protect or a REPLACE meeting a range another call holds waits for it (OD419) ----
+
+/// The calls of the NR5 tests. A holder at priority 5 makes a long call over a 1 GiB mapping (an unmap or a REPLACE of it whole), a waiter at 20 makes its
+/// own over the same range once the holder has begun (after `SO_DELAY` ms, so that on one hart its timer's wake preempts the holder inside its call); each
+/// stores the call's status. A run in which the waiter met nothing (the holder's call over before the waiter's began, no join: `debug_stat` 421 did not
+/// rise) is made again with a longer or shorter delay, up to `SO_RUNS` times.
+static SO_PROC: AtomicU64 = AtomicU64::new(0);
+static SO_ADDR: AtomicU64 = AtomicU64::new(0);
+static SO_VMO: AtomicU64 = AtomicU64::new(0);
+static SO_GO: AtomicU32 = AtomicU32::new(0);
+static SO_BEGUN: AtomicU32 = AtomicU32::new(0);
+static SO_STOP: AtomicU32 = AtomicU32::new(0);
+static SO_DELAY: AtomicU64 = AtomicU64::new(0);
+static SO_HOLD_ST: AtomicU64 = AtomicU64::new(99);
+static SO_WAIT_ST: AtomicU64 = AtomicU64::new(99);
+const SO_UNMAP: u64 = 1;
+const SO_REPLACE: u64 = 2;
+const SO_PROTECT: u64 = 3;
+
+fn so_call(kind: u64) -> u64 {
+    let (p, at, v) = (
+        SO_PROC.load(Ordering::SeqCst),
+        SO_ADDR.load(Ordering::SeqCst),
+        SO_VMO.load(Ordering::SeqCst),
+    );
+    let r = match kind {
+        SO_UNMAP => sys::process_unmap_range(p, at, KW1_MAP_BYTES),
+        SO_REPLACE => sys::process_map(
+            p,
+            v,
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE,
+        ),
+        _ => sys::process_protect(p, at, KW1_MAP_BYTES, PF_R),
+    };
+    r.status as u64
+}
+
+extern "C" fn so_holder(kind: usize) -> ! {
+    inv_set_sched(5);
+    while SO_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    SO_BEGUN.store(1, Ordering::SeqCst);
+    SO_HOLD_ST.store(so_call(kind as u64), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+extern "C" fn so_waiter(kind: usize) -> ! {
+    inv_set_sched(20);
+    // (asleep between looks: on one hart a spinning waiter at 20 would keep the holder at 5 from ever beginning)
+    while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+        inv_sleep(1);
+    }
+    let d = SO_DELAY.load(Ordering::SeqCst);
+    if d != 0 {
+        inv_sleep(d);
+    }
+    SO_WAIT_ST.store(so_call(kind as u64), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A hog for the priority run: busy at 20 until told to stop.
+extern "C" fn so_hog(_: usize) -> ! {
+    inv_set_sched(20);
+    while SO_STOP.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// One run: the holder's call and the waiter's, `(waiter's status, holder's status, joins this run made)`. With `hogs`, one more busy thread at 20 than harts
+/// starts after the holder has begun (the waiter, at 20 like them, is the only thing that can get the holder at 5 onto a hart: its lend).
+fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64, u64), Detail> {
+    // (the mapping as the run needs it: whole, by a REPLACE over whatever is left)
+    let (p, v, at) = (
+        SO_PROC.load(Ordering::SeqCst),
+        SO_VMO.load(Ordering::SeqCst),
+        SO_ADDR.load(Ordering::SeqCst),
+    );
+    ensure_eq!(
+        st(sys::process_map(
+            p,
+            v,
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE
+        )),
+        Some(S::Ok),
+        "make the mapping whole"
+    );
+    for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+        a.store(0, Ordering::SeqCst);
+    }
+    SO_DELAY.store(delay, Ordering::SeqCst);
+    SO_HOLD_ST.store(99, Ordering::SeqCst);
+    SO_WAIT_ST.store(99, Ordering::SeqCst);
+    let joins = sys::debug_stat(421);
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(so_holder, holder as usize)?);
+        if !hogs {
+            threads.push(new_thread(so_waiter, waiter as usize)?);
+        }
+        SO_GO.store(1, Ordering::SeqCst);
+        if hogs {
+            while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+                inv_sleep(1);
+            }
+            let harts = job_use(root_job()?, R::Processors)?.0;
+            for _ in 0..harts + 1 {
+                threads.push(new_thread(so_hog, 0)?);
+            }
+            threads.push(new_thread(so_waiter, waiter as usize)?);
+            // (a lend of 20 to a holder at 5 puts it level with the hogs, which round-robin; the call is judged by
+            // finishing while the hogs still run)
+        }
+        let deadline = sys::clock_get() + 20_000;
+        while SO_WAIT_ST.load(Ordering::SeqCst) == 99 && sys::clock_get() < deadline {
+            inv_sleep(1);
+        }
+        SO_STOP.store(1, Ordering::SeqCst);
+        ensure!(
+            SO_WAIT_ST.load(Ordering::SeqCst) != 99,
+            "the waiter's call never returned in 20 s (its holder starved, or the wake was lost): holder's status {}, sleepers linked {}, joins this run {}",
+            SO_HOLD_ST.load(Ordering::SeqCst),
+            sys::debug_stat(420),
+            sys::debug_stat(421) - joins
+        );
+        Ok(())
+    })();
+    SO_STOP.store(1, Ordering::SeqCst);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    run?;
+    Ok((
+        SO_WAIT_ST.load(Ordering::SeqCst),
+        SO_HOLD_ST.load(Ordering::SeqCst),
+        sys::debug_stat(421) - joins,
+    ))
+}
+
+/// The four calls' test: runs of `holder` against `waiter` over a 1 GiB mapping of the target `p` until one made a join (`debug_stat` 421 rose), every call
+/// OK (never RETRY) and no sleeper left linked (420).
+fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    SO_PROC.store(p, Ordering::SeqCst);
+    SO_ADDR.store(at, Ordering::SeqCst);
+    SO_VMO.store(v, Ordering::SeqCst);
+    // (main above the hogs' 20, as the walk tests': its looks each millisecond are not kept off a hart that the busy threads fill)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let run = (|| -> Outcome {
+        let mut met = false;
+        for delay in [1u64, 2, 4, 0, 8, 3, 16, 6, 32] {
+            let (w, h, joins) = so_run(holder, waiter, if hogs { 0 } else { delay }, hogs)?;
+            ensure_eq!(h, 0, "the holder's call was refused (RETRY is -16)");
+            ensure_eq!(w, 0, "the waiter's call was refused (RETRY is -16)");
+            ensure_eq!(
+                sys::debug_stat(420),
+                0,
+                "sleepers left linked on an operation of the space"
+            );
+            if joins > 0 {
+                met = true;
+                break;
+            }
+        }
+        ensure!(
+            met,
+            "in nine runs the waiter's call was never held off by the holder's (debug_stat 421 did not rise)"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    sys::handle_close(p);
+    sys::handle_close(v);
+    run
+}
+
+/// NR5: an unmap over a range a REPLACE holds waits for the REPLACE (no RETRY), lending it its priority, and succeeds.
+fn an_unmap_held_off_by_a_replace_waits_and_succeeds() -> Outcome {
+    so_test(SO_REPLACE, SO_UNMAP, false)
+}
+
+/// NR5: a protect over a range a REPLACE holds waits for it and succeeds, judged against the mapping the REPLACE left.
+fn a_protect_held_off_by_a_replace_waits_and_succeeds() -> Outcome {
+    so_test(SO_REPLACE, SO_PROTECT, false)
+}
+
+/// NR5: a REPLACE over a range an unmap holds waits for the unmap and succeeds.
+fn a_replace_held_off_by_an_unmap_waits_and_succeeds() -> Outcome {
+    so_test(SO_UNMAP, SO_REPLACE, false)
+}
+
+/// NR5, the lend: a holder at 5 that busy threads at 20 (one more than harts) keep off every hart still finishes, because the waiter that it holds off lends it
+/// its priority.
+fn a_holder_of_a_range_runs_at_its_waiters_priority() -> Outcome {
+    so_test(SO_UNMAP, SO_REPLACE, true)
+}
+
+/// NR5: an unmapper (a stranger process, `crash` mode 173, that unmaps a range of a process made for the purpose) is killed in the middle of its call: its regions it had not
+/// cleared are orphans, and a REPLACE over the range takes them over: it answers OK, never RETRY, and the whole range is mapped after it. At several kill
+/// delays; none leaves a sleeper linked.
+fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
+    // (a process of its own to unmap in: its handle can be given to the unmapper; one that never started has the same space calls)
+    let p = proc_create()?;
+    let (v, at) = kw1_mapping(p)?;
+    let run = (|| -> Outcome {
+        for delay in [0u64, 1, 2, 3, 5, 8] {
+            let (child, ch) = launch(173)?;
+            let d = ok(sys::handle_duplicate(p, Rights::SAME.0), "duplicate")?.a1 as u64;
+            let mut rec = [0u8; 16];
+            rec[..8].copy_from_slice(&at.to_le_bytes());
+            rec[8..].copy_from_slice(&KW1_MAP_BYTES.to_le_bytes());
+            ensure_eq!(
+                st(sys::channel_write(ch, rec.as_ptr(), 16, &d, 1)),
+                Some(S::Ok),
+                "send the unmapper its target"
+            );
+            wait_signal(ch, sig::READABLE, 3000, "the unmapper has its target")?;
+            let mut b = [0u8; 4];
+            sys::channel_read(ch, b.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+            sys::channel_write(ch, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+            if delay != 0 {
+                inv_sleep(delay);
+            }
+            sys::process_kill(child, 0);
+            let ended = wait_ended(child, 10_000);
+            sys::handle_close(ch);
+            sys::handle_close(child);
+            ended?;
+            let r = sys::process_map(
+                p,
+                v,
+                at,
+                0,
+                KW1_MAP_BYTES,
+                PF_R | PF_W | rt::abi::map_flags::REPLACE,
+            );
+            ensure_eq!(
+                st(r),
+                Some(S::Ok),
+                "a REPLACE over a killed unmapper's range (RETRY is -16)"
+            );
+            ensure_eq!(
+                st(sys::process_protect(p, at, KW1_MAP_BYTES, PF_R | PF_W)),
+                Some(S::Ok),
+                "the whole range is mapped after the REPLACE"
+            );
+            ensure_eq!(
+                sys::debug_stat(420),
+                0,
+                "sleepers left linked on an operation of the space"
+            );
+        }
+        Ok(())
+    })();
+    let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    sys::handle_close(p);
+    sys::handle_close(v);
+    run
+}
+
 /// `process_map` of 1 GiB builds its page tables in slices of `TABLE_CHUNK_PAGES` (32,768 pages: 128 MiB) with a preemption point between two (T297, KW1).
 fn process_map_takes_windows_in_slices() -> Outcome {
     const TABLE_CHUNK_PAGES: u64 = 512 * 64;
@@ -61943,6 +62216,26 @@ pub fn app_main() -> i32 {
         (
             "killed_fence_sleeper_leaves_the_family_list",
             killed_fence_sleeper_leaves_the_family_list,
+        ),
+        (
+            "an_unmap_held_off_by_a_replace_waits_and_succeeds",
+            an_unmap_held_off_by_a_replace_waits_and_succeeds,
+        ),
+        (
+            "a_protect_held_off_by_a_replace_waits_and_succeeds",
+            a_protect_held_off_by_a_replace_waits_and_succeeds,
+        ),
+        (
+            "a_replace_held_off_by_an_unmap_waits_and_succeeds",
+            a_replace_held_off_by_an_unmap_waits_and_succeeds,
+        ),
+        (
+            "a_holder_of_a_range_runs_at_its_waiters_priority",
+            a_holder_of_a_range_runs_at_its_waiters_priority,
+        ),
+        (
+            "a_replace_over_a_killed_unmappers_regions_takes_them_over",
+            a_replace_over_a_killed_unmappers_regions_takes_them_over,
         ),
         (
             "process_map_takes_windows_in_slices",

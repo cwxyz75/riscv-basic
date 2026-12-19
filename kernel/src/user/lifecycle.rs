@@ -535,6 +535,8 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // vacated only after a grace period, when no such walker can still be about to take one, and after every share it took was dropped)
     // (ORG3: the collector's roots walk reads the process's handle table through the same header, under `ProcHead::handles_in`; the table is the record's, dropped
     // at the `drop(process)` below, after this wait, so a walk that found the header before the removal still has its table)
+    // (NR5: every call in flight on the space ends, and the threads each held off are woken: they hold shares of the cell, which the wait below is for)
+    super::spaceop::abandon_all(&removed.aspace);
     wait_walkers(pid, &removed.aspace);
     // (OLF1: the body comes back by value after a grace period: a call that found the record before it left the table has ended with it, so the record is
     // this thread's alone. The process stays in its box: only the end takes its cell out, KT13)
@@ -634,16 +636,17 @@ fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
 /// and is larger since it remembers the frees of its tables, T372).
 #[inline(never)]
 fn teardown_space(process: &mut ksys::Process, asids: &kcore::asid::AsidSnapshot) {
-    let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
+    let mut aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     let ran = process.aspace.ran_on().after_change();
-    teardown_mappings(process.aspace.index(), aspace, &ran, asids);
+    // (by reference below: the space is held by value here alone, one copy of it on the stack and not one a function, KT13)
+    teardown_mappings(process.aspace.index(), &mut aspace, &ran, asids);
 }
 
 /// `teardown_memory`, part 1.
 #[inline(never)]
 fn teardown_mappings(
     index: usize,
-    mut aspace: kcore::aspace::AddressSpace,
+    aspace: &mut kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
@@ -652,7 +655,7 @@ fn teardown_mappings(
     // then a preemption point (X4, KW1: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick is taken)
     loop {
         let was = irq::save_and_disable();
-        let done = teardown_user_chunk(&mut aspace, ran, asids);
+        let done = teardown_user_chunk(aspace, ran, asids);
         irq::restore(was);
         if done {
             break;
@@ -663,7 +666,7 @@ fn teardown_mappings(
     loop {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        let done = teardown_tables_chunk(&mut aspace, ran, asids);
+        let done = teardown_tables_chunk(aspace, ran, asids);
         irq::restore(was);
         if done {
             break;
@@ -673,7 +676,7 @@ fn teardown_mappings(
     {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        teardown_finish(index, aspace, ran, asids);
+        teardown_finish(index, &mut *aspace, ran, asids);
         irq::restore(was);
     }
 }
@@ -717,14 +720,14 @@ fn teardown_tables_chunk(
 #[inline(never)]
 fn teardown_finish(
     index: usize,
-    mut aspace: kcore::aspace::AddressSpace,
+    aspace: &mut kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
     let mut f_g = kmem::frame_ops();
     let mut batch = aspace.take_batch();
     batch.note_tables();
-    aspace.finish_destroy_user(f_g.mm());
+    aspace.finish_destroy_user_in_place(f_g.mm());
     crate::ledger::dying_tables_freed(index); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
     crate::smp::flush_gone_space(ran, asids, &batch);
 }

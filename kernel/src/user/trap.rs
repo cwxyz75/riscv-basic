@@ -1352,6 +1352,9 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     match a[1] {
         373 => return super::fence::FENCE_LINKED.load(Ordering::Relaxed),
         374 => return super::fence::FENCE_JOINS.load(Ordering::Relaxed),
+        // 420 and 421 (NR5): the sleepers linked on a call's list in every space now (0 at rest), and the joins of such a list since boot
+        420 => return super::spaceop::SPACEOP_LINKED.load(Ordering::Relaxed),
+        421 => return super::spaceop::SPACEOP_JOINS.load(Ordering::Relaxed),
         _ => {}
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
@@ -2342,7 +2345,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
 /// calling thread's)? Then sleep until a walk has ended, and say whether to make the call again (not when the thread was killed
 /// meanwhile). Any other need is put back for `pager_after_call`. A frame of its own (KT13).
 #[inline(never)]
-fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
+fn fence_restart(frame: &mut crate::trap::TrapFrame) -> bool {
     if frame.arg(10) as i64 != i64::from(Status::Retry.code()) || !crate::vmofam::need_pending() {
         return false;
     }
@@ -2359,6 +2362,19 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
             return false;
         }
         return true;
+    }
+    // (NR5, OD419: an unmap, a protect or a REPLACE held off by another call in flight on the space: the thread sleeps until that call ends, lending it its
+    // priority, and the call is made again, so the caller never sees the refusal. No cap, as the fence's: every round waits for a whole call, which is another
+    // call's progress and bounded (KW1). An interrupt of the waiter answers INTERRUPTED, nothing of the call having happened; a kill ends the thread)
+    if let kcore::aspace::NeedKind::SpaceOp { pid, token } = need.kind() {
+        return match super::spaceop::wait(pid, token) {
+            super::spaceop::Waited::Remake => true,
+            super::spaceop::Waited::Interrupted => {
+                status_ret(frame, Status::Interrupted);
+                false
+            }
+            super::spaceop::Waited::Killed => false,
+        };
     }
     if need.pager != kcore::aspace::FENCE_PAGER {
         crate::vmofam::put_need(need);

@@ -41,8 +41,13 @@ struct Tlb {
     defer_snapshots: bool,
     /// The SNAPSHOT `(source, child)` whose walk a section left.
     snapshot: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
+    /// The calls held off by another call in flight on a space (NR5): `(pid, token)` of the call each waits for.
+    held_off: Vec<(u64, u32)>,
 }
 impl Machine for Tlb {
+    fn held_off(&mut self, pid: u64, token: u32) {
+        self.held_off.push((pid, token));
+    }
     fn defer_snapshot(&mut self, sc: (kcore::aspace::VmoRef, kcore::aspace::VmoRef)) -> bool {
         if self.defer_snapshots {
             self.snapshot = Some(sc);
@@ -3645,10 +3650,18 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         (nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R, 0, 0]),
         (nr::PROCESS_MAP, a),
     ] {
+        // (NR5: the refusal the kernel's remake answers: the call posts the need that names the holder, and the thread sleeps for its end and makes the call
+        // again; the host has no thread to sleep, so the refusal and the need are what it can see)
+        c.machine.held_off.clear();
         assert_eq!(
             proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
             Status::Retry,
             "call {n} {args:x?}"
+        );
+        assert_eq!(
+            c.machine.held_off,
+            vec![(2, call.token)],
+            "call {n} {args:x?} names the replacement that holds its range"
         );
     }
     proc_call(nr::PROCESS_PROTECT, [ph, VA, 4096, R, 0, 0], &mut c)

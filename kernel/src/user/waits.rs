@@ -827,6 +827,10 @@ pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     if frame.arg(10) as i64 != i64::from(Status::Retry.code()) {
         return; // (the call went on without the page: nothing to wait for)
     }
+    // (a call held off by another call on the space posts a need of its own, which `trap::fence_restart` takes: one left here is no pager's)
+    if matches!(need.kind(), kcore::aspace::NeedKind::SpaceOp { .. }) {
+        return;
+    }
     if let Err(status) = pager_wait(need, true) {
         status_ret(frame, status);
     }

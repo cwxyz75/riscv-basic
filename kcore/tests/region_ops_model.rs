@@ -718,18 +718,25 @@ fn a_replacement_at_the_region_limit_and_over_a_busy_range_changes_nothing() {
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     let token = a.replace_begin_in(&mut mem, at(5), 2 * PAGE).unwrap();
     // while it is under way the range is busy for everyone else
+    // (NR5: each is refused with the token of the call that holds the range, which it waits for; the replacement's operation is live)
+    assert_eq!(a.live_token(token), Some(token));
     assert_eq!(
         a.unmap_begin_in(&mut mem, at(5), PAGE),
-        Err(RegionError::Busy)
+        Err(RegionError::Held)
     );
-    assert_eq!(a.unmap_region_begin(at(5)), Err(RegionError::Busy));
+    assert_eq!(a.unmap_region_begin(at(5)), Err(RegionError::Held));
     assert_eq!(
         a.protect_begin_in(&mut mem, at(5), PAGE, pm(true, false, false)),
-        Err(ProtectError::Busy)
+        Err(ProtectError::Held)
     );
     assert_eq!(
         a.replace_begin_in(&mut mem, at(5) + PAGE, PAGE),
-        Err(RegionError::Busy)
+        Err(RegionError::Held)
+    );
+    assert_eq!(
+        a.refused_by(),
+        token,
+        "the refusal names the call that holds the range"
     );
     let mut cursor = at(5);
     a.replace_clear_step(&mut mm, &mut cursor, at(5) + 2 * PAGE, 64, 4096);
@@ -803,8 +810,9 @@ fn a_replacement_swaps_and_puts_back_only_the_regions_it_marked() {
     // the second's mark is still there: an unmap of its range waits
     assert_eq!(
         a.unmap_region_begin(BASE + 2 * PAGE),
-        Err(RegionError::Busy)
+        Err(RegionError::Held)
     );
+    assert_eq!(a.refused_by(), second);
     finish(
         &mut a,
         &mut mem,
