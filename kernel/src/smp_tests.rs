@@ -1066,43 +1066,82 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
         })
         .collect();
     let r = (|| {
-        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
-        thread::sleep_ns(2 * MS);
-        CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
-        CPU_WATCH.store(true, Ordering::SeqCst);
-        thread::charge_running();
-        let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 4 * step;
-        let n0 = thread::now_ns();
-        let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
-        let all = wait_for(200, || {
-            (0..n).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
-        });
-        let n1 = thread::now_ns();
-        CPU_STOP.store(true, Ordering::SeqCst);
-        probe::close(t);
-        armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
-        if !all {
-            return Err(format!(
-                "the timer for {} ns of the process's CPU time did not fire in 200 ms",
-                4 * step
-            ));
+        // (the same retake as the thread round: a window that a host pause covered is taken again, at most three in a row, the spinners running on)
+        let mut rs = kcore::pause::Resampler::new();
+        loop {
+            let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+            CPU_WATCH.store(false, Ordering::SeqCst);
+            for slot in CPU_SEEN.iter() {
+                slot.store(0, Ordering::SeqCst);
+            }
+            thread::sleep_ns(2 * MS);
+            CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
+            CPU_WATCH.store(true, Ordering::SeqCst);
+            thread::charge_running();
+            let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 4 * step;
+            let n0 = thread::now_ns();
+            let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
+            let all = wait_for(200, || {
+                (0..n).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
+            });
+            let n1 = thread::now_ns();
+            probe::close(t);
+            armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
+            if !all {
+                return Err(format!(
+                    "the timer for {} ns of the process's CPU time did not fire in 200 ms",
+                    4 * step
+                ));
+            }
+            let total: u64 = (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
+            // (the threads read their figures one after another, each after the expiry: the sum is never below the deadline)
+            // (T345: each thread is charged what the host did not run its hart for, so the pauses of the harts come off the lateness)
+            let paused_ns = crate::pause::paused_in(n0, n1) * 1000;
+            let bound = n as u64 * CPU_TIMER_LATE_MAX;
+            let bad =
+                total < deadline || total - deadline - paused_ns.min(total - deadline) > bound;
+            let pause = match crate::pause::covering(n0, n1, CPU_TIMER_LATE_MAX / 1000) {
+                kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+                _ => None,
+            };
+            let verdict = if bad {
+                rs.judge(pause, CPU_TIMER_LATE_MAX / 1000)
+            } else {
+                kcore::pause::Verdict::Keep
+            };
+            match verdict {
+                kcore::pause::Verdict::Retake { hart, late_us } => {
+                    crate::pause::report(
+                        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                        hart,
+                        late_us,
+                    );
+                    continue;
+                }
+                kcore::pause::Verdict::GiveUp { hart, late_us } => {
+                    crate::pause::report(
+                        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+                        hart,
+                        late_us,
+                    );
+                }
+                kcore::pause::Verdict::Keep => {}
+            }
+            if bad {
+                return Err(format!(
+                    "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {bound} ns late, after {} us of host pause); \
+                     windows taken again for a host pause: {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
+                    total.abs_diff(deadline),
+                    if total < deadline { "early" } else { "late" },
+                    paused_ns / 1000,
+                    rs.retaken,
+                    crate::pause::armed_report(),
+                    crate::pause::overdue_now(),
+                    n1.saturating_sub(n0) / 1000
+                ));
+            }
+            return Ok(());
         }
-        let total: u64 = (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
-        // (the threads read their figures one after another, each after the expiry: the sum is never below the deadline)
-        // (T345: each thread is charged what the host did not run its hart for, so the pauses of the harts come off the lateness)
-        let paused_ns = crate::pause::paused_in(n0, n1) * 1000;
-        if total < deadline
-            || total - deadline - paused_ns.min(total - deadline) > n as u64 * CPU_TIMER_LATE_MAX
-        {
-            return Err(format!(
-                "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late, after {} us of host pause)",
-                total.abs_diff(deadline),
-                if total < deadline { "early" } else { "late" },
-                n as u64 * CPU_TIMER_LATE_MAX,
-                paused_ns / 1000
-            ));
-        }
-        Ok(())
     })();
     CPU_STOP.store(true, Ordering::SeqCst);
     for tid in tids {
