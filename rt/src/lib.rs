@@ -135,8 +135,9 @@ pub struct PortPacket {
 
 const _: () = assert!(core::mem::size_of::<PortPacket>() == abi::limits::PORT_PACKET_BYTES);
 
-/// The result of a raw syscall: the status code and the result registers (`a3` is written by `channel_read` alone: the reply id of the request it read, 0
-/// for a plain message; a call that does not write it leaves what its wrapper returns, which is meaningless).
+/// The result of a raw syscall: the status code and the result registers (`a3` is written by `channel_read` (the reply id of the request it read, 0 for a plain
+/// message) and by `channel_call` and `channel_call_resume` (the id of the call they kept, 0 for none: CALL3) alone; any other call leaves what its wrapper
+/// returns, which is meaningless).
 #[derive(Debug, Clone, Copy)]
 pub struct Ret {
     pub status: i32,
@@ -1961,6 +1962,36 @@ pub mod sys {
             deadline: deadline_ns(args.deadline),
         };
         channel_call_ns(ch, &ns)
+    }
+    /// `channel_call_resume` (CALL3): wait again for the reply of the call `id` this thread kept, with `args.deadline` in milliseconds as `channel_call`'s; only
+    /// the record's reply fields and deadline are read. `a3` of the result is the id of a call it kept again (a reply that could not be copied, or INTERRUPTED).
+    pub fn channel_call_resume(ch: u64, id: u64, args: &super::CallArgs) -> Ret {
+        let ns = super::CallArgs {
+            req_bytes: args.req_bytes,
+            req_handles: args.req_handles,
+            req_nbytes: args.req_nbytes,
+            req_nhandles: args.req_nhandles,
+            rep_bytes: args.rep_bytes,
+            rep_handles: args.rep_handles,
+            rep_max_bytes: args.rep_max_bytes,
+            rep_max_handles: args.rep_max_handles,
+            deadline: deadline_ns(args.deadline),
+        };
+        channel_call_resume_ns(ch, id, &ns)
+    }
+    /// `channel_call_resume` with `args.deadline` in nanoseconds (the ABI's own unit).
+    pub fn channel_call_resume_ns(ch: u64, id: u64, args: &super::CallArgs) -> Ret {
+        syscall(
+            CHANNEL_CALL_RESUME,
+            [
+                ch as usize,
+                id as usize,
+                args as *const super::CallArgs as usize,
+                0,
+                0,
+                0,
+            ],
+        )
     }
     /// `channel_call` with `args.deadline` in nanoseconds (the ABI's own unit).
     pub fn channel_call_ns(ch: u64, args: &super::CallArgs) -> Ret {

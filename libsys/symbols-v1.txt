@@ -2,6 +2,7 @@
 # The system library's symbols as of ABI version 1 (AB9): every one must stay from the freeze on (KERNEL-V1-SPEC 3.1); until then a call may be removed, with its line (AC1).
 sys_abi_version
 sys_channel_call
+sys_channel_call_resume
 sys_channel_create
 sys_channel_read
 sys_channel_reply

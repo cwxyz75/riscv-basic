@@ -283,8 +283,9 @@ pub struct CallTag {
 pub enum CallState {
     /// The request is in the server's queue as the message `serial`.
     Queued { serial: u64 },
-    /// A read took the request: the call may be answered. The thread that read it is lent the caller's priority (DC1) until the reply.
-    Read,
+    /// A read took the request: the call may be answered. The thread that read it (`reader`; 0: not known) is lent the caller's priority (DC1) until the reply, and
+    /// again when a parked call is resumed (CALL3).
+    Read { reader: Tid },
     /// The server's reply is staged here (in `CallRec::reply`), **not in any queue**, charged to the caller's end's job as queued data is. A read of it in
     /// progress holds it (`Message::is_held`).
     Replied,
@@ -305,23 +306,44 @@ pub struct CallRec {
     pub(crate) reply: crate::ipc::Message,
     /// The observer record that waits for the reply (`NIL`: none registered now); the reply wakes it in the same hold that stages the reply.
     pub(crate) waiter: u32,
+    /// The handle the call was made through (CALL3: closing it abandons the call while it is parked).
+    pub(crate) via: Via,
+    /// The call is **parked** (CALL3): its caller was interrupted after the server began to read the request, or failed to copy the reply out, and left the call
+    /// to be resumed (`channel_call_resume`). A parked record has no waiter, is on its end's list of parked calls (`pprev`, `pnext`: ids, 0 for none) and is
+    /// abandoned with its thread or its handle.
+    pub(crate) parked: bool,
+    /// Was the call ever parked? Then its request was read (a one-section read that failed put it back, which makes the record `Queued` again), and no later interrupt
+    /// withdraws it: it parks again.
+    pub(crate) claimed: bool,
+    pub(crate) pprev: u64,
+    pub(crate) pnext: u64,
 }
 
 impl CallRec {
     /// A record for a call just sent, its request queued as `serial`.
-    pub fn new(tid: Tid, call_no: u64, serial: u64) -> CallRec {
+    pub fn new(tid: Tid, call_no: u64, serial: u64, via: Via) -> CallRec {
         CallRec {
             tid,
             call_no,
             state: CallState::Queued { serial },
             reply: crate::ipc::Message::empty(),
             waiter: NIL,
+            via,
+            parked: false,
+            claimed: false,
+            pprev: 0,
+            pnext: 0,
         }
     }
 
     /// Did a read of the request mark the call, and is it still unanswered (a reply is accepted)?
     pub fn is_read(&self) -> bool {
-        matches!(self.state, CallState::Read)
+        matches!(self.state, CallState::Read { .. })
+    }
+
+    /// Is the call parked (CALL3)?
+    pub fn is_parked(&self) -> bool {
+        self.parked
     }
 
     /// The reply staged here, if any.
@@ -335,15 +357,179 @@ impl CallRec {
     }
 }
 
-/// What ending a call leaves to give back ([`View::call_remove`]): a staged reply's charge and its handle entries (none when no reply was staged), and the end's job.
+/// What ending a call leaves to give back ([`View::call_remove`]): a staged reply's charge and the reply itself (an empty message when none was staged: its bytes are
+/// freed, and its handle entries given back, **after** the end's lock is let go), and the end's job.
 pub struct CallEnded {
     pub cost: usize,
-    pub handles: alloc::vec::Vec<crate::handle::Entry>,
+    pub reply: crate::ipc::Message,
     pub job: Option<crate::job::JobId>,
 }
 
-/// A channel end's calls, by reply id (OSP4 phase 2: in the end's own body, under its lock, `Object::call_map`; it goes with the end).
-pub type CallMap = FMap<u64, CallRec>;
+impl CallEnded {
+    /// Nothing ended yet: what [`View::call_remove`] fills.
+    pub fn new() -> CallEnded {
+        CallEnded {
+            cost: 0,
+            reply: crate::ipc::Message::empty(),
+            job: None,
+        }
+    }
+}
+
+impl Default for CallEnded {
+    fn default() -> Self {
+        CallEnded::new()
+    }
+}
+
+/// A channel end's calls, by reply id (OSP4 phase 2: in the end's own body, under its lock, `Object::call_map`; it goes with the end). Beside the records it keeps
+/// the **list of the parked calls** (CALL3: an intrusive doubly linked list of ids through the records, so a handle's close and a thread's exit find the parked calls
+/// and no others, and an end with none parked costs a load) and the **count of the records that hold a staged reply** (`replied`, so that a destruction with none
+/// staged walks nothing).
+pub struct CallMap {
+    map: FMap<u64, CallRec>,
+    parked_head: u64,
+    parked_n: u32,
+    replied: u32,
+}
+
+impl CallMap {
+    /// No call, nothing allocated.
+    pub const fn new() -> CallMap {
+        CallMap {
+            map: FMap::new(),
+            parked_head: 0,
+            parked_n: 0,
+            replied: 0,
+        }
+    }
+
+    /// The parked calls of this end.
+    pub fn parked(&self) -> usize {
+        self.parked_n as usize
+    }
+
+    /// The records holding a staged reply (state `Replied`, whether or not a read holds it).
+    pub fn replied_count(&self) -> usize {
+        self.replied as usize
+    }
+
+    /// A reply was staged in a record, or put back into one.
+    pub(crate) fn replied_add(&mut self) {
+        self.replied = self.replied.saturating_add(1);
+    }
+
+    /// A staged reply left its record (taken, or the record ended).
+    pub(crate) fn replied_sub(&mut self) {
+        self.replied = self.replied.saturating_sub(1);
+    }
+
+    /// The first parked call's id (0: none), then each next through [`CallMap::next_parked`].
+    pub fn first_parked(&self) -> u64 {
+        self.parked_head
+    }
+
+    /// The parked call after `id` on the list (0: the end).
+    pub fn next_parked(&self, id: u64) -> u64 {
+        self.map.get(&id).map_or(0, |r| r.pnext)
+    }
+
+    /// Record `id` is parked: at the head of the list. Nothing changes for an id that is not a record or is parked already.
+    pub(crate) fn park_link(&mut self, id: u64) {
+        let head = self.parked_head;
+        match self.map.get_mut(&id) {
+            Some(r) if !r.parked => {
+                r.parked = true;
+                r.claimed = true;
+                r.pprev = 0;
+                r.pnext = head;
+            }
+            _ => return,
+        }
+        if let Some(h) = self.map.get_mut(&head) {
+            h.pprev = id;
+        }
+        self.parked_head = id;
+        self.parked_n = self.parked_n.saturating_add(1);
+    }
+
+    /// Record `id` is parked no more: off the list. Nothing changes for an id that is not a parked record.
+    pub(crate) fn park_unlink(&mut self, id: u64) {
+        let (p, n) = match self.map.get_mut(&id) {
+            Some(r) if r.parked => {
+                r.parked = false;
+                (core::mem::take(&mut r.pprev), core::mem::take(&mut r.pnext))
+            }
+            _ => return,
+        };
+        if p != 0 {
+            if let Some(r) = self.map.get_mut(&p) {
+                r.pnext = n;
+            }
+        } else {
+            self.parked_head = n;
+        }
+        if n != 0 {
+            if let Some(r) = self.map.get_mut(&n) {
+                r.pprev = p;
+            }
+        }
+        self.parked_n = self.parked_n.saturating_sub(1);
+    }
+
+    /// The end's own audit: the list is the records that say they are parked, in a chain with no break, and the count of staged replies is the walk's.
+    pub fn audit(&self) -> Result<(), alloc::string::String> {
+        let walked = self.map.values().filter(|r| r.parked).count();
+        if walked != self.parked_n as usize {
+            return Err("a channel's count of parked calls is not the walk's".into());
+        }
+        let (mut n, mut prev, mut cur) = (0usize, 0u64, self.parked_head);
+        while cur != 0 {
+            let Some(r) = self.map.get(&cur) else {
+                return Err("a channel's list of parked calls names no record".into());
+            };
+            if !r.parked || r.pprev != prev {
+                return Err("a channel's list of parked calls is broken".into());
+            }
+            (prev, cur) = (cur, r.pnext);
+            n = n.saturating_add(1);
+            if n > self.parked_n as usize {
+                return Err("a channel's list of parked calls is longer than its count".into());
+            }
+        }
+        if n != walked {
+            return Err("a channel's list of parked calls does not reach every parked call".into());
+        }
+        let replied = self
+            .map
+            .values()
+            .filter(|r| matches!(r.state, CallState::Replied))
+            .count();
+        if replied != self.replied as usize {
+            return Err("a channel's count of staged replies is not the walk's".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for CallMap {
+    fn default() -> Self {
+        CallMap::new()
+    }
+}
+
+impl core::ops::Deref for CallMap {
+    type Target = FMap<u64, CallRec>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl core::ops::DerefMut for CallMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
 
 /// What a call's request asks of the take that queues it: the caller (a thread and its number for the call), and the observer record that is to wait for the reply
 /// (registered in that same take, on the caller's end, through the handle `via`; `None`: no registration is made, the caller registers when it sleeps).
@@ -523,6 +709,9 @@ pub struct Answer {
     /// AVR1: a read took a message from the user end of a pager's request channel that carried the flush mark: the pager's slot plus one, to flush after the
     /// call's locks (`Answer::take_flush`). Kept by `clear` (a wake's delivery clears the answer before the call ends).
     flush: u32,
+    /// The thread that makes this call's reads (CALL3): a read that takes a `channel_call` request records it in the call's record (`CallState::Read`), so that a
+    /// resumed call lends its priority to it again. Set by the call's entry for a `channel_read`; 0 (the default) means no thread is known.
+    reader: Tid,
 }
 
 impl Default for Answer {
@@ -545,7 +734,18 @@ impl Answer {
             call_id: 0,
             release: ChunkVec::new(),
             flush: 0,
+            reader: 0,
         }
+    }
+
+    /// The thread whose `channel_read` this call is (CALL3): what a call request it takes records as its reader.
+    pub fn set_reader(&mut self, tid: Tid) {
+        self.reader = tid;
+    }
+
+    /// The reader set by [`Answer::set_reader`] (0: none).
+    pub fn reader(&self) -> Tid {
+        self.reader
     }
 
     /// An answer with a fixed room, made once and never fitted again: `threads` wakes, and `ports` ports named (the external-interrupt
@@ -1690,19 +1890,44 @@ impl<'a, T: Object> View<'a, T> {
     }
 
     /// Call `id` on channel end `end` is over: its record is removed in one take of the end's lock, with its waiter's registration if it is still on the end's list
-    /// (a call that ends for any reason but a reply it woke for: a deadline, an interrupt, a kill, the peer going). What a reply staged in it was charged and its
-    /// handles (the caller's to give back and to release), and the end's job; `None` when the call has no record on this end (its end went with it, or
-    /// it ended already: every path that ends a call comes here, so ending twice is harmless).
-    pub fn call_remove(&mut self, end: ObjId, id: u64) -> Option<CallEnded> {
+    /// (a call that ends for any reason but a reply it woke for: a deadline, an interrupt, a kill, the peer going, an abandon), and off the end's list of parked calls.
+    /// What a reply staged in it was charged, the reply itself (**moved out whole**: its bytes are freed and its handles given back by the caller, after the lock,
+    /// not under it) and the end's job; `None` when the call has no record on this end (its end went with it, or it ended already: every path that ends a call
+    /// comes here, so ending twice is harmless).
+    pub fn call_remove(&mut self, end: ObjId, id: u64, out: &mut CallEnded) -> bool {
         let cells = self.cells();
         let observing = self.observing();
         let mut obs = self.obs();
-        let mut out = None;
+        let mut found = false;
         cells.with(end.index(), &mut |s| {
             if s.gen != end.gen() {
                 return;
             }
-            let job = s.job();
+            found = remove_call_in(&mut obs, s, (end, id), observing, out);
+        });
+        found
+    }
+
+    /// Is call `id` of end `end` parked (CALL3)?
+    pub fn call_is_parked(&self, end: ObjId, id: u64) -> bool {
+        self.with_obj(end, |o| {
+            o.call_map_ref()
+                .and_then(|m| m.get(&id))
+                .is_some_and(CallRec::is_parked)
+        })
+        .unwrap_or(false)
+    }
+
+    /// The thread waiting for call `id` of end `end` is not waiting any more (it was woken by an interrupt or a kill, or means to leave the call parked): its
+    /// registration goes, in one take of the end's lock, and the record names no waiter. Nothing to do for a call with none registered.
+    pub fn call_unwait(&mut self, end: ObjId, id: u64) {
+        let cells = self.cells();
+        let observing = self.observing();
+        let mut obs = self.obs();
+        cells.with(end.index(), &mut |s| {
+            if s.gen != end.gen() || !observing {
+                return;
+            }
             let Slot { ol, obj, .. } = s;
             let Some(map) = obj.as_mut().and_then(|o| o.call_map()) else {
                 return;
@@ -1710,28 +1935,20 @@ impl<'a, T: Object> View<'a, T> {
             let Some(rec) = map.get_mut(&id) else {
                 return;
             };
-            let waiter = rec.waiter;
-            let (cost, handles) = if matches!(rec.state, CallState::Replied) {
-                (rec.reply.charged(), core::mem::take(&mut rec.reply.handles))
-            } else {
-                (0, alloc::vec::Vec::new())
-            };
-            map.discard(&id);
-            if observing && waiter != NIL {
-                let of = ListOf {
-                    index: end.index(),
-                    q: false,
-                };
-                // (a record that was woken is not on the list: `unregister_in` leaves one that is on no list of this object alone)
-                if obs.recs.get(waiter).is_some_and(|r| {
-                    r.on.is_some_and(|on| on.obj == end && on.kind == ObsKind::Call(id))
-                }) {
-                    obs.unregister_in(ol, None, waiter, of);
-                }
+            let waiter = core::mem::replace(&mut rec.waiter, NIL);
+            if waiter == NIL {
+                return;
             }
-            out = Some(CallEnded { cost, handles, job });
+            let of = ListOf {
+                index: end.index(),
+                q: false,
+            };
+            if obs.recs.get(waiter).is_some_and(|r| {
+                r.on.is_some_and(|on| on.obj == end && on.kind == ObsKind::Call(id))
+            }) {
+                obs.unregister_in(ol, None, waiter, of);
+            }
         });
-        out
     }
 
     /// A handle to `obj` was removed: the observers registered through it are removed and woken (they return BAD_HANDLE); those registered through
@@ -1758,7 +1975,9 @@ impl<'a, T: Object> View<'a, T> {
                 return;
             };
             let port = o.is_port();
-            found = Some((port, *watchers));
+            // (a channel end with parked calls: the full path abandons those made through the handle, `ipc::end_bindings_made_through`, so the removal is noted)
+            let parked = o.call_map().map_or(0, |m| m.parked());
+            found = Some((port, watchers.saturating_add(parked as u32)));
             if observing && !port {
                 wake_through(
                     &mut obs,
@@ -1930,7 +2149,7 @@ fn settled_in<T: Object>(
     (asserted, arrived, call): (u32, Option<Arrival>, Option<CallStart>),
 ) {
     if let Some(Arrival::Reply(call)) = arrived {
-        obs.call_wake_in(a, call);
+        obs.call_wake_in(a, id, call);
     }
     settle_words_in(cells, obs, (id, peer), a, b.as_deref_mut(), asserted);
     // (a call's wait for the reply, on its own end (the peer of the end its request went to), in the take that queued the request: the reply cannot
@@ -2467,6 +2686,50 @@ struct ListOf {
     q: bool,
 }
 
+/// `View::call_remove`'s work under the end's lock (a frame of its own: KT13): the record out of the end's map, with its waiter's registration, off the list of parked
+/// calls, a staged reply swapped into `out`. Whether there was a record.
+#[inline(never)]
+fn remove_call_in<T: Object>(
+    obs: &mut Obs<'_>,
+    s: &mut Slot<T>,
+    (end, id): (ObjId, u64),
+    observing: bool,
+    out: &mut CallEnded,
+) -> bool {
+    out.job = s.job();
+    let Slot { ol, obj, .. } = s;
+    let Some(map) = obj.as_mut().and_then(|o| o.call_map()) else {
+        return false;
+    };
+    let Some(rec) = map.get_mut(&id) else {
+        return false;
+    };
+    let waiter = rec.waiter;
+    let replied = matches!(rec.state, CallState::Replied);
+    out.cost = 0;
+    if replied {
+        // (swapped, not moved: the record keeps the empty message and is discarded next, with nothing to free under the lock)
+        core::mem::swap(&mut rec.reply, &mut out.reply);
+        out.cost = out.reply.charged();
+        map.replied_sub();
+    }
+    map.park_unlink(id);
+    map.discard(&id);
+    if observing && waiter != NIL {
+        let of = ListOf {
+            index: end.index(),
+            q: false,
+        };
+        // (a record that was woken is not on the list: `unregister_in` leaves one that is on no list of this object alone)
+        if obs.recs.get(waiter).is_some_and(|r| {
+            r.on.is_some_and(|on| on.obj == end && on.kind == ObsKind::Call(id))
+        }) {
+            obs.unregister_in(ol, None, waiter, of);
+        }
+    }
+    true
+}
+
 /// `View::obs_through`'s walk of one list: the records registered on `obj` (`gen`) through handle `handle` of table `table` are removed and woken.
 fn wake_through(
     obs: &mut Obs<'_>,
@@ -2638,7 +2901,7 @@ impl Obs<'_> {
 
     /// The waiter of call `id` on the end in hand woken (its lock held): its registration is taken off the end's list and its thread collected, in the take that
     /// staged the reply. A call with no waiter registered (it is not asleep, or not yet) is left: it finds the reply when it looks.
-    pub(crate) fn call_wake_in<T: Object>(&mut self, slot: &mut Slot<T>, id: u64) {
+    pub(crate) fn call_wake_in<T: Object>(&mut self, slot: &mut Slot<T>, end: ObjId, id: u64) {
         if !self.oc.on() {
             return;
         }
@@ -2658,8 +2921,11 @@ impl Obs<'_> {
         let Some(r) = self.recs.get(rec) else {
             return;
         };
-        // (off the list: the record may have been taken off by a wake of another kind meanwhile, then it is not on it)
-        if r.on.is_some() {
+        // (off the list: the record may have been taken off by a wake of another kind meanwhile, then it is not on it. It is this call's registration on this end,
+        // not another's the thread's single record has moved to since: the record names a waiter, which a registration of the thread's does not make true alone)
+        if r.on
+            .is_some_and(|on| on.obj == end && on.kind == ObsKind::Call(id))
+        {
             unlink(self.recs, ol, rec, r.prev, r.next);
             self.registered_sub();
             self.collect(rec, r.thread);
@@ -2986,6 +3252,7 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
 
     /// `View::call_remove`.
     pub fn obs_call_remove(&mut self, end: ObjId, id: u64) -> Option<CallEnded> {
-        self.view().call_remove(end, id)
+        let mut out = CallEnded::new();
+        self.view().call_remove(end, id, &mut out).then_some(out)
     }
 }

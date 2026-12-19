@@ -97,6 +97,8 @@ impl World {
         let end = self.caller.get(self.a).unwrap().obj;
         let mut c = self.reg.cx();
         call_end(&mut c.view(), end, id, &mut self.jobs);
+        // (the references a staged reply's handles held are left to the full path to release)
+        c.release_noted();
     }
 
     fn caller_queue_is_empty(&mut self) -> bool {
@@ -289,4 +291,756 @@ fn ids_are_unique_on_an_end_across_a_million_calls() {
         Ok(0),
         "a plain write has no id"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// CALL3 (OD421): an interrupted call is withdrawn with its handles when the server has not begun to read its request, and parked (and resumed, abandoned) when it has.
+// Mutations (made by hand, each fails the test named): the withdraw of a message a read holds (`interrupt_take` without the `is_held` test: `an_interrupt_during_a_held_read_parks`);
+// the handles' slots freed at the send (`commit_all` always `finish_all`: `an_unread_request_is_withdrawn_with_its_handles`).
+
+use kcore::object::ObjId;
+use kcore::parkedset::{ParkedRef, ParkedSet, PARKED_MAX};
+
+impl World {
+    /// A call made with `handles`, its wait registered: its reply id.
+    fn call_with(&mut self, n: u64, handles: &[Handle]) -> u64 {
+        let rec = Some(self.reg.cx().obs_rec_of(CALLER).unwrap());
+        let start = CallStart {
+            tid: CALLER,
+            call_no: n,
+            rec,
+            via: Via {
+                table: self.caller.id(),
+                handle: self.a.0,
+            },
+        };
+        channel_write_from(
+            &mut self.reg.cx(),
+            &mut self.caller,
+            self.a,
+            b"ask",
+            handles,
+            &mut self.jobs,
+            Some(start),
+        )
+        .unwrap()
+    }
+
+    fn caller_end(&self) -> ObjId {
+        self.caller.get(self.a).unwrap().obj
+    }
+
+    /// The caller's interrupt of call `id`, whose request carried `held`.
+    fn interrupt(&mut self, id: u64, held: &[Handle]) -> Interrupt {
+        let end = self.caller_end();
+        let mut c = self.reg.cx();
+        let r = call_interrupt(
+            &mut c.view(),
+            &mut self.caller,
+            (end, id),
+            held,
+            &mut self.jobs,
+        );
+        c.release_noted();
+        r
+    }
+
+    fn server_is_empty(&mut self) -> bool {
+        matches!(
+            channel_read_in(
+                &mut self.reg.cx(),
+                &mut self.server,
+                self.b,
+                64,
+                4,
+                &mut self.jobs
+            ),
+            Err(ReadError::Status(Status::ShouldWait))
+        )
+    }
+
+    /// The caller takes call `id`'s reply from its record, if there is one.
+    fn take_reply(&mut self, id: u64) -> Option<Vec<u8>> {
+        let held = channel_take(&mut self.reg.cx(), &self.caller, self.a, Some(id), 64, 4).ok()?;
+        let got = channel_finish_with(
+            &mut self.reg.cx(),
+            &mut self.caller,
+            held,
+            &mut self.jobs,
+            |_, _| Ok(()),
+            |j| j,
+        )
+        .ok()?;
+        Some(got.data)
+    }
+}
+
+/// Interrupt before the server reads: the request leaves its queue, the handle it carried is back **in the slot it left** (the same value), the call's record is gone,
+/// every charge is given back, and nothing changed for the server. The call can be made again.
+#[test]
+fn an_unread_request_is_withdrawn_with_its_handles() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let (live, len) = (w.reg.cx().live(), w.caller.len());
+    let id = w.call_with(1, &[ev]);
+    assert!(w.caller.get(ev).is_err(), "the handle left the table");
+    assert_eq!(
+        w.caller.held_slots(),
+        1,
+        "its slot is held for the withdraw"
+    );
+    assert_eq!(w.caller.len(), len, "and counts against the table");
+    assert_eq!(w.interrupt(id, &[ev]), Interrupt::Withdrawn);
+    assert_eq!(
+        w.caller.held_slots(),
+        0,
+        "no slot is held after the withdraw"
+    );
+    w.audit("withdrawn");
+    assert!(
+        w.caller.get(ev).is_ok(),
+        "the handle is back, the same value in the same slot"
+    );
+    assert_eq!(w.caller.len(), len);
+    assert!(w.server_is_empty(), "the request left the server's queue");
+    assert_eq!(w.reg.cx().meter(), base, "its charge was given back");
+    assert_eq!(w.reg.cx().live(), live, "no object was lost");
+    let end = w.caller_end();
+    assert!(!w.reg.cx().obs_call_waits(end, id), "no wait is left");
+    // (the record is gone: a reply to it would be CALLER_GONE; nothing to read at the server)
+    assert_eq!(w.interrupt(id, &[ev]), Interrupt::Ended, "interrupt twice");
+    // the call is made again, and replied to
+    let id2 = w.call_with(2, &[ev]);
+    assert_ne!(id2, id);
+    assert_eq!(w.serve(), id2);
+    w.reply(id2, &[]).unwrap();
+    assert_eq!(w.take_reply(id2).as_deref(), Some(&b"reply"[..]));
+    w.end(id2);
+    // (the request's handle went to the server with the second call: its slot is freed with the end)
+    assert!(
+        w.caller.release_held(ev),
+        "the slot is held for the second call"
+    );
+    assert_eq!(w.caller.held_slots(), 0);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// A handle in a withdrawn request: the order of several is kept, each in its own slot, and a slot another call freed is not touched.
+#[test]
+fn a_withdraw_puts_each_handle_back_in_its_own_slot() {
+    let mut w = world();
+    let evs: Vec<Handle> = (0..3)
+        .map(|_| event_create(&mut w.reg.cx(), &mut w.caller).unwrap())
+        .collect();
+    let objs: Vec<_> = evs.iter().map(|&h| w.caller.get(h).unwrap().obj).collect();
+    let id = w.call_with(1, &evs);
+    assert_eq!(w.caller.held_slots(), 3);
+    assert_eq!(w.interrupt(id, &evs), Interrupt::Withdrawn);
+    w.audit("withdrawn, three handles");
+    for (h, o) in evs.iter().zip(objs) {
+        assert_eq!(w.caller.get(*h).unwrap().obj, o);
+    }
+    assert_eq!(w.caller.held_slots(), 0);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// Interrupt after the server read the request: the call is parked (its reply is kept), the handle stays gone, and the reply that comes is staged and taken by a
+/// resume. A second interrupt of the same parked call (it is waiting again) parks it again.
+#[test]
+fn an_interrupt_after_the_read_parks_the_call_and_the_reply_is_kept() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    assert_eq!(w.serve(), id);
+    assert_eq!(w.interrupt(id, &[ev]), Interrupt::Parked);
+    let end = w.caller_end();
+    assert!(w.reg.cx().view().call_is_parked(end, id));
+    assert!(
+        !w.reg.cx().obs_call_waits(end, id),
+        "a parked call has no waiter"
+    );
+    assert!(
+        w.caller.get(ev).is_err(),
+        "the request was read: its handle stays gone"
+    );
+    // (the caller frees the held slots once the call can no longer be withdrawn)
+    assert!(w.caller.release_held(ev));
+    assert_eq!(w.caller.held_slots(), 0);
+    // the reply comes while it is parked
+    w.reply(id, &[]).unwrap();
+    assert!(
+        w.reg.cx().obs_call_replied(end, id),
+        "the reply is kept in the record"
+    );
+    w.reg.cx().obs_audit().unwrap();
+    // a resume by its thread; another thread's resume, or an id it does not keep, is BAD_STATE
+    assert_eq!(
+        call_resume(&w.reg.cx().view(), end, id, CALLER + 1),
+        Err(Status::BadState)
+    );
+    assert_eq!(
+        call_resume(&w.reg.cx().view(), end, 999, CALLER),
+        Err(Status::BadState)
+    );
+    let r = call_resume(&w.reg.cx().view(), end, id, CALLER).unwrap();
+    assert_eq!(r.call_no, 1);
+    assert_eq!(
+        call_resume(&w.reg.cx().view(), end, id, CALLER),
+        Err(Status::BadState),
+        "a resumed call is not parked any more"
+    );
+    assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
+    w.end(id);
+    assert_eq!(w.reg.cx().meter(), base);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// A call parked **before** its reply, resumed, waits again and is woken by the reply (the wait is registered again on the record).
+#[test]
+fn a_resumed_call_waits_again_and_the_reply_wakes_it() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    assert_eq!(w.serve(), id);
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+    let end = w.caller_end();
+    let r = call_resume(&w.reg.cx().view(), end, id, CALLER).unwrap();
+    assert_eq!(r.call_no, 1);
+    let v = Via {
+        table: w.caller.id(),
+        handle: w.a.0,
+    };
+    assert!(w
+        .reg
+        .cx()
+        .obs_register(CALLER, end, kcore::observe::ObsKind::Call(id), v)
+        .unwrap());
+    let n = w.reg.cx().take_notify();
+    w.reg.cx().recycle_notify(n);
+    w.reply(id, &[]).unwrap();
+    let n = w.reg.cx().take_notify();
+    assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![CALLER]);
+    w.reg.cx().recycle_notify(n);
+    assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
+    w.end(id);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// The reader recorded in the record by the read is the thread whose read it was (`Answer::set_reader`), and a resume gives it back.
+#[test]
+fn a_resume_names_the_reader_of_the_request() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    w.reg.cx().view().answer().set_reader(42);
+    assert_eq!(w.serve(), id);
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+    let end = w.caller_end();
+    let r = call_resume(&w.reg.cx().view(), end, id, CALLER).unwrap();
+    assert_eq!(r.reader, Some(42));
+    w.end(id);
+}
+
+/// A request a read holds in place (its bytes out, a copy in progress) has been read: the interrupt parks. When that read fails and puts the message back,
+/// the call is still parked and the server reads again and replies to it.
+#[test]
+fn an_interrupt_during_a_held_read_parks() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+    assert_eq!(
+        w.interrupt(id, &[]),
+        Interrupt::Parked,
+        "a held message is not withdrawn"
+    );
+    channel_abort(&mut w.reg.cx(), held);
+    // the request is in the server's queue again, the call is parked: the server reads it and answers
+    assert_eq!(w.serve(), id);
+    w.reply(id, &[]).unwrap();
+    let end = w.caller_end();
+    assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+    assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
+    w.end(id);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// The one-section read that took the request whole and then fails (`OnceRead::restore`): **either** the interrupt came first and withdrew it (the read
+/// then finds nothing), **or** the read came first, the interrupt parked the call, and the restore leaves it parked with the request back in the queue.
+#[test]
+fn a_withdraw_against_a_one_section_read_that_fails_is_exactly_one_outcome() {
+    use kcore::ipc::hot::{once_end, read_once, OnceAsk, OnceRead};
+    // read first
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    let mut c = w.reg.cx();
+    let mut v = c.view();
+    let (me, peer) = once_end(&v, &w.server, w.b).unwrap();
+    let mut once = OnceRead::new();
+    let ask = OnceAsk {
+        reply: None,
+        max: (64, 4),
+        calls_only: true,
+    };
+    read_once(&mut v, None, (me, peer), &ask, &mut w.jobs, &mut once).unwrap();
+    assert_eq!(
+        w.interrupt(id, &[]),
+        Interrupt::Parked,
+        "the read took it whole"
+    );
+    {
+        let mut c = w.reg.cx();
+        once.restore(&mut c.view(), None, &mut w.jobs);
+        c.release_noted();
+    }
+    assert_eq!(
+        w.serve(),
+        id,
+        "the request is back in the queue, and the call is still parked"
+    );
+    w.reply(id, &[]).unwrap();
+    let end = w.caller_end();
+    assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+    assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
+    w.end(id);
+    w.reg.cx().obs_audit().unwrap();
+    // interrupt first
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Withdrawn);
+    let mut c = w.reg.cx();
+    let mut v = c.view();
+    let (me, peer) = once_end(&v, &w.server, w.b).unwrap();
+    let mut once = OnceRead::new();
+    let r = read_once(&mut v, None, (me, peer), &ask, &mut w.jobs, &mut once);
+    assert!(
+        r.is_err() && !once_live(&once),
+        "nothing to read after the withdraw"
+    );
+}
+
+fn once_live(o: &kcore::ipc::hot::OnceRead) -> bool {
+    !o.data().is_empty() || !o.handles().is_empty()
+}
+
+/// A thread keeps four parked calls: a fifth abandons the oldest, whose record is removed, a reply to it is CALLER_GONE, and its charge is given back.
+#[test]
+fn a_fifth_parked_call_abandons_the_oldest() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let end = w.caller_end();
+    let mut set = ParkedSet::new();
+    let mut ids = vec![];
+    for n in 1..=PARKED_MAX as u64 + 1 {
+        let id = w.call_with(n, &[]);
+        assert_eq!(w.serve(), id);
+        assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+        if let Some(old) = set.push(ParkedRef { end, id }) {
+            assert_eq!(n, PARKED_MAX as u64 + 1, "only the fifth evicts");
+            assert_eq!(old.id, ids[0], "the oldest");
+            let mut c = w.reg.cx();
+            call_end(&mut c.view(), old.end, old.id, &mut w.jobs);
+            c.release_noted();
+        }
+        ids.push(id);
+    }
+    assert_eq!(set.len(), PARKED_MAX);
+    assert_eq!(
+        w.reply(ids[0], &[]),
+        Err(Status::CallerGone),
+        "the abandoned call"
+    );
+    for &id in &ids[1..] {
+        w.reply(id, &[]).unwrap();
+    }
+    assert_eq!(
+        call_resume(&w.reg.cx().view(), end, ids[0], CALLER),
+        Err(Status::BadState)
+    );
+    for &id in &ids[1..] {
+        assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+        w.end(id);
+    }
+    assert_eq!(w.reg.cx().meter(), base);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// A thread's exit ends every call it keeps (its set drained): replies staged in them are freed with their handles, late replies are CALLER_GONE.
+#[test]
+fn a_threads_exit_abandons_its_parked_calls() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let live0 = w.reg.cx().live();
+    let end = w.caller_end();
+    let mut set = ParkedSet::new();
+    let mut ids = vec![];
+    for n in 1..=3u64 {
+        let id = w.call_with(n, &[]);
+        assert_eq!(w.serve(), id);
+        assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+        set.push(ParkedRef { end, id });
+        ids.push(id);
+    }
+    // one has its reply, with a handle
+    let ev = event_create(&mut w.reg.cx(), &mut w.server).unwrap();
+    w.reply(ids[0], &[ev]).unwrap();
+    for r in set.drain().collect::<Vec<_>>() {
+        let mut c = w.reg.cx();
+        call_end(&mut c.view(), r.end, r.id, &mut w.jobs);
+        c.release_noted();
+    }
+    assert!(set.is_empty());
+    assert_eq!(w.reply(ids[1], &[]), Err(Status::CallerGone));
+    assert_eq!(w.reply(ids[2], &[]), Err(Status::CallerGone));
+    assert_eq!(w.reg.cx().meter(), base, "the staged reply was given back");
+    assert_eq!(w.reg.cx().live(), live0, "and its handle's object with it");
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// Closing the handle a parked call was made through abandons it (and only the calls made through that handle): the end stays, held by another handle.
+#[test]
+fn closing_the_handle_a_call_was_made_through_abandons_its_parked_calls() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let other = w
+        .caller
+        .duplicate(&mut w.reg.cx(), w.a, abi::rights::Rights::SAME)
+        .unwrap();
+    // two calls through `a` (parked, one with a reply), one through `other` (parked)
+    let mut ids = vec![];
+    for n in 1..=2u64 {
+        let id = w.call_with(n, &[]);
+        assert_eq!(w.serve(), id);
+        assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+        ids.push(id);
+    }
+    w.reply(ids[0], &[]).unwrap();
+    let through_other = {
+        let start = CallStart {
+            tid: CALLER,
+            call_no: 3,
+            rec: None,
+            via: Via {
+                table: w.caller.id(),
+                handle: other.0,
+            },
+        };
+        let id = channel_write_from(
+            &mut w.reg.cx(),
+            &mut w.caller,
+            other,
+            b"ask",
+            &[],
+            &mut w.jobs,
+            Some(start),
+        )
+        .unwrap();
+        assert_eq!(w.serve(), id);
+        assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+        id
+    };
+    let end = w.caller_end();
+    // close `a`: its two parked calls go, the third stays
+    let a = w.a;
+    {
+        let mut c = w.reg.cx();
+        w.caller.close(&mut c, a).unwrap();
+        c.release_noted();
+        let gone = c.take_gone();
+        end_bindings_made_through(&mut c, &mut w.jobs, &gone);
+        c.put_gone(gone);
+        c.release_noted();
+    }
+    assert_eq!(
+        w.reply(ids[1], &[]),
+        Err(Status::CallerGone),
+        "abandoned with its handle"
+    );
+    assert_eq!(
+        call_resume(&w.reg.cx().view(), end, ids[0], CALLER),
+        Err(Status::BadState)
+    );
+    w.reply(through_other, &[]).unwrap();
+    assert!(call_resume(&w.reg.cx().view(), end, through_other, CALLER).is_ok());
+    assert!(channel_take(
+        &mut w.reg.cx(),
+        &w.caller,
+        other,
+        Some(through_other),
+        64,
+        4
+    )
+    .map(|h| channel_abort(&mut w.reg.cx(), h))
+    .is_ok());
+    let mut c = w.reg.cx();
+    call_end(&mut c.view(), end, through_other, &mut w.jobs);
+    c.release_noted();
+    assert_eq!(w.reg.cx().meter(), base);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// A reply staged in a call's record that carries a handle meets the call's end, and then the end's destruction: nothing leaks (the reviewer's attack of CALL2).
+#[test]
+fn a_staged_reply_with_a_handle_meets_call_end_and_the_ends_destruction() {
+    for destroy in [false, true] {
+        let mut w = world();
+        let base = w.reg.cx().meter();
+        let live0 = w.reg.cx().live();
+        let id = w.call_with(1, &[]);
+        assert_eq!(w.serve(), id);
+        let ev = event_create(&mut w.reg.cx(), &mut w.server).unwrap();
+        w.reply(id, &[ev]).unwrap();
+        assert_eq!(w.reg.cx().live(), live0 + 1);
+        if destroy {
+            let a = w.a;
+            w.caller.close(&mut w.reg.cx(), a).unwrap();
+            w.reg.cx().release_noted();
+            assert_eq!(w.reg.cx().live(), 1, "only the server's end is left");
+        } else {
+            w.reg.cx().obs_forget(CALLER);
+            w.end(id);
+            assert_eq!(
+                w.reg.cx().live(),
+                live0,
+                "the event went with the freed reply"
+            );
+        }
+        assert_eq!(
+            w.reg.cx().meter(),
+            base,
+            "everything charged was given back"
+        );
+        w.reg.cx().obs_audit().unwrap();
+    }
+}
+
+/// A reply whose copy failed is kept (a `call_keep`): the call is parked with the reply staged, and a resume takes it.
+#[test]
+fn a_reply_that_failed_to_copy_is_kept_and_resumed() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let id = w.call_with(1, &[]);
+    assert_eq!(w.serve(), id);
+    w.reply(id, &[]).unwrap();
+    let end = w.caller_end();
+    assert!(call_keep(&mut w.reg.cx().view(), end, id));
+    assert!(!call_keep(&mut w.reg.cx().view(), end, 999), "no such call");
+    assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+    assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
+    // (taken: no reply is staged now, so nothing is kept)
+    assert!(!call_keep(&mut w.reg.cx().view(), end, id));
+    w.end(id);
+    assert_eq!(w.reg.cx().meter(), base);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// A slot held for a call's request is a handle that stays behind in a clone (the clone has no such handle and its value is spent there), and a table's drain frees
+/// it (the process is ending: the call can no longer be withdrawn); the table's `len` counts it until then.
+#[test]
+fn a_held_slot_stays_behind_in_a_clone_and_a_drain_frees_it() {
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let _id = w.call_with(1, &[ev]);
+    assert_eq!(w.caller.held_slots(), 1);
+    let mut clone = HandleTable::new(w.caller.handle_limit());
+    clone
+        .clone_begin(w.caller.slot_count(), w.caller.handle_limit())
+        .unwrap();
+    while !clone.clone_reserve(|_| Ok(())).unwrap() {}
+    {
+        let mut c = w.reg.cx();
+        while !clone.clone_slice(&w.caller, &mut c, None).unwrap() {}
+    }
+    assert!(clone.get(ev).is_err(), "the clone has no such handle");
+    assert_eq!(clone.held_slots(), 0, "and no slot held for it");
+    // the source's table drains: the held slot is freed with the rest
+    {
+        let mut c = w.reg.cx();
+        w.caller.drain(&mut c);
+        c.release_noted();
+    }
+    assert_eq!(w.caller.held_slots(), 0);
+    assert_eq!(w.caller.len(), 0);
+}
+
+// ---- the reviewer's attacks on CALL2 (adopted): a staged reply that carries a handle, held reads and the counts of references in flight ----
+
+use std::collections::BTreeMap;
+
+impl World {
+    fn call_w(&mut self, n: u64, wait: bool) -> u64 {
+        let rec = wait.then(|| self.reg.cx().obs_rec_of(CALLER).unwrap());
+        let start = CallStart {
+            tid: CALLER,
+            call_no: n,
+            rec,
+            via: Via {
+                table: self.caller.id(),
+                handle: self.a.0,
+            },
+        };
+        channel_write_from(
+            &mut self.reg.cx(),
+            &mut self.caller,
+            self.a,
+            b"ask",
+            &[],
+            &mut self.jobs,
+            Some(start),
+        )
+        .unwrap()
+    }
+
+    /// Every object's in-flight count is the references the queues and the call records hold, and the objects in flight are those.
+    fn audit(&self, what: &str) {
+        let mut queued: BTreeMap<ObjId, u32> = BTreeMap::new();
+        let live = self.reg.reg.live_ids();
+        for &id in live.iter() {
+            self.reg.reg.with_obj(id, |o| {
+                use kcore::object::Object;
+                o.held(&mut |r| *queued.entry(r).or_default() += 1);
+            });
+        }
+        let shared = self.reg.reg.shared();
+        let mut objs = 0;
+        for &id in live.iter() {
+            let want = queued.get(&id).copied().unwrap_or(0);
+            assert_eq!(shared.infl(id), want, "{what}: in-flight count of {id:?}");
+            if want > 0 {
+                objs += 1;
+            }
+        }
+        assert_eq!(shared.inflight(), objs, "{what}: objects in flight");
+    }
+}
+
+#[test]
+fn a_held_reply_aborted_then_put_back_then_taken_keeps_every_count() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let id = w.call_w(1, false);
+    assert_eq!(w.serve(), id);
+    let ev = event_create(&mut w.reg.cx(), &mut w.server).unwrap();
+    w.reply(id, &[ev]).unwrap();
+    let held = channel_take(&mut w.reg.cx(), &w.caller, w.a, Some(id), 64, 4).unwrap();
+    // a second reply while held
+    assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
+    // a second take while held
+    assert!(channel_take(&mut w.reg.cx(), &w.caller, w.a, Some(id), 64, 4).is_err());
+    channel_abort(&mut w.reg.cx(), held);
+    w.audit("aborted");
+    let held = channel_take(&mut w.reg.cx(), &w.caller, w.a, Some(id), 64, 4).unwrap();
+    // put fails: handles go back
+    let r = channel_finish_with(
+        &mut w.reg.cx(),
+        &mut w.caller,
+        held,
+        &mut w.jobs,
+        |_, _| Err(Status::InvalidArgs),
+        |j| j,
+    );
+    assert!(r.is_err());
+    w.audit("put failed");
+    assert_eq!(w.caller.len(), 1);
+    let held = channel_take(&mut w.reg.cx(), &w.caller, w.a, Some(id), 64, 4).unwrap();
+    let got = channel_finish_with(
+        &mut w.reg.cx(),
+        &mut w.caller,
+        held,
+        &mut w.jobs,
+        |_, _| Ok(()),
+        |j| j,
+    )
+    .unwrap();
+    assert_eq!(got.handles.len(), 1);
+    w.audit("taken");
+    assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
+    w.end(id);
+    assert_eq!(w.reg.cx().meter(), base);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+#[test]
+fn a_call_that_ends_under_a_held_read_of_its_reply_loses_nothing() {
+    // the call ends (another path) while a HeldRead of the reply is out with its handles moved
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let id = w.call_w(1, false);
+    assert_eq!(w.serve(), id);
+    let ev = event_create(&mut w.reg.cx(), &mut w.server).unwrap();
+    w.reply(id, &[ev]).unwrap();
+    let held = channel_take(&mut w.reg.cx(), &w.caller, w.a, Some(id), 64, 4).unwrap();
+    w.end(id);
+    w.audit("ended under a held read");
+    channel_abort(&mut w.reg.cx(), held);
+    w.audit("aborted after");
+    assert_eq!(w.reg.cx().meter(), base, "meter");
+}
+
+#[test]
+fn a_reply_to_an_unread_or_answered_call_is_caller_gone_and_the_peer_closing_keeps_the_reply() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let id = w.call_w(1, true);
+    assert_eq!(w.reply(id, &[]), Err(Status::CallerGone), "unread");
+    assert_eq!(w.reply(999, &[]), Err(Status::CallerGone));
+    assert_eq!(w.reply(0, &[]), Err(Status::CallerGone));
+    assert_eq!(w.serve(), id);
+    w.reply(id, &[]).unwrap();
+    assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
+    let b = w.b;
+    w.server.close(&mut w.reg.cx(), b).unwrap();
+    w.reg.cx().release_noted();
+    let held = channel_take(&mut w.reg.cx(), &w.caller, w.a, Some(id), 64, 4).unwrap();
+    let got = channel_finish_with(
+        &mut w.reg.cx(),
+        &mut w.caller,
+        held,
+        &mut w.jobs,
+        |_, _| Ok(()),
+        |j| j,
+    )
+    .unwrap();
+    assert_eq!(got.data, b"reply");
+    w.end(id);
+    assert_eq!(w.reg.cx().meter(), base);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+#[test]
+fn a_second_call_registers_the_threads_record_after_the_first_ended() {
+    // one thread's record registered for call 1; the call ends WITHOUT forget; then a second call registers the same record
+    let mut w = world();
+    let id1 = w.call_w(1, true);
+    w.end(id1);
+    w.reg.cx().obs_audit().unwrap();
+    let id2 = w.call_w(2, true);
+    assert_ne!(id1, id2);
+    assert_eq!(w.serve(), id1);
+    assert_eq!(w.reply(id1, &[]), Err(Status::CallerGone));
+    assert_eq!(w.serve(), id2);
+    w.reply(id2, &[]).unwrap();
+    let n = w.reg.cx().take_notify();
+    assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![CALLER]);
+    w.reg.cx().recycle_notify(n);
+    w.end(id2);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+#[test]
+fn a_call_registers_over_a_live_registration_of_the_same_record() {
+    // the full path's enqueue does not forget the record first: a record still registered elsewhere (a Mask wait on an event) is registered again as a Call
+    let mut w = world();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let evo = w.caller.get(ev).unwrap().obj;
+    let v = Via {
+        table: w.caller.id(),
+        handle: ev.0,
+    };
+    assert!(w
+        .reg
+        .cx()
+        .obs_register(CALLER, evo, kcore::observe::ObsKind::Mask(1 << 24), v)
+        .unwrap());
+    let _id = w.call_w(1, true);
+    w.reg.cx().obs_audit().unwrap();
 }

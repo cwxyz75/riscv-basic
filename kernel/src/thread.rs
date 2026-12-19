@@ -2714,6 +2714,47 @@ pub fn pi_call_begin(tid: Tid) -> u64 {
     irq::off(|| kcore::donate::call_next(&KGraph::new(), tid))
 }
 
+/// `tid` is in call `call` again (CALL3: `channel_call_resume`): the donation graph knows it as it knew it, and the thread that read the request, if there is one
+/// (`reader`, 0 for none), is lent `tid`'s priority again. A call that was replied to meanwhile lends nothing more: its lend goes with `pi_call_end`.
+pub fn pi_call_resume(tid: Tid, call: u64, reader: u64) {
+    irq::off(|| kcore::donate::call_begin(&KGraph::new(), tid, call));
+    if reader != 0 {
+        pi_donate_for_call(tid, call, reader as Tid);
+    }
+}
+
+/// The calling thread keeps call `r` parked (CALL3): the oldest it keeps goes out of its array when the array is full, and is returned for the caller to end. Under the
+/// thread's own lock, which comes before `OBJ`, and nothing else.
+pub fn park_call(r: kcore::parkedset::ParkedRef) -> Option<kcore::parkedset::ParkedRef> {
+    let p = own_part()?;
+    // (the set is boxed, so a thread's record stays small: made at the thread's first park, outside its lock)
+    let fresh = p
+        .lock()
+        .calls
+        .is_none()
+        .then(|| alloc::boxed::Box::new(kcore::parkedset::ParkedSet::new()));
+    let mut g = p.lock();
+    if g.calls.is_none() {
+        g.calls = fresh;
+    }
+    g.calls.as_mut().and_then(|c| c.push(r))
+}
+
+/// Does the calling thread keep call `id` of end `end` parked (CALL3)?
+pub fn keeps_call(end: kcore::object::ObjId, id: u64) -> bool {
+    own_part().is_some_and(|p| p.lock().calls.as_ref().is_some_and(|c| c.contains(end, id)))
+}
+
+/// The calling thread no longer keeps call `id` of end `end` (resumed): whether it did.
+pub fn unpark_call(end: kcore::object::ObjId, id: u64) -> bool {
+    own_part().is_some_and(|p| p.lock().calls.as_mut().is_some_and(|c| c.take(end, id)))
+}
+
+/// The call the calling thread's last `channel_call` kept, for its reply's `a3` (0: none; CALL3).
+pub fn take_kept() -> u64 {
+    own_part().map_or(0, |p| p.take_kept())
+}
+
 /// The reply to `tid`'s call `call` was staged (CALL2): the priority its reader was lent goes back, if `tid` is still in that call.
 pub fn pi_call_replied(tid: Tid, call: u64) {
     irq::off(|| pi_op(|g, sink| kcore::donate::call_replied(g, (tid, call), sink)));

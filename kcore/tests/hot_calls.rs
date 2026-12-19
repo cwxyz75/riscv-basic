@@ -1102,8 +1102,15 @@ fn a_reply_wait_that_was_met_and_finds_nothing_goes_to_the_full_path() {
             false,
             false
         ),
-        ReplyStep::Report
+        ReplyStep::Cold,
+        "a copy the caller can mend: the full path keeps the call parked with the reply (CALL3)"
     );
+    for s in [Status::InvalidArgs, Status::Quota, Status::NoMemory] {
+        assert_eq!(
+            reply_step(&HotError::Status(s), false, true),
+            ReplyStep::Cold
+        );
+    }
 }
 
 /// A port destroyed (on the hot path, in the kernel) between `port_bind`'s take of the port and the take that joins the bound object's list: the join

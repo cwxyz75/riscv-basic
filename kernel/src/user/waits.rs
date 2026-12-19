@@ -1165,12 +1165,76 @@ pub(super) fn channel_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // the call is over, whichever way: its record is removed from the caller's end (with the wait's registration, and a reply no read took freed: CALL2), and the
     // priority it lent to the server that read its request goes back (L22; DC1: one take of the donation graph, so after it no donation for this call can be made)
     if let Some(call) = call {
-        call_end_free(cx, &call);
+        call_finish(cx, &call);
     }
     let me = thread::current();
     thread::push_owed(); // (the server the request woke for a hand-off is on this hart: if the caller did not block, other harts are offered it, L24)
     thread::pi_call_end(me);
     r
+}
+
+/// `channel_call_resume(channel, id, record)` (CALL3): wait again for the reply of a call this thread kept (INTERRUPTED after its server read the request, or a
+/// reply that could not be copied out), and take it into the record's reply buffers. Nothing is sent. BAD_STATE for an id the thread does not keep on that channel.
+/// The call is the thread's in the donation graph again (at the number it had), and lends to the thread that read its request again; the end is `channel_call`'s.
+pub(super) fn channel_call_resume(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let mut call = None;
+    let r = resume_inner(cx, a, &mut call);
+    // (a resumed call ends, or is kept again, as `channel_call`'s: only a call that was registered again is in `call`)
+    if let Some(call) = call {
+        call_finish(cx, &call);
+    }
+    let me = thread::current();
+    thread::push_owed();
+    thread::pi_call_end(me);
+    r
+}
+
+/// The resume's work up to the reply (a frame of its own: KT13): admitted, the call found and registered again, the donation graph told, the reply waited for. The
+/// wait registers on the record again, in the sleep, which also looks first: a reply that came while the call was parked is taken at once.
+#[inline(never)]
+fn resume_inner(cx: &mut super::call::CallCx, a: [u64; 6], call: &mut Option<ksys::Call>) -> Reply {
+    admit_caller(cx)?;
+    let me = thread::current();
+    let resumed = resume_begin(cx, me, a, call).map_err(|e| (e, None, None))?;
+    thread::pi_call_resume(me, resumed.call_no, resumed.reader.unwrap_or(0));
+    match call.as_ref() {
+        Some(c) => call_reply(cx, c),
+        None => Err((Status::BadState, None, None)),
+    }
+}
+
+/// The first half of a resume: the record's reply buffers, the end the channel names, the thread's array and the end's list of parked calls (the call off both).
+/// A frame of its own (KT13).
+#[inline(never)]
+fn resume_begin(
+    cx: &mut super::call::CallCx,
+    me: Tid,
+    a: [u64; 6],
+    call: &mut Option<ksys::Call>,
+) -> Result<kcore::ipc::Resumed, Status> {
+    let (mut objs, caller) = cx.split();
+    let _ht = super::htlocks::TableLocks::of_cell(caller.handles);
+    let mut handles = ksys::Handles::new(caller.handles);
+    let mut space = ksys::Spaces::of_cell(caller.aspace);
+    let mut mem = crate::vmofam::Session::call();
+    let id = a[1];
+    let mut ended = None;
+    let resumed = ksys::channel_call_resume(
+        (&mut objs, &mut handles),
+        &mut space,
+        &mut mem,
+        (me, Handle(a[0]), id, a[2]),
+        |end| {
+            ended = Some(end);
+            thread::keeps_call(end, id)
+        },
+        call,
+    )?;
+    // (the thread's array and the end's list agree: the end's said yes, so this call is no longer parked anywhere)
+    if let Some(end) = ended {
+        thread::unpark_call(end, id);
+    }
+    Ok(resumed)
 }
 
 fn channel_call_inner(
@@ -1189,12 +1253,55 @@ fn channel_call_inner(
     call_reply(cx, call)
 }
 
-/// The call's end on the full path: its record out of the caller's end (`ksys::channel_call_end`). A frame of its own (KT13).
+/// The call is over on the full path, whichever way (a frame of its own: KT13): a call that was **kept** (parked: INTERRUPTED after its server read the request, or
+/// a reply that could not be copied out) stays in its end's map and in the thread's array of four, and its request's slots are freed (it can no longer be
+/// withdrawn); the fifth the thread keeps ends the oldest. Any other call's record is removed.
+#[inline(never)]
+pub(super) fn call_finish(cx: &mut super::call::CallCx, call: &ksys::Call) {
+    if !call.kept.get() {
+        call_end_free(cx, call);
+        return;
+    }
+    release_held(cx, call.held());
+    if let Some(old) = thread::park_call(kcore::parkedset::ParkedRef {
+        end: call.end,
+        id: call.id,
+    }) {
+        // (the call a fifth park pushed out: its record goes, its reply is freed with its handles closed, and a later reply to it is CALLER_GONE)
+        let mut objs = cx.objs();
+        let mut mem = crate::vmofam::Session::call();
+        ipc::call_end(&mut objs.view(), old.end, old.id, mem.ledger());
+        objs.release_noted();
+    }
+    if let Some(p) = thread::own_part() {
+        p.set_kept(call.id);
+    }
+}
+
+/// The call's end on the full path: its record out of the caller's end (`ksys::channel_call_end`), and its request's slots freed. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn call_end_free(cx: &mut super::call::CallCx, call: &ksys::Call) {
-    let mut objs = cx.objs();
-    let mut mem = crate::vmofam::Session::call();
-    ksys::channel_call_end(&mut objs, &mut mem, call);
+    {
+        let mut objs = cx.objs();
+        let mut mem = crate::vmofam::Session::call();
+        ksys::channel_call_end(&mut objs, &mut mem, call);
+    }
+    release_held(cx, call.held());
+}
+
+/// The slots a call's request held for its handles, freed (the call can no longer be withdrawn: it ended or was parked). Under the caller's `HT` alone; a slot that was
+/// restored (a withdraw) or is already free is left as it is. Nothing for a call with no handles.
+#[inline(never)]
+pub(super) fn release_held(cx: &mut super::call::CallCx, held: &[Handle]) {
+    if held.is_empty() {
+        return;
+    }
+    let (_, caller) = cx.split();
+    caller.handles.with_table_mut(|t| {
+        for &h in held {
+            t.release_held(h);
+        }
+    });
 }
 
 /// The request half of `channel_call`: the call is this thread's in the donation graph **before** its request is queued (a hot read takes no `OBJ0`, so it could
@@ -1238,6 +1345,19 @@ fn call_send_held(
     .map_err(|e| (e, None, None))
 }
 
+/// The reply held for the caller, copied out and committed (OD161), a copy that failed after the claim kept for a resume (CALL3): the reply is back in the record
+/// and the call parked. A frame of its own (KT13).
+#[inline(never)]
+fn call_copied(cx: &mut super::call::CallCx, call: &ksys::Call, d: ksys::Deferred) -> Reply {
+    crate::chaos::point(crate::chaos::Point::CopyOut);
+    let r = super::trap::finish_read_free(cx, d, &mut None).unwrap_or(Err((
+        Status::BadState,
+        None,
+        None,
+    )));
+    ksys::channel_call_keep_failed(&mut cx.objs(), call, r)
+}
+
 /// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
 /// stays queued.
 #[inline(never)]
@@ -1256,12 +1376,7 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         if let Some(d) = deferred {
             // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
             // read, so the commit always answers)
-            crate::chaos::point(crate::chaos::Point::CopyOut);
-            r = super::trap::finish_read_free(cx, d, &mut None).unwrap_or(Err((
-                Status::BadState,
-                None,
-                None,
-            )));
+            r = call_copied(cx, call, d);
         } else if again {
             wait = true;
             continue;
@@ -1326,7 +1441,7 @@ fn call_take(
         call,
         deferred,
         true,
-        take_interrupt,
+        (interrupted_now, take_interrupt),
     );
     let again = ksys::channel_call_waits_again(
         caller.aspace.killed().is_some(),

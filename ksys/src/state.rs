@@ -633,6 +633,7 @@ impl ProcCx<'_> {
                 had_initial_regs: initial_regs.is_some(),
                 had_pending_regs: pending.is_some(),
                 had_suspend,
+                parked: g.calls.take(),
                 obj: g.obj,
                 alive: 0,
             });
@@ -692,6 +693,8 @@ pub struct Left {
     pub had_initial_regs: bool,
     pub had_pending_regs: bool,
     pub had_suspend: bool,
+    /// The calls the thread kept parked: ended by its exit (CALL3).
+    pub parked: Option<alloc::boxed::Box<kcore::parkedset::ParkedSet>>,
     /// The threads of the process left after this one (set by [`ProcCx::finish_leave`]).
     pub alive: usize,
 }
