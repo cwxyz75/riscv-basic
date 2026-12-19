@@ -2419,8 +2419,9 @@ fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
         !r.contains(Rights::WRITE) && !r.contains(VmoRights::COMMIT.rights()),
         "{r:?}"
     );
+    // (DL3: EXECUTE only if the source handle had it: this one did not)
     assert!(
-        r.contains(narrow) && r.contains(VmoRights::EXECUTE.rights()),
+        r.contains(narrow) && !r.contains(VmoRights::EXECUTE.rights()),
         "{r:?}"
     );
     // nothing writes it, commits it, takes its pages away, resizes it or maps it writable
@@ -4733,10 +4734,10 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         before + 4,
         "the whole size, charged at the call (OD192)"
     );
-    // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326)
+    // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326; and no EXECUTE, so none for the child, DL3)
     assert_eq!(
         rights_of(&w, c),
-        Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())
+        Rights(Rights::VMO.0 & !(VmoRights::RESIZE.bits() | VmoRights::EXECUTE.bits()))
     );
     w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, W | R]);
     assert_eq!(byte(&mut w, 2, VA), 7, "it sees its source's pages");
@@ -6484,4 +6485,473 @@ fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_a
     w.vmos.read(&mut w.mm, id2, 0, &mut b).unwrap();
     assert_eq!(b[0], 7, "the page the source held at the snapshot");
     rw(&mut w, true, walk.0, 4096).expect("so does the write");
+}
+
+// ---- DL3 (OD423): the code-creation policy at the calls over a process table, the child's EXECUTE, and vmo_seal ----
+
+/// The rights of handle `h` of process 1.
+fn rights_of(w: &W, h: u64) -> Rights {
+    w.procs[&1]
+        .handles
+        .held_ref()
+        .get(abi::Handle(h))
+        .unwrap()
+        .rights
+}
+
+/// The region of process `pid` at or after `va`.
+fn region(w: &W, pid: u64, va: u64) -> kcore::aspace::RegionInfo {
+    w.procs[&pid]
+        .aspace
+        .held_ref()
+        .region_at_or_after(va)
+        .expect("a region")
+}
+
+/// A job that may not make executable memory (`abi::deny::MAKE_EXEC`), under the root.
+fn policed(w: &mut W) -> JobId {
+    w.jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                deny: abi::deny::MAKE_EXEC,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap()
+}
+
+fn has_exec(w: &W, h: u64) -> bool {
+    rights_of(w, h).has(VmoRights::EXECUTE)
+}
+
+#[test]
+fn a_child_has_execute_only_if_the_handle_it_was_made_from_had_it() {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let base = Rights::VMO.0 & !VmoRights::EXECUTE.bits();
+    // a handle that can read, write and duplicate but not execute: the gap this closes (a child always had EXECUTE, whatever its source handle had)
+    let plain = narrow(&mut w, v, Rights(base)).0;
+    // a handle that executes but cannot write
+    let exec_ro = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    assert!(has_exec(&w, v) && !has_exec(&w, plain) && has_exec(&w, exec_ro));
+    const PW: u64 = abi::child_flags::PRIVATE | abi::child_flags::WRITABLE;
+    for (what, flags) in [
+        ("PRIVATE", abi::child_flags::PRIVATE),
+        ("SNAPSHOT", abi::child_flags::SNAPSHOT),
+        ("PRIVATE | WRITABLE", PW),
+    ] {
+        let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [plain, 0, 4 * 4096, 0, flags, 0]);
+        assert!(
+            !has_exec(&w, c.unwrap()),
+            "{what}: a child of a handle without EXECUTE has none"
+        );
+        let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [v, 0, 4 * 4096, 0, flags, 0]);
+        assert!(
+            has_exec(&w, c.unwrap()),
+            "{what}: the policy is on, a child of a handle with EXECUTE has it"
+        );
+    }
+    // a read-only child of an executable handle holds only its bytes: it keeps EXECUTE; one the source handle could not write is writable only by PRIVATE | WRITABLE
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [exec_ro, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert!(has_exec(&w, c) && !rights_of(&w, c).contains(Rights::WRITE));
+    let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [exec_ro, 0, 4 * 4096, 0, PW, 0]);
+    assert!(has_exec(&w, c.unwrap()));
+}
+
+#[test]
+fn under_the_policy_a_writable_child_has_no_execute_and_a_read_only_child_of_an_executable_vmo_keeps_it(
+) {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let sub = policed(&mut w);
+    let jh = job_handle(&mut w, sub);
+    const PW: u64 = abi::child_flags::PRIVATE | abi::child_flags::WRITABLE;
+    // the child is charged to the policed job: that is the job whose policy counts
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, jh, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(
+        !has_exec(&w, c.unwrap()),
+        "a writable PRIVATE child can hold new code"
+    );
+    let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [v, 0, 4 * 4096, jh, PW, 0]);
+    assert!(!has_exec(&w, c.unwrap()));
+    let exec_ro = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [exec_ro, 0, 4 * 4096, jh, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(
+        has_exec(&w, c.unwrap()),
+        "a read-only child holds only the source's bytes: receiving is not making"
+    );
+    // charged to a job the policy does not cover: as before
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(has_exec(&w, c.unwrap()));
+}
+
+#[test]
+fn under_the_policy_one_vmo_is_writable_or_executable_never_both() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (len, va2) = (4 * 4096, VA + 0x10_0000);
+    // the control: a target the policy does not cover maps one VMO writable here and executable there
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, len, W | R]);
+    w.ok(nr::PROCESS_MAP, [ph1, v, va2, 0, len, X | R]);
+    assert!(region(&w, 1, VA).max_perms.exec && region(&w, 1, va2).max_perms.write);
+    w.ok(nr::PROCESS_UNMAP, [ph1, VA, len, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph1, va2, len, 0, 0, 0]);
+    // under the bit: executable first, and the ceiling has no write; writable at another address is refused
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, X | R]);
+    let r = region(&w, 2, VA);
+    assert!(r.perms.exec && !r.perms.write && r.max_perms.exec && !r.max_perms.write);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, W | R]),
+        Status::AccessDenied,
+        "writable where it is executable"
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]),
+        Status::AccessDenied,
+        "a protect cannot switch the ceiling"
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // writable first: the ceiling has no execute, and executable elsewhere is refused
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, W | R]);
+    let r = region(&w, 2, VA);
+    assert!(r.perms.write && r.max_perms.write && !r.max_perms.exec);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, X | R]),
+        Status::AccessDenied,
+        "executable where it is writable"
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied,
+        "a writable mapping is never raised to execute"
+    );
+    // read-only: the ceiling keeps write (and loses execute), so it can become writable but never executable
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied
+    );
+    // and a read-only mapping that could become writable is not made writable while the VMO is executable somewhere
+    w.ok(nr::PROCESS_MAP, [ph, v, va2, 0, len, R]);
+    w.ok(nr::PROCESS_UNMAP, [ph, va2, len, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+}
+
+#[test]
+fn under_the_policy_a_received_executable_handle_maps_and_protects_as_it_always_did() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    // a handle with EXECUTE and no WRITE, as a file server's exec form will give
+    let exec = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, exec, VA, 0, len, X | R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]);
+    // the handle that can write (the creator's, with EXECUTE too) is another matter: a writable mapping of it elsewhere is refused while the received one executes
+    let va2 = VA + 0x10_0000;
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, W | R]),
+        Status::AccessDenied
+    );
+}
+
+#[test]
+fn a_mapping_made_before_the_policy_and_able_to_write_is_not_raised_to_execute_after_it() {
+    let (mut w, ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    // before the bit: a mapping of a W+X handle, read-only now, ceiling write and execute
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, R]);
+    let before = region(&w, 2, VA);
+    assert!(before.max_perms.write && before.max_perms.exec && !before.written);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied,
+        "it could have been written: raising it to execute would make code"
+    );
+    // it stays what it is: read-only, and can still become writable (which is not making code while the VMO is not executable)
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]);
+    assert!(region(&w, 2, VA).written, "written is remembered");
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied
+    );
+    // a mapping that is executable already stays executable
+    let va2 = VA + 0x10_0000;
+    let exec = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, exec, va2, 0, len, X | R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, va2, len, X | R, 0, 0]);
+}
+
+#[test]
+fn a_clone_into_a_job_under_the_policy_keeps_one_of_write_and_execute() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, len, X | R]);
+    assert!(region(&w, 1, VA).max_perms.write && region(&w, 1, VA).max_perms.exec);
+    // into a target the policy does not cover: as the source has it
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert!(region(&w, 2, VA).max_perms.write && region(&w, 2, VA).max_perms.exec);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // into one it covers: the ceiling keeps the execute the region has now
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    let r = region(&w, 2, VA);
+    assert!(r.perms.exec && r.max_perms.exec && !r.max_perms.write);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // a writable region of a VMO that is executable in the source is not shared into it
+    let va2 = VA + 0x10_0000;
+    w.ok(nr::PROCESS_MAP, [ph1, v, va2, 0, len, W | R]);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_CLONE_REGION,
+            [ph1, ph, va2, abi::clone_mode::SHARE, 0, 0]
+        ),
+        Status::AccessDenied
+    );
+    assert!(w.procs[&2]
+        .aspace
+        .held_ref()
+        .region_at_or_after(va2)
+        .is_none());
+}
+
+#[test]
+fn vmo_seal_makes_a_private_child_read_only_and_charges_it_what_it_owns() {
+    let (mut w, ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
+        .unwrap();
+    let len = 4 * 4096;
+    let usage = |w: &W| {
+        let u = w.jobs.usage(JobId::ROOT).unwrap();
+        (u.get(Resource::Pages), u.get(Resource::KernelBytes))
+    };
+    let leaf = kcore::pagemap::LEAF_BYTES;
+    let base = usage(&w);
+    // an empty child is charged its whole size, and its leaf, at the call (OD192); sealed, it is charged nothing but its object
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    let made = usage(&w);
+    assert_eq!(made.0, base.0 + 4, "the whole size");
+    assert!(made.1 >= base.1 + leaf, "and the index leaf of the floor");
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    let sealed = usage(&w);
+    assert_eq!(
+        sealed.0, base.0,
+        "no frame of its own: no page is charged (the credit is the whole of what it was charged)"
+    );
+    assert_eq!(
+        sealed.1,
+        made.1 - leaf,
+        "and the leaf of the floor that no frame built goes back too"
+    );
+    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), Status::BadState);
+
+    // a child that wrote two pages keeps the two (and the leaf they are in), and gets back the other two
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, W | R]);
+    put(&mut w, 2, VA, 9);
+    put(&mut w, 2, VA + 4096, 8);
+    let written = usage(&w);
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    let sealed = usage(&w);
+    assert_eq!(
+        (written.0 - sealed.0, written.1 - sealed.1),
+        (2, 0),
+        "the two pages nothing holds go back; the leaf the two frames are in is built, so it stays"
+    );
+    // the mapping that was writable is read-only, with a ceiling that cannot be raised, and a store through it is refused
+    let r = region(&w, 2, VA);
+    assert!(r.perms.read && !r.perms.write && !r.max_perms.write);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]),
+        Status::AccessDenied
+    );
+    let t = w.procs.get(&2).unwrap();
+    assert!(kcore::usercopy::copy_to_user_in(
+        t.aspace.held_mut(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA,
+        &[1],
+    )
+    .is_err());
+    assert_eq!(byte(&mut w, 2, VA), 9, "it still reads what it wrote");
+    assert_eq!(byte(&mut w, 2, VA + 4096), 8);
+    assert_eq!(byte(&mut w, 2, VA + 2 * 4096), 0);
+    // no handle of it can map it writable, though its rights still say WRITE
+    assert!(rights_of(&w, c).contains(Rights::WRITE));
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, W | R]),
+        Status::AccessDenied
+    );
+    w.ok(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, R]);
+    // and every other write path is refused
+    assert!(w.err(nr::VMO_SET_SIZE, [c, 2 * 4096, 0, 0, 0, 0]) != Status::Ok);
+    assert!(w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]) != Status::Ok);
+    let cid = ipc::vmo_of(
+        &w.objs.cx(),
+        w.procs[&1].handles.held_ref(),
+        abi::Handle(c),
+        Rights::NONE,
+    )
+    .unwrap()
+    .id;
+    assert!(w.vmos.write(&mut w.mm, &mut w.jobs, cid, 0, &[1]).is_err());
+}
+
+#[test]
+fn vmo_seal_refuses_what_is_not_a_private_child_with_write() {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [v, 0, 0, 0, 0, 0]),
+        Status::NotSupported,
+        "a root VMO is no child"
+    );
+    let (snap, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [snap.unwrap(), 0, 0, 0, 0, 0]),
+        Status::NotSupported,
+        "a SNAPSHOT child is not PRIVATE"
+    );
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    let read = narrow(
+        &mut w,
+        c,
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
+    )
+    .0;
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [read, 0, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "it needs WRITE"
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [0x7777, 0, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [1, 0, 0, 0, 0, 0]),
+        Status::WrongType,
+        "a handle of another kind"
+    );
+    // a child with no WRITE handle is read-only already
+    let ro = narrow(
+        &mut w,
+        v,
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
+    )
+    .0;
+    let (rc, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [rc.unwrap(), 0, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    // a PRIVATE child that was made the source of a SNAPSHOT is not sealed (its pages are the hidden node's)
+    let (c2, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c2 = c2.unwrap();
+    w.ok(
+        nr::VMO_CREATE_CHILD,
+        [c2, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [c2, 0, 0, 0, 0, 0]),
+        Status::NotSupported
+    );
+    // the good one seals once
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
 }

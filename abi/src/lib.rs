@@ -1185,6 +1185,11 @@ pub mod deny {
     pub const TIMER: u64 = 1 << 12;
     /// `vmo_read_async` (AVR2, ABI 25.7).
     pub const READ_REQUEST: u64 = 1 << 13;
+    /// The code-creation policy (DL3, OD423; ABI 26.0): this job and every job below it **may not make executable memory**. Unlike the bits above it names no creating
+    /// call and is no argument of `Jobs::admit`: it is read by `Jobs::may_make_exec` where a new VMO's handle gets its rights, where a writable copy-on-write child
+    /// gets its rights, and by `process_map` and `process_protect`. Refusing to make is not an error at creation: the VMO is made, and its handle lacks EXECUTE.
+    /// Off by default (a clear bit is "the policy lets the job make code"); once set it is never cleared, and every job below inherits it, as for the other bits.
+    pub const MAKE_EXEC: u64 = 1 << 14;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -1199,7 +1204,8 @@ pub mod deny {
         | DEVICE_DOMAIN
         | PRESSURE
         | TIMER
-        | READ_REQUEST;
+        | READ_REQUEST
+        | MAKE_EXEC;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -1437,6 +1443,8 @@ pub mod syscall {
         /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2, OD416, ABI 25.7): copy a complete read request's bytes to the caller's buffer; SHOULD_WAIT before it is complete.
         VMO_READ_RESULT = 45,
         VMO_CREATE_PHYSICAL = 44,
+        /// `vmo_seal(vmo)` (DL3, OD423, ABI 26.0): make a PRIVATE child read-only for the rest of its life; its writable mappings become read-only, and it is charged only the frames it owns. Needs WRITE.
+        VMO_SEAL = 46,
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.
         VMO_DECOMMIT = 48,

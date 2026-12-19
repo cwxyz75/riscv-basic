@@ -35,6 +35,7 @@ fn mem_process_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
         nr::PROCESS_UNMAP => process_unmap_call(cx, a),
         nr::PROCESS_PROTECT => process_protect_call(cx, n, a),
         nr::VMO_DECOMMIT | nr::VMO_SET_SIZE => vmo_range_call(cx, n, a),
+        nr::VMO_SEAL => vmo_seal_call(cx, a),
         _ => mem_pager_call(cx, n, a),
     }
 }
@@ -663,7 +664,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     }
     if matches!(
         w.end,
-        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback
+        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback | ksys::WalkEnd::Seal
     ) {
         mem_section(false, |m| ksys::walks::walk_end_in(m, &w));
         // (the threads the walk held off are woken, and their lends to this thread go)
@@ -1763,6 +1764,25 @@ pub(super) fn pager_writeback_begin_call(cx: &mut super::call::CallCx, a: [u64; 
                 walk_run(w);
             }
             Ok((Some(n), None))
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// `vmo_seal(vmo)` (DL3, OD423): the first section makes the PRIVATE child read-only for good, credits what it was charged beyond the frames it owns and marks the VMO
+/// (`ksys::vmo_seal_start`, under the VMO's family's lock and the caller's handle table, no other lock class); the walk then takes the write permission off the regions and
+/// the translations of every space that maps it, a space at a time with a switch point between (T335 C, `ksys::walks`, `WalkEnd::Seal`), and its end takes the mark
+/// down. The call answers when the walk has ended: no hart can store to the VMO after that, and no mapping of it is writable. A frame of its own (KT13).
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let mut w = ksys::VmoWalk::EMPTY;
+    let started = call_section(cx, (false, Sp::None), |c| {
+        ksys::vmo_seal_start(c, a, &mut w)
+    });
+    match started {
+        Ok(()) => {
+            walk_run(w);
+            Ok((None, None))
         }
         Err(e) => bad(e),
     }

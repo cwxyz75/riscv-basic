@@ -9537,6 +9537,234 @@ fn every_creating_call_names_its_payer() -> Outcome {
     r
 }
 
+/// DL3 (OD423): the rights of a VMO handle.
+fn vmo_rights(h: u64) -> Result<u32, Detail> {
+    Ok(rt::sys::handle_basic(h)
+        .map_err(|x| detail_of("HANDLE_BASIC", x))?
+        .rights as u32)
+}
+
+/// DL3: a job under `MAKE_EXEC` makes no executable memory: its `vmo_create` gives a handle without EXECUTE, a writable child of its charge likewise, a read-only child of an
+/// executable VMO keeps it; one VMO is never writable here and executable there; a mapping that could be written is never raised to execute; a job beside it, or the root, is as before.
+fn a_job_that_may_not_make_code_cannot_make_code() -> Outcome {
+    use rt::abi::deny as d;
+    use rt::abi::rights::VmoRights as VR;
+    let root = root_job()?;
+    let jail = job_denying(root, d::MAKE_EXEC)?;
+    let below = job(jail, u64::MAX, u64::MAX, u64::MAX)?;
+    let beside = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let exec = VR::EXECUTE.bits();
+    let me = me()?;
+    // the VMOs the policy covers have no EXECUTE, whoever the caller is; the others have it
+    for (j, want, what) in [
+        (jail, false, "the jailed job"),
+        (below, false, "a job below it"),
+        (beside, true, "a job beside it"),
+    ] {
+        let v = ok(sys::vmo_create_in(4, j), "vmo_create_in")?.a1 as u64;
+        ensure_eq!(vmo_rights(v)? & exec != 0, want, "EXECUTE of {what}'s VMO");
+        // (making is refused, not the VMO: it maps, reads and writes)
+        let at = next_fixed(0x4000)?;
+        ok(sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_W), "map W")?;
+        ok(sys::process_unmap(me, at), "unmap")?;
+        let r = st(sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_X));
+        ensure_eq!(
+            r,
+            if want {
+                Some(S::Ok)
+            } else {
+                Some(S::AccessDenied)
+            },
+            "map X of {what}'s VMO"
+        );
+        if want {
+            ok(sys::process_unmap(me, at), "unmap")?;
+        }
+    }
+    // a child: the source handle's EXECUTE is the child's only if the child cannot be written, or the job it is charged to may make code
+    let src = vmo(4)?; // the root job's: has EXECUTE
+    let writable = ok(
+        sys::vmo_create_child(src, 0, 0x4000, jail, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child charged to the jailed job",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_rights(writable)? & exec,
+        0,
+        "a writable child under the policy"
+    );
+    let free = ok(
+        sys::vmo_create_child(src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child charged to the caller's job",
+    )?
+    .a1 as u64;
+    ensure!(
+        vmo_rights(free)? & exec != 0,
+        "the caller's job may make code"
+    );
+    let ro = weaker(
+        src,
+        VR::EXECUTE.rights().0 | Rights::READ.0 | VR::MAP.rights().0 | Rights::DUPLICATE.0,
+    )?;
+    let kept = ok(
+        sys::vmo_create_child(ro, 0, 0x4000, jail, rt::abi::child_flags::PRIVATE),
+        "a read-only child of an executable handle",
+    )?
+    .a1 as u64;
+    ensure!(
+        vmo_rights(kept)? & exec != 0,
+        "a read-only child of an executable VMO keeps EXECUTE (receiving is not making)"
+    );
+    let plain = weaker(src, Rights::VMO.0 & !exec)?;
+    let none = ok(
+        sys::vmo_create_child(plain, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a child of a handle without EXECUTE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_rights(none)? & exec,
+        0,
+        "a child never has what its source handle lacked"
+    );
+    // the policy of a job that was made without it can be added to, never taken away
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(beside, &l)),
+        Some(S::Ok),
+        "the bit is added"
+    );
+    let v = ok(sys::vmo_create_in(1, beside), "vmo_create_in")?.a1 as u64;
+    ensure_eq!(vmo_rights(v)? & exec, 0, "the added bit binds at once");
+    let clear = rt::sys::JobLimits::new(rt::sys::NO_LIMITS);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(beside, &clear)),
+        Some(S::AccessDenied),
+        "the bit cannot be cleared"
+    );
+    // one VMO is writable or executable in a process, never both; a mapping that could be written is never made executable
+    let both = vmo(4)?; // W+X handle
+    let a = next_fixed(0x4000)?;
+    let b = next_fixed(0x4000)?;
+    ok(
+        sys::process_map(me, both, a, 0, 0x4000, PF_R | PF_W),
+        "map W",
+    )?;
+    ok(
+        sys::process_map(me, both, b, 0, 0x4000, PF_R | PF_X),
+        "map X of a VMO mapped W (the policy does not cover this job)",
+    )?;
+    ok(sys::process_unmap(me, a), "unmap")?;
+    ok(sys::process_unmap(me, b), "unmap")?;
+    for h in [writable, free, kept, none, src, ro, plain, both, v] {
+        sys::handle_close(h);
+    }
+    for j in [jail, below, beside] {
+        sys::handle_close(j);
+    }
+    Ok(())
+}
+
+/// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
+fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let src = ok(sys::vmo_create_in(4, j), "the source, in its own job")?.a1 as u64;
+    let me = me()?;
+    let before = job_use(j, R::Pages)?.0;
+    let child = ok(
+        sys::vmo_create_child(src, 0, 0x4000, j, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 4,
+        "charged its whole size (OD192)"
+    );
+    let at = next_fixed(0x4000)?;
+    ok(
+        sys::process_map(me, child, at, 0, 0x4000, PF_R | PF_W),
+        "map it writable",
+    )?;
+    // SAFETY: `at` is a 4-page writable mapping of the child, mapped above
+    unsafe {
+        (at as *mut u8).write_volatile(1);
+        ((at + 4096) as *mut u8).write_volatile(2);
+    }
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 4,
+        "a write is paid for already"
+    );
+    ok(sys::vmo_seal(child), "vmo_seal")?;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 2,
+        "sealed: the two frames it owns, and not the two it never touched"
+    );
+    ensure_eq!(st(sys::vmo_seal(child)), Some(S::BadState), "a second seal");
+    // its writable mapping is read-only now: a store is refused (the mapping reads, and the ceiling cannot be raised)
+    ensure_eq!(
+        st(sys::process_protect(me, at, 0x4000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "a sealed mapping cannot be made writable"
+    );
+    // SAFETY: `at` is mapped readable
+    let (x, y) = unsafe {
+        (
+            (at as *const u8).read_volatile(),
+            ((at + 4096) as *const u8).read_volatile(),
+        )
+    };
+    ensure_eq!((x, y), (1, 2), "it still reads what it held");
+    let w = [9u8];
+    ensure_eq!(
+        st(sys::vmo_write(child, 0, w.as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "no write reaches it"
+    );
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            child,
+            next_fixed(0x4000)?,
+            0,
+            0x4000,
+            PF_R | PF_W
+        )),
+        Some(S::AccessDenied),
+        "no new writable mapping"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(src)),
+        Some(S::NotSupported),
+        "the source is no child"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(0x7777)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    let ev = ok(sys::event_create(), "event_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_seal(ev)),
+        Some(S::WrongType),
+        "an event is no VMO"
+    );
+    sys::handle_close(ev);
+    let reader = weaker(child, Rights::READ.0 | Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::vmo_seal(reader)),
+        Some(S::AccessDenied),
+        "sealing needs WRITE"
+    );
+    sys::handle_close(reader);
+    ok(sys::process_unmap(me, at), "unmap")?;
+    sys::handle_close(child);
+    sys::handle_close(src);
+    Ok(())
+}
+
 /// AC4 (P5, INVARIANTS J5 and the policy row): a job's creation policy denies a kind to the job and every job below it. A denied create is ACCESS_DENIED with nothing
 /// charged (the object counts of the jobs it could have touched are as they were), whichever job the call names or the caller's own job is; a kind the policy does not
 /// deny is made; a grandchild inherits the denial; a job below does not leak a denial upward or sideways; `job_set_limits` may add a bit and a clear is ACCESS_DENIED, as is
@@ -62569,6 +62797,14 @@ pub fn app_main() -> i32 {
         (
             "a_job_policy_denies_a_kind_to_the_job_and_below",
             a_job_policy_denies_a_kind_to_the_job_and_below,
+        ),
+        (
+            "a_job_that_may_not_make_code_cannot_make_code",
+            a_job_that_may_not_make_code_cannot_make_code,
+        ),
+        (
+            "a_sealed_child_is_charged_what_it_owns",
+            a_sealed_child_is_charged_what_it_owns,
         ),
         ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
         (
