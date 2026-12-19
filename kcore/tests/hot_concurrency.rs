@@ -872,7 +872,7 @@ static REPLY_GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// the caller, which the call's end then freed with its handle) or answered **CALLER_GONE** (the call had ended: nothing staged, the handle closed);
 /// never both, never neither. After the three: the record is gone, the meter is as before the call, no wait is registered, and the handle left the server's
 /// table.
-fn reply_race_model() {
+fn reply_race_model(interrupt: bool) {
     let Bw {
         reg,
         shared,
@@ -936,19 +936,35 @@ fn reply_race_model() {
         let woke = ans.threads().contains(&CALLER_TID);
         (r, woke, wtable)
     });
+    // (the timeout's own take is an interrupt of the call: it was read, so it is parked, or it finds the reply staged and leaves it to the take, or the call
+    // ended; it never withdraws. The kill ends the call, whatever the interrupt did)
+    let mut itable = HandleTable::new(8);
     let timeout = thread::spawn(move || {
-        hot_run(&s2, |v, jobs| kcore::ipc::call_end(v, end, id, jobs));
+        hot_run(&s2, |v, jobs| {
+            if interrupt {
+                kcore::ipc::call_interrupt(v, &mut itable, (end, id), &[], jobs)
+            } else {
+                // (a timeout ends the call)
+                kcore::ipc::call_end(v, end, id, jobs);
+                kcore::ipc::Interrupt::Ended
+            }
+        })
     });
     let kill = thread::spawn(move || {
         hot_run(&s3, |v, jobs| kcore::ipc::call_end(v, end, id, jobs));
     });
     let (r, woke, wtable) = replier.join().unwrap();
-    timeout.join().unwrap();
+    let fate = timeout.join().unwrap();
     kill.join().unwrap();
+    assert!(
+        !matches!(fate, kcore::ipc::Interrupt::Withdrawn),
+        "a call the server read is never withdrawn: {fate:?}"
+    );
     match r {
         Ok(()) => {
+            // (the interrupt took the caller's wait off before the reply: a parked call has no waiter to wake; otherwise the take that staged the reply woke it)
             assert!(
-                woke,
+                woke || interrupt,
                 "a delivered reply woke the caller in the take that staged it"
             );
             REPLY_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -972,6 +988,148 @@ fn reply_race_model() {
     );
     assert_eq!(g.obs_len(), 0, "the caller's wait ended and left its list");
     assert_eq!(g.meter(), base, "what the reply charged was given back");
+}
+
+// --- an interrupted call: withdrawn or parked, never both (CALL3) ---
+
+/// Outcomes seen across the runs of `withdraw_model`: withdrawn requests and parked calls.
+static WITHDRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// CALL3: the caller's interrupt of a call (`ipc::call_interrupt`: the pair's locks, the record and the queue) races a server's read of the request. Either the
+/// read is **one-section and fails** (`restore`: the copy failed, the message goes back to its place, the record `Queued` again after being `Read`), or (`held`) it is a
+/// **held read that commits** (the request carries a handle and the reader has a table for it: the message stays in the queue, held, its bytes out, its entry moved
+/// into the server's table, then the commit). Whatever the order the call has **exactly one** fate: **withdrawn** (the request left the queue, its handle is back in
+/// its slot, and the server got nothing: no handle, no message) or **parked** (the server read it, the interrupt kept the call; in the one-section case the request
+/// is queued again after the put back and the call is still parked, so the server reads it again and replies to it; in the held case the read committed and
+/// the server holds the handle); never both, never neither. Negative control `fault-withdraw-ignores-out`: the withdraw takes a request a read holds.
+fn withdraw_model(held: bool) {
+    let Bw {
+        reg,
+        shared,
+        btable: mut ctable,
+        r: a,
+        mut wtable,
+        w: b,
+        ..
+    } = bind_world();
+    let end = ctable.get(a).unwrap().obj;
+    let (id, ev, base) = {
+        let mut g = reg.lock().unwrap();
+        g.cx().obs_admit(CALLER_TID).unwrap();
+        let rec = g.cx().obs_rec_of(CALLER_TID).unwrap();
+        let ev = held.then(|| kcore::ipc::event_create(&mut g.cx(), &mut ctable).unwrap());
+        let base = g.cx().meter();
+        let start = kcore::observe::CallStart {
+            tid: CALLER_TID,
+            call_no: 1,
+            rec: Some(rec),
+            via: kcore::observe::Via {
+                table: ctable.id(),
+                handle: a.0,
+            },
+        };
+        let id = kcore::ipc::channel_write_from(
+            &mut g.cx(),
+            &mut ctable,
+            a,
+            b"ask",
+            ev.as_slice(),
+            &mut Jobs::new(),
+            Some(start),
+        )
+        .unwrap();
+        (id, ev, base)
+    };
+    let held_handles: Vec<Handle> = ev.into_iter().collect();
+    let (s1, s2, reg2) = (shared.clone(), shared.clone(), reg.clone());
+    let hh = held_handles.clone();
+    let interrupter = thread::spawn(move || {
+        let fate = hot_run(&s1, |v, jobs| {
+            kcore::ipc::call_interrupt(v, &mut ctable, (end, id), &hh, jobs)
+        });
+        (fate, ctable)
+    });
+    let server = thread::spawn(move || {
+        let took = if held {
+            // (the full path's read: the take holds the message, the handles move, the commit follows; each its own take)
+            full_run(&reg2, |g| {
+                let h = kcore::ipc::channel_take(g, &wtable, b, None, 64, 4).ok()?;
+                kcore::ipc::channel_finish_with(
+                    g,
+                    &mut wtable,
+                    h,
+                    &mut Jobs::new(),
+                    |_, _| Ok(()),
+                    |j| j,
+                )
+                .ok()
+                .map(|_| ())
+            })
+            .is_some()
+        } else {
+            hot_run(&s2, |v, jobs| {
+                let (me, peer) = hot::once_end(v, &wtable, b).unwrap();
+                let ask = hot::OnceAsk {
+                    reply: None,
+                    max: (64, 0),
+                    calls_only: true,
+                };
+                let mut once = hot::OnceRead::new();
+                let r = hot::read_once(v, None, (me, peer), &ask, jobs, &mut once);
+                let took = r.is_ok() && once.data() == b"ask";
+                if took {
+                    // (the copy failed: the message goes back, its place kept)
+                    once.restore(v, None, jobs);
+                }
+                took
+            })
+        };
+        (took, wtable)
+    });
+    let (fate, ctable) = interrupter.join().unwrap();
+    let (took, mut wtable) = server.join().unwrap();
+    let mut g = reg.lock().unwrap();
+    g.obs_audit().unwrap();
+    match fate {
+        kcore::ipc::Interrupt::Withdrawn => {
+            // (a one-section read that began and ended with the message put back before the withdraw is no read: the request was in the queue again)
+            if held {
+                assert!(!took, "withdrawn, and the server read it: both");
+                assert_eq!(
+                    wtable.len(),
+                    1,
+                    "the server got no handle: withdrawn, and the server read it: both"
+                );
+            }
+            assert_eq!(
+                g.cx().meter(),
+                base,
+                "withdrawn: the meter is as before the call"
+            );
+            assert_eq!(ctable.held_slots(), 0);
+            for &h in &held_handles {
+                assert!(ctable.get(h).is_ok(), "its handle is back in its slot");
+            }
+            assert!(!g.obs_call_waits(end, id), "no wait is left");
+            let got = kcore::ipc::channel_read(&mut g.cx(), &mut wtable, b, 64, 4);
+            assert!(got.is_err(), "the request left the server's queue");
+            WITHDRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        kcore::ipc::Interrupt::Parked => {
+            assert!(took, "parked, and the server never read it: neither");
+            assert!(g.cx().view().call_is_parked(end, id), "the call is parked");
+            assert_eq!(ctable.held_slots(), held_handles.len());
+            if !held {
+                // (the request is back in the queue, and a read gets it)
+                let got = kcore::ipc::channel_read(&mut g.cx(), &mut wtable, b, 64, 4)
+                    .expect("the request is queued again after the put back");
+                assert_eq!(got.lent.map(|t| t.id), Some(id));
+            }
+            PARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        other => panic!("an interrupt of a live call: {other:?}"),
+    }
 }
 
 // --- the checkers ---
@@ -1370,10 +1528,47 @@ const UNBIND_SEEDS: &[u64] = &[
 
 #[test]
 fn a_reply_races_a_timeout_and_a_kill_with_exactly_one_outcome() {
-    explore(reply_race_model);
+    explore(|| reply_race_model(false));
     // (under shuttle's random schedules both outcomes occur; loom's exhaustive search sees both)
     assert!(REPLY_DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(REPLY_GONE.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn a_reply_races_an_interrupt_and_a_kill_with_exactly_one_outcome() {
+    explore(|| reply_race_model(true));
+}
+
+#[test]
+fn an_interrupt_races_a_one_section_read_that_fails_and_the_call_is_withdrawn_or_parked() {
+    explore(|| withdraw_model(false));
+    assert!(WITHDRAWN.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(PARKED.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn an_interrupt_races_a_held_read_that_commits_and_the_call_is_withdrawn_or_parked() {
+    explore(|| withdraw_model(true));
+}
+
+#[cfg(feature = "fault-withdraw-ignores-out")]
+#[test]
+fn control_withdraw_ignores_out() {
+    control(
+        || withdraw_model(true),
+        &[],
+        "withdrawn, and the server read it: both",
+    );
+}
+
+#[cfg(feature = "fault-call-end-leaks-reply")]
+#[test]
+fn control_call_end_leaks_reply() {
+    control(
+        || reply_race_model(false),
+        &[],
+        "what the reply charged was given back",
+    );
 }
 
 #[test]

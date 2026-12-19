@@ -481,9 +481,15 @@ pub(super) fn copy_in_chunked(
 /// the order SYSCALLS.md gives its errors, and reports the same error it always did.
 #[inline(never)]
 fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
+    // (a `channel_reply`'s arguments are a write's after its reply id: `channel, id, bytes, nbytes, handles, nhandles`)
+    let a = if n == nr::CHANNEL_REPLY {
+        [a[0], a[2], a[3], a[4], a[5], 0]
+    } else {
+        a
+    };
     let (len, hlen) = match n {
         nr::SOCKET_WRITE => (a[2] as usize, 0),
-        nr::CHANNEL_WRITE => (a[2] as usize, a[4] as usize),
+        nr::CHANNEL_WRITE | nr::CHANNEL_REPLY => (a[2] as usize, a[4] as usize),
         _ => return None,
     };
     let limit = if n == nr::SOCKET_WRITE {
@@ -2803,6 +2809,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::OBJECT_WAIT
         | nr::PORT_WAIT_MANY
         | nr::CHANNEL_CALL
+        | nr::CHANNEL_CALL_RESUME
         | nr::CHANNEL_REPLY_WAIT
         | nr::THREAD_SUSPEND
         | nr::THREAD_RESUME
@@ -2972,6 +2979,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
         nr::OBJECT_WAIT => Some(super::waits::object_wait(cx, a)),
         nr::PORT_WAIT_MANY => Some(super::waits::port_wait_many(cx, a)),
         nr::CHANNEL_CALL => Some(super::waits::channel_call(cx, a)),
+        nr::CHANNEL_CALL_RESUME => Some(super::waits::channel_call_resume(cx, a)),
         nr::CHANNEL_REPLY_WAIT => Some(super::waits::channel_reply_wait(cx, a)),
         nr::THREAD_SUSPEND | nr::THREAD_RESUME | nr::THREAD_INTERRUPT => {
             Some(thread_call_free(cx, n, a))
@@ -3014,6 +3022,10 @@ fn free_object_call(
 ) {
     if let Some(r) = sleeping_call(cx, n, a) {
         reply(frame, r);
+        if matches!(n, nr::CHANNEL_CALL | nr::CHANNEL_CALL_RESUME) {
+            // (CALL3: the id of the call this one kept, or 0)
+            frame.set_a3(thread::take_kept());
+        }
         return;
     }
     // (L22, DC1: the `channel_call` request a read took, returned by the read itself)
@@ -3078,6 +3090,7 @@ fn obj_or_ledger(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Option<Reply> {
     if let Some(r) = obj_section(objs, caller, n, a) {
         return Some(r);
@@ -3087,7 +3100,7 @@ fn obj_or_ledger(
         return Some(interrupt_call_view(objs, caller, n, a));
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    Some(ledger_section(objs, caller, call, n, a))
+    Some(ledger_section(objs, caller, call, (n, a), lent))
 }
 
 /// `dispatch_view_in`, after the device-domain calls (ODV3: they take the caller's table inside, around the sections that change it, not for the whole call: a fence
@@ -3169,7 +3182,7 @@ fn dispatch_view_in(
     } else {
         super::htlocks::TableLocks::of_cell(caller.handles)
     };
-    if let Some(r) = obj_or_ledger(&mut objs, &caller, n, a, staged) {
+    if let Some(r) = obj_or_ledger(&mut objs, &caller, n, a, staged, &mut *out.1) {
         return r;
     }
     view_other(&mut objs, &caller, n, a, out)
@@ -3265,6 +3278,10 @@ fn ksys_faults() -> ksys::Faults {
 /// The calls over the caller's handles alone (T304): no memory lock, no entry of the ledger's gate, no address space. `None` for any other call.
 #[inline(never)]
 fn obj_section(objs: &mut ipc::Kobjs, p: &Caller<'_>, n: usize, a: [u64; 6]) -> Option<Reply> {
+    if n == nr::CHANNEL_READ {
+        // (CALL3: the request this read takes records its reader, for a resume to lend to it again)
+        objs.answer().set_reader(thread::current() as u64);
+    }
     ksys::obj_call(
         n,
         a,
@@ -3285,8 +3302,8 @@ fn ledger_section(
     objs: &mut ipc::Kobjs,
     p: &Caller<'_>,
     call: ksys::LedgerCall,
-    n: usize,
-    a: [u64; 6],
+    (n, a): (usize, [u64; 6]),
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
     // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before the ledger's gate)
     let mut jobs = kmem::lazy_jobs();
@@ -3299,8 +3316,14 @@ fn ledger_section(
             timer: crate::thread::timer_env(n),
         },
         jobs: &mut jobs,
+        lent: None,
     };
-    ksys::ledger_call(call, a, &mut ctx)
+    let r = ksys::ledger_call(call, a, &mut ctx);
+    // (a staged `channel_reply`: the call it answered, for the end of its lend)
+    if ctx.lent.is_some() {
+        *lent = ctx.lent.take();
+    }
+    r
 }
 
 /// The calls of the `ksys` crate (IPC, VMOs, jobs) that copy user memory or touch the VMO store, over the caller's address space and the memory

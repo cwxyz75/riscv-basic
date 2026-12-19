@@ -58,6 +58,9 @@ pub struct UThread {
     /// What each was charged to its job's kernel bytes (MM5): credited when the thread ends.
     pub fp_charge: Option<(kcore::job::JobId, u64)>,
     pub vec_charge: Option<(kcore::job::JobId, u64)>,
+    /// The `channel_call`s the thread keeps (parked) for `channel_call_resume`, at most four (CALL3, OD421). Only the thread itself changes it (a park, a resume, its exit), under
+    /// this lock, which comes before `OBJ`.
+    pub calls: Option<kcore::fbox::FBox<kcore::parkedset::ParkedSet>>,
 }
 
 impl UThread {
@@ -123,10 +126,23 @@ pub struct UserPart {
     /// The timer slack the thread was made with (its creator's: Linux's `default_timer_slack_ns`): what a `thread_set_sched` of slack 0 sets back. Set once, when the
     /// record is published, before anyone else can see it.
     slack_default: u64,
+    /// The id of the call this thread's last `channel_call` or `channel_call_resume` kept (parked), for the call's reply to carry in `a3`; 0 for none (CALL3). Written and
+    /// read by the thread itself.
+    kept: core::sync::atomic::AtomicU64,
     state: Spin<UThread, HookMachine>,
 }
 
 impl UserPart {
+    /// This thread's call was kept as `id` (0: it was not): what its reply carries in `a3` (CALL3).
+    pub fn set_kept(&self, id: u64) {
+        self.kept.store(id, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The id [`UserPart::set_kept`] left, and 0 after it.
+    pub fn take_kept(&self) -> u64 {
+        self.kept.swap(0, core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The thread's end, for its saved register state (INVARIANTS FP4), in this order: the thread is marked leaving under its lock (a debugger's write or
     /// read holds that lock alone, so one before this hold has finished and one after it finds the thread gone, and makes no record, charge or published
     /// copy that nothing would take back); then `clear_copies` (what the lock-free return reads of the records); then `take` (the records themselves).
@@ -150,6 +166,7 @@ impl UserPart {
             ended: AtomicBool::new(false),
             in_fault: AtomicBool::new(false),
             slack_default: kcore::sched2::DEFAULT_SLACK,
+            kept: core::sync::atomic::AtomicU64::new(0),
             state: Spin::new(Class::Thread, 0, t),
         }
     }

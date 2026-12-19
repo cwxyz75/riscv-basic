@@ -721,6 +721,7 @@ mod payer {
                             timer: Default::default(),
                         },
                         jobs: &mut self.jobs,
+                        lent: None,
                     };
                     let call = ksys::ledger_call_of(n, None).unwrap();
                     status(Some(ksys::ledger_call(call, [job, 0, 0, 0, 0, 0], &mut c)))

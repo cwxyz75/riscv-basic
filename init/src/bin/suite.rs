@@ -6421,9 +6421,12 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
             Some(S::InvalidArgs),
             "a reply buffer that is not there"
         );
+        // (CALL3: the call is kept, with its reply, and its id is in a3)
+        let kept = r.a3 as u64;
+        ensure!(kept != 0, "the refused call is kept: its id is in a3");
         let mut buf = [0u8; 8];
         let mut h = [0u64; 1];
-        // (the call ended with the refusal: its reply, with the handle, was freed with the record, and none reaches the caller's queue)
+        // (the reply, with the handle, waits in the call's record, and none reaches the caller's queue)
         let r = sys::channel_read(client, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
         ensure_eq!(
             st(r),
@@ -6435,6 +6438,23 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
             Some(S::Ok),
             "the event the reply's handle duplicated is still there"
         );
+        // a resume with buffers that work takes the reply, with its handle
+        let mut rep = [0u8; 8];
+        let mut hs = [0u64; 1];
+        let r = sys::channel_call_resume(
+            client,
+            kept,
+            &args(rep.as_mut_ptr() as u64, hs.as_mut_ptr() as u64),
+        );
+        ensure_eq!((r.status, r.a1, r.a2), (0, 4, 1), "the kept reply, resumed");
+        ensure_eq!(r.a3, 0, "and not kept again");
+        ensure_eq!(&rep[..4], &req[..], "the reply's bytes");
+        ensure_eq!(
+            st(sys::event_signal(hs[0], 0, 1 << 24)),
+            Some(S::Ok),
+            "its handle is the event"
+        );
+        sys::handle_close(hs[0]);
     }
     sys::handle_close(client);
     ensure_eq!(
@@ -25113,6 +25133,7 @@ static INTR_R1: AtomicU32 = AtomicU32::new(u32::MAX);
 static INTR_R2: AtomicU32 = AtomicU32::new(u32::MAX);
 static INTR_R3: AtomicU32 = AtomicU32::new(u32::MAX);
 const INTERRUPTED: u32 = -14i32 as u32;
+const NOT_DELIVERED: u32 = -18i32 as u32;
 
 fn intr_reset() {
     for a in [&INTR_GO, &INTR_STARTED, &INTR_WORD] {
@@ -25341,15 +25362,451 @@ fn thread_interrupt_ends_a_futex_wait() -> Outcome {
 fn thread_interrupt_ends_a_channel_call() -> Outcome {
     let (a, b) = channel()?;
     INTR_H.store(a, Ordering::SeqCst);
+    // (nobody reads the request: the interrupt withdraws it, and the call says that nothing happened, CALL3)
     ensure_eq!(
         intr_run(3, false)?,
-        INTERRUPTED,
-        "a channel_call returns INTERRUPTED"
+        NOT_DELIVERED,
+        "a channel_call whose request nobody read returns NOT_DELIVERED"
     );
-    // the request was sent and is not withdrawn (as a timeout leaves it): the server end can still read it
     let mut buf = [0u8; 64];
     let r = sys::channel_read(b, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-    ensure_eq!(r.status, 0, "the request is still queued");
+    ensure_eq!(
+        st(r),
+        Some(S::ShouldWait),
+        "the request left the queue with the withdraw"
+    );
+    Ok(())
+}
+
+// ---- an interrupted `channel_call`: withdrawn, or parked and resumed (CALL3, OD421) ----
+
+const CP_N: usize = 6;
+/// What the caller thread of the CALL3 tests did, by call: the handle it called through and the handle it resumes through (0: not resumed), the call's status and its id
+/// (`a1` of INTERRUPTED) and `a3`, the resume's status and the first byte of its reply.
+static CP_CH: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_RCH: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_ST: [AtomicU32; CP_N] = [const { AtomicU32::new(0) }; CP_N];
+static CP_ID: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_A3: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_RST: [AtomicU32; CP_N] = [const { AtomicU32::new(0) }; CP_N];
+static CP_RB: [AtomicU32; CP_N] = [const { AtomicU32::new(0) }; CP_N];
+/// The calls the thread makes, the calls it has made, whether the main thread lets it resume, the pair it makes its own IPC on (0: none), and its own IPC's status.
+static CP_COUNT: AtomicU32 = AtomicU32::new(0);
+static CP_DONE: AtomicU32 = AtomicU32::new(0);
+static CP_GO: AtomicU32 = AtomicU32::new(0);
+static CP_OWN: AtomicU64 = AtomicU64::new(0);
+static CP_OWN_ST: AtomicU32 = AtomicU32::new(u32::MAX);
+static CP_END: AtomicU32 = AtomicU32::new(0);
+
+fn cp_reset() {
+    for i in 0..CP_N {
+        CP_CH[i].store(0, Ordering::SeqCst);
+        CP_RCH[i].store(0, Ordering::SeqCst);
+        CP_ST[i].store(0, Ordering::SeqCst);
+        CP_ID[i].store(0, Ordering::SeqCst);
+        CP_A3[i].store(0, Ordering::SeqCst);
+        CP_RST[i].store(u32::MAX, Ordering::SeqCst);
+        CP_RB[i].store(0, Ordering::SeqCst);
+    }
+    for a in [&CP_COUNT, &CP_DONE, &CP_GO, &CP_END] {
+        a.store(0, Ordering::SeqCst);
+    }
+    CP_OWN.store(0, Ordering::SeqCst);
+    CP_OWN_ST.store(u32::MAX, Ordering::SeqCst);
+}
+
+/// A server for the thread's own IPC: it answers every request on the end in [`ACT_B`] with the request's bytes, by the request's reply id.
+extern "C" fn echo_replier(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let mut request = [0u8; 16];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let read = sys::channel_read(b, request.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        if read.status != 0 {
+            if read.status == S::ShouldWait.code() {
+                continue;
+            }
+            break;
+        }
+        sys::channel_reply(
+            b,
+            read.a3 as u64,
+            request.as_ptr(),
+            read.a1,
+            core::ptr::null(),
+            0,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+fn cp_args(req: &[u8], rep: &mut [u8]) -> CallArgs {
+    CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 0,
+        rep_bytes: rep.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: rep.len() as u32,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 20_000,
+    }
+}
+
+/// The caller of the resume tests: `CP_COUNT` calls, each through `CP_CH[i]` and answered INTERRUPTED (the main thread reads the request and interrupts it), each
+/// recorded; after the first, its own IPC (a call on the pair in `CP_OWN`, a handler's work); then, when `CP_GO` says so, a resume of every call with a handle in
+/// `CP_RCH[i]`, after one with an id it does not keep (BAD_STATE).
+extern "C" fn call_parker(_: usize) -> ! {
+    let n = CP_COUNT.load(Ordering::SeqCst) as usize;
+    let mut rep = [0u8; 16];
+    for i in 0..n {
+        let r = sys::channel_call(CP_CH[i].load(Ordering::SeqCst), &cp_args(b"ask!", &mut rep));
+        CP_ST[i].store(r.status as u32, Ordering::SeqCst);
+        CP_ID[i].store(r.a1 as u64, Ordering::SeqCst);
+        CP_A3[i].store(r.a3 as u64, Ordering::SeqCst);
+        if i == 0 && CP_OWN.load(Ordering::SeqCst) != 0 {
+            // (the handler's own IPC, between the interrupt and the resume: the parked call stays)
+            let own = sys::channel_call(CP_OWN.load(Ordering::SeqCst), &cp_args(b"echo", &mut rep));
+            let good = own.status == 0 && own.a1 == 4 && &rep[..4] == b"echo";
+            CP_OWN_ST.store(
+                if good { 0 } else { own.status as u32 | 1 },
+                Ordering::SeqCst,
+            );
+        }
+        CP_DONE.store(i as u32 + 1, Ordering::SeqCst);
+    }
+    while CP_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    for i in 0..n {
+        let h = CP_RCH[i].load(Ordering::SeqCst);
+        if h == 0 {
+            continue;
+        }
+        let id = CP_ID[i].load(Ordering::SeqCst);
+        if i == 0 {
+            let bad = sys::channel_call_resume(h, id + 1000, &cp_args(b"", &mut rep));
+            CP_RST[CP_N - 1].store(bad.status as u32, Ordering::SeqCst);
+        }
+        rep[0] = 0;
+        let r = sys::channel_call_resume(h, id, &cp_args(b"", &mut rep));
+        CP_RST[i].store(r.status as u32, Ordering::SeqCst);
+        CP_RB[i].store(rep[0] as u32, Ordering::SeqCst);
+    }
+    CP_END.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The main thread as the server of call `i`: its request arrives, it is read (the call is read from here on), and the caller is interrupted; returns the call's id
+/// and waits until the caller has recorded the interrupt.
+fn cp_read_and_interrupt(server: u64, t: u64, i: usize) -> Result<u64, Detail> {
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 16];
+    let r = ok(
+        sys::channel_read(server, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    ensure!(r.a3 != 0, "a request carries its call's id");
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    let t0 = sys::clock_get();
+    while CP_DONE.load(Ordering::SeqCst) < i as u32 + 1 {
+        ensure!(sys::clock_get() < t0 + 5000, "the caller was interrupted");
+        sys::thread_yield();
+    }
+    Ok(r.a3 as u64)
+}
+
+fn cp_finish(t: u64) -> Outcome {
+    let t0 = sys::clock_get();
+    while CP_END.load(Ordering::SeqCst) == 0 {
+        ensure!(sys::clock_get() < t0 + 5000, "the caller ended");
+        sys::thread_yield();
+    }
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ended"
+    );
+    sys::handle_close(t);
+    Ok(())
+}
+
+/// CALL3 (acceptance): an interrupt before the server read the request withdraws it: the call answers NOT_DELIVERED, the request is gone from the server's queue, and the
+/// handle it carried is back **in the slot it left** (the same value works again).
+fn an_unread_request_is_withdrawn_with_its_handles() -> Outcome {
+    extern "C" fn caller(_: usize) -> ! {
+        let client = CP_CH[0].load(Ordering::SeqCst);
+        let sent = [CP_ID[0].load(Ordering::SeqCst)];
+        let mut rep = [0u8; 8];
+        let args = CallArgs {
+            req_bytes: b"ask!".as_ptr() as u64,
+            req_handles: sent.as_ptr() as u64,
+            req_nbytes: 4,
+            req_nhandles: 1,
+            rep_bytes: rep.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 20_000,
+        };
+        let r = sys::channel_call(client, &args);
+        CP_ST[0].store(r.status as u32, Ordering::SeqCst);
+        CP_A3[0].store(r.a3 as u64, Ordering::SeqCst);
+        // (the handle the request carried: back in its slot, the same value)
+        let back = sys::event_signal(sent[0], 0, 1 << 24);
+        CP_ST[1].store(back.status as u32, Ordering::SeqCst);
+        CP_END.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    cp_reset();
+    let (client, server) = channel()?;
+    let e = event()?;
+    CP_CH[0].store(client, Ordering::SeqCst);
+    CP_ID[0].store(
+        ok(sys::handle_duplicate(e, Rights::SAME.0), "dup")?.a1 as u64,
+        Ordering::SeqCst,
+    );
+    let t = new_thread(caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    nap_ticks(15); // (the caller reaches its sleep)
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    cp_finish(t)?;
+    ensure_eq!(
+        CP_ST[0].load(Ordering::SeqCst),
+        NOT_DELIVERED,
+        "NOT_DELIVERED: the server had not read the request"
+    );
+    ensure_eq!(CP_A3[0].load(Ordering::SeqCst), 0, "nothing is kept");
+    ensure_eq!(
+        CP_ST[1].load(Ordering::SeqCst),
+        0,
+        "the handle the request carried is back in its slot"
+    );
+    let mut buf = [0u8; 16];
+    ensure_eq!(
+        st(sys::channel_read(
+            server,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "the request left the server's queue"
+    );
+    sys::handle_close(client);
+    sys::handle_close(server);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// CALL3 (acceptance): an interrupt after the server read the request parks the call (INTERRUPTED, its id in `a1`); the thread does its own IPC (a handler's work)
+/// and resumes: the reply, whether it came while the call was parked or while the resume waited, is the call's. An id the thread does not keep is BAD_STATE.
+fn an_interrupted_call_is_resumed_and_gets_its_reply() -> Outcome {
+    for reply_before_the_resume in [true, false] {
+        cp_reset();
+        let (client, server) = channel()?;
+        let (own_client, own_server) = channel()?;
+        ACT_B.store(own_server, Ordering::SeqCst);
+        let echo = new_thread(echo_replier, 0)?;
+        CP_COUNT.store(1, Ordering::SeqCst);
+        CP_CH[0].store(client, Ordering::SeqCst);
+        CP_RCH[0].store(client, Ordering::SeqCst);
+        CP_OWN.store(own_client, Ordering::SeqCst);
+        let t = new_thread(call_parker, 0)?;
+        let id = cp_read_and_interrupt(server, t, 0)?;
+        ensure_eq!(
+            CP_ST[0].load(Ordering::SeqCst),
+            INTERRUPTED,
+            "the call was read: INTERRUPTED, not withdrawn"
+        );
+        ensure_eq!(CP_ID[0].load(Ordering::SeqCst), id, "its id is in a1");
+        ensure_eq!(
+            CP_A3[0].load(Ordering::SeqCst),
+            id,
+            "and in a3, as the kept call's"
+        );
+        let t0 = sys::clock_get();
+        while CP_OWN_ST.load(Ordering::SeqCst) == u32::MAX {
+            ensure!(sys::clock_get() < t0 + 5000, "the handler's own IPC ended");
+            sys::thread_yield();
+        }
+        ensure_eq!(
+            CP_OWN_ST.load(Ordering::SeqCst),
+            0,
+            "the thread's own channel_call, between the interrupt and the resume, worked"
+        );
+        if reply_before_the_resume {
+            ok(
+                sys::channel_reply(server, id, b"Zong".as_ptr(), 4, core::ptr::null(), 0),
+                "the reply to the parked call",
+            )?;
+            CP_GO.store(1, Ordering::SeqCst);
+        } else {
+            CP_GO.store(1, Ordering::SeqCst);
+            nap_ticks(15); // (the resume waits for the reply)
+            ok(
+                sys::channel_reply(server, id, b"Zong".as_ptr(), 4, core::ptr::null(), 0),
+                "the reply to the resumed call",
+            )?;
+        }
+        cp_finish(t)?;
+        ensure_eq!(
+            CP_RST[CP_N - 1].load(Ordering::SeqCst),
+            S::BadState.code() as u32,
+            "an id the thread does not keep is BAD_STATE"
+        );
+        ensure_eq!(
+            CP_RST[0].load(Ordering::SeqCst),
+            0,
+            "the resume got the reply"
+        );
+        ensure_eq!(CP_RB[0].load(Ordering::SeqCst), b'Z' as u32, "its bytes");
+        // (the call is over: a second reply to it, and a second resume, find nothing)
+        ensure_eq!(
+            st(sys::channel_reply(
+                server,
+                id,
+                b"x".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::CallerGone),
+            "the call ended with its reply"
+        );
+        for h in [client, server, own_client, own_server] {
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            sys::object_wait(echo, sig::TERMINATED, sys::clock_get() + 5000).status,
+            0,
+            "the echo server ended with its channel"
+        );
+        sys::handle_close(echo);
+    }
+    Ok(())
+}
+
+/// CALL3 (acceptance): a thread keeps four interrupted calls; the fifth abandons the oldest. A reply to the abandoned one is CALLER_GONE, its resume is BAD_STATE, and
+/// the four others are resumed and answered.
+fn a_fifth_interrupted_call_abandons_the_oldest() -> Outcome {
+    cp_reset();
+    let (client, server) = channel()?;
+    CP_COUNT.store(5, Ordering::SeqCst);
+    for i in 0..5 {
+        CP_CH[i].store(client, Ordering::SeqCst);
+        CP_RCH[i].store(client, Ordering::SeqCst);
+    }
+    let t = new_thread(call_parker, 0)?;
+    let mut ids = [0u64; 5];
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = cp_read_and_interrupt(server, t, i)?;
+        ensure_eq!(CP_ST[i].load(Ordering::SeqCst), INTERRUPTED, "interrupted");
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        let want = if i == 0 {
+            Some(S::CallerGone)
+        } else {
+            Some(S::Ok)
+        };
+        ensure_eq!(
+            st(sys::channel_reply(
+                server,
+                id,
+                [b'A' + i as u8].as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            want,
+            "a reply: the oldest call was abandoned by the fifth"
+        );
+    }
+    CP_GO.store(1, Ordering::SeqCst);
+    cp_finish(t)?;
+    ensure_eq!(
+        CP_RST[0].load(Ordering::SeqCst),
+        S::BadState.code() as u32,
+        "the abandoned call cannot be resumed"
+    );
+    for i in 1..5 {
+        ensure_eq!(
+            CP_RST[i].load(Ordering::SeqCst),
+            0,
+            "a kept call is resumed"
+        );
+        ensure_eq!(
+            CP_RB[i].load(Ordering::SeqCst),
+            (b'A' + i as u8) as u32,
+            "its own reply"
+        );
+    }
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// CALL3 (acceptance): closing the handle a call was made through abandons the calls parked through it, and only those (the channel's end stays, held by another
+/// handle): a reply to the abandoned call is CALLER_GONE and its resume is BAD_STATE; the call made through the other handle is resumed.
+fn closing_the_channel_abandons_its_parked_calls() -> Outcome {
+    cp_reset();
+    let (client, server) = channel()?;
+    let other = ok(sys::handle_duplicate(client, Rights::SAME.0), "dup")?.a1 as u64;
+    CP_COUNT.store(2, Ordering::SeqCst);
+    CP_CH[0].store(client, Ordering::SeqCst);
+    CP_CH[1].store(other, Ordering::SeqCst);
+    CP_RCH[0].store(other, Ordering::SeqCst);
+    CP_RCH[1].store(other, Ordering::SeqCst);
+    let t = new_thread(call_parker, 0)?;
+    let id0 = cp_read_and_interrupt(server, t, 0)?;
+    let id1 = cp_read_and_interrupt(server, t, 1)?;
+    ensure_eq!(CP_ST[0].load(Ordering::SeqCst), INTERRUPTED, "interrupted");
+    ensure_eq!(CP_ST[1].load(Ordering::SeqCst), INTERRUPTED, "interrupted");
+    ok(
+        sys::handle_close(client),
+        "close the handle the first call was made through",
+    )?;
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id0,
+            b"A".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "the call made through the closed handle was abandoned"
+    );
+    ok(
+        sys::channel_reply(server, id1, b"B".as_ptr(), 1, core::ptr::null(), 0),
+        "the call made through the other handle was not",
+    )?;
+    CP_GO.store(1, Ordering::SeqCst);
+    cp_finish(t)?;
+    ensure_eq!(
+        CP_RST[0].load(Ordering::SeqCst),
+        S::BadState.code() as u32,
+        "the abandoned call cannot be resumed"
+    );
+    ensure_eq!(CP_RST[1].load(Ordering::SeqCst), 0, "the other is resumed");
+    ensure_eq!(
+        CP_RB[1].load(Ordering::SeqCst),
+        b'B' as u32,
+        "with its reply"
+    );
+    sys::handle_close(other);
+    sys::handle_close(server);
     Ok(())
 }
 
@@ -25424,8 +25881,8 @@ fn thread_interrupt_polls_leave_the_flag_on_every_wait() -> Outcome {
     );
     ensure_eq!(
         INTR_R2.load(Ordering::SeqCst),
-        INTERRUPTED,
-        "the blocking call after it took the flag"
+        NOT_DELIVERED,
+        "the blocking call after it took the flag: nothing was sent, which is NOT_DELIVERED (CALL3)"
     );
     // only the poll's request was sent: the interrupted call sent nothing
     let mut buf = [0u8; 64];
@@ -63003,6 +63460,22 @@ pub fn app_main() -> i32 {
         (
             "thread_interrupt_ends_a_channel_call",
             thread_interrupt_ends_a_channel_call,
+        ),
+        (
+            "an_unread_request_is_withdrawn_with_its_handles",
+            an_unread_request_is_withdrawn_with_its_handles,
+        ),
+        (
+            "an_interrupted_call_is_resumed_and_gets_its_reply",
+            an_interrupted_call_is_resumed_and_gets_its_reply,
+        ),
+        (
+            "a_fifth_interrupted_call_abandons_the_oldest",
+            a_fifth_interrupted_call_abandons_the_oldest,
+        ),
+        (
+            "closing_the_channel_abandons_its_parked_calls",
+            closing_the_channel_abandons_its_parked_calls,
         ),
         (
             "thread_interrupt_before_the_wait_is_not_lost",

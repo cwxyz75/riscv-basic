@@ -151,6 +151,9 @@ impl Channel {
     /// reply is charged when it is staged and given back when it is taken or its call ends: neither changes a stored count). A reply a one-section read has taken whole
     /// out of its record is the read's charge until it ends (its shell here is `free`, so it counts nothing).
     pub(crate) fn reply_charge(&self) -> usize {
+        if self.calls.replied_count() == 0 {
+            return 0;
+        }
         self.calls
             .values()
             .filter_map(CallRec::reply)
@@ -273,6 +276,7 @@ impl Channel {
         if self.queued_cost != self.queue_scan() {
             return Err("a channel's queued cost is not the walk's".into());
         }
+        self.calls.audit()?;
         // (the room for the one more message is made by the next write's admit: what must always hold is the places of what is queued, held and out)
         let n = self
             .queue
@@ -1248,13 +1252,17 @@ impl Object for KObj {
 
     fn held_count(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queued_handles.saturating_add(
-                c.calls
-                    .values()
-                    .filter_map(CallRec::reply)
-                    .map(|m| m.handles.len())
-                    .fold(0usize, usize::saturating_add),
-            ),
+            KObj::Channel(c) => c
+                .queued_handles
+                .saturating_add(if c.calls.replied_count() == 0 {
+                    0
+                } else {
+                    c.calls
+                        .values()
+                        .filter_map(CallRec::reply)
+                        .map(|m| m.handles.len())
+                        .fold(0usize, usize::saturating_add)
+                }),
             _ => 0,
         }
     }
@@ -2402,7 +2410,7 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         held: 0,
         held_cost: 0,
         name: crate::name::DisplayName::EMPTY,
-        calls: crate::fmap::FMap::new(),
+        calls: crate::observe::CallMap::new(),
         next_call: 1,
     })
 }
@@ -2632,9 +2640,10 @@ pub(crate) fn enqueue_staged(
     v.answer().call = None;
     queued?;
     let id = core::mem::take(&mut v.answer().call_id);
-    // Commit: the slots are freed, and the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left
-    // (SW1's deletion barrier).
-    finish_all(v, table, handles, &gone);
+    // Commit: the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left (SW1's deletion barrier). A call's
+    // request keeps its handles' slots **held** (CALL3): the call may be withdrawn, which puts the handles back in them; they are freed by `table.release_held` when
+    // it no longer can be (it ended, or it was parked). Any other message frees them now.
+    commit_all(v, table, handles, &gone, caller.is_some());
     Ok(id)
 }
 
@@ -2866,7 +2875,9 @@ fn reply_stage(
         shared.shade(e.obj);
     }
     rec.state = CallState::Replied;
-    Some((rec.tid, rec.call_no))
+    let who = (rec.tid, rec.call_no);
+    p.calls.replied_add();
+    Some(who)
 }
 
 /// The checks of `channel_reply` (the sizes, the handles, WRITE and the transfers, the peer there), as a write's: the two ends and the one the reply goes to.
@@ -2896,20 +2907,344 @@ pub fn channel_reply_in(
 /// freed: its bytes off the meter and the end's job's charge, its handles released (left to the full path, `Answer::release`). A request still in the server's
 /// queue stays there; the reply to it will say CALLER_GONE. Ending a call that has no record (it ended already, or its end went) does nothing.
 pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
-    let Some(ended) = v.call_remove(end, id) else {
+    call_end_if(v, end, id, jobs, false);
+}
+
+/// [`call_end`], ending the call only if it is parked when the record is taken out (`parked_only`): the abandon of a handle close, whose list of ids was made in an
+/// earlier take, finds a call a resume has taken back since still alive.
+fn call_end_if(
+    v: &mut View<'_, KObj>,
+    end: ObjId,
+    id: u64,
+    jobs: &mut dyn JobsAt,
+    parked_only: bool,
+) {
+    let mut ended = crate::observe::CallEnded::new();
+    ended.parked_only = parked_only;
+    if !v.call_remove(end, id, &mut ended) {
         return;
-    };
+    }
     if ended.cost != 0 {
         let shared = v.shared();
-        shared.meter_sub(ended.cost);
+        if !cfg!(feature = "fault-call-end-leaks-reply") {
+            shared.meter_sub(ended.cost);
+        }
         if let Some(j) = ended.job {
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, ended.cost as u64));
         }
-        for e in &ended.handles {
+        for e in &ended.reply.handles {
             shared.infl_out(e.obj);
             shared.shade(e.obj);
             v.answer().push_release(e.obj);
         }
+        // (the bytes are freed here, after the end's lock: `call_remove` moved the reply out whole)
+        ended.reply.handles.clear();
+    }
+    drop(ended);
+}
+
+/// What an interrupt of a `channel_call` found its call at (CALL3, OD421).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupt {
+    /// The server had not read the request: it left the server's queue and its handles are back in the slots held for them. The call's record is gone, and
+    /// **nothing happened** (NOT_DELIVERED).
+    Withdrawn,
+    /// The server began to read the request (or it has read it): the call is parked, kept with its reply when one comes (INTERRUPTED, with the call's id).
+    Parked,
+    /// A reply is staged, or the peer is gone: the wait takes it as it always does, and the interrupt is not this call's to report.
+    Take,
+    /// The call has no record on the end (it ended already).
+    Ended,
+}
+
+/// Call `id` of the caller's end `end` was interrupted (CALL3): **withdrawn** if the server has not begun to read its request, **parked** if it has.
+///
+/// The order, which is the one rule that keeps the two outcomes exclusive: under the pair's locks (the server's end and the caller's, ascending), the record says `Queued`
+/// and the request is **in the server's queue and neither held nor out** (a read in progress has begun: a message held in place has `held` or `out`, and one a
+/// one-section read took whole is not in the queue at all, and its read marked the record `Read` in the same take). Then `take(serial)` removes it (O(log n):
+/// the queue's counts and the room follow), the meter and the receiving job's charge are given back, and the record goes. Anything else is a read that has begun, and
+/// the record is parked: a one-section read that then fails puts the request back (`unmark_read` sets `Queued` again, but the parked flag stays), and the server reads
+/// it again and replies to the parked call. So whichever of the two takes the lock first decides, and a call is withdrawn or read, never both.
+///
+/// A withdrawn request's entries go back into `table` (the caller's, its lock held by the caller), each into the slot held for it (`held`, in the order of the
+/// request's handles: [`HandleTable::restore_held`]); an entry that cannot go back (a slot freed meanwhile: not reached) is released with the full path's references.
+/// No scan: the record is looked up by id, the request by its serial.
+pub fn call_interrupt(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    (end, id): (ObjId, u64),
+    held: &[Handle],
+    jobs: &mut dyn JobsAt,
+) -> Interrupt {
+    // (the thread's wait goes first: the record then names no waiter, whichever way the call is left)
+    v.call_unwait(end, id);
+    let peer = crate::object::with_obj_in(v.cells(), end, |o| match o {
+        KObj::Channel(c) => Some(c.peer),
+        _ => None,
+    });
+    let to = match peer {
+        Some(Some(Some(p))) => p,
+        // (the server's end is gone: its queue went with the request, and the wait ends with PEER_CLOSED)
+        Some(Some(None)) => return Interrupt::Take,
+        _ => return Interrupt::Ended,
+    };
+    let mut taken: Option<Message> = None;
+    let fate = v.with_pair_settled(to, Some(end), |cx, ps, me| {
+        interrupt_take(cx, (ps, me), (end, to, id), jobs, &mut taken)
+    });
+    let fate = fate.unwrap_or(Interrupt::Take);
+    if let Some(m) = taken {
+        withdrawn_back(v, table, held, m);
+    }
+    fate
+}
+
+/// A withdrawn request's handles back in their held slots (the message's bytes are freed here, with no lock held). A frame of its own (KT13).
+#[inline(never)]
+fn withdrawn_back(v: &mut View<'_, KObj>, table: &mut HandleTable, held: &[Handle], m: Message) {
+    let mut entries = m.handles.iter();
+    for &h in held {
+        let Some(&e) = entries.next() else { break };
+        if !table.restore_held(h, e) {
+            v.answer().push_release(e.obj);
+        }
+    }
+    // (more entries than slots: not reached; their references are not leaked)
+    for e in entries {
+        v.answer().push_release(e.obj);
+    }
+}
+
+/// `call_interrupt`'s take under the pair's locks (`ps`: the server's end, which holds the request; `me`: the caller's end, which holds the record). A frame of its
+/// own (KT13).
+#[inline(never)]
+fn interrupt_take(
+    cx: &crate::observe::SettleCx<'_, KObj>,
+    (ps, me): (
+        &mut crate::object::Slot<KObj>,
+        Option<&mut crate::object::Slot<KObj>>,
+    ),
+    (end, to, id): (ObjId, ObjId, u64),
+    jobs: &mut dyn JobsAt,
+    taken: &mut Option<Message>,
+) -> Settled<Interrupt> {
+    let Some(KObj::Channel(mc)) = me.and_then(|s| s.obj.as_mut()) else {
+        return refused(Interrupt::Ended);
+    };
+    let Some(rec) = mc.calls.get(&id) else {
+        return refused(Interrupt::Ended);
+    };
+    let serial = match rec.state {
+        CallState::Replied | CallState::Done => return refused(Interrupt::Take),
+        CallState::Read { .. } => None,
+        CallState::Queued { serial } if !rec.claimed => Some(serial),
+        CallState::Queued { .. } => None,
+    };
+    interrupt_queued(cx, (ps, mc), (end, to, id), serial, jobs, taken)
+}
+
+/// `interrupt_take`'s decision for a call whose record is `Queued` or `Read`: withdraw the request if it is unread in the server's queue, else park the call. A
+/// frame of its own (KT13).
+#[inline(never)]
+fn interrupt_queued(
+    cx: &crate::observe::SettleCx<'_, KObj>,
+    (ps, mc): (&mut crate::object::Slot<KObj>, &mut Channel),
+    (end, to, id): (ObjId, ObjId, u64),
+    serial: Option<u64>,
+    jobs: &mut dyn JobsAt,
+    taken: &mut Option<Message>,
+) -> Settled<Interrupt> {
+    let job = ps.job();
+    let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
+        // (the server's end is destroyed: the wait ends with PEER_CLOSED)
+        return refused(Interrupt::Take);
+    };
+    // (unread: the request is in the queue, and no read holds it or has it out; anything else is a read that has begun)
+    let unread = serial.filter(|s| {
+        p.peer == Some(end)
+            && p.queue.get(s).is_some_and(|m| {
+                (cfg!(feature = "fault-withdraw-ignores-out") || !m.is_held()) && m.caller.is_some()
+            })
+    });
+    let Some(serial) = unread else {
+        mc.calls.park_link(id);
+        return refused(Interrupt::Parked);
+    };
+    if !withdraw_request(cx, p, (to, serial), job, jobs, taken) {
+        mc.calls.park_link(id);
+        return refused(Interrupt::Parked);
+    }
+    mc.calls.discard(&id);
+    Settled {
+        out: Interrupt::Withdrawn,
+        changed: true,
+        asserted: 0,
+        arrived: None,
+    }
+}
+
+/// The unread request `serial` out of the server's queue `p` into `taken`: the room and the charge given back, its references out of flight. False (nothing
+/// changed) when it is not there. A frame of its own (KT13).
+#[inline(never)]
+fn withdraw_request(
+    cx: &crate::observe::SettleCx<'_, KObj>,
+    p: &mut Channel,
+    (to, serial): (ObjId, u64),
+    job: Option<JobId>,
+    jobs: &mut dyn JobsAt,
+    taken: &mut Option<Message>,
+) -> bool {
+    let Some(m) = p.take(serial) else {
+        return false;
+    };
+    p.lower_maps(lent_places(cx.shared, to));
+    let cost = m.charged();
+    cx.shared.meter_sub(cost);
+    if let Some(j) = job {
+        jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+    }
+    // (the references leave flight for the caller's table: the count lowered before the shade, as a read's take-out, SW1)
+    for e in &m.handles {
+        cx.shared.infl_out(e.obj);
+        cx.shared.shade(e.obj);
+    }
+    *taken = Some(m);
+    true
+}
+
+/// A `channel_call` whose reply could not be copied out (a buffer that is not writable, a table with no room, no memory, a buffer too small) is **kept**, not ended
+/// (CALL3): its reply stays staged in the record, the call is parked, and `channel_call_resume` takes the reply with buffers that work. False, and nothing
+/// changed, for a call that has no staged reply (or no record): it ends as it did.
+pub fn call_keep(v: &mut View<'_, KObj>, end: ObjId, id: u64) -> bool {
+    v.with_obj(end, |o| {
+        let Some(map) = o.call_map() else {
+            return false;
+        };
+        if !map
+            .get(&id)
+            .is_some_and(|r| matches!(r.state, CallState::Replied) && !r.reply.is_held())
+        {
+            return false;
+        }
+        map.park_link(id);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// What a resume of a parked call found (CALL3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    /// The call's number in the donation graph: the thread is in this call again.
+    pub call_no: u64,
+    /// The thread that read the request, if it has been read and the thread is known: the caller lends its priority to it again.
+    pub reader: Option<crate::sched::Tid>,
+}
+
+/// Call `id` of `end`, parked by thread `tid`, is resumed (CALL3): it is taken off the end's list of parked calls, and the wait for its reply is the caller's
+/// again. BAD_STATE for an id that names no call this thread parked (no record, not parked, or another thread's): nothing changes. O(log n) in the end's calls.
+pub fn call_resume(
+    v: &View<'_, KObj>,
+    end: ObjId,
+    id: u64,
+    tid: crate::sched::Tid,
+) -> Result<Resumed, Status> {
+    v.with_obj(end, |o| {
+        let map = o.call_map().ok_or(Status::BadState)?;
+        let r = map.get(&id).ok_or(Status::BadState)?;
+        if !r.parked || r.tid != tid {
+            return Err(Status::BadState);
+        }
+        let out = Resumed {
+            call_no: r.call_no,
+            reader: match r.state {
+                CallState::Read { reader } if reader != 0 => Some(reader),
+                _ => None,
+            },
+        };
+        map.park_unlink(id);
+        Ok(out)
+    })
+    .unwrap_or(Err(Status::BadState))
+}
+
+/// How many parked calls of one end `abandon_through` looks at in one take of the end's lock, and ends in one go.
+const ABANDON_VISIT: usize = 64;
+const ABANDON_BATCH: usize = 16;
+
+/// Handles to `obj` were removed (`end_bindings_made_through`): the parked calls of the end that were made through one of them are **abandoned** (CALL3: closing the
+/// handle a call was made through ends it): each record is removed as `call_end` does, its reply freed and its handles released, and a late reply to it is
+/// CALLER_GONE. The end's own list of parked calls is walked, in takes of at most [`ABANDON_VISIT`] records, and nothing else of the end's calls: an end with none
+/// parked costs one look.
+fn abandon_through(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    obj: ObjId,
+    gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
+) {
+    let mut cursor = 0u64;
+    loop {
+        let mut ids = [0u64; ABANDON_BATCH];
+        let mut found = 0usize;
+        let mut next = 0u64;
+        let seen = v.with_obj(obj, |o| {
+            let map = o.call_map_ref()?;
+            // (a cursor that names no parked record any more starts the walk again: what was ended is gone from the list, so the walk goes on)
+            let mut cur = if cursor != 0 && map.get(&cursor).is_some_and(CallRec::is_parked) {
+                cursor
+            } else {
+                map.first_parked()
+            };
+            let mut visited = 0usize;
+            while cur != 0 && visited < ABANDON_VISIT && found < ABANDON_BATCH {
+                let r = map.get(&cur)?;
+                if gone.contains(&(obj, r.via.table, r.via.handle)) {
+                    if let Some(slot) = ids.get_mut(found) {
+                        *slot = cur;
+                        found = found.saturating_add(1);
+                    }
+                }
+                cur = r.pnext;
+                visited = visited.saturating_add(1);
+            }
+            next = cur;
+            Some(())
+        });
+        if seen.flatten().is_none() {
+            return;
+        }
+        for &id in ids.iter().take(found) {
+            call_end_if(v, obj, id, jobs, true);
+        }
+        if next == 0 {
+            return;
+        }
+        cursor = next;
+    }
+}
+
+/// The commit of an enqueue: a call's request holds its handles' slots, any other message frees them. A frame of its own (KT13).
+#[inline(never)]
+fn commit_all(
+    reg: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    handles: &[Handle],
+    gone: &[ObjId],
+    call: bool,
+) {
+    if call {
+        hold_all(reg, table, handles, gone);
+    } else {
+        finish_all(reg, table, handles, gone);
+    }
+}
+
+/// A call request's commit (CALL3): `handle_gone` for each handle's object, and each slot **kept held** for the withdraw ([`HandleTable::hold_transfer`]). A frame of
+/// its own (KT13).
+#[inline(never)]
+fn hold_all(reg: &mut View<'_, KObj>, table: &mut HandleTable, handles: &[Handle], gone: &[ObjId]) {
+    for (&h, &obj) in handles.iter().zip(gone.iter()) {
+        table.hold_transfer(reg, h, obj);
     }
 }
 
@@ -3015,7 +3350,8 @@ fn enqueue_message(
 ) -> Result<(), HotError> {
     let cost = msg.as_ref().map_or(0, Message::cost);
     // (a `channel_call`'s record is made on the sender's end in this take, and its wait for the reply registered: room in its map first, before anything changes)
-    let call = reg.answer().call.map(|c| (c.tid, c.call_no));
+    let call = reg.answer().call.map(|c| (c.tid, c.call_no, c.via));
+    let call = &call;
     let hint = route.from_hint().then_some(route.to());
     let to = route.to();
     let r = reg.with_pair_settled(to, Some(route.from()), |cx, ps, me| {
@@ -3036,6 +3372,9 @@ fn pop_reply_handles(
     out: &mut [ObjId],
     mut n: usize,
 ) -> usize {
+    if calls.replied_count() == 0 {
+        return n;
+    }
     for rec in calls.values_mut() {
         if !matches!(rec.state, CallState::Replied) {
             continue;
@@ -3070,7 +3409,11 @@ fn enqueue_take(
         Option<&mut crate::object::Slot<KObj>>,
     ),
     msg: &mut Option<Message>,
-    (jobs, call, cost): (&mut dyn JobsAt, Option<(u64, u64)>, usize),
+    (jobs, call, cost): (
+        &mut dyn JobsAt,
+        &Option<(u64, u64, crate::observe::Via)>,
+        usize,
+    ),
     (to, hinted): (ObjId, bool),
 ) -> Settled<Result<(), HotError>> {
     let made = match enqueue_pre(cx, (ps, me.as_deref_mut()), msg, call, (to, hinted)) {
@@ -3103,9 +3446,9 @@ fn enqueue_pre(
         Option<&mut crate::object::Slot<KObj>>,
     ),
     msg: &mut Option<Message>,
-    call: Option<(u64, u64)>,
+    call: &Option<(u64, u64, crate::observe::Via)>,
     (to, hinted): (ObjId, bool),
-) -> Result<Option<(CallTag, u64)>, HotError> {
+) -> Result<Option<(CallTag, u64, crate::observe::Via)>, HotError> {
     // (a route by the peer hint holds only if the sender's end, live and locked, names that peer; OBJ_ID equality covers the generation)
     if hinted {
         let names = me.as_deref().and_then(|s| s.obj.as_ref());
@@ -3130,10 +3473,10 @@ fn call_tagged(
     may_grow: bool,
     me: Option<&mut crate::object::Slot<KObj>>,
     msg: &mut Option<Message>,
-    call: Option<(u64, u64)>,
+    call: &Option<(u64, u64, crate::observe::Via)>,
     serial: u64,
-) -> Result<Option<(CallTag, u64)>, HotError> {
-    let Some((tid, call_no)) = call else {
+) -> Result<Option<(CallTag, u64, crate::observe::Via)>, HotError> {
+    let Some((tid, call_no, via)) = *call else {
         return Ok(None);
     };
     let mut me = me;
@@ -3149,7 +3492,7 @@ fn call_tagged(
     if let Some(m) = msg.as_mut() {
         m.caller = Some(tag);
     }
-    Ok(Some((tag, serial)))
+    Ok(Some((tag, serial, via)))
 }
 
 /// The call's record made on its caller's end `mc` (the room was made by `call_room`) and the end's counter advanced. A frame of its own (KT13).
@@ -3157,16 +3500,16 @@ fn call_tagged(
 fn call_made(
     st: &mut Settled<Result<(), HotError>>,
     me: Option<&mut crate::object::Slot<KObj>>,
-    made: Option<(CallTag, u64)>,
+    made: Option<(CallTag, u64, crate::observe::Via)>,
 ) {
-    let (Ok(()), Some((tag, serial))) = (&st.out, made) else {
+    let (Ok(()), Some((tag, serial, via))) = (&st.out, made) else {
         return;
     };
     // (the request is queued: the record of its call, in the same hold, so the reply that follows finds it; `call_room` made the room)
     if let Some(KObj::Channel(mc)) = me.and_then(|s| s.obj.as_mut()) {
         mc.next_call = tag.id.saturating_add(1);
         mc.calls
-            .insert_reserved(tag.id, CallRec::new(tag.tid, tag.call_no, serial));
+            .insert_reserved(tag.id, CallRec::new(tag.tid, tag.call_no, serial, via));
         st.arrived = Some(Arrival::Call(tag.id));
     }
 }
@@ -4911,6 +5254,8 @@ pub fn end_bindings_made_through(
         }
         last = Some(obj);
         end_object_bindings(&mut reg.view(), jobs, obj, &gone);
+        // (the parked calls made through a removed handle of this end, CALL3)
+        abandon_through(&mut reg.view(), jobs, obj, &gone);
     }
 }
 

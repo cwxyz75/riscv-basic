@@ -1002,6 +1002,9 @@ fn leave_record(
     // (a reader of its own process's record: no step below reaches a switch point)
     let _pin = klock::kdomain::pin();
     let mut left = retire_thread(s, tid)?;
+    if let Some(mut p) = left.parked.take() {
+        abandon_parked(s, &mut p);
+    }
     let (pid, tobj) = (left.pid, left.obj);
     pi_thread_gone(s.shared, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
     let (detached, first, code) = account_leave(s, pid, tobj, code, whole)?;
@@ -1012,6 +1015,17 @@ fn leave_record(
         ipc::thread_mark_terminated(&mut s.objs(), o, code);
     }
     Some((pid, detached, left.alive, first))
+}
+
+/// The calls the leaving thread kept parked end with it (CALL3): each record leaves its end, a reply staged in it is freed with its handles closed, and a later
+/// reply is CALLER_GONE. The array of four is all it walks. A frame of its own (KT13).
+#[inline(never)]
+fn abandon_parked(s: &mut ksys::ProcCx<'_>, parked: &mut kcore::parkedset::ParkedSet) {
+    for r in parked.drain() {
+        let objs = &mut s.objs();
+        ipc::call_end(&mut objs.view(), r.end, r.id, &mut kmem::lazy_jobs());
+        objs.release_noted();
+    }
 }
 
 /// The leaving thread's accounts in its process and its job, while it is still one of the process's threads: its process's `detached`, whether this

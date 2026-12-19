@@ -108,16 +108,16 @@ pub use vmo::{
     LINKS_STAT_MAX,
 };
 pub use wait::{
-    channel_call_end, channel_call_ready, channel_call_reply, channel_call_reply_deferred,
-    channel_call_send, channel_call_send_staged, channel_call_waits_again, encode_record,
-    futex_flags, futex_pi_maps_shared, futex_pi_peek, futex_pi_resolve, futex_pi_word_of_owner,
-    futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
-    futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
-    futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
-    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, pi_make_again,
-    port_poll_many, port_wait_many_check, port_wait_many_report, reply_wait_args,
-    reply_wait_record, Call, FutexCheck, FutexFlags, FutexWord, ObjectWait, PiWord, ReplyWait,
-    RequeueWord, WakeArgs,
+    channel_call_end, channel_call_keep_failed, channel_call_ready, channel_call_reply,
+    channel_call_reply_deferred, channel_call_resume, channel_call_send, channel_call_send_staged,
+    channel_call_waits_again, encode_record, futex_flags, futex_pi_maps_shared, futex_pi_peek,
+    futex_pi_resolve, futex_pi_word_of_owner, futex_pi_word_poisoned, futex_pi_word_present,
+    futex_requeue, futex_requeue_resolve, futex_wait_check, futex_wait_enqueue, futex_wait_report,
+    futex_wait_resolve, futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in,
+    futex_wake_key, futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report,
+    pi_make_again, port_poll_many, port_wait_many_check, port_wait_many_report, reply_wait_args,
+    reply_wait_record, Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord,
+    ReplyWait, RequeueWord, WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -141,15 +141,16 @@ pub type ReplyErr = (Status, Option<u64>, Option<u64>);
 /// A syscall's reply: the success values (`a1`, `a2`) or a failure.
 pub type Reply = Result<(Option<u64>, Option<u64>), ReplyErr>;
 
-/// The five calls that answer QUOTA or NO_MEMORY at once and wait for nothing, and so **ask** the collector for a pass when they refuse (SFU7, OD306): `vmo_create`,
-/// `process_create`, `thread_spawn`, `job_create` and `channel_write` (its refusal for the queue meter: QUOTA for the peer's job, NO_MEMORY for the budget). (The six
-/// creating calls of KSC6 wait for the pass and are not here.)
-pub const ASK_ON_REFUSAL: [usize; 5] = [
+/// The six calls that answer QUOTA or NO_MEMORY at once and wait for nothing, and so **ask** the collector for a pass when they refuse (SFU7, OD306): `vmo_create`,
+/// `process_create`, `thread_spawn`, `job_create`, `channel_write` and `channel_reply` (their refusal for the queue meter: QUOTA for the peer's job, NO_MEMORY for the
+/// budget; a reply is staged in the call's record, which the same meter counts, CALL2). (The six creating calls of KSC6 wait for the pass and are not here.)
+pub const ASK_ON_REFUSAL: [usize; 6] = [
     abi::syscall::VMO_CREATE,
     abi::syscall::PROCESS_CREATE,
     abi::syscall::THREAD_SPAWN,
     abi::syscall::JOB_CREATE,
     abi::syscall::CHANNEL_WRITE,
+    abi::syscall::CHANNEL_REPLY,
 ];
 
 /// Is `n` one of [`ASK_ON_REFUSAL`]'s calls?
@@ -198,6 +199,8 @@ pub struct ObjCtx<'a> {
 pub struct JobCtx<'a> {
     pub o: ObjCtx<'a>,
     pub jobs: &'a mut dyn JobsAt,
+    /// For a staged `channel_reply` that staged its reply: the call it answered (as [`Ctx::lent`]), for the caller to end the lend. Set by that call alone.
+    pub lent: Option<kcore::ipc::CallTag>,
 }
 
 /// One calling process, as these calls see it: its handles and address space, and the kernel state the calls act on. User memory
@@ -342,6 +345,8 @@ pub enum LedgerCall {
     Port(usize),
     /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took any object's lock (T215).
     StagedWrite { channel: bool, st: Staged },
+    /// A `channel_reply` whose bytes and handle words the caller copied in before it took any object's lock (CALL3: a big reply's copy is not made under the memory locks).
+    StagedReply(Staged),
     /// `job_set_nonpaged` (the syscall number): the ledger set, no user memory.
     Job(usize),
     /// `memory_pressure_create` (ORG4): a pressure object charged to the caller's job (or the one the call names), for a holder of the root resource.
@@ -366,6 +371,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
         }
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
+        (nr::CHANNEL_REPLY, Some(st)) => Some(LedgerCall::StagedReply(st)),
         (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
         (nr::MEMORY_PRESSURE_CREATE, _) => Some(LedgerCall::Pressure),
         _ => None,
@@ -383,6 +389,9 @@ pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
         }
         LedgerCall::StagedWrite { channel: false, st } => {
             status_reply(socket_write_staged(a, c, st).map(|n| (Some(n as u64), None)))
+        }
+        LedgerCall::StagedReply(st) => {
+            status_reply(channel_reply_staged(a, c, st).map(|()| (None, None)))
         }
         LedgerCall::Job(n) => job::job_ledger_call(n, a, c),
         LedgerCall::Pressure => ipc_pressure(a, c),
@@ -843,6 +852,27 @@ fn reply_send<M: PhysMem>(
         data,
         &handle_list(raw)?,
         c.mem.ledger(),
+        &mut |tid, call_no| answered = Some(kcore::ipc::CallTag { tid, call_no, id }),
+    );
+    c.lent = answered;
+    r
+}
+
+/// `channel_reply` with its reply staged (CALL3): the same checks and send as [`channel_reply`], over the ledger alone.
+#[inline(never)]
+fn channel_reply_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<(), Status> {
+    let w = [a[0], a[2], a[3], a[4], a[5], 0];
+    channel_write_checks(&w, &c.o.handles)?;
+    let id = a[1];
+    let mut answered = None;
+    let r = ipc::channel_reply_in(
+        &mut c.o.objs,
+        c.o.handles.table(),
+        h(a, 0),
+        id,
+        &st.data,
+        &handle_list(&st.handles)?,
+        c.jobs,
         &mut |tid, call_no| answered = Some(kcore::ipc::CallTag { tid, call_no, id }),
     );
     c.lent = answered;

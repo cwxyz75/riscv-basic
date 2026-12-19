@@ -413,7 +413,11 @@ pub fn narrow_call(
         return Some(r);
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    let mut c = JobCtx { o, jobs };
+    let mut c = JobCtx {
+        o,
+        jobs,
+        lent: None,
+    };
     Some(ksys::ledger_call(call, a, &mut c))
 }
 
