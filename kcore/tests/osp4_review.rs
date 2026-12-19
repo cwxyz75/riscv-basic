@@ -197,7 +197,7 @@ fn a_sent_object_has_one_reference_per_holder_at_every_step() {
         assert!(filled < 100_000, "the queue fills");
     }
     assert_eq!(
-        channel_write(&mut reg, &mut t, a, b"x", &[ev]).unwrap_err(),
+        channel_write(&mut reg, &mut t, a, &big, &[ev]).unwrap_err(),
         Status::ShouldWait
     );
     assert!(t.get(ev).is_ok(), "the handle stays in the table");
@@ -378,9 +378,9 @@ fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
         (6, 0),
         "the message behind the held one"
     );
-    // and a txid read of the held one does not find it either
+    // and a read of a reply id that names no call finds nothing
     assert_eq!(
-        channel_take(&mut reg, &t, b, Some(u32::from_le_bytes(*b"firs")), 64, 4).unwrap_err(),
+        channel_take(&mut reg, &t, b, Some(7), 64, 4).unwrap_err(),
         ReadError::Status(Status::ShouldWait)
     );
     channel_abort(&mut reg, held);

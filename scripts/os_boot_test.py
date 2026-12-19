@@ -79,7 +79,7 @@ REQUIRED = [
     "system_suspend_is_gated_and_not_supported_without_the_firmware",
     "system_set_placement_needs_the_resource_and_changes_the_policy",
     "channel_buffer_too_small_keeps_message", "buffers_are_validated_before_a_read",
-    "channel_txid_read", "channel_peer_closed", "user_cannot_forge_kernel_lines",
+    "a_plain_message_with_a_txid_wakes_no_call", "channel_peer_closed", "user_cannot_forge_kernel_lines",
     "rights_cannot_be_widened", "stack_grows_lazily", "syscall_layer_bounds",
     "cycles_do_not_grow_memory",
     "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",

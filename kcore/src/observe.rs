@@ -59,8 +59,8 @@ pub enum ObsKind {
     /// A `port_wait`: a thread that will take from the port when it wakes. It is filed in the port's buckets ([`PortWaiters`], IPF2), not on a list
     /// of observers, and woken by the port's rule ([`crate::portwait::wake_waiters`]; PW).
     Poller(u32),
-    /// The reply with this transaction id on a channel end (a `channel_call`), or the peer going.
-    Call(u32),
+    /// A `channel_call`'s wait for its call's reply (the call's id, which the call's record on the channel end is keyed by), or the peer going.
+    Call(u64),
 }
 
 /// The priorities a port's waiters are filed under (0 to 63).
@@ -269,29 +269,90 @@ impl Via {
     };
 }
 
-/// A call's entry in its end's map.
-#[derive(Clone, Copy)]
-pub struct CallEnt {
-    /// The waiters, chained through `Rec::cnext` (`NIL`: none; after the reply woke them the entry stays, with the serial, until the reply is read).
-    head: u32,
-    /// The serial of the reply, once it was queued.
-    serial: Option<u64>,
-    /// How many replies with this number were queued since the entry was made and not yet read (a read of one not counted here may undercount: the
-    /// entry then goes early and a read by number scans, as it does for a number no call waited for).
-    queued: u32,
+/// The tag a `channel_call` request carries from the caller to the reader (CALL2, OD421): the calling thread, that thread's number for the call (DC1: it names
+/// this call among the thread's, so that a request left queued by an earlier call, read later, is not mistaken for the live one) and the call's **reply id**,
+/// which the kernel issued for it on the caller's end and the reader is given by its read. The kernel never reads the request's bytes for any of this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallTag {
+    pub tid: Tid,
+    pub call_no: u64,
+    pub id: u64,
 }
 
-/// A channel end's calls, by transaction id (OSP4 phase 2: in the end's own body, under its lock, `Object::call_map`; it goes with the end).
-pub type CallMap = FMap<u32, CallEnt>;
+/// What a live call is at: its request still in the server's queue, read by the server, or answered.
+pub enum CallState {
+    /// The request is in the server's queue as the message `serial`.
+    Queued { serial: u64 },
+    /// A read took the request: the call may be answered. The thread that read it is lent the caller's priority (DC1) until the reply.
+    Read,
+    /// The server's reply is staged here (in `CallRec::reply`), **not in any queue**, charged to the caller's end's job as queued data is. A read of it in
+    /// progress holds it (`Message::is_held`).
+    Replied,
+    /// The reply was taken (a read of it took it out of the record, to be copied out and published): the call may not be answered again. The record goes with
+    /// the call's end.
+    Done,
+}
 
-/// A call map's entry for `txid` is done with (no waiter, no reply counted): it goes.
-fn call_tidy(map: &mut CallMap, txid: u32) {
-    if map
-        .get(&txid)
-        .is_some_and(|e| e.head == NIL && e.queued == 0)
-    {
-        map.remove(&txid);
+/// A call's record on the **caller's** end (CALL2, OD421), made in the same hold of the pair's locks that queues the request and removed when the call ends.
+/// It is the one place a reply goes to and the one thing a waiter waits for: one record, one waiter.
+pub struct CallRec {
+    /// The calling thread, and its number for the call (the donation graph's).
+    pub tid: Tid,
+    pub call_no: u64,
+    pub state: CallState,
+    /// The staged reply, when `state` is `Replied` (else an empty message, no allocation). Kept in place and swapped in and out, never moved through a frame (a
+    /// message is a hundred bytes: KT13).
+    pub(crate) reply: crate::ipc::Message,
+    /// The observer record that waits for the reply (`NIL`: none registered now); the reply wakes it in the same hold that stages the reply.
+    pub(crate) waiter: u32,
+}
+
+impl CallRec {
+    /// A record for a call just sent, its request queued as `serial`.
+    pub fn new(tid: Tid, call_no: u64, serial: u64) -> CallRec {
+        CallRec {
+            tid,
+            call_no,
+            state: CallState::Queued { serial },
+            reply: crate::ipc::Message::empty(),
+            waiter: NIL,
+        }
     }
+
+    /// Did a read of the request mark the call, and is it still unanswered (a reply is accepted)?
+    pub fn is_read(&self) -> bool {
+        matches!(self.state, CallState::Read)
+    }
+
+    /// The reply staged here, if any.
+    pub fn reply(&self) -> Option<&crate::ipc::Message> {
+        matches!(self.state, CallState::Replied).then_some(&self.reply)
+    }
+
+    /// Is a reply staged here that no read of it holds (what a waiter is woken for)?
+    pub fn replied(&self) -> bool {
+        self.reply().is_some_and(|m| !m.is_held())
+    }
+}
+
+/// What ending a call leaves to give back ([`View::call_remove`]): a staged reply's charge and its handle entries (none when no reply was staged), and the end's job.
+pub struct CallEnded {
+    pub cost: usize,
+    pub handles: alloc::vec::Vec<crate::handle::Entry>,
+    pub job: Option<crate::job::JobId>,
+}
+
+/// A channel end's calls, by reply id (OSP4 phase 2: in the end's own body, under its lock, `Object::call_map`; it goes with the end).
+pub type CallMap = FMap<u64, CallRec>;
+
+/// What a call's request asks of the take that queues it: the caller (a thread and its number for the call), and the observer record that is to wait for the reply
+/// (registered in that same take, on the caller's end, through the handle `via`; `None`: no registration is made, the caller registers when it sleeps).
+#[derive(Clone, Copy, Debug)]
+pub struct CallStart {
+    pub tid: Tid,
+    pub call_no: u64,
+    pub rec: Option<u32>,
+    pub via: Via,
 }
 
 /// What a mutation (or a section of them) asks the caller to do once the locks are let go: the threads to wake, by id, and the ports whose ready list
@@ -447,12 +508,15 @@ pub struct Answer {
     owed: bool,
     /// A removed handle's binding note found no room (a defect: the room is prepaid).
     gone_short: u32,
-    /// A `Call` registration to make on the **peer** slot of the next [`View::with_pair_settled`] whose mutation changed something, in that take (a
-    /// `channel_call`'s request queued and its caller's wait for the reply registered in one take: OSP4 part 3): the record, the transaction id and
-    /// the handle. The mutation made the room in the end's map (`SettleCx::may_grow`, or `FMap::has_room`).
-    pub(crate) call: Option<(u32, u32, Via)>,
-    /// Whether that registration was made (false: the reply was already counted, or the mutation changed nothing).
+    /// A `channel_call`'s request to queue (CALL2): the calling thread and its number for the call, and the observer record that waits for the reply with the
+    /// handle it waits through. The next [`View::with_pair_settled`] whose mutation queues the request makes the call's record on the **peer** slot (the
+    /// caller's end) in that take, and registers the wait there, so the reply, which can only follow the request, finds both (PK1). The mutation made the room
+    /// in the end's map (`SettleCx::may_grow`, or `FMap::has_room`).
+    pub(crate) call: Option<CallStart>,
+    /// Whether that registration was made (false: no observer record was named, or the mutation changed nothing).
     pub(crate) call_registered: bool,
+    /// The reply id the request's take issued (0: none, the take refused or the request is no call's), read by the caller of the take.
+    pub(crate) call_id: u64,
     /// References the call holds and could not give back (a hot read whose copy failed after its channel end was destroyed: the message it would put
     /// its handles back into is gone), for the full path to release (`Registry::release`, which may destroy). Room for `MAX_MSG_HANDLES`, prepaid.
     release: ChunkVec<ObjId>,
@@ -478,6 +542,7 @@ impl Answer {
             gone_short: 0,
             call: None,
             call_registered: false,
+            call_id: 0,
             release: ChunkVec::new(),
             flush: 0,
         }
@@ -780,11 +845,15 @@ pub(crate) struct SettleCx<'a, T: Object> {
     pub may_grow: bool,
 }
 
-/// What a mutation under [`View::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
-/// signals of the object it asserted (WOB3) and the reply it queued on it (`(txid, serial)`: the calls waiting for it are woken in the same take).
-/// `Settled::arrived`'s serial for a reply that was queued and counted already and is readable again (a held read's abort): its calls are woken, nothing
-/// is counted (OSP4 part 3, review M5). No message's serial reaches it.
-pub(crate) const REWAKE: u64 = u64::MAX;
+/// What a mutation of a channel end made of a call (CALL2), in the take that did it (`Settled::arrived`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// A reply was staged in the call `id`'s record on the first slot (the caller's end): the call's waiter is woken in the same take.
+    Reply(u64),
+    /// The call `id` was made on the **second** slot (the caller's end, the peer of the one the request was queued on): its wait is registered there in the same take
+    /// (`Answer::call`).
+    Call(u64),
+}
 
 /// What [`View::tell_bound`] did: whether its `f` ran and said go on (the binding was told), and whether the object's list took an insert with no room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -793,11 +862,13 @@ pub struct Told {
     pub short: bool,
 }
 
+/// What a mutation under [`View::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
+/// signals of the object it asserted (WOB3) and the call's event it made (`arrived`).
 pub(crate) struct Settled<R> {
     pub out: R,
     pub changed: bool,
     pub asserted: u32,
-    pub arrived: Option<(u32, u64)>,
+    pub arrived: Option<Arrival>,
 }
 
 /// The observer state a section reaches under the lock of the list in hand: the records, the counts and the caller's answer.
@@ -964,18 +1035,17 @@ impl<'a, T: Object> View<'a, T> {
         self.shared.recs.set_matched(rec, 0);
         // (on the object's list, and a call in its end's map, in one take of its lock; a port's waiters are under its second lock, taken after)
         let cells = self.cells();
-        let may_alloc = self.ans.own;
         let mut obs = self.obs();
-        // (0: gone, 1: registered, 2: a port, 3: the predicate holds already, 4: no room for a call's entry)
+        // (0: gone, 1: registered, 2: a port, 3: the predicate holds already)
         let mut state = 0u8;
         cells.with(obj.index(), &mut |s| {
-            state = register_in_slot(&mut obs, s, rec, obj, kind, via, may_alloc);
+            state = register_in_slot(&mut obs, s, rec, obj, kind, via);
         });
         if state == 2 {
             state = 0;
             cells.with_q_of(obj, &mut |q| {
                 if let Some((ol, sig)) = T::q_list(q) {
-                    if met(kind, *sig, None, None) {
+                    if met(kind, *sig, None) {
                         state = 3;
                         return;
                     }
@@ -986,11 +1056,7 @@ impl<'a, T: Object> View<'a, T> {
                 }
             });
         }
-        match state {
-            4 if may_alloc => Err(Refused::NoMem),
-            4 => Err(Refused::Full),
-            s => Ok(s == 1),
-        }
+        Ok(state == 1)
     }
 
     /// Record `rec` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one. Takes the lock of the list it
@@ -1623,31 +1689,49 @@ impl<'a, T: Object> View<'a, T> {
         cells.with_q_of(port, &mut |q| settle_q_in::<T>(cells, &mut obs, q, port));
     }
 
-    /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
-    /// (their registrations removed; the entry stays, with the serial, until the reply is read: `call_taken`). One take of the end's lock.
-    pub fn call_arrived(&mut self, end: ObjId, txid: u32, serial: u64) {
-        if !self.observing() {
-            return;
-        }
+    /// Call `id` on channel end `end` is over: its record is removed in one take of the end's lock, with its waiter's registration if it is still on the end's list
+    /// (a call that ends for any reason but a reply it woke for: a deadline, an interrupt, a kill, the peer going). What a reply staged in it was charged and its
+    /// handles (the caller's to give back and to release), and the end's job; `None` when the call has no record on this end (its end went with it, or
+    /// it ended already: every path that ends a call comes here, so ending twice is harmless).
+    pub fn call_remove(&mut self, end: ObjId, id: u64) -> Option<CallEnded> {
         let cells = self.cells();
+        let observing = self.observing();
         let mut obs = self.obs();
+        let mut out = None;
         cells.with(end.index(), &mut |s| {
-            if s.gen == end.gen() {
-                obs.call_arrived_in(s, txid, serial);
+            if s.gen != end.gen() {
+                return;
             }
-        });
-    }
-
-    /// The message with `serial` was taken from `end`'s queue (its first four bytes were `txid`): a call's entry for it is complete.
-    pub fn call_taken(&self, end: ObjId, txid: u32, serial: u64) {
-        if !self.observing() {
-            return;
-        }
-        self.with_obj(end, |o| {
-            if let Some(m) = o.call_map() {
-                call_taken_in(m, txid, serial);
+            let job = s.job();
+            let Slot { ol, obj, .. } = s;
+            let Some(map) = obj.as_mut().and_then(|o| o.call_map()) else {
+                return;
+            };
+            let Some(rec) = map.get_mut(&id) else {
+                return;
+            };
+            let waiter = rec.waiter;
+            let (cost, handles) = if matches!(rec.state, CallState::Replied) {
+                (rec.reply.charged(), core::mem::take(&mut rec.reply.handles))
+            } else {
+                (0, alloc::vec::Vec::new())
+            };
+            map.discard(&id);
+            if observing && waiter != NIL {
+                let of = ListOf {
+                    index: end.index(),
+                    q: false,
+                };
+                // (a record that was woken is not on the list: `unregister_in` leaves one that is on no list of this object alone)
+                if obs.recs.get(waiter).is_some_and(|r| {
+                    r.on.is_some_and(|on| on.obj == end && on.kind == ObsKind::Call(id))
+                }) {
+                    obs.unregister_in(ol, None, waiter, of);
+                }
             }
+            out = Some(CallEnded { cost, handles, job });
         });
+        out
     }
 
     /// A handle to `obj` was removed: the observers registered through it are removed and woken (they return BAD_HANDLE); those registered through
@@ -1778,7 +1862,6 @@ fn register_in_slot<T: Object>(
     obj: ObjId,
     kind: ObsKind,
     via: Via,
-    may_alloc: bool,
 ) -> u8 {
     if s.gen != obj.gen() || s.obj.is_none() {
         return 0;
@@ -1789,47 +1872,17 @@ fn register_in_slot<T: Object>(
     let Slot {
         ol, obj: o, sig, ..
     } = s;
-    let ready = match kind {
-        ObsKind::Call(txid) => o.as_ref().and_then(|o| o.reply_ready(txid)),
-        _ => None,
-    };
-    let mut map = o.as_mut().and_then(|o| o.call_map());
-    if met(kind, *sig, map.as_deref(), ready) {
+    let map = o.as_mut().and_then(|o| o.call_map());
+    if met(kind, *sig, map.as_deref()) {
         return 3;
-    }
-    // (a call's room in the end's own map, made in the take that inserts into it on the registry's own path: OSP4 review finding 5; a caller's view
-    // allocates under no lock and sends the call to the full path instead)
-    if let (ObsKind::Call(_), Some(m)) = (kind, map.as_deref_mut()) {
-        let room = if may_alloc {
-            m.reserve(1).is_ok()
-        } else {
-            m.has_room(1)
-        };
-        if !room {
-            return 4;
-        }
     }
     obs.recs.set_on(rec, Some(On { obj, kind, via }));
     obs.recs.set_q(rec, false);
     obs.append_in(ol, rec);
-    if let ObsKind::Call(txid) = kind {
-        // (callers waiting for one number on one end are woken together: the entry chains them)
-        if let Some(map) = map {
-            let head = match map.get_mut(&txid) {
-                Some(e) => core::mem::replace(&mut e.head, rec),
-                None => {
-                    map.insert_reserved(
-                        txid,
-                        CallEnt {
-                            head: rec,
-                            serial: None,
-                            queued: 0,
-                        },
-                    );
-                    NIL
-                }
-            };
-            obs.recs.set_cnext(rec, head);
+    if let (ObsKind::Call(id), Some(map)) = (kind, map) {
+        // (the call's record names its waiter: one record, one waiter. A call with no record on this end is over: `met` said so)
+        if let Some(c) = map.get_mut(&id) {
+            c.waiter = rec;
         }
     }
     1
@@ -1848,6 +1901,9 @@ fn pair_settle_in<T: Object, R>(
 ) -> R {
     let st = f(cx, a, b.as_deref_mut());
     let call = obs.ans.call.take();
+    if let Some(Arrival::Call(id)) = st.arrived {
+        obs.ans.call_id = id;
+    }
     if obs.oc.on() && st.changed {
         settled_in(
             cells,
@@ -1871,20 +1927,16 @@ fn settled_in<T: Object>(
     (id, peer): (ObjId, Option<ObjId>),
     a: &mut Slot<T>,
     mut b: Option<&mut Slot<T>>,
-    (asserted, arrived, call): (u32, Option<(u32, u64)>, Option<(u32, u32, Via)>),
+    (asserted, arrived, call): (u32, Option<Arrival>, Option<CallStart>),
 ) {
-    if let Some((txid, serial)) = arrived {
-        if serial == REWAKE {
-            obs.call_wake_in(a, txid, None);
-        } else {
-            obs.call_arrived_in(a, txid, serial);
-        }
+    if let Some(Arrival::Reply(call)) = arrived {
+        obs.call_wake_in(a, call);
     }
     settle_words_in(cells, obs, (id, peer), a, b.as_deref_mut(), asserted);
     // (a call's wait for the reply, on its own end (the peer of the end its request went to), in the take that queued the request: the reply cannot
     // come before it)
-    if let (Some(c), Some(p), Some(bs)) = (call, peer, b) {
-        register_call_in(obs, bs, p, c);
+    if let (Some(Arrival::Call(call)), Some(c), Some(p), Some(bs)) = (arrived, call, peer, b) {
+        register_call_in(obs, bs, p, (c.rec, call, c.via));
     }
 }
 
@@ -1925,10 +1977,10 @@ fn register_call_in<T: Object>(
     obs: &mut Obs<'_>,
     s: &mut Slot<T>,
     end: ObjId,
-    (rec, txid, via): (u32, u32, Via),
+    (rec, id, via): (Option<u32>, u64, Via),
 ) {
-    obs.ans.call_registered =
-        register_in_slot(obs, s, rec, end, ObsKind::Call(txid), via, false) == 1;
+    let Some(rec) = rec else { return };
+    obs.ans.call_registered = register_in_slot(obs, s, rec, end, ObsKind::Call(id), via) == 1;
 }
 
 /// One object of a settle, its lock held: its word `w` stored, its list evaluated and, if any port binds it, its bindings told under their ports'
@@ -2106,12 +2158,12 @@ impl<T: Object> Registry<T> {
         self.shared.obs_counters().registered()
     }
 
-    /// Does a `Call` wait for transaction `txid` on `end`?
-    pub fn obs_call_waits(&self, end: ObjId, txid: u32) -> bool {
+    /// Does a `Call` wait for call `id` on `end` (its record is there and names a waiter)?
+    pub fn obs_call_waits(&self, end: ObjId, id: u64) -> bool {
         self.with_obj(end, |o| {
             o.call_map_ref()
-                .and_then(|m| m.get(&txid))
-                .is_some_and(|e| e.head != NIL)
+                .and_then(|m| m.get(&id))
+                .is_some_and(|e| e.waiter != NIL)
         })
         .unwrap_or(false)
     }
@@ -2123,20 +2175,14 @@ impl<T: Object> Registry<T> {
 
     // --- the mutation side (wrappers over the view) ---
 
-    /// Is a reply with `txid` queued at `end` that a call's entry counted (so a call that registers now must not wait)?
-    pub fn obs_call_replied(&self, end: ObjId, txid: u32) -> bool {
+    /// Is a reply staged in call `id`'s record on `end`, with no read of it holding it (so a call that registers now must not wait)?
+    pub fn obs_call_replied(&self, end: ObjId, id: u64) -> bool {
         self.with_obj(end, |o| {
             o.call_map_ref()
-                .and_then(|m| m.get(&txid))
-                .is_some_and(|e| e.queued > 0)
+                .and_then(|m| m.get(&id))
+                .is_some_and(CallRec::replied)
         })
         .unwrap_or(false)
-    }
-
-    /// The serial of the reply a call on `end` with `txid` received, if it has and it is still queued.
-    pub fn obs_call_serial(&self, end: ObjId, txid: u32) -> Option<u64> {
-        self.with_obj(end, |o| call_serial_in(o.call_map_ref(), txid))
-            .flatten()
     }
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
@@ -2169,7 +2215,7 @@ impl<T: Object> Registry<T> {
                     if sig & abi::signals::PEER_CLOSED != 0 || self.obs_call_replied(on.obj, t) =>
                 {
                     return Err(alloc::format!(
-                        "thread {} waits for the reply {t} on {:?}, which came or whose peer went, and was not woken",
+                        "thread {} waits for the reply of call {t} on {:?}, which came or whose peer went, and was not woken",
                         r.thread,
                         on.obj
                     ));
@@ -2242,49 +2288,45 @@ impl<T: Object> Registry<T> {
                 )
             })
             .count();
-        let mut chained = 0usize;
+        let mut named = 0usize;
         for i in 0..self.cells.len() {
             let Some(end) = self.live_at(i) else { continue };
-            // (the end's map, copied under its lock: the chains are followed after it is let go)
-            let ents: alloc::vec::Vec<(u32, CallEnt)> = self
+            // (the end's waiters, copied under its lock: the records are looked at after it is let go)
+            let ents: alloc::vec::Vec<(u64, u32)> = self
                 .with_obj(end, |o| {
                     o.call_map_ref()
-                        .map(|m| m.iter().map(|(&t, &e)| (t, e)).collect())
+                        .map(|m| m.iter().map(|(&id, c)| (id, c.waiter)).collect())
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
-            for (txid, ent) in ents {
-                if ent.head == NIL && ent.queued == 0 {
-                    return Err("an empty call entry".into());
+            for (id, waiter) in ents {
+                if waiter == NIL {
+                    continue;
                 }
-                let mut cur = ent.head;
-                while cur != NIL {
-                    match self.shared.recs.get(cur).filter(|r| r.thread != u64::MAX) {
-                        Some(r) => match r.on {
-                            Some(On {
-                                obj,
-                                kind: ObsKind::Call(t),
-                                ..
-                            }) if obj == end && t == txid => {}
-                            _ => {
-                                return Err(
-                                    "the call map names a record that does not wait for it".into()
-                                )
-                            }
-                        },
-                        None => {
-                            return Err("the call map names a record that does not exist".into())
+                match self
+                    .shared
+                    .recs
+                    .get(waiter)
+                    .filter(|r| r.thread != u64::MAX)
+                {
+                    Some(r) => match r.on {
+                        Some(On {
+                            obj,
+                            kind: ObsKind::Call(t),
+                            ..
+                        }) if obj == end && t == id => {}
+                        _ => {
+                            return Err(
+                                "the call map names a record that does not wait for it".into()
+                            )
                         }
-                    }
-                    chained = chained.saturating_add(1);
-                    if chained > self.shared.recs.capacity() {
-                        return Err("a call chain loops".into());
-                    }
-                    cur = self.shared.recs.cnext(cur);
+                    },
+                    None => return Err("the call map names a record that does not exist".into()),
                 }
+                named = named.saturating_add(1);
             }
         }
-        if waiting != chained {
+        if waiting != named {
             return Err("the call map and the registrations disagree".into());
         }
         Ok(())
@@ -2405,17 +2447,15 @@ pub(crate) fn stored_signals_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) 
 }
 
 /// Does the predicate of `kind` hold of an object whose stored word is `word` (and, for a `Call`, whose end's map is `map`)? What a waiter would be woken
-/// for (`Obs::eval_in`, `call_arrived_in`): a registration asks it under the list's lock, so a record is never appended to wait for what is already
-/// true.
-pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>, ready: Option<bool>) -> bool {
+/// for (`Obs::eval_in`, `call_wake_in`): a registration asks it under the list's lock, so a record is never appended to wait for what is already
+/// true. A call is met when its peer is gone, its reply is staged and no read of it holds it, or **its record is gone** (the call is over: nothing is
+/// left to wait for).
+pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>) -> bool {
     match kind {
         ObsKind::Mask(m) | ObsKind::Poller(m) => word & m != 0,
-        // (`ready`: the end's own look at its queue (`Object::reply_ready`): a reply another read holds is not one, so a call registers and is woken when
-        // that read aborts, rather than looking again at once for ever (OSP4 part 3, review M1); the entry's count only for an object that cannot say)
-        ObsKind::Call(txid) => {
+        ObsKind::Call(id) => {
             word & abi::signals::PEER_CLOSED != 0
-                || ready
-                    .unwrap_or_else(|| map.and_then(|m| m.get(&txid)).is_some_and(|e| e.queued > 0))
+                || map.is_none_or(|m| m.get(&id).is_none_or(CallRec::replied))
         }
     }
 }
@@ -2470,50 +2510,6 @@ fn unlink(recs: &RecArena, list: &mut ObsList, rec: u32, prev: u32, next: u32) {
     recs.set_q(rec, false);
     recs.set_next(rec, NIL);
     recs.set_prev(rec, NIL);
-}
-
-/// Take `rec` out of the chain of `txid`'s entry in `map` (the entry goes when it has no waiter and no reply).
-fn chain_remove_map(recs: &RecArena, map: &mut CallMap, txid: u32, rec: u32) {
-    let next = recs.cnext(rec);
-    let Some(head) = map.get(&txid).map(|e| e.head) else {
-        recs.set_cnext(rec, NIL);
-        return;
-    };
-    if head == rec {
-        if let Some(e) = map.get_mut(&txid) {
-            e.head = next;
-        }
-    } else {
-        let mut cur = head;
-        while cur != NIL {
-            let after = recs.cnext(cur);
-            if after == rec {
-                recs.set_cnext(cur, next);
-                break;
-            }
-            cur = after;
-        }
-    }
-    recs.set_cnext(rec, NIL);
-    call_tidy(map, txid);
-}
-
-/// `obs_call_taken` on the end's map in hand (its lock held).
-pub fn call_taken_in(map: &mut CallMap, txid: u32, serial: u64) {
-    let Some(e) = map.get_mut(&txid) else {
-        return;
-    };
-    if e.serial == Some(serial) {
-        e.serial = None;
-    }
-    // (a reply other than the one the entry remembers is read: one fewer is queued)
-    e.queued = e.queued.saturating_sub(1);
-    call_tidy(map, txid);
-}
-
-/// `obs_call_serial` on the end's map in hand (its lock held).
-pub fn call_serial_in(map: Option<&CallMap>, txid: u32) -> Option<u64> {
-    map.and_then(|m| m.get(&txid)).and_then(|e| e.serial)
 }
 
 /// A record read to be on a list it is not on (a defect: OSP4 review finding 6). Cold, a frame of its own (KT13).
@@ -2611,10 +2607,12 @@ impl Obs<'_> {
         }
         unlink(self.recs, list, rec, r.prev, r.next);
         self.registered_sub();
-        if let ObsKind::Call(txid) = on.kind {
-            match map {
-                Some(map) => chain_remove_map(self.recs, map, txid, rec),
-                None => self.recs.set_cnext(rec, NIL),
+        if let (ObsKind::Call(id), Some(map)) = (on.kind, map) {
+            // (the call's record no longer names a waiter; the call may have ended, and its record with it)
+            if let Some(c) = map.get_mut(&id) {
+                if c.waiter == rec {
+                    c.waiter = NIL;
+                }
             }
         }
         Some(on)
@@ -2638,19 +2636,9 @@ impl Obs<'_> {
         self.oc.registered.fetch_add(1, Relaxed);
     }
 
-    /// `call_arrived` with the end's slot in hand (its lock held): the calls waiting for `txid` are woken and the entry keeps the serial.
-    pub(crate) fn call_arrived_in<T: Object>(
-        &mut self,
-        slot: &mut Slot<T>,
-        txid: u32,
-        serial: u64,
-    ) {
-        self.call_wake_in(slot, txid, Some(serial));
-    }
-
-    /// The calls waiting for `txid` on the end in hand woken (its lock held); `arrived`: a reply with that serial was queued (counted, and the serial kept
-    /// if the entry has none), `None`: a reply already counted became readable again (a held read's abort, OSP4 part 3, review M5).
-    fn call_wake_in<T: Object>(&mut self, slot: &mut Slot<T>, txid: u32, arrived: Option<u64>) {
+    /// The waiter of call `id` on the end in hand woken (its lock held): its registration is taken off the end's list and its thread collected, in the take that
+    /// staged the reply. A call with no waiter registered (it is not asleep, or not yet) is left: it finds the reply when it looks.
+    pub(crate) fn call_wake_in<T: Object>(&mut self, slot: &mut Slot<T>, id: u64) {
         if !self.oc.on() {
             return;
         }
@@ -2658,24 +2646,20 @@ impl Obs<'_> {
         let Some(map) = obj.as_mut().and_then(|o| o.call_map()) else {
             return;
         };
-        let Some(ent) = map.get_mut(&txid) else {
+        let Some(rec) = map
+            .get_mut(&id)
+            .map(|c| core::mem::replace(&mut c.waiter, NIL))
+        else {
             return;
         };
-        if let Some(serial) = arrived {
-            ent.queued = ent.queued.saturating_add(1);
-            if ent.serial.is_none() {
-                ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
-            }
+        if rec == NIL {
+            return;
         }
-        let mut cur = core::mem::replace(&mut ent.head, NIL);
-        while cur != NIL {
-            let Some(r) = self.recs.get(cur) else {
-                break;
-            };
-            let rec = cur;
-            cur = r.cnext;
-            self.recs.set_cnext(rec, NIL);
-            // (off the list; the chain was emptied above, so the map is not looked at again)
+        let Some(r) = self.recs.get(rec) else {
+            return;
+        };
+        // (off the list: the record may have been taken off by a wake of another kind meanwhile, then it is not on it)
+        if r.on.is_some() {
             unlink(self.recs, ol, rec, r.prev, r.next);
             self.registered_sub();
             self.collect(rec, r.thread);
@@ -3000,13 +2984,8 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         self.view().with_port_settled(port, f)
     }
 
-    /// `View::call_arrived`.
-    pub fn obs_call_arrived(&mut self, end: ObjId, txid: u32, serial: u64) {
-        self.view().call_arrived(end, txid, serial);
-    }
-
-    /// `View::call_taken`.
-    pub fn obs_call_taken(&mut self, end: ObjId, txid: u32, serial: u64) {
-        self.view().call_taken(end, txid, serial);
+    /// `View::call_remove`.
+    pub fn obs_call_remove(&mut self, end: ObjId, id: u64) -> Option<CallEnded> {
+        self.view().call_remove(end, id)
     }
 }

@@ -242,18 +242,13 @@ pub trait Object: Send + 'static {
     fn signal_word(&self, _peer: Option<&Self>) -> u32 {
         0
     }
-    /// The calls waiting on this object (a channel end's, `kcore::observe::CallMap`, OSP4 phase 2: kept in the end's body, under its lock). None for
-    /// any other kind.
+    /// The calls made from this object (a channel end's, `kcore::observe::CallMap`: a record for each live call, kept in the end's body, under its lock; CALL2). None
+    /// for any other kind.
     fn call_map(&mut self) -> Option<&mut crate::observe::CallMap> {
         None
     }
     /// `call_map`, to read.
     fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
-        None
-    }
-    /// Would a read of a reply numbered `txid` find one now (a channel end's: a queued message with that number that no read holds; OSP4 part 3, review
-    /// M1)? `None` for any other kind: a call's wait then goes by its entry's count.
-    fn reply_ready(&self, _txid: u32) -> Option<bool> {
         None
     }
     /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:

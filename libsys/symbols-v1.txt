@@ -4,7 +4,7 @@ sys_abi_version
 sys_channel_call
 sys_channel_create
 sys_channel_read
-sys_channel_read_txid
+sys_channel_reply
 sys_channel_set_capacity
 sys_channel_write
 sys_clock_get

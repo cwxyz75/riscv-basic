@@ -42,8 +42,9 @@ impl KernelEnd {
         self.write_handles(data, &[])
     }
 
-    /// Take the oldest message (handles in it are closed: the kernel does not keep them).
-    pub fn read(&self) -> Result<Vec<u8>, Status> {
+    /// Take the oldest message (handles in it are closed: the kernel does not keep them), and its reply id when it is a `channel_call`'s request (0 for a plain message, CALL2): the answer to a call is
+    /// `reply_handles` or `reply_with_vmo` with that id.
+    pub fn read_request(&self) -> Result<(Vec<u8>, u64), Status> {
         kernel_call(|objs, kt| {
             let got = ipc::channel_read_in(
                 objs,
@@ -58,7 +59,7 @@ impl KernelEnd {
                     for h in msg.handles {
                         let _ = kt.lock().close(objs, h);
                     }
-                    Ok(msg.data)
+                    Ok((msg.data, msg.lent.map_or(0, |t| t.id)))
                 }
                 Err(ReadError::Status(st)) => Err(st),
                 Err(ReadError::TooSmall { .. }) => Err(Status::BadState),
@@ -67,8 +68,8 @@ impl KernelEnd {
     }
 
     /// Send `data` together with a new VMO holding `image` (the receiver gets a VMO handle
-    /// with the default VMO rights). Used to hand a program image to a launcher.
-    pub fn write_with_vmo(&self, data: &[u8], image: &[u8]) -> Result<(), Status> {
+    /// with the default VMO rights), as the reply to call `call_id` (CALL2; 0: a plain write). Used to hand a program image to a launcher.
+    pub fn reply_with_vmo(&self, call_id: u64, data: &[u8], image: &[u8]) -> Result<(), Status> {
         kernel_call(|objs, kt| {
             // (charged to the root job whole, now: a machine with no commit left refuses it)
             let id = crate::vmofam::vmo_with_bytes(image, JobId::ROOT)?;
@@ -86,8 +87,7 @@ impl KernelEnd {
                     return Err(e);
                 }
             };
-            let r =
-                ipc::channel_write_in(objs, &mut kt.lock(), self.handle, data, &[h], &mut jobs_l);
+            let r = send_or_reply(objs, kt, self.handle, call_id, data, &[h], &mut jobs_l);
             if r.is_err() {
                 let _ = kt.lock().close(objs, h);
             }
@@ -98,11 +98,17 @@ impl KernelEnd {
     /// Send `data` with handles that are in the kernel's table (`ktable_*` helpers make them);
     /// they move into the message. Nothing moves if the write fails.
     pub fn write_handles(&self, data: &[u8], handles: &[Handle]) -> Result<(), Status> {
+        self.reply_handles(0, data, handles)
+    }
+
+    /// [`KernelEnd::write_handles`] as the reply to call `id` (CALL2; 0: a plain write).
+    pub fn reply_handles(&self, id: u64, data: &[u8], handles: &[Handle]) -> Result<(), Status> {
         kernel_call(|objs, kt| {
-            ipc::channel_write_in(
+            send_or_reply(
                 objs,
-                &mut kt.lock(),
+                kt,
                 self.handle,
+                id,
                 data,
                 handles,
                 &mut kmem::lazy_jobs(),
@@ -405,4 +411,31 @@ pub fn start_with_roots(image: &[u8], arg: u64) -> Result<(u64, Tid, KernelEnd),
         return Err(LoadError::NoMemory);
     }
     Ok((pid, tid, end))
+}
+
+/// A message on the peer of `ch`: the reply to call `id` when it is not 0 (`ipc::channel_reply_in`: the kernel's own reader lent nothing, so there is no lend to end),
+/// else a plain write.
+fn send_or_reply(
+    objs: &mut ipc::Kobjs,
+    kt: &klock::htcell::HtCell,
+    ch: Handle,
+    id: u64,
+    data: &[u8],
+    handles: &[Handle],
+    jobs: &mut dyn kcore::job::JobsAt,
+) -> Result<(), Status> {
+    if id == 0 {
+        ipc::channel_write_in(objs, &mut kt.lock(), ch, data, handles, jobs)
+    } else {
+        ipc::channel_reply_in(
+            objs,
+            &mut kt.lock(),
+            ch,
+            id,
+            data,
+            handles,
+            jobs,
+            &mut |_, _| {},
+        )
+    }
 }

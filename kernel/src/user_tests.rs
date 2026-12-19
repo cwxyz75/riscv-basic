@@ -240,47 +240,62 @@ fn helper_main(_: usize) {
     // SAFETY: set by `run_all` just before this thread is spawned, taken once here.
     let end =
         unsafe { (*core::ptr::addr_of_mut!(HELPER_END)).take() }.expect("the helper's end was set");
+    let mut last: i32 = 0;
     loop {
         if !end.wait_readable(u64::MAX) {
             continue;
         }
-        match end.read() {
-            Ok(msg) if msg.len() >= 5 => match msg[4] {
+        // (a `channel_call`'s request has a reply id, and is answered by it, CALL2; a plain message is answered by a plain write, as the launcher tests'
+        // requests are)
+        match end.read_request() {
+            Ok((msg, id)) if msg.len() >= 5 => match msg[4] {
                 b'E' => {
-                    let _ = end.write(&msg);
+                    last = end
+                        .reply_handles(id, &msg, &[])
+                        .err()
+                        .map_or(0, |e| e.code());
                 }
                 b'D' => {
                     thread::sleep_ns(3 * MS);
-                    let _ = end.write(&msg);
+                    last = end
+                        .reply_handles(id, &msg, &[])
+                        .err()
+                        .map_or(0, |e| e.code());
                 }
                 b'N' => {
                     let _ = end.write(&[0xad, 0xde, 0, 0, b'n']);
-                    let _ = end.write(&msg);
+                    let _ = end.reply_handles(id, &msg, &[]);
+                }
+                b'R' => {
+                    // the status of the last 'D' reply (CALL2: CALLER_GONE when its call had ended), in the bytes after the request's own five
+                    let mut m = msg[..5].to_vec();
+                    m.extend_from_slice(&last.to_le_bytes());
+                    let _ = end.reply_handles(id, &m, &[]);
                 }
                 b'C' => break,
                 b'I' => {
                     // hand over the `crash` program image as a VMO (for the user-level launcher)
-                    let _ = end.write_with_vmo(&msg[..5], user::CRASH_ELF);
+                    let _ = end.reply_with_vmo(id, &msg[..5], user::CRASH_ELF);
                 }
                 b'B' => {
                     // the boot image as a read-only VMO (for the launcher tests)
                     if let Ok(h) = user::ktable_readonly_vmo(user::BOOT_IMAGE) {
-                        if end.write_handles(&msg[..5], &[h]).is_err() {
+                        if end.reply_handles(id, &msg[..5], &[h]).is_err() {
                             user::ktable_close(h);
                         }
                     }
                 }
                 b'A' => {
                     // the conformance program image (AB9)
-                    let _ = end.write_with_vmo(&msg[..5], user::ABI_CONFORMANCE_ELF);
+                    let _ = end.reply_with_vmo(id, &msg[..5], user::ABI_CONFORMANCE_ELF);
                 }
                 b'F' => {
                     // the guest fuzzer's program image (KT8)
-                    let _ = end.write_with_vmo(&msg[..5], user::KFUZZ_ELF);
+                    let _ = end.reply_with_vmo(id, &msg[..5], user::KFUZZ_ELF);
                 }
                 b'H' => {
                     // the `hello` program image, for the runtime tests
-                    let _ = end.write_with_vmo(&msg[..5], user::HELLO_ELF);
+                    let _ = end.reply_with_vmo(id, &msg[..5], user::HELLO_ELF);
                 }
                 b'T' => {
                     thread::sleep_ns(3 * MS);

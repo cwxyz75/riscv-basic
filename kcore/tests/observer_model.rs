@@ -23,7 +23,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::*;
 use kcore::job::Jobs;
 use kcore::object::ObjId;
-use kcore::observe::{ObsKind, Via};
+use kcore::observe::{CallStart, ObsKind, Via};
 use kcore::pressure::Level;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,7 +60,10 @@ enum Op {
     Port(usize),
     Write(usize, Handle, Vec<u8>, Vec<Handle>),
     Read(usize, Handle),
-    ReadTx(usize, Handle, u32),
+    /// A call's request by thread `.2` (call number `.3`) on end `.1`: queued, the call's record made and its wait registered in the one take.
+    Call(usize, Handle, u64, u64),
+    /// The server end `.1` reads (at most eight) messages up to the request of call `.2`, then answers it by its id.
+    Reply(usize, Handle, u64),
     SockWrite(usize, Handle),
     SockRead(usize, Handle),
     Signal(usize, Handle, u32, u32),
@@ -110,11 +113,53 @@ fn apply(w: &mut World, op: &Op) -> String {
             channel_read(&mut reg.cx(), &mut tables[*t], *h, 64, 4)
                 .map(|r| (r.data, r.handles.len()))
         ),
-        Op::ReadTx(t, h, x) => format!(
-            "{:?}",
-            channel_read_txid(&mut reg.cx(), &mut tables[*t], *h, *x, 64, 4)
-                .map(|r| (r.data, r.handles.len()))
-        ),
+        Op::Call(t, h, tid, call_no) => {
+            let rec = reg.cx().obs_rec_of(*tid);
+            let via = Via {
+                table: tables[*t].id(),
+                handle: h.0,
+            };
+            let start = CallStart {
+                tid: *tid,
+                call_no: *call_no,
+                rec,
+                via,
+            };
+            format!(
+                "{:?}",
+                channel_write_from(
+                    &mut reg.cx(),
+                    &mut tables[*t],
+                    *h,
+                    b"q",
+                    &[],
+                    &mut Jobs::new(),
+                    Some(start)
+                )
+            )
+        }
+        Op::Reply(t, h, id) => {
+            for _ in 0..8 {
+                match channel_read(&mut reg.cx(), &mut tables[*t], *h, 64, 4) {
+                    Ok(r) if r.lent.is_some_and(|c| c.id == *id) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            format!(
+                "{:?}",
+                channel_reply_in(
+                    &mut reg.cx(),
+                    &mut tables[*t],
+                    *h,
+                    *id,
+                    b"r",
+                    &[],
+                    &mut Jobs::new(),
+                    &mut |_, _| {}
+                )
+            )
+        }
         Op::SockWrite(t, h) => format!(
             "{:?}",
             socket_write(&mut reg.cx(), &tables[*t], *h, &[1u8; 200])
@@ -241,7 +286,7 @@ struct Waiting {
 enum Kind {
     Mask(u32),
     Poller(u32),
-    Call(u32),
+    Call(u64),
 }
 
 /// The `Via` of a wait in the new world.
@@ -256,13 +301,18 @@ fn via_of(nw: &World, w: &Waiting) -> Via {
     }
 }
 
+/// Is a reply staged in call `id`'s record on `obj`?
+fn call_replied(reg: &kcore::object::Registry<kcore::ipc::KObj>, obj: ObjId, id: u64) -> bool {
+    reg.obs_call_replied(obj, id)
+}
+
 fn predicate(reg: &kcore::object::Registry<kcore::ipc::KObj>, w: &Waiting) -> bool {
     let Some(s) = signals_of_object(reg, w.obj) else {
         return true; // (a dead object: the waiter must learn it)
     };
     match w.kind {
         Kind::Mask(m) | Kind::Poller(m) => s & m != 0,
-        Kind::Call(x) => s & signals::PEER_CLOSED != 0 || channel_has_txid(reg, w.obj, x),
+        Kind::Call(id) => s & signals::PEER_CLOSED != 0 || call_replied(reg, w.obj, id),
     }
 }
 
@@ -292,14 +342,14 @@ fn run(seed: u64, cov: &mut Cov) {
     // (OLF5) the threads a match woke and that have not run yet: the word each was matched with, which nothing that happens later may change
     let mut matched: BTreeMap<u64, u32> = BTreeMap::new();
     let mut pairs: Vec<(usize, Handle, Handle)> = Vec::new();
-    let mut calls: Vec<(usize, Handle, Handle, u32)> = Vec::new(); // (table, the caller's end, the server's end, txid)
+    let mut calls: Vec<(usize, Handle, Handle, u64)> = Vec::new(); // (table, the caller's end, the server's end, reply id)
                                                                    // each port's ready list at the end of the last step: a port whose list changed is named in the answer
     let mut lists: BTreeMap<ObjId, Vec<(bool, u64)>> = BTreeMap::new();
     for step in 0..STEPS {
         let ti = rng.below(2) as usize;
         let ctx = |what: &str| format!("seed {seed} step {step} {what}");
         // --- the operation
-        let mut call_started: Option<(u64, Waiting)> = None;
+        let mut call_started: Option<(u64, Waiting, Handle)> = None;
         let op: Option<Op> = match rng.below(32) {
             0 => Some(Op::Chan(ti)),
             1 => Some(Op::Sock(ti)),
@@ -369,44 +419,30 @@ fn run(seed: u64, cov: &mut Cov) {
                     let (pt, a, b) = pairs[rng.below(pairs.len() as u64) as usize];
                     let (mine, theirs) = if rng.chance(50) { (a, b) } else { (b, a) };
                     let t = free[rng.below(free.len() as u64) as usize];
-                    let txid = 1 + rng.below(2) as u32;
-                    // (the reply of an earlier call with this number, unread, would end the wait at once: the kernel does not block then)
-                    let fresh = nw.tables[pt]
-                        .get(mine)
-                        .is_ok_and(|e| !channel_has_txid(&nw.reg.reg, e.obj, txid));
-                    if !fresh {
-                        None
-                    } else if let Ok(e) = nw.tables[pt].get(mine) {
+                    let call_no = rng.below(4);
+                    if let Ok(e) = nw.tables[pt].get(mine) {
+                        nw.reg.cx().obs_admit(t).unwrap();
                         let w = Waiting {
                             table: pt,
                             handle: mine,
                             obj: e.obj,
-                            kind: Kind::Call(txid),
+                            kind: Kind::Call(0),
                             none: false,
                         };
-                        call_started = Some((t, w));
-                        calls.push((pt, mine, theirs, txid));
-                        let mut d = txid.to_le_bytes().to_vec();
-                        d.push(b'q');
-                        Some(Op::Write(pt, mine, d, vec![]))
+                        call_started = Some((t, w, theirs));
+                        Some(Op::Call(pt, mine, t, call_no))
                     } else {
                         None
                     }
                 }
             }
             19 | 20 => {
-                // a reply to a call (or a read of one by its number)
+                // an answer to a call, by its id (a call that has ended, or whose request is not there yet, is refused)
                 if calls.is_empty() {
                     None
                 } else {
-                    let (ct, mine, theirs, txid) = calls[rng.below(calls.len() as u64) as usize];
-                    if rng.chance(70) {
-                        let mut d = txid.to_le_bytes().to_vec();
-                        d.push(b'r');
-                        Some(Op::Write(ct, theirs, d, vec![]))
-                    } else {
-                        Some(Op::ReadTx(ct, mine, txid))
-                    }
+                    let (ct, _, theirs, id) = calls[rng.below(calls.len() as u64) as usize];
+                    Some(Op::Reply(ct, theirs, id))
                 }
             }
             21 => Some(if rng.chance(50) {
@@ -445,22 +481,17 @@ fn run(seed: u64, cov: &mut Cov) {
                 }
             }
         }
-        // the call's thread starts to wait (the write went)
-        if let Some((t, w)) = call_started {
-            if said.0.starts_with("Ok") {
-                let Kind::Call(x) = w.kind else {
-                    unreachable!()
-                };
-                nw.reg.cx().obs_admit(t).unwrap();
-                if nw.reg.cx().obs_call_waits(w.obj, x) {
-                    cov.dup_calls += 1;
-                }
-                let via = via_of(&nw, &w);
-                assert!(nw
-                    .reg
-                    .cx()
-                    .obs_register(t, w.obj, ObsKind::Call(x), via)
-                    .unwrap());
+        // the call's thread waits (the write went, and registered its wait in the take that queued the request)
+        if let Some((t, mut w, theirs)) = call_started {
+            if said.0.starts_with("Ok(") {
+                let id: u64 = said.0["Ok(".len()..said.0.len() - 1].parse().unwrap();
+                w.kind = Kind::Call(id);
+                assert!(
+                    nw.reg.cx().obs_call_waits(w.obj, id),
+                    "{}",
+                    ctx("the call's wait was registered with its request")
+                );
+                calls.push((w.table, w.handle, theirs, id));
                 blocked.insert(t, w);
             }
         }
@@ -495,7 +526,12 @@ fn run(seed: u64, cov: &mut Cov) {
             let w = blocked.remove(t).expect("a woken thread was blocked");
             cov.both += 1;
             match w.kind {
-                Kind::Call(_) => cov.call_wakes += 1,
+                Kind::Call(_) => {
+                    cov.call_wakes += 1;
+                    if matches!(&op, Some(Op::Reply(..))) {
+                        cov.dup_calls += 1;
+                    }
+                }
                 Kind::Poller(_) => cov.poller_wakes += 1,
                 Kind::Mask(_) => {}
             }
@@ -642,18 +678,6 @@ fn run(seed: u64, cov: &mut Cov) {
             .cx()
             .obs_audit()
             .unwrap_or_else(|e| panic!("{}", ctx(&format!("{op:?}: audit: {e}"))));
-        // a reply the map holds is still queued (its entry goes when it is read, or with its end)
-        for (pt, mine, _, txid) in &calls {
-            if let Ok(e) = nw.tables[*pt].get(*mine) {
-                if nw.reg.cx().obs_call_replied(e.obj, *txid) {
-                    assert!(
-                        channel_has_txid(&nw.reg.reg, e.obj, *txid),
-                        "{}",
-                        ctx(&format!("a call entry of {txid} outlives its reply"))
-                    );
-                }
-            }
-        }
         // --- some threads start to wait (only when their predicate is false, as the kernel does); some give up
         for t in 1..=6u64 {
             // (a woken poller waits again only after it has used its grant, as the kernel's does)

@@ -94,17 +94,8 @@ pub fn app_main() -> i32 {
         );
         let ok = r.status == 0;
         model.observe(&call, ok, Some(r.a1 as u64), Some(r.a2 as u64));
-        if ok
-            && matches!(
-                call.nr,
-                abi::syscall::CHANNEL_READ | abi::syscall::CHANNEL_READ_TXID
-            )
-        {
-            let list = if call.nr == abi::syscall::CHANNEL_READ {
-                a[3]
-            } else {
-                a[4]
-            };
+        if ok && call.nr == abi::syscall::CHANNEL_READ {
+            let list = a[3];
             let n = (r.a2).min(64);
             if n > 0 && list >= base && list + 8 * n as u64 <= base + WINDOW as u64 {
                 let mut got: Vec<(u64, Kind)> = Vec::new();

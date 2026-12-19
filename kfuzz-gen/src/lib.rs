@@ -215,7 +215,7 @@ pub const CALLS: &[usize] = &[
     nr::CHANNEL_CREATE,
     nr::CHANNEL_WRITE,
     nr::CHANNEL_READ,
-    nr::CHANNEL_READ_TXID,
+    nr::CHANNEL_REPLY,
     nr::CHANNEL_SET_CAPACITY,
     nr::SOCKET_CREATE,
     nr::SOCKET_WRITE,
@@ -253,7 +253,7 @@ pub const CALLS: &[usize] = &[
 /// The kind of handle each call wants first.
 fn wants(n: usize) -> Option<Kind> {
     Some(match n {
-        nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_READ_TXID | nr::CHANNEL_SET_CAPACITY => {
+        nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_REPLY | nr::CHANNEL_SET_CAPACITY => {
             Kind::Channel
         }
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
@@ -478,12 +478,7 @@ impl Gen {
                 }
                 let nh = (raw.len() / 4) as u64;
                 c.args = [handle, body, len, list, nh, 0];
-                // (the first four bytes are a transaction id for `channel_read_txid` to match)
-                let tx = self.below(8) as u32;
-                let mut bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
-                for (b, t) in bytes.iter_mut().zip(tx.to_le_bytes()) {
-                    *b = t;
-                }
+                let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
                 c.pokes.push((body, bytes));
                 c.pokes.push((list, raw));
             }
@@ -498,16 +493,22 @@ impl Gen {
                     0,
                 ]
             }
-            nr::CHANNEL_READ_TXID => {
-                let max = self.size(128);
-                c.args = [
-                    handle,
-                    self.below(8),
-                    self.ptr(max.max(1)),
-                    max,
-                    self.ptr2(16),
-                    self.below(5),
-                ]
+            nr::CHANNEL_REPLY => {
+                // (a reply to a call that was never made: the id is a guess, so the call says CALLER_GONE and closes the handles it was given)
+                let len = self.size(64);
+                let body = self.ptr(len.max(1));
+                let list = self.ptr2(16);
+                let nh = self.below(3).min(m.live().len() as u64);
+                let mut raw = Vec::new();
+                for _ in 0..nh {
+                    if let Some(h) = self.pick(&m.movable()) {
+                        raw.extend_from_slice(&(h as u32).to_le_bytes());
+                    }
+                }
+                let nh = (raw.len() / 4) as u64;
+                c.args = [handle, self.below(8), body, len, list, nh];
+                c.pokes.push((body, (0..len).map(|i| i as u8).collect()));
+                c.pokes.push((list, raw));
             }
             nr::SOCKET_WRITE => {
                 let len = self.size(128);

@@ -78,7 +78,7 @@ fn channel_call_send(
         objs,
         &mut handles,
         (space, mem),
-        (caller, call),
+        (caller, call, None),
         a,
         take_interrupt,
     )
@@ -105,7 +105,7 @@ fn channel_call_send_staged(
         objs,
         &mut handles,
         (space, mem),
-        (caller, call),
+        (caller, call, None),
         a,
         staged,
         take_interrupt,
@@ -1125,6 +1125,33 @@ fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
     )
 }
 
+/// The server's read of the oldest message at `server` (a call's request, which marks its call read), as process 1 does it.
+fn server_reads(w: &mut W, server: u64) -> ipc::Received {
+    ipc::channel_read_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        4096,
+        8,
+        &mut w.jobs,
+    )
+    .unwrap()
+}
+
+/// The server's answer to call `id` from `server`, by its id: staged in the call's record (CALL2), never queued.
+fn server_replies(w: &mut W, server: u64, id: u64, bytes: &[u8]) -> Result<(), Status> {
+    ipc::channel_reply_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        id,
+        bytes,
+        &[],
+        &mut w.jobs,
+        &mut |_, _| {},
+    )
+}
+
 fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status> {
     send_as(w, a, interrupted, 1)
 }
@@ -1146,12 +1173,13 @@ fn send_as(w: &mut W, a: [u64; 6], interrupted: bool, w_next: u64) -> Result<ksy
 }
 
 #[test]
-fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
+fn a_call_sends_waits_for_its_reply_id_and_takes_the_reply_from_its_record() {
     let mut w = world();
     let (client, server) = w.channel();
     let a = call_record(&mut w, client, 8, 9);
     let call = send(&mut w, a, false).unwrap();
-    assert_eq!((call.txid, call.deadline), (7, 9));
+    assert_eq!(call.deadline, 9);
+    assert_ne!(call.id, 0, "the call has a reply id");
     // the request is on the server's end; nothing is ready for the client yet
     assert!(!channel_call_ready(&w.us, 1, &call, false));
     assert!(
@@ -1171,18 +1199,8 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
         channel_call_ready(&w.us, 9, &call, false),
         "and a process that is gone"
     );
-    // an unrelated reply does not end it; the one with the transaction id does
-    let ph =
-        w.us.shared
-            .procs
-            .get(&1)
-            .unwrap()
-            .handles
-            .held_ref()
-            .get(abi::Handle(server))
-            .unwrap();
-    let _ = ph;
-    let mut other = vec![8u8, 0, 0, 0];
+    // a plain message the other way does not end it (a message is never a reply); the reply by the call's id does
+    let mut other = vec![7u8, 0, 0, 0];
     other.extend_from_slice(b"no");
     ipc::channel_write_in(
         &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
@@ -1194,21 +1212,23 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     )
     .unwrap();
     assert!(!channel_call_ready(&w.us, 1, &call, false));
-    let mut mine = vec![7u8, 0, 0, 0];
-    mine.extend_from_slice(b"yes");
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &mine,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(
+        req.lent.map(|t| t.id),
+        Some(call.id),
+        "the request names its call"
+    );
+    assert_eq!(
+        server_replies(&mut w, server, call.id + 1000, b"x"),
+        Err(Status::CallerGone),
+        "an id that names no call"
+    );
+    assert!(!channel_call_ready(&w.us, 1, &call, false));
+    server_replies(&mut w, server, call.id, b"yes").unwrap();
     assert!(channel_call_ready(&w.us, 1, &call, false));
     let r = call_reply(&mut w, &call, false);
-    assert_eq!(r, Ok((Some(7), Some(0))));
-    assert_eq!(w.peek(MEM + 0x400, 7), mine);
+    assert_eq!(r, Ok((Some(3), Some(0))));
+    assert_eq!(w.peek(MEM + 0x400, 3), b"yes");
 }
 
 #[test]
@@ -1228,10 +1248,9 @@ fn the_request_half_checks_in_order() {
     let a = call_record(&mut w, client, abi::limits::MAX_MSG_BYTES as u32 + 1, 9);
     assert_eq!(send(&mut w, a, false), Err(Status::TooBig));
     let a = call_record(&mut w, client, 3, 9);
-    assert_eq!(
-        send(&mut w, a, false),
-        Err(Status::InvalidArgs),
-        "a request needs its transaction id"
+    assert!(
+        send(&mut w, a, false).is_ok(),
+        "a request may be any length: the kernel reads no message's bytes"
     );
     let a = call_record(&mut w, client, 8, 9);
     assert_eq!(
@@ -1279,21 +1298,13 @@ fn the_reply_half_reports_by_what_is_there() {
         call_reply(&mut w, &call, true),
         Err((Status::Interrupted, None, None))
     );
-    // a reply too big for the buffer: the sizes come back, the message stays
-    let mut big = vec![7u8, 0, 0, 0];
-    big.extend_from_slice(&[0u8; 100]);
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &big,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
+    // a reply too big for the buffer: the sizes come back, the reply stays in the record
+    let req = server_reads(&mut w, server);
+    assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    server_replies(&mut w, server, call.id, &[0u8; 100]).unwrap();
     assert_eq!(
         call_reply(&mut w, &call, false),
-        Err((Status::BufferTooSmall, Some(104), Some(0)))
+        Err((Status::BufferTooSmall, Some(100), Some(0)))
     );
     // a bad reply buffer loses nothing: the checks come before the message is taken
     let mut c2 = ksys::Call {
@@ -1308,8 +1319,8 @@ fn the_reply_half_reports_by_what_is_there() {
     c2.rd_bytes = MEM + 0x400;
     assert_eq!(
         call_reply(&mut w, &c2, false),
-        Ok((Some(104), Some(0))),
-        "the message was still there"
+        Ok((Some(100), Some(0))),
+        "the reply was still there"
     );
 }
 
@@ -1342,54 +1353,27 @@ fn a_call_is_numbered_by_the_number_it_is_given() {
         let _ = r.commit(&mut v, &mut w.jobs, &mut |x| lent = Some(x));
     }
     assert_eq!(
-        lent,
+        lent.map(|t| (t.tid, t.call_no)),
         Some((7, before)),
         "m3: the request's reader lends to the call numbered as `next_call` was before the send (the number the kernel began the call under)"
     );
 }
 
-/// OSP4 part 3, review m4 and re-review A1: the full path's reply half meeting a reply another read holds (a hot read of the same end, its copy under way)
-/// reports TIMED_OUT from its one take, never SHOULD_WAIT, and the kernel's reply half waits again for that only before the deadline and only for a
-/// caller that is not killed (a killed caller's wait ends at once: waiting again would loop for ever). Mutations: `call_reply_read` without its
-/// SHOULD_WAIT-to-TIMED_OUT mapping fails the first assert; `channel_call_waits_again` without its `killed` check fails the kill assert.
+/// OSP4 part 3, review m4 and re-review A1, CALL2: the full path's reply half that finds no reply in its call's record reports TIMED_OUT from its one take,
+/// never SHOULD_WAIT, and the kernel's reply half waits again for that only before the deadline and only for a caller that is not killed (a killed caller's
+/// wait ends at once: waiting again would loop for ever). Mutations: `call_reply_read` without its SHOULD_WAIT-to-TIMED_OUT mapping fails the first assert;
+/// `channel_call_waits_again` without its `killed` check fails the kill assert.
 #[test]
-fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wait_again() {
+fn the_reply_half_meeting_no_reply_times_out_and_a_killed_caller_does_not_wait_again() {
     let mut w = world();
     let (client, server) = w.channel();
     let a = call_record(&mut w, client, 8, 1_000);
     let call = send(&mut w, a, false).unwrap();
-    let mut mine = vec![7u8, 0, 0, 0];
-    mine.extend_from_slice(b"yes");
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &mine,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
-    assert!(channel_call_ready(&w.us, 1, &call, false), "the reply came");
-    // a sibling thread's hot read of the client's end holds the reply (between the wait's look and the reply half's take)
-    let held = {
-        let p = w.us.shared.procs.get(&1).unwrap();
-        let mut oc = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
-        let v = oc.view();
-        kcore::ipc::hot::read_begin(
-            &v,
-            p.handles.held_ref(),
-            abi::Handle(client),
-            None,
-            (64, 0),
-            usize::MAX,
-        )
-        .unwrap()
-    };
     let r = call_reply(&mut w, &call, false);
     assert_eq!(
         r,
         Err((Status::TimedOut, None, None)),
-        "m4: the take finds nothing it may take: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
+        "m4: the record holds no reply: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
     );
     assert!(
         channel_call_waits_again(&w.us, 1, &call, &r, 10),
@@ -1429,14 +1413,12 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
         .aspace
         .life()
         .force(kcore::procstate::RUNNING, None, None);
-    // the holder's copy fails: the reply goes back and the reply half takes it
-    {
-        let mut oc = w.us.objs();
-        let mut v = oc.view();
-        held.abort(&mut v);
-    }
-    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(7), Some(0))));
-    assert_eq!(w.peek(MEM + 0x400, 7), mine);
+    // the server answers, by the call's id: the reply half takes it
+    let req = server_reads(&mut w, server);
+    assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    server_replies(&mut w, server, call.id, b"yes").unwrap();
+    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(3), Some(0))));
+    assert_eq!(w.peek(MEM + 0x400, 3), b"yes");
 }
 
 // ---- T215: the copies of a big channel_call are outside the object lock ----
@@ -1473,7 +1455,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     )
     .expect("the staged bytes are used, not the pointer");
     drop(own);
-    assert_eq!(call.txid, 7);
+    assert_ne!(call.id, 0);
     // a reply of 2 KiB is left for the caller to copy out; the destination was checked and the message taken. (the call's own record is read again for the
     // reply, from the `Call` it made: its reply buffer is 64 bytes, so a bigger `Call` is made by hand)
     let big = ksys::Call {
@@ -1483,15 +1465,12 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     };
     let mut reply = vec![7u8, 0, 0, 0];
     reply.extend((0..2044u32).map(|i| (i % 241) as u8));
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &reply,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(
+        (req.data, req.lent.map(|t| t.id)),
+        (body.clone(), Some(call.id))
+    );
+    server_replies(&mut w, server, call.id, &reply).unwrap();
     let mut deferred = None;
     let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let r = channel_call_reply_deferred(
@@ -1515,13 +1494,11 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         vec![0; 4],
         "nothing was copied in the call"
     );
-    // (OD161) nothing was taken either: the reply is queued (held by the read, which every other read skips) until the caller has copied it out and
+    // (OD161) nothing was taken either: the reply is in the call's record (held by the read) and charged until the caller has copied it out and
     // committed
-    let still = |w: &W| {
-        let p = w.us.shared.procs.get(&1).unwrap();
-        still_queued(&w.us.shared.reg, p.handles.held_ref(), client)
-    };
-    assert_eq!(still(&w), Some(2048));
+    let charged = |w: &W| w.us.shared.reg.shared().meter();
+    let held = charged(&w);
+    assert!(held >= 2048, "the reply is still charged: {held}");
     {
         let ksys::UserState {
             shared,
@@ -1543,7 +1520,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
             d.data().len(),
         )
         .unwrap();
-        assert_eq!(still_queued(objs, p.handles.held_ref(), client), Some(2048));
+        let _ = objs;
         let done = ksys::deferred_commit(
             objs,
             p.handles.held_mut(),
@@ -1558,18 +1535,11 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         ));
     }
     assert_eq!(w.peek(MEM + 0x1000, 2048), reply);
-    assert_eq!(still(&w), Some(0), "the commit took it");
-}
-
-fn still_queued(
-    objs: &kcore::object::Registry<ipc::KObj>,
-    handles: &kcore::handle::HandleTable,
-    client: u64,
-) -> Option<usize> {
-    let obj = handles.get(abi::Handle(client)).ok()?.obj;
-    // (KLIM6: the queue keeps a cost; the data bytes are what it holds beyond one message's overhead)
-    ipc::channel_queued_check(objs, obj)
-        .map(|(cost, _)| cost.saturating_sub(if cost == 0 { 0 } else { ipc::MSG_OVERHEAD }))
+    assert!(
+        charged(&w) + 2048 <= held,
+        "the commit took it: {} of {held} left",
+        charged(&w)
+    );
 }
 
 /// NR7 (F5): the owner of a shared PI futex is asked of the VMO's list of mappings (`ksys::futex_pi_maps_shared`), under the family's lock, for any process:
