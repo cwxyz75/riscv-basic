@@ -14899,9 +14899,72 @@ fn a_replace_held_off_by_an_unmap_waits_and_succeeds() -> Outcome {
     so_test(SO_UNMAP, SO_REPLACE, false)
 }
 
+/// The priority test's negative control: the holder at 5 with the busy threads at 20 (one more than harts) and **no waiter** does not get on a hart: its call is
+/// still under way after 1.5 s. So the lend of `a_holder_of_a_range_runs_at_its_waiters_priority` is what lets it finish, not the scheduler's goodwill. A run in
+/// which the holder had finished before the busy threads were made proves nothing and is made again (five times at most).
+fn so_holder_alone_is_starved_by_the_busy_threads(p: u64, v: u64, at: u64) -> Outcome {
+    for _ in 0..5 {
+        ensure_eq!(
+            st(sys::process_map(
+                p,
+                v,
+                at,
+                0,
+                KW1_MAP_BYTES,
+                PF_R | PF_W | rt::abi::map_flags::REPLACE
+            )),
+            Some(S::Ok),
+            "make the mapping whole"
+        );
+        for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+            a.store(0, Ordering::SeqCst);
+        }
+        SO_HOLD_ST.store(99, Ordering::SeqCst);
+        let mut threads = vec![new_thread(so_holder, SO_UNMAP as usize)?];
+        SO_GO.store(1, Ordering::SeqCst);
+        while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+            inv_sleep(1);
+        }
+        let harts = job_use(root_job()?, R::Processors)?.0;
+        for _ in 0..harts + 1 {
+            threads.push(new_thread(so_hog, 0)?);
+        }
+        let unfinished = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        inv_sleep(1_500);
+        let still = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        SO_STOP.store(1, Ordering::SeqCst);
+        for t in threads {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+            sys::handle_close(t);
+        }
+        if unfinished {
+            ensure!(
+                still,
+                "the holder at 5 finished its call in 1.5 s with the busy threads at 20 on every hart and no waiter lending to it"
+            );
+            return Ok(());
+        }
+    }
+    Err(detail(
+        "in five runs the holder had finished its call before the busy threads were made",
+    ))
+}
+
 /// NR5, the lend: a holder at 5 that busy threads at 20 (one more than harts) keep off every hart still finishes, because the waiter that it holds off lends it
 /// its priority.
 fn a_holder_of_a_range_runs_at_its_waiters_priority() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    SO_PROC.store(p, Ordering::SeqCst);
+    SO_ADDR.store(at, Ordering::SeqCst);
+    SO_VMO.store(v, Ordering::SeqCst);
+    let _ = sys::thread_set_sched(0, 31, 0);
+    let control = so_holder_alone_is_starved_by_the_busy_threads(p, v, at);
+    let _ = sys::thread_set_sched(0, 10, 0);
+    let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    sys::handle_close(p);
+    sys::handle_close(v);
+    control?;
     so_test(SO_UNMAP, SO_REPLACE, true)
 }
 
@@ -14913,7 +14976,8 @@ fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
     let p = proc_create()?;
     let (v, at) = kw1_mapping(p)?;
     let run = (|| -> Outcome {
-        for delay in [0u64, 1, 2, 3, 5, 8] {
+        let adopted0 = sys::debug_stat(422);
+        for delay in [0u64, 1, 2, 3, 5, 8, 2, 4, 6, 10, 1, 3, 12, 7] {
             let (child, ch) = launch(173)?;
             let d = ok(sys::handle_duplicate(p, Rights::SAME.0), "duplicate")?.a1 as u64;
             let mut rec = [0u8; 16];
@@ -14959,7 +15023,15 @@ fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
                 0,
                 "sleepers left linked on an operation of the space"
             );
+            // (the positive control: a kill that landed mid-call left regions that this REPLACE took over; enough runs have been made when one did)
+            if sys::debug_stat(422) > adopted0 {
+                return Ok(());
+            }
         }
+        ensure!(
+            false,
+            "in fourteen runs no kill landed in the middle of the unmap (debug_stat 422, the dying regions a REPLACE adopted, did not rise)"
+        );
         Ok(())
     })();
     let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);

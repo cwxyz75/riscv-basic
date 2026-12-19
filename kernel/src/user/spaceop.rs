@@ -13,25 +13,21 @@
 //! what each holds off (`abandon_all`) before it waits for the shares. No table, no cap, no timed look.
 
 use super::*;
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::fence::{FenceSleeper, BATCH};
 use klock::waitlist::WaitList;
 
 /// The sleepers linked on an operation's list now, in every space (`debug_stat` 420): up at each join, down at each unlink. 0 at rest.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub(crate) static SPACEOP_LINKED: AtomicU64 = AtomicU64::new(0);
 /// The joins since boot (`debug_stat` 421): the suite's positive control that a call was held off.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub(crate) static SPACEOP_ADOPTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub(crate) static SPACEOP_JOINS: AtomicU64 = AtomicU64::new(0);
 
-/// How a held-off call's wait ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Waited {
-    /// The holder's call has ended (or the target is gone, or the operation was never there): make the call again.
-    Remake,
-    /// An interrupt ended the wait (`thread_interrupt`): the call answers INTERRUPTED, having changed nothing.
-    Interrupted,
-    /// The thread was killed: it gives up, and the kill ends it on its way out.
-    Killed,
-}
+pub(super) use ksys::spaceop::Waited;
 
 /// Sleep until the call of operation `token` on process `pid`'s space has ended, lending it this thread's priority. The wait holds no lock.
 #[inline(never)]
@@ -63,13 +59,11 @@ pub(super) fn wait(pid: u64, token: u32) -> Waited {
     leave(&cell, &node, token);
     let woken = node.is_woken();
     drop(cell);
-    if super::lifecycle::killed_now().is_some() {
-        return Waited::Killed;
-    }
-    if !woken && super::lifecycle::take_interrupt() {
-        return Waited::Interrupted;
-    }
-    Waited::Remake
+    ksys::spaceop::settle(
+        super::lifecycle::killed_now().is_some(),
+        woken,
+        super::lifecycle::take_interrupt,
+    )
 }
 
 /// The look at the holder and the join, in one hold of the target's `AS` lock, and the lend in the same hold. A frame of its own (KT13).
@@ -97,8 +91,7 @@ fn join(
         ksys::spaceop::Entered::Lent | ksys::spaceop::Entered::Unlent
     ) {
         // (counted in the hold that linked it: the end's count down is in a later hold)
-        SPACEOP_LINKED.fetch_add(1, Ordering::Relaxed);
-        SPACEOP_JOINS.fetch_add(1, Ordering::Relaxed);
+        count_join();
     }
     entered
 }
@@ -135,7 +128,7 @@ fn leave(cell: &alloc::sync::Arc<klock::aslock::AsCell>, node: &FenceSleeper, to
         thread::pi_op(|d, sink| ksys::spaceop::op_leave(&mut l, d, (id, me), woken, sink))
     });
     if unlinked {
-        SPACEOP_LINKED.fetch_sub(1, Ordering::Relaxed);
+        count_unlinked(1);
     }
 }
 
@@ -178,11 +171,11 @@ fn collect_pass(
             let mut l = unsafe { WaitList::<FenceSleeper>::new(head) };
             let got = ksys::spaceop::op_collect(&mut l, batch);
             // (counted down in the hold that unlinked them)
-            SPACEOP_LINKED.fetch_sub(got as u64, Ordering::Relaxed);
+            count_unlinked(got as u64);
             got
         }
     };
-    let gone = space.op_release(&mut kmem::lazy_jobs(), token);
+    let gone = space.op_release(token);
     (n, gone)
 }
 
@@ -223,5 +216,45 @@ pub(super) fn abandon_all(cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
             }
             irq::window();
         }
+    }
+}
+
+/// The suite's positive controls (`debug_stat` 420 and 421): test kernels only, so the production kernel has no global counter on the held-off path (CONCURRENCY).
+#[inline(always)]
+fn count_join() {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        SPACEOP_LINKED.fetch_add(1, Ordering::Relaxed);
+        SPACEOP_JOINS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn count_unlinked(_n: u64) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    SPACEOP_LINKED.fetch_sub(_n, Ordering::Relaxed);
+}
+
+/// A REPLACE adopted `n` dying regions of a killed unmapper (`debug_stat` 422).
+#[inline(always)]
+pub(super) fn count_adopted(_n: u32) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    SPACEOP_ADOPTED.fetch_add(u64::from(_n), Ordering::Relaxed);
+}
+
+/// The counters for `debug_stat` 420, 421 and 422 (0 in the production kernel).
+pub(super) fn stat(which: u64) -> u64 {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        match which {
+            420 => SPACEOP_LINKED.load(Ordering::Relaxed),
+            421 => SPACEOP_JOINS.load(Ordering::Relaxed),
+            _ => SPACEOP_ADOPTED.load(Ordering::Relaxed),
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        let _ = which;
+        0
     }
 }

@@ -189,7 +189,7 @@ impl World {
             }
             self.lists.remove(&token);
         }
-        self.a.op_release(&mut self.jobs, token);
+        self.a.op_release(token);
         Ok(())
     }
 
@@ -210,10 +210,7 @@ impl World {
                 }
             }
             (Call::Unmap, Phase::Idle) => {
-                let tok = self
-                    .a
-                    .op_begin(&mut self.jobs, OpKind::Unmap, tid_of(i))
-                    .unwrap();
+                let tok = self.a.op_begin(OpKind::Unmap, tid_of(i)).unwrap();
                 let mut mem = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
                 match self.a.unmap_begin_op_in(&mut mem, start, len, tok) {
                     Ok(_) => {
@@ -221,17 +218,14 @@ impl World {
                     }
                     Err(RegionError::Held) => {
                         let t = self.a.refused_by();
-                        self.a.op_cancel(&mut self.jobs, tok);
+                        self.a.op_cancel(tok);
                         self.sleep_on(i, t);
                     }
                     Err(e) => return Err(format!("unmap begin: {e:?}")),
                 }
             }
             (Call::Replace, Phase::Idle) => {
-                let tok = self
-                    .a
-                    .op_begin(&mut self.jobs, OpKind::Replace, tid_of(i))
-                    .unwrap();
+                let tok = self.a.op_begin(OpKind::Replace, tid_of(i)).unwrap();
                 let (s0, e0) = (start, start + len);
                 let had_dying = self
                     .a
@@ -250,13 +244,13 @@ impl World {
                     );
                 }
                 match begun {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.actors[i].phase = Phase::Running(tok);
                         self.actors[i].cursor = start;
                     }
                     Err(RegionError::Held) => {
                         let t = self.a.refused_by();
-                        self.a.op_cancel(&mut self.jobs, tok);
+                        self.a.op_cancel(tok);
                         self.sleep_on(i, t);
                     }
                     Err(e) => return Err(format!("replace begin: {e:?}")),
@@ -443,7 +437,7 @@ fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32), String> {
         }
         w.a.replace_abort_in(&mut mem, (BASE, BASE + WIN * PAGE), tok);
         w.a.op_end(tok);
-        w.a.op_release(&mut w.jobs, tok);
+        w.a.op_release(tok);
         // (the same regions, dying again, held by no live operation: their tokens are `OP_ORPHAN` now)
         let shape =
             |m: &[(u64, u64, u32, bool)]| m.iter().map(|x| (x.0, x.1, x.3)).collect::<Vec<_>>();

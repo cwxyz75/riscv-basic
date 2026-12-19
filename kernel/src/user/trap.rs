@@ -1359,8 +1359,7 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         373 => return super::fence::FENCE_LINKED.load(Ordering::Relaxed),
         374 => return super::fence::FENCE_JOINS.load(Ordering::Relaxed),
         // 420 and 421 (NR5): the sleepers linked on a call's list in every space now (0 at rest), and the joins of such a list since boot
-        420 => return super::spaceop::SPACEOP_LINKED.load(Ordering::Relaxed),
-        421 => return super::spaceop::SPACEOP_JOINS.load(Ordering::Relaxed),
+        420..=422 => return super::spaceop::stat(a[1]),
         _ => {}
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not

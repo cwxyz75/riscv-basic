@@ -54,3 +54,27 @@ pub fn op_leave<S: Sleepers + ?Sized, G: Graph>(
 pub use crate::fence::fence_take_back as op_take_back;
 /// The end takes back the lend thread `t` made to the holder `holder`.
 pub use crate::fence::fence_unlend as op_unlend;
+
+/// How a held-off call's wait ended (NR5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// The holder's call has ended (or the target is gone, or the operation was never there): make the call again.
+    Remake,
+    /// An interrupt ended the wait (`thread_interrupt`): the call answers INTERRUPTED, having changed nothing.
+    Interrupted,
+    /// The thread was killed: it gives up, and the kill ends it on its way out.
+    Killed,
+}
+
+/// What a sleeper does when it leaves its wait: a kill gives up; an end that woke it (`woken`) makes the call again whether or not an interrupt is also pending (the
+/// interrupt stays for the next wait); otherwise an interrupt that is pending (`take_interrupt` takes it) answers INTERRUPTED, and nothing pending is a spurious wake, so
+/// the call is made again.
+pub fn settle(killed: bool, woken: bool, take_interrupt: impl FnOnce() -> bool) -> Waited {
+    if killed {
+        Waited::Killed
+    } else if !woken && take_interrupt() {
+        Waited::Interrupted
+    } else {
+        Waited::Remake
+    }
+}
