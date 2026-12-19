@@ -1,5 +1,5 @@
 //! The cookie table of a stream endpoint channel (OD207): a repeated `Connect` or `Accept` cookie is acted on once, the first notice
-//! is sent again, the handles of a repeat are closed, and the table's bound and charge are the request-id table's.
+//! is sent again, the handles of a repeat are closed, and the table is bounded (`MAX_ANSWERED`) and charged to the connection's account.
 //!
 //! The toy stack below is what netd does: ask the table first, act only on `New`, and record the notice it sends. `connections` is
 //! the effect (one per acted-on request); `closed_handles` counts the handles of requests that were not acted on.

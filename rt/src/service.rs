@@ -135,8 +135,9 @@ struct Slot<C> {
     koid: u64,
     state: C,
     /// The calls of this connection's client that wait for a reply (`channel_call`, CALL2): (the request's transaction id, the kernel's reply id), oldest first.
-    /// The first four bytes of every request of every protocol here are its id, which its reply repeats; `Core::reply` finds the call by it. At most
-    /// [`MAX_CALLS`] (a client has as many calls waiting as it has threads in them): the oldest is dropped past that, its reply then answers CALLER_GONE.
+    /// The first four bytes of every request of every protocol here are its id, which its reply repeats; `Core::reply` finds the call by it. The newest of equal ids is taken (an entry no
+    /// reply took is a call that ended: the server answers one connection's requests one at a time, as every server here does, so the newest is the one waiting). At most
+    /// [`MAX_CALLS`] (a client has as many calls waiting as it has threads in them): the oldest is dropped past that, and a reply with no entry is a plain write.
     calls: Vec<(u32, u64)>,
     /// The request waits on a back end (`park`): the connection is not read. A flag in the slot, so that it costs no allocation.
     parked: bool,
@@ -727,7 +728,7 @@ impl<C> Core<C> {
             return false;
         };
         if slot.calls.len() >= MAX_CALLS {
-            // (a server that does not answer its calls: the oldest is given up; its reply, if one ever comes, is CALLER_GONE or unmatched)
+            // (a server that does not answer its calls: the oldest is given up; its reply, if one ever comes, finds no entry and goes as a plain write)
             slot.calls.remove(0);
         }
         if slot.calls.try_reserve(1).is_err() {
@@ -748,7 +749,7 @@ impl<C> Core<C> {
         let Some(slot) = self.conns.get_mut(key) else {
             return 0;
         };
-        match slot.calls.iter().position(|&(t, _)| t == txid) {
+        match slot.calls.iter().rposition(|&(t, _)| t == txid) {
             Some(i) => slot.calls.remove(i).1,
             None => 0,
         }

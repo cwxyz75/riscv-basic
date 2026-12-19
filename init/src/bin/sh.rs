@@ -802,7 +802,9 @@ impl Os {
             );
             if r.status == 0 {
                 match ctl::decode_reply(&rb[..r.a1]) {
-                    Some((_, st)) => return st == 0,
+                    // (a reply that came after an earlier request gave up is not this one's: the id says which)
+                    Some((t, st)) if t == self.txid => return st == 0,
+                    Some(_) => {}
                     None => {
                         match ctl::decode_event(&rb[..r.a1]) {
                             Some(ctl::Event::Interrupt) => self.interrupt = true,

@@ -19023,7 +19023,11 @@ impl FakeDisk {
                 *ring = Some(new);
                 let body = blk::MAX_IO_SECTORS.to_le_bytes();
                 let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body);
-                let _ = sys::channel_write(self.ch, reply.as_ptr(), reply.len(), &theirs, 1);
+                // (the reply carries the ring's handle: a refused reply other than CALLER_GONE leaves it ours)
+                let st = rt::service::answer(self.ch, rid, &reply, &[theirs]).status;
+                if st != 0 && st != S::CallerGone.code() {
+                    sys::handle_close(theirs);
+                }
                 return true;
             }
         };
@@ -44252,7 +44256,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         }
         .encode()
         .map_err(|_| msg_at(line!()))?;
-        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        let w = rt::service::answer(registry, r.a3 as u64, &ok, &[]);
         ensure_eq!(w.status, 0, "the registry's answer");
         h[0]
     };
@@ -44362,7 +44366,7 @@ fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
         }
         .encode()
         .map_err(|_| msg_at(line!()))?;
-        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        let w = rt::service::answer(registry, r.a3 as u64, &ok, &[]);
         ensure_eq!(w.status, 0, "the registry's answer");
         h[0]
     };
@@ -55692,6 +55696,7 @@ fn an_interrupted_file_call_resumes() -> Outcome {
     static RESUMED: AtomicU32 = AtomicU32::new(u32::MAX);
     static RESUMED_A: AtomicU64 = AtomicU64::new(0);
     static ENDED: AtomicU32 = AtomicU32::new(0);
+    static GO: AtomicU32 = AtomicU32::new(0);
     extern "C" fn caller(arg: usize) -> ! {
         let mut fs = rt::fs::Fs::new(CH.load(Ordering::SeqCst));
         let r = fs.call(proto::file::op::SYNC, 0, 0, 0, 0, &[], None);
@@ -55718,8 +55723,11 @@ fn an_interrupted_file_call_resumes() -> Outcome {
             sys::thread_exit(1)
         }
         SERVER_READ.store(1, Ordering::SeqCst);
-        // (the reply comes after the caller has been interrupted)
-        nap_ticks(100);
+        // (the reply comes after the caller has been interrupted: the test says when)
+        let until = sys::clock_get() + 10_000;
+        while GO.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+            nap_ticks(5);
+        }
         let txid = proto::file::peek_txid(&buf[..r.a1]).unwrap_or(0);
         let reply = proto::file::Reply {
             txid,
@@ -55764,6 +55772,8 @@ fn an_interrupted_file_call_resumes() -> Outcome {
     );
     // (2) the server has read it: the call is kept, and resumed
     ENDED.store(0, Ordering::SeqCst);
+    SERVER_READ.store(0, Ordering::SeqCst);
+    GO.store(0, Ordering::SeqCst);
     let srv = new_thread(file_server, 0)?;
     let t = new_thread(caller, 1)?;
     let until = sys::clock_get() + 5000;
@@ -55780,6 +55790,7 @@ fn an_interrupted_file_call_resumes() -> Outcome {
         Some(S::Ok),
         "thread_interrupt"
     );
+    GO.store(1, Ordering::SeqCst);
     ensure_eq!(
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000).status,
         0,
