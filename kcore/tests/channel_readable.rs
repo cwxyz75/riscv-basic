@@ -7,6 +7,7 @@
 //!
 //! Mutations (each fails the named test): READABLE as `!queue.is_empty()` fails the first and the random test; `hold_changed_word` always false (no settle at the
 //! hold) fails them through `obs_audit`; PEER_CLOSED ignoring `held_msgs` fails the closed-peer test.
+//! (PEER_CLOSED stays up while a message is takeable: the reader that wakes takes it, and a draining end does not flicker.)
 mod common;
 use abi::signals::{PEER_CLOSED, READABLE};
 use abi::status::Status;
@@ -178,7 +179,27 @@ fn a_held_only_message_is_not_readable_and_a_put_back_makes_it_so() {
     w.check("both taken");
 }
 
-/// A closed peer's end: PEER_CLOSED is down while a message is held and rises once, when it is taken for good (a put-back raises READABLE; nothing is held
+/// A closed peer's end with two messages: PEER_CLOSED does not flicker while one is takeable (no rise at the first commit).
+#[test]
+fn peer_closed_stays_up_while_a_message_is_takeable() {
+    let mut w = W::new();
+    w.write(b"one");
+    w.write(b"two");
+    w.t.close(&mut w.reg.cx(), w.a).unwrap();
+    let held = w.take().unwrap();
+    assert_ne!(w.word() & PEER_CLOSED, 0, "the second is takeable");
+    w.check("one held");
+    let before = w.word();
+    w.commit(held);
+    assert_eq!(
+        w.word() & !before & PEER_CLOSED,
+        0,
+        "no rise: it never fell"
+    );
+    w.check("first taken");
+}
+
+/// A closed peer's end: PEER_CLOSED is down while the only message is held and rises once, when it is taken for good (a put-back raises READABLE; nothing is held
 /// then, so PEER_CLOSED is up with it).
 #[test]
 fn peer_closed_rises_when_the_held_message_is_taken() {

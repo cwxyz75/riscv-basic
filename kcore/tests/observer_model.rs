@@ -1000,8 +1000,11 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 let h = pick_pair(&mut rng, &chans);
                 let obj = w.tables[t].get(h).map(|e| e.obj).ok();
                 let closed = channel_peer_closed(&w.reg.reg, &w.tables[t], h);
-                if channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, 4).is_ok() && closed {
-                    // (NR8: the read held the message, which took PEER_CLOSED of a closed peer's end down, and its commit raised it: asserted again)
+                let read = channel_read(&mut w.reg.cx(), &mut w.tables[t], h, 64, 4).is_ok();
+                let drained =
+                    obj.is_some_and(|o| channel_state(&w.reg.reg, o).is_some_and(|s| s.1 == 0));
+                if read && closed && drained {
+                    // (NR8: the read held the last message, which took PEER_CLOSED of a closed peer's end down, and its commit raised it: asserted again)
                     explicit.push((obj.unwrap(), signals::PEER_CLOSED));
                 }
             }

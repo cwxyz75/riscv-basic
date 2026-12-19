@@ -1918,10 +1918,10 @@ and it stays first in the queue; a read that skipped it may meanwhile have deliv
 order of the queue. **The signals count what a read can take now (NR8).** READABLE of a channel end is up exactly while the queue holds a message no read holds or has out
 (`takeable`: the queued messages less the held ones, kept with the queue and never a walk), so a reader that waited on READABLE is never answered SHOULD_WAIT: while the only queued message is
 held, READABLE is down, and the second reader sleeps until the put-back of that message (which raises READABLE and asserts it: the end's waiters and EDGE
-bindings are told, and the `channel_call`s waiting for its number are woken) or until another message arrives. PEER_CLOSED is up exactly while the peer is closed **and no message is held or out
+bindings are told, and the `channel_call`s waiting for its number are woken) or until another message arrives. PEER_CLOSED is up exactly while the peer is closed **and either a message is takeable or none is held or out
 with a read** (a held one, `Message::held`, or one taken out by a one-section read, `Shared::lent`, IPF1): a read that finds nothing else while one is held or out answers **SHOULD_WAIT**, not
-PEER_CLOSED (the message may come back: OSP4 part 3, review M5), and a waiter on PEER_CLOSED is not told early. A held or out message taken for good (the last one) raises PEER_CLOSED, and
-an EDGE binding of it reports that rise; a put-back raises READABLE and, nothing being held then, PEER_CLOSED with it. The take that holds the last takeable message
+PEER_CLOSED (the message may come back: OSP4 part 3, review M5), and a waiter on PEER_CLOSED is not told early. While a message is takeable PEER_CLOSED stays up (a woken reader takes it), so it does not flicker with each read of a draining end; the last message taken for good raises PEER_CLOSED, and
+an EDGE binding of it reports that rise once; a put-back raises READABLE. The take that holds the last takeable message
 (or the first held on a closed peer's end) and the commit, the put-back and the end of a one-section read each settle the end in their own take, so the stored word follows the state at every step. A
 `channel_call` whose reply another read of the caller's end holds waits for it (its reply is not there to take until that read puts it back), and
 its reply half never answers SHOULD_WAIT: nothing to take before the deadline is waited for again (review M1, m4), except by a caller whose

@@ -154,10 +154,10 @@ impl Channel {
         self.queue.len().saturating_sub(self.held_msgs)
     }
 
-    /// Whether a read that has just held a queued message changed this end's word: it held the last takeable message (READABLE goes down), or the first held
-    /// one of a closed peer's end (PEER_CLOSED goes down).
+    /// Whether a read that has just held a queued message changed this end's word: it held the last takeable message (READABLE goes down, and PEER_CLOSED of a
+    /// closed peer's end, which stays up while a message is takeable).
     pub(crate) fn hold_changed_word(&self) -> bool {
-        self.takeable() == 0 || (self.peer_closed && self.held_msgs == 1)
+        self.takeable() == 0
     }
 
     /// The message a read holds or would take: in the queue, or a call's reply staged in its record.
@@ -4298,7 +4298,8 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
                 s |= signals::READABLE;
             }
             if c.peer_closed {
-                if c.held_msgs == 0 && !c.lent_hold {
+                // (while a message is takeable a woken reader takes it, so PEER_CLOSED stays up and does not flicker with every read of a draining end)
+                if c.takeable() > 0 || (c.held_msgs == 0 && !c.lent_hold) {
                     s |= signals::PEER_CLOSED;
                 }
             } else if let Some(KObj::Channel(p)) = peer {

@@ -23241,7 +23241,7 @@ fn killing_a_reader_waiting_for_a_pager_leaks_nothing() -> Outcome {
     Ok(())
 }
 
-/// Where `a_second_reader_of_an_end_sleeps_while_the_only_message_is_held` maps its pager's VMO (the first reader's buffer), the end the readers share, and what they saw.
+/// Where `a_put_back_message_wakes_a_second_reader_to_take_it` maps its pager's VMO (the first reader's buffer), the end the readers share, and what they saw.
 const NR8_MAP: u64 = 0x7c0_0000;
 static NR8_END: AtomicU64 = AtomicU64::new(0);
 /// The first reader's answer: `u64::MAX` until it has one, then the status.
@@ -23307,7 +23307,7 @@ extern "C" fn nr8_reader_b(_arg: usize) -> ! {
 /// READABLE again, B (a second reader, which waits on READABLE | PEER_CLOSED) is woken and takes the message, no wakeup of B ends in SHOULD_WAIT, and A's read, made again
 /// when the pager supplies its page, finds the end empty and says SHOULD_WAIT. The held window itself, with a second reader and a closed peer, is the host's
 /// (`kcore/tests/channel_readable.rs`: after every step the stored word agrees with what a read answers).
-fn a_second_reader_of_an_end_sleeps_while_the_only_message_is_held() -> Outcome {
+fn a_put_back_message_wakes_a_second_reader_to_take_it() -> Outcome {
     let me = me()?;
     let pages = (MAX_MSG_BYTES / 4096) as u64;
     let r = ok(sys::pager_create(), "pager_create")?;
@@ -62659,8 +62659,8 @@ pub fn app_main() -> i32 {
             a_big_message_is_copied_outside_the_lock,
         ),
         (
-            "a_second_reader_of_an_end_sleeps_while_the_only_message_is_held",
-            a_second_reader_of_an_end_sleeps_while_the_only_message_is_held,
+            "a_put_back_message_wakes_a_second_reader_to_take_it",
+            a_put_back_message_wakes_a_second_reader_to_take_it,
         ),
         (
             "programs_are_placed_at_random",

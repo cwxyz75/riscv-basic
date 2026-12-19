@@ -1082,9 +1082,9 @@ fn once_take(
                 read,
             );
             // (a reply's read changes no signal word: it locked the caller's end alone, and the word of an end follows its peer too. A message held where it is
-            // changes it when it was the last takeable one, or the first held on a closed peer's end: NR8)
+            // changes it when it was the last takeable one: NR8)
             let changed = (read.live && matches!(read.src, Src::Queue(_)))
-                || (read.held.is_some() && hold_changed_word(ms));
+                || (ask.reply.is_none() && read.held.is_some() && hold_changed_word(ms));
             if read.live {
                 once_taken(cx.shared, read, jobs);
                 // (a call's request: its call is marked read, on the caller's end, in the same take, so a reply is accepted from here on)
@@ -1116,7 +1116,7 @@ fn once_take(
     r.unwrap_or(Err(Status::BadHandle.into()))
 }
 
-/// Whether the message the take just held changed the end's word (the last takeable one, or the first held on a closed peer's end: NR8). A frame of its own (KT13).
+/// Whether the message the take just held changed the end's word (the last takeable one: NR8). A frame of its own (KT13).
 #[inline(never)]
 fn hold_changed_word(ms: &crate::object::Slot<KObj>) -> bool {
     matches!(ms.obj.as_ref(), Some(KObj::Channel(c)) if c.hold_changed_word())
