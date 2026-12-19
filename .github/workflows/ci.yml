@@ -408,6 +408,91 @@ jobs:
       - name: The port hook under loom, the pager wait list, dead-pager scan, fence model and hot creation under shuttle, and their negative controls
         run: make os-models-port-waits
 
+  # Six more model jobs, split from the ones that ran 9 to 10 minutes on the epic gate's run 50422297362 (a control is a rebuild of about 30 s on the runner; TESTING.md, Budgets).
+  models-shuttle-controls-2:
+    name: models (shuttle, controls, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The second half of the shuttle negative controls (donation graph, timer, CPU clocks)
+        run: make os-models-shuttle-controls-2
+
+  models-host-controls-2:
+    name: models (host, controls, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: ODV2's review controls under shuttle (vectors, ids, route placement)
+        run: make os-models-host-controls-2
+
+  models-futex-requeue-2:
+    name: models (futex, requeue, 2)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The scheduler, hart set, port hook and port waiter host controls
+        run: make os-models-futex-requeue-2
+
+  models-aread-host:
+    name: models (aread, host)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The host controls of the calls over the pagers
+        run: make os-models-aread-host
+
+  models-loom-observers-controls:
+    name: models (loom, observers, controls)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The latch, work-loop and fault-sequence negative controls
+        run: make os-models-loom-observers-controls
+
+  models-objects-ttab:
+    name: models (objects, thread table)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The thread table under loom and the hot creation under shuttle, with their negative controls
+        run: make os-models-objects-ttab
+
   models-futex-requeue:
     name: models (futex, requeue)
     needs: changes
