@@ -805,6 +805,8 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         238 => crate::heap::headroom() as u64,
         239 => crate::heap::frames_held() as u64,
         240 => kmem::class_n_reserve(),
+        407 => kmem::leaf_free_count() as u64,
+        408 => kmem::leaf_largest_order_plus_one(),
         251 => crate::heap::inline_stats().0,
         252 => crate::heap::inline_stats().1,
         253 => crate::heap::drawn().0,

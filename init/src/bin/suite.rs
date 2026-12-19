@@ -14280,9 +14280,8 @@ fn vmo_create_takes_windows_in_slices() -> Outcome {
     const BLOCKS: u64 = 16;
     let root = root_job()?;
     let j = job_large(root, BLOCKS * 512)?;
-    let r = sys::vmo_create_bytes(BLOCKS << 21, j, rt::abi::vmo_flags::LARGE);
+    let v = large_block(BLOCKS << 21, j, "a 32 MiB LARGE VMO")?;
     let got = windows_of_last_call();
-    let v = ok(r, "a 32 MiB LARGE VMO")?.a1 as u64;
     at_least_between_slices("vmo_create LARGE", got, BLOCKS, 1)?;
     sys::handle_close(v);
     sys::handle_close(j);
@@ -19598,11 +19597,7 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     // a process in a job of its own, so that its tables are the only kernel bytes the job has
     let j = job_large(root, LARGE_BYTES / 4096)?;
     let p = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
-    let v = ok(
-        sys::vmo_create_bytes(LARGE_BYTES, j, rt::abi::vmo_flags::LARGE),
-        "a 16 MiB LARGE VMO",
-    )?
-    .a1 as u64;
+    let v = large_block(LARGE_BYTES, j, "a 16 MiB LARGE VMO")?;
     ensure_eq!(
         job_use(j, R::LargePages)?,
         (LARGE_BYTES / 4096, LARGE_BYTES / 4096),
@@ -19839,6 +19834,36 @@ fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
     Ok(())
 }
 
+/// A LARGE VMO's blocks, from a machine whose 2 MiB blocks are few late in a long boot (run 50488944029: `a_jobs_large_page_limit_refuses_one_more` found none
+/// for its first block, status NO_MEMORY, 556 tests in; a probe after 460 tests found 9 blocks in 36,000 free frames, so a block is a matter of what is
+/// free and what the tests before have not yet given back). A VMO's frames go back to the allocator after its handle is closed (the teardown is deferred, as
+/// the usage settling the tests do shows), so a refusal is tried again for up to 5 s (a plain failure in the kernel, `vmo_create` never waits); the
+/// failure names what the allocator had (`debug_stat` 407: free frames, 408: the order of its largest free block plus one).
+fn large_block(bytes: u64, job: u64, what: &str) -> Result<u64, Detail> {
+    let until = sys::clock_get() + 5_000;
+    loop {
+        let r = sys::vmo_create_bytes(bytes, job, rt::abi::vmo_flags::LARGE);
+        if r.status == 0 {
+            return Ok(r.a1 as u64);
+        }
+        if st(r) != Some(S::NoMemory) || sys::clock_get() >= until {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!(
+                    "{what}: status {} (the leaf has {} frames free, its largest free block is order+1 {}, class-N reserve {})",
+                    r.status,
+                    sys::debug_stat(407),
+                    sys::debug_stat(408),
+                    sys::debug_stat(240)
+                ),
+            );
+            return Err(d);
+        }
+        rt::io::nap(2);
+    }
+}
+
 /// T318: a job's limit on the pages of LARGE VMOs (the eighth word of the limits record, the JOB topic's large pages) refuses a block past it with QUOTA, and the
 /// limit of an ancestor binds a job below it; 0 allows none; a VMO's close credits its pages back.
 fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
@@ -19846,8 +19871,8 @@ fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
     let root = root_job()?;
     let large = rt::abi::vmo_flags::LARGE;
     let j = job_large(root, 1024)?; // two blocks
-    let a = ok(sys::vmo_create_bytes(MIB2, j, large), "the first block")?.a1 as u64;
-    let b = ok(sys::vmo_create_bytes(MIB2, j, large), "the second block")?.a1 as u64;
+    let a = large_block(MIB2, j, "the first block")?;
+    let b = large_block(MIB2, j, "the second block")?;
     ensure_eq!(job_use(j, R::LargePages)?, (1024, 1024), "two blocks held");
     ensure_eq!(
         st(sys::vmo_create_bytes(MIB2, j, large)),
