@@ -434,8 +434,11 @@ static void timer_slack(void) {
     printf("get: %ld\n", (long)prctl(PR_GET_TIMERSLACK));
     printf("set 0: %d\n", (int)prctl(PR_SET_TIMERSLACK, 0UL));
     printf("back to what it was made with: %d\n", (long)prctl(PR_GET_TIMERSLACK) == made_with);
+    /* (the call and the read of errno are separate statements: the order a call's arguments are evaluated in is the compiler's, and gcc on the host read errno first) */
     errno = 0;
-    printf("unknown option: %d errno %d\n", (int)prctl(0x7ffe), errno);
+    int unknown = (int)prctl(0x7ffe);
+    int unknown_errno = errno;
+    printf("unknown option: %d errno %d\n", unknown, unknown_errno);
 #endif
 }
 

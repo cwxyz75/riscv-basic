@@ -862,7 +862,7 @@ TRANSIENT = {
     "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
     "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
     "kernel/src/user/mod.rs": (1, "the epoch domain's per-hart bags (OSP3), made once at boot and never grown: one fixed ring of 4096 items per hart"),
-    "kernel/src/user_tests.rs": (2, "the corrupt-program test's copy of the suite's image, and the ABI-note test's copies of the crash image"),
+    "kernel/src/user_tests.rs": (1, "the ABI-note test's copies of the crash image"),
 }
 
 
