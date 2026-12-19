@@ -139,14 +139,19 @@ pub fn thread_target(
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct SchedTarget {
     pub tid: Tid,
+    /// The base priority to set; 0: keep it (and the round-robin bit), a call that sets the slack alone.
     pub prio: u8,
+    /// The round-robin bit to set with a priority (`abi::sched_flags::ROUND_ROBIN`; the bits that are not it are not kept).
     pub flags: u8,
+    /// The timer slack to set (0: the one the thread was made with); `None`: keep it.
+    pub slack: Option<u64>,
     pub job: JobId,
     pub gen: u64,
 }
 
-/// `thread_set_sched(thread, priority, flags)`: validate and name the thread, with the priority and flags to set. The priority may
-/// not exceed the thread's job's `max_prio`.
+/// `thread_set_sched(thread, priority, flags, slack)`: validate and name the thread, with the priority, flags and slack to set. The priority may
+/// not exceed the thread's job's `max_prio`. Priority 0 is allowed only with `SLACK` (T363, VID6) and then keeps the base priority and the round-robin bit, so
+/// a program sets its slack alone; `ROUND_ROBIN` with priority 0 is INVALID_ARGS; `a3` is read only with `SLACK`, and `u64::MAX` there is INVALID_ARGS.
 pub fn thread_set_sched_target(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &crate::ProcTable,
@@ -156,8 +161,15 @@ pub fn thread_set_sched_target(
     current: Tid,
     a: [u64; 6],
 ) -> Result<SchedTarget, Status> {
+    use abi::sched_flags::{ROUND_ROBIN, SLACK};
     let (prio, flags) = (a[1], a[2]);
-    if !(1..=63).contains(&prio) || flags & !1 != 0 {
+    let slack = (flags & SLACK != 0).then_some(a[3]);
+    let keeps_priority = prio == 0;
+    if prio > 63
+        || flags & !(ROUND_ROBIN | SLACK) != 0
+        || slack == Some(u64::MAX)
+        || (keeps_priority && (slack.is_none() || flags & ROUND_ROBIN != 0))
+    {
         return Err(Status::InvalidArgs);
     }
     let (tid, pid) = thread_target(objs, procs, dir, me, current, a[0], Rights::MANAGE)?;
@@ -169,7 +181,8 @@ pub fn thread_set_sched_target(
     Ok(SchedTarget {
         tid,
         prio: prio as u8,
-        flags: flags as u8,
+        flags: (flags & ROUND_ROBIN) as u8,
+        slack,
         job,
         gen,
     })

@@ -505,24 +505,26 @@ mod payer {
             let mut vmos = Vmos::new();
             // (the setup is charged to the root: it is not what the cases measure)
             for pid in [2, 3] {
-                let code = vmos.create(&mut jobs, 1);
+                let code = vmos.create(&mut jobs, 1).id;
+                let vr_code = vmos.vr(code);
                 us.shared
                     .procs
                     .get(&pid)
                     .unwrap()
                     .aspace
                     .held_mut()
-                    .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+                    .map_region(&mut vmos, CODE, 1, vr_code, 0, Perms::RX.user())
                     .unwrap();
             }
-            let rec = vmos.create(&mut jobs, 1);
+            let rec = vmos.create(&mut jobs, 1).id;
+            let vr_rec = vmos.vr(rec);
             us.shared
                 .procs
                 .get(&1)
                 .unwrap()
                 .aspace
                 .held_mut()
-                .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
+                .map_region(&mut vmos, REC, 1, vr_rec, 0, Perms::RW.user())
                 .unwrap();
             let mut r = R {
                 us,
@@ -563,7 +565,10 @@ mod payer {
             )
             .unwrap()
             .0;
-            let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
+            let id = r
+                .vmos
+                .create_in(&mut r.jobs, 4, JobId::ROOT, r.vmos.host_uids(1))
+                .unwrap();
             r.source = ipc::vmo_object_create_in(
                 &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
@@ -821,6 +826,19 @@ mod payer {
                         machine: &mut NoTlb,
                     };
                     status(ksys::proc_call(n, a, &mut c))
+                }
+                "vmo_read_async" => {
+                    let p = self.us.shared.procs.get(&1).unwrap();
+                    let mut mem =
+                        kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                    ksys::aread::create_in(
+                        &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                        (&p.handles, self.a),
+                        &mut mem,
+                        (7, 3),
+                        &[self.source, 0, 8, job, 0, 0],
+                    )
+                    .map(|_| ())
                 }
                 "process_create" => ksys::process_create(
                     &mut self.us,
@@ -1111,6 +1129,8 @@ fn makes(call: &str) -> Option<Makes> {
             Kind(d::VMO)
         }
         "process_create" => Kind(d::PROCESS),
+        // (AVR2: the read request is the one object that has a kind of its own and no creating call in the dispatcher's tables: the kernel's call makes it with `ksys::aread::create_in`)
+        "vmo_read_async" => Kind(d::READ_REQUEST),
         "job_create" => Kind(d::JOB),
         "thread_spawn" | "process_start" => Kind(d::THREAD),
         "pager_create" => Kind(d::PAGER | d::CHANNEL),
@@ -1143,6 +1163,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "object_get_info"
         | "object_set_name"
         | "vmo_read"
+        | "vmo_read_result"
         | "vmo_write"
         | "vmo_commit"
         | "vmo_decommit"
@@ -1351,7 +1372,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 22, "the creating calls");
+    assert_eq!(creating, 23, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.

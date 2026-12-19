@@ -74,28 +74,46 @@ fn world() -> World {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, PAGES, j).unwrap();
-    vmos.commit(&mut mm, &mut jobs, src, 0, PAGES).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, PAGES, j, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, src.id, 0, PAGES).unwrap();
     vmos.reserve_n(2).unwrap();
     let snap = vmos
-        .child_prepare(&mut jobs, src, 0, PAGES, j, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            PAGES,
+            j,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, snap, src, 0, PAGES, ChildMode::Snapshot);
-    vmos.write(&mut mm, &mut jobs, src, 64 * 4096, &[3u8; 66 * 4096])
+    vmos.child_attach(&mut jobs, snap.id, src.id, 0, PAGES, ChildMode::Snapshot);
+    vmos.write(&mut mm, &mut jobs, src.id, 64 * 4096, &[3u8; 66 * 4096])
         .unwrap();
     // (a PRIVATE child of the snapshot: a copy into the snapshot is then logged, since the child may map the older page)
     vmos.reserve_n(1).unwrap();
     let below = vmos
-        .child_prepare(&mut jobs, snap, 0, PAGES, j, ChildMode::Private)
+        .child_prepare(
+            &mut jobs,
+            snap.id,
+            0,
+            PAGES,
+            j,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, below, snap, 0, PAGES, ChildMode::Private);
+    vmos.child_attach(&mut jobs, below.id, snap.id, 0, PAGES, ChildMode::Private);
     while vmos.take_copy_of(0).is_some() {}
     World {
         mm,
         vmos,
         jobs,
         j,
-        ids: [src, snap],
+        ids: [src.id, snap.id],
     }
 }
 

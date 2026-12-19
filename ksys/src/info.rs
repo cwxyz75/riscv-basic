@@ -13,6 +13,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 
+use kcore::aspace::VmoRef;
 use kcore::hview::Lookup;
 use kcore::ipc::{self, KObj, Kobjs};
 use kcore::job::{IoResource, JobId, Jobs, Resource};
@@ -22,11 +23,13 @@ use kcore::pagetable::PhysMem;
 use kcore::vmofam::MemAccess;
 
 /// A live thread's scheduling state, as the machine's scheduler holds it (the THREAD topic's priorities and flags).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SchedReading {
     pub base: u8,
     pub effective: u8,
     pub flags: u8,
+    /// The slack the thread sleeps with in the normal band, as set (nanoseconds).
+    pub timer_slack: u64,
 }
 
 /// What the call reads: the caller's handles, the objects, the process table (a process's state and live
@@ -169,6 +172,7 @@ fn checked<M: PhysMem, X: Machine>(
                     | (info::JOB, KObj::Job(_))
                     | (info::TIMER, KObj::Timer(_))
                     | (info::CHANNEL, KObj::Channel(_))
+                    | (info::READ_REQUEST, KObj::ReadRequest(_))
             );
             (fits, obj.kind_code())
         })?;
@@ -178,7 +182,13 @@ fn checked<M: PhysMem, X: Machine>(
     if !kind_fits {
         return Err(Status::WrongType);
     }
-    if topic != info::HANDLE_BASIC && !entry.rights.contains(Rights::INSPECT) {
+    // (a read request's handle has WAIT and READ alone, as the second amendment says: its diagnostic topic is read with READ, the right to its bytes; every other topic needs INSPECT)
+    let need = if topic == info::READ_REQUEST {
+        Rights::READ
+    } else {
+        Rights::INSPECT
+    };
+    if topic != info::HANDLE_BASIC && !entry.rights.contains(need) {
         return Err(Status::AccessDenied);
     }
     if topic == info::HANDLE_BASIC {
@@ -213,6 +223,16 @@ fn checked<M: PhysMem, X: Machine>(
                 w.push(capacity as u64);
                 Ok(Target::Done)
             }
+            // (AVR2: the request's diagnostic record, from its atomics: the object (held by this lock) outlives the record)
+            KObj::ReadRequest(r) => {
+                let rq = klock::waitlist::req_at(r.addr);
+                w.push(rq.word().state());
+                w.push(rq.offset);
+                w.push(rq.length as u64);
+                w.push(rq.cursor() as u64);
+                w.push(rq.node.key().1);
+                Ok(Target::Done)
+            }
             KObj::Vmo(id) => Ok(Target::Vmo(*id)),
             KObj::Job(j) => Ok(Target::Job(j.id)),
             // (not reached: `kind_fits` above)
@@ -224,27 +244,27 @@ fn checked<M: PhysMem, X: Machine>(
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
 enum Target {
     Done,
-    Vmo(u64),
+    Vmo(VmoRef),
     Job(JobId),
 }
 
 /// The VMO topic (`abi::info::VmoInfo`): what the store keeps of VMO `id` (each a field of its record: no walk).
 #[inline(never)]
 fn vmo<M: PhysMem, X: Machine>(
-    id: u64,
+    id: VmoRef,
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     let vmos = c.mem.fam(id).vmos;
-    let pages = vmos.pages(id).ok_or(Status::BadHandle)?;
+    let pages = vmos.pages(id.id).ok_or(Status::BadHandle)?;
     let flag = |on: bool, bit: u64| if on { bit } else { 0 };
     w.push(pages.saturating_mul(4096));
     w.push(
-        flag(vmos.is_resizable(id), abi::vmo_flags::RESIZABLE)
-            | flag(vmos.is_reserve(id), abi::vmo_flags::RESERVE)
-            | flag(vmos.is_large(id), abi::vmo_flags::LARGE),
+        flag(vmos.is_resizable(id.id), abi::vmo_flags::RESIZABLE)
+            | flag(vmos.is_reserve(id.id), abi::vmo_flags::RESERVE)
+            | flag(vmos.is_large(id.id), abi::vmo_flags::LARGE),
     );
-    w.push(vmos.committed_pages(id).unwrap_or(0));
+    w.push(vmos.committed_pages(id.id).unwrap_or(0));
     Ok(())
 }
 
@@ -346,11 +366,12 @@ fn current_thread<X: Machine>(m: &X, w: &mut Words<'_>) {
     sched(m.thread_sched(tid), w);
 }
 
-/// The THREAD topic's last three words: base priority, effective priority, flags (0 for a thread the scheduler does not hold).
+/// The THREAD topic's last four words: base priority, effective priority, flags, timer slack (0 for a thread the scheduler does not hold).
 fn sched(s: Option<SchedReading>, w: &mut Words<'_>) {
     w.push(s.map_or(0, |s| u64::from(s.base)));
     w.push(s.map_or(0, |s| u64::from(s.effective)));
     w.push(s.map_or(0, |s| u64::from(s.flags)));
+    w.push(s.map_or(0, |s| s.timer_slack));
 }
 
 /// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id` (a destroyed object's credit
@@ -457,7 +478,7 @@ enum Named {
     /// In the record of the object `ObjId` (for a process, its own object: one name for the process, whichever of its objects the handle names).
     Obj(ObjId),
     /// In the VMO store, under the VMO's id.
-    Vmo(u64),
+    Vmo(VmoRef),
     /// In the scheduler's record of a live thread (`Machine::thread_name`); `None`: the thread has ended or is not registered, so it has no name.
     Thread(Option<kcore::sched::Tid>),
 }
@@ -478,7 +499,7 @@ fn name_target<X: Machine>(
     }
     /// What the object says, read under its lock.
     enum Seen {
-        Vmo(u64),
+        Vmo(VmoRef),
         Thread(Option<u64>),
         Process(u64),
         Other,
@@ -525,7 +546,7 @@ fn name_topic<M: PhysMem, X: Machine>(
     let target = name_target(c.handles, &c.objs, c.procs, c.machine, h, Rights::INSPECT)?;
     let name = match target {
         Named::Obj(o) => ipc::display_name_of(&c.objs, o),
-        Named::Vmo(id) => c.mem.fam(id).vmos.name(id),
+        Named::Vmo(id) => c.mem.fam(id).vmos.name(id.id),
         Named::Thread(t) => t.and_then(|t| c.machine.thread_name(t)),
     }
     .unwrap_or_default();
@@ -613,7 +634,7 @@ fn store_name<M: PhysMem, X: Machine>(
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let done = match target {
         Named::Obj(o) => ipc::set_display_name(&mut c.objs, o, name),
-        Named::Vmo(id) => c.mem.fam(id).vmos.set_name(id, name)?,
+        Named::Vmo(id) => c.mem.fam(id).vmos.set_name(id.id, name)?,
         Named::Thread(t) => t.is_some_and(|t| c.machine.set_thread_name(t, name)),
     };
     if done {

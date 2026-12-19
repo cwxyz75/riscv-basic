@@ -77,11 +77,11 @@ fn attribute_names_values_and_types_are_checked() {
     }
     assert!(fs.attr_set(f, &[b'x'; 255], AttrType::Bytes, b"v").is_ok());
     assert_eq!(
-        fs.attr_set(f, b"big", AttrType::Bytes, &[0u8; 1025]),
+        fs.attr_set(f, b"big", AttrType::Bytes, &[0u8; 4097]),
         Err(Error::TooBig)
     );
     assert!(fs
-        .attr_set(f, b"max", AttrType::Bytes, &[0u8; 1024])
+        .attr_set(f, b"max", AttrType::Bytes, &[0u8; 4096])
         .is_ok());
     assert_eq!(
         fs.attr_set(f, b"n", AttrType::U64, &[1, 2, 3]),
@@ -273,15 +273,7 @@ fn values_over_255_bytes_cannot_be_indexed() {
         255,
         "refused, the old value stays"
     );
-    // and at most 16 indexes
-    for i in 0..15 {
-        fs.make_index(format!("i{i}").as_bytes(), AttrType::Bytes)
-            .unwrap();
-    }
-    assert_eq!(
-        fs.make_index(b"one-too-many", AttrType::Bytes),
-        Err(Error::Quota)
-    );
+    // (and no count of indexes: IOL2, below)
 }
 
 #[test]
@@ -1082,4 +1074,67 @@ fn a_random_walk_agrees_with_the_path_keyed_model() {
             "seed {seed}: the walk made only {queries} queries"
         );
     }
+}
+
+// ------------------------------------------------------------------------------------------------- IOL2: 4 KiB values, no index count
+
+/// IOL2 (OD410 (2)): a value of 4096 bytes sets and reads back whole, 4097 is `TooBig`, and replacing a long value by a short one leaves
+/// the short one (and the quota counts what is there).
+#[test]
+fn a_value_of_four_kib_sets_and_reads_back_and_one_more_byte_is_too_big() {
+    let mut fs = Fs::new(Limits::default());
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    for n in [1024usize, 1025, 3000, 4096] {
+        let v: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        fs.attr_set(f, b"big", AttrType::Bytes, &v).unwrap();
+        assert_eq!(fs.attr_get(f, b"big"), Ok((AttrType::Bytes, v)), "{n}");
+    }
+    assert_eq!(
+        fs.attr_set(f, b"big", AttrType::Bytes, &vec![0u8; 4097]),
+        Err(Error::TooBig)
+    );
+    assert_eq!(
+        fs.attr_get(f, b"big").unwrap().1.len(),
+        4096,
+        "a refused set changes nothing"
+    );
+    let used = fs.meta_used();
+    fs.attr_set(f, b"big", AttrType::Bytes, b"short").unwrap();
+    assert_eq!(fs.meta_used(), used - 4096 + 5);
+}
+
+/// IOL2: there is no count of indexes (the 17th was `Quota`); what bounds them is the metadata quota each pays.
+#[test]
+fn twenty_indexes_are_made_and_the_quota_is_what_bounds_them() {
+    let mut fs = Fs::new(Limits::default());
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    for i in 0..20 {
+        let name = format!("idx{i:02}");
+        fs.attr_set(f, name.as_bytes(), AttrType::Text, b"v")
+            .unwrap();
+        fs.make_index(name.as_bytes(), AttrType::Text).unwrap();
+    }
+    assert_eq!(fs.indexes().len(), 20);
+    for i in 0..20 {
+        let name = format!("idx{i:02}");
+        let r = fs
+            .query(ROOT, name.as_bytes(), &Term::Eq(b"v".to_vec()), None, 10)
+            .unwrap();
+        assert_eq!(r.hits.len(), 1, "{name}");
+    }
+    // a small quota refuses the index it cannot pay for, with `Quota`
+    let mut fs = Fs::new(Limits {
+        max_meta: 600,
+        ..Limits::default()
+    });
+    let mut made = 0;
+    let err = loop {
+        match fs.make_index(format!("i{made}").as_bytes(), AttrType::Text) {
+            Ok(()) => made += 1,
+            Err(e) => break e,
+        }
+        assert!(made < 100);
+    };
+    assert_eq!(err, Error::Quota);
+    assert!(made > 0);
 }

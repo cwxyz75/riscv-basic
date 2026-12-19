@@ -238,7 +238,9 @@ fn the_named_job_dma_charge_obeys_j1_and_j2() {
     let child = jobs.create(parent, Limits::UNLIMITED).unwrap();
     let pages = |j: &Jobs, id| j.usage(id).unwrap().get(Resource::Pages);
     let kb = |j: &Jobs, id| j.usage(id).unwrap().get(Resource::KernelBytes);
-    let a = vmos.create_dma_in(&mut mm, &mut jobs, 40, child).unwrap();
+    let a = vmos
+        .create_dma_in(&mut mm, &mut jobs, 40, child, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(
         (pages(&jobs, child), pages(&jobs, parent)),
         (40, 40),
@@ -247,7 +249,7 @@ fn the_named_job_dma_charge_obeys_j1_and_j2() {
     assert_eq!(kb(&jobs, child), kb(&jobs, parent));
     let free = mm.db.free_count();
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 11, child),
+        vmos.create_dma_in(&mut mm, &mut jobs, 11, child, vmos.host_uids(1)),
         Err(VmoError::Quota),
         "the parent's limit binds the named child"
     );
@@ -258,7 +260,7 @@ fn the_named_job_dma_charge_obeys_j1_and_j2() {
     );
     assert_eq!(mm.db.free_count(), free, "and no frame taken");
     // the job record outlives its last handle while the VMO holds it; the release credits once and lets it go
-    vmos.release(&mut mm, &mut jobs, a).unwrap();
+    vmos.release(&mut mm, &mut jobs, a.id).unwrap();
     assert_eq!((pages(&jobs, child), pages(&jobs, parent)), (0, 0), "J2");
     assert_eq!((kb(&jobs, child), kb(&jobs, parent)), (0, 0));
     jobs.release(child);

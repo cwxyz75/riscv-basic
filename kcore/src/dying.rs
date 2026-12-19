@@ -145,6 +145,12 @@ impl Dying {
         }
     }
 
+    /// Nothing to pay and no watched peer's death to tell of: the call may return with nothing done (a destruction the call finished at once leaves the list empty and
+    /// the death's bit set).
+    pub fn is_quiet(&self) -> bool {
+        self.is_empty() && self.dead == 0
+    }
+
     /// The watched peers the list's destructions destroyed since the last call, as `StepOut::dead_peers`.
     pub fn take_dead_peers(&mut self) -> u8 {
         core::mem::take(&mut self.dead)
@@ -215,7 +221,11 @@ impl Dying {
         if let Some((kind, tag)) = watch {
             // (the entry first, the count after: a reaper that swaps the count finds the entry)
             (env.watch_told)(kind, tag);
-            if env.shared.dead_peer_bump(kind) {
+            // (a pager's death is listed by `watch_told`, not counted: AVR1)
+            if (kind < crate::object::CLOSE_KINDS && env.shared.dead_peer_bump(kind))
+                || kind == crate::object::CLOSE_PAGER
+            {
+                // (a pager's bit tells the payer of this list, and no other, to carry the death out: `StepOut::dead_peers`)
                 self.dead |= 1u8.checked_shl(kind as u32).unwrap_or(0);
             }
         }

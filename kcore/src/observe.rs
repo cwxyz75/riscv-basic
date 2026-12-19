@@ -456,6 +456,9 @@ pub struct Answer {
     /// References the call holds and could not give back (a hot read whose copy failed after its channel end was destroyed: the message it would put
     /// its handles back into is gone), for the full path to release (`Registry::release`, which may destroy). Room for `MAX_MSG_HANDLES`, prepaid.
     release: ChunkVec<ObjId>,
+    /// AVR1: a read took a message from the user end of a pager's request channel that carried the flush mark: the pager's slot plus one, to flush after the
+    /// call's locks (`Answer::take_flush`). Kept by `clear` (a wake's delivery clears the answer before the call ends).
+    flush: u32,
 }
 
 impl Default for Answer {
@@ -476,6 +479,7 @@ impl Answer {
             call: None,
             call_registered: false,
             release: ChunkVec::new(),
+            flush: 0,
         }
     }
 
@@ -506,6 +510,16 @@ impl Answer {
         self.release
             .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.release.len()))?;
         Ok(())
+    }
+
+    /// A pager to flush (its slot plus one), noted by the read that made room in its request channel.
+    pub(crate) fn set_flush(&mut self, pager: u32) {
+        self.flush = pager;
+    }
+
+    /// The pager to flush now (its slot plus one; 0: none), taken: the caller flushes it with no lock held.
+    pub fn take_flush(&mut self) -> u32 {
+        core::mem::take(&mut self.flush)
     }
 
     /// The references the call could not give back, for the full path to release (`Registry::release`).
@@ -616,7 +630,7 @@ impl Answer {
 
     /// Anything to act on?
     pub fn is_empty(&self) -> bool {
-        self.notify.is_empty() && self.gone.is_empty() && !self.owed
+        self.notify.is_empty() && self.gone.is_empty() && !self.owed && self.flush == 0
     }
 }
 

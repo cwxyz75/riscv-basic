@@ -39,12 +39,14 @@ fn reserve(
     pages: u64,
     v: u8,
 ) -> u64 {
-    let id = vmos.create_with(jobs, pages, job, true).unwrap();
-    vmos.commit(mm, jobs, id, 0, pages).unwrap();
+    let id = vmos
+        .create_with(jobs, pages, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(mm, jobs, id.id, 0, pages).unwrap();
     for p in 0..pages {
-        vmos.write(mm, jobs, id, p * PAGE, &[v]).unwrap();
+        vmos.write(mm, jobs, id.id, p * PAGE, &[v]).unwrap();
     }
-    id
+    id.id
 }
 
 /// Take page `p` of `id` out to slot `slot`, as the swap-out path will: the frame is freed here.
@@ -104,7 +106,7 @@ fn a_swapped_page_fails_closed_on_read_write_and_commit() {
     assert_eq!(b, [9], "nothing was copied: not zeros");
     // (T324: the page is asked of the swap pager the slot names, as a pager's page is)
     let need = vmos.take_need().expect("a need was posted");
-    assert_eq!((need.vmo, need.page), (id, 2));
+    assert_eq!((need.vmo.id, need.page), (id, 2));
     assert_eq!(
         vmos.write(&mut mm, &mut jobs, id, 2 * PAGE, &[1]),
         Err(VmoError::NeedPager)
@@ -185,9 +187,17 @@ fn a_pinned_page_in_a_reserve_vmos_inherit_window_is_not_credited() {
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let src = reserve(&mut mm, &mut vmos, &mut jobs, job, 8, 3);
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 8, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src,
+            0,
+            8,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 8, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, c.id, src, 0, 8, ChildMode::Snapshot);
     vmos.write(&mut mm, &mut jobs, src, 2 * PAGE, &[8]).unwrap();
     let pfn = vmos.own_frame(src, 2).unwrap();
     mm.db.pin(pfn).unwrap();
@@ -215,11 +225,19 @@ fn a_merge_of_a_hidden_node_keeps_a_swapped_page() {
     let src = reserve(&mut mm, &mut vmos, &mut jobs, job, 4, 6);
     swap_out(&mut mm, &mut vmos, src, 3, 77);
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 4, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src,
+            0,
+            4,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 4, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, c.id, src, 0, 4, ChildMode::Snapshot);
     // the child goes: the hidden node (which holds the pages now) merges into the source
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     let mut b = [9u8];
     assert_eq!(
@@ -238,10 +256,18 @@ fn the_merge_without_a_swapped_page_is_exact_too() {
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let src = reserve(&mut mm, &mut vmos, &mut jobs, job, 4, 6);
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 4, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src,
+            0,
+            4,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 4, ChildMode::Snapshot);
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
+    vmos.child_attach(&mut jobs, c.id, src, 0, 4, ChildMode::Snapshot);
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     exact(&vmos, &jobs, job);
 }
@@ -254,9 +280,17 @@ fn a_shrink_of_a_reserve_vmo_credits_a_page_it_copied_once() {
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let src = reserve(&mut mm, &mut vmos, &mut jobs, job, 8, 3);
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 8, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            src,
+            0,
+            8,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 8, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, c.id, src, 0, 8, ChildMode::Snapshot);
     vmos.write(&mut mm, &mut jobs, src, 6 * PAGE, &[8]).unwrap();
     vmos.set_resizable(src);
     let before = used(&jobs, job, Resource::Pages);

@@ -11,6 +11,7 @@ use iommucore::ddt::{Ddt, Format, Levels};
 use iommucore::faultq::FaultQueue;
 use iommucore::iopt::Access;
 use iommucore::iopt::{Iopt, PtMode};
+use iommucore::iova::Spare;
 use iommucore::regs::{self, Ddtp};
 use iommucore::sim::{Sim, SimConfig, POISON};
 use iommucore::{PhysMem64, Regs, TableFrames};
@@ -131,6 +132,8 @@ impl PhysMem64 for IoMem {
 pub struct FrameCounts {
     pub tables: u64,
     pub roots: u64,
+    /// MSI page tables (`MSI_FRAMES` frames each).
+    pub msis: u64,
 }
 
 /// The store's frames: from the frame database, zeroed when given, poisoned when taken back (a walk through a freed table faults).
@@ -199,6 +202,33 @@ impl IoFrames for DbFrames<'_> {
             assert_eq!(self.db.dec((pa >> 12) + f), Ok(true));
         }
         self.counts.roots -= 1;
+    }
+    fn alloc_msi(&mut self) -> Option<u64> {
+        match &mut self.fail {
+            Some(0) => return None,
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        let pfn = self.db.alloc_contiguous(MSI_FRAMES as usize)?;
+        assert_eq!(pfn % MSI_FRAMES, 0, "an order-3 block is aligned to 32 KiB");
+        for f in 0..MSI_FRAMES {
+            self.mem.taken((pfn + f) << 12);
+        }
+        for i in 0..MSI_FRAMES * 512 {
+            self.mem.write((pfn << 12) + i * 8, 0);
+        }
+        self.counts.msis += 1;
+        Some(pfn << 12)
+    }
+    fn free_msi(&mut self, pa: u64) {
+        for f in 0..MSI_FRAMES {
+            for i in 0..512 {
+                self.mem.write(pa + f * 4096 + i * 8, POISON);
+            }
+            self.mem.freed(pa + f * 4096);
+            assert_eq!(self.db.dec((pa >> 12) + f), Ok(true));
+        }
+        self.counts.msis -= 1;
     }
 }
 
@@ -397,8 +427,8 @@ impl<'m> World<'m> {
                 return MapStart::Refused(IoError::NoMemory);
             }
         };
-        let rec = Record::new(vmo, first, pages, access).unwrap();
-        assert_eq!((rec.vmo(), rec.pages()), (vmo, pages));
+        let rec = Record::new(self.vmos.vr(vmo), first, pages, access).unwrap();
+        assert_eq!((rec.vmo().id, rec.pages()), (vmo, pages));
         let World {
             mem,
             sim,
@@ -413,7 +443,17 @@ impl<'m> World<'m> {
             counts,
             fail,
         };
-        match store.map(*mem, sim, &mut f, d, rec, &pfns) {
+        let mut r = store.map(*mem, sim, &mut f, d, rec, &pfns);
+        // (a range above the allocator's chunks: the chunks charged to the job and made outside the store, as `ksys` does, then the map again)
+        if let Err(MapFailed::NeedChunks(rec)) = r {
+            let need = chunk_need(pages);
+            let cc = charge_chunks(&self.jobs, job, need).expect("the chunk charge");
+            let mut spare = Spare::empty();
+            spare.fill(need.0, need.1).unwrap();
+            r = store.map_with(*mem, sim, &mut f, d, rec, &pfns, &mut spare);
+            cc.settle(&self.jobs, spare.used());
+        }
+        match r {
             Ok(m) => {
                 charge.settle(&self.jobs, m.tables);
                 MapStart::Wait(m)
@@ -421,7 +461,7 @@ impl<'m> World<'m> {
             Err(MapFailed::Refused(e, rec)) => {
                 charge.refund(&self.jobs);
                 self.vmos
-                    .release(&mut self.mm, &mut self.jobs, rec.vmo())
+                    .release(&mut self.mm, &mut self.jobs, rec.vmo().id)
                     .unwrap();
                 MapStart::Refused(e)
             }
@@ -447,7 +487,7 @@ impl<'m> World<'m> {
     pub fn settle(&mut self, r: Released) {
         let vmo = r.vmo();
         self.vmos
-            .release(&mut self.mm, &mut self.jobs, vmo)
+            .release(&mut self.mm, &mut self.jobs, vmo.id)
             .unwrap();
         self.vmos.drain_all(&mut self.mm, &mut self.jobs);
         let World {
@@ -525,7 +565,7 @@ pub fn unmap_ok(w: &mut World, d: DomainId, iova: u64, pages: u64) -> (u64, u64)
         .complete(&p)
         .unwrap()
         .expect("the record comes back");
-    let got = (rel.vmo(), rel.pages());
+    let got = (rel.vmo().id, rel.pages());
     w.settle(rel);
     got
 }
@@ -538,7 +578,7 @@ pub fn destroy_ok(w: &mut World, d: DomainId) -> Vec<(u64, u64)> {
     let mut det = w.store.destroy_complete(w.mem, &x).unwrap().unwrap();
     let mut got = vec![];
     while let Some(rel) = det.next_record() {
-        got.push((rel.vmo(), rel.pages()));
+        got.push((rel.vmo().id, rel.pages()));
         w.settle(rel);
     }
     w.finish(det);

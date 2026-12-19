@@ -15,6 +15,7 @@ use abi::rights::{DomainRights, Rights, VmoRights};
 use abi::status::Status;
 use abi::Handle;
 use iommucore::iopt::Access;
+use iommucore::iova::Spare;
 use iommucore::{PhysMem64, Regs, TableFrames};
 use kcore::aspace::{IoHoldError, VmoError, VmoKind, Vmos};
 use kcore::frame::{FrameDb, Pfn};
@@ -24,7 +25,7 @@ use kcore::iodomain::{
     self as iod, Destroying, DomDir, DomainId, Fence, Io, IoDomains, IoError, IoFrames, MapFailed,
     MapStep, Mapped, Pending, Record, Released, Ticket, UnmapStep, RANGE_STEP,
 };
-use kcore::iovec::{Attached, Harts, MoveError, Moved, RState, Vectors};
+use kcore::iovec::{Attached, DomainCursor, Harts, MoveError, Moved, RState, Vectors};
 use kcore::ipc::hot;
 use kcore::ipc::{self, HotError, KObj, Kobjs, Quota, VectorRef};
 #[allow(unused_imports)]
@@ -250,6 +251,24 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
             }
         }
     }
+    fn alloc_msi(&mut self) -> Option<u64> {
+        let pa = self
+            .db
+            .alloc_contiguous(iod::MSI_FRAMES as usize)?
+            .checked_mul(4096)?;
+        self.zero(pa, iod::MSI_FRAMES);
+        io_frames_add(iod::MSI_FRAMES);
+        Some(pa)
+    }
+    fn free_msi(&mut self, pa: u64) {
+        for i in 0..iod::MSI_FRAMES {
+            let freed = self.db.dec((pa / 4096).saturating_add(i));
+            debug_assert!(freed.is_ok(), "an MSI table the store allocated");
+            if freed.is_ok() {
+                io_frames_sub(1);
+            }
+        }
+    }
 }
 
 /// The IOMMU's own frames (T255, OD216): the device directory's pages and the domains' interrupt files are charged to the kernel's own account
@@ -257,7 +276,7 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
 /// under which no job is charged (`IOMMU`, `FRAME`), so the calls that may take them count the single frames the store took and gave back through this
 /// wrapper and settle the charge inside the ledger's gate: a create prepays the directory pages a write can link ([`DIR_PREPAY`]) and keeps what it took; a
 /// grant takes a file frame only when the commit has room for one (`budget`, else the store's own NO_MEMORY); a revoke credits what it freed.
-/// Roots (`alloc_root`) are a domain's, paid by its job, and not counted.
+/// Roots (`alloc_root`) and MSI tables (`alloc_msi`) are a domain's, paid by its job, and not counted.
 struct Counted<'f, 'a, P: PhysMem64> {
     inner: &'f mut DbFrames<'a, P>,
     /// single frames taken less single frames given back
@@ -298,6 +317,12 @@ impl<P: PhysMem64> IoFrames for Counted<'_, '_, P> {
     }
     fn free_root(&mut self, pa: u64) {
         self.inner.free_root(pa)
+    }
+    fn alloc_msi(&mut self) -> Option<u64> {
+        self.inner.alloc_msi()
+    }
+    fn free_msi(&mut self, pa: u64) {
+        self.inner.free_msi(pa)
     }
 }
 
@@ -443,7 +468,7 @@ const MARK_STEP: u64 = RANGE_STEP / 2;
 /// (T323: a device reaches these frames until its mapping's removal is fenced, so they are **pinned** for as long: reclaim never takes one, and
 /// whatever else happens to the VMO the frame stays allocated, `kcore::frame`'s pins). In debug builds the frames are also marked as named by a
 /// device mapping, which the frame database's `dec` asserts is never freed (IO3): the mark stays the check, the pin is the rule.
-fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
+fn mark<E: IoEnv>(e: &mut E, vmo: kcore::aspace::VmoRef, first: u64, pages: u64, on: bool) {
     let mut done = 0u64;
     while done < pages {
         let n = (pages.saturating_sub(done)).min(MARK_STEP);
@@ -454,7 +479,7 @@ fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
             let Some(out) = buf.get_mut(..usize::try_from(n).unwrap_or(0)) else {
                 return;
             };
-            if vmos.io_frames(vmo, first.saturating_add(done), out) {
+            if vmos.io_frames(vmo.id, first.saturating_add(done), out) {
                 for &pfn in out.iter() {
                     if on {
                         // (a pin fails only for a free frame, which a DMA VMO's never is while it is mapped, or at 2^32 references of one frame, which the
@@ -490,7 +515,7 @@ fn release<E: IoEnv>(e: &mut E, rel: Released) {
     mark(e, rel.vmo(), rel.vmo_page(), rel.pages(), false);
     e.mem(|m, p| {
         let f = m.fam(rel.vmo());
-        let released = f.vmos.release(f.mm, f.jobs, rel.vmo());
+        let released = f.vmos.release(f.mm, f.jobs, rel.vmo().id);
         debug_assert!(released.is_ok(), "a mapping holds its VMO");
         rel.settle(
             p,
@@ -537,7 +562,15 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
         release(e, rel);
         e.relax();
     }
-    while !e.frame(|db, _, p| det.step(p, &mut DbFrames { db, mem: p })) {
+    // (the allocator's chunks, a slice at a time, with no lock held: a domain that mapped a great deal has made many)
+    while !det.iova_step(IOVA_FREE_SLICE) {
+        e.relax();
+    }
+    // (and the vectors cleared `DISABLE_SLICE` a hold: each hold does a step of both, and the interrupt window follows)
+    while !e.frame(|db, _, p| {
+        let tables = det.step(p, &mut DbFrames { db, mem: p });
+        det.vectors_step(p) && tables
+    }) {
         e.relax();
     }
     let tag = det.tag();
@@ -564,14 +597,16 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     ended(e, x.domain(), tag);
 }
 
+/// The allocator's chunks one slice of a destruction frees (each a heap free, with no lock held).
+const IOVA_FREE_SLICE: u32 = 64;
+
 /// A destruction whose fence did not complete (6.4): the domain is leaked with its vectors (IO8: their identities are never retired, an entry may stay
 /// cached), and it is ended all the same: nothing more will be done for it, and no route of it is left to wait for. A frame of its own (KT13).
 #[inline(never)]
 fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
-    let abandoned = e.irq_iommu(|c, mem, s, _| {
+    let abandoned = e.irq_iommu(|_, _, s, _| {
         let tag = s.tag_of(x.domain());
         if s.destroy_abandon(x) {
-            c.vecs.domain_leaked(mem, x.domain());
             return tag;
         }
         None
@@ -588,6 +623,13 @@ fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
         }),
     };
     if let Some(tag) = abandoned {
+        // (the routes the domain's destruction did not end are leaked `ROUTE_SLICE` a hold of `AIA`, with a preemption point between two)
+        let mut cursor = DomainCursor::default();
+        while e.irq_iommu(|c, mem, _, _| c.vecs.domain_leaked_step(mem, x.domain(), &mut cursor))
+            == Some(true)
+        {
+            e.relax();
+        }
         ended(e, x.domain(), tag);
     }
 }
@@ -598,15 +640,28 @@ fn destroy_leak<E: IoEnv>(e: &mut E, x: &Destroying) {
 /// so no waiter sleeps for ever on a claimed domain). A frame of its own (KT13).
 #[inline(never)]
 fn destroy_detach<E: IoEnv>(e: &mut E, x: &Destroying) -> Option<iod::Detached> {
-    let t = match e.irq_iommu(|c, _, s, _| {
-        let t = s.destroy_take(x);
-        if matches!(t, Ok(Some(_))) {
-            c.vecs.domain_gone(c.ids, c.harts, x.domain());
+    // (the routes end `ROUTE_SLICE` a hold of `AIA`, a preemption point between two, while the domain is still the store's, detaching, its fence done: nothing grants
+    // against it, and the files are freed after, in the same destruction: IOL5)
+    /// What one hold did.
+    enum Hold {
+        More,
+        Took(Result<Option<(iod::Detached, [u64; 2])>, kcore::iodomain::IoError>),
+    }
+    let mut cursor = DomainCursor::default();
+    let t = loop {
+        match e.irq_iommu(|c, _, s, _| {
+            if s.destroy_done(x)
+                && c.vecs
+                    .domain_gone_step(c.ids, c.harts, x.domain(), &mut cursor)
+            {
+                return Hold::More;
+            }
+            Hold::Took(s.destroy_take(x))
+        }) {
+            Some(Hold::More) => e.relax(),
+            Some(Hold::Took(t)) => break t,
+            None => break e.iommu(|s, _, _| s.destroy_take(x)),
         }
-        t
-    }) {
-        Some(t) => t,
-        None => e.iommu(|s, _, _| s.destroy_take(x)),
     };
     match t {
         Ok(Some((d, _))) => Some(d),
@@ -645,9 +700,48 @@ fn raise_terminated<E: IoEnv>(e: &mut E, tag: [u64; 2]) {
     }
 }
 
+/// 6.3 step 1 in holds (IOL5; IOMMU-SPEC 10.6 orders the steps, the enable bits cleared before the fence, and does not ask for one hold): the first hold makes the
+/// domain `Detaching` (maps, grants and moves are refused from here on); then the enable bits of its granted vectors are cleared 64 vectors a hold, a preemption point
+/// between two (no lock is held there: `relax`); the last hold writes the device's context to the quarantine state and queues the invalidations and the fence. With
+/// `claim` the caller finishes the destruction itself. `None`: the domain is already being destroyed or gone. Allocates nothing.
+fn destroy_in_holds<E: IoEnv>(e: &mut E, d: DomainId, claim: bool) -> Option<Destroying> {
+    /// What one hold did.
+    enum Hold {
+        Refused,
+        More,
+        Done(Option<Destroying>),
+    }
+    let (mut began, mut cursor) = (false, 0u32);
+    loop {
+        // (one site: the first hold begins, the next ones clear the enable bits, the last, which finds none left, writes the quarantine)
+        let hold = e.iommu(|s, mem, _| {
+            if !began {
+                return if s.destroy_begin(d, claim) {
+                    Hold::More
+                } else {
+                    Hold::Refused
+                };
+            }
+            if s.disable_step(mem, d, &mut cursor) {
+                Hold::More
+            } else {
+                Hold::Done(s.destroy_quarantine(mem, d))
+            }
+        });
+        match hold {
+            Hold::Refused => return None,
+            Hold::Done(x) => return x,
+            Hold::More => {
+                began = true;
+                e.relax();
+            }
+        }
+    }
+}
+
 /// Destroy a domain now and wait for it (a create that cannot finish).
 fn destroy_now<E: IoEnv>(e: &mut E, d: DomainId) {
-    if let Some(x) = e.iommu(|s, mem, _| s.destroy(mem, d, true)) {
+    if let Some(x) = destroy_in_holds(e, d, true) {
         finish_destroy(e, x);
     }
 }
@@ -666,15 +760,11 @@ fn drain_destructions<E: IoEnv>(e: &mut E, max: usize) -> usize {
     n
 }
 
-/// The last handle of a device domain went (`needs_cleanup`, under `OBJ`; may run inside another call's critical section): 6.3 step 1 (one hold of the domain's
-/// `IODOM`, `IOMMU` inside it once), which allocates nothing and does not wait. The caller drops the object's use of its job and queues the device worker's item,
-/// which completes it (ODV1: nothing waits for it on any call's tail).
-pub fn iodomain_closed<D: DomDir, P: PhysMem64, R: Regs>(
-    s: &mut Io<'_, D, R>,
-    mem: &P,
-    domain: u64,
-) {
-    let _ = s.destroy(mem, DomainId::from_raw(domain), false);
+/// The last handle of a device domain went (the object's destruction, with no lock held): 6.3 step 1 in holds of the domain's `IODOM` (`IOMMU` inside the last, once),
+/// which allocate nothing and wait for nothing, with a preemption point between two (IOL5). The caller drops the object's use of its job and queues the device worker's
+/// item, which completes the destruction (ODV1: nothing waits for it on any call's tail).
+pub fn iodomain_closed<E: IoEnv>(e: &mut E, domain: u64) {
+    let _ = destroy_in_holds(e, DomainId::from_raw(domain), false);
 }
 
 /// [`IoEnv::create`]'s one implementation (the kernel's environment, its `interrupt_create` and `resource_dtb`, and the host's run it): the room made **before any
@@ -894,9 +984,8 @@ fn create_store<E: IoEnv>(
     });
     let net = net.saturating_add(net0);
     *made_one = made.is_ok();
-    // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
-    let msi = i64::from(made.is_ok());
-    e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net.saturating_sub(msi)));
+    // (a made domain's MSI table is a block of its own, which its job pays for (`alloc_msi` is not counted here): what the store kept is directory pages)
+    e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net));
     match made {
         Ok(x) => Ok(x),
         Err(x) => {
@@ -958,7 +1047,7 @@ pub fn iodomain_map<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         Err(s) => return err(s),
     };
     let first = offset / 4096;
-    let r = map_in(e, d, vmo, first, pages, access, charge);
+    let r = map_in(e, (d, job), vmo, (first, pages), access, charge);
     release_job(e, job);
     r
 }
@@ -970,7 +1059,7 @@ fn map_resolve<M: PhysMem>(
     o: IoObj<'_, M>,
     a: &[u64; 6],
     writes: bool,
-) -> Result<(DomainId, JobId, u64, iod::MapCharge), Status> {
+) -> Result<(DomainId, JobId, kcore::aspace::VmoRef, iod::MapCharge), Status> {
     let (d, vmo) = map_targets(&o.v, &o.ht, &mut *o.mem, a, writes)?;
     let charge = map_checked(&mut *o.mem, &d, vmo, a)?;
     Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
@@ -981,11 +1070,11 @@ fn map_resolve<M: PhysMem>(
 fn map_checked<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     d: &ipc::IoDomainRef,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     a: &[u64; 6],
 ) -> Result<iod::MapCharge, Status> {
     let f = mem.fam(vmo);
-    let (first, pages) = map_window(f.vmos, vmo, a)?;
+    let (first, pages) = map_window(f.vmos, vmo.id, a)?;
     if d.destroyed {
         return Err(Status::BadState);
     }
@@ -1020,10 +1109,10 @@ fn map_hold(
     jobs: &Jobs,
     vmos: &mut Vmos,
     job: JobId,
-    (vmo, first, pages): (u64, u64, u64),
+    (vmo, first, pages): (kcore::aspace::VmoRef, u64, u64),
 ) -> Result<iod::MapCharge, Status> {
     let charge = iod::charge_map(jobs, job, pages).map_err(|e| e.status())?;
-    if let Err(x) = vmos.hold_for_io(vmo, first, pages) {
+    if let Err(x) = vmos.hold_for_io(vmo.id, first, pages) {
         charge.refund(jobs);
         return Err(match x {
             IoHoldError::Gone => Status::BadHandle,
@@ -1044,7 +1133,7 @@ fn map_targets<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
     writes: bool,
-) -> Result<(ipc::IoDomainRef, u64), Status> {
+) -> Result<(ipc::IoDomainRef, kcore::aspace::VmoRef), Status> {
     let d = kcore::ipc_dev::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_MAP);
     let v = dma_vmo(objs, handles, mem, a[1], writes);
     if let Some(s) = first_error(&[d.err(), v.err()]) {
@@ -1064,9 +1153,9 @@ fn dma_vmo<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     h: u64,
     writes: bool,
-) -> Result<u64, Status> {
+) -> Result<kcore::aspace::VmoRef, Status> {
     let (r, id) = kcore::ipc_dev::vmo_of(objs, handles, Handle(h))?;
-    if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
+    if mem.fam(id).vmos.kind(id.id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }
     let mut need = VmoRights::DMA | Rights::READ;
@@ -1080,13 +1169,11 @@ fn dma_vmo<M: PhysMem>(
     Ok(id)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn map_in<E: IoEnv>(
     e: &mut E,
-    d: DomainId,
-    vmo: u64,
-    first: u64,
-    pages: u64,
+    (d, job): (DomainId, JobId),
+    vmo: kcore::aspace::VmoRef,
+    (first, pages): (u64, u64),
     access: u64,
     charge: iod::MapCharge,
 ) -> Reply {
@@ -1101,13 +1188,9 @@ fn map_in<E: IoEnv>(
         undo_hold(e, (vmo, first, pages), charge);
         return err(Status::NoMemory);
     };
-    let cur = match e.iommu(|s, _, _| s.map_begin(d, rec)) {
+    let cur = match map_begin(e, (d, job), rec, pages) {
         Ok(c) => c,
-        Err(f) => {
-            let s = match f {
-                MapFailed::Refused(x, _) => io_status(x),
-                _ => Status::BadState, // (not reached: nothing is written before the first step)
-            };
+        Err(s) => {
             undo_hold(e, (vmo, first, pages), charge);
             return err(s);
         }
@@ -1116,9 +1199,89 @@ fn map_in<E: IoEnv>(
     map_end(e, (d, vmo, first, pages), step, charge)
 }
 
+/// One hold of `IODOM` for a map's start (the only `IOMMU` site of it, so the second try is the same one). A map that fails here wrote nothing: the status to
+/// refuse with, or the record back for the chunks' detour (`MapFailed` is large: it does not leave this frame).
+#[inline(never)]
+fn map_start<E: IoEnv>(
+    e: &mut E,
+    d: DomainId,
+    rec: Record,
+    spare: &mut Spare,
+) -> Result<iod::MapCursor, Start> {
+    match e.iommu(|s, _, _| s.map_begin_with(d, rec, spare)) {
+        Ok(c) => Ok(c),
+        Err(MapFailed::NeedChunks(back)) => Err(Start::Chunks(back)),
+        Err(MapFailed::Refused(x, _)) => Err(Start::Refused(io_status(x))),
+        Err(_) => Err(Start::Refused(Status::BadState)), // (not reached: nothing is written before the first step)
+    }
+}
+
+enum Start {
+    Chunks(Record),
+    Refused(Status),
+}
+
+/// The chunks' charge and the spare made for them, with no lock held; a refusal gives the charge back.
+#[inline(never)]
+fn map_charge<E: IoEnv>(
+    e: &mut E,
+    job: JobId,
+    pages: u64,
+    spare: &mut Spare,
+) -> Result<iod::ChunkCharge, Status> {
+    let need = iod::chunk_need(pages);
+    let cc = e
+        .mem(|m, _| iod::charge_chunks(m.jobs(), job, need))
+        .map_err(|x| x.status())?;
+    if spare.fill(need.0, need.1).is_err() {
+        e.mem(|m, _| cc.settle(m.jobs(), (0, 0)));
+        return Err(Status::NoMemory);
+    }
+    Ok(cc)
+}
+
+/// The second hold is over: what it took stays charged, the rest is credited and freed.
+#[inline(never)]
+fn map_settle<E: IoEnv>(e: &mut E, cc: iod::ChunkCharge, spare: &mut Spare) {
+    e.mem(|m, _| cc.settle(m.jobs(), spare.used()));
+    drop(core::mem::replace(spare, Spare::empty()));
+}
+
+/// `map_in`'s first hold (`IODOM`, nothing allocated), and, when the range goes into chunks of the domain's allocator that are not made (IOL6), a second
+/// one after the chunks' detour: `IODOM` is let go; the chunks and groups any such range needs (`iod::chunk_need`) are charged to the domain's job in
+/// kernel bytes (QUOTA or NO_MEMORY like any map's) and made with no lock held; the hold is taken again (`map_start`: the one site) and takes from them what
+/// the range needs (a range that fits the chunks made by now takes none, and the rest is credited and freed). The second hold cannot answer for want of
+/// chunks, whatever other maps did in between (`Iova::spare_need`); it fails only as the window is exhausted (NO_MEMORY). Gives the cursor, or the status
+/// to refuse with (nothing was written). A frame of its own (KT13).
+#[inline(never)]
+fn map_begin<E: IoEnv>(
+    e: &mut E,
+    (d, job): (DomainId, JobId),
+    rec: Record,
+    pages: u64,
+) -> Result<iod::MapCursor, Status> {
+    let mut spare = Spare::empty();
+    let back = match map_start(e, d, rec, &mut spare) {
+        Ok(c) => return Ok(c),
+        Err(Start::Refused(x)) => return Err(x),
+        Err(Start::Chunks(back)) => back,
+    };
+    let cc = map_charge(e, job, pages, &mut spare)?;
+    let step = map_start(e, d, back, &mut spare);
+    map_settle(e, cc, &mut spare); // (the spare's rest freed there with no lock held)
+    match step {
+        Ok(c) => Ok(c),
+        Err(Start::Refused(x)) => Err(x),
+        Err(Start::Chunks(_)) => {
+            debug_assert!(false, "a spare of chunk_need is enough");
+            Err(Status::NoMemory)
+        }
+    }
+}
+
 /// `map_in`'s steps, to the last (`More` is never returned).
 #[inline(never)]
-fn map_run<E: IoEnv>(e: &mut E, vmo: u64, mut cur: iod::MapCursor) -> MapStep {
+fn map_run<E: IoEnv>(e: &mut E, vmo: kcore::aspace::VmoRef, mut cur: iod::MapCursor) -> MapStep {
     loop {
         match map_one(e, vmo, cur) {
             MapStep::More(c) => {
@@ -1132,12 +1295,16 @@ fn map_run<E: IoEnv>(e: &mut E, vmo: u64, mut cur: iod::MapCursor) -> MapStep {
 
 /// The undo of `map_in`'s hold, before anything is written: the frames unmarked, the charge refunded, and the hold released.
 #[inline(never)]
-fn undo_hold<E: IoEnv>(e: &mut E, (vmo, first, pages): (u64, u64, u64), charge: iod::MapCharge) {
+fn undo_hold<E: IoEnv>(
+    e: &mut E,
+    (vmo, first, pages): (kcore::aspace::VmoRef, u64, u64),
+    charge: iod::MapCharge,
+) {
     mark(e, vmo, first, pages, false);
     e.mem(|m, _| {
         let f = m.fam(vmo);
         charge.refund(f.jobs.ledger());
-        let released = f.vmos.release(f.mm, f.jobs, vmo);
+        let released = f.vmos.release(f.mm, f.jobs, vmo.id);
         debug_assert!(released.is_ok(), "the map's hold");
     });
 }
@@ -1145,7 +1312,7 @@ fn undo_hold<E: IoEnv>(e: &mut E, (vmo, first, pages): (u64, u64, u64), charge: 
 /// One step of `map_in`: the frames the next step writes read under `VMO` (into a buffer of `RANGE_STEP`), then the step under `IOMMU`. A frame
 /// of its own (KT13).
 #[inline(never)]
-fn map_one<E: IoEnv>(e: &mut E, vmo: u64, cur: iod::MapCursor) -> MapStep {
+fn map_one<E: IoEnv>(e: &mut E, vmo: kcore::aspace::VmoRef, cur: iod::MapCursor) -> MapStep {
     let mut buf = [0 as Pfn; RANGE_STEP as usize];
     let n = next_frames(e, vmo, &cur, &mut buf);
     let frames = buf.get(..n).unwrap_or(&[]);
@@ -1156,7 +1323,7 @@ fn map_one<E: IoEnv>(e: &mut E, vmo: u64, cur: iod::MapCursor) -> MapStep {
 #[inline(never)]
 fn next_frames<E: IoEnv>(
     e: &mut E,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     cur: &iod::MapCursor,
     buf: &mut [Pfn; RANGE_STEP as usize],
 ) -> usize {
@@ -1165,7 +1332,7 @@ fn next_frames<E: IoEnv>(
     };
     let n = usize::try_from(k).unwrap_or(0).min(buf.len());
     let out = buf.get_mut(..n).unwrap_or(&mut []);
-    if !e.mem(|m, _| m.fam(vmo).vmos.io_frames(vmo, at, out)) {
+    if !e.mem(|m, _| m.fam(vmo).vmos.io_frames(vmo.id, at, out)) {
         return 0; // (not reached: the hold keeps the VMO and its frames)
     }
     n
@@ -1176,7 +1343,7 @@ fn next_frames<E: IoEnv>(
 #[inline(never)]
 fn map_end<E: IoEnv>(
     e: &mut E,
-    (d, vmo, first, pages): (DomainId, u64, u64, u64),
+    (d, vmo, first, pages): (DomainId, kcore::aspace::VmoRef, u64, u64),
     step: MapStep,
     charge: iod::MapCharge,
 ) -> Reply {
@@ -1210,10 +1377,10 @@ fn map_end<E: IoEnv>(
             e.mem(|m, _| charge.settle(m.jobs(), tables));
             err(Status::BadState)
         }
-        MapStep::Failed(MapFailed::Refused(x, _)) => {
-            // (not reached: a refusal comes from `map_begin`)
+        MapStep::Failed(MapFailed::Refused(..) | MapFailed::NeedChunks(_)) => {
+            // (not reached: a refusal, or the need for chunks, comes from `map_begin`)
             undo_hold(e, (vmo, first, pages), charge);
-            err(io_status(x))
+            err(Status::NoMemory)
         }
         MapStep::More(_) => err(Status::BadState), // (not reached: the loop runs until the map ends)
     }
@@ -1300,14 +1467,12 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     };
     if let Some(d) = d {
         let dom = DomainId::from_raw(d.domain);
-        let started = e.iommu(|s, mem, _| {
-            // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
-            // TERMINATED on this object when the destruction is over)
-            s.set_tag(dom, d.obj.to_words());
-            // (this call finishes the destruction itself, claimed in the same hold: the device worker's drain leaves it alone, so the mappings are released when the
-            // call returns)
-            s.destroy(mem, dom, true)
-        });
+        // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
+        // TERMINATED on this object when the destruction is over)
+        e.iommu(|s, _, _| s.set_tag(dom, d.obj.to_words()));
+        // (this call finishes the destruction itself, claimed in the first hold: the device worker's drain leaves it alone, so the mappings are released when the
+        // call returns)
+        let started = destroy_in_holds(e, dom, true);
         if let Some(x) = started {
             finish_destroy(e, x);
         }
@@ -1430,8 +1595,9 @@ fn dma_start<M: PhysMem>(
     job: JobId,
     slot: &mut Option<kcore::aspace::DmaBuild>,
 ) -> Result<(), Status> {
+    let uid = mem.uids(1)?;
     let f = mem.fresh()?;
-    match f.vmos.dma_begin(f.jobs, pages, job) {
+    match f.vmos.dma_begin(f.jobs, pages, job, uid) {
         Ok(b) => *slot = Some(b),
         Err(VmoError::OutOfRange) => return Err(Status::InvalidArgs),
         Err(VmoError::Quota) => return Err(Status::Quota),
@@ -1487,7 +1653,11 @@ fn dma_publish<E: IoEnv>(
         return err(Status::BadState);
     };
     let id = e.mem(|m, _| {
-        let f = m.fam(b.family_id());
+        // (the family the build was begun in, by its tag: no VMO exists yet to check a uid against, `MemAccess::family_of`)
+        let f = m.family_of(kcore::aspace::VmoRef {
+            id: b.family_id(),
+            uid: 0,
+        });
         if fate != Fate::Publish {
             f.vmos.dma_abort(f.mm, f.jobs, b);
             return Err(if fate == Fate::NoMemory {
@@ -1508,7 +1678,7 @@ fn dma_publish<E: IoEnv>(
 
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
-fn dma_handle<E: IoEnv>(e: &mut E, id: u64, payer: Payer) -> Reply {
+fn dma_handle<E: IoEnv>(e: &mut E, id: kcore::aspace::VmoRef, payer: Payer) -> Reply {
     let rights = Rights(
         (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
             | VmoRights::DMA.bits(),
@@ -1519,7 +1689,12 @@ fn dma_handle<E: IoEnv>(e: &mut E, id: u64, payer: Payer) -> Reply {
 /// A new VMO's object and the caller's handle with `rights` (the DMA VMO's and the physical VMO's), made the hot way with no section of the VMO's held; on a
 /// refusal the VMO is released (its family's section of its own). A frame of its own (KT13).
 #[inline(never)]
-fn vmo_handle<E: IoEnv>(e: &mut E, id: u64, rights: Rights, payer: Payer) -> Reply {
+fn vmo_handle<E: IoEnv>(
+    e: &mut E,
+    id: kcore::aspace::VmoRef,
+    rights: Rights,
+    payer: Payer,
+) -> Reply {
     let made = e.create(
         payer,
         |v, t, room, jobs| hot::vmo_object_create(v, t, room, (id, rights), payer, jobs),
@@ -1530,7 +1705,7 @@ fn vmo_handle<E: IoEnv>(e: &mut E, id: u64, rights: Rights, payer: Payer) -> Rep
         Err(s) => {
             e.mem(|m, _| {
                 let f = m.fam(id);
-                let _ = f.vmos.release(f.mm, f.jobs, id);
+                let _ = f.vmos.release(f.mm, f.jobs, id.id);
             });
             err(s)
         }
@@ -1893,12 +2068,25 @@ pub fn device_unit_capped<E: IoEnv>(e: &mut E, caps: (usize, usize, usize, usize
 /// TERMINATED rises on it). Returns how many things it did. Polls nothing.
 fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
     let mut did = 0usize;
-    let mut from = 0u32;
-    while did < max {
-        let Some(Some(v)) = e.irq(|c, _| c.vecs.next_revoking(from)) else {
+    // (the revoking list: the next route after the one this step looks at, taken before it, since the step may take its route off the list; a route that left the list
+    // meanwhile loses the place, and the look starts again at the head. Bounded by `max` routes looked at and by the same count of restarts)
+    let mut next: Option<Option<VectorRef>> = None;
+    let mut looks = 0usize;
+    while did < max && looks < max.saturating_mul(2) {
+        looks = looks.saturating_add(1);
+        let Some(Some((v, after))) = e.irq(|c, _| {
+            let v = match next {
+                None => c.vecs.next_revoking(),
+                Some(None) => None,
+                Some(Some(n)) if c.vecs.state(n) == Some(RState::Revoking) => Some(n),
+                Some(Some(_)) => c.vecs.next_revoking(),
+            }?;
+            // (the route after it, taken in the same hold: the step may take its route off the list)
+            Some((v, c.vecs.revoking_after(v)))
+        }) else {
             break;
         };
-        from = v.n.saturating_add(1);
+        next = Some(after);
         let Some(Some((d, k))) = e.irq(|c, _| c.vecs.vector_of(v)) else {
             continue;
         };
@@ -1917,7 +2105,8 @@ fn settle_vectors_unit<E: IoEnv>(e: &mut E, max: usize) -> usize {
             r
         });
         if !matches!(ended, Some(Ok(()))) {
-            did = did.saturating_sub(1); // (a destruction's, not over: the unit does not count it)
+            did = did.saturating_sub(1); // (a destruction's, not over: the unit does not count it, and the revokes behind it go first next time)
+            let _ = e.irq(|c, _| c.vecs.revoking_to_back(v));
         }
     }
     // the charges of routes whose identities are all free: the harts' retires that finished them queued this item (a route still retiring comes back with its

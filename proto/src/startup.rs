@@ -141,18 +141,13 @@ pub enum Role {
     /// forge a `##TEST` line.
     Debug = 43,
     /// A device driver's interrupt handles (IOMMU9; `proto::devmgr::PciClaim::irqs`): the configuration-change interrupt, and the
-    /// interrupt of queue `n` (`DeviceIrqQueue0` + n, up to [`MAX_DEVICE_IRQ_QUEUES`] queues). The role says what the handle is for
+    /// interrupt of queue `n` (`DeviceIrqQueue(n)`, up to [`MAX_DEVICE_IRQ_QUEUES`] queues: MSI-X's table less the configuration entry). The role says what the handle is for
     /// and so which MSI-X entry the driver maps the event to (`proto::devmgr::irq_entry`: 0 for the configuration change, `n + 1`
     /// for queue `n`).
     DeviceIrqConfig = 44,
-    DeviceIrqQueue0 = 45,
-    DeviceIrqQueue1 = 46,
-    DeviceIrqQueue2 = 47,
-    DeviceIrqQueue3 = 48,
-    DeviceIrqQueue4 = 49,
-    DeviceIrqQueue5 = 50,
-    DeviceIrqQueue6 = 51,
-    DeviceIrqQueue7 = 52,
+    /// The interrupt of queue `n` (`n` below [`MAX_DEVICE_IRQ_QUEUES`]); its number on the wire is [`DEVICE_IRQ_QUEUE_BASE`] + `n`, which is
+    /// not this variant's discriminant (see [`Role::to_u32`]).
+    DeviceIrqQueue(u16),
     /// A device driver's handle to its device's domain (IOMMU10; IOMMU-SPEC 9 step 5): IO_MAP and IO_UNMAP only (and TRANSFER), so the
     /// driver maps its buffers itself and learns their I/O addresses from the call, and can neither destroy the domain, grant a vector
     /// nor read its faults.
@@ -172,10 +167,16 @@ pub enum Role {
     MemdAttach = 58,
     /// The job the program runs in, INSPECT only: for reading its limits (the stack's memory budget is derived from the room its job has).
     OwnJob = 59,
+    /// A second client's channel to the launcher (AVR4): the launcher serves every connection it is given, each with one start at a time. The session gives it
+    /// one (the shell's, `ServiceLaunch`); the suite gives it two, to show that a start waiting on a client's pager stalls that client's connection and no other.
+    ServiceLaunchSecond = 60,
 }
 
-/// The queues a driver's startup message can name an interrupt for.
-pub const MAX_DEVICE_IRQ_QUEUES: u16 = 8;
+/// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
+/// IOL4; the roles were 8 before).
+pub const MAX_DEVICE_IRQ_QUEUES: u16 = 2047;
+/// The wire number of `DeviceIrqQueue(0)`: queue `n` is `DEVICE_IRQ_QUEUE_BASE + n`, for `n` below [`MAX_DEVICE_IRQ_QUEUES`].
+pub const DEVICE_IRQ_QUEUE_BASE: u32 = 0x1000;
 
 impl Role {
     /// The role of the interrupt that means `what` (`proto::devmgr::IRQ_CONFIG` or a queue's index), or `None` past
@@ -184,21 +185,74 @@ impl Role {
         if what == crate::devmgr::IRQ_CONFIG {
             return Some(Role::DeviceIrqConfig);
         }
-        (what < MAX_DEVICE_IRQ_QUEUES)
-            .then(|| Role::from_u32(Role::DeviceIrqQueue0 as u32 + u32::from(what)))
-            .flatten()
+        (what < MAX_DEVICE_IRQ_QUEUES).then_some(Role::DeviceIrqQueue(what))
     }
 
     /// What an interrupt role is for (`proto::devmgr::IRQ_CONFIG` or a queue's index), or `None` for any other role.
     pub fn device_irq_what(self) -> Option<u16> {
         match self {
             Role::DeviceIrqConfig => Some(crate::devmgr::IRQ_CONFIG),
-            r if (Role::DeviceIrqQueue0 as u32..=Role::DeviceIrqQueue7 as u32)
-                .contains(&(r as u32)) =>
-            {
-                Some((r as u32 - Role::DeviceIrqQueue0 as u32) as u16)
-            }
+            Role::DeviceIrqQueue(n) if n < MAX_DEVICE_IRQ_QUEUES => Some(n),
             _ => None,
+        }
+    }
+}
+
+impl Role {
+    /// The role's number on the wire.
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Role::Stdin => 1,
+            Role::Stdout => 2,
+            Role::ServiceFs => 3,
+            Role::ServiceLaunch => 4,
+            Role::ServiceConsole => 5,
+            Role::BootImage => 6,
+            Role::Serial => 7,
+            Role::ServiceInit => 8,
+            Role::Tty => 9,
+            Role::Job => 10,
+            Role::BlkMmio => 11,
+            Role::BlkDma => 12,
+            Role::ServiceBlk => 14,
+            Role::Resource => 15,
+            Role::ServiceDevmgr => 16,
+            Role::Stderr => 17,
+            Role::ServiceRegistry => 18,
+            Role::NetMmio => 19,
+            Role::NetRxDma => 20,
+            Role::NetTxDma => 21,
+            Role::NetQueueDma => 22,
+            Role::NetRing => 24,
+            Role::NetEventToStack => 25,
+            Role::NetEventToDriver => 26,
+            Role::NetCtl => 27,
+            Role::NetRxPool => 28,
+            Role::NetTxPool => 29,
+            Role::NetConfigBlob => 30,
+            Role::BlockDevice => 31,
+            Role::ServiceListener => 32,
+            Role::ServiceListenerAlt => 33,
+            Role::TmpDir => 34,
+            Role::DevDir => 35,
+            Role::Ready => 36,
+            Role::ServiceAuth => 37,
+            Role::ServiceProc => 38,
+            Role::ProcDir => 39,
+            Role::ServiceTerm => 40,
+            Role::ServiceSpawn => 41,
+            Role::SignalChannel => 42,
+            Role::Debug => 43,
+            Role::DeviceIrqConfig => 44,
+            Role::DeviceDomain => 53,
+            Role::BlkQueueDma => 54,
+            Role::FsRoot => 55,
+            Role::ServiceMemd => 56,
+            Role::MemdControl => 57,
+            Role::MemdAttach => 58,
+            Role::OwnJob => 59,
+            Role::ServiceLaunchSecond => 60,
+            Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
 }
@@ -206,6 +260,12 @@ impl Role {
 impl Role {
     pub fn from_u32(v: u32) -> Option<Role> {
         Some(match v {
+            v if (DEVICE_IRQ_QUEUE_BASE
+                ..DEVICE_IRQ_QUEUE_BASE + u32::from(MAX_DEVICE_IRQ_QUEUES))
+                .contains(&v) =>
+            {
+                Role::DeviceIrqQueue((v - DEVICE_IRQ_QUEUE_BASE) as u16)
+            }
             1 => Role::Stdin,
             2 => Role::Stdout,
             3 => Role::ServiceFs,
@@ -248,14 +308,6 @@ impl Role {
             42 => Role::SignalChannel,
             43 => Role::Debug,
             44 => Role::DeviceIrqConfig,
-            45 => Role::DeviceIrqQueue0,
-            46 => Role::DeviceIrqQueue1,
-            47 => Role::DeviceIrqQueue2,
-            48 => Role::DeviceIrqQueue3,
-            49 => Role::DeviceIrqQueue4,
-            50 => Role::DeviceIrqQueue5,
-            51 => Role::DeviceIrqQueue6,
-            52 => Role::DeviceIrqQueue7,
             53 => Role::DeviceDomain,
             54 => Role::BlkQueueDma,
             55 => Role::FsRoot,
@@ -263,6 +315,7 @@ impl Role {
             57 => Role::MemdControl,
             58 => Role::MemdAttach,
             59 => Role::OwnJob,
+            60 => Role::ServiceLaunchSecond,
             _ => return None,
         })
     }
@@ -469,7 +522,7 @@ impl Startup {
         if prefixes.windows(2).any(|w| w[0] == w[1]) {
             return Err(StartupError::BadNamespace);
         }
-        let mut roles: Vec<u32> = self.roles.iter().map(|(r, _)| *r as u32).collect();
+        let mut roles: Vec<u32> = self.roles.iter().map(|(r, _)| r.to_u32()).collect();
         roles.sort_unstable();
         if roles.windows(2).any(|w| w[0] == w[1]) {
             return Err(StartupError::DuplicateRole);
@@ -698,7 +751,7 @@ fn write_head(
         out.extend_from_slice(&idx.to_le_bytes());
     }
     for (role, idx) in roles {
-        out.extend_from_slice(&(*role as u32).to_le_bytes());
+        out.extend_from_slice(&role.to_u32().to_le_bytes());
         out.extend_from_slice(&idx.to_le_bytes());
     }
     out

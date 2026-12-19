@@ -393,9 +393,14 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     let tree: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     let pages = (len as u64).div_ceil(4096);
     // the kernel's copy: made once, charged to the root, the creator's reference kept
-    let id = w.vmos.create_in(&mut w.jobs, pages, JobId::ROOT).unwrap();
-    w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &tree).unwrap();
-    assert_eq!(w.vmos.refs(id), Some(1));
+    let id = w
+        .vmos
+        .create_in(&mut w.jobs, pages, JobId::ROOT, w.vmos.host_uids(1))
+        .unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id.id, 0, &tree)
+        .unwrap();
+    assert_eq!(w.vmos.refs(id.id), Some(1));
     let root_pages = w.jobs.usage(JobId::ROOT).unwrap().pages;
     let view = |w: &mut World| {
         let payer = w.jobs.admit(JobId::ROOT, abi::deny::VMO).unwrap();
@@ -409,7 +414,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
         )
     };
     let (a, b) = (view(&mut w).unwrap().0, view(&mut w).unwrap().0);
-    assert_eq!(w.vmos.refs(id), Some(3), "a reference for each view");
+    assert_eq!(w.vmos.refs(id.id), Some(3), "a reference for each view");
     assert_eq!(
         w.jobs.usage(JobId::ROOT).unwrap().pages,
         root_pages,
@@ -462,7 +467,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     w.ok(nr::HANDLE_CLOSE, [b, 0, 0, 0, 0, 0]);
     cleanup_keep(&mut w);
     assert_eq!(
-        w.vmos.refs(id),
+        w.vmos.refs(id.id),
         Some(1),
         "only the kernel's reference is left"
     );
@@ -490,7 +495,7 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
     assert_eq!(refused.unwrap_err(), Status::Quota);
     drop(mem);
     assert_eq!(
-        w.vmos.refs(id),
+        w.vmos.refs(id.id),
         Some(1),
         "the refused view gave its reference back"
     );
@@ -503,14 +508,197 @@ fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
 fn a_vmo_that_goes_between_the_lookup_and_the_copy_answers_bad_handle() {
     for writing in [true, false] {
         let mut w = world();
-        let id = w.vmos.create(&mut w.jobs, 1);
+        let id = w.vmos.create(&mut w.jobs, 1).id;
         w.poke(BASE, b"bytes");
-        let mut mem = Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, id);
-        let r = ksys::vmo_rw_resolved(writing, &mut w.aspace, &mut mem, id, [0, 0, BASE, 5, 0, 0]);
+        let vr_17577 = w.vmos.vr(id);
+        let mut mem = Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr_17577);
+        let r = ksys::vmo_rw_resolved(
+            writing,
+            &mut w.aspace,
+            &mut mem,
+            vr_17577,
+            [0, 0, BASE, 5, 0, 0],
+        );
         assert_eq!(
             r.expect_err("the VMO went").0,
             Status::BadHandle,
             "writing: {writing}"
         );
     }
+}
+
+/// VID4: a `vmo_read` of a page up a chain of 300 links is sliced (128 links a slice), and **the family's section ends between the slices** (`MemAccess::end`; the
+/// kernel's session goes on with a section of the same family that is still open, so a loop that only asks again holds the lock throughout): `Gapped` counts the
+/// sections asked for while one was open. The count is that of a read of a page one link up (the copy out after the last slice asks for one, as it always did);
+/// without the `end` in `vmo_read_out` the long read's count is the slices after the first more.
+#[test]
+fn a_vmo_read_up_a_long_chain_ends_its_section_between_the_slices() {
+    use kcore::aspace::ChildMode;
+    let mut held = Vec::new();
+    for links in [1usize, 300] {
+        let mut w = world();
+        let root = w.vmos.create(&mut w.jobs, 1);
+        w.vmos
+            .write(&mut w.mm, &mut w.jobs, root.id, 0, b"chain!")
+            .unwrap();
+        let mut at = root;
+        for _ in 0..links {
+            w.vmos.reserve_n(2).unwrap();
+            let c = w
+                .vmos
+                .child_prepare(
+                    &mut w.jobs,
+                    at.id,
+                    0,
+                    1,
+                    JobId::ROOT,
+                    ChildMode::Private,
+                    w.vmos.host_uids(2),
+                )
+                .unwrap();
+            w.vmos
+                .child_attach(&mut w.jobs, c.id, at.id, 0, 1, ChildMode::Private);
+            at = c;
+        }
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let r = ksys::vmo_rw_resolved(false, &mut w.aspace, &mut mem, at, [0, 0, BASE, 6, 0, 0]);
+        assert!(r.is_ok(), "the read of {links} links: {r:?}");
+        held.push((mem.held_over, mem.ends));
+        assert_eq!(&w.peek(BASE, 6)[..], b"chain!");
+    }
+    assert_eq!(
+        held[1].0, held[0].0,
+        "no slice asked for a section while one was open"
+    );
+    assert!(
+        held[1].1 >= held[0].1 + 2,
+        "the sections ended between the slices: {held:?}"
+    );
+}
+
+/// VID4: the fork's scan for the pages nothing holds (`uncommitted_gap`, `clone_do`) is sliced the same way: a chain of 300 links is three slices, and its section ends
+/// between them (`held_over` is that of a chain of one link, and two ends more).
+#[test]
+fn the_forks_gap_scan_up_a_long_chain_ends_its_section_between_the_slices() {
+    use kcore::aspace::ChildMode;
+    let mut held = Vec::new();
+    for links in [1usize, 300] {
+        let mut w = world();
+        let root = w.vmos.create(&mut w.jobs, 4);
+        let mut at = root;
+        for _ in 0..links {
+            w.vmos.reserve_n(2).unwrap();
+            let c = w
+                .vmos
+                .child_prepare(
+                    &mut w.jobs,
+                    at.id,
+                    0,
+                    4,
+                    JobId::ROOT,
+                    ChildMode::Private,
+                    w.vmos.host_uids(2),
+                )
+                .unwrap();
+            w.vmos
+                .child_attach(&mut w.jobs, c.id, at.id, 0, 4, ChildMode::Private);
+            at = c;
+        }
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let gap = ksys::uncommitted_gap(&mut mem, at, (0, 4));
+        assert_eq!(gap, 4, "nothing in the chain holds a page");
+        held.push((mem.held_over, mem.ends));
+    }
+    assert_eq!(
+        held[1].0, held[0].0,
+        "no slice asked for a section while one was open"
+    );
+    assert!(
+        held[1].1 >= held[0].1 + 2,
+        "the sections ended between the slices: {held:?}"
+    );
+}
+
+/// A chain of `links` private children below a VMO of `pages` pages that holds `bytes` at page 0: the leaf.
+fn chain_leaf(w: &mut World, pages: u64, links: usize, bytes: &[u8]) -> kcore::aspace::VmoRef {
+    use kcore::aspace::ChildMode;
+    let root = w.vmos.create(&mut w.jobs, pages);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, root.id, 0, bytes)
+        .unwrap();
+    let mut at = root;
+    for _ in 0..links {
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                at.id,
+                0,
+                pages,
+                JobId::ROOT,
+                ChildMode::Private,
+                w.vmos.host_uids(2),
+            )
+            .unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c.id, at.id, 0, pages, ChildMode::Private);
+        at = c;
+    }
+    at
+}
+
+/// VID4 (OD424): a `vmo_write` of a page up a chain of 300 links is planned a slice at a time and **the family's section ends between the slices** (the apply is one
+/// section): `Gapped` counts the sections asked for while one was open (none more for the long chain) and the ends (two more than a chain of one link, at least).
+#[test]
+fn a_vmo_write_up_a_long_chain_ends_its_section_between_the_slices() {
+    let mut held = Vec::new();
+    for links in [1usize, 300] {
+        let mut w = world();
+        let at = chain_leaf(&mut w, 1, links, b"chain!");
+        w.poke(BASE, b"WRITTEN");
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let r = ksys::vmo_rw_resolved(true, &mut w.aspace, &mut mem, at, [0, 0, BASE, 7, 0, 0]);
+        assert!(r.is_ok(), "the write of {links} links: {r:?}");
+        held.push((mem.held_over, mem.ends));
+        let mut back = [0u8; 7];
+        w.vmos.read(&mut w.mm, at.id, 0, &mut back).unwrap();
+        assert_eq!(&back, b"WRITTEN", "{links} links");
+    }
+    assert_eq!(
+        held[1].0, held[0].0,
+        "no slice asked for a section while one was open"
+    );
+    assert!(
+        held[1].1 >= held[0].1 + 2,
+        "the sections ended between the slices: {held:?}"
+    );
+}
+
+/// VID4 (OD424): the same for `vmo_commit` of the page of the leaf.
+#[test]
+fn a_vmo_commit_up_a_long_chain_ends_its_section_between_the_slices() {
+    let mut held = Vec::new();
+    for links in [1usize, 300] {
+        let mut w = world();
+        let at = chain_leaf(&mut w, 1, links, b"chain!");
+        let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let r = ksys::vmo_commit_resolved(&mut mem, at, Rights::VMO, 0, 4096);
+        assert!(r.is_ok(), "the commit of {links} links: {r:?}");
+        held.push((mem.held_over, mem.ends));
+        let mut back = [0u8; 6];
+        w.vmos.read(&mut w.mm, at.id, 0, &mut back).unwrap();
+        assert_eq!(
+            &back, b"chain!",
+            "{links} links: what the chain held is still seen"
+        );
+    }
+    assert_eq!(
+        held[1].0, held[0].0,
+        "no slice asked for a section while one was open"
+    );
+    assert!(
+        held[1].1 >= held[0].1 + 2,
+        "the sections ended between the slices: {held:?}"
+    );
 }

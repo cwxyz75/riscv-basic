@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rng, SEEDS, STEPS};
-use iommucore::iova::{Iova, IovaError, PageState};
+use iommucore::iova::{AllocError, Iova, IovaError, PageState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum S {
@@ -45,7 +45,7 @@ fn the_allocator_follows_the_reference() {
                 0..=2 => {
                     let bound = if rng.chance(80) { 8 } else { size + 2 };
                     let n = 1 + rng.below(bound);
-                    let got = a.alloc(n);
+                    let got = a.alloc_growing(n).ok();
                     let want = lowest_fit(&pages, n as usize).map(|i| first + i as u64);
                     assert_eq!(got, want, "{ctx}: alloc {n}");
                     if let Some(p) = got {
@@ -107,6 +107,7 @@ fn the_allocator_follows_the_reference() {
                 };
                 assert_eq!(a.state(first + i as u64), Some(want), "{ctx}: page {i}");
             }
+            assert_eq!(a.audit(), Ok(()), "{ctx}");
             assert_eq!(a.state(first - 1), None);
             assert_eq!(a.state(first + size), None);
             assert_eq!(
@@ -124,7 +125,7 @@ fn the_allocator_follows_the_reference() {
             a.complete(p, n).unwrap();
         }
         assert_eq!(a.free_pages(), size, "seed {seed}");
-        assert_eq!(a.alloc(size), Some(first), "seed {seed}");
+        assert_eq!(a.alloc_growing(size), Ok(first), "seed {seed}");
     }
 }
 
@@ -132,20 +133,24 @@ fn the_allocator_follows_the_reference() {
 fn a_pending_range_is_never_handed_out() {
     // A window of 4 pages: take all, release the middle two; nothing of length 1 or 2 is available until they complete.
     let mut a = Iova::new(1 << 28, 4).unwrap();
-    assert_eq!(a.alloc(4), Some(1 << 28));
+    assert_eq!(a.alloc_growing(4), Ok(1 << 28));
     a.release(1 << 28, 4).unwrap();
-    assert_eq!(a.alloc(1), None);
+    assert_eq!(a.alloc_growing(1), Err(AllocError::NoSpace));
     a.complete(1 << 28, 4).unwrap();
-    assert_eq!(a.alloc(1), Some(1 << 28));
+    assert_eq!(a.alloc_growing(1), Ok(1 << 28));
     let mut a = Iova::new(1 << 28, 4).unwrap();
-    let p = a.alloc(1).unwrap();
-    let q = a.alloc(2).unwrap();
+    let p = a.alloc_growing(1).unwrap();
+    let q = a.alloc_growing(2).unwrap();
     assert_eq!((p, q), (1 << 28, (1 << 28) + 1));
     a.release(q, 2).unwrap();
-    assert_eq!(a.alloc(2), None, "the pending pair is not reused");
-    assert_eq!(a.alloc(1), Some((1 << 28) + 3));
+    assert_eq!(
+        a.alloc_growing(2),
+        Err(AllocError::NoSpace),
+        "the pending pair is not reused"
+    );
+    assert_eq!(a.alloc_growing(1), Ok((1 << 28) + 3));
     a.complete(q, 2).unwrap();
-    assert_eq!(a.alloc(2), Some(q));
+    assert_eq!(a.alloc_growing(2), Ok(q));
 }
 
 #[test]
@@ -153,12 +158,12 @@ fn page_zero_is_never_in_a_window_and_the_real_window_is_fast() {
     assert_eq!(Iova::new(0, 16), Err(IovaError::BadWindow));
     // An empty range is refused, not a no-op.
     let mut z = Iova::new(16, 16).unwrap();
-    let p = z.alloc(1).unwrap();
+    let p = z.alloc_growing(1).unwrap();
     assert_eq!(z.release(p, 0), Err(IovaError::OutOfRange));
     assert_eq!(z.release(p, 1), Ok(()));
     assert_eq!(z.complete(p, 0), Err(IovaError::OutOfRange));
-    assert_eq!(z.alloc(0), None);
-    assert_eq!(z.alloc(17), None);
+    assert_eq!(z.alloc_growing(0), Err(AllocError::NoSpace));
+    assert_eq!(z.alloc_growing(17), Err(AllocError::NoSpace));
     assert_eq!(z.free_pages(), 15);
     assert_eq!(Iova::new(1, 0), Err(IovaError::BadWindow));
     assert_eq!(Iova::new(1 << 52, 1), Err(IovaError::BadWindow));
@@ -168,11 +173,11 @@ fn page_zero_is_never_in_a_window_and_the_real_window_is_fast() {
     let mut a = Iova::new(base + 256, (1 << 18) - 256).unwrap();
     let mut last = 0;
     for i in 0..2000u64 {
-        let p = a.alloc(1 + i % 7).unwrap();
+        let p = a.alloc_growing(1 + i % 7).unwrap();
         assert!(p > last);
         last = p;
     }
-    assert_eq!(a.alloc(1 << 18), None);
+    assert_eq!(a.alloc_growing(1 << 18), Err(AllocError::NoSpace));
     // A large run at the end after many small ones.
-    assert!(a.alloc(100_000).is_some());
+    assert!(a.alloc_growing(100_000).is_ok());
 }

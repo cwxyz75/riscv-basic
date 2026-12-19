@@ -81,3 +81,41 @@ fn a_flipped_bit_never_panics_and_never_returns_wrong_data() {
     d.raw_mut(0).unwrap()[10] ^= 1;
     let _ = check(&mut d);
 }
+
+/// IOL2: a parent chain longer than the volume's live nodes is a cycle, and a walk says so (`Corrupt`), whatever the walk: the depth
+/// of a directory, the rename check, a query's walk up from a hit.
+#[test]
+fn a_parent_cycle_is_reported_as_corrupt() {
+    use doofs::{FsError, Term};
+    let mut f = Fs::open(
+        mount({
+            let mut d = MemDevice::new(200);
+            mkfs(&mut d, [8; 16], "cycle").unwrap();
+            d
+        })
+        .unwrap(),
+        Limits::default(),
+    )
+    .unwrap();
+    let a = f.mkdir(ROOT, b"a").unwrap();
+    let b = f.mkdir(a, b"b").unwrap();
+    let leaf = f.create_file(b, b"leaf").unwrap();
+    let x = f.mkdir(ROOT, b"x").unwrap();
+    // damage: a's parent becomes b (b's already is a), so neither chain reaches the root
+    let key = |id: u64| {
+        let mut k = vec![1u8];
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    };
+    let mut v = f.vol.tree.get(&mut f.vol.pool, &key(a)).unwrap().unwrap();
+    v[8..16].copy_from_slice(&b.to_be_bytes());
+    f.vol.tree.insert(&mut f.vol.pool, &key(a), &v).unwrap();
+    assert_eq!(f.depth_below(b, ROOT), Err(FsError::Corrupt));
+    assert_eq!(f.rename(ROOT, b"x", b, b"moved"), Err(FsError::Corrupt));
+    let _ = (x, leaf);
+    assert_eq!(
+        f.query(ROOT, b"name", &Term::Eq(b"leaf".to_vec()), None, 10),
+        Err(FsError::Corrupt)
+    );
+    assert!(!doofs::fsck::check_fs(&mut f).is_empty());
+}

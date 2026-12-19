@@ -83,7 +83,9 @@ pub(super) struct KernelMachine {
     current: u64,
     current_tid: kcore::sched::Tid,
     /// The scheduling state of the one thread the THREAD topic asks about (the caller's own for handle 0), read with the CPU times (AC5).
-    sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
+    /// (Not an `Option`: its tag would grow the record, which every call's frame holds, KT13, by the 8 bytes the slack's word added; `sched_live` is a flag beside the other two.)
+    sched: (kcore::sched::Tid, ksys::SchedReading),
+    sched_live: bool,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
     /// The call runs with no object lock (ORG4), so a thread's name is read and written in its record directly, and the caller's own thread is `current_tid`.
@@ -106,7 +108,7 @@ enum After {
     /// A thread's display name: the one read for the NAME topic, or the one `object_set_name` gave (written to the scheduler after the section).
     Label(kcore::sched::Tid, kcore::name::DisplayName),
     /// The SNAPSHOT `(source, child)` whose walk is owed.
-    Snapshot(u64, u64),
+    Snapshot(kcore::aspace::VmoRef, kcore::aspace::VmoRef),
 }
 
 impl KernelMachine {
@@ -138,7 +140,7 @@ impl KernelMachine {
     }
 
     /// The SNAPSHOT whose walk the call's section left (taken).
-    fn take_snapshot(&mut self) -> Option<(u64, u64)> {
+    fn take_snapshot(&mut self) -> Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)> {
         match self.after {
             After::Snapshot(s, c) => {
                 self.after = After::Nothing;
@@ -183,7 +185,8 @@ impl KernelMachine {
                 let tid = thread::current();
                 self.current = thread::cpu_ns(tid);
                 self.current_tid = tid;
-                self.sched = sched_of(s, tid).map(|r| (tid, r));
+                (self.sched, self.sched_live) =
+                    sched_of(s, tid).map_or_else(Default::default, |r| ((tid, r), true));
             }
             abi::info::THREAD => self.read_thread(s, &caller.handles, h),
             abi::info::PROCESS => self.read_process(s, &caller.handles, h),
@@ -207,7 +210,8 @@ impl KernelMachine {
                 return;
             }
             self.cpu.push((t, thread::cpu_ns(t)));
-            self.sched = sched_of(s, t).map(|r| (t, r));
+            (self.sched, self.sched_live) =
+                sched_of(s, t).map_or_else(Default::default, |r| ((t, r), true));
         }
     }
 
@@ -276,6 +280,7 @@ fn sched_of(s: &ksys::Shared, tid: kcore::sched::Tid) -> Option<ksys::SchedReadi
                 p.sched_flags.load(core::sync::atomic::Ordering::Relaxed)
             })
             .unwrap_or(0),
+        timer_slack: thread::timer_slack_of(tid).unwrap_or(0),
     })
 }
 
@@ -348,12 +353,15 @@ impl ksys::Machine for KernelMachine {
         self.after = After::Label(tid, name);
         true
     }
-    fn defer_snapshot(&mut self, (source, child): (u64, u64)) -> bool {
+    fn defer_snapshot(
+        &mut self,
+        (source, child): (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
+    ) -> bool {
         self.after = After::Snapshot(source, child);
         true
     }
     fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
-        self.sched.filter(|(t, _)| *t == tid).map(|(_, r)| r)
+        (self.sched_live && self.sched.0 == tid).then_some(self.sched.1)
     }
     fn harts_online(&self) -> u64 {
         crate::smp::online() as u64
@@ -573,8 +581,11 @@ fn range_batch(
     call: ksys::RangeCall,
     batch: &mut ksys::RangeBatch,
 ) -> Result<bool, Status> {
-    // A
-    mem_section(false, |m| ksys::vmo_range_take(m, call, batch))?;
+    // A (the plan of the step's credit is made a slice at a time, a switch point between two: nothing is taken until it is made, and the frames are taken in the section
+    // where it ended, VID4)
+    while !mem_section(false, |m| ksys::vmo_range_take(m, call, batch))? {
+        irq::window();
+    }
     // B (a failure here stops the walk, not the batch: C still runs, or the frames taken would never go back)
     range_walk(n, call, batch);
     // C
@@ -609,7 +620,7 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
 fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     let (kept, ending) = mem_section(false, |m| {
         let f = m.mem.fam(call.id);
-        let kept = f.vmos.range_end(f.mm, f.jobs, call.id, ok);
+        let kept = f.vmos.range_end(f.mm, f.jobs, call.id.id, ok);
         let ending = if ok {
             ksys::pager::pager_shrunk(&mut *m.mem, call.id)
         } else {
@@ -620,6 +631,10 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     // (OMM1: the waits for the pages the shrink took end after the family's section, under the pager's `OBJ` alone)
     if let (Some(e), Some(mut env)) = (ending, super::pagers::KernelEnv::new()) {
         ksys::pager::end_waits(&mut env, &e);
+    }
+    // (AVR6, S8: a page out on swap whose slot the call took goes back to its area, and a thread waiting for it looks again: one load when none waits)
+    if kcore::swap::waiting() != 0 {
+        super::pagers::swap_slots_taken(call.id, (call.first, call.end));
     }
     kept
 }
@@ -663,7 +678,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
 /// The walk of a SNAPSHOT a call's section made (`(source, child)`, its fence up): begun in a memory-only section of its own, then `walk_run`. A frame of its own
 /// (KT13).
 #[inline(never)]
-fn snapshot_run(sc: (u64, u64)) {
+fn snapshot_run(sc: (kcore::aspace::VmoRef, kcore::aspace::VmoRef)) {
     let mut w = ksys::VmoWalk::EMPTY;
     mem_section(false, |m| ksys::walks::snapshot_walk_begin(m, sc, &mut w));
     walk_run(w);
@@ -831,16 +846,18 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
 /// (K5). Returns the pages whose write was queued, `None` when no family is due. A frame of its own (KT13).
 #[inline(never)]
 fn swap_step(between: Between) -> Option<u64> {
-    let mut step = match pass_section(|c| ksys::swap::swap_pick(c)) {
+    // (the step stays where `pick` put it: a copy of it is a quarter of a KiB of this frame)
+    let mut picked = pass_section(|c| ksys::swap::swap_pick(c));
+    let step = match &mut picked {
         ksys::reclaim::Picked::Nothing => return None,
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
     loop {
-        match pass_section(|c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+        match pass_section(|c| ksys::reclaim::reclaim_age_next(c, step)) {
             WalkStep::Visit(v) => {
                 visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
-                    ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
+                    ksys::reclaim::reclaim_age_in(owners, mem, machine, step, v)
                 });
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held)
@@ -848,7 +865,7 @@ fn swap_step(between: Between) -> Option<u64> {
             WalkStep::Done => break,
         }
     }
-    let Some((first, end)) = pass_section(|c| ksys::swap::swap_settle(c, &step)) else {
+    let Some((first, end)) = pass_section(|c| ksys::swap::swap_settle(c, step)) else {
         return Some(0);
     };
     let vmo = step.pick.vmo;
@@ -873,7 +890,7 @@ fn swap_step(between: Between) -> Option<u64> {
 /// The write-out of one page (T324): begin (the page is in transit, its frame pinned), take every mapping of it away one address space at a time with the
 /// harts that ran it shot down (TLB2), and stage the write if nothing touched the page meanwhile. A frame of its own (KT13).
 #[inline(never)]
-fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
+fn swap_out_page(vmo: kcore::aspace::VmoRef, page: u64, between: Between) -> kcore::swap::Stage {
     let Some((pfn, mut walk)) = pass_section(|c| ksys::swap::swap_out_begin(c, vmo, page)) else {
         return kcore::swap::Stage::GivenUp;
     };
@@ -1186,7 +1203,7 @@ struct KMap<'a> {
     cx: &'a mut super::call::CallCx,
     n: usize,
     a2: [u64; 6],
-    walk: Option<(u64, u64)>,
+    walk: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
 }
 
 impl ksys::MapOps<Reply> for KMap<'_> {
@@ -1294,7 +1311,7 @@ fn map_final(
     cx: &mut super::call::CallCx,
     (n, a): (usize, [u64; 6]),
     plan: &ksys::TablePlan,
-    walk: &mut Option<(u64, u64)>,
+    walk: &mut Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
 ) -> Final {
     call_section(cx, (false, Sp::Call(n, &a)), |c| {
         let r = match ksys::map_section(c, n, &a, plan) {
@@ -1477,21 +1494,33 @@ fn cow_sync_with(between: Between) {
     copy_sync(between);
 }
 
-/// Write one dirty notice that is owed (T317, `ksys::pager::pager_send_notice`), on the memory worker (OMM4, `deferred::NOTICE_WORK`): the pop of the next family
+/// Write one dirty notice that is owed, or end the waits of a pager VMO that went (T317 and AVR2, `ksys::pager::pager_take_owed` and `pager_tell`), on the memory worker (OMM4, `deferred::NOTICE_WORK`): the pop of the next family
 /// that owes one (`VMOSTORE`, the store's consumer), its section, then its pager's `OBJ` (`alive`, the end) and the write (the channel's two `OBJ`s, `PORTQ` if a
-/// port is bound, the message's charge); no `OBJ0`. Interrupts off for the step (the write's epoch read section asserts them off, and the family's section
+/// port is bound, the message's charge); no `OBJ0`. Interrupts off for the step (the write's and a step's epoch read sections assert them off, and the family's section
 /// opened under the pager's `OBJ` take ends after it). False when nothing is owed. A frame of its own (KT13).
 #[inline(never)]
 pub(crate) fn send_notice() -> bool {
-    irq::off(|| match super::pagers::KernelEnv::new() {
-        Some(mut env) => {
-            let mut mem = crate::vmofam::Session::local();
-            let more = ksys::pager::pager_send_notice(&mut env, &mut mem);
-            drop(mem);
-            more
-        }
-        None => false,
-    })
+    let Some(mut env) = super::pagers::KernelEnv::new() else {
+        return false;
+    };
+    // (the pop and the take, with interrupts off as before)
+    let owed = irq::off(|| {
+        let mut mem = crate::vmofam::Session::local();
+        let owed = ksys::pager::pager_take_owed(&mut mem);
+        drop(mem);
+        owed
+    });
+    let Some(owed) = owed else {
+        return false;
+    };
+    // (interrupts off, as a call's own steps run: a dirty notice's write and a step's epoch read sections assert it, and a step's wait for a walk is the call's own wait, which a thread
+    // with interrupts off makes as it does in a call. AVR2: a pager VMO that went ends the waits for its pages, and the steps of the requests among them run here)
+    irq::off(|| {
+        let mut mem = crate::vmofam::Session::local();
+        ksys::pager::pager_tell(&mut env, &mut mem, owed);
+        drop(mem);
+    });
+    true
 }
 
 /// The running thread's copy sync (T335 section 3 (5), slice E, OD285): its own space's translations a copy-on-write fault replaced are dropped on every
@@ -1522,20 +1551,11 @@ fn copy_sync(between: Between) {
         }
     }
     while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
-        // (where the look at the family's copy log has got to: kept across the thread's entries, so the family's log is looked at once, `COPY_SCAN_BUDGET`
-        // entries a section)
-        let mut cursor = usize::MAX;
+        // (the family's log is kept by thread: a section takes the thread's own next entry by one search, and looks at no other thread's, VID3, KW1)
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
-            match mem_section(true, |m| {
-                ksys::walks::copy_next_in(m, (fam, me), &mut cursor, &mut w)
-            }) {
+            match mem_section(true, |m| ksys::walks::copy_next_in(m, (fam, me), &mut w)) {
                 ksys::walks::CopyNext::Begun => {}
-                // (the look's budget is spent, KW1: the same point as between two sections of a walk)
-                ksys::walks::CopyNext::More => {
-                    copy_sync_point(between);
-                    continue;
-                }
                 ksys::walks::CopyNext::None => break,
             }
             loop {
@@ -1563,8 +1583,10 @@ fn copy_sync(between: Between) {
 /// The stranger look (`kcore::aspace::Vmos::strangers_check`) a killed thread's call kept in the family of VMO `vmo` is not going to be asked for again:
 /// it goes (ASF1, OD292), in a memory-only section (OMM3: no `OBJ0`). A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn look_abandon(vmo: u64, look: u64) {
-    mem_section(true, |m| m.mem.fam(vmo).vmos.strangers_abandon(look));
+pub(super) fn look_abandon(vmo: kcore::aspace::VmoRef, look: u64) {
+    // (no uid check, `MemAccess::family_of`: the look is removed by its key, a thread's id, which never repeats (CNT1); a family that took the place since has no look
+    // of that key, and one that is gone has none to remove)
+    mem_section(true, |m| m.mem.family_of(vmo).vmos.strangers_abandon(look));
 }
 
 /// The point between two sections of the copy sync (KW1, ASF1, OD290), its caller's (M37, M40, OMM3): in a call's tail a preemption point (`irq::window`); on a
@@ -1609,6 +1631,21 @@ fn pager_caller<'a>(
     })
 }
 
+/// `vmo_read_async(vmo, offset, length, job) -> request` (AVR2, OD416), with no `OBJ0` (OMM3): the request made, charged and its handle inserted in one section of the caller's
+/// `HT` (nothing made on an error), then **its first step** with no lock held. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn vmo_read_async_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let me = thread::current();
+    let who = (me, thread::effective_priority_of(me).unwrap_or(0));
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::aread::create_in(&mut c.objs, (handles, c.job), &mut *c.mem, who, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    super::pagers::read_request_first_step(made.addr);
+    Ok((Some(made.handle.0), None))
+}
+
 /// `pager_create() -> (pager, channel)` (MM9), with no `OBJ0` (OMM3): the caller's `HT` for the call (its two inserts, and the pager listed under its job before
 /// another thread of the process can close the new handles), the request channel's kernel end into the kernel's own table (its `HT`, the last instance), the
 /// pager's object made the hot way.
@@ -1631,6 +1668,38 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
     Ok((Some(p), Some(c)))
 }
 
+/// The first section of `pager_supply`: everything checked and the source marked, in `call`. The walker (this thread) is set in the hold that marks the source
+/// (`Vmos::supply_hold`, OMM2; a thread its fence holds off lends to this one, OD284). A frame of its own (KT13).
+#[inline(never)]
+fn supply_begin(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+    call: &mut ksys::pager::SupplyCall,
+) -> Result<(), Status> {
+    call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        ksys::pager::pager_supply_begin(caller, &mut **mem, a, call)
+    })
+}
+
+/// The last section of `pager_supply`, and what follows it: the frames moved, then the waits for them end and the source's mark is down. A frame of its own (KT13).
+#[inline(never)]
+fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
+    let (ending, r) = mem_section(false, |m| {
+        ksys::pager::pager_supply_finish(&mut *m.mem, call)
+    });
+    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
+        ksys::pager::end_waits(&mut env, &ending);
+    }
+    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
+    super::fence::ended(&[call.source()]);
+    r
+}
+
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
 ///
 /// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
@@ -1639,28 +1708,11 @@ pub(super) fn pager_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let mut call = ksys::pager::SupplyCall::EMPTY;
-    // (the walker, this thread, is set in the hold that marks the source: `Vmos::supply_hold`, OMM2; a thread its fence holds off lends to this one, OD284)
-    let begun = call_section(cx, (false, Sp::None), |c| {
-        let ksys::CallCtx {
-            objs, handles, mem, ..
-        } = c;
-        let caller = pager_caller(objs, *handles)?;
-        ksys::pager::pager_supply_begin(caller, &mut **mem, a, &mut call)
-    });
-    if let Err(e) = begun {
+    if let Err(e) = supply_begin(cx, a, &mut call) {
         return bad(e);
     }
     walk_run(call.walk);
-    let (ending, r) = mem_section(false, |m| {
-        ksys::pager::pager_supply_finish(&mut *m.mem, &call)
-    });
-    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
-    if let Some(mut env) = super::pagers::KernelEnv::new() {
-        ksys::pager::end_waits(&mut env, &ending);
-    }
-    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
-    super::fence::ended(&[call.source()]);
-    match r {
+    match supply_finish(&call) {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }

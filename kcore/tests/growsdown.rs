@@ -54,12 +54,15 @@ impl World {
             job,
             space,
         };
-        let vmo = w.vmos.create_with(&mut w.jobs, RESERVE, job, true).unwrap();
+        let vmo = w
+            .vmos
+            .create_with(&mut w.jobs, RESERVE, job, true, w.vmos.host_uids(1))
+            .unwrap();
         w.vmos
             .commit(
                 &mut w.mm,
                 &mut w.jobs,
-                vmo,
+                vmo.id,
                 RESERVE - TOP_COMMIT,
                 TOP_COMMIT,
             )
@@ -68,7 +71,7 @@ impl World {
             .map_region(&mut w.vmos, VA, RESERVE, vmo, 0, Perms::RW.user())
             .unwrap();
         assert!(w.space.set_growsdown(&w.vmos, VA));
-        (w, vmo)
+        (w, vmo.id)
     }
 
     fn usage(&self) -> u64 {
@@ -120,8 +123,9 @@ fn a_mapping_that_does_not_grow_still_ends_the_process_on_an_uncommitted_page() 
     let (mut w, vmo) = World::new(10_000, 4000);
     // the same VMO mapped again, not grow-down, elsewhere
     let other = VA + 0x10_0000_0000;
+    let vr_4604 = w.vmos.vr(vmo);
     w.space
-        .map_region(&mut w.vmos, other, RESERVE, vmo, 0, Perms::RW)
+        .map_region(&mut w.vmos, other, RESERVE, vr_4604, 0, Perms::RW)
         .unwrap();
     let r = w.space.handle_fault(
         &mut w.mm,
@@ -137,7 +141,10 @@ fn a_mapping_that_does_not_grow_still_ends_the_process_on_an_uncommitted_page() 
 #[test]
 fn only_a_reserve_vmo_can_grow_down() {
     let (mut w, _) = World::new(10_000, 4000);
-    let plain = w.vmos.create_in(&mut w.jobs, 8, w.job).unwrap();
+    let plain = w
+        .vmos
+        .create_in(&mut w.jobs, 8, w.job, w.vmos.host_uids(1))
+        .unwrap();
     let at = VA + 0x10_0000_0000;
     w.space
         .map_region(&mut w.vmos, at, 8, plain, 0, Perms::RW)
@@ -189,19 +196,22 @@ fn a_batch_is_clipped_to_the_region() {
         job,
         space,
     };
-    let vmo = w.vmos.create_with(&mut w.jobs, 64, job, true).unwrap();
+    let vmo = w
+        .vmos
+        .create_with(&mut w.jobs, 64, job, true, w.vmos.host_uids(1))
+        .unwrap();
     w.space
         .map_region(&mut w.vmos, VA, 37, vmo, 3, Perms::RW)
         .unwrap();
     assert!(w.space.set_growsdown(&w.vmos, VA));
     w.touch(2, Access::Write).unwrap(); // vmo page 5
     assert_eq!(w.usage(), 13);
-    assert!(w.vmos.is_committed(vmo, 3, 13));
-    assert!(!w.vmos.is_committed(vmo, 2, 1));
+    assert!(w.vmos.is_committed(vmo.id, 3, 13));
+    assert!(!w.vmos.is_committed(vmo.id, 2, 1));
     w.touch(35, Access::Write).unwrap(); // vmo page 38
     assert_eq!(w.usage(), 13 + 8);
-    assert!(w.vmos.is_committed(vmo, 32, 8));
-    assert!(!w.vmos.is_committed(vmo, 40, 1));
+    assert!(w.vmos.is_committed(vmo.id, 32, 8));
+    assert!(!w.vmos.is_committed(vmo.id, 40, 1));
 }
 
 #[test]
@@ -220,9 +230,10 @@ fn a_split_keeps_both_halves_growing_and_a_merge_needs_them_to_agree() {
         Err(FaultError::NoRegion),
         "the hole is no region"
     );
+    let vr_8583 = w.vmos.vr(vmo);
     // map the hole back, not grow-down (the same VMO at the same offsets): it must not merge with its neighbours into one that grows
     w.space
-        .map_region(&mut w.vmos, hole, 4, vmo, 1000, Perms::RW)
+        .map_region(&mut w.vmos, hole, 4, vr_8583, 1000, Perms::RW)
         .unwrap();
     // (the call's merge of a mapping with the neighbours that agree with it: `process_map` does it after every map)
     w.space.merge_near_in(
@@ -335,7 +346,9 @@ fn an_idle_main_stacks_extra_page_tables_are_three_or_four_frames() {
         };
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         let mut vmos = Vmos::new();
-        let vmo = vmos.create_with(&mut jobs, pages, job, true).unwrap();
+        let vmo = vmos
+            .create_with(&mut jobs, pages, job, true, vmos.host_uids(1))
+            .unwrap();
         let at = top - pages * PAGE;
         space
             .map_region(&mut vmos, at, pages, vmo, 0, Perms::RW.user())
@@ -354,4 +367,73 @@ fn an_idle_main_stacks_extra_page_tables_are_three_or_four_frames() {
     let odd = top - 37 * PAGE;
     let extra = after(odd) - before(odd);
     assert!((3..=4).contains(&extra), "extra {extra}");
+}
+
+/// VID4 (OD424): the batch commit of a grow-down fault on a stack that is 300 links deep (forked 300 times) is planned a slice at a time: the fault returns `None` to
+/// its caller (who ends the family's section) between the slices, and ends as the one-hold fault does (the batch committed, 16 pages charged once).
+/// Mutation: `grow_stack` calling `commit_step` with `PlanAt::one_hold()` (the one-hold plan) makes one round do the 16 climbs of the chain: the bound on a round's units fails.
+#[test]
+fn a_grow_down_batch_on_a_deep_stack_is_planned_a_slice_at_a_time() {
+    use kcore::aspace::{ChildMode, Resume};
+    let (mut w, vmo) = World::new(100_000, 40_000);
+    let before = w.usage();
+    for i in 0..300u64 {
+        w.vmos
+            .write(
+                &mut w.mm,
+                &mut w.jobs,
+                vmo,
+                (RESERVE - 1) * PAGE,
+                &[i as u8],
+            )
+            .unwrap();
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                vmo,
+                RESERVE - 1,
+                1,
+                w.job,
+                ChildMode::Snapshot,
+                w.vmos.host_uids(2),
+            )
+            .unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c.id, vmo, RESERVE - 1, 1, ChildMode::Snapshot);
+    }
+    let charged = w.usage() - before;
+    let va = VA + 1000 * PAGE;
+    let mut rs = Resume::NEW;
+    let (mut rounds, mut most) = (0u32, 0u64);
+    loop {
+        rounds += 1;
+        assert!(rounds < 10_000, "a fault that does not end");
+        let units = kcore::aspace::HOLD_UNITS.load(std::sync::atomic::Ordering::Relaxed);
+        let r = w
+            .space
+            .handle_fault_sliced(
+                &mut w.mm,
+                &mut w.vmos,
+                &mut w.jobs,
+                va,
+                Access::Write,
+                &mut rs,
+            )
+            .unwrap();
+        let spent = kcore::aspace::HOLD_UNITS.load(std::sync::atomic::Ordering::Relaxed) - units;
+        most = most.max(spent);
+        if r.is_some() {
+            break;
+        }
+    }
+    assert!(rounds >= 3, "the plan of the batch took {rounds} rounds");
+    // (a round's section: the climb that found the page uncommitted, or a slice of the plan, one budget a round (and the lookups of the apply's round); the one-hold plan is 16 climbs of the chain)
+    assert!(
+        most <= kcore::mapwalk::WALK_BUDGET + 32,
+        "a round did {most} units"
+    );
+    assert_eq!(w.usage() - before - charged, 16, "the batch charged once");
+    assert!(w.vmos.is_committed(vmo, 992, 16));
 }

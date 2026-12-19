@@ -226,3 +226,74 @@ fn an_idle_hart_with_nothing_sleeping_has_no_event() {
     assert_eq!(s.next_event_on(0), None);
     assert_eq!(s.next_event_on(1), None);
 }
+
+const S: u64 = 1_000_000_000;
+
+/// T363, VID6: a thread's slack has no maximum. 5 s of slack and a deadline 1 s away is a hard expiry 6 s away (it was 1 ms of slack, and 1.001 s), the largest slack there is
+/// saturates the hard expiry (no overflow), and a thread made by it has the same 5 s (a thread the kernel makes, while nothing but the idle thread runs, has the default).
+#[test]
+fn a_thread_may_have_any_slack_and_a_child_has_its_creators() {
+    let s = Sched2::new(1, FixedPrio::new);
+    let kernel_made = s.spawn_on(0, attr(10), Some(0)).unwrap();
+    assert_eq!(s.timer_slack_of(kernel_made), Some(DEFAULT_SLACK));
+    s.reschedule_on(0);
+    s.switched(0);
+    assert_eq!(s.current_on(0), kernel_made);
+    s.set_timer_slack(kernel_made, 5 * S).unwrap();
+    assert_eq!(s.timer_slack_of(kernel_made), Some(5 * S));
+    // a child of the running thread
+    let child = s.spawn_on(0, attr(10), Some(0)).unwrap();
+    assert_eq!(s.timer_slack_of(child), Some(5 * S), "inherited");
+    s.set_timer_slack(child, 7).unwrap();
+    assert_eq!(s.timer_slack_of(child), Some(7));
+    assert_eq!(
+        s.set_timer_slack(9999, 7),
+        Err(kcore::sched2::Error::NoSuchThread)
+    );
+    s.set_timer_slack(child, 5 * S).unwrap();
+    // the running thread sleeps with it: soft 1 s, hard 6 s
+    s.prepare_block_on(0).unwrap();
+    assert!(s.sleep_until_on(0, S).unwrap());
+    s.switched(0);
+    assert_eq!(s.record(kernel_made).unwrap().timer_hard, 6 * S);
+    // (the child runs now, and sleeps too, with a slack no deadline can add to)
+    assert_eq!(s.current_on(0), child);
+    s.set_timer_slack(child, u64::MAX - 1).unwrap();
+    s.prepare_block_on(0).unwrap();
+    assert!(s.sleep_until_on(0, 2 * S).unwrap());
+    s.switched(0);
+    assert_eq!(s.record(child).unwrap().timer_hard, u64::MAX, "saturated");
+    assert_eq!(
+        s.next_event_on(0),
+        Some(6 * S),
+        "the hardware timer is armed for the first hard expiry"
+    );
+    // woken by the first hard expiry, both are due (the child's deadline, 2 s, has passed: it is woken with it, whatever its slack)
+    let mut woke = Vec::new();
+    s.set_clock(0, 6 * S - 1);
+    s.tick_on(0, 6 * S);
+    loop {
+        let c = s.current_on(0);
+        if c == s.idle(0) {
+            break;
+        }
+        woke.push(c);
+        s.exit_on(0).unwrap();
+        s.switched(0);
+    }
+    woke.sort_unstable();
+    assert_eq!(woke, vec![kernel_made, child]);
+}
+
+/// The one-hart scheduler (`HartRq`, the model of a hart's own queue) gives a thread it spawns the slack of the thread running now, too.
+#[test]
+fn a_hart_queue_spawns_a_child_with_the_running_threads_slack() {
+    let mut h = kcore::sched2::HartRq::new(FixedPrio::new());
+    h.adopt_idle();
+    let first = h.spawn(attr(10)).unwrap();
+    assert_eq!(h.record(first).unwrap().timer_slack, DEFAULT_SLACK);
+    assert_eq!(h.current(), Some(first));
+    h.set_timer_slack(first, 3 * S).unwrap();
+    let second = h.spawn(attr(10)).unwrap();
+    assert_eq!(h.record(second).unwrap().timer_slack, 3 * S);
+}

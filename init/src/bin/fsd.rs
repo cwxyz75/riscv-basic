@@ -5,16 +5,20 @@
 //! request handling on the other filesystem (work item T114).
 //!
 //! **The page cache (T316).** `fsd` is the pager (`pager_create`) of one VMO per file that has been given out with `GetVmo`: a client maps
-//! it and reads the file's pages, `fsd` supplies each page from the file's blocks when it is first touched, keeps at most `CACHE_PAGES`
-//! of them (the oldest clean ones are decommitted), and drops the pages a `Write` or a `SetSize` changes. The logic is `doofs::cache`; this file is the
-//! kernel half (`Kernel`) and the wiring. `fsd` never touches a page of its own VMOs that may be absent (it would wait for itself): it reads a
+//! it and reads the file's pages, `fsd` supplies each page from the file's blocks when it is first touched, and drops the pages a `Write` or a
+//! `SetSize` changes. The cache has no cap and no count of files of its own (IOL3, OD410; Linux's page cache: the creator pays, OD212): the pages are
+//! charged to `fsd`'s job, so the job's limit, `memd`'s trims and the kernel's reclaim of clean pager pages bound it, and a supply the job refuses drops
+//! the oldest clean pages and is tried once more. (`CACHE_PAGES=<n>` in the startup environment is a test setting: a cap.) The logic is `doofs::cache`;
+//! this file is the kernel half (`Kernel`) and the wiring. `fsd` never touches a page of its own VMOs that may be absent (it would wait for itself): it reads a
 //! file's bytes from `doofs` and supplies copies.
 //!
 //! **Writeback (T317).** A connection that may write gets a VMO handle that may write, so a client can map a file shared and store to it. The
 //! kernel tracks which pages were stored to (they are *dirty*: it never drops one) and tells `fsd` with a request of kind WRITEBACK, which starts
 //! the commit interval. `fsd` writes the dirty pages to the file system (`Cache::writeback`: begin, read, `Fs::write`, done) on the commit
 //! interval, on `Sync` (which is what `fsync` and `msync(MS_SYNC)` send), before a `Read` of a file that has a VMO (so a read sees what a mapping
-//! stored), before a `Write` or a `SetSize` of one, when the cache is over its cap, and before the last commit. A file's VMO is RESIZABLE and follows
+//! stored), before a `Write` or a `SetSize` of one, when the cache is over a test cap, and before the last commit. Only the files that **may** be dirty
+//! are looked at (a notice names one, a client's read of a writable file and the server's own write note one; a full channel's worth of requests read
+//! at once sets a sweep of every writable file, for a notice a full channel lost). A file's VMO is RESIZABLE and follows
 //! the file's length (OD248).
 //!
 //! **Data held by the client (SIO4, OD383).** `DataVmo` gives an open file description the file's VMO (without MAP) and a page that says how long the
@@ -27,7 +31,8 @@
 //! when the block is here; meanwhile every other connection is served. Its connection is not read (`Core::park`), so a client has
 //! one request under way. What would not bear a second run waits for the disk instead (`Device::commit_point`): a change once it
 //! is kept, a writeback, a commit, a `GetVmo`. A sequential `Read` starts the reading of what follows. The reads left
-//! outstanding go by the ring and lend the driver no priority; what waits is a call and does.
+//! outstanding go by the ring and lend the driver no priority; what waits is a call and does. The block cache is 0.8% of the machine's RAM (at least
+//! 512 blocks: `CACHE_BLOCKS=<n>` is a test setting) and is trimmed when `memd` says memory is short.
 #![no_std]
 #![no_main]
 
@@ -49,7 +54,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait, MAX_RESTARTS};
 use doofs::cache::{Cache, OpError, PagerError, Pages, PAGE};
-use doofs::{AttrType, Fs, FsError, Limits, NodeId, Term, ROOT};
+use doofs::{AttrType, Fs, FsError, NodeId, Term, ROOT};
 use fsfmt::{DevError, Device, BLOCK};
 use memfs::{Error, Kind};
 use proto::file::{self, flags, op, rights as pr, status, FileState};
@@ -67,14 +72,12 @@ use svc::Limits as Limits2;
 /// The server's total pool (R-SPEC.md, OD84): none of its own in any field (QDEF2, OD409). What the server keeps for a client is charged to the
 /// client's account as held bytes and admitted only if the heap can grow (`NO_MEMORY` otherwise).
 const POOL: Limits2 = Limits2::NONE;
-/// The most pages the page cache holds (16 MiB of file data, charged to `fsd`'s job: OD212), unless the startup environment says `CACHE_PAGES=<n>`.
-const CACHE_PAGES: usize = 4096;
-/// The most files that have a VMO at once. A VMO that was given out to be mapped (`GetVmo`) lives as long as `fsd` does: the kernel tells `fsd`
-/// nothing when the last holder of a VMO lets go, and a pager that has closed its handle cannot answer for the pages (a waiter would wait for ever).
-/// One given out as data alone (`DataVmo`: the handle has no MAP) goes with the last connection that holds it, unless a holder has made a child of
-/// it (READ is enough for that, and a private child can be mapped): then it stays until the child is gone. A holder that kept its handle past that and
-/// touches a page afterwards is not answered (Q-LETGO).
-const CACHE_FILES: usize = 1024;
+// The page cache has no cap of its own and the files that have a VMO no count (IOL3): the pages are charged to `fsd`'s job (OD212), which, `memd` and
+// the kernel bound. A VMO that was given out to be mapped (`GetVmo`) lives as long as `fsd` does: the kernel tells `fsd`
+// nothing when the last holder of a VMO lets go, and a pager that has closed its handle cannot answer for the pages (a waiter would wait for ever).
+// One given out as data alone (`DataVmo`: the handle has no MAP) goes with the last connection that holds it, unless a holder has made a child of
+// it (READ is enough for that, and a private child can be mapped): then it stays until the child is gone. A holder that kept its handle past that and
+// touches a page afterwards is not answered (Q-LETGO).
 /// The key `fsd` binds its pager's request channel on the port with (the top bit: the runtime's keys count up from 1).
 const PAGER_KEY: u64 = 1 << 63;
 /// The key of the clock service's channel (a back end of the loop).
@@ -82,8 +85,18 @@ const CLOCK_KEY: u64 = 1 << 63 | 1;
 /// The block driver has completed a read (its ring's event); it has gone (its channel).
 const BLK_KEY: u64 = 1 << 63 | 2;
 const BLK_GONE_KEY: u64 = 1 << 63 | 3;
-/// The blocks of the volume `fsd` caches (2 MiB), unless the startup environment says `CACHE_BLOCKS=<n>`.
+/// The blocks of the volume `fsd` caches at least (2 MiB). The usual figure is `ram_pages / CACHE_BLOCKS_RAM_DIV` (0.8% of RAM: 2048 blocks on 1 GiB,
+/// 16384 on 8 GiB), unless the startup environment says `CACHE_BLOCKS=<n>`.
 const CACHE_BLOCKS: usize = 512;
+const CACHE_BLOCKS_RAM_DIV: u64 = 128;
+// (the cache's copies of the kernel's codes, which `doofs` cannot take from `abi`)
+const _: () = {
+    assert!(doofs::cache::QUOTA == Status::Quota as i32);
+    assert!(doofs::cache::NO_MEMORY == Status::NoMemory as i32);
+};
+/// The pager's requests read in one drain that mean the channel was full (the kernel keeps room for 128, `EXC_QUEUE_MSGS`, SYSCALLS `pager_create`): a
+/// notice may have been lost to it.
+const FULL_CHANNEL: u32 = 128;
 /// A sequential `Read` starts the reading of this many blocks ahead, again when less than half of them are left.
 const AHEAD_BLOCKS: u64 = 32;
 /// The pages the page cache supplies ahead of a file read in order.
@@ -408,6 +421,8 @@ struct Server {
     /// The files with a state page, and those whose VMO was given out to be mapped (it stays for good).
     shared: BTreeMap<NodeId, Shared>,
     mapped: BTreeSet<NodeId>,
+    /// Requests read off the pager's channel since a read found it empty: a full channel's worth means a notice may have been lost (`FULL_CHANNEL`).
+    pager_streak: u32,
     /// Files nobody holds whose VMO could not be let go (a child of it, a dirty page, a writeback that failed): tried again at the next `sync`.
     stuck: BTreeSet<NodeId>,
     core: Core<Conn>,
@@ -445,6 +460,8 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::IsDirectory => status::IS_DIRECTORY,
         Error::NotDirectory => status::NOT_DIRECTORY,
         Error::Quota => status::QUOTA,
+        // the heap's (or the job's) refusal of memory, not a figure of `Limits` (OD409 (7)): the C library says `ENOMEM`
+        Error::NoMemory => Status::NoMemory.code(),
         Error::TooBig => Status::TooBig.code(),
         Error::ReadOnly => Status::AccessDenied.code(),
         Error::BadName if name_len > file::MAX_COMPONENT => status::NAME_TOO_LONG,
@@ -669,11 +686,15 @@ impl Server {
         };
         // (dirty pages are written back first: the kernel keeps them, and the cache can only give back clean ones)
         let _ = self.flush();
-        self.fs.device_mut().drop_cache();
+        // (the block cache is all clean: trimmed to the same share, and never below two runs, so that a request's run still fits)
+        let blocks = self.fs.device_mut().resident();
+        let block_target = (proto::memd::trim_target(blocks as u64, level) as usize)
+            .max(2 * doofs::bcache::MAX_RUN);
+        let dropped = self.fs.device_mut().trim_to(block_target);
         let target = proto::memd::trim_target(self.cache.resident() as u64, level) as usize;
         let released = self.cache.trim_to(&mut self.kernel, target);
         rt::println!(
-            "fsd: trim level={} released={released} held={}",
+            "fsd: trim level={} released={released} blocks={dropped} held={}",
             if level == proto::memd::Level::Critical {
                 "critical"
             } else {
@@ -744,18 +765,31 @@ impl Server {
                 0,
             );
             if r.status != 0 || r.a1 as usize != b.len() {
+                // (the channel is empty: the next drain starts a new streak)
+                self.pager_streak = 0;
                 break;
             }
             let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
             let (node, offset, len, kind) = (w(0), w(1), w(2), w(3));
+            self.pager_streak += 1;
+            if self.pager_streak >= FULL_CHANNEL {
+                // (a channel's worth read at once: the kernel's notices are written once and never queued, so one may have been lost to the full
+                // channel: the next commit looks at every writable file, once)
+                self.pager_streak = 0;
+                self.cache.sweep_all();
+                self.changed();
+            }
             if kind == rt::abi::pager::READ {
                 self.page_in(node, offset / PAGE, len / PAGE, 0);
                 if self.cache.is_writable(node) {
-                    // (a notice for a store may have been lost to a full channel; the page was read by a mapper that may store: look at the interval's end)
+                    // (a notice for a store may have been lost to a full channel; the page was read by a mapper that may store: look at the file at the
+                    // interval's end)
+                    self.cache.note_dirty(node);
                     self.changed();
                 }
             } else if kind == rt::abi::pager::WRITEBACK {
                 // a store went through a mapping of this file (a hint, sent once): the commit interval starts, and its writeback finds the pages
+                self.cache.note_dirty(node);
                 self.changed();
             }
         }
@@ -797,10 +831,8 @@ impl Server {
         self.ensure_pager()?;
         if !self.cache.has(node) {
             self.fs.retain(node).map_err(|e| fstat(e, 0))?;
-            if let Err(e) = self
-                .cache
-                .open(&mut self.kernel, node, len, Status::Quota.code())
-            {
+            // (a refusal by the kernel, the job's objects or kernel bytes, answers as it is: QUOTA or NO_MEMORY)
+            if let Err(e) = self.cache.open(&mut self.kernel, node, len) {
                 let _ = self.fs.release(node);
                 return Err(e.0);
             }
@@ -1708,13 +1740,23 @@ impl Server {
                                 path: h.path.clone(),
                             })
                             .collect();
-                        let (bytes, n) = file::encode_hits(&hits, file::MAX_IO);
+                        let cursor = r.resume.as_ref().map(|(k, id)| (k.as_slice(), *id));
+                        let (mut bytes, mut n, mut wrote) =
+                            file::encode_hits(&hits, cursor, file::MAX_IO);
+                        if n == 0 && !hits.is_empty() && cursor.is_some() {
+                            // (room kept for the resume record must not make a hit that fits alone too big: the last hit is the cursor)
+                            (bytes, n, wrote) = file::encode_hits(&hits, None, file::MAX_IO);
+                        }
                         if n == 0 && !hits.is_empty() {
                             // one hit (a very long path) does not fit a reply: say so instead of `more` forever (T117 11)
                             return self.send(key, txid, Status::TooBig.code(), 0, &[], None);
                         }
                         let more = r.more || n < hits.len();
-                        self.send(key, txid, 0, u64::from(more), &bytes, None);
+                        let mut a = u64::from(more) * file::query_reply::MORE;
+                        if wrote {
+                            a |= file::query_reply::RESUME;
+                        }
+                        self.send(key, txid, 0, a, &bytes, None);
                     }
                     Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
                 }
@@ -1742,6 +1784,8 @@ impl Server {
                 if !self.fs.device_mut().commit_point() {
                     return;
                 }
+                // (the files that may be dirty, and the file the call names)
+                self.cache.note_dirty(node);
                 let st = self.sync();
                 self.send(key, txid, st, 0, &[], None);
             }
@@ -1944,17 +1988,6 @@ impl Server {
     }
 }
 
-/// The limits of a volume: its size bounds data and names; the count of nodes is generous (each is a few hundred bytes).
-fn limits_for(blocks: u64) -> Limits {
-    let bytes = (blocks * fsfmt::BLOCK as u64).min(usize::MAX as u64 / 2) as usize;
-    Limits {
-        max_nodes: 1 << 20,
-        max_bytes: bytes,
-        max_file: bytes,
-        max_meta: 64 * 1024 * 1024,
-    }
-}
-
 #[no_mangle]
 pub fn app_main() -> i32 {
     let env = match startup::read() {
@@ -1997,12 +2030,20 @@ pub fn app_main() -> i32 {
         why!(4, "the block device did not answer");
     };
     let cq_event = dev.completion_event();
-    let limits = limits_for(Device::blocks(&dev));
+    let limits = doofs::limits_for_volume(Device::blocks(&dev));
+    // (the machine's size, read once: the block cache is 0.8% of its RAM, and at least 2 MiB)
+    let Ok(machine) = sys::machine() else {
+        why!(8, "the machine's size is not known");
+    };
     let cache_blocks = env
         .var(b"CACHE_BLOCKS")
         .and_then(|v| core::str::from_utf8(v).ok())
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(CACHE_BLOCKS);
+        .unwrap_or_else(|| {
+            CACHE_BLOCKS.max(
+                usize::try_from(machine.ram_pages / CACHE_BLOCKS_RAM_DIV).unwrap_or(usize::MAX),
+            )
+        });
     let dev = CachedDevice::new(BlkDisk(dev), cache_blocks);
     let vol = match fsfmt::mount(dev) {
         Ok(v) => v,
@@ -2017,11 +2058,11 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 7;
     }
+    // (no cap unless the test setting says one)
     let cache_pages = env
         .var(b"CACHE_PAGES")
         .and_then(|v| core::str::from_utf8(v).ok())
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(CACHE_PAGES);
+        .and_then(|v| v.parse::<usize>().ok());
     let port = p.a1 as u64;
     if sys::port_bind(port, cq_event, DOORBELL, BLK_KEY).status != 0
         || sys::port_bind(port, blk_ch, rt::abi::signals::PEER_CLOSED, BLK_GONE_KEY).status != 0
@@ -2032,7 +2073,7 @@ pub fn app_main() -> i32 {
         fs,
         suspended: Suspended::default(),
         // (a cache too small to hold what is read ahead beside what is asked for does not read ahead)
-        cache: Cache::new(cache_pages, CACHE_FILES).with_read_ahead(if cache_pages >= 64 {
+        cache: Cache::new(cache_pages).with_read_ahead(if cache_pages.is_none_or(|n| n >= 64) {
             AHEAD_PAGES
         } else {
             0
@@ -2045,6 +2086,7 @@ pub fn app_main() -> i32 {
         shared: BTreeMap::new(),
         mapped: BTreeSet::new(),
         stuck: BTreeSet::new(),
+        pager_streak: 0,
         core: Core::new(port, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
         dirty_since: None,
         clock,

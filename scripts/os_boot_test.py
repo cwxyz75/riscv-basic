@@ -58,7 +58,7 @@ REQUIRED = [
     "direct_map_does_not_alias_the_image", "ram_matches_the_machine", "the_console_is_where_the_boot_line_says", "the_image_is_where_the_loader_put_it", "kaslr_choice_follows_the_seed", "the_entropy_pool_is_seeded_as_the_tree_says", "heap_works", "frame_database_is_sane", "kernel_windows_hold_what_their_formulas_say",
     "lazy_commit_on_read", "kernel_fault_keeps_its_path", "lazy_commit_on_write", "unmapped_region_is_gone",
     "fault_outside_region_is_refused", "write_to_read_only_region_is_refused",
-    "shared_vmo_is_one_memory", "churn_does_not_leak",
+    "shared_vmo_is_one_memory", "churn_does_not_leak", "a_stale_uid_opens_the_void_in_the_kernels_session", "a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it",
     # S2: threads, timer, scheduler
     "the_boot_thread_is_not_charged_for_boot", "timer_ticks_advance", "a_large_allocation_is_a_frame_run_that_comes_back_exactly", "a_large_table_asks_for_no_run_above_the_stated_order", "the_early_boot_arena_kept_its_margin", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "a_frame_is_taken_under_the_memory_locks_and_the_heap", "slabs_refill_inline_without_a_pool", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "a_pager_need_is_taken_only_by_its_thread", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "user_mode_ticks_take_no_timer_ticks", "user_clock_get_and_yield_take_no_timer_ticks", "threads_start_run_and_finish", "many_threads_do_not_leak",
     "sleep_wakes_on_time", "idle_runs_when_nothing_else_does",
@@ -104,7 +104,7 @@ REQUIRED = [
     "channel_call_times_out_but_the_request_was_sent", "channel_call_buffer_too_small",
     "channel_call_argument_errors", "wait_and_call_argument_edges", "channel_call_carries_handles",
     "kernel_ends_survive_a_sweep", "wait_is_woken_by_the_peer_closing",
-    "vmo_basics", "process_map_argument_checks", "process_start_argument_checks", "fetch_the_program_image", "child_exit_code_and_terminated_signal", "programs_are_placed_at_random", "the_system_library_is_in_every_process", "the_library_clock_makes_no_kernel_entry", "child_faults_are_contained", "parent_and_child_talk", "kill_a_spinning_child", "a_decommit_under_a_dying_mapper_keeps_the_books", "a_sole_holders_cow_write_costs_one_shootdown", "kill_a_blocked_child", "closing_the_last_process_handle_kills_the_child", "a_process_that_never_started_can_be_killed", "processes_that_never_started_end_without_a_sweep_each", "process_self_and_mapping_into_ourselves", "many_children_do_not_leak", "killing_a_job_of_200_processes_tears_them_all_down", "vmo_closed_while_mapped_keeps_its_pages", "caller_stack_argument_checks", "threads_share_memory_and_report_exit_codes", "a_user_signal_wakes_a_blocked_thread", "thread_limit_and_slots_are_reused", "second_thread_outlives_the_first", "a_thread_can_end_the_whole_process", "a_fault_in_any_thread_ends_the_process", "the_last_thread_sets_the_exit_code", "many_threaded_children_do_not_leak", "threads_created_but_not_run_when_the_process_ends", "kill_a_process_that_is_creating_threads", "a_thread_handle_closed_early_is_harmless", "a_thread_hog_cannot_exhaust_the_kernel", "wake_baseline_bystanders_and_counters", "sending_a_waited_handle_ends_a_siblings_wait", "port_waiters_are_not_woken_by_unrelated_syscalls", "futex_sleepers_are_not_woken_by_unrelated_syscalls", "fp_state_is_private_to_each_thread_and_process", "vector_state_is_private_to_each_thread_and_process", "socket_syscalls", "socket_end_of_stream", "socket_half_close", "no_dma_device_outside_the_iommu", "device_caps_need_the_resource", "port_oneshot_rearm_and_many_bindings", "benchmarks_run_and_report", "blk_round_trip", "blk_driver_restart", "blk_reports_read_only_io_errors_and_timeouts", "c_transcript_matches_the_host", "lua_script_matches_the_host_build", "lua_upstream_calls", "lua_upstream_closure", "lua_upstream_constructs", "lua_upstream_events", "lua_upstream_goto", "lua_upstream_literals", "lua_upstream_locals", "lua_upstream_math", "lua_upstream_nextvar", "lua_upstream_pm", "lua_upstream_sort", "lua_upstream_strings", "lua_upstream_utf8", "lua_upstream_vararg", "lua_upstream_bitwise", "lua_upstream_tpack", "lua_upstream_coroutine", "lua_upstream_errors", "lua_upstream_db", "lua_upstream_gc", "lua_upstream_gengc", "lua_upstream_cstack", "lua_upstream_attrib", "lua_upstream_files", "futex_argument_errors", "several_waiters_on_one_port_are_woken_in_turn", "a_binding_ends_with_the_handle_it_was_made_through", "a_call_lends_its_priority_to_the_server", "a_net_request_lends_its_priority_to_the_stack", "pi_futex_bounds_inversion", "pi_futex_owner_death_poisons", "pi_futex_deadlock_is_refused", "pi_futex_argument_errors", "futex_times_out_not_early", "futex_wake_counts_and_fifo", "kill_a_futex_waiter", "mutex_excludes_across_harts", "condvar_producer_consumer", "once_and_semaphore", "backstops_follow_the_ram_of_the_machine", "reserved_abi_space_is_refused", "basic_golden_corpus_on_the_target", "devmgr_starts_blkd_for_the_disk", "fsd_keeps_files_across_a_restart", "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "launcher_gives_each_program_its_own_account_on_fsd", "clock_service_reports_the_rtc", "volmgr_serves_volumes_by_the_table", "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes", "devd_serves_null_and_zero", "symlinks_are_followed_by_the_client_not_the_server", "a_child_has_no_device_authority", "interrupt_object_fires_and_masks", "device_interrupts_arrive_where_asked", "interrupt_identities_above_63_work", "interrupt_moves_do_not_lose_or_leak", "iommu_is_on_and_denies_by_default", "iommu_denies_messages_by_default", "iodomain_maps_exactly_what_was_granted", "iodomain_map_takes_windows_in_slices", "iodomain_unmap_stops_the_device", "iodomain_faults_reach_the_supervisor", "iodomain_outlives_its_makers", "iodomain_calls_check_handles_rights_and_arguments", "msi_granted_vector_is_delivered", "interrupt_path_takes_no_global_lock", "device_calls_take_no_global_lock", "iommu_unit_lock_per_submission", "vector_placement_retries", "msi_ungranted_vector_faults", "msi_forgery_faults", "msi_revoke_stops_the_vector", "msi_destroy_revokes_every_vector", "vector_calls_check_handles_rights_and_arguments", "hostile_dma_at_a_kernel_address", "hostile_dma_at_another_process_frame", "hostile_dma_at_another_device_buffer", "hostile_dma_at_another_device_bar", "hostile_dma_at_an_interrupt_file", "hostile_dma_one_page_past_its_buffer", "hostile_dma_through_a_read_only_mapping", "hostile_dma_after_its_own_unmap", "hostile_dma_after_the_domain_is_destroyed", "hostile_dma_after_its_supervisor_died", "hostile_msi_at_another_device_vector", "hostile_msi_at_the_inter_hart_identity", "hostile_msi_at_the_iommu_identity", "hostile_msi_on_an_ungranted_vector", "hostile_msi_with_a_wrong_data_word", "hostile_msi_after_the_vector_is_revoked", "hostile_cannot_map_without_the_dma_right", "hostile_cannot_map_writable_without_write", "hostile_cannot_destroy_its_domain", "hostile_cannot_grant_itself_a_vector", "hostile_cannot_read_or_wait_for_its_faults", "hostile_learns_no_physical_address", "hostile_maps_until_its_job_refuses", "hostile_child_job_is_held_to_the_parents_limits", "every_driver_job_has_finite_io_limits", "dma_survives_a_dead_supervisor", "socket_ends_travel_over_channels", "a_child_reads_a_socket_to_the_end", "a_blocked_reader_wakes_when_data_arrives", "a_blocked_writer_wakes_when_space_appears", "port_argument_checks", "port_wait_many_takes_a_batch_in_order", "port_wait_many_leaves_everything_on_a_bad_buffer", "port_queue_posts_user_packets_in_order", "port_queue_checks_handles_and_rights", "port_queue_is_charged_to_the_ports_job", "a_port_reports_the_oldest_ready_first", "a_writable_channel_takes_a_maximum_message", "port_wait_levels_timeouts_and_fairness", "port_wait_blocks_until_an_object_is_ready", "port_wait_sees_socket_data_and_object_wait_works_on_a_port", "kill_a_child_blocked_in_port_wait", "socket_memory_is_bounded", "kill_needs_the_kill_right_and_nothing_else", "fetch_the_hello_image", "fetch_the_conformance_image", "abi_conformance_passes", "programs_are_refused_unless_their_abi_fits", "runtime_startup_heap_and_stdio", "a_programs_heap_grows_to_its_jobs_limit", "runtime_refuses_a_bad_startup_message", "runtime_without_a_startup_message", "runtime_io_fails_instead_of_spinning_without_wait", "launcher_spawns_a_program_from_the_boot_image", "the_process_handle_the_launcher_returns_cannot_manage", "the_launcher_refuses_bad_images_and_requests_without_leaks", "many_launcher_spawns_do_not_leak", "the_launcher_refuses_a_program_built_for_another_abi", "memfsd_serves_the_boot_image", "memfsd_tmp_is_the_only_writable_place", "memfsd_rename", "memfsd_paths_cannot_escape_a_directory_handle", "memfsd_rights_only_shrink", "memfsd_protocol_violations", "request_ids_memfsd", "request_ids_registry", "request_ids_launcher", "request_ids_devmgr", "request_ids_fsd", "request_ids_consoled", "request_ids_are_charged_to_the_account", "registry_publish_open_unavailable_and_views", "memfsd_accounts_confine_a_client", "launcher_gives_each_program_its_own_account_on_memfsd", "launcher_program_accounts_nest_under_the_account_they_were_made_from", "memfsd_quotas_and_connection_limit", "memfsd_refuses_endpoints_it_cannot_serve_and_orphans", "memfsd_refuses_both_ends_of_one_channel", "memfsd_survives_memory_pressure_from_quota_legal_clients", "memfsd_rights_are_checked_op_by_op", "memfsd_unlinked_open_files_live_until_closed", "memfsd_hands_out_programs_the_launcher_can_run", "memfsd_listing_pages_and_a_slow_client_stalls_only_itself", "memfsd_exits_when_every_client_is_gone", "a_server_is_left_running_by_a_test", "the_server_the_last_test_left_is_gone", "servers_a_test_leaves_do_not_use_up_the_cells", "syscalls_stay_fast_with_many_live_processes", "the_object_cap_is_reached_without_a_kernel_panic", "mappings_per_process_are_bounded", "queued_handles_are_charged_to_the_budget", "dead_port_bindings_vanish_at_once", "replacing_a_handle_ends_a_siblings_wait", "a_thread_killed_before_it_ran_runs_no_user_code", "kill_a_child_whose_threads_never_ran", "kill_a_child_with_blocked_and_spinning_threads", "closing_handles_early_and_kill_on_close", "kill_on_close_holds_after_the_child_took_a_self_handle", "a_thread_made_by_the_parent_faults_or_exits", "job_syscalls_check_handles_rights_and_arguments", "object_get_info_topics", "a_runaway_rt_thread_does_not_hang_the_system", "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not", "job_limits_stop_a_process_bomb_and_usage_comes_back", "job_limits_stop_a_thread_bomb", "job_memory_limits_stop_a_hog_and_are_credited_back", "a_two_gib_vmo_committed_whole_stays_within_the_latency_bound", "the_heap_gives_memory_back_when_it_is_freed", "runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back", "a_decommit_under_way_refuses_the_calls_that_would_race_it", "a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing", "a_touch_of_an_uncommitted_reserve_page_ends_the_toucher", "the_main_stack_grows_to_8_mib", "stack_growth_past_the_quota_ends_the_process", "a_program_with_a_64_mib_data_segment_runs", "prot_none_is_a_guard_page", "map_fixed_replace_is_atomic", "partial_munmap_gives_the_pages_back", "a_split_thread_stack_is_freed", "open_posix_fork_cases_match_the_host", "fork_children_see_a_snapshot_and_write_privately", "a_shared_anonymous_mapping_is_shared_after_fork", "fork_shares_file_offsets", "a_launcher_started_program_may_fork_and_its_children_end_with_it", "a_program_lowered_to_one_process_gets_eagain_from_fork", "a_fork_bomb_stops_at_the_allowance", "a_launched_program_inherits_its_parents_limits", "a_launched_programs_job_may_not_make_a_job", "a_c_programs_mmap_is_enomem_at_its_jobs_limit", "a_c_programs_mmap_rounds_leak_no_objects", "killing_a_fork_child_leaks_nothing", "fork_in_a_threaded_process_is_refused", "a_c_program_waits_for_200_children_by_events", "a_c_program_passes_linux_sized_arguments", "a_strings_vmo_is_legal_tender_whatever_backs_it", "a_stalled_strings_pager_ends_with_its_client", "a_cancelled_request_thread_is_gone_and_its_memory_returned", "a_c_program_polls_1000_pipes_at_a_constant_cost", "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing", "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault", "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails", "pressure_rises_and_falls_with_the_commit", "pressure_needs_the_resource", "a_nonpaged_job_needs_the_swap_resource", "committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot", "swap_attach_and_done_check_their_arguments", "thirty_two_swap_areas_attach", "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back", "a_close_that_frees_a_chain_takes_interrupts_between_its_slices", "vmo_decommit_takes_windows_in_slices", "process_map_takes_windows_in_slices", "process_map_replace_takes_windows_in_slices", "process_protect_takes_windows_in_slices", "process_unmap_takes_windows_in_slices", "vmo_create_takes_windows_in_slices", "channel_write_takes_windows_in_slices", "channel_read_takes_windows_in_slices", "handle_close_takes_windows_in_slices", "process_kill_takes_windows_in_slices", "process_clone_handles_takes_windows_in_slices", "process_resume_takes_windows_in_slices", "job_kill_takes_windows_in_slices", "job_set_sched_takes_windows_in_slices", "job_set_sched_caps_the_subtree_and_no_other_thread", "vmo_decommit_and_resize_from_user_mode", "copy_on_write_children_from_user_mode", "thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written", "a_stopped_thread_can_be_sent_to_a_handler_and_back", "a_thread_started_suspended_runs_only_after_resume_with_registers_written_first", "a_thread_started_suspended_and_resumed_at_once_runs", "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked", "suspend_and_state_calls_check_their_arguments_and_rights", "a_handler_thread_can_make_a_faulting_store_succeed_and_retry", "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction", "a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit", "next_reaches_the_job_channel_and_closing_the_handle_is_next", "a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped", "a_job_channel_outlives_the_job_handles", "closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end", "a_pager_serves_a_vmo_to_a_reader_in_another_process", "killing_a_reader_waiting_for_a_pager_leaks_nothing", "a_pager_that_dies_fails_the_reader_with_a_pager_fault", "a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it", "a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry", "pager_calls_check_their_arguments", "pager_request_once_per_page_on_four_harts", "pager_death_runs_off_the_call_tail", "fp_and_vector_state_round_trip_through_thread_state", "process_protect_and_range_unmap_from_user_mode", "a_write_to_a_protected_page_ends_the_process", "touching_past_a_shrunk_vmo_ends_the_process_cleanly", "a_confined_program_cannot_hold_much_uncharged_kernel_memory", "vmo_commit_charges_up_front_and_foreign_maps_need_it", "cloned_handles_keep_their_values", "a_fork_with_100000_handles_works", "a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values", "a_private_writable_child_of_a_read_only_stranger_vmo", "a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling", "job_kill_ends_every_process_below_and_forbids_more", "jobs_do_not_leak", "the_machine_topic_reads_ram_and_the_commit", "a_job_without_a_page_limit_reads_the_machines_commit", "dma_runs_are_allocated_and_freed_repeatedly", "a_refused_process_start_changes_nothing_and_can_be_retried", "thread_interrupt_argument_errors", "thread_interrupt_ends_an_object_wait", "thread_interrupt_ends_a_port_wait", "thread_interrupt_ends_a_futex_wait", "thread_interrupt_ends_a_channel_call", "thread_interrupt_before_the_wait_is_not_lost", "thread_interrupt_is_not_taken_by_a_poll", "thread_interrupt_waits_for_a_wait_that_would_block", "thread_interrupt_polls_leave_the_flag_on_every_wait", "thread_interrupt_is_taken_once", "a_pending_register_write_slows_only_its_own_thread", "an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart", "a_suspended_waiter_takes_no_global_lock", "thread_priority_is_bounded_by_the_job", "page_tables_are_charged_to_the_job", "thread_stacks_are_charged_to_the_job_and_credited_back", "thousands_of_threads_come_and_go", "kernel_stack_slots_are_trimmed_when_idle", "stream_buffers_are_charged_to_the_client", "a_client_at_quota_stalls_only_itself", "one_socket_two_one_shot_bindings", "stream_pipe_numbers", "bystander_cost_of_sleeping_bindings", "a_dead_client_frees_everything", "a_bad_stream_handle_is_refused", "stream_budgets_with_256_objects_and_192_kib", "random_service_gives_seeded_distinct_bytes", "rng_seeds_through_the_iommu", "c_sockets_over_the_stack", "net_epoll_is_the_hosts_in_a_c_program", "net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_streams_over_loopback", "net_stream_quotas_and_bad_handles", "net_stream_buffers_grow_and_come_back", "net_tcp_echo_for_the_host", "net_tcp_to_the_host_server", "net_tcp_churn", "net_streams_survive_a_stack_restart", "net_ping_round_trip_is_measured", "net_faults_are_survived", "net_clients_are_confined", "net_children_restart", "net_device_cannot_write_the_transmit_pool", "net_dhcp_configures_the_interface", "net_udp_echo_through_hostfwd", "net_request_ids", "net_stream_cookies", "net_listener_is_told_when_room_returns", "net_queued_notices_never_crowd_out_an_answer", "net_static_config_and_ping_the_gateway", "net_driver_attaches_and_exchanges_a_frame", "a_process_ending_with_spawned_threads_leaks_nothing", "thread_spawn_starts_with_the_documented_state", "thread_spawn_into_another_process_provisions_the_stack_there", "the_stack_arena_is_the_kernels", "thread_spawn_error_cases", "thread_spawn_gives_every_stack_back", "thread_spawn_stacks_are_bounded_by_the_commit_and_reused", "thread_spawn_takes_a_128_mib_stack", "a_stack_longer_than_a_slice_is_built_and_freed_in_slices", "thread_spawn_takes_windows_in_slices", "two_thousand_threads_live", "threads_until_the_commit_runs_out_get_no_memory", "user_memory_is_refused_before_the_kernel_runs_dry", "ten_thousand_threads_leak_nothing", "a_job_limits_how_many_jobs_may_exist_below_it", "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back", "job_create_sees_the_credit_of_a_job_closed_just_before", "threads_left_behind_when_init_exits", "no_kernel_thread_survives_init", "no_process_or_vmo_survives_init",
+    "vmo_basics", "process_map_argument_checks", "process_start_argument_checks", "fetch_the_program_image", "child_exit_code_and_terminated_signal", "programs_are_placed_at_random", "the_system_library_is_in_every_process", "the_library_clock_makes_no_kernel_entry", "child_faults_are_contained", "parent_and_child_talk", "kill_a_spinning_child", "a_decommit_under_a_dying_mapper_keeps_the_books", "a_sole_holders_cow_write_costs_one_shootdown", "kill_a_blocked_child", "closing_the_last_process_handle_kills_the_child", "a_process_that_never_started_can_be_killed", "processes_that_never_started_end_without_a_sweep_each", "process_self_and_mapping_into_ourselves", "many_children_do_not_leak", "killing_a_job_of_200_processes_tears_them_all_down", "vmo_closed_while_mapped_keeps_its_pages", "caller_stack_argument_checks", "threads_share_memory_and_report_exit_codes", "a_user_signal_wakes_a_blocked_thread", "thread_limit_and_slots_are_reused", "second_thread_outlives_the_first", "a_thread_can_end_the_whole_process", "a_fault_in_any_thread_ends_the_process", "the_last_thread_sets_the_exit_code", "many_threaded_children_do_not_leak", "threads_created_but_not_run_when_the_process_ends", "kill_a_process_that_is_creating_threads", "a_thread_handle_closed_early_is_harmless", "a_thread_hog_cannot_exhaust_the_kernel", "wake_baseline_bystanders_and_counters", "sending_a_waited_handle_ends_a_siblings_wait", "port_waiters_are_not_woken_by_unrelated_syscalls", "futex_sleepers_are_not_woken_by_unrelated_syscalls", "fp_state_is_private_to_each_thread_and_process", "vector_state_is_private_to_each_thread_and_process", "socket_syscalls", "socket_end_of_stream", "socket_half_close", "no_dma_device_outside_the_iommu", "device_caps_need_the_resource", "port_oneshot_rearm_and_many_bindings", "benchmarks_run_and_report", "blk_round_trip", "blk_driver_restart", "blk_reports_read_only_io_errors_and_timeouts", "c_transcript_matches_the_host", "lua_script_matches_the_host_build", "lua_upstream_calls", "lua_upstream_closure", "lua_upstream_constructs", "lua_upstream_events", "lua_upstream_goto", "lua_upstream_literals", "lua_upstream_locals", "lua_upstream_math", "lua_upstream_nextvar", "lua_upstream_pm", "lua_upstream_sort", "lua_upstream_strings", "lua_upstream_utf8", "lua_upstream_vararg", "lua_upstream_bitwise", "lua_upstream_tpack", "lua_upstream_coroutine", "lua_upstream_errors", "lua_upstream_db", "lua_upstream_gc", "lua_upstream_gengc", "lua_upstream_cstack", "lua_upstream_attrib", "lua_upstream_files", "futex_argument_errors", "several_waiters_on_one_port_are_woken_in_turn", "a_binding_ends_with_the_handle_it_was_made_through", "a_call_lends_its_priority_to_the_server", "a_net_request_lends_its_priority_to_the_stack", "pi_futex_bounds_inversion", "pi_futex_owner_death_poisons", "pi_futex_deadlock_is_refused", "pi_futex_argument_errors", "futex_times_out_not_early", "futex_wake_counts_and_fifo", "kill_a_futex_waiter", "mutex_excludes_across_harts", "condvar_producer_consumer", "once_and_semaphore", "backstops_follow_the_ram_of_the_machine", "reserved_abi_space_is_refused", "basic_golden_corpus_on_the_target", "devmgr_starts_blkd_for_the_disk", "fsd_keeps_files_across_a_restart", "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "launcher_gives_each_program_its_own_account_on_fsd", "clock_service_reports_the_rtc", "volmgr_serves_volumes_by_the_table", "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes", "devd_serves_null_and_zero", "symlinks_are_followed_by_the_client_not_the_server", "a_child_has_no_device_authority", "interrupt_object_fires_and_masks", "device_interrupts_arrive_where_asked", "interrupt_identities_above_63_work", "interrupt_moves_do_not_lose_or_leak", "iommu_is_on_and_denies_by_default", "iommu_denies_messages_by_default", "iodomain_maps_exactly_what_was_granted", "iodomain_map_takes_windows_in_slices", "iodomain_unmap_stops_the_device", "iodomain_faults_reach_the_supervisor", "iodomain_outlives_its_makers", "iodomain_calls_check_handles_rights_and_arguments", "msi_granted_vector_is_delivered", "iodomain_grants_vectors_to_2047", "iodomain_destroy_takes_windows_in_slices", "iodomain_window_is_a_tebibyte_and_its_chunks_follow_use", "interrupt_path_takes_no_global_lock", "device_calls_take_no_global_lock", "iommu_unit_lock_per_submission", "vector_placement_retries", "msi_ungranted_vector_faults", "msi_forgery_faults", "msi_revoke_stops_the_vector", "msi_destroy_revokes_every_vector", "vector_calls_check_handles_rights_and_arguments", "hostile_dma_at_a_kernel_address", "hostile_dma_at_another_process_frame", "hostile_dma_at_another_device_buffer", "hostile_dma_at_another_device_bar", "hostile_dma_at_an_interrupt_file", "hostile_dma_one_page_past_its_buffer", "hostile_dma_through_a_read_only_mapping", "hostile_dma_after_its_own_unmap", "hostile_dma_after_the_domain_is_destroyed", "hostile_dma_after_its_supervisor_died", "hostile_msi_at_another_device_vector", "hostile_msi_at_the_inter_hart_identity", "hostile_msi_at_the_iommu_identity", "hostile_msi_on_an_ungranted_vector", "hostile_msi_with_a_wrong_data_word", "hostile_msi_after_the_vector_is_revoked", "hostile_cannot_map_without_the_dma_right", "hostile_cannot_map_writable_without_write", "hostile_cannot_destroy_its_domain", "hostile_cannot_grant_itself_a_vector", "hostile_cannot_read_or_wait_for_its_faults", "hostile_learns_no_physical_address", "hostile_maps_until_its_job_refuses", "hostile_child_job_is_held_to_the_parents_limits", "every_driver_job_has_finite_io_limits", "dma_survives_a_dead_supervisor", "socket_ends_travel_over_channels", "a_child_reads_a_socket_to_the_end", "a_blocked_reader_wakes_when_data_arrives", "a_blocked_writer_wakes_when_space_appears", "port_argument_checks", "port_wait_many_takes_a_batch_in_order", "port_wait_many_leaves_everything_on_a_bad_buffer", "port_queue_posts_user_packets_in_order", "port_queue_checks_handles_and_rights", "port_queue_is_charged_to_the_ports_job", "a_port_reports_the_oldest_ready_first", "a_writable_channel_takes_a_maximum_message", "port_wait_levels_timeouts_and_fairness", "port_wait_blocks_until_an_object_is_ready", "port_wait_sees_socket_data_and_object_wait_works_on_a_port", "kill_a_child_blocked_in_port_wait", "socket_memory_is_bounded", "kill_needs_the_kill_right_and_nothing_else", "fetch_the_hello_image", "fetch_the_conformance_image", "abi_conformance_passes", "programs_are_refused_unless_their_abi_fits", "runtime_startup_heap_and_stdio", "a_programs_heap_grows_to_its_jobs_limit", "runtime_refuses_a_bad_startup_message", "runtime_without_a_startup_message", "runtime_io_fails_instead_of_spinning_without_wait", "launcher_spawns_a_program_from_the_boot_image", "the_process_handle_the_launcher_returns_cannot_manage", "the_launcher_refuses_bad_images_and_requests_without_leaks", "many_launcher_spawns_do_not_leak", "the_launcher_refuses_a_program_built_for_another_abi", "memfsd_serves_the_boot_image", "memfsd_tmp_is_the_only_writable_place", "memfsd_rename", "memfsd_takes_symlinks_up_to_4095_bytes", "memfsd_paths_cannot_escape_a_directory_handle", "memfsd_rights_only_shrink", "memfsd_protocol_violations", "request_ids_memfsd", "request_ids_registry", "request_ids_launcher", "request_ids_devmgr", "request_ids_fsd", "request_ids_consoled", "request_ids_are_charged_to_the_account", "registry_publish_open_unavailable_and_views", "memfsd_accounts_confine_a_client", "launcher_gives_each_program_its_own_account_on_memfsd", "launcher_program_accounts_nest_under_the_account_they_were_made_from", "memfsd_quotas_and_connection_limit", "memfsd_refuses_endpoints_it_cannot_serve_and_orphans", "memfsd_refuses_both_ends_of_one_channel", "memfsd_survives_memory_pressure_from_quota_legal_clients", "memfsd_rights_are_checked_op_by_op", "memfsd_unlinked_open_files_live_until_closed", "memfsd_hands_out_programs_the_launcher_can_run", "memfsd_listing_pages_and_a_slow_client_stalls_only_itself", "memfsd_exits_when_every_client_is_gone", "a_server_is_left_running_by_a_test", "the_server_the_last_test_left_is_gone", "servers_a_test_leaves_do_not_use_up_the_cells", "syscalls_stay_fast_with_many_live_processes", "the_object_cap_is_reached_without_a_kernel_panic", "mappings_per_process_are_bounded", "queued_handles_are_charged_to_the_budget", "dead_port_bindings_vanish_at_once", "replacing_a_handle_ends_a_siblings_wait", "a_thread_killed_before_it_ran_runs_no_user_code", "kill_a_child_whose_threads_never_ran", "kill_a_child_with_blocked_and_spinning_threads", "closing_handles_early_and_kill_on_close", "kill_on_close_holds_after_the_child_took_a_self_handle", "a_thread_made_by_the_parent_faults_or_exits", "job_syscalls_check_handles_rights_and_arguments", "object_get_info_topics", "a_runaway_rt_thread_does_not_hang_the_system", "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not", "job_limits_stop_a_process_bomb_and_usage_comes_back", "job_limits_stop_a_thread_bomb", "job_memory_limits_stop_a_hog_and_are_credited_back", "a_two_gib_vmo_committed_whole_stays_within_the_latency_bound", "the_heap_gives_memory_back_when_it_is_freed", "runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back", "a_decommit_under_way_refuses_the_calls_that_would_race_it", "a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing", "a_touch_of_an_uncommitted_reserve_page_ends_the_toucher", "the_main_stack_grows_to_8_mib", "stack_growth_past_the_quota_ends_the_process", "a_program_with_a_64_mib_data_segment_runs", "prot_none_is_a_guard_page", "map_fixed_replace_is_atomic", "partial_munmap_gives_the_pages_back", "a_split_thread_stack_is_freed", "open_posix_fork_cases_match_the_host", "fork_children_see_a_snapshot_and_write_privately", "a_shared_anonymous_mapping_is_shared_after_fork", "fork_shares_file_offsets", "a_launcher_started_program_may_fork_and_its_children_end_with_it", "a_program_lowered_to_one_process_gets_eagain_from_fork", "a_fork_bomb_stops_at_the_allowance", "a_launched_program_inherits_its_parents_limits", "a_launched_programs_job_may_not_make_a_job", "a_c_programs_mmap_is_enomem_at_its_jobs_limit", "a_c_programs_mmap_rounds_leak_no_objects", "killing_a_fork_child_leaks_nothing", "fork_in_a_threaded_process_is_refused", "a_c_program_waits_for_200_children_by_events", "a_c_program_passes_linux_sized_arguments", "a_strings_vmo_is_legal_tender_whatever_backs_it", "a_stalled_strings_pager_ends_with_its_client", "a_cancelled_read_request_returns_its_memory", "a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length", "the_shell_charges_the_program_that_asked", "a_c_program_polls_1000_pipes_at_a_constant_cost", "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing", "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault", "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails", "pressure_rises_and_falls_with_the_commit", "pressure_needs_the_resource", "a_nonpaged_job_needs_the_swap_resource", "committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot", "swap_attach_and_done_check_their_arguments", "thirty_two_swap_areas_attach", "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back", "a_close_that_frees_a_chain_takes_interrupts_between_its_slices", "vmo_decommit_takes_windows_in_slices", "process_map_takes_windows_in_slices", "process_map_replace_takes_windows_in_slices", "process_protect_takes_windows_in_slices", "process_unmap_takes_windows_in_slices", "vmo_create_takes_windows_in_slices", "channel_write_takes_windows_in_slices", "channel_read_takes_windows_in_slices", "handle_close_takes_windows_in_slices", "process_kill_takes_windows_in_slices", "process_clone_handles_takes_windows_in_slices", "process_resume_takes_windows_in_slices", "job_kill_takes_windows_in_slices", "job_set_sched_takes_windows_in_slices", "job_set_sched_caps_the_subtree_and_no_other_thread", "vmo_decommit_and_resize_from_user_mode", "copy_on_write_children_from_user_mode", "thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written", "a_stopped_thread_can_be_sent_to_a_handler_and_back", "a_thread_started_suspended_runs_only_after_resume_with_registers_written_first", "a_thread_started_suspended_and_resumed_at_once_runs", "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked", "suspend_and_state_calls_check_their_arguments_and_rights", "a_handler_thread_can_make_a_faulting_store_succeed_and_retry", "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction", "a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit", "next_reaches_the_job_channel_and_closing_the_handle_is_next", "a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped", "a_job_channel_outlives_the_job_handles", "closing_the_channel_of_the_last_of_many_jobs_reaps_that_jobs_end", "a_pager_serves_a_vmo_to_a_reader_in_another_process", "killing_a_reader_waiting_for_a_pager_leaks_nothing", "a_pager_that_dies_fails_the_reader_with_a_pager_fault", "a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it", "a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry", "pager_calls_check_their_arguments", "pager_request_once_per_page_on_four_harts", "a_dead_pagers_waiters_are_answered_at_its_close", "a_full_pager_channel_is_written_when_the_pager_reads", "a_destroyed_pagers_waiters_leave", "fp_and_vector_state_round_trip_through_thread_state", "process_protect_and_range_unmap_from_user_mode", "a_write_to_a_protected_page_ends_the_process", "touching_past_a_shrunk_vmo_ends_the_process_cleanly", "a_confined_program_cannot_hold_much_uncharged_kernel_memory", "vmo_commit_charges_up_front_and_foreign_maps_need_it", "cloned_handles_keep_their_values", "a_fork_with_100000_handles_works", "a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values", "a_private_writable_child_of_a_read_only_stranger_vmo", "a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling", "job_kill_ends_every_process_below_and_forbids_more", "jobs_do_not_leak", "the_machine_topic_reads_ram_and_the_commit", "a_job_without_a_page_limit_reads_the_machines_commit", "dma_runs_are_allocated_and_freed_repeatedly", "a_refused_process_start_changes_nothing_and_can_be_retried", "thread_interrupt_argument_errors", "thread_interrupt_ends_an_object_wait", "thread_interrupt_ends_a_port_wait", "thread_interrupt_ends_a_futex_wait", "thread_interrupt_ends_a_channel_call", "thread_interrupt_before_the_wait_is_not_lost", "thread_interrupt_is_not_taken_by_a_poll", "thread_interrupt_waits_for_a_wait_that_would_block", "thread_interrupt_polls_leave_the_flag_on_every_wait", "thread_interrupt_is_taken_once", "a_pending_register_write_slows_only_its_own_thread", "an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart", "a_suspended_waiter_takes_no_global_lock", "thread_priority_is_bounded_by_the_job", "page_tables_are_charged_to_the_job", "thread_stacks_are_charged_to_the_job_and_credited_back", "thousands_of_threads_come_and_go", "kernel_stack_slots_are_trimmed_when_idle", "stream_buffers_are_charged_to_the_client", "a_client_at_quota_stalls_only_itself", "one_socket_two_one_shot_bindings", "stream_pipe_numbers", "bystander_cost_of_sleeping_bindings", "a_dead_client_frees_everything", "a_bad_stream_handle_is_refused", "stream_budgets_with_256_objects_and_192_kib", "random_service_gives_seeded_distinct_bytes", "rng_seeds_through_the_iommu", "c_sockets_over_the_stack", "net_epoll_is_the_hosts_in_a_c_program", "net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_streams_over_loopback", "net_stream_quotas_and_bad_handles", "net_stream_buffers_grow_and_come_back", "net_tcp_echo_for_the_host", "net_tcp_to_the_host_server", "net_tcp_churn", "net_streams_survive_a_stack_restart", "net_ping_round_trip_is_measured", "net_faults_are_survived", "net_clients_are_confined", "net_children_restart", "net_device_cannot_write_the_transmit_pool", "net_dhcp_configures_the_interface", "net_udp_echo_through_hostfwd", "net_request_ids", "net_stream_cookies", "net_listener_is_told_when_room_returns", "net_queued_notices_never_crowd_out_an_answer", "net_static_config_and_ping_the_gateway", "net_driver_attaches_and_exchanges_a_frame", "a_process_ending_with_spawned_threads_leaks_nothing", "thread_spawn_starts_with_the_documented_state", "thread_spawn_into_another_process_provisions_the_stack_there", "the_stack_arena_is_the_kernels", "thread_spawn_error_cases", "thread_spawn_gives_every_stack_back", "thread_spawn_stacks_are_bounded_by_the_commit_and_reused", "thread_spawn_takes_a_128_mib_stack", "a_stack_longer_than_a_slice_is_built_and_freed_in_slices", "thread_spawn_takes_windows_in_slices", "two_thousand_threads_live", "threads_until_the_commit_runs_out_get_no_memory", "user_memory_is_refused_before_the_kernel_runs_dry", "ten_thousand_threads_leak_nothing", "a_job_limits_how_many_jobs_may_exist_below_it", "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back", "job_create_sees_the_credit_of_a_job_closed_just_before", "threads_left_behind_when_init_exits", "no_kernel_thread_survives_init", "no_process_or_vmo_survives_init",
 ]
 
 # Tests that only make sense for the fixed-priority class: a kernel booted with the
@@ -156,11 +156,14 @@ IOMMU_TEST_DEV = "00:04.0"
 # test machine (IOMMU-SPEC amendment 2026-11-27 part 2, L7; OD175): `refused_devices.refuse` turns away a command line that names one. The
 # network function is `netdrv`'s (IOMMU11); it is on QEMU's user network when the boot has the network (`pci_devices`), else it has no
 # backend (the suite's PCI tests still list and claim it). The disks (IOMMU10) are the scratch disk and the
-# second disk, writable, which `blkd` drives through `devmgr`'s claim; OS_DISK=0 leaves both off (`pci_devices`).
+# second disk, writable, which `blkd` drives through `devmgr`'s claim; OS_DISK=0 leaves both off (`pci_devices`). The second disk has a
+# queue of 4 entries (`queue-size=4`; QEMU takes a power of two, and `blkd` asks for 8): IOL4, a driver takes the device's size when it is
+# smaller than its own, so every suite test on that disk (`DiskRig`, which opens device 1) runs `blkd` on the smallest queue one request
+# (three descriptors) fits.
 PCI_DEVICES = [
     (4, "virtio-rng-pci", "1af4:1044", "", True),
     (5, "virtio-blk-pci", "1af4:1042", ",drive=pd0,num-queues=1", True),
-    (6, "virtio-blk-pci", "1af4:1042", ",drive=pd1,num-queues=1", True),
+    (6, "virtio-blk-pci", "1af4:1042", ",drive=pd1,num-queues=1,queue-size=4", True),
     (7, "virtio-net-pci", "1af4:1041", ",mac=52:54:00:12:34:57,romfile=", True),
 ]
 PCI_DISK_SLOTS = (5, 6)
@@ -185,7 +188,7 @@ PCI_NET_EXTRA = ",netdev=n0,mac=52:54:00:12:34:56,romfile="
 
 def net_on():
     """Whether this boot has the network (S8): not with OS_NET=0, and not in the shards without network tests (`a`, `c`, `k`)."""
-    return os.environ.get("OS_NET") != "0" and SHARD not in ("a", "c", "k", "x")
+    return os.environ.get("OS_NET") != "0" and SHARD not in ("a", "c", "d", "k", "x")
 
 
 def pci_devices():
@@ -376,6 +379,21 @@ LAST_DISK = [None]
 LAST_DISK2 = [None]
 
 
+# Which test of the suite writes which sectors of the scratch disk: a boot that runs only a slice of the Kernel tests (OS_KSLICE) leaves the sectors of a test it
+# does not run at zero, so `check_disk` expects zeros there (the red gate 50457297198: the part-2 jobs found zeros at 9000, the pattern the kill-mid-write test writes).
+DISK_OWNERS = [
+    (lambda s, last: 100 <= s < 228 or s == last or 8024 <= s < 8040, "blk_round_trip"),
+    (lambda s, last: 4000 <= s < 4064 or 5000 <= s < 5016, "blk_driver_restart"),
+    (lambda s, last: 9000 <= s < 9016 or 9100 <= s < 9116 or s == 9200, "blk_driver_killed_mid_write"),
+    (lambda s, last: s == 9300, "blk_driver_cannot_reach_outside"),
+]
+
+
+def disk_owner(s, last):
+    """The test that writes sector `s` of the scratch disk (None: none does)."""
+    return next((t for f, t in DISK_OWNERS if f(s, last)), None)
+
+
 def check_disk(path):
     """The independent oracle for the block-driver tests (T44): after QEMU exits, look at the image
     itself. Expected (see `blk_round_trip`, `blk_driver_restart`, `blk_driver_killed_mid_write` and
@@ -400,7 +418,10 @@ def check_disk(path):
     zero = bytes(512)
     for s in range(SECTORS):
         got = data[s * 512:(s + 1) * 512]
-        if s == 0:
+        owner = disk_owner(s, SECTORS - 1)
+        if owner is not None and not in_slice(owner):
+            want = [zero]  # (its test is in another slice of this run: nothing wrote here)
+        elif s == 0:
             want = [bytes((i * 7 + 3) & 0xFF for i in range(512))]
         elif 7000 <= s < 7032 and SHARD == "k":
             want = [pat(s), zero]
@@ -524,12 +545,12 @@ def scratch_disk():
 
 
 def second_disk():
-    """A 1 MiB raw image with its own sector-0 pattern (byte i = (i * 11 + 5) mod 256): the device manager
+    """A 6 MiB raw image with its own sector-0 pattern (byte i = (i * 11 + 5) mod 256): the device manager
     must tell it apart from the first disk (slice DM). A fresh copy per boot."""
     import atexit, tempfile
     f = tempfile.NamedTemporaryFile(prefix="os-disk2-", suffix=".img", delete=False)
     f.write(bytes((i * 11 + 5) & 0xFF for i in range(512)))
-    f.truncate(1024 * 1024)
+    f.truncate(6 * 1024 * 1024)
     f.close()
     atexit.register(lambda: os.path.exists(f.name) and os.unlink(f.name))
     LAST_DISK2[0] = f.name
@@ -997,8 +1018,8 @@ def wait_streaming(proc, started, last_out, chunks):
 # runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test), the three heaviest stress tests, the two swap tests and `LIFECYCLE_HEAVY`
 # (the same rule is in init/src/bin/suite.rs). Without OS_SHARD the whole suite runs, as the soak tier does.
 SHARD = os.environ.get("OS_SHARD", "")
-if SHARD not in ("", "a", "b", "c", "e", "k", "x"):
-    sys.exit(f"OS_SHARD must be a, b, c, e, k or x, not {SHARD!r}")
+if SHARD not in ("", "a", "b", "c", "d", "e", "k", "x"):
+    sys.exit(f"OS_SHARD must be a, b, c, d, e, k or x, not {SHARD!r}")
 # The exhaustion boot (T255, `make os-ktest-exhaust`; not in smoke or soak: the owner decides where it runs): the kernel's own tests and one test of
 # the suite, `EXHAUST_TEST`, which fills the machine's commit, on a small machine, with no network and no disks (it needs neither, and the checks of
 # the System tests that use them do not apply).
@@ -1016,17 +1037,61 @@ BIG_SECOND_HALF = [
 # swap tests, 134 s of guest time, and OMM4's `passes_take_no_global_lock`, which attaches a swap area too), `OS_KPART=swap` runs those (and `LIFECYCLE_HEAVY`) alone after the kernel's own.
 SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests, and some of `BIG_SECOND_HALF`, launch children from the image it fetches)
 SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot",
-              "passes_take_no_global_lock", "a_swapped_out_strings_vmo_is_taken"]
+              "passes_take_no_global_lock", "a_swapped_out_strings_vmo_is_taken",
+              # (AVR6: the swap reads' waits, each with swap areas of its own)
+              "a_swap_read_waits_for_its_window_page", "a_swap_read_waits_for_a_frame_a_write_frees", "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory", "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory", "a_starved_entry_marks_before_it_counts", "a_room_wait_ends_by_a_write_answer_or_no_memory", "a_decommit_ends_the_wait_for_a_swapped_page",
+              # (AVR2: the read requests' two swap tests)
+              "a_read_request_reads_swapped_pages_with_no_thread_waiting", "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
 # The five heavy lifecycle tests (80 to 95 s of guest time on a slow runner; TESTING.md, Budgets): they run in the swap half of the four-hart boot, not the noswap half,
 # and in smoke shard `b`, not `a`, so that neither of the jobs that ran them meets its 10 minutes. The same list is in `init/src/bin/suite.rs`.
 LIFECYCLE_HEAVY = [
     "lifecycle_calls_take_no_global_lock", "a_thread_runs_only_after_its_record_is_complete",
     "process_calls_take_no_global_lock", "a_spawn_racing_the_last_thread_exit_is_refused_or_counted",
     "a_thread_made_suspended_and_resumed_at_once_is_never_left_parked"]
+# Tests that run in the swap half of the four-hart boot and in no other boot: the IOL3 test that makes 1030 files (90 to 115 s of guest time on the CI runner: every job that ran
+# it with the rest went over its 10 minutes), and the seven AVR6 swap tests whose rig needs a machine as a boot with nothing before it leaves it (T382: in a full boot the fill swaps
+# out 750 to 4,250 pages fewer than the slots, however often the rig is rebuilt; the cascade of failing tests ran four jobs out of their 10 minutes). The same list is in `init/src/bin/suite.rs`.
+SWAP_HALF_ONLY = [
+    "fsd_maps_more_than_1024_files",
+    "a_swap_read_waits_for_a_frame_a_write_frees",
+    "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
+    "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory",
+    "a_starved_entry_marks_before_it_counts",
+    "a_room_wait_ends_by_a_write_answer_or_no_memory",
+    "a_decommit_ends_the_wait_for_a_swapped_page",
+    "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
 if KPART not in ("", "rest", "threads", "noswap", "swap"):
     sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":
     sys.exit("OS_KPART needs OS_SHARD=k")
+
+# A slice of a kernel-only boot (`OS_KSLICE=<i>/<n>`, with OS_SHARD=k): the Kernel tests whose name hashes (32-bit FNV-1a, the suite's `slice_hash`) to `i` of `n`, and the
+# tests that fetch images the others use (`fetch_...`). The slices of one boot together are the boot (TESTING.md, Budgets: the jobs of the optimised and the shuffled kernel, the one-hart
+# boot and the four-hart debug boot were split this way). Tests are told apart by name only, so a test added later lands in one slice and the slices stay about as long as each other.
+SLICE = None
+if os.environ.get("OS_KSLICE"):
+    try:
+        _i, _n = (int(x) for x in os.environ["OS_KSLICE"].split("/"))
+    except ValueError:
+        sys.exit(f"OS_KSLICE must be <i>/<n>, not {os.environ['OS_KSLICE']!r}")
+    if not (2 <= _n <= 255 and 0 <= _i < _n):
+        sys.exit(f"OS_KSLICE needs 2 <= n <= 255 and 0 <= i < n: {os.environ['OS_KSLICE']!r}")
+    if os.environ.get("OS_SHARD") != "k":
+        sys.exit("OS_KSLICE needs OS_SHARD=k")
+    SLICE = (_i, _n)
+
+
+def slice_hash(name):
+    """The suite's `slice_hash`: 32-bit FNV-1a of the name."""
+    h = 2166136261
+    for b in name.encode():
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def in_slice(name):
+    """Whether this boot's slice runs the test (every test, with no slice)."""
+    return SLICE is None or name.startswith("fetch_") or slice_hash(name) % SLICE[1] == SLICE[0]
 if SHARD == "x":
     os.environ["OS_NET"] = "0"
     os.environ["OS_DISK"] = "0"
@@ -1103,7 +1168,7 @@ def is_system_test(name):
 
 
 SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exhaust_the_kernel", "cycles_do_not_grow_memory",
-                  "committed_memory_beyond_ram_survives_on_swap", "a_fork_child_on_swap_sees_its_snapshot"]
+                  "committed_memory_beyond_ram_survives_on_swap"]
 
 
 def is_shard_b_test(name):
@@ -1122,6 +1187,24 @@ SHARD_C_TESTS = [
     "a_c_program_uses_eventfd_timerfd_and_signalfd", "mappings_per_process_are_bounded", "a_c_program_waits_for_200_children_by_events",
     "process_clone_handles_takes_windows_in_slices", "a_fork_with_100000_handles_works"]
 SHARD_C_PREREQ = "fetch_the_program_image"
+# Shard d (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot): the next slowest tests of what was left of shard a, 135 of its 294 s of guest time
+# (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts), so the shard's checks are
+# the plain ones, as shard c's. The tests carry `fetch_the_program_image` with them like shard c does.
+SHARD_D_TESTS = [
+    "memfsd_tmp_is_sized_from_the_ram_of_the_machine", "a_c_program_passes_linux_sized_arguments", "a_server_out_of_memory_refuses_and_lives",
+    "a_c_programs_mmap_rounds_leak_no_objects", "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+    "fenced_writers_wake_at_the_walks_end_on_four_harts", "channel_call_takes_two_sections", "diagnostics_take_no_global_lock",
+    "a_c_program_polls_1000_pipes_at_a_constant_cost", "memory_calls_take_no_global_lock", "a_fork_bomb_stops_at_the_allowance",
+    "a_swap_read_waits_for_its_window_page", "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails", "jobs_do_not_leak",
+    "a_call_lends_its_priority_to_the_server", "a_thread_spawned_during_a_process_channel_install_is_covered",
+    "a_read_request_reads_swapped_pages_with_no_thread_waiting", "swapd_death_fails_only_the_pages_on_swap",
+    "killing_a_job_of_200_processes_tears_them_all_down", "the_process_backstop_is_exact_with_stock_on_other_harts",
+    "a_client_at_quota_stalls_only_itself",
+    "a_fork_child_on_swap_sees_its_snapshot"]  # (this one from shard b: 52 s of its 273)
+
+
+def is_shard_d_test(name):
+    return name in SHARD_D_TESTS
 
 
 def is_shard_c_test(name):
@@ -1133,8 +1216,14 @@ def is_net_test(name):
 
 
 def shard_required(required):
-    """The required tests of this run: the whole list, or the part the shard runs (the kernel's own tests run in both)."""
+    """The required tests of this run: the whole list, or the part the shard runs (the kernel's own tests run in both); a slice's part of that."""
+    return [n for n in shard_required_of_boot(required) if n not in SUITE_TESTS or in_slice(n)]
+
+
+def shard_required_of_boot(required):
     names = REQUIRED if required is None else required
+    if KPART != "swap":
+        names = [n for n in names if n not in SWAP_HALF_ONLY]
     if RELEASE_SUITE:
         names = [n for n in names if n in RELEASE_SUITE_KEEP or n.startswith("lua_upstream_")]
     if SHARD == "x":
@@ -1143,7 +1232,9 @@ def shard_required(required):
         return list(END_OF_RANGE_REQUIRED)
     names = [n for n in names if n not in (EXHAUST_TEST, "counters_refuse_at_their_end", "counters_stop_at_the_end")]
     if SHARD == "a":
-        return [n for n in names if not is_shard_b_test(n) and not is_shard_c_test(n)]
+        return [n for n in names if not is_shard_b_test(n) and not is_shard_c_test(n) and not is_shard_d_test(n)]
+    if SHARD == "d":
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_d_test(n) or n == SHARD_C_PREREQ]
     if SHARD == "c":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_c_test(n) or n == SHARD_C_PREREQ]
     if SHARD == "b":
@@ -1151,7 +1242,7 @@ def shard_required(required):
     if SHARD == "k" and KPART == "threads":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + BIG_SECOND_HALF
     if SHARD == "k" and KPART == "swap":
-        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY + LIFECYCLE_HEAVY
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY + LIFECYCLE_HEAVY + SWAP_HALF_ONLY
     if SHARD == "k":
         return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n in BIG_SECOND_HALF)
                 and not (KPART == "noswap" and n in SWAP_HEAVY + LIFECYCLE_HEAVY)]
@@ -1161,7 +1252,7 @@ def shard_required(required):
 def net_problems(text):
     """The host's view of the network tests (NET-SPEC Q4, Q5): the echo client's verdict and the capture's checksums."""
     found = []
-    if SHARD in ("a", "c", "e", "k", "x"):
+    if SHARD in ("a", "c", "d", "e", "k", "x"):
         return found  # (no network device, and no network tests: shard b has them)
     lossy = bool(os.environ.get("OS_NET_LOSSY"))
     if os.environ.get("OS_NET") != "0" and not lossy and "s8: udpecho ready" not in text and "net tests skipped" not in text:
@@ -1566,6 +1657,7 @@ def run_with(kernel, extra, fixtures):
                                            f"shard={SHARD}" if SHARD else "",
                                            "kfast" if SHARD == "k" and KFAST else "",
                                            f"kpart={KPART}" if KPART else "",
+                                           f"kslice={SLICE[0]}/{SLICE[1]}" if SLICE else "",
                                            "census=on" if census_on() else "",  # (LA1: every lock take counted by class and path, printed at the end; see `census_on`)
                                            f"ram={os.environ.get('OS_RAM', '256M')}",
                                            f"load={elf_load_address(kernel):#x}",
@@ -1691,8 +1783,12 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append("shard a ran tests that belong to shard b")
     if SHARD == "a" and any(is_shard_c_test(n) for n, _, _ in tests):
         found.append("shard a ran tests that belong to shard c")
+    if SHARD == "a" and any(is_shard_d_test(n) for n, _, _ in tests):
+        found.append("shard a ran tests that belong to shard d")
     if SHARD == "c" and any(n in SUITE_TESTS and not is_shard_c_test(n) and n != SHARD_C_PREREQ for n, _, _ in tests):
         found.append("shard c ran tests of the suite that do not belong to it")
+    if SHARD == "d" and any(n in SUITE_TESTS and not is_shard_d_test(n) and n != SHARD_C_PREREQ for n, _, _ in tests):
+        found.append("shard d ran tests of the suite that do not belong to it")
     if SHARD == "k" and KFAST and any(n in SLOW_TESTS for n, _, _ in tests):
         found.append("a kfast boot ran tests marked slow")
     if SHARD == "x" and any(n in SUITE_TESTS and n != EXHAUST_TEST for n, _, _ in tests):
@@ -1717,8 +1813,12 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append(f"the second half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in BIG_SECOND_HALF and n != SWAP_PREREQ]}")
     if KPART == "noswap" and any(n in SWAP_HEAVY + LIFECYCLE_HEAVY for n, _, _ in tests):
         found.append(f"the first half of the four-hart boot ran a test of the second: {[n for n, _, _ in tests if n in SWAP_HEAVY + LIFECYCLE_HEAVY]}")
-    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY and n != SWAP_PREREQ for n, _, _ in tests):
-        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY and n != SWAP_PREREQ]}")
+    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY + SWAP_HALF_ONLY and n != SWAP_PREREQ for n, _, _ in tests):
+        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY + LIFECYCLE_HEAVY + SWAP_HALF_ONLY and n != SWAP_PREREQ]}")
+    if KPART != "swap" and any(n in SWAP_HALF_ONLY for n, _, _ in tests):
+        found.append(f"a boot other than the swap half of the four-hart boot ran {SWAP_HALF_ONLY}")
+    if SLICE and any(n in SUITE_TESTS and not in_slice(n) for n, _, _ in tests):
+        found.append(f"a slice {SLICE[0]}/{SLICE[1]} boot ran tests of another slice: {[n for n, _, _ in tests if n in SUITE_TESTS and not in_slice(n)]}")
     if SHARD == "k" and any(is_system_test(n) for n, _, _ in tests):
         found.append(f"a kernel-only boot ran System tests: {[n for n, _, _ in tests if is_system_test(n)]}")
     if missing:
@@ -1819,7 +1919,7 @@ def expect_panic(kernel, needle):
 
 def selftest_k() -> int:
     """The harness must fail a kernel-only boot that lacks a Kernel test or ran a System test (KT1 acceptance)."""
-    global SHARD
+    global SHARD, SLICE
     SHARD = "k"
     need = shard_required(None)
     assert need and all(not is_system_test(n) for n in need), "the required list of a k boot holds a System test"
@@ -1834,6 +1934,77 @@ def selftest_k() -> int:
     results = {"a complete boot passes": not any("required" in f or "System" in f for f in ok),
                "a missing Kernel test is reported": any("required tests not reported" in f for f in missing_case),
                "a System test is reported": any("System tests" in f for f in extra_case)}
+    # the slices of a kernel-only boot (`OS_KSLICE`): together they are the boot, and no test but the images' fetches is in two of them
+    global SLICE
+    whole = shard_required(None)
+    for n in (2, 3):
+        seen = {}
+        for i in range(n):
+            SLICE = (i, n)
+            for t in shard_required(None):
+                seen.setdefault(t, []).append(i)
+        SLICE = None
+        results[f"the {n} slices together are the boot"] = set(seen) == set(whole)
+        results[f"in {n} slices a test is in one, but the fetches in all"] = all(
+            len(v) == (n if t.startswith("fetch_") and t in SUITE_TESTS else 1) for t, v in seen.items() if t in SUITE_TESTS)
+    # (the suite's `slice_hash` gives these figures too: the two must agree for a slice to run the tests the harness expects of it)
+    results["the hash is the suite's"] = (slice_hash("fetch_the_program_image"), slice_hash("a_swap_read_waits_for_a_frame_a_write_frees")) == (304218950, 2674045788)
+    SLICE = (0, 2)
+    other = next(t for t in whole if t in SUITE_TESTS and not in_slice(t))
+    own = shard_required(None)
+    slice_ok = problems(lines_for(own), 0, False, False)
+    slice_extra = problems(lines_for(own + [other]), 0, False, False)
+    SLICE = None
+    results["a complete slice passes"] = not any("required" in f or "slice" in f for f in slice_ok)
+    results["a test of another slice is reported"] = any("another slice" in f for f in slice_extra)
+    # (the scratch disk's check follows the slice: a sector a test of another slice writes is zero, and one of this slice's tests is not allowed to leave zeros)
+    last = 16 * 1024 * 2 - 1
+    import tempfile
+    def disk_with(patterned):
+        pat = lambda s: bytes((s * 31 + i * 7 + 5) & 0xFF for i in range(512))
+        img = bytearray(16 * 1024 * 2 * 512)
+        img[0:512] = bytes((i * 7 + 3) & 0xFF for i in range(512))
+        for sec in range(16 * 1024 * 2):
+            o = disk_owner(sec, last)
+            if o in patterned:
+                img[sec * 512:(sec + 1) * 512] = pat(sec)
+        img[5000 * 512:5016 * 512] = bytes(16 * 512)  # (zeros, or the in-flight write's data: either is allowed)
+        # (the sectors no test of this list owns: the zero default or the fixed patterns of the other tests)
+        for sec in range(8024, 8032):
+            if "blk_round_trip" in patterned:
+                img[sec * 512:(sec + 1) * 512] = bytes(((sec - 8024) * 512 + i) % 253 for i in range(512))
+        for sec in range(8032, 8040):
+            if "blk_round_trip" in patterned:
+                img[sec * 512:(sec + 1) * 512] = bytes(((sec - 8032) * 512 + i) % 241 for i in range(512))
+        if "blk_driver_killed_mid_write" in patterned:
+            img[9200 * 512:9201 * 512] = bytes((i * 17 + 9) & 0xFF for i in range(512))
+        f = tempfile.NamedTemporaryFile(delete=False)
+        f.write(img)
+        f.close()
+        return f.name
+    owners = [t for _, t in DISK_OWNERS]
+    saved = SLICE
+    try:
+        SLICE = None
+        every = disk_with(set(owners))
+        results["a whole run's disk holds every test's sectors"] = check_disk(every) == []
+        results["a whole run with a test's sectors zero fails"] = bool(check_disk(disk_with(set(owners) - {"blk_driver_killed_mid_write"})))
+        ok_all = True
+        bad_all = True
+        for n in (2, 3):
+            for i in range(n):
+                SLICE = (i, n)
+                mine = {t for t in owners if in_slice(t)}
+                ok_all &= check_disk(disk_with(mine)) == []
+                if mine != set(owners):
+                    # a slice's disk with a test of another slice's sectors written is wrong: nothing of this run wrote them
+                    bad_all &= bool(check_disk(disk_with(set(owners))))
+                for t in mine - {"blk_driver_cannot_reach_outside"}:  # (its sector may be zero: the IOMMU may have refused the write)
+                    bad_all &= bool(check_disk(disk_with(mine - {t})))
+        results["in every slice the disk holds the sectors of its tests and zeros elsewhere"] = ok_all
+        results["a slice that lacks a test's sectors, or has another's, fails"] = bad_all
+    finally:
+        SLICE = saved
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
@@ -1900,7 +2071,7 @@ def main() -> int:
             found.append(f"the kernel did not report 'harts online: {want_harts}'")
         # (the lossy mode runs only the bulk TCP tests, and the net shard only the network tests: the checks for the other tests would fail by design)
         # (and the exhaustion boot runs one test, none of those the checks below look for)
-        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "c", "e", "x") and KPART not in ("threads", "swap")
+        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "c", "d", "e", "x") and KPART not in ("threads", "swap")
         # The kernel must have found the AIA (APLIC + IMSIC, OD75); otherwise the interrupt-object test could pass by skipping.
         want_ic = "interrupt controller: AIA"
         if strict and want_ic not in text.split("\n"):
@@ -1942,15 +2113,15 @@ def main() -> int:
                 found.append("devmgr printed no '## devmgr: pci' lines (pci_devices_are_found_and_claimed starts it)")
         # The interrupt-object test must have run its full path (the RTC's alarm, an interrupt), not skipped: every boot that runs it
         # (the Kernel tests and shard a; IOMMU12 moved it from the virtio-mmio disk to the RTC, which every machine here has).
-        if (strict and SHARD != "b"
+        if (strict and SHARD != "b" and in_slice("interrupt_object_fires_and_masks")
                 and "s6: interrupt path exercised" not in text):
             found.append("the interrupt-object test did not reach the device interrupt")
         # The block-driver tests must have found the disk and run, with interrupts.
-        if (strict and os.environ.get("OS_DISK") != "0"
+        if (strict and os.environ.get("OS_DISK") != "0" and in_slice("blk_round_trip")
                 and "s6: blkd exercised (interrupts)" not in text):
             found.append("the block-driver tests did not run with interrupts")
         # T286 (T44): where the boot has the fault disks, the driver's ReadOnly, IoError and Timeout were each seen (not skipped)
-        if (strict and fault_disks_on()
+        if (strict and fault_disks_on() and in_slice("blk_reports_read_only_io_errors_and_timeouts")
                 and "s6: blkd reported ReadOnly, IoError and Timeout" not in text):
             found.append("the fault-disk test did not run to its end (no 's6: blkd reported ReadOnly, IoError and Timeout')")
         # On the AIA, device interrupts must have been taken, none on a hart they were not aimed at, and
@@ -1967,7 +2138,7 @@ def main() -> int:
                                  f"misrouted {mis} (harts {want_harts})")
         # The disk, looked at from the host once the guest is gone (only when the guest ran the
         # block-driver tests to the end; a timed-out or failing run leaves it half written).
-        if (strict and not found and os.environ.get("OS_DISK") != "0"
+        if (strict and not found and os.environ.get("OS_DISK") != "0" and in_slice("blk_round_trip")
                 and LAST_DISK[0]):
             found += check_disk(LAST_DISK[0])
             if LAST_DISK2[0] and SHARD != "k":  # (the kernel-only boot does not run the filesystem tests that format it)

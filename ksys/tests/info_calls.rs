@@ -80,6 +80,7 @@ impl Machine for Sched {
             base: (tid % 60) as u8 + 1,
             effective: (tid % 60) as u8 + 2,
             flags: 1,
+            timer_slack: tid * 7,
         })
     }
     fn harts_online(&self) -> u64 {
@@ -187,7 +188,13 @@ impl W {
     fn vmo(&mut self, pages: u64, reserve: bool) -> u64 {
         let id = self
             .vmos
-            .create_with(&mut self.jobs, pages, JobId::ROOT, reserve)
+            .create_with(
+                &mut self.jobs,
+                pages,
+                JobId::ROOT,
+                reserve,
+                self.vmos.host_uids(1),
+            )
             .unwrap();
         let p = self.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -447,6 +454,7 @@ fn handle_zero_is_the_calling_thread_for_the_thread_topic_only() {
             base_priority: ME % 60 + 1,
             effective_priority: ME % 60 + 2,
             sched_flags: 1,
+            timer_slack: ME * 7,
         }
     );
     for topic in [
@@ -610,19 +618,19 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
             &mut W::q(&mut w.jobs),
         )
         .unwrap();
-        w.vmos.retain(id).unwrap();
+        w.vmos.retain(id.id).unwrap();
         (h.0, id)
     };
     w.clear();
     let r = VmoInfo::from_bytes(&w.record(bufvmo, info::VMO));
-    assert_eq!(r.committed_pages, w.vmos.committed_pages(id).unwrap());
+    assert_eq!(r.committed_pages, w.vmos.committed_pages(id.id).unwrap());
     assert_eq!(r.committed_pages, 1);
     // RESIZABLE
     let id = w
         .vmos
-        .create_with(&mut w.jobs, 2, JobId::ROOT, false)
+        .create_with(&mut w.jobs, 2, JobId::ROOT, false, w.vmos.host_uids(1))
         .unwrap();
-    w.vmos.set_resizable(id);
+    w.vmos.set_resizable(id.id);
     let h = {
         let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -737,6 +745,7 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
             base_priority: 10,
             effective_priority: 11,
             sched_flags: 1,
+            timer_slack: 63,
         }
     );
     ipc::thread_set_suspended(&mut w.objs.cx(), o, true);
@@ -756,6 +765,7 @@ fn the_thread_topic_is_the_state_the_exit_code_the_cpu_time_the_tid_and_the_prio
             base_priority: 0,
             effective_priority: 0,
             sched_flags: 0,
+            timer_slack: 0,
         }
     );
 }

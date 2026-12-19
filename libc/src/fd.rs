@@ -1191,8 +1191,33 @@ fn open_path(path: &[u8], flags: u16, rights: u32) -> Result<(Fs, pathres::Comps
     .map_err(status_of)
 }
 
-unsafe fn path_bytes<'a>(p: *const c_char) -> &'a [u8] {
-    core::ffi::CStr::from_ptr(p).to_bytes()
+/// The bytes of the C string `p`, or `ENAMETOOLONG` when it is `PATH_MAX` (4096) bytes or more, NUL counted (IOL1: Linux's rule; no other
+/// count or length is ours).
+pub(crate) unsafe fn path_arg<'a>(p: *const c_char) -> Result<&'a [u8], c_int> {
+    let b = core::ffi::CStr::from_ptr(p).to_bytes();
+    if b.len() >= pathres::PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(b)
+}
+
+/// `ENAMETOOLONG`.
+const ENAMETOOLONG: c_int = 36;
+
+// the C library's `PATH_MAX` is the wire's (pathres has no dependencies, so the two figures are held together here)
+const _: () = assert!(pathres::PATH_MAX == proto::file::PATH_MAX);
+
+/// The path argument `$p` (a C string), or `errno` set to `ENAMETOOLONG` and `return $ret`.
+macro_rules! path_or {
+    ($p:expr, $ret:expr) => {
+        match path_arg($p) {
+            Ok(b) => b,
+            Err(e) => {
+                errno::set(e);
+                return $ret;
+            }
+        }
+    };
 }
 
 pub const O_DIRECTORY: c_int = 0x10000;
@@ -1200,7 +1225,7 @@ pub const AT_FDCWD: c_int = -100;
 
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _mode: c_int) -> c_int {
-    open_bytes(path_bytes(path), flags)
+    open_bytes(path_or!(path, -1), flags)
 }
 
 fn open_bytes(path: &[u8], flags: c_int) -> c_int {
@@ -1264,10 +1289,12 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     }
 }
 
-/// The path `path` names relative to the directory `dirfd` (`AT_FDCWD` or an absolute path: itself), NUL-terminated, for the `*at`
-/// calls. A relative path that climbs (`..`) works only from a descriptor that remembers the path it was opened by.
+/// The path `path` names relative to the directory `dirfd` (`AT_FDCWD` or an absolute path: itself), for the `*at` calls. Only the path
+/// given is bounded by `PATH_MAX` (`ENAMETOOLONG`); the path joined with the descriptor's is not, as on Linux (the wire's message
+/// bounds it, and the server answers `NAME_TOO_LONG`). A relative path that climbs (`..`) works only from a descriptor that
+/// remembers the path it was opened by.
 pub unsafe fn resolve_at(dirfd: c_int, path: *const c_char) -> Result<alloc::vec::Vec<u8>, c_int> {
-    let p = path_bytes(path);
+    let p = path_arg(path)?;
     let mut out = alloc::vec::Vec::new();
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
         out.extend_from_slice(p);
@@ -1281,7 +1308,6 @@ pub unsafe fn resolve_at(dirfd: c_int, path: *const c_char) -> Result<alloc::vec
         };
         out.extend_from_slice(&pathres::join_abs(&pathres::clamp(&base, p)));
     }
-    out.push(0);
     Ok(out)
 }
 
@@ -1294,7 +1320,7 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     _mode: c_int,
 ) -> c_int {
-    let p = path_bytes(path);
+    let p = path_or!(path, -1);
     if p.first() == Some(&b'/') || dirfd == AT_FDCWD {
         return open_bytes(p, flags);
     }
@@ -1316,18 +1342,13 @@ pub unsafe extern "C" fn openat(
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     // (all the rights the directory gives: relative names are made and removed through this handle, and a handle cannot gain
     // rights; a directory that refuses writing is opened for reading only)
+    let p = path_or!(path, -1);
     let opened = open_path(
-        path_bytes(path),
+        p,
         pf::DIRECTORY,
         rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE,
     )
-    .or_else(|_| {
-        open_path(
-            path_bytes(path),
-            pf::DIRECTORY,
-            rights::READ | rights::ENUMERATE,
-        )
-    });
+    .or_else(|_| open_path(p, pf::DIRECTORY, rights::READ | rights::ENUMERATE));
     match opened {
         Ok((fs, abs)) => {
             let old = OWN_CWD.swap(fs.ch, Ordering::Relaxed);
@@ -1819,6 +1840,10 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 
 /// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link)`. `Err` is an errno.
 pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
+    // (`opendir` and `glob` give a path like any other call: `PATH_MAX` bytes or more is `ENAMETOOLONG`)
+    if path.len() >= pathres::PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
             let mut all: Vec<(Vec<u8>, bool, bool)> = Vec::new();
@@ -2049,9 +2074,12 @@ fn with_parent<R>(
 
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
-    match with_parent(path_bytes(path), rights::READ | rights::WRITE, |d, name| {
-        d.unlink(name)
-    }) {
+    unlink_b(path_or!(path, -1))
+}
+
+/// `unlink` on a path already bounded (the `*at` calls pass a path joined from a directory's and a name, which `PATH_MAX` does not bound).
+pub(crate) fn unlink_b(p: &[u8]) -> c_int {
+    match with_parent(p, rights::READ | rights::WRITE, |d, name| d.unlink(name)) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -2063,20 +2091,19 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: c_int) -> c_int {
-    let r = with_parent(path_bytes(path), rights::READ | rights::WRITE, |d, name| {
-        d.mkdir(name)
-    });
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_int) -> c_int {
+    mkdir_b(path_or!(path, -1), mode)
+}
+
+/// `mkdir` on a path already bounded (see [`unlink_b`]).
+pub(crate) fn mkdir_b(p: &[u8], _mode: c_int) -> c_int {
+    let r = with_parent(p, rights::READ | rights::WRITE, |d, name| d.mkdir(name));
     match r {
         Ok(()) => {
             // the mode (less the mask) is an advisory attribute; the default needs no record
             let want = _mode as u32 & !UMASK.load(Ordering::Relaxed) & 0o7777;
             if want != 0o755 {
-                let _ = set_posix(
-                    path_bytes(path),
-                    proto::file::ATTR_POSIX_MODE,
-                    u64::from(want),
-                );
+                let _ = set_posix(p, proto::file::ATTR_POSIX_MODE, u64::from(want));
             }
             0
         }
@@ -2183,9 +2210,14 @@ unsafe fn fill_stat(out: *mut Stat, info: &proto::file::StatInfo, dev: u64, abs:
 
 /// `stat` and `lstat`: one round trip to the server (`STAT` carries the attributes). `nofollow` describes a final symlink itself.
 unsafe fn stat_path(path: *const c_char, out: *mut Stat, nofollow: bool) -> c_int {
+    stat_b(path_or!(path, -1), out, nofollow)
+}
+
+/// `stat_path` on a path already bounded (see [`unlink_b`]).
+pub(crate) unsafe fn stat_b(p: &[u8], out: *mut Stat, nofollow: bool) -> c_int {
     let table = TABLE.lock().clone();
     let fl = if nofollow { pf::NOFOLLOW } else { 0 };
-    let r = pathres::open_following(&table, path_bytes(path), |h, rel| {
+    let r = pathres::open_following(&table, p, |h, rel| {
         dir_view(h)
             .stat_stop(rel, fl)
             .map(|s| (s, h))
@@ -2199,6 +2231,47 @@ unsafe fn stat_path(path: *const c_char, out: *mut Stat, nofollow: bool) -> c_in
         }
         Err(e) => fail(e),
     }
+}
+
+/// `pathconf` and `fpathconf` names (glibc's numbers, `unistd.h`).
+const PC_NAME_MAX: c_int = 3;
+const PC_PATH_MAX: c_int = 4;
+const PC_PIPE_BUF: c_int = 5;
+const PC_SYMLINK_MAX: c_int = 19;
+
+/// The limit `name` names, Linux's figures (IOL1): `PATH_MAX` 4096, `NAME_MAX` 255, `PIPE_BUF` 4096; `_PC_SYMLINK_MAX` has no figure of its
+/// own (-1 with `errno` unchanged, glibc's answer); any other name is `EINVAL`.
+fn pc_value(name: c_int) -> core::ffi::c_long {
+    match name {
+        PC_PATH_MAX => pathres::PATH_MAX as core::ffi::c_long,
+        PC_NAME_MAX => proto::file::MAX_COMPONENT as core::ffi::c_long,
+        PC_PIPE_BUF => 4096,
+        PC_SYMLINK_MAX => -1,
+        _ => {
+            errno::set(22); // EINVAL
+            -1
+        }
+    }
+}
+
+/// `pathconf`: `path` is resolved as `stat` does and fails as `stat` would; then the figure for `name`.
+#[no_mangle]
+pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> core::ffi::c_long {
+    let mut st = core::mem::MaybeUninit::<Stat>::zeroed();
+    if stat_path(path, st.as_mut_ptr(), false) != 0 {
+        return -1;
+    }
+    pc_value(name)
+}
+
+/// `fpathconf`: `EBADF` for a descriptor that is not open, else the figure for `name`.
+#[no_mangle]
+pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> core::ffi::c_long {
+    if lookup(fd).is_none() {
+        errno::set(9); // EBADF
+        return -1;
+    }
+    pc_value(name)
 }
 
 #[no_mangle]
@@ -2349,11 +2422,12 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
-    match set_posix(
-        path_bytes(path),
-        proto::file::ATTR_POSIX_MODE,
-        u64::from(mode & 0o7777),
-    ) {
+    chmod_b(path_or!(path, -1), mode)
+}
+
+/// `chmod` on a path already bounded (see [`unlink_b`]).
+pub(crate) fn chmod_b(p: &[u8], mode: u32) -> c_int {
+    match set_posix(p, proto::file::ATTR_POSIX_MODE, u64::from(mode & 0o7777)) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -2361,7 +2435,11 @@ pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn chown(path: *const c_char, uid: c_int, gid: c_int) -> c_int {
-    let p = path_bytes(path);
+    chown_b(path_or!(path, -1), uid, gid)
+}
+
+/// `chown` on a path already bounded (see [`unlink_b`]).
+pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
     for (v, name) in [
         (uid, proto::file::ATTR_POSIX_UID),
         (gid, proto::file::ATTR_POSIX_GID),
@@ -2430,8 +2508,13 @@ pub const X_OK: c_int = 1;
 /// execute bit is advisory data, read as such (`PATH` lookup, `test -x`).
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    access_b(path_or!(path, -1), mode)
+}
+
+/// `access` on a path already bounded (see [`unlink_b`]).
+pub(crate) unsafe fn access_b(p: &[u8], mode: c_int) -> c_int {
     let mut st: Stat = core::mem::zeroed();
-    if stat(path, &mut st) != 0 {
+    if stat_b(p, &mut st, false) != 0 {
         return -1;
     }
     if mode & X_OK != 0 && st.st_mode & 0o111 == 0 {
@@ -2444,7 +2527,12 @@ pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
 /// `readlink`: the target text of a symlink, not NUL-terminated, truncated to `size`.
 #[no_mangle]
 pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize {
-    match with_parent(path_bytes(path), rights::READ, |d, name| d.readlink(name)) {
+    readlink_b(path_or!(path, -1), buf, size)
+}
+
+/// `readlink` on a path already bounded (see [`unlink_b`]).
+pub(crate) unsafe fn readlink_b(p: &[u8], buf: *mut c_char, size: usize) -> isize {
+    match with_parent(p, rights::READ, |d, name| d.readlink(name)) {
         Ok(t) => {
             let n = t.len().min(size);
             core::ptr::copy_nonoverlapping(t.as_ptr(), buf as *mut u8, n);
@@ -2457,9 +2545,13 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 /// `symlink`: the server refuses a target that is absolute or climbs above the connection root (`EINVAL`).
 #[no_mangle]
 pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
-    let t = path_bytes(target);
+    symlink_b(path_or!(target, -1), path_or!(linkpath, -1))
+}
+
+/// `symlink` with the link's path already bounded (see [`unlink_b`]); the target is bounded by the caller.
+pub(crate) fn symlink_b(t: &[u8], linkpath: &[u8]) -> c_int {
     match with_parent(
-        path_bytes(linkpath),
+        linkpath,
         rights::READ | rights::WRITE | rights::CREATE,
         |d, name| d.symlink(name, t),
     ) {
@@ -2477,14 +2569,18 @@ pub extern "C" fn link(_old: *const c_char, _new: *const c_char) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    rename_b(path_or!(from, -1), path_or!(to, -1))
+}
+
+/// `rename` on paths already bounded (see [`unlink_b`]).
+pub(crate) fn rename_b(from: &[u8], to: &[u8]) -> c_int {
     let table = TABLE.lock().clone();
     let place = |p: &[u8]| {
         table
             .place(p)
             .map(|pl| (pl.handle, pathres::join_rel(&pl.rel)))
     };
-    let (Some((d1, old)), Some((d2, new))) = (place(path_bytes(from)), place(path_bytes(to)))
-    else {
+    let (Some((d1, old)), Some((d2, new))) = (place(from), place(to)) else {
         errno::set(2); // ENOENT
         return -1;
     };

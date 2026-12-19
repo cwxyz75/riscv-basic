@@ -108,13 +108,13 @@ fn errors() {
 #[test]
 fn name_bytes_are_charged_to_the_quota() {
     let limits = Limits {
-        // two nodes of 96 bytes overhead, the names `d` and `f`, and room for `f` to grow by 9 bytes
-        max_meta: 96 * 2 + 2 + 9,
+        // two nodes of 112 bytes overhead, the names `d` and `f`, and room for `f` to grow by 9 bytes
+        max_meta: 112 * 2 + 2 + 9,
         ..Limits::default()
     };
     let mut fs = Fs::new(limits);
-    let d = fs.mkdir(ROOT, b"d").unwrap(); // 1 + 96
-    let f = fs.create_file(d, b"f").unwrap(); // 1 + 96
+    let d = fs.mkdir(ROOT, b"d").unwrap(); // 1 + 112
+    let f = fs.create_file(d, b"f").unwrap(); // 1 + 112
                                               // growing the name by 9 bytes still fits (the budget has exactly 9 bytes to spare) ...
     fs.rename(d, b"f", d, b"123456789a").unwrap();
     assert_eq!(fs.lookup(d, b"123456789a"), Ok(f));

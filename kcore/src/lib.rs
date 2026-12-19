@@ -25,6 +25,7 @@
 extern crate alloc;
 
 pub mod aiatree;
+pub mod aread;
 pub mod arena;
 pub mod asid;
 pub mod aspace;
@@ -66,6 +67,7 @@ pub mod job;
 pub mod jobhead;
 pub mod jobsched;
 pub mod kaslr;
+pub mod kids;
 pub mod kslots;
 pub mod kwindow;
 pub mod latch;
@@ -104,6 +106,7 @@ pub mod sched_smp;
 pub mod slab;
 pub mod slotcache;
 pub mod stackwalk;
+pub mod starved;
 #[cfg(feature = "std-cells")]
 pub mod stdcells;
 pub mod suspend;

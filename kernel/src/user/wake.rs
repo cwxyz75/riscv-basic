@@ -127,8 +127,7 @@ pub fn notify() {
 
 /// Reap what the deaths of watched peers asked for: a job's exception channel whose user end closed (JBO2). One load of the counter when none died
 /// (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's. (A pager whose request channel
-/// lost its reader is not reaped here since OMM1: the payer that destroyed the reader queues the memory worker's `PAGER_DEATHS`, and nothing runs on another
-/// call's tail.)
+/// lost its reader is reaped by its payer's `pay_dying`, AVR1.)
 pub(super) fn reap_dead_peers() {
     let Some(shared) = obj_shared() else { return };
     if shared.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) == 0 {
@@ -169,6 +168,7 @@ fn reap_dead_peers_in(shared: &kcore::object::Shared<ipc::KObj>) {
 /// outer loop pays what the cleanup added (the stack stays one level deep whatever chain of objects holds the next).
 #[inline(never)]
 pub(crate) fn pay_dying() -> u64 {
+    // (AVR1: a pager's death found in what was paid is carried out by `call::pay`, at its end)
     let slices = pay_dying_in(false);
     // (KLIM1: the early returns of `pay_dying_in` reach no `pay`, whose end kicks the collector for the job slots waiting for the unlink)
     if super::collector::unlinks_pending() {
@@ -193,14 +193,7 @@ pub(crate) fn publish_slice() {
 
 /// The slices paid (each a section of its own), counted on this hart (`PerHart::slices_paid`).
 fn pay_dying_in(force: bool) -> u64 {
-    // (OMM1: the deaths of watched peers the list's destructions told, reported even when nothing is left to pay: see `call::pay`)
-    let mut d = thread::dying_get();
-    let dead = d.take_dead_peers();
-    if dead != 0 {
-        thread::dying_put(d);
-        note_dead_peers(dead);
-    }
-    if !force && thread::dying_get().is_empty() {
+    if !force && thread::dying_get().is_quiet() {
         return 0;
     }
     // (a thread that pays further up leaves its list to that loop; `call::pay` takes the mark for the payment itself)
@@ -215,14 +208,6 @@ fn pay_dying_in(force: bool) -> u64 {
     let slices = super::call::pay(&mut sec, force);
     super::call::give_section(sec);
     slices
-}
-
-/// The payer of a dying list was told (`StepOut::dead_peers`) that a destruction destroyed a watched peer: for a pager's request channel the memory worker's
-/// `PAGER_DEATHS` is queued (OMM1: legal under any lock, no allocation; the worker walks the pagers once the counter says so).
-pub(super) fn note_dead_peers(bits: u8) {
-    if bits & (1u8 << kcore::object::CLOSE_PAGER) != 0 {
-        crate::deferred::queue_pager_deaths();
-    }
 }
 
 /// What the destruction of one object calls for, **with no lock held** (the kernel's half of destroying: the registry cannot reach the frame database, the
@@ -256,6 +241,8 @@ fn destroyed_other(obj: ipc::KObj) {
         ipc::KObj::Interrupt(ref i) => interrupt_destroyed(i),
         ipc::KObj::Job(ref j) => job_destroyed(j),
         ipc::KObj::Exception(ref e) => act_on_resolution(exception_gone(e)),
+        // (AVR2, AR1: the close of a read request: its record is freed by whoever its word names, which may be a step that is running)
+        ipc::KObj::ReadRequest(ref r) => super::pagers::read_request_closed(r.addr),
         _ => {}
     }
 }

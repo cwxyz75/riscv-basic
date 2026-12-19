@@ -1,12 +1,16 @@
 //! The consistency check of the filesystem layer (what `fsck.doofs` adds to the volume check): every entry names an existing
 //! node whose parent is that directory, every linked node is named exactly once, directory sizes are their entry counts,
-//! extents belong to files and lie inside them, symlink targets exist, orphans are unlinked, and the quota counters are what
-//! the nodes add up to. Read-only.
+//! extents belong to files and lie inside them, symlink targets exist (in whole parts, the text valid, the length the node's),
+//! attributes are whole (their parts numbered with no gap, `PART` bytes each but the last, at most `MAX_ATTR_VALUE` in all), the
+//! index counter is above every index's number, orphans are unlinked, and the quota counters are what the nodes add up to.
+//! Read-only.
 
-use crate::attrs::{builtin_keys, k_index, parse_entry, ATTR_OVERHEAD, IDX_NAME, INDEX_OVERHEAD};
+use crate::attrs::{
+    builtin_keys, k_index, parse_entry, ATTR_OVERHEAD, ENTRY_HEAD, IDX_NAME, INDEX_OVERHEAD,
+};
 use crate::{
-    Counters, Fs, Inode, K_ATTR, K_COUNTERS, K_DIRENT, K_IDXDEF, K_INDEX, K_INODE, K_NAMEOF,
-    K_ORPHAN, K_SYMLINK, NODE_OVERHEAD,
+    Counters, Fs, Inode, K_ATTR, K_ATTRMORE, K_COUNTERS, K_DIRENT, K_IDXDEF, K_IDXNEXT, K_INDEX,
+    K_INODE, K_NAMEOF, K_ORPHAN, K_SYMLINK, NODE_OVERHEAD, PART,
 };
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -14,6 +18,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fsfmt::{Device, Tree, BLOCK, KEY_EXTENT};
 use memfs::Kind;
+
+/// The later parts of attributes: (node, name) to (part number, length).
+type MoreParts = BTreeMap<(u64, Vec<u8>), Vec<(u8, usize)>>;
 
 fn u64_at(b: &[u8]) -> u64 {
     u64::from_be_bytes(b.try_into().unwrap_or([0; 8]))
@@ -30,12 +37,17 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
     let mut inodes: BTreeMap<u64, Inode> = BTreeMap::new();
     let mut dirents: Vec<(u64, Vec<u8>, u64)> = Vec::new();
     let mut extents: Vec<(u64, u64)> = Vec::new();
-    let mut symlinks: BTreeMap<u64, usize> = BTreeMap::new();
+    // a link's parts: part number and bytes, in key order
+    let mut symlinks: BTreeMap<u64, Vec<(u8, Vec<u8>)>> = BTreeMap::new();
     let mut orphans: Vec<u64> = Vec::new();
     let mut stored: Option<Counters> = None;
-    let mut attrs: Vec<(u64, Vec<u8>, u8, usize)> = Vec::new();
-    let mut defs: BTreeMap<Vec<u8>, (u8, u8)> = BTreeMap::new();
-    let mut entries: Vec<(u8, Vec<u8>, u64)> = Vec::new();
+    // an attribute: node, name, type and the first part
+    let mut attrs: Vec<(u64, Vec<u8>, u8, Vec<u8>)> = Vec::new();
+    // the later parts of attributes: (node, name) to part number and length
+    let mut more: MoreParts = BTreeMap::new();
+    let mut idx_next: Option<u32> = None;
+    let mut defs: BTreeMap<Vec<u8>, (u8, u32)> = BTreeMap::new();
+    let mut entries: Vec<(u32, Vec<u8>, u64)> = Vec::new();
     let mut names: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for (k, v) in &all {
         match k[0] {
@@ -49,8 +61,11 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
                 dirents.push((u64_at(&k[1..9]), k[9..].to_vec(), u64_at(v)))
             }
             KEY_EXTENT if k.len() == 17 => extents.push((u64_at(&k[1..9]), u64_at(&k[9..17]))),
-            K_SYMLINK if k.len() == 9 => {
-                symlinks.insert(u64_at(&k[1..9]), v.len());
+            K_SYMLINK if k.len() == 10 => {
+                symlinks
+                    .entry(u64_at(&k[1..9]))
+                    .or_default()
+                    .push((k[9], v.clone()));
             }
             K_ORPHAN if k.len() == 9 => orphans.push(u64_at(&k[1..9])),
             K_COUNTERS if k.len() == 1 && v.len() == 24 => {
@@ -62,13 +77,26 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
             }
             crate::K_NEXTID if k.len() == 1 => {}
             K_ATTR if k.len() > 9 && !v.is_empty() => {
-                attrs.push((u64_at(&k[1..9]), k[9..].to_vec(), v[0], v.len() - 1));
+                attrs.push((u64_at(&k[1..9]), k[9..].to_vec(), v[0], v[1..].to_vec()));
             }
-            K_IDXDEF if k.len() > 1 && v.len() == 2 => {
-                defs.insert(k[1..].to_vec(), (v[0], v[1]));
+            K_ATTRMORE if k.len() > 11 && k[k.len() - 2] == 0 => {
+                more.entry((u64_at(&k[1..9]), k[9..k.len() - 2].to_vec()))
+                    .or_default()
+                    .push((k[k.len() - 1], v.len()));
             }
-            K_INDEX if k.len() > 2 => match parse_entry(k) {
-                Some((key, id)) => entries.push((k[1], key, id)),
+            K_IDXNEXT if k.len() == 1 && v.len() == 4 => {
+                idx_next = Some(u32::from_be_bytes(v[..4].try_into().unwrap_or([0; 4])));
+            }
+            K_IDXDEF if k.len() > 1 && v.len() == 5 => {
+                let n = u32::from_be_bytes(v[1..5].try_into().unwrap_or([0; 4]));
+                defs.insert(k[1..].to_vec(), (v[0], n));
+            }
+            K_INDEX if k.len() > ENTRY_HEAD => match parse_entry(k) {
+                Some((key, id)) => entries.push((
+                    u32::from_be_bytes(k[1..ENTRY_HEAD].try_into().unwrap_or([0; 4])),
+                    key,
+                    id,
+                )),
                 None => bad.push("a malformed index entry".into()),
             },
             K_NAMEOF if k.len() == 9 => {
@@ -132,8 +160,34 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
                 counts.get(id).copied().unwrap_or(0)
             ));
         }
-        if n.kind == Kind::Symlink && symlinks.get(id).copied() != Some(n.size as usize) {
-            bad.push(format!("symlink {id} has no matching target record"));
+        if n.kind == Kind::Symlink {
+            match symlinks.get(id) {
+                None => bad.push(format!("symlink {id} has no matching target record")),
+                Some(parts) => {
+                    // parts numbered from 0 with no gap, `PART` bytes each but the last (which is not empty)
+                    let whole = parts.iter().enumerate().all(|(i, (p, v))| {
+                        usize::from(*p) == i
+                            && if i + 1 == parts.len() {
+                                !v.is_empty() && v.len() <= PART
+                            } else {
+                                v.len() == PART
+                            }
+                    });
+                    if !whole {
+                        bad.push(format!("symlink {id}: its target's parts are not whole"));
+                    } else {
+                        let text: Vec<u8> =
+                            parts.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+                        if text.len() as u64 != n.size {
+                            bad.push(format!("symlink {id} has no matching target record"));
+                        } else if proto::file::check_link_target(&text, text.len()).is_err() {
+                            bad.push(format!(
+                                "symlink {id}: its target is not a valid link target"
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if *id != 0 && (n.cost as usize) < NODE_OVERHEAD {
             bad.push(format!("node {id} has a cost below the overhead"));
@@ -183,11 +237,35 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
     }
     // attributes: each belongs to a node, and a node's attribute cost is what they add up to
     let mut attr_cost: BTreeMap<u64, u64> = BTreeMap::new();
-    for (id, name, _, len) in &attrs {
+    for (id, name, _, first) in &attrs {
         if !inodes.contains_key(id) {
             bad.push(format!("an attribute of the missing node {id}"));
         }
-        *attr_cost.entry(*id).or_insert(0) += (name.len() + len + ATTR_OVERHEAD) as u64;
+        // the parts after the first: numbered from 1 with no gap, `PART` bytes each but the last, only after a first part that is full
+        let rest = more.remove(&(*id, name.clone())).unwrap_or_default();
+        let whole = rest.iter().enumerate().all(|(i, (p, len))| {
+            usize::from(*p) == i + 1
+                && if i + 1 == rest.len() {
+                    *len >= 1 && *len <= PART
+                } else {
+                    *len == PART
+                }
+        }) && first.len() <= PART
+            && (rest.is_empty() || first.len() == PART);
+        let total = first.len() + rest.iter().map(|(_, l)| l).sum::<usize>();
+        if !whole || total > memfs::MAX_ATTR_VALUE {
+            bad.push(format!(
+                "attribute {:?} of {id}: its parts are not whole",
+                String::from_utf8_lossy(name)
+            ));
+        }
+        *attr_cost.entry(*id).or_insert(0) += (name.len() + total + ATTR_OVERHEAD) as u64;
+    }
+    for (id, name) in more.keys() {
+        bad.push(format!(
+            "attribute {:?} of {id}: its parts are not whole",
+            String::from_utf8_lossy(name)
+        ));
     }
     for (id, n) in &inodes {
         if n.attr_cost as u64 != attr_cost.get(id).copied().unwrap_or(0) {
@@ -201,6 +279,21 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
     for name in defs.keys() {
         meta += (name.len() + INDEX_OVERHEAD) as u64;
     }
+    // numbers are user numbers and each is given once
+    let mut numbers: Vec<u32> = defs.values().map(|(_, n)| *n).collect();
+    numbers.sort_unstable();
+    if numbers
+        .first()
+        .is_some_and(|n| *n < crate::attrs::FIRST_USER)
+        || numbers.windows(2).any(|w| w[0] == w[1])
+    {
+        bad.push("an index number is below the first user number or is given twice".into());
+    }
+    // the counter is above every index's number (so no number is ever given twice)
+    match idx_next {
+        Some(next) if defs.values().all(|(_, n)| *n < next) => {}
+        _ => bad.push("the next index number is missing or not above every index's".into()),
+    }
     // names: every node but the root has one record
     for id in inodes.keys() {
         if *id != 0 && !names.contains_key(id) {
@@ -213,7 +306,7 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
         }
     }
     // index entries: exactly the ones the nodes and attributes call for
-    let mut want: Vec<(u8, Vec<u8>, u64)> = Vec::new();
+    let mut want: Vec<(u32, Vec<u8>, u64)> = Vec::new();
     for (id, n) in &inodes {
         if *id == 0 {
             continue;
@@ -227,17 +320,12 @@ pub fn check_fs<D: Device>(fs: &mut Fs<D>) -> Vec<String> {
             }
         }
     }
-    for (id, name, ty, len) in &attrs {
+    for (id, name, ty, first) in &attrs {
         if let Some((dty, idx)) = defs.get(name) {
             if dty == ty {
-                let value = all
-                    .iter()
-                    .find(|(k, _)| k.as_slice() == crate::attrs::k_attr(*id, name).as_slice())
-                    .map(|(_, v)| v[1..].to_vec())
-                    .unwrap_or_default();
-                let _ = len;
+                // (an indexed value is at most `MAX_INDEX_VALUE`: it is all in the first part)
                 if let Some(t) = memfs::AttrType::from_code(*ty) {
-                    if let Ok(key) = t.key(&value) {
+                    if let Ok(key) = t.key(first) {
                         want.push((*idx, key, *id));
                     }
                 }

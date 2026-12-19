@@ -53,6 +53,14 @@ impl IdleBackoff {
         }
     }
 
+    /// The time an idle hart that found work and a backoff not over (`due` false at `now`) must be woken at, so that the batch runs when the backoff ends: `None` when a
+    /// batch may run now. Without it the hart halts with nothing armed (an idle hart arms no timer), and the work waits for whatever wakes it next, which on a machine
+    /// with nothing else going on is nothing: the swap rigs' fills stopped 1,500 pages short under host load (T382).
+    pub fn wake_at(&self, now: u64) -> Option<u64> {
+        let until = self.until.load(Ordering::Relaxed);
+        (until > now).then_some(until)
+    }
+
     /// May an idle batch run at time `now` (nanoseconds)?
     pub fn due(&self, now: u64) -> bool {
         now >= self.until.load(Ordering::Relaxed)

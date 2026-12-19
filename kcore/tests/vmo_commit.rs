@@ -45,23 +45,25 @@ fn a_commit_charges_now_and_a_later_touch_charges_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 10);
-    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 8, j, true, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(
         used(&jobs, j),
         0,
         "a RESERVE VMO is charged nothing when made"
     );
     let free = mm.db.free_count();
-    vmos.commit(&mut mm, &mut jobs, id, 2, 4).unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 2, 4).unwrap();
     assert_eq!(used(&jobs, j), 4);
     assert_eq!(mm.db.free_count(), free - 4);
-    assert!(vmos.is_committed(id, 2, 4));
+    assert!(vmos.is_committed(id.id, 2, 4));
     assert!(
-        !vmos.is_committed(id, 0, 3),
+        !vmos.is_committed(id.id, 0, 3),
         "page 0 and 1 are not committed"
     );
     // committing again (overlapping) charges only the new pages
-    vmos.commit(&mut mm, &mut jobs, id, 0, 4).unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 0, 4).unwrap();
     assert_eq!(used(&jobs, j), 6);
     // a touch of a committed page through a mapping charges nothing and cannot fail
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
@@ -84,12 +86,14 @@ fn a_refused_commit_changes_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 5);
-    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, id, 0, 2).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 8, j, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 0, 2).unwrap();
     let (used0, free0) = (used(&jobs, j), mm.db.free_count());
     // 6 more would exceed the job's 5 pages: refused, and the 3 that fit are given back
     assert_eq!(
-        vmos.commit(&mut mm, &mut jobs, id, 2, 6),
+        vmos.commit(&mut mm, &mut jobs, id.id, 2, 6),
         Err(VmoError::Quota)
     );
     assert_eq!(
@@ -97,19 +101,21 @@ fn a_refused_commit_changes_nothing() {
         (used0, free0),
         "nothing changed"
     );
-    assert!(!vmos.is_committed(id, 2, 1));
+    assert!(!vmos.is_committed(id.id, 2, 1));
     assert!(
-        vmos.is_committed(id, 0, 2),
+        vmos.is_committed(id.id, 0, 2),
         "what was committed before stays"
     );
     // the same with the frames running out instead of the job's limit
     let mut small = mm_small();
     let mut v2 = Vmos::new();
     let j2 = job(&mut jobs, 100);
-    let id2 = v2.create_with(&mut jobs, 10, j2, true).unwrap();
+    let id2 = v2
+        .create_with(&mut jobs, 10, j2, true, v2.host_uids(1))
+        .unwrap();
     let free2 = small.db.free_count();
     assert_eq!(
-        v2.commit(&mut small, &mut jobs, id2, 0, 10),
+        v2.commit(&mut small, &mut jobs, id2.id, 0, 10),
         Err(VmoError::NoMemory)
     );
     assert_eq!((used(&jobs, j2), small.db.free_count()), (0, free2));
@@ -124,7 +130,7 @@ fn range_and_kind_errors() {
     let mut mm = mm(100);
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, id, 3, 2),
         Err(VmoError::OutOfRange)
@@ -155,10 +161,12 @@ fn destroying_credits_exactly_what_was_committed() {
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 10);
     let free = mm.db.free_count();
-    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, id, 0, 5).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 8, j, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 0, 5).unwrap();
     assert_eq!(used(&jobs, j), 5);
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(used(&jobs, j), 0, "credited back");
     assert_eq!(mm.db.free_count(), free, "frames back");
 }
@@ -169,11 +177,13 @@ fn a_failed_commit_over_already_committed_pages_keeps_them_and_double_credits_no
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 5);
-    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, id, 0, 3).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 8, j, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 0, 3).unwrap();
     // pages 0-2 are already ours; 0..8 would need five more (total 8 > 5): refused, nothing changes
     assert_eq!(
-        vmos.commit(&mut mm, &mut jobs, id, 0, 8),
+        vmos.commit(&mut mm, &mut jobs, id.id, 0, 8),
         Err(VmoError::Quota)
     );
     assert_eq!(
@@ -181,9 +191,9 @@ fn a_failed_commit_over_already_committed_pages_keeps_them_and_double_credits_no
         3,
         "the earlier pages are still charged exactly once"
     );
-    assert!(vmos.is_committed(id, 0, 3));
+    assert!(vmos.is_committed(id.id, 0, 3));
     let free = mm.db.free_count();
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(used(&jobs, j), 0);
     assert_eq!(mm.db.free_count(), free + 3);
 }
@@ -284,42 +294,68 @@ fn write_is_all_or_nothing() {
     lim.pages = 1000;
     let j = jobs.create(JobId::ROOT, lim).unwrap();
     // a plain VMO, and a RESERVE one with pages 0 to 5 committed
-    let plain = vmos.create_in(&mut jobs, 8, j).unwrap();
-    let reserve = vmos.create_with(&mut jobs, 8, j, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, reserve, 0, 6).unwrap();
+    let plain = vmos.create_in(&mut jobs, 8, j, vmos.host_uids(1)).unwrap();
+    let reserve = vmos
+        .create_with(&mut jobs, 8, j, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, reserve.id, 0, 6).unwrap();
     // (and a SNAPSHOT of it, so that its committed pages are inherited: a write copies them)
     vmos.reserve_n(2).unwrap();
     let rsnap = vmos
-        .child_prepare(&mut jobs, reserve, 0, 8, j, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            reserve.id,
+            0,
+            8,
+            j,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, rsnap, reserve, 0, 8, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, rsnap.id, reserve.id, 0, 8, ChildMode::Snapshot);
     // a PRIVATE child of a source with every page written, and its page 1 decommitted to a hole
-    let src = vmos.create_in(&mut jobs, 8, j).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[9u8; 8 * 4096])
+    let src = vmos.create_in(&mut jobs, 8, j, vmos.host_uids(1)).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[9u8; 8 * 4096])
         .unwrap();
     vmos.reserve_n(2).unwrap();
     let private = vmos
-        .child_prepare(&mut jobs, src, 0, 8, j, ChildMode::Private)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            8,
+            j,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, private, src, 0, 8, ChildMode::Private);
-    vmos.decommit(&mut mm, &mut jobs, private, 1, 1).unwrap();
+    vmos.child_attach(&mut jobs, private.id, src.id, 0, 8, ChildMode::Private);
+    vmos.decommit(&mut mm, &mut jobs, private.id, 1, 1).unwrap();
     // a SNAPSHOT family: the source's frames go to a hidden node both see; the source writes its page 0, so the snapshot's page 0 is seen by
     // nobody else and a write takes it over
-    let base = vmos.create_in(&mut jobs, 8, j).unwrap();
-    vmos.write(&mut mm, &mut jobs, base, 0, &[7u8; 8 * 4096])
+    let base = vmos.create_in(&mut jobs, 8, j, vmos.host_uids(1)).unwrap();
+    vmos.write(&mut mm, &mut jobs, base.id, 0, &[7u8; 8 * 4096])
         .unwrap();
     vmos.reserve_n(2).unwrap();
     let snap = vmos
-        .child_prepare(&mut jobs, base, 0, 8, j, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            base.id,
+            0,
+            8,
+            j,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, snap, base, 0, 8, ChildMode::Snapshot);
-    vmos.write(&mut mm, &mut jobs, base, 0, &[8u8; 4096])
+    vmos.child_attach(&mut jobs, snap.id, base.id, 0, 8, ChildMode::Snapshot);
+    vmos.write(&mut mm, &mut jobs, base.id, 0, &[8u8; 4096])
         .unwrap();
     while vmos.take_copy_of(0).is_some() {}
     // the job at its limit: every page it may have is charged
     lim.pages = used(&jobs, j);
     jobs.set_limits(j, lim).unwrap();
-    let ids = [plain, reserve, rsnap, src, private, base, snap];
+    let ids = [plain, reserve, rsnap, src, private, base, snap].map(|r| r.id);
     let (m, k) = (&mut mm, &mut jobs);
     refused_then_written(
         m,
@@ -327,7 +363,7 @@ fn write_is_all_or_nothing() {
         k,
         j,
         &ids,
-        (plain, 4096 + 10, 3 * 4096),
+        (plain.id, 4096 + 10, 3 * 4096),
         2,
         "plain",
     );
@@ -337,14 +373,14 @@ fn write_is_all_or_nothing() {
         k,
         j,
         &ids,
-        (reserve, 0, 4 * 4096),
+        (reserve.id, 0, 4 * 4096),
         2,
         "RESERVE under a SNAPSHOT",
     );
     // (a write over a RESERVE page that was never committed is refused before anything is done)
     let before = state(m, &vmos, k, j, &ids);
     assert_eq!(
-        vmos.write(m, k, reserve, 5 * 4096, &[1u8; 2 * 4096]),
+        vmos.write(m, k, reserve.id, 5 * 4096, &[1u8; 2 * 4096]),
         Err(VmoError::NotCommitted)
     );
     assert_eq!(
@@ -358,11 +394,11 @@ fn write_is_all_or_nothing() {
         k,
         j,
         &ids,
-        (private, 0, 4 * 4096),
+        (private.id, 0, 4 * 4096),
         2,
         "PRIVATE child over a hole",
     );
-    let hidden = vmos.frame_info(snap, 0).unwrap();
+    let hidden = vmos.frame_info(snap.id, 0).unwrap();
     assert!(!hidden.1, "the snapshot's page 0 is the hidden node's");
     refused_then_written(
         m,
@@ -370,12 +406,12 @@ fn write_is_all_or_nothing() {
         k,
         j,
         &ids,
-        (snap, 0, 4 * 4096),
+        (snap.id, 0, 4 * 4096),
         2,
         "SNAPSHOT member with a takeover",
     );
     assert_eq!(
-        vmos.frame_info(snap, 0),
+        vmos.frame_info(snap.id, 0),
         Some((hidden.0, true)),
         "the write took the hidden node's frame over (no copy)"
     );
@@ -403,8 +439,10 @@ fn a_snapshot_of_a_reserve_vmo_gives_back_every_leaf() {
         let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let kb = |jobs: &kcore::job::Jobs| jobs.usage(j).unwrap().get(Resource::KernelBytes);
         let (p0, k0, free0) = (used(&jobs, j), kb(&jobs), mm.db.free_count());
-        let r = vmos.create_with(&mut jobs, 130, j, true).unwrap();
-        vmos.commit(&mut mm, &mut jobs, r, 0, 130).unwrap();
+        let r = vmos
+            .create_with(&mut jobs, 130, j, true, vmos.host_uids(1))
+            .unwrap();
+        vmos.commit(&mut mm, &mut jobs, r.id, 0, 130).unwrap();
         assert_eq!(
             kb(&jobs) - k0,
             vmos.index_bytes_of_job(j),
@@ -412,9 +450,17 @@ fn a_snapshot_of_a_reserve_vmo_gives_back_every_leaf() {
         );
         vmos.reserve_n(2).unwrap();
         let s = vmos
-            .child_prepare(&mut jobs, r, 0, 130, j, ChildMode::Snapshot)
+            .child_prepare(
+                &mut jobs,
+                r.id,
+                0,
+                130,
+                j,
+                ChildMode::Snapshot,
+                vmos.host_uids(2),
+            )
             .unwrap();
-        vmos.child_attach(&mut jobs, s, r, 0, 130, ChildMode::Snapshot);
+        vmos.child_attach(&mut jobs, s.id, r.id, 0, 130, ChildMode::Snapshot);
         assert_eq!(
             kb(&jobs) - k0,
             vmos.index_bytes_of_job(j),
@@ -426,7 +472,7 @@ fn a_snapshot_of_a_reserve_vmo_gives_back_every_leaf() {
             "after the SNAPSHOT"
         );
         let (a, b) = if source_first { (r, s) } else { (s, r) };
-        vmos.release(&mut mm, &mut jobs, a).unwrap();
+        vmos.release(&mut mm, &mut jobs, a.id).unwrap();
         vmos.drain_all(&mut mm, &mut jobs);
         assert_eq!(
             kb(&jobs) - k0,
@@ -438,7 +484,7 @@ fn a_snapshot_of_a_reserve_vmo_gives_back_every_leaf() {
             vmos.charged_pages(),
             "source first: {source_first}: after the first release"
         );
-        vmos.release(&mut mm, &mut jobs, b).unwrap();
+        vmos.release(&mut mm, &mut jobs, b.id).unwrap();
         vmos.drain_all(&mut mm, &mut jobs);
         assert_eq!(
             (used(&jobs, j), kb(&jobs), mm.db.free_count()),

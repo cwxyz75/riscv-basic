@@ -157,8 +157,8 @@ fn claim_request(chan: u64, job: u64, txid: u32, req: &[u8]) -> Result<(PciClaim
         }
         Ok((r.a1, r.a2))
     };
-    let mut buf = [0u8; 256];
-    let mut hs = [0u64; 2 + devmgr::MAX_CLAIM_DMA + devmgr::MAX_CLAIM_IRQS];
+    let mut buf = [0u8; devmgr::MAX_CLAIM_REPLY];
+    let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
     let (n, nh) = read(&mut buf, &mut hs)?;
     let handles: Vec<u64> = hs[..nh].to_vec();
     let close = |hs: &[u64]| {
@@ -349,8 +349,8 @@ const DRIVER_ROLES: [Role; 8] = [
     Role::NetRxDma,
     Role::NetTxDma,
     Role::DeviceIrqConfig,
-    Role::DeviceIrqQueue0,
-    Role::DeviceIrqQueue1,
+    Role::DeviceIrqQueue(0),
+    Role::DeviceIrqQueue(1),
 ];
 
 /// Start the driver on a fresh control channel; returns its process handle and the stack's end of the channel.

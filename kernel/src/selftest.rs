@@ -48,6 +48,235 @@ fn balanced(body: impl FnOnce() -> Outcome) -> Outcome {
         .map_err(|e| format!("frame database audit: {e}"))
 }
 
+/// A VMO of two pages in a family of its own, made through a session as the kernel's calls make one.
+fn family_vmo(m: &mut crate::vmofam::Session) -> Result<kcore::aspace::VmoRef, String> {
+    use kcore::vmofam::MemAccess;
+    let uid = m.uids(1).map_err(|e| format!("a uid: {e:?}"))?;
+    let f = m.fresh().map_err(|e| format!("a family: {e:?}"))?;
+    f.vmos.reserve_one().map_err(|e| format!("room: {e:?}"))?;
+    let r = f
+        .vmos
+        .create_in(f.jobs, 2, kcore::job::JobId::ROOT, uid)
+        .map_err(|e| format!("create: {e:?}"))?;
+    m.end();
+    Ok(r)
+}
+
+/// VID1 (CNT1): the kernel's session checks the uid when it opens a section for a `VmoRef` (`Session::fam_keyed`): the live ref opens its family, a ref of
+/// the same id with another uid opens the void and then the live ref opens the family again, `family_of` (by tag, no uid check) opens the family for
+/// either, and a ref whose VMO was released opens the void.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_stale_uid_opens_the_void_in_the_kernels_session() -> Outcome {
+    use kcore::aspace::VmoRef;
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        let r = family_vmo(&mut m)?;
+        ensure_eq(m.fam(r).vmos.pages(r.id), Some(2), "the live ref")?;
+        let stale = VmoRef {
+            id: r.id,
+            uid: r.uid.wrapping_add(1),
+        };
+        ensure_eq(
+            m.fam(stale).vmos.pages(r.id),
+            None,
+            "the same place with another uid, from the live family's section",
+        )?;
+        ensure_eq(
+            m.fam(r).vmos.pages(r.id),
+            Some(2),
+            "the live ref again after the void",
+        )?;
+        m.end();
+        ensure_eq(
+            m.fam(stale).vmos.pages(r.id),
+            None,
+            "the same place with another uid, from no section",
+        )?;
+        ensure_eq(
+            m.family_of(stale).vmos.pages(r.id),
+            Some(2),
+            "the family by its tag, with no uid check",
+        )?;
+        let f = m.fam(r);
+        f.vmos
+            .release(f.mm, f.jobs, r.id)
+            .map_err(|e| format!("release: {e:?}"))?;
+        m.end();
+        ensure_eq(m.fam(r).vmos.pages(r.id), None, "a released VMO")?;
+        m.end();
+        Ok(())
+    })
+}
+
+/// VID1 review, OMM2: a family whose VMOs are all gone but which has a fence sleeper linked stays in the table (`Session::end` does not retire it while its
+/// list of sleepers is not empty), so the walk's end, which finds the family by its tag, collects and wakes the sleeper; the family goes only after.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it() -> Outcome {
+    use kcore::fence::{FenceSleeper, Sleepers};
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        let r = family_vmo(&mut m)?;
+        let node = FenceSleeper::new(1, r);
+        m.fam(r);
+        m.fence_sleepers(|_, l| {
+            let id = klock::waitlist::WaitList::id_of(&node);
+            l.link(id);
+        });
+        let f = m.fam(r);
+        f.vmos
+            .release(f.mm, f.jobs, r.id)
+            .map_err(|e| format!("release: {e:?}"))?;
+        m.end();
+        ensure(
+            crate::vmofam::FamPin::of(r).is_some(),
+            "the family with a sleeper linked is still in the table after its last VMO went",
+        )?;
+        let got = {
+            let _ = ksys::fence::collect_family(&mut m, r);
+            let mut out = [0u64; 4];
+            let n = m.fence_sleepers(|_, l| kcore::fence::collect(l, &[r], &mut out));
+            ensure_eq(out[0], 1, "the sleeper's thread")?;
+            n
+        };
+        m.end();
+        ensure_eq(got, 1, "the walk's end collected the sleeper")?;
+        ensure(node.is_woken(), "and woke it")?;
+        ensure(
+            crate::vmofam::FamPin::of(r).is_none(),
+            "with the list empty the family goes",
+        )
+    })
+}
+
+/// VID2 (CNT1, OD415): a family's tag comes round (its slot's generations wrapped), so the family made after one has gone has **its tag**, and its VMO, the first
+/// of a fresh store, has its id. A ref of the earlier VMO then opens the void (the uid is the later one's), the later ref opens the family, `family_of` (by tag)
+/// opens the later family for either, and the earlier family's pin finds the later cell. The kernel's table with its real cells, on whatever hart this runs.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone() -> Outcome {
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        for _ in 0..16 {
+            let a = family_vmo(&mut m)?;
+            let f = m.fam(a);
+            f.vmos
+                .release(f.mm, f.jobs, a.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            ensure(
+                crate::vmofam::FamPin::of(a).is_none(),
+                "the family went: its tag opens nothing",
+            )?;
+            crate::vmofam::bring_tag_round(u32::try_from(a.id >> 32).unwrap_or(0));
+            let b = family_vmo(&mut m)?;
+            if b.id >> 32 != a.id >> 32 {
+                // (another hart took the slot in between: try again)
+                let f = m.fam(b);
+                f.vmos
+                    .release(f.mm, f.jobs, b.id)
+                    .map_err(|e| format!("release: {e:?}"))?;
+                m.end();
+                continue;
+            }
+            ensure(a.uid != b.uid, "the later VMO has another uid")?;
+            ensure_eq(a.id, b.id, "and the same id: the place is the same")?;
+            ensure_eq(
+                m.fam(a).vmos.pages(a.id),
+                None,
+                "the earlier ref finds its VMO gone",
+            )?;
+            ensure_eq(
+                m.fam(b).vmos.pages(b.id),
+                Some(2),
+                "the later ref finds its own",
+            )?;
+            ensure_eq(
+                m.family_of(a).vmos.pages(b.id),
+                Some(2),
+                "by the tag alone the later family opens",
+            )?;
+            m.end();
+            let pin = crate::vmofam::FamPin::of(a);
+            ensure(
+                pin.is_some(),
+                "a pin by the old ref's id finds the later family's cell (the caller's uid check is what refuses it)",
+            )?;
+            // (the fence's join: the walker is read by ref, so a walk of the later VMO is not the earlier ref's, and the join links nothing)
+            if let Some(pin) = &pin {
+                let f = m.fam_pinned(pin);
+                f.vmos.set_walker(b.id, 5);
+                ensure_eq(f.vmos.walker(a), None, "the earlier ref has no walker")?;
+                ensure_eq(f.vmos.walker(b), Some(5), "the later ref has its own")?;
+                f.vmos.clear_walker(b, 5);
+                m.end();
+            }
+            drop(pin);
+            let f = m.fam(b);
+            f.vmos
+                .release(f.mm, f.jobs, b.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            return Ok(());
+        }
+        Err(String::from("the tag did not come round in 16 tries"))
+    })
+}
+
+/// VID2: a session holding a **dead** family's cell open (a fence sleeper's pin, `fam_pinned`, after the family went) does not take it for the later family that
+/// has its tag when it opens that family's VMO: `fam` and `family_of` ignore the "same family" shortcut for a dead cell.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag() -> Outcome {
+    use kcore::vmofam::MemAccess;
+    balanced(|| {
+        let mut m = crate::vmofam::Session::local();
+        for _ in 0..16 {
+            let a = family_vmo(&mut m)?;
+            let Some(pin) = crate::vmofam::FamPin::of(a) else {
+                return Err(String::from("no pin on a live family"));
+            };
+            let f = m.fam(a);
+            f.vmos
+                .release(f.mm, f.jobs, a.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end(); // (the family goes; the pin keeps its cell)
+            crate::vmofam::bring_tag_round(u32::try_from(a.id >> 32).unwrap_or(0));
+            let b = family_vmo(&mut m)?;
+            if b.id >> 32 != a.id >> 32 {
+                let f = m.fam(b);
+                f.vmos
+                    .release(f.mm, f.jobs, b.id)
+                    .map_err(|e| format!("release: {e:?}"))?;
+                m.end();
+                drop(pin);
+                continue;
+            }
+            let _ = m.fam_pinned(&pin); // (the dead cell of A is open)
+            ensure_eq(
+                m.fam(b).vmos.pages(b.id),
+                Some(2),
+                "fam of the later ref, from a section on the dead cell",
+            )?;
+            let _ = m.fam_pinned(&pin);
+            ensure_eq(
+                m.family_of(b).vmos.pages(b.id),
+                Some(2),
+                "family_of by the tag, from a section on the dead cell",
+            )?;
+            m.end();
+            drop(pin);
+            let f = m.fam(b);
+            f.vmos
+                .release(f.mm, f.jobs, b.id)
+                .map_err(|e| format!("release: {e:?}"))?;
+            m.end();
+            return Ok(());
+        }
+        Err(String::from("the tag did not come round in 16 tries"))
+    })
+}
+
 const PAGE: u64 = 4096;
 const MIB2: u64 = 2 * 1024 * 1024;
 
@@ -447,10 +676,14 @@ fn frame_database_is_sane() -> Outcome {
 }
 
 /// Create a VMO of `pages` pages and one region over all of it at `va`.
-fn region(va: u64, pages: u64, perms: Perms) -> u64 {
+fn region(va: u64, pages: u64, perms: Perms) -> kcore::aspace::VmoRef {
     let mut k_g = crate::vmofam::Session::kernel_as();
+    let uid = kcore::vmofam::MemAccess::uids(&mut k_g, 1).expect("a uid");
     let k = k_g.parts_as();
-    let id = k.vmos.create(k.jobs, pages);
+    let id = k
+        .vmos
+        .create_in(k.jobs, pages, kcore::job::JobId::ROOT, uid)
+        .expect("the root job can commit");
     // (the region's page tables are built and charged to the root job when it is mapped, as `process_map` does it: T297)
     k.aspace
         .reserve_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, va, pages)
@@ -464,7 +697,7 @@ fn region(va: u64, pages: u64, perms: Perms) -> u64 {
 /// The most pages any region of these tests has: `teardown` gives back the tables of that many pages from each start.
 const REGION_PAGES_MAX: u64 = 8;
 
-fn teardown(vmo: u64, starts: &[u64]) {
+fn teardown(vmo: kcore::aspace::VmoRef, starts: &[u64]) {
     let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     for &s in starts {
@@ -475,7 +708,7 @@ fn teardown(vmo: u64, starts: &[u64]) {
             .release_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, s, REGION_PAGES_MAX);
     }
     trap::flush_tlb();
-    k.vmos.release(k.mm, k.jobs, vmo).expect("destroy vmo");
+    k.vmos.release(k.mm, k.jobs, vmo.id).expect("destroy vmo");
 }
 
 fn free() -> usize {
@@ -601,6 +834,7 @@ fn unmapped_region_is_gone() -> Outcome {
     })
 }
 
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn fault_outside_region_is_refused() -> Outcome {
     balanced(|| {
         let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
@@ -616,6 +850,7 @@ fn fault_outside_region_is_refused() -> Outcome {
     })
 }
 
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn write_to_read_only_region_is_refused() -> Outcome {
     balanced(|| {
         let vmo = region(LAZY_TEST_BASE, 2, Perms::R);
@@ -1245,4 +1480,20 @@ pub const TESTS: &[Test] = &[
     ),
     ("shared_vmo_is_one_memory", shared_vmo_is_one_memory),
     ("churn_does_not_leak", churn_does_not_leak),
+    (
+        "a_stale_uid_opens_the_void_in_the_kernels_session",
+        a_stale_uid_opens_the_void_in_the_kernels_session,
+    ),
+    (
+        "a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it",
+        a_family_with_a_fence_sleeper_linked_stays_until_the_walks_end_wakes_it,
+    ),
+    (
+        "a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone",
+        a_stale_ref_whose_family_tag_came_round_finds_its_vmo_gone,
+    ),
+    (
+        "a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag",
+        a_session_holding_a_dead_cell_open_opens_the_later_family_with_its_tag,
+    ),
 ];

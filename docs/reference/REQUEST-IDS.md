@@ -150,7 +150,7 @@ cookie; a client that does must.
 
 | Request | Class | Why |
 |---|---|---|
-| `launch::OP_SPAWN` | id | Starts a process. The process handle comes back with the first reply only. |
+| `launch::OP_SPAWN` | id | Starts a process. The process handle and the program's job (MANAGE and TRANSFER only, the reply's version 2: AVR4) come back with the first reply only; a retry is answered with the first status and no handle. |
 
 ## The spawn protocol (UV8, OD118): the shell, for the programs it started
 

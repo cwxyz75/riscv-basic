@@ -78,13 +78,16 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
         );
     }
     // an arena with room for 2 GiB only at its top end: the random tries and the search find that room, never the window above the stack arena
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     let gib2 = 2u64 << 30;
     let hole = STACK_ARENA_BASE - gib2;
     let mut at = MAP_ARENA_BASE;
     while at < hole {
+        let vr_3493 = vmos.vr(v);
         // (a page at the start of every 2 GiB: the gaps between are a page short of 2 GiB; above the last one, below the hole, 4 GiB less a page are free)
-        space.map_region(&mut vmos, at, 1, v, 0, PERMS).unwrap();
+        space
+            .map_region(&mut vmos, at, 1, vr_3493, 0, PERMS)
+            .unwrap();
         at += gib2;
     }
     let mut rng = Rng(0x7272_7272);
@@ -97,8 +100,11 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
             "{got:#x} overlaps a mapping"
         );
     }
+    let vr_4035 = vmos.vr(v);
     // nothing more fits: NO room, not a place outside the arena
-    space.map_region(&mut vmos, hole, 1, v, 0, PERMS).unwrap();
+    space
+        .map_region(&mut vmos, hole, 1, vr_4035, 0, PERMS)
+        .unwrap();
     assert_eq!(
         place_anywhere(&mut |n| n - 1, &space, gib2, None),
         None,
@@ -168,13 +174,15 @@ fn anywhere_keeps_its_gap_from_the_main_stack_on_both_sides() {
     // a space whose only free room is flush against the stack, on either side, is full as far as ANYWHERE goes: the room inside the gap is not a place
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let v = vmos.create(&mut jobs, 1);
+    let v = vmos.create(&mut jobs, 1).id;
     let mut full = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     // (one page every 1 GiB less a page: no gap of a GiB anywhere in the arena, except the stack's two gaps, which are 1 MiB each: too small for the 2 MiB asked)
     let mut at = MAP_ARENA_BASE;
     while at + (1 << 30) < STACK_ARENA_BASE {
         if !(STACK_LO - GAP..STACK_TOP + GAP).contains(&at) {
-            full.map_region(&mut vmos, at, 1, v, 0, PERMS).unwrap();
+            let vr_7664 = vmos.vr(v);
+            full.map_region(&mut vmos, at, 1, vr_7664, 0, PERMS)
+                .unwrap();
         }
         at += 1 << 30;
     }
@@ -198,12 +206,13 @@ fn anywhere_keeps_its_gap_from_a_main_stack_the_spawner_put_in_the_arena() {
     };
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
-    let v = vmos.create(&mut jobs, STACK_RESERVE_PAGES);
+    let v = vmos.create(&mut jobs, STACK_RESERVE_PAGES).id;
     let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let lo = 0x15_0000_0000u64;
     let end = lo + STACK_RESERVE_PAGES * 4096;
+    let vr_8849 = vmos.vr(v);
     space
-        .map_region(&mut vmos, lo, STACK_RESERVE_PAGES, v, 0, PERMS)
+        .map_region(&mut vmos, lo, STACK_RESERVE_PAGES, vr_8849, 0, PERMS)
         .unwrap();
     // (before the start nothing is noted: a spawner's own placements are not held to a stack that is not there)
     assert_eq!(space.main_stack(), None);

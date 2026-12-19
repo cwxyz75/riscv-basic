@@ -66,7 +66,8 @@ fn map(
     job: JobId,
     (at, pages, id, vmo_page): (u64, u64, u64, u64),
 ) {
-    a.map_region(vmos, at, pages, id, vmo_page, URW).unwrap();
+    a.map_region(vmos, at, pages, vmos.vr(id), vmo_page, URW)
+        .unwrap();
     let geo = vmos.large_geo(id, at, pages, vmo_page);
     a.reserve_tables_geo(mm, jobs, job, at, pages, geo).unwrap();
 }
@@ -75,16 +76,16 @@ fn map(
 fn a_large_mapping_at_an_aligned_address_is_one_level_one_leaf_per_block() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(4), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(4), job, vmos.host_uids(1))
         .unwrap();
-    assert!(vmos.is_large(id));
+    assert!(vmos.is_large(id.id));
     map(
         &mut mm,
         &mut vmos,
         &mut jobs,
         &mut a,
         job,
-        (BASE, blocks(4), id, 0),
+        (BASE, blocks(4), id.id, 0),
     );
     // the tables: the one level-1 table that holds the four leaves, and no level-0 table
     assert_eq!(a.table_pages(), 1, "a level-1 table only");
@@ -103,7 +104,7 @@ fn a_large_mapping_at_an_aligned_address_is_one_level_one_leaf_per_block() {
         "the first block waits for its touch"
     );
     assert!(a.table().translate(&mm, BASE + 2 * BLOCK_BYTES).is_none());
-    let first = vmos.frame(id, BLOCK_PAGES).unwrap();
+    let first = vmos.frame(id.id, BLOCK_PAGES).unwrap();
     assert_eq!(
         first % BLOCK_PAGES,
         0,
@@ -115,7 +116,7 @@ fn a_large_mapping_at_an_aligned_address_is_one_level_one_leaf_per_block() {
             .translate(&mm, BASE + BLOCK_BYTES + k * PAGE)
             .unwrap_or_else(|| panic!("page {k} of the block is reached through the leaf"));
         assert_eq!(t.pfn, first + k, "the leaf is the VMO's contiguous frames");
-        assert_eq!(vmos.frame(id, BLOCK_PAGES + k), Some(first + k));
+        assert_eq!(vmos.frame(id.id, BLOCK_PAGES + k), Some(first + k));
         assert!(t.perms.write && t.perms.user);
         // (the VMO's reference and the leaf's: M1)
         assert_eq!(
@@ -158,7 +159,7 @@ fn a_large_mapping_at_an_aligned_address_is_one_level_one_leaf_per_block() {
     let free = mm.db.free_count();
     a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, blocks(4) * PAGE)
         .unwrap();
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     drain(&mut mm, &mut vmos, &mut jobs);
     assert_eq!(mm.db.free_count(), free + 4 * BLOCK_PAGES as usize);
 }
@@ -167,7 +168,7 @@ fn a_large_mapping_at_an_aligned_address_is_one_level_one_leaf_per_block() {
 fn a_mapping_that_is_not_congruent_to_its_blocks_uses_level_zero() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(4), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(4), job, vmos.host_uids(1))
         .unwrap();
     // two blocks' worth from the VMO's page 1: the address agrees with no block of the VMO, so every page is a 4 KiB leaf
     map(
@@ -176,7 +177,7 @@ fn a_mapping_that_is_not_congruent_to_its_blocks_uses_level_zero() {
         &mut jobs,
         &mut a,
         job,
-        (BASE, blocks(2), id, 1),
+        (BASE, blocks(2), id.id, 1),
     );
     assert_eq!(a.table_pages(), 3, "a level-1 table and two level-0 tables");
     a.handle_fault(
@@ -190,7 +191,7 @@ fn a_mapping_that_is_not_congruent_to_its_blocks_uses_level_zero() {
     assert_eq!(a.table().leaf_level(&mm, BASE + BLOCK_BYTES), Some(0));
     assert_eq!(
         a.table().translate(&mm, BASE + BLOCK_BYTES).unwrap().pfn,
-        vmos.frame(id, 1 + BLOCK_PAGES).unwrap()
+        vmos.frame(id.id, 1 + BLOCK_PAGES).unwrap()
     );
 }
 
@@ -198,7 +199,7 @@ fn a_mapping_that_is_not_congruent_to_its_blocks_uses_level_zero() {
 fn a_mapping_that_starts_inside_a_block_uses_leaves_for_the_whole_blocks_after_it() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(4), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(4), job, vmos.host_uids(1))
         .unwrap();
     // from the VMO's page 1 at a page past the 2 MiB line: congruent, so the one whole block inside it is a leaf and the part block before it is pages
     let at = BASE + PAGE;
@@ -208,7 +209,7 @@ fn a_mapping_that_starts_inside_a_block_uses_leaves_for_the_whole_blocks_after_i
         &mut jobs,
         &mut a,
         job,
-        (at, blocks(1) + BLOCK_PAGES - 1, id, 1),
+        (at, blocks(1) + BLOCK_PAGES - 1, id.id, 1),
     );
     assert_eq!(
         a.table_pages(),
@@ -240,7 +241,7 @@ fn a_mapping_that_starts_inside_a_block_uses_leaves_for_the_whole_blocks_after_i
             .translate(&mm, BASE + BLOCK_BYTES + 7 * PAGE)
             .unwrap()
             .pfn,
-        vmos.frame(id, BLOCK_PAGES + 7).unwrap()
+        vmos.frame(id.id, BLOCK_PAGES + 7).unwrap()
     );
 }
 
@@ -248,7 +249,7 @@ fn a_mapping_that_starts_inside_a_block_uses_leaves_for_the_whole_blocks_after_i
 fn a_cut_inside_a_block_is_refused_and_a_cut_between_blocks_is_made_whole() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(4), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(4), job, vmos.host_uids(1))
         .unwrap();
     map(
         &mut mm,
@@ -256,7 +257,7 @@ fn a_cut_inside_a_block_is_refused_and_a_cut_between_blocks_is_made_whole() {
         &mut jobs,
         &mut a,
         job,
-        (BASE, blocks(4), id, 0),
+        (BASE, blocks(4), id.id, 0),
     );
     for b in 0..4 {
         a.handle_fault(
@@ -308,7 +309,7 @@ fn a_cut_inside_a_block_is_refused_and_a_cut_between_blocks_is_made_whole() {
     let t = a.table().translate(&mm, BASE + BLOCK_BYTES).unwrap();
     assert!(!t.perms.write && t.perms.read, "the leaf is read-only now");
     assert_eq!(a.table().leaf_level(&mm, BASE + BLOCK_BYTES), Some(1));
-    assert_eq!(t.pfn, vmos.frame(id, BLOCK_PAGES).unwrap());
+    assert_eq!(t.pfn, vmos.frame(id.id, BLOCK_PAGES).unwrap());
     assert!(
         a.table().translate(&mm, BASE).unwrap().perms.write,
         "the neighbours are as they were"
@@ -333,31 +334,39 @@ fn a_cut_inside_a_block_is_refused_and_a_cut_between_blocks_is_made_whole() {
 fn a_large_vmo_has_no_children_no_decommit_and_no_resize() {
     let (mut mm, mut vmos, mut jobs, _a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(2), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(2), job, vmos.host_uids(1))
         .unwrap();
     assert_eq!(
-        vmos.child_prepare(&mut jobs, id, 0, BLOCK_PAGES, job, ChildMode::Snapshot)
-            .unwrap_err(),
+        vmos.child_prepare(
+            &mut jobs,
+            id.id,
+            0,
+            BLOCK_PAGES,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2)
+        )
+        .unwrap_err(),
         VmoError::NotCopyable
     );
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 0, BLOCK_PAGES, None)
+        vmos.range_begin(&mut jobs, id.id, 0, BLOCK_PAGES, None)
             .unwrap_err(),
         VmoError::Fixed
     );
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 0, blocks(2), Some(BLOCK_PAGES))
+        vmos.range_begin(&mut jobs, id.id, 0, blocks(2), Some(BLOCK_PAGES))
             .unwrap_err(),
         VmoError::Fixed
     );
     // a size that is not whole blocks is not a LARGE VMO
     assert_eq!(
-        vmos.create_large_in(&mut mm, &mut jobs, BLOCK_PAGES + 1, job)
+        vmos.create_large_in(&mut mm, &mut jobs, BLOCK_PAGES + 1, job, vmos.host_uids(1))
             .unwrap_err(),
         VmoError::OutOfRange
     );
     assert_eq!(
-        vmos.create_large_in(&mut mm, &mut jobs, 0, job)
+        vmos.create_large_in(&mut mm, &mut jobs, 0, job, vmos.host_uids(1))
             .unwrap_err(),
         VmoError::OutOfRange
     );
@@ -368,7 +377,7 @@ fn the_page_tables_of_a_big_large_mapping_are_the_level_one_tables_only() {
     // 16 MiB here (the suite maps 64 MiB in QEMU): eight leaves in one level-1 table, where 4 KiB pages would need eight level-0 tables more
     let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(8), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(8), job, vmos.host_uids(1))
         .unwrap();
     let kernel_before = jobs.usage(job).unwrap().get(Resource::KernelBytes);
     map(
@@ -377,16 +386,17 @@ fn the_page_tables_of_a_big_large_mapping_are_the_level_one_tables_only() {
         &mut jobs,
         &mut a,
         job,
-        (BASE, blocks(8), id, 0),
+        (BASE, blocks(8), id.id, 0),
     );
     let charged = jobs.usage(job).unwrap().get(Resource::KernelBytes) - kernel_before;
     assert_eq!(charged, 4096, "one table frame: the level-1 table");
     assert_eq!(a.table_pages(), 1);
     // the same mapping of an ordinary VMO at another gigabyte costs a level-0 table per 2 MiB
-    let plain = vmos.create(&mut jobs, blocks(8));
+    let plain = vmos.create(&mut jobs, blocks(8)).id;
     let at = BASE + (1 << 30);
     let before = jobs.usage(job).unwrap().get(Resource::KernelBytes);
-    a.map_region(&mut vmos, at, blocks(8), plain, 0, URW)
+    let vr_13537 = vmos.vr(plain);
+    a.map_region(&mut vmos, at, blocks(8), vr_13537, 0, URW)
         .unwrap();
     a.reserve_tables(&mut mm, &mut jobs, job, at, blocks(8))
         .unwrap();
@@ -413,10 +423,10 @@ fn the_jobs_large_page_limit_refuses_one_block_more_and_is_credited_back() {
     };
     let (mut mm, mut vmos, mut jobs, _a, job) = world(8192, limits);
     let one = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(1), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(1), job, vmos.host_uids(1))
         .unwrap();
     let two = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(1), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(1), job, vmos.host_uids(1))
         .unwrap();
     assert_eq!(
         jobs.usage(job).unwrap().get(Resource::LargePages),
@@ -424,7 +434,7 @@ fn the_jobs_large_page_limit_refuses_one_block_more_and_is_credited_back() {
     );
     let free = mm.db.free_count();
     assert_eq!(
-        vmos.create_large_in(&mut mm, &mut jobs, blocks(1), job)
+        vmos.create_large_in(&mut mm, &mut jobs, blocks(1), job, vmos.host_uids(1))
             .unwrap_err(),
         VmoError::Quota
     );
@@ -435,18 +445,19 @@ fn the_jobs_large_page_limit_refuses_one_block_more_and_is_credited_back() {
         "and no charge"
     );
     // an ordinary VMO is not counted
-    vmos.create_in(&mut jobs, BLOCK_PAGES, job).unwrap();
+    vmos.create_in(&mut jobs, BLOCK_PAGES, job, vmos.host_uids(1))
+        .unwrap();
     // a release gives the pages back, and the next block fits
-    vmos.release(&mut mm, &mut jobs, one).unwrap();
+    vmos.release(&mut mm, &mut jobs, one.id).unwrap();
     assert_eq!(
         jobs.usage(job).unwrap().get(Resource::LargePages),
         blocks(1)
     );
     let three = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(1), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(1), job, vmos.host_uids(1))
         .unwrap();
     for id in [two, three] {
-        vmos.release(&mut mm, &mut jobs, id).unwrap();
+        vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     }
     assert_eq!(jobs.usage(job).unwrap().get(Resource::LargePages), 0);
     // a limit of 0 is none at all
@@ -456,7 +467,7 @@ fn the_jobs_large_page_limit_refuses_one_block_more_and_is_credited_back() {
     };
     let nojob = jobs.create(JobId::ROOT, none).unwrap();
     assert_eq!(
-        vmos.create_large_in(&mut mm, &mut jobs, blocks(1), nojob)
+        vmos.create_large_in(&mut mm, &mut jobs, blocks(1), nojob, vmos.host_uids(1))
             .unwrap_err(),
         VmoError::Quota
     );
@@ -468,7 +479,7 @@ fn no_contiguous_block_is_no_memory_and_nothing_stays() {
     // 600 frames cannot hold an aligned 512-frame block after the tables: the allocator has no block for the second
     let (mut mm, mut vmos, mut jobs, _a, job) = world(1100, Limits::UNLIMITED);
     let free = mm.db.free_count();
-    let r = vmos.create_large_in(&mut mm, &mut jobs, blocks(3), job);
+    let r = vmos.create_large_in(&mut mm, &mut jobs, blocks(3), job, vmos.host_uids(1));
     assert_eq!(r.unwrap_err(), VmoError::NoMemory);
     drain(&mut mm, &mut vmos, &mut jobs);
     assert_eq!(mm.db.free_count(), free, "the blocks taken went back");
@@ -482,7 +493,7 @@ fn no_contiguous_block_is_no_memory_and_nothing_stays() {
 fn a_replace_over_a_touched_block_takes_the_leaf() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(2), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(2), job, vmos.host_uids(1))
         .unwrap();
     map(
         &mut mm,
@@ -490,7 +501,7 @@ fn a_replace_over_a_touched_block_takes_the_leaf() {
         &mut jobs,
         &mut a,
         job,
-        (BASE, blocks(2), id, 0),
+        (BASE, blocks(2), id.id, 0),
     );
     a.handle_fault(
         &mut mm,
@@ -501,7 +512,7 @@ fn a_replace_over_a_touched_block_takes_the_leaf() {
     )
     .unwrap();
     assert_eq!(a.table().leaf_level(&mm, BASE), Some(1));
-    let first = vmos.frame(id, 0).unwrap();
+    let first = vmos.frame(id.id, 0).unwrap();
     let held = mm.db.refs(first);
     assert_eq!(held, Some(2), "the VMO's reference and the leaf's");
     let token = a
@@ -532,8 +543,8 @@ fn a_replace_over_a_touched_block_takes_the_leaf() {
 fn a_large_vmo_is_not_a_source_of_a_supply() {
     let (mut mm, mut vmos, mut jobs, _a, job) = world(8192, Limits::UNLIMITED);
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, blocks(1), job)
+        .create_large_in(&mut mm, &mut jobs, blocks(1), job, vmos.host_uids(1))
         .unwrap();
-    let side = vmos.supply_side(id, 0, 1).unwrap();
+    let side = vmos.supply_side(id.id, 0, 1).unwrap();
     assert!(!side.own);
 }

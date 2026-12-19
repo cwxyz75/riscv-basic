@@ -309,11 +309,10 @@ pub fn busy() -> bool {
         || crate::thread::payers_active()
         // (a dead job's slot waits for the collector's unlink: nothing is idle while one does, KLIM1)
         || unlinks_pending()
-        // (and the reaps the payers left: a pager whose channel's user end a cleanup closed is found by the memory worker's `PAGER_DEATHS`, which swaps its counter. Read after the payers: a
+        // (and the reaps the payers left: a pager whose channel's reader was closed waits for its payer's `pagers_reap`. Read after the payers: a
         // payer that is gone has marked its reaps already, and one that is not shows in the count above)
         || obj_shared().is_some_and(|sh| {
-            sh.dead_peers_pending(kcore::object::CLOSE_PAGER) != 0
-                || sh.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0
+            sh.pager_dead_pending() || sh.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0
         })
 }
 

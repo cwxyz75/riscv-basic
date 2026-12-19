@@ -74,19 +74,21 @@ fn run(
 fn a_big_decommit_takes_many_steps_and_the_ledger_is_exact_after_each() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 600, job, true).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 600, job, true, vmos.host_uids(1))
+        .unwrap();
     for p in 0..600u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
     }
-    assert_eq!(vmos.range_begin(&mut jobs, id, 100, 500, None), Ok(true));
-    let steps = run(&mut mm, &mut vmos, &mut jobs, job, id, |_, _, _| {});
+    assert_eq!(vmos.range_begin(&mut jobs, id.id, 100, 500, None), Ok(true));
+    let steps = run(&mut mm, &mut vmos, &mut jobs, job, id.id, |_, _, _| {});
     assert_eq!(steps, 400usize.div_ceil(RANGE_STEP));
     assert_eq!(used(&jobs, job, Resource::Pages), 200);
-    assert!(!vmos.is_busy(id));
+    assert!(!vmos.is_busy(id.id));
     let mut b = [9u8];
-    vmos.read(&mut mm, id, 300 * PAGE, &mut b).unwrap();
+    vmos.read(&mut mm, id.id, 300 * PAGE, &mut b).unwrap();
     assert_eq!(b, [0], "a decommitted page reads zeros");
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(used(&jobs, job, Resource::Pages), 0);
     assert_eq!(used(&jobs, job, Resource::KernelBytes), 0);
@@ -96,63 +98,82 @@ fn a_big_decommit_takes_many_steps_and_the_ledger_is_exact_after_each() {
 fn a_busy_vmo_refuses_what_would_race_the_cursor_and_the_end_frees_it() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 300, job, true).unwrap();
-    vmos.set_resizable(id);
+    let id = vmos
+        .create_with(&mut jobs, 300, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
     for p in 0..300u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
     }
-    assert_eq!(vmos.range_begin(&mut jobs, id, 0, 300, None), Ok(true));
-    assert!(vmos.is_busy(id));
+    assert_eq!(vmos.range_begin(&mut jobs, id.id, 0, 300, None), Ok(true));
+    assert!(vmos.is_busy(id.id));
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 0, 10, None),
+        vmos.range_begin(&mut jobs, id.id, 0, 10, None),
         Err(VmoError::Busy)
     );
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 10, 300, Some(10)),
+        vmos.range_begin(&mut jobs, id.id, 10, 300, Some(10)),
         Err(VmoError::Busy)
     );
     assert_eq!(
-        vmos.child_prepare(&mut jobs, id, 0, 10, job, ChildMode::Private),
+        vmos.child_prepare(
+            &mut jobs,
+            id.id,
+            0,
+            10,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2)
+        ),
         Err(VmoError::Busy)
     );
     // (a refusal changed nothing: the size is still 300)
-    assert_eq!(vmos.pages(id), Some(300));
+    assert_eq!(vmos.pages(id.id), Some(300));
     // one step, then the caller ends the call (an error elsewhere): the VMO is free and what went stays gone
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
+        .range_step(&mut jobs, id.id, &mut batch, &|_, _| false)
         .unwrap();
     vmos.range_free(&mut mm, &batch[..st.n]);
-    vmos.range_end(&mut mm, &mut jobs, id, true);
-    assert!(!vmos.is_busy(id));
+    vmos.range_end(&mut mm, &mut jobs, id.id, true);
+    assert!(!vmos.is_busy(id.id));
     exact(&vmos, &jobs, job);
     assert_eq!(used(&jobs, job, Resource::Pages), 300 - RANGE_STEP as u64);
-    assert_eq!(vmos.range_begin(&mut jobs, id, 0, 10, None), Ok(true));
-    vmos.range_end(&mut mm, &mut jobs, id, true);
+    assert_eq!(vmos.range_begin(&mut jobs, id.id, 0, 10, None), Ok(true));
+    vmos.range_end(&mut mm, &mut jobs, id.id, true);
 }
 
 #[test]
 fn a_fault_ahead_of_the_cursor_goes_with_the_rest_and_one_behind_stays() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 400, job, true).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 400, job, true, vmos.host_uids(1))
+        .unwrap();
     for p in 0..200u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
     }
-    assert_eq!(vmos.range_begin(&mut jobs, id, 0, 400, None), Ok(true));
+    assert_eq!(vmos.range_begin(&mut jobs, id.id, 0, 400, None), Ok(true));
     let mut n = 0;
-    run(&mut mm, &mut vmos, &mut jobs, job, id, |mm, vmos, jobs| {
-        n += 1;
-        if n == 1 {
-            // (the cursor is at 64: page 0 is behind it, page 390 far ahead)
-            put(mm, vmos, jobs, id, 0, 7);
-            put(mm, vmos, jobs, id, 390, 8);
-        }
-    });
+    run(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        job,
+        id.id,
+        |mm, vmos, jobs| {
+            n += 1;
+            if n == 1 {
+                // (the cursor is at 64: page 0 is behind it, page 390 far ahead)
+                put(mm, vmos, jobs, id.id, 0, 7);
+                put(mm, vmos, jobs, id.id, 390, 8);
+            }
+        },
+    );
     let mut b = [0u8];
-    vmos.read(&mut mm, id, 0, &mut b).unwrap();
+    vmos.read(&mut mm, id.id, 0, &mut b).unwrap();
     assert_eq!(b, [7], "behind the cursor the refault stays");
-    vmos.read(&mut mm, id, 390 * PAGE, &mut b).unwrap();
+    vmos.read(&mut mm, id.id, 390 * PAGE, &mut b).unwrap();
     assert_eq!(b, [0], "ahead of it the page was taken with the range");
     assert_eq!(used(&jobs, job, Resource::Pages), 1);
 }
@@ -161,16 +182,18 @@ fn a_fault_ahead_of_the_cursor_goes_with_the_rest_and_one_behind_stays() {
 fn a_sparse_range_gives_every_leaf_back_exactly() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 64 * 40, job, true).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 64 * 40, job, true, vmos.host_uids(1))
+        .unwrap();
     for k in 0..40u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, k * 64, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, k * 64, 1);
     }
     assert_eq!(used(&jobs, job, Resource::KernelBytes), 40 * LEAF_BYTES);
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 64 * 5, 64 * 35, None),
+        vmos.range_begin(&mut jobs, id.id, 64 * 5, 64 * 35, None),
         Ok(true)
     );
-    let steps = run(&mut mm, &mut vmos, &mut jobs, job, id, |_, _, _| {});
+    let steps = run(&mut mm, &mut vmos, &mut jobs, job, id.id, |_, _, _| {});
     assert!(steps >= 30 / RANGE_STEP.min(30));
     assert_eq!(used(&jobs, job, Resource::KernelBytes), 10 * LEAF_BYTES);
     assert_eq!(used(&jobs, job, Resource::Pages), 10);
@@ -180,24 +203,35 @@ fn a_sparse_range_gives_every_leaf_back_exactly() {
 fn a_child_window_decommit_in_steps_makes_holes_that_read_zeros() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 300, job).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, 300, job, vmos.host_uids(1))
+        .unwrap();
     for p in 0..300u64 {
-        vmos.write(&mut mm, &mut jobs, src, p * PAGE, &[5]).unwrap();
+        vmos.write(&mut mm, &mut jobs, src.id, p * PAGE, &[5])
+            .unwrap();
     }
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 300, job, ChildMode::Private)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            300,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 300, ChildMode::Private);
-    assert_eq!(vmos.range_begin(&mut jobs, c, 10, 290, None), Ok(true));
-    let steps = run(&mut mm, &mut vmos, &mut jobs, job, c, |_, _, _| {});
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 300, ChildMode::Private);
+    assert_eq!(vmos.range_begin(&mut jobs, c.id, 10, 290, None), Ok(true));
+    let steps = run(&mut mm, &mut vmos, &mut jobs, job, c.id, |_, _, _| {});
     assert!(steps >= 280 / RANGE_STEP);
     let mut b = [1u8];
-    vmos.read(&mut mm, c, 100 * PAGE, &mut b).unwrap();
+    vmos.read(&mut mm, c.id, 100 * PAGE, &mut b).unwrap();
     assert_eq!(b, [0], "a hole shadows the parent's page");
-    vmos.read(&mut mm, c, 5 * PAGE, &mut b).unwrap();
+    vmos.read(&mut mm, c.id, 5 * PAGE, &mut b).unwrap();
     assert_eq!(b, [5], "outside the range the parent still shows");
     // the parent's pages are untouched
-    vmos.read(&mut mm, src, 100 * PAGE, &mut b).unwrap();
+    vmos.read(&mut mm, src.id, 100 * PAGE, &mut b).unwrap();
     assert_eq!(b, [5]);
 }
 
@@ -207,21 +241,34 @@ fn a_hole_in_a_child_needs_no_charge_because_the_children_index_was_paid_for_whe
     let mut lim = Limits::UNLIMITED;
     lim.pages = 64 * 30 * 2 + 40; // the source and the child, each charged whole (OD192), and a little over
     let job = jobs.create(JobId::ROOT, lim).unwrap();
-    let src = vmos.create_in(&mut jobs, 64 * 30, job).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
-    let c = vmos
-        .child_prepare(&mut jobs, src, 0, 64 * 30, job, ChildMode::Private)
+    let src = vmos
+        .create_in(&mut jobs, 64 * 30, job, vmos.host_uids(1))
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 64 * 30, ChildMode::Private);
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[1]).unwrap();
+    let c = vmos
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            64 * 30,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 64 * 30, ChildMode::Private);
     let before = (
         used(&jobs, job, Resource::Pages),
         used(&jobs, job, Resource::KernelBytes),
     );
-    assert_eq!(vmos.range_begin(&mut jobs, c, 0, 64 * 30, None), Ok(true));
+    assert_eq!(
+        vmos.range_begin(&mut jobs, c.id, 0, 64 * 30, None),
+        Ok(true)
+    );
     let mut batch = [0u64; RANGE_STEP];
     loop {
         let st = vmos
-            .range_step(&mut jobs, c, &mut batch, &|_, _| false)
+            .range_step(&mut jobs, c.id, &mut batch, &|_, _| false)
             .unwrap();
         vmos.range_free(&mut mm, &batch[..st.n]);
         exact(&vmos, &jobs, job);
@@ -233,8 +280,8 @@ fn a_hole_in_a_child_needs_no_charge_because_the_children_index_was_paid_for_whe
             break;
         }
     }
-    vmos.range_end(&mut mm, &mut jobs, c, true);
-    assert!(!vmos.is_busy(c));
+    vmos.range_end(&mut mm, &mut jobs, c.id, true);
+    assert!(!vmos.is_busy(c.id));
     assert_eq!(
         (
             used(&jobs, job, Resource::Pages),
@@ -249,27 +296,29 @@ fn a_hole_in_a_child_needs_no_charge_because_the_children_index_was_paid_for_whe
 fn a_shrink_in_steps_sets_the_size_at_once_and_clears_the_tail() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 400, job, true).unwrap();
-    vmos.set_resizable(id);
+    let id = vmos
+        .create_with(&mut jobs, 400, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
     for p in 0..400u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
     }
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 100, 400, Some(100)),
+        vmos.range_begin(&mut jobs, id.id, 100, 400, Some(100)),
         Ok(true)
     );
-    assert_eq!(vmos.pages(id), Some(100), "the new size holds at once");
+    assert_eq!(vmos.pages(id.id), Some(100), "the new size holds at once");
     let mut b = [0u8];
-    assert!(vmos.read(&mut mm, id, 200 * PAGE, &mut b).is_err());
-    run(&mut mm, &mut vmos, &mut jobs, job, id, |_, _, _| {});
+    assert!(vmos.read(&mut mm, id.id, 200 * PAGE, &mut b).is_err());
+    run(&mut mm, &mut vmos, &mut jobs, job, id.id, |_, _, _| {});
     assert_eq!(used(&jobs, job, Resource::Pages), 100);
     // growing: no busy, the size changes
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 100, 100, Some(300)),
+        vmos.range_begin(&mut jobs, id.id, 100, 100, Some(300)),
         Ok(false)
     );
-    assert_eq!(vmos.pages(id), Some(300));
-    assert!(!vmos.is_busy(id));
+    assert_eq!(vmos.pages(id.id), Some(300));
+    assert!(!vmos.is_busy(id.id));
 }
 
 #[test]
@@ -279,15 +328,20 @@ fn the_stepped_call_equals_the_one_shot_call() {
         for stepped in [false, true] {
             let (mut mm, mut vmos, mut jobs) = world();
             let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-            let id = vmos.create_with(&mut jobs, 700, job, true).unwrap();
+            let id = vmos
+                .create_with(&mut jobs, 700, job, true, vmos.host_uids(1))
+                .unwrap();
             for p in (0..700u64).step_by(3) {
-                put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+                put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
             }
             if stepped {
-                assert_eq!(vmos.range_begin(&mut jobs, id, first, end, None), Ok(true));
-                run(&mut mm, &mut vmos, &mut jobs, job, id, |_, _, _| {});
+                assert_eq!(
+                    vmos.range_begin(&mut jobs, id.id, first, end, None),
+                    Ok(true)
+                );
+                run(&mut mm, &mut vmos, &mut jobs, job, id.id, |_, _, _| {});
             } else {
-                vmos.decommit(&mut mm, &mut jobs, id, first, end - first)
+                vmos.decommit(&mut mm, &mut jobs, id.id, first, end - first)
                     .unwrap();
             }
             out.push((
@@ -304,30 +358,36 @@ fn the_stepped_call_equals_the_one_shot_call() {
 fn a_shrink_that_stops_short_gives_the_size_back() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 300, job, true).unwrap();
-    vmos.set_resizable(id);
+    let id = vmos
+        .create_with(&mut jobs, 300, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
     for p in 0..300u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
     }
     assert_eq!(
-        vmos.range_begin(&mut jobs, id, 100, 300, Some(100)),
+        vmos.range_begin(&mut jobs, id.id, 100, 300, Some(100)),
         Ok(true)
     );
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
+        .range_step(&mut jobs, id.id, &mut batch, &|_, _| false)
         .unwrap();
     vmos.range_free(&mut mm, &batch[..st.n]);
-    vmos.range_end(&mut mm, &mut jobs, id, false); // (the next step found no memory for its locks)
-    assert_eq!(vmos.pages(id), Some(300), "no tail is left past the size");
+    vmos.range_end(&mut mm, &mut jobs, id.id, false); // (the next step found no memory for its locks)
+    assert_eq!(
+        vmos.pages(id.id),
+        Some(300),
+        "no tail is left past the size"
+    );
     exact(&vmos, &jobs, job);
     // a repeat finishes the job
-    vmos.set_size(&mut mm, &mut jobs, id, 100).unwrap();
-    assert_eq!(vmos.pages(id), Some(100));
+    vmos.set_size(&mut mm, &mut jobs, id.id, 100).unwrap();
+    assert_eq!(vmos.pages(id.id), Some(100));
     assert_eq!(used(&jobs, job, Resource::Pages), 100);
-    vmos.set_size(&mut mm, &mut jobs, id, 300).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, id.id, 300).unwrap();
     let mut b = [9u8];
-    vmos.read(&mut mm, id, 250 * PAGE, &mut b).unwrap();
+    vmos.read(&mut mm, id.id, 250 * PAGE, &mut b).unwrap();
     assert_eq!(b, [0]);
 }
 
@@ -335,13 +395,16 @@ fn a_shrink_that_stops_short_gives_the_size_back() {
 fn the_last_close_of_a_big_vmo_drains_in_batches_with_the_ledger_exact_at_each() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 400, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 400, job, vmos.host_uids(1))
+        .unwrap();
     for p in 0..400u64 {
-        vmos.write(&mut mm, &mut jobs, id, p * PAGE, &[1]).unwrap();
+        vmos.write(&mut mm, &mut jobs, id.id, p * PAGE, &[1])
+            .unwrap();
     }
     let free = mm.db.free_count();
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
-    assert!(!vmos.exists(id), "the id is invalid at once");
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
+    assert!(!vmos.exists(id.id), "the id is invalid at once");
     assert_eq!(vmos.count(), 0);
     // nothing was credited yet, and the frames are still held: the ledger says exactly that
     assert_eq!(used(&jobs, job, Resource::Pages), 400);
@@ -368,19 +431,24 @@ fn a_dying_vmo_counts_one_range_queued_and_done() {
     use kcore::aspace::{DRAINS_DONE, DRAINS_QUEUED};
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let big = vmos.create_in(&mut jobs, 400, job).unwrap();
-    let small = vmos.create_in(&mut jobs, 4, job).unwrap();
+    let big = vmos
+        .create_in(&mut jobs, 400, job, vmos.host_uids(1))
+        .unwrap();
+    let small = vmos
+        .create_in(&mut jobs, 4, job, vmos.host_uids(1))
+        .unwrap();
     for p in 0..400u64 {
-        vmos.write(&mut mm, &mut jobs, big, p * PAGE, &[1]).unwrap();
+        vmos.write(&mut mm, &mut jobs, big.id, p * PAGE, &[1])
+            .unwrap();
     }
-    vmos.write(&mut mm, &mut jobs, small, 0, &[1]).unwrap();
+    vmos.write(&mut mm, &mut jobs, small.id, 0, &[1]).unwrap();
     let (q0, d0) = (DRAINS_QUEUED.load(SeqCst), DRAINS_DONE.load(SeqCst));
-    vmos.release(&mut mm, &mut jobs, big).unwrap();
+    vmos.release(&mut mm, &mut jobs, big.id).unwrap();
     assert!(
         DRAINS_QUEUED.load(SeqCst) > q0,
         "a big VMO's release queues a range"
     );
-    vmos.release(&mut mm, &mut jobs, small).unwrap();
+    vmos.release(&mut mm, &mut jobs, small.id).unwrap();
     let mut steps = 0;
     while vmos.drain_dying(&mut mm, &mut jobs, RANGE_STEP) {
         steps += 1;
@@ -394,37 +462,48 @@ fn a_dying_vmo_counts_one_range_queued_and_done() {
 }
 
 #[test]
-fn a_dying_vmos_slot_is_not_reused_until_it_is_empty_and_an_exhausted_one_is_retired() {
+fn a_dying_vmos_slot_is_not_reused_until_it_is_empty_and_an_exhausted_one_wraps() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.set_first_generation(u32::MAX);
-    let big = vmos.create_in(&mut jobs, 200, job).unwrap();
+    let big = vmos
+        .create_in(&mut jobs, 200, job, vmos.host_uids(1))
+        .unwrap();
     for p in 0..200u64 {
-        vmos.write(&mut mm, &mut jobs, big, p * PAGE, &[1]).unwrap();
+        vmos.write(&mut mm, &mut jobs, big.id, p * PAGE, &[1])
+            .unwrap();
     }
-    vmos.release(&mut mm, &mut jobs, big).unwrap();
+    vmos.release(&mut mm, &mut jobs, big.id).unwrap();
     // a new VMO must not land on the dying slot
-    let other = vmos.create_in(&mut jobs, 1, job).unwrap();
-    assert_ne!(other & 0xffff_ffff, big & 0xffff_ffff);
+    let other = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    assert_ne!(other.id & 0xffff_ffff, big.id & 0xffff_ffff);
     vmos.drain_all(&mut mm, &mut jobs);
-    // the exhausted slot is retired, not wrapped: the next one is still not it
-    let third = vmos.create_in(&mut jobs, 1, job).unwrap();
-    assert_ne!(third & 0xffff_ffff, big & 0xffff_ffff);
-    assert!(!vmos.exists(big));
+    // the exhausted slot wraps (VID2): the next VMO takes it, at generation 0, and the old id stays gone
+    let third = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    assert_eq!(third.id & 0xffff_ffff, big.id & 0xffff_ffff);
+    assert_eq!(third.id >> 32, 0, "generation 0 after the last");
+    assert!(!vmos.exists(big.id));
+    assert_eq!(vmos.uid(third.id), Some(third.uid));
 }
 
 #[test]
 fn frames_taken_but_not_freed_are_detached_and_the_ledger_counts_them() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 200, job, true).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 200, job, true, vmos.host_uids(1))
+        .unwrap();
     for p in 0..200u64 {
-        put(&mut mm, &mut vmos, &mut jobs, id, p, 1);
+        put(&mut mm, &mut vmos, &mut jobs, id.id, p, 1);
     }
-    assert_eq!(vmos.range_begin(&mut jobs, id, 0, 200, None), Ok(true));
+    assert_eq!(vmos.range_begin(&mut jobs, id.id, 0, 200, None), Ok(true));
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
+        .range_step(&mut jobs, id.id, &mut batch, &|_, _| false)
         .unwrap();
     // between the parts: out of the index and already credited (a RESERVE VMO is charged for what it commits), the frames still counted as taken
     assert_eq!(st.n, RANGE_STEP);
@@ -433,7 +512,7 @@ fn frames_taken_but_not_freed_are_detached_and_the_ledger_counts_them() {
     vmos.range_free(&mut mm, &batch[..st.n]);
     exact(&vmos, &jobs, job);
     assert_eq!(used(&jobs, job, Resource::Pages), 200 - RANGE_STEP as u64);
-    vmos.range_end(&mut mm, &mut jobs, id, true);
+    vmos.range_end(&mut mm, &mut jobs, id.id, true);
 }
 
 #[test]
@@ -441,19 +520,21 @@ fn the_last_close_between_two_steps_does_not_lose_the_credit_of_the_frames_taken
     // (the locks drop between the steps: a close on another hart may take the last handle in the gap; the call holds the VMO until it ends)
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 300, job, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, id, 0, 300).unwrap();
-    assert_eq!(vmos.range_begin(&mut jobs, id, 0, 300, None), Ok(true));
+    let id = vmos
+        .create_with(&mut jobs, 300, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 0, 300).unwrap();
+    assert_eq!(vmos.range_begin(&mut jobs, id.id, 0, 300, None), Ok(true));
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
+        .range_step(&mut jobs, id.id, &mut batch, &|_, _| false)
         .unwrap();
     // the last handle goes now: the VMO stays (the call holds it), nothing is freed or lost
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     vmos.range_free(&mut mm, &batch[..st.n]);
     exact(&vmos, &jobs, job);
     assert_eq!(used(&jobs, job, Resource::Pages), 300 - st.n as u64);
-    vmos.range_end(&mut mm, &mut jobs, id, true);
+    vmos.range_end(&mut mm, &mut jobs, id.id, true);
     vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(
         used(&jobs, job, Resource::Pages),
@@ -469,14 +550,19 @@ fn a_step_covers_at_most_the_span_however_sparse_the_vmo_is() {
     // (B scans the mappings' page tables over the span of a step: a sparse VMO must not give it all of the range at once)
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_with(&mut jobs, 10_000, job, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, id, 9_999, 1).unwrap();
-    assert_eq!(vmos.range_begin(&mut jobs, id, 0, 10_000, None), Ok(true));
+    let id = vmos
+        .create_with(&mut jobs, 10_000, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 9_999, 1).unwrap();
+    assert_eq!(
+        vmos.range_begin(&mut jobs, id.id, 0, 10_000, None),
+        Ok(true)
+    );
     let mut batch = [0u64; RANGE_STEP];
     let (mut steps, mut freed) = (0, 0);
     loop {
         let st = vmos
-            .range_step(&mut jobs, id, &mut batch, &|_, _| false)
+            .range_step(&mut jobs, id.id, &mut batch, &|_, _| false)
             .unwrap();
         assert!(
             st.next - st.lo <= kcore::aspace::RANGE_SPAN,
@@ -490,7 +576,7 @@ fn a_step_covers_at_most_the_span_however_sparse_the_vmo_is() {
             break;
         }
     }
-    vmos.range_end(&mut mm, &mut jobs, id, true);
+    vmos.range_end(&mut mm, &mut jobs, id.id, true);
     assert_eq!(freed, 1);
     assert_eq!(
         steps,

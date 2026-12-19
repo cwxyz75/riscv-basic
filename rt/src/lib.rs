@@ -13,6 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub use abi;
 
 #[cfg(feature = "heap")]
+pub mod aread;
+#[cfg(feature = "heap")]
 pub mod blk;
 #[cfg(feature = "heap")]
 pub mod clock;
@@ -28,8 +30,6 @@ pub mod launch;
 pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
-#[cfg(feature = "heap")]
-pub mod offload;
 #[cfg(feature = "heap")]
 pub mod pipeline;
 pub mod random;
@@ -867,6 +867,27 @@ pub mod sys {
             [vmo as usize, offset as usize, buf as usize, len, 0, 0],
         )
     }
+    /// `vmo_read_async(vmo, offset, length, job) -> request` (AVR2): a read request (READABLE when complete; closing its handle cancels it). `job` 0 is the caller's own.
+    pub fn vmo_read_async(vmo: u64, offset: u64, length: u64, job: u64) -> Ret {
+        syscall(
+            VMO_READ_ASYNC,
+            [
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                job as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): `a1` is the read's outcome (0 for OK, else the status code) and `a2` the bytes copied.
+    pub fn vmo_read_result(request: u64, buf: *mut u8, capacity: usize) -> Ret {
+        syscall(
+            VMO_READ_RESULT,
+            [request as usize, buf as usize, capacity, 0, 0, 0],
+        )
+    }
     /// `vmo_read` made again for as long as it answers RETRY. A page of a pager's VMO (a client's, or the swap area's for a page that went out) is not there
     /// when the call finds it: the call waits for the page and answers RETRY, which means the page has arrived and nothing was copied (SYSCALLS.md, AC6), so
     /// the caller asks again. Each RETRY follows a wait that ended because a page arrived; a wait that is ended by `thread_interrupt`, a kill or the pager's
@@ -889,8 +910,8 @@ pub mod sys {
         }
     }
     /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more), each made again on RETRY (a page that was not there is now): the
-    /// first failing piece's status, or 0. It waits for as long as a pager takes to supply a page of the VMO: a server calls it on a client's VMO only in a
-    /// thread that may wait (`rt::offload`).
+    /// first failing piece's status, or 0. It waits for as long as a pager takes to supply a page of the VMO: a server never calls it on a client's VMO: it makes
+    /// read requests (`crate::aread`).
     pub fn vmo_read_all(vmo: u64, offset: u64, buf: &mut [u8]) -> i32 {
         let mut at = 0usize;
         while at < buf.len() {
@@ -1332,6 +1353,25 @@ pub mod sys {
             THREAD_SET_SCHED,
             [thread as usize, priority as usize, flags as usize, 0, 0, 0],
         )
+    }
+    /// Set a thread's timer slack alone (`thread_set_sched` with `SLACK` and priority 0: the base priority and the round-robin bit are kept), in nanoseconds with no
+    /// maximum, applied from its next sleep; 0 sets what the thread was made with (its creator's slack); `u64::MAX` is INVALID_ARGS. `thread` 0 is the caller.
+    pub fn thread_set_slack(thread: u64, slack: u64) -> Ret {
+        syscall(
+            THREAD_SET_SCHED,
+            [
+                thread as usize,
+                0,
+                abi::sched_flags::SLACK as usize,
+                slack as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// A thread's timer slack as set (`a1`, nanoseconds; 0 once it has ended); handle 0 names the calling thread: the THREAD topic.
+    pub fn thread_slack(thread: u64) -> Ret {
+        thread_record(thread).map_or_else(|e| e, |r| ok(r.timer_slack, 0))
     }
     pub fn job_kill(job: u64, code: i32) -> Ret {
         syscall(JOB_KILL, [job as usize, code as usize, 0, 0, 0, 0])
@@ -1817,7 +1857,8 @@ pub mod sys {
             [thread as usize, kind as usize, buf as usize, len, 0, 0],
         )
     }
-    /// Reserved (T56): always NOT_SUPPORTED for a valid thread handle.
+    /// End the blocking call `thread` is in (`object_wait`, `port_wait`, `futex_wait`, `channel_call`) with INTERRUPTED; a thread in none has its next blocking call ended so (the interrupt stays pending). Needs MANAGE on
+    /// the thread. A signal handler's wait and the C library's cancellation use it (SIG4); no server uses it to end a read of a client's memory (that is a read request, `crate::aread`).
     pub fn thread_interrupt(thread: u64) -> Ret {
         syscall(THREAD_INTERRUPT, [thread as usize, 0, 0, 0, 0, 0])
     }

@@ -647,7 +647,7 @@ fn names_and_nodes_are_charged_so_the_tree_cannot_outgrow_its_budget() {
     let mut again = format!("{:05}", 99999).into_bytes();
     again.resize(255, b'n');
     assert!(fs.mkdir(ROOT, &again).is_ok());
-    assert_eq!(fs.meta_used(), before + 255 + 96);
+    assert_eq!(fs.meta_used(), before + 255 + 112);
     // short names are cheap: the node limit is what stops them
     let mut fs = Fs::new(Limits::default());
     let mut n = 0;

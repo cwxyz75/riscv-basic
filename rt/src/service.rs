@@ -276,6 +276,37 @@ impl<C> Core<C> {
         ok
     }
 
+    /// Bind the read request [`crate::aread::Reader::handle`] names under `key` (top bit set, like every key that is not a connection's): `ONESHOT` for READABLE, so
+    /// the completion arrives once, in [`Service::other_event`] (`key`, the signals), and carries no payload. Call it after [`crate::aread::Reader::start`] and again
+    /// whenever [`crate::aread::Advance::rebind`] says so (a spent or replaced request's binding is gone: the key is free). `false` if the reader has no request or the
+    /// port cannot bind it (`QUOTA`, `NO_MEMORY`: the caller ends the read, dropping the reader, which cancels it).
+    pub fn bind_read(&mut self, r: &crate::aread::Reader, key: u64) -> bool {
+        r.handle().is_some_and(|h| self.bind_request(h, key))
+    }
+
+    /// [`Core::bind_read`] for the request a [`crate::spawn::Load`] waits for.
+    pub fn bind_load(&mut self, l: &crate::spawn::Load, key: u64) -> bool {
+        l.handle().is_some_and(|h| self.bind_request(h, key))
+    }
+
+    /// Arm the `ONESHOT` binding of `key` again: the request it names reported and was not complete when taken ([`crate::aread::Advance`] with `Pending` and no
+    /// `rebind`), so its binding, which a report disarms and only the closing of its handle ends, must be armed to report once more.
+    pub fn rearm_read(&mut self, key: u64) -> bool {
+        crate::aread::rearm(self.port, key)
+    }
+
+    fn bind_request(&mut self, handle: u64, key: u64) -> bool {
+        sys::port_bind_flags(
+            self.port,
+            handle,
+            signals::READABLE,
+            key,
+            abi::port_flags::ONESHOT,
+        )
+        .status
+            == 0
+    }
+
     pub fn unwatch_backend(&mut self, key: u64) {
         if self.backends.remove(&key) {
             sys::port_unbind(self.port, key);

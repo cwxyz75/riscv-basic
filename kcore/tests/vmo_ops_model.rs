@@ -55,9 +55,11 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
         let mut models: Vec<Model> = vec![];
         for (slot, &base) in BASES.iter().enumerate() {
             let pages = 2 + rng.below(MAXP - 2);
-            let id = vmos.create_in(&mut jobs, pages, job).unwrap();
-            vmos.set_resizable(id);
-            assert!(vmos.is_resizable(id));
+            let id = vmos
+                .create_in(&mut jobs, pages, job, vmos.host_uids(1))
+                .unwrap();
+            vmos.set_resizable(id.id);
+            assert!(vmos.is_resizable(id.id));
             for a in asp.iter_mut() {
                 a.map_region(&mut vmos, base, pages, id, 0, Perms::RW)
                     .unwrap();
@@ -97,7 +99,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                         held.push(mm.db.alloc().unwrap());
                     }
                     let data = vec![val; (n * PAGE) as usize];
-                    match vmos.write(&mut mm, &mut jobs, id, first * PAGE, &data) {
+                    match vmos.write(&mut mm, &mut jobs, id.id, first * PAGE, &data) {
                         Ok(()) => {
                             for p in first..first + n {
                                 models[v].pages[p as usize] = Some(val);
@@ -120,7 +122,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                     // write a byte to a page
                     let p = rng.below(size);
                     let val = 1 + rng.below(250) as u8;
-                    vmos.write(&mut mm, &mut jobs, id, p * PAGE, &[val])
+                    vmos.write(&mut mm, &mut jobs, id.id, p * PAGE, &[val])
                         .unwrap();
                     models[v].pages[p as usize] = Some(val);
                 }
@@ -150,7 +152,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                     for a in asp.iter_mut() {
                         a.unmap_vmo_pages(&mut mm, id, first, n);
                     }
-                    vmos.decommit(&mut mm, &mut jobs, id, first, n).unwrap();
+                    vmos.decommit(&mut mm, &mut jobs, id.id, first, n).unwrap();
                     for p in first..first + n {
                         models[v].pages[p as usize] = None;
                         // (only inside the base region: past its end the address belongs to the offset mapping, checked below)
@@ -170,7 +172,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                             a.unmap_vmo_pages(&mut mm, id, new, size - new);
                         }
                     }
-                    vmos.set_size(&mut mm, &mut jobs, id, new).unwrap();
+                    vmos.set_size(&mut mm, &mut jobs, id.id, new).unwrap();
                     models[v].pages.resize(new as usize, None);
                     sizes[v] = new;
                     // a touch past the new end, inside the mapping (which kept its length), is refused and maps nothing
@@ -193,7 +195,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                 }
                 _ => {
                     // a non-resizable VMO refuses to resize (checked on a fresh one)
-                    let plain = vmos.create(&mut jobs, 2);
+                    let plain = vmos.create(&mut jobs, 2).id;
                     assert_eq!(
                         vmos.set_size(&mut mm, &mut jobs, plain, 4),
                         Err(kcore::aspace::VmoError::NotResizable)
@@ -205,14 +207,14 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
             let mut committed = 0u64;
             for (i, m) in models.iter().enumerate() {
                 for (p, expect) in m.pages.iter().enumerate() {
-                    let got = read_page(&mut mm, &mut vmos, ids[i], p as u64);
+                    let got = read_page(&mut mm, &mut vmos, ids[i].id, p as u64);
                     assert_eq!(got, expect.unwrap_or(0), "{ctx}: vmo {i} page {p}");
                     if expect.is_some() {
                         committed += 1;
                     }
                 }
                 assert_eq!(
-                    vmos.committed_pages(ids[i]),
+                    vmos.committed_pages(ids[i].id),
                     Some(m.pages.iter().filter(|x| x.is_some()).count() as u64),
                     "{ctx}"
                 );
@@ -221,7 +223,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
             vmos.audit_maps(&asp.iter().collect::<Vec<_>>())
                 .unwrap_or_else(|e| panic!("{ctx}: {e}"));
             // (OD192) the ledger is what the VMOs were charged: their whole sizes, whatever is committed; a touch charges nothing more
-            let sizes: u64 = ids.iter().map(|&id| vmos.pages(id).unwrap()).sum();
+            let sizes: u64 = ids.iter().map(|&id| vmos.pages(id.id).unwrap()).sum();
             assert_eq!(
                 jobs.usage(job).unwrap().get(Resource::Pages),
                 sizes,
@@ -250,7 +252,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                         if let Some(t) = a.table().translate(&mm, base + p * PAGE) {
                             assert_eq!(
                                 Some(t.pfn),
-                                vmos.frame(ids[i], p),
+                                vmos.frame(ids[i].id, p),
                                 "{ctx}: space {ai} vmo {i} page {p} maps a frame the VMO does not hold"
                             );
                             *mappers.entry(t.pfn).or_default() += 1;
@@ -263,7 +265,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
                             if let Some(t) = a.table().translate(&mm, base + p * PAGE) {
                                 assert_eq!(
                                     Some(t.pfn),
-                                    vmos.frame(ids[i], p + 1),
+                                    vmos.frame(ids[i].id, p + 1),
                                     "{ctx}: the offset mapping of vmo {i} page {}",
                                     p + 1
                                 );
@@ -291,7 +293,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
             for a in asp.iter_mut() {
                 a.unmap_region(&mut mm, &mut vmos, &mut jobs, base).unwrap();
             }
-            vmos.release(&mut mm, &mut jobs, ids[v]).unwrap();
+            vmos.release(&mut mm, &mut jobs, ids[v].id).unwrap();
         }
         for a in asp {
             a.destroy(&mut mm, &mut vmos, &mut jobs);

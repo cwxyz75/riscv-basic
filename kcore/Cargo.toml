@@ -10,6 +10,13 @@ abi = { path = "../abi" }
 iommucore = { path = "../iommucore" }
 
 [features]
+# AVR6: the boot tests' knobs in the swap code (`kcore::swap::knobs`: `debug_stat2` 404 and 405). Only the test kernels turn it on; the production kernel has none of that code.
+test-knobs = []
+# AVR6b's negative controls (`tests/table_alloc_fail.rs` must fail with each): the tables' frames are not taken first (a refusal in the walk panics), and the frames taken before a refusal are not given back.
+fault-tables-count-then-expect = []
+fault-tables-keep-chain = []
+# AVR6b: a pager index's best priority is the greatest seen since it was last empty, not the best of the waiters linked now (`ksys/tests/swap_flush.rs` must fail).
+fault-prio-max-ever = []
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []
@@ -297,9 +304,41 @@ fault-dead-peers-store = []
 # (OMM1: `tests/pager_waitlist.rs` (loom, shuttle) must FAIL with each) the supplier ends the waits before it moves the frames (a waiter that looked
 # before the move sleeps for good); the waiter links without the presence check in the same hold of the pager's lock (a waiter that looked before the
 # move links after the end); the flusher writes the oldest request without the sending claim (two flushers write it twice)
+# (AVR1) `tests/pager_events_loom.rs` (loom, shuttle) must FAIL with each: the reader loads the flush mark before it takes its message (a mark stored between the two is
+# missed: the request is left unsent with room in the queue); the death ends the waiters before it clears `alive` (a waiter that registers between the two is never ended).
+# `tests/dead_pager_scan.rs` (shuttle) must FAIL with `fault-pager-dead-store`: the stack of dead pagers is taken with a load and a store, not a swap (a pager listed between
+# the two is lost). `tests/pager_index.rs` must FAIL with `fault-pager-range-from-first` (a range end walks from the first entry: the step test at 100,000) and with
+# `fault-pager-no-handover` (an entry that leaves does not pass its request to the next waiter of its page: the model).
+# (AVR6) `tests/swap_starved_loom.rs` (loom, shuttle) must FAIL with `fault-starved-count-first`: the entry to the starved state loads the writes in flight before it sets the
+# area's mark (a write answered between the two sees no mark, and the entry saw the count before the answer lowered it).
+fault-starved-count-first = []
+# (AVR6) `kcore/tests/swap_events.rs` (a model over `kcore::starved`'s own decision) and `ksys/tests/swap_flush.rs`
+# (`a_read_with_no_frame_and_nothing_in_flight_is_no_memory_at_once`) must FAIL with `fault-swap-keep-s5`: a read that finds no frame with nothing in flight keeps its
+# waiters, which no event will end.
+fault-swap-keep-s5 = []
+# (AVR6) a write's answer flushes only its own area: a read starved on another area is never begun (`kcore::starved::answer_set`;
+# `ksys/tests/swap_flush.rs`'s `a_write_answered_on_another_area_begins_the_starved_read` must FAIL).
+fault-swap-flush-own-only = []
+# (AVR6) the entry's one more try is the flush's, not the page's (`kcore::starved::Entry::decide`): `ksys/tests/swap_flush.rs`'s `the_fresh_try_is_per_page` must FAIL.
+fault-starved-entry-global = []
+fault-pager-mark-load-first = []
+fault-pager-no-again = []
+fault-area-no-again = []
+fault-pager-refused-sticky = []
+fault-pager-end-before-alive = []
+fault-pager-dead-store = []
+fault-pager-range-from-first = []
+fault-pager-no-handover = []
 fault-pager-end-before-move = []
 fault-pager-link-unchecked = []
 fault-pager-no-claim = []
+# (AVR2) `tests/aread_loom.rs` (loom) must FAIL with each: a step's last move that does not look at the closed mark (`fault-aread-complete-closed`: a request closed during its last step is completed and never freed), a registration that does not
+# look at it (`fault-aread-register-closed`: a closed request is linked in a pager's index and the stepper's record is freed under it), and a close that frees a request a step is running (`fault-aread-free-stepping`: a use after free).
+fault-aread-complete-closed = []
+fault-aread-register-closed = []
+fault-aread-free-stepping = []
+# (AVR2) a pager VMO that goes leaves no note (`fault-aread-no-gone-note`): the requests waiting on it are never ended (the host's `aread_calls` and the suite's mapping-drop test must FAIL)
+fault-aread-no-gone-note = []
 # (OMM2: `tests/fence_model.rs` (loom, shuttle) must FAIL with each) a fence sleeper's join looks at `WALKS_ENDED` and the walker in one hold of the
 # family's lock and links in another (an end between them leaves it linked for good); a walk's end collects its sleepers before its last section bumps
 # `WALKS_ENDED` (a sleeper that looks between them joins a walk whose end has passed)

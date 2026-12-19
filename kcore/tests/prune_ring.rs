@@ -34,8 +34,9 @@ fn the_ring_never_misses_a_free_that_overlaps() {
         let big = rng.chance(10);
         let n = 1 + rng.below(if big { 3000 } else { 40 });
         a.reserve_tables(&mut mm, &mut jobs, job, start, n).unwrap();
-        let vmo = vmos.create(&mut jobs, n);
-        a.map_region(&mut vmos, start, n, vmo, 0, Perms::RW)
+        let vmo = vmos.create(&mut jobs, n).id;
+        let vr_1738 = vmos.vr(vmo);
+        a.map_region(&mut vmos, start, n, vr_1738, 0, Perms::RW)
             .unwrap();
         vmos.release(&mut mm, &mut jobs, vmo).unwrap();
         a.unmap_region(&mut mm, &mut vmos, &mut jobs, start)
@@ -110,8 +111,10 @@ fn a_free_outside_the_range_does_not_count() {
         a.reserve_tables(&mut mm, &mut jobs, job, at, 4).unwrap();
     }
     let since = a.prune_gen();
-    let vmo = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, far, 4, vmo, 0, Perms::RW).unwrap();
+    let vmo = vmos.create(&mut jobs, 4).id;
+    let vr_4663 = vmos.vr(vmo);
+    a.map_region(&mut vmos, far, 4, vr_4663, 0, Perms::RW)
+        .unwrap();
     vmos.release(&mut mm, &mut jobs, vmo).unwrap();
     a.unmap_region(&mut mm, &mut vmos, &mut jobs, far).unwrap();
     assert!(a.release_tables(&mut mm, &mut jobs, job, far, 4) > 0);

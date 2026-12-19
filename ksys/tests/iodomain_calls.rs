@@ -870,19 +870,23 @@ fn evacuate(h: &mut Host<'_>, f: u16) -> bool {
         .map(|g| g != f && !h.harts.offline[usize::from(g)])
         .collect();
     let asked = &mut h.harts.asked;
+    let vecs = &mut h.vecs;
     let r = h.ids.evacuate(
         f,
         |g| usable[usize::from(g)],
-        |c| match c {
-            kcore::msiid::Evacuated::Cancelled { at, .. } => {
-                asked.insert(at.hart);
-            }
-            kcore::msiid::Evacuated::Moved { to, .. } => {
-                asked.insert(to.hart);
-            }
-            kcore::msiid::Evacuated::Replaced { from, to, .. } => {
-                asked.insert(from.hart);
-                asked.insert(to.hart);
+        |c| {
+            vecs.note_evacuated(&c);
+            match c {
+                kcore::msiid::Evacuated::Cancelled { at, .. } => {
+                    asked.insert(at.hart);
+                }
+                kcore::msiid::Evacuated::Moved { to, .. } => {
+                    asked.insert(to.hart);
+                }
+                kcore::msiid::Evacuated::Replaced { from, to, .. } => {
+                    asked.insert(from.hart);
+                    asked.insert(to.hart);
+                }
             }
         },
     );
@@ -945,11 +949,11 @@ fn iodomain_grant_vector_rows() {
         Rights(Rights::IODOMAIN.0 & !DomainRights::IO_GRANT.bits()),
     );
     assert_eq!(h.err(g, [all_but, 0, 0, 0, 0, 0]), Status::AccessDenied);
-    for bad in [256, 1 << 16, 1 << 32, u64::MAX] {
+    for bad in [2048, 1 << 16, 1 << 32, u64::MAX] {
         assert_eq!(h.err(g, [d, bad, 0, 0, 0, 0]), Status::InvalidArgs, "{bad}");
     }
     assert_eq!(
-        h.err(g, [drv, 256, 0, 0, 0, 0]),
+        h.err(g, [drv, 2048, 0, 0, 0, 0]),
         Status::AccessDenied,
         "ACCESS_DENIED before INVALID_ARGS"
     );
@@ -970,16 +974,21 @@ fn iodomain_grant_vector_rows() {
         "granted and live"
     );
     assert_eq!(
-        h.err(g, [d, 256, 0, 0, 0, 0]),
+        h.err(g, [d, 2048, 0, 0, 0, 0]),
         Status::InvalidArgs,
         "INVALID_ARGS before BAD_STATE"
     );
-    let (y, _) = h.grant(d, 255);
+    // (a device has MSI-X's 2048 vectors, IOL5: the last one, and one past the old 256)
+    let (z, addr) = h.grant(d, 300);
+    assert_eq!(addr, kcore::iodomain::IoDomains::vector_address(300));
+    let (y, addr) = h.grant(d, 2047);
+    assert_eq!(addr, kcore::iodomain::IoDomains::vector_address(2047));
     assert_ne!(x, y);
+    assert_ne!(x, z);
     // a destroyed domain grants nothing
     h.ok(nr::IODOMAIN_DESTROY, [d, 0, 0, 0, 0, 0]);
     assert_eq!(h.err(g, [d, 4, 0, 0, 0, 0]), Status::BadState);
-    assert_eq!(h.err(g, [d, 256, 0, 0, 0, 0]), Status::InvalidArgs);
+    assert_eq!(h.err(g, [d, 2048, 0, 0, 0, 0]), Status::InvalidArgs);
     // its vectors are dead: acknowledgement is BAD_STATE, and they never fire
     assert_eq!(
         h.err(nr::INTERRUPT_ACK, [x, 0, 0, 0, 0, 0]),
@@ -2527,5 +2536,111 @@ fn a_close_of_the_payers_job_handle_during_a_domain_or_dma_creation_leaves_its_r
             "call {n}: the record goes with it"
         );
     }
+    assert!(h.timeouts.is_empty());
+}
+
+/// IOL5: the last handle of a domain with 130 granted vectors: the destruction's first step clears the enable bits 64 a hold with an interrupt window between (three holds,
+/// and a window after each but the last, at least two), the windows find the domain refusing a second destroyer and offering the device worker nothing, and everything
+/// comes back.
+#[test]
+fn closing_a_domain_with_many_vectors_takes_its_holds_in_windows_and_leaves_nothing() {
+    let mem = IoMem::default();
+    // (a handle table for 130 interrupt objects)
+    let mut h = Host::with_world(&mem, common::world_with_frames(256, 2048));
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let d = h.ok(nr::IODOMAIN_CREATE, [res, 7, job, 0, 0, 0]).0.unwrap();
+    let mut irqs = vec![];
+    for k in 0..130 {
+        irqs.push(h.grant(d, k).0);
+    }
+    assert_eq!(h.store.stats().vectors, 130);
+    let before = h.probes;
+    h.close(d);
+    assert!(
+        h.probes - before >= 2,
+        "{} windows for 130 vectors",
+        h.probes - before
+    );
+    for i in irqs {
+        h.close(i);
+    }
+    assert_eq!(h.store.stats().vectors, 0, "no vector is left counted");
+    // (the device can be claimed again)
+    let d2 = h.domain(res, 7);
+    h.close(d2);
+    assert!(h.timeouts.is_empty());
+}
+
+/// IOL6: a map whose range goes above the allocator's first chunk (128 MiB of the window; the interrupt window takes 8 MiB of it) is charged the chunk it
+/// makes, in the domain's job's kernel bytes, before anything is changed: with the limit one byte short of the record, the tables and the chunk, it is QUOTA and
+/// the job, the I/O pages, the VMO's holders and the frames are as they were; with the byte it maps, the address is in the second chunk, and the chunk is
+/// credited when the domain is destroyed.
+#[test]
+fn a_map_above_the_made_chunks_is_charged_its_chunks_and_a_refusal_changes_nothing() {
+    use kcore::iodomain::{
+        chunk_need, table_prepay, IOVA_CHUNK_BYTES, IOVA_GROUP_BYTES, MAPPING_BYTES,
+    };
+    const PAGES: u64 = 30_721; // from page 2048 of the window: one page into the second chunk
+    let mem = IoMem::default();
+    let mut h = Host::with_world(&mem, world_with_frames(64, 40_000));
+    h.w.vmos.set_dma_total_cap(40_000);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let j = h.job_of(job);
+    let free = h.w.mm.db.free_count();
+    let nothing = h.kernel_bytes(j);
+    let d = h.ok(nr::IODOMAIN_CREATE, [res, 7, job, 0, 0, 0]).0.unwrap();
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, PAGES, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let base = h.kernel_bytes(j);
+    let (chunks, groups) = chunk_need(PAGES);
+    let chunk_bytes = IOVA_CHUNK_BYTES * chunks as u64 + IOVA_GROUP_BYTES * groups as u64;
+    let rest = MAPPING_BYTES + table_prepay(PAGES) * 4096;
+    let set_kernel_bytes = |h: &mut Host<'_>, kb: u64| {
+        let u = UNLIMITED;
+        let rec: Vec<u8> = [u, u, u, u, u, u, kb, u, 0, 0, u, u]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        h.w.poke(BASE, &rec);
+        h.ok(nr::JOB_SET_LIMITS, [job, BASE, rec.len() as u64, 0, 0, 0]);
+    };
+    set_kernel_bytes(&mut h, base + rest + chunk_bytes - 1);
+    let refs = h.w.vmos.refs(h.vmo_id(v));
+    let frames = h.w.mm.db.free_count();
+    let st = h.err(nr::IODOMAIN_MAP, [d, v, 0, PAGES, 1, 0]);
+    assert_eq!(st, Status::Quota, "the chunk's bytes do not fit");
+    assert_eq!(h.kernel_bytes(j), base, "nothing is charged");
+    assert_eq!(h.io_used(j), 0);
+    assert_eq!(h.w.vmos.refs(h.vmo_id(v)), refs, "no hold is left");
+    assert_eq!(h.w.mm.db.free_count(), frames, "no frame is taken");
+    set_kernel_bytes(&mut h, base + rest + chunk_bytes);
+    let iova = h.map(d, v, 0, PAGES, 1);
+    assert_eq!(
+        iova,
+        (1 << 40) + 2048 * 4096,
+        "from the bottom of the DMA part, into the second chunk"
+    );
+    assert!(
+        h.kernel_bytes(j) >= base + IOVA_CHUNK_BYTES,
+        "the chunk stays charged while the domain lives"
+    );
+    h.ok(nr::IODOMAIN_UNMAP, [d, iova, PAGES, 0, 0, 0]);
+    assert!(
+        h.kernel_bytes(j) >= base + IOVA_CHUNK_BYTES,
+        "an unmap keeps the chunk (a later map reuses it)"
+    );
+    h.close(d);
+    h.close(v);
+    assert_eq!(
+        h.kernel_bytes(j),
+        nothing,
+        "the chunk is credited with the domain"
+    );
+    h.close(job);
+    assert_eq!(h.w.mm.db.free_count(), free, "every frame is back");
     assert!(h.timeouts.is_empty());
 }

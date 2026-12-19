@@ -370,7 +370,7 @@ fn setup_with(attach_now: bool) -> Setup {
     let base_free = w.mm.db.free_count();
     let d = ready(&mut w, DID, JobId::ROOT);
     let dom_free = w.mm.db.free_count();
-    let ids = MsiIds::new(usize::from(HARTS), NUM_IDS).unwrap();
+    let ids = MsiIds::with_routes(usize::from(HARTS), NUM_IDS, 64).unwrap();
     let free_ids = ids.free_total();
     // (each object's slot is under a lock of its own, the checker's: the readers take it with no lock of the model beside it, as the kernel's `OBJ` is)
     let objs = kcore::ipc::KOwned::new();
@@ -998,6 +998,17 @@ fn shuttle_attach_with_a_message_in_the_arm() {
             10276446380192493814,
             17446678913546414031,
             17459181969329381623,
+            // (the io-vmo-async epic moved them again: ten more, found by replaying 30,000 seeds one schedule each, about one in 2,500)
+            10383044421002099391,
+            2327703059124228231,
+            12468069171038163068,
+            7717529270655269379,
+            5604237065121416995,
+            14569810502733388875,
+            7259220649779173507,
+            15894586620384190101,
+            4921939841627808740,
+            3400223118659728367,
         ],
     ); // (`fault-attach-split-takes`; taken again after ODV4's route words (`aim`) moved the schedules)
     shuttle::check_random(model, SCHEDULES);

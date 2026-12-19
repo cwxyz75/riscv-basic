@@ -1,31 +1,41 @@
-//! The rules of pager-backed memory (MM9, KERNEL-V1-SPEC 4.4; OMM1): which page of a pager's VMOs is asked for, which threads wait for it, and what
-//! ends a wait. Pure: the kernel blocks and wakes the threads, keeps the list (`klock::waitlist`, an intrusive list of nodes on the waiters' own stacks,
-//! under the pager object's `OBJ`) and writes the request messages; this decides what is requested (once per page, not once per waiter), who a supply,
-//! a failure or the pager's death ends, and that every waiter is ended exactly once.
+//! The rules of pager-backed memory (MM9, KERNEL-V1-SPEC 4.4; OMM1; AVR1): which page of a pager's VMOs is asked for, which threads wait for it, and what
+//! ends a wait. Pure: the kernel blocks and wakes the threads, keeps the index (`klock::waitlist::WaitIndex`, an intrusive tree of nodes on the waiters' own
+//! stacks, under the pager object's `OBJ`) and writes the request messages; this decides what is requested (once per page, not once per waiter), who a
+//! supply, a failure or the pager's death ends, and that every waiter is ended exactly once.
 //!
-//! The rules are functions over [`Waiters`], an abstract sequence of waiter records in the order they linked (oldest first), so the host tests run them
-//! over a `Vec` model ([`VecWaiters`]) and over the real list alike.
+//! **The index** (AVR1, OD416). A pager's waiters are not a list that every rule walks. They are an **ordered map of page entries** keyed by
+//! `(VMO uid, page)`: a red-black tree with parent links (no recursion, no allocation), whose nodes are the waiters' own records. The first waiter of a
+//! page is the tree's node for it (the *entry*); the later waiters of the same page hang with it on a circular doubly linked **ring** in arrival order.
+//! When the entry leaves and the ring is not empty, the next waiter takes its place in the tree in O(1) (the same key: a node replacement, no
+//! rebalancing). The request state ([`REQ_NONE`], [`REQ_UNSENT`], [`REQ_SENDING`]) belongs to the entry, and a hand-over carries it. The entries whose request
+//! is unsent are also on a first-come doubly linked list, and the one being written is remembered by the head (`sending`).
 //!
-//! * **Once per page.** The first waiter of `(vmo, page)` links with its request **unsent** ([`REQ_UNSENT`]); a later one finds a linked waiter of the
-//!   same key and links with **none**. "Requested" is derived: a linked waiter names the page.
-//! * **Oldest first.** The list is the order of the requests: a flusher [`claim`]s the oldest unsent request (it becomes **sending**, [`REQ_SENDING`]),
-//!   writes it with no lock held, and says how it went ([`claim_done`]): written (none) or not (unsent again: the channel is full). One claim at a time per
-//!   pager ([`Waiters::claimed`]): a second flusher stops, so the requests go out in their order.
+//! Costs (n pages waited for at the pager): [`link`] and [`cancel`] O(log n); [`claim`], [`claim_done`], [`has_unsent`], [`count`] and [`pending_pages`] O(1);
+//! [`end_range`] O(log n + waiters ended), in batches of [`BATCH`] a hold. No rule walks every waiter: each ender names a key range.
+//!
+//! The rules are functions over [`Waiters`], an abstract arena of waiter records (a node is a nonzero word, 0 is none), so the host tests run them over an
+//! arena of their own ([`ArenaWaiters`]) and over the real intrusive records alike.
+//!
+//! * **Once per page.** The first waiter of `(vmo, page)` links with its request **unsent**; a later one joins the ring with **none**.
+//! * **First come.** A flusher [`claim`]s the first unsent request (it becomes **sending**), writes it with no lock held, and says how it went
+//!   ([`claim_done`]): written (none) or not (unsent again, at the front: the channel is full). One claim at a time per pager: a second flusher stops, so the
+//!   requests go out in the order they were made.
 //! * **Cancel** (killed, interrupted): the node leaves; a request it carried (unsent or sending) passes to the next waiter of the page, if one.
-//! * **End** (a supply, a failure, the pager's death, a shrink, a swap answer, a write that frees room): matching nodes leave, each with its result stored
-//!   **last** (`Release`); their threads are copied out in batches of [`BATCH`] for the ender to wake once it let go of the lock. The ender never touches
-//!   a node after its result: the waiter may free it as soon as it sees one.
+//! * **End** (a supply, a failure, the pager's death, a shrink, a swap answer, a write that frees room): the waiters of the named pages leave, each with its
+//!   result stored **last** (`Release`); their threads are copied out in batches of [`BATCH`] for the ender to wake once it let go of the lock. The ender never
+//!   touches a node after its result: the waiter may free it as soon as it sees one.
 
+use crate::aspace::VmoRef;
 use crate::sched::Tid;
-use crate::sync::{AtomicU32, Ordering};
+use crate::sync::{AtomicU32, AtomicU64, Ordering};
 use abi::status::Status;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// A request for the pager: the pages of `vmo` from `page`, one page (the pager may supply more).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub pager: u64,
-    pub vmo: u64,
+    pub vmo: VmoRef,
     pub page: u64,
 }
 
@@ -64,35 +74,118 @@ pub fn decode(r: u32) -> Option<Outcome> {
     }
 }
 
-/// One waiting thread's record: on its own stack for the length of its wait (`pager_wait`), linked into its pager's list and unlinked only under the
-/// pager's `OBJ`, and never freed while linked (the waiter's exit always unlinks it, or finds it unlinked by an ender: its result is set). The links and
-/// the request are written only under that lock (atomics read `Relaxed`, so the record is `Sync`); the result is the one word the waiter reads without
-/// it (`Acquire`, after the ender's `Release`).
-#[derive(Debug)]
+/// A field of a waiter's record that the index keeps (`Waiters::get`, `Waiters::set`): plain words, written only under the pager's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Field {
+    /// The tree: parent, left and right child (an **entry** only; 0: none).
+    Parent = 0,
+    Left,
+    Right,
+    /// The ring of the waiters of one page, in arrival order, the entry in it: the next and the previous waiter (a lone waiter names itself).
+    RingNext,
+    RingPrev,
+    /// The list of the entries whose request is unsent, first come first: the next and the previous entry (an entry whose request is unsent only).
+    UNext,
+    UPrev,
+    /// 1: a red tree node.
+    Red,
+    /// 1: this waiter is its page's entry, the node in the tree.
+    InTree,
+    /// The entry's request ([`REQ_NONE`], [`REQ_UNSENT`], [`REQ_SENDING`]).
+    Req,
+}
+
+/// The number of [`Field`]s.
+pub const FIELDS: usize = 10;
+
+/// One waiting thread's record: on its own stack for the length of its wait (`pager_wait`), linked into its pager's index and unlinked only under the
+/// pager's `OBJ`, and never freed while linked (the waiter's exit always unlinks it, or finds it unlinked by an ender: its result is set). The index's words
+/// are written only under that lock (atomics read `Relaxed`, so the record is `Sync`); the result is the one word the waiter reads without it (`Acquire`,
+/// after the ender's `Release`).
 pub struct WaitNode {
     tid: Tid,
-    vmo: u64,
-    page: u64,
-    req: AtomicU8,
+    /// The page waited for: the VMO's place and uid and the page. Fixed for a thread's wait; a read request's changes between its waits (written by its stepper
+    /// while the node is linked nowhere).
+    vmo_id: AtomicU64,
+    vmo_uid: AtomicU64,
+    page: AtomicU64,
     result: AtomicU32,
-    prev: AtomicUsize,
-    next: AtomicUsize,
+    words: [AtomicUsize; FIELDS],
     linked: AtomicBool,
+    /// The waiter's effective priority when it began its wait (AVR6, F3): what the starved mark of its area carries when its read finds no frame, so that the
+    /// memory worker's unit is lifted to it (CONCURRENCY rule 3). 0 for a record made without one.
+    prio: u8,
+    /// A read request's record (AVR2): its address, 0 for a thread's wait. The enders of the index do not wake a request's `tid`: they hand its record to
+    /// the step.
+    req: AtomicUsize,
+    /// A read request's state word (AVR2, INVARIANTS AR1); a thread's node never moves it.
+    word: crate::aread::Word,
+}
+
+impl core::fmt::Debug for WaitNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("WaitNode")
+    }
 }
 
 impl WaitNode {
     /// The record of thread `tid`'s wait for `page` of `vmo` (linked by nobody yet).
-    pub fn new(tid: Tid, vmo: u64, page: u64) -> WaitNode {
+    pub fn new(tid: Tid, vmo: VmoRef, page: u64) -> WaitNode {
+        WaitNode::with_prio(tid, vmo, page, 0)
+    }
+
+    /// The record with the waiter's effective priority (AVR6, F3: taken before the link, with no lock held). Built in place: no second copy of the record on a stack.
+    pub fn with_prio(tid: Tid, vmo: VmoRef, page: u64, prio: u8) -> WaitNode {
         WaitNode {
             tid,
-            vmo,
-            page,
-            req: AtomicU8::new(REQ_NONE),
+            vmo_id: AtomicU64::new(vmo.id),
+            vmo_uid: AtomicU64::new(vmo.uid),
+            page: AtomicU64::new(page),
             result: AtomicU32::new(0),
-            prev: AtomicUsize::new(0),
-            next: AtomicUsize::new(0),
+            words: [const { AtomicUsize::new(0) }; FIELDS],
             linked: AtomicBool::new(false),
+            prio,
+            req: AtomicUsize::new(0),
+            word: crate::aread::Word::new(),
         }
+    }
+
+    /// The node of a read request made by thread `tid` at priority `prio` (AVR2): the key is set by [`WaitNode::set_key`] before each registration, and the
+    /// record's address by [`WaitNode::set_req`] once the record is in its cell.
+    pub fn request(tid: Tid, prio: u8) -> WaitNode {
+        let mut n = WaitNode::with_prio(tid, VmoRef::NONE, 0, prio);
+        n.word = crate::aread::Word::stepping();
+        n
+    }
+
+    /// The request's record address (0: a thread's node).
+    pub fn req(&self) -> usize {
+        self.req.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Name the request's record (before the node is shared).
+    pub fn set_req(&self, addr: usize) {
+        self.req.store(addr, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The state word (a request's).
+    pub fn state_word(&self) -> &crate::aread::Word {
+        &self.word
+    }
+
+    /// Set the page the node waits for (a request's stepper, with the node linked nowhere: under the pager's `OBJ`, before the link).
+    pub fn set_key(&self, vmo: VmoRef, page: u64) {
+        self.vmo_id
+            .store(vmo.id, core::sync::atomic::Ordering::Relaxed);
+        self.vmo_uid
+            .store(vmo.uid, core::sync::atomic::Ordering::Relaxed);
+        self.page.store(page, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The waiter's effective priority when it began its wait.
+    pub fn prio(&self) -> u8 {
+        self.prio
     }
 
     /// The waiting thread.
@@ -101,8 +194,15 @@ impl WaitNode {
     }
 
     /// The page waited for: `(vmo, page)`.
-    pub fn key(&self) -> (u64, u64) {
-        (self.vmo, self.page)
+    pub fn key(&self) -> (VmoRef, u64) {
+        let o = core::sync::atomic::Ordering::Relaxed;
+        (
+            VmoRef {
+                id: self.vmo_id.load(o),
+                uid: self.vmo_uid.load(o),
+            },
+            self.page.load(o),
+        )
     }
 
     /// How the wait ended, if it has (`Acquire`: what the ender wrote before its store is seen; the node is unlinked and the waiter's own once this is
@@ -111,59 +211,57 @@ impl WaitNode {
         decode(self.result.load(Ordering::Acquire))
     }
 
+    /// A request's stepper, which owns the request (STEPPING) and has read the result: clear it for the next wait.
+    pub fn clear_result(&self) {
+        self.result.store(0, Ordering::Relaxed);
+    }
+
     /// The raw result word (`Acquire`).
     pub fn result_word(&self) -> u32 {
         self.result.load(Ordering::Acquire)
     }
 
-    /// The ender's store: the last touch of the node by anyone but its owner (`Release`).
+    /// The ender's store: the last touch of a **thread's** node by anyone but its owner (`Release`).
     pub fn set_result(&self, r: u32) {
         self.result.store(r, Ordering::Release);
     }
 
-    /// The node's request (under the pager's lock).
-    pub fn req(&self) -> u8 {
-        self.req.load(core::sync::atomic::Ordering::Relaxed)
+    /// The ender's end of the wait, under the pager's lock, the node already unlinked: a thread's node gets its result (the last touch); a request's
+    /// gets it too, and its word goes `REGISTERED -> STEPPING` (AR1): the ender owns the request now, and its step reads the result.
+    pub fn end(&self, r: u32) {
+        self.set_result(r);
+        if self.req() != 0 {
+            self.word.take();
+        }
     }
 
-    /// Set the node's request (under the pager's lock).
-    pub fn set_req(&self, r: u8) {
-        self.req.store(r, core::sync::atomic::Ordering::Relaxed);
+    /// An index word (under the pager's lock).
+    pub fn word(&self, f: Field) -> usize {
+        self.words
+            .get(f as usize)
+            .map_or(0, |w| w.load(core::sync::atomic::Ordering::Relaxed))
     }
 
-    /// The address of the previous node (0: none). For the list's code, under the pager's lock.
-    pub fn prev(&self) -> usize {
-        self.prev.load(core::sync::atomic::Ordering::Relaxed)
+    /// Set an index word (under the pager's lock).
+    pub fn set_word(&self, f: Field, v: usize) {
+        if let Some(w) = self.words.get(f as usize) {
+            w.store(v, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
-    /// The address of the next node (0: none). For the list's code, under the pager's lock.
-    pub fn next(&self) -> usize {
-        self.next.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Set the previous link.
-    pub fn set_prev(&self, prev: usize) {
-        self.prev.store(prev, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Set the next link.
-    pub fn set_next(&self, next: usize) {
-        self.next.store(next, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Is the node on a list (under the pager's lock; and by its owner's drop, as a check)?
+    /// Is the node on an index (under the pager's lock; and by its owner's drop, as a check)?
     pub fn is_linked(&self) -> bool {
         self.linked.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// Mark the node on a list or off it. For the list's code, under the pager's lock.
+    /// Mark the node on an index or off it. For the index's code, under the pager's lock.
     pub fn set_linked(&self, on: bool) {
         self.linked.store(on, core::sync::atomic::Ordering::Release);
     }
 }
 
 impl Drop for WaitNode {
-    /// A node is never freed while it is linked (the list would reach freed memory): a waiter that left without unlinking is a kernel bug, stopped here.
+    /// A node is never freed while it is linked (the index would reach freed memory): a waiter that left without unlinking is a kernel bug, stopped here.
     fn drop(&mut self) {
         assert!(
             !self.linked.load(core::sync::atomic::Ordering::Acquire),
@@ -172,23 +270,18 @@ impl Drop for WaitNode {
     }
 }
 
-/// The head of a pager's list of waiters (in its object's body, under its `OBJ`): the oldest and the newest node's addresses (0: empty), and whether a
-/// flusher holds the claim of a request it is writing. Plain words: the list's code (`klock::waitlist`) turns them back into nodes.
+/// The head of a list of nodes that live on their owners' stacks (`klock::waitlist::WaitList`: a walk's fence sleepers, `crate::fence::FenceSleeper`): the
+/// first and the last node's addresses (0: empty). Plain words: the list's code turns them back into nodes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WaitHead {
     pub first: usize,
     pub last: usize,
-    pub claimed: bool,
 }
 
 impl WaitHead {
     /// An empty list.
     pub const fn new() -> WaitHead {
-        WaitHead {
-            first: 0,
-            last: 0,
-            claimed: false,
-        }
+        WaitHead { first: 0, last: 0 }
     }
 
     /// No node linked.
@@ -197,9 +290,8 @@ impl WaitHead {
     }
 }
 
-/// A record of an intrusive list whose nodes live on their owners' stacks (`klock::waitlist::WaitList`): a pager's waiter ([`WaitNode`]) or a walk's
-/// sleeper (`crate::fence::FenceSleeper`). The links are the neighbours' addresses (0: none), written only under the lock that guards the list's head
-/// ([`WaitHead`]).
+/// A record of an intrusive list whose nodes live on their owners' stacks (`klock::waitlist::WaitList`): a walk's sleeper (`crate::fence::FenceSleeper`). The
+/// links are the neighbours' addresses (0: none), written only under the lock that guards the list's head ([`WaitHead`]).
 pub trait ListNode {
     /// The address of the previous node (0: none).
     fn prev(&self) -> usize;
@@ -215,274 +307,1078 @@ pub trait ListNode {
     fn set_linked(&self, on: bool);
 }
 
-impl ListNode for WaitNode {
-    fn prev(&self) -> usize {
-        WaitNode::prev(self)
+/// A pager's index of waiters: the words of its head, in the pager object's body under its `OBJ`. Nodes are named by their addresses (0: none).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PagerIndex {
+    /// The tree's root entry.
+    pub root: usize,
+    /// The first and the last entry whose request is unsent.
+    pub ufirst: usize,
+    pub ulast: usize,
+    /// The entry whose request a flusher is writing (0: none, or its page's waiters all left meanwhile).
+    pub sending: usize,
+    /// How many waiters are linked, and how many pages they ask for.
+    pub waiters: usize,
+    pub pages: usize,
+    /// A flusher holds the pager's claim of a request it is writing.
+    pub claimed: bool,
+    /// A flusher was turned away while the claim was held (AVR1): the holder, when it gives the claim back, looks again (`claim_done`
+    /// says so): a reader's flush that finds the room just as the holder's last try was refused must not be lost.
+    pub again: bool,
+    /// The stall report's diagnostic (T370): the status code of the last request write on the pager's channel (0: written; `i32::MIN`: none yet). Never read by a decision.
+    pub last_write: i32,
+    /// How many linked waiters have each effective priority (`Waiters::prio`, 63 for anything above), and which priorities have any (AVR6b, F3): a swap area
+    /// first marked starved carries the best of its waiters, whichever waiter's request the flusher claimed, and it falls when the waiter that had it leaves
+    /// (CONCURRENCY rule 3: inheritance, not a lift that outlives its cause). O(1) to link, unlink and read.
+    pub prios: PrioCounts,
+}
+
+/// The counts of [`PagerIndex::prios`]: a byte a priority (the object is as large as its largest body: every kernel object is charged for it). A level that
+/// 255 waiters reached is **sticky**: it stays set until the index is empty (a lift too high for a while, never too low).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PrioCounts {
+    n: [u8; 64],
+    bits: u64,
+    sticky: u64,
+}
+
+impl PrioCounts {
+    const fn new() -> PrioCounts {
+        PrioCounts {
+            n: [0; 64],
+            bits: 0,
+            sticky: 0,
+        }
     }
-    fn next(&self) -> usize {
-        WaitNode::next(self)
+
+    fn up(&mut self, prio: u8) {
+        let i = usize::from(prio.min(63));
+        if let Some(c) = self.n.get_mut(i) {
+            if *c == u8::MAX {
+                self.sticky |= 1u64 << i;
+            } else {
+                *c = c.saturating_add(1);
+            }
+            self.bits |= 1u64 << i;
+        }
     }
-    fn set_prev(&self, a: usize) {
-        WaitNode::set_prev(self, a);
+
+    fn down(&mut self, prio: u8) {
+        let i = usize::from(prio.min(63));
+        if self.sticky & (1u64 << i) != 0 {
+            return;
+        }
+        if let Some(c) = self.n.get_mut(i) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.bits &= !(1u64 << i);
+            }
+        }
     }
-    fn set_next(&self, a: usize) {
-        WaitNode::set_next(self, a);
-    }
-    fn is_linked(&self) -> bool {
-        WaitNode::is_linked(self)
-    }
-    fn set_linked(&self, on: bool) {
-        WaitNode::set_linked(self, on);
+
+    /// The best priority with a waiter, 0 with none.
+    pub fn best(&self) -> u8 {
+        if self.bits == 0 {
+            0
+        } else {
+            // (63 - leading zeros: the highest set bit)
+            u8::try_from(63u32.saturating_sub(self.bits.leading_zeros())).unwrap_or(0)
+        }
     }
 }
 
-/// An abstract sequence of waiter records, oldest first: the rules below run over it (the kernel's is `klock::waitlist::WaitList`, a host test's a `Vec`).
-/// Every `Id` given to a method is one the sequence handed out and is still linked, but for [`Waiters::end`], whose `id` was just unlinked, and
-/// [`Waiters::push_back`], whose `id` is on no list.
+/// (By hand: the derived `Debug` of a struct of eleven fields is a frame over the limit, KT13; the fields that only the reports read are left out.)
+impl core::fmt::Debug for PagerIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PagerIndex")
+            .field("root", &self.root)
+            .field("ufirst", &self.ufirst)
+            .field("ulast", &self.ulast)
+            .field("sending", &self.sending)
+            .field("waiters", &self.waiters)
+            .field("pages", &self.pages)
+            .field("claimed", &self.claimed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for PagerIndex {
+    fn default() -> PagerIndex {
+        PagerIndex::new()
+    }
+}
+
+impl PagerIndex {
+    /// An empty index.
+    pub const fn new() -> PagerIndex {
+        PagerIndex {
+            root: 0,
+            ufirst: 0,
+            ulast: 0,
+            sending: 0,
+            waiters: 0,
+            pages: 0,
+            claimed: false,
+            again: false,
+            last_write: i32::MIN,
+            prios: PrioCounts::new(),
+        }
+    }
+
+    /// No waiter linked.
+    pub fn is_empty(&self) -> bool {
+        self.root == 0
+    }
+}
+
+/// An arena of waiter records and the head of the pager's index over them: the rules below run over it (the kernel's is `klock::waitlist::WaitIndex`, a
+/// host test's [`ArenaWaiters`]). A record is named by a **nonzero word** (0 is none). Every id given to a method is one the arena handed out; the index
+/// owns the words of [`Field`] of the records linked in it.
 pub trait Waiters {
-    /// A record's name.
-    type Id: Copy + Eq;
-    /// The oldest record.
-    fn first(&self) -> Option<Self::Id>;
-    /// The record after `id`.
-    fn next(&self, id: Self::Id) -> Option<Self::Id>;
+    /// The head of the index.
+    fn head(&self) -> &PagerIndex;
+    /// The head of the index, to change.
+    fn head_mut(&mut self) -> &mut PagerIndex;
+    /// A word of record `id`.
+    fn get(&self, id: usize, f: Field) -> usize;
+    /// Set a word of record `id`.
+    fn set(&mut self, id: usize, f: Field, v: usize);
     /// The record's thread and page: `(tid, vmo, page)`.
-    fn node(&self, id: Self::Id) -> (Tid, u64, u64);
-    /// The record's request.
-    fn req(&self, id: Self::Id) -> u8;
-    /// Set the record's request.
-    fn set_req(&mut self, id: Self::Id, r: u8);
-    /// Link `id` (not on any list) as the newest.
-    fn push_back(&mut self, id: Self::Id);
-    /// Unlink `id`.
-    fn unlink(&mut self, id: Self::Id);
-    /// Store the result of `id`, which was unlinked: the last touch of the record.
-    fn end(&mut self, id: Self::Id, result: u32);
-    /// Does a flusher hold the pager's claim?
-    fn claimed(&self) -> bool;
-    /// Take or give back the claim.
-    fn set_claimed(&mut self, on: bool);
-}
-
-/// The first linked record of `(vmo, page)`.
-fn find_key<W: Waiters + ?Sized>(w: &W, key: (u64, u64)) -> Option<W::Id> {
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        let (_, v, p) = w.node(id);
-        if (v, p) == key {
-            return Some(id);
-        }
-        cur = w.next(id);
+    fn info(&self, id: usize) -> (Tid, VmoRef, u64);
+    /// The record of the read request the node belongs to (AVR2: its address), 0 for a thread's wait. An ender does not wake a request's thread: it hands the
+    /// record to the step ([`Woken`]).
+    fn req(&self, _id: usize) -> usize {
+        0
     }
-    None
+    /// The record's waiter's effective priority when it began its wait (0 where records carry none).
+    fn prio(&self, _id: usize) -> u8 {
+        0
+    }
+    /// Mark the record linked (true) or not (false).
+    fn mark_linked(&mut self, id: usize, on: bool);
+    /// Store the result of `id`, which was unlinked: the last touch of a thread's record (a request's word also goes `REGISTERED -> STEPPING`, `WaitNode::end`).
+    fn end(&mut self, id: usize, result: u32);
 }
 
-/// Link `id` as the newest waiter: with its request **unsent** when no linked waiter names its page (the first: its request is to be written), with
-/// **none** otherwise. Whether it carries the request.
-pub fn link<W: Waiters + ?Sized>(w: &mut W, id: W::Id) -> bool {
-    let (_, v, p) = w.node(id);
-    let first = find_key(w, (v, p)).is_none();
-    w.set_req(id, if first { REQ_UNSENT } else { REQ_NONE });
-    w.push_back(id);
-    first
+/// What an ender copies out of a waiter it ended: the thread to wake, or (`req` nonzero) the read request's record, which the ender's thread now owns
+/// (`aread::Word::take`) and steps once the lock is let go (AVR2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Woken {
+    pub tid: Tid,
+    pub req: usize,
 }
 
-/// The waiter `id` gives up (killed or interrupted): it leaves, and a request it carried (unsent, or sending: a flusher is writing it) passes to the next
-/// waiter of its page, if one; with none, an unsent request is forgotten (nobody needs the page), and a sending one is the flusher's to finish.
-pub fn cancel<W: Waiters + ?Sized>(w: &mut W, id: W::Id) {
-    let (_, v, p) = w.node(id);
-    let r = w.req(id);
-    w.unlink(id);
-    if r != REQ_NONE {
-        if let Some(heir) = find_key(w, (v, p)) {
-            w.set_req(heir, r);
-        }
+/// The order of the index: `(VMO uid, page)`.
+type Key = (u64, u64);
+
+fn key_of<W: Waiters + ?Sized>(w: &W, id: usize) -> Key {
+    let (_, v, p) = w.info(id);
+    (v.uid, p)
+}
+
+fn red<W: Waiters + ?Sized>(w: &W, id: usize) -> bool {
+    id != 0 && w.get(id, Field::Red) != 0
+}
+
+fn set_red<W: Waiters + ?Sized>(w: &mut W, id: usize, on: bool) {
+    if id != 0 {
+        w.set(id, Field::Red, usize::from(on));
     }
 }
 
-/// The flusher's claim: the oldest request not written ([`REQ_UNSENT`]) becomes [`REQ_SENDING`], and the pager's claim is taken; the request's `(vmo,
-/// page)` to write with no lock held. `None` when a claim is held already (the order of the requests is kept: the holder writes the oldest first) or no
-/// request is unsent.
-pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(u64, u64)> {
-    if w.claimed() {
+fn set_parent<W: Waiters + ?Sized>(w: &mut W, id: usize, p: usize) {
+    if id != 0 {
+        w.set(id, Field::Parent, p);
+    }
+}
+
+/// Make `child` take the place of `old` under `old`'s parent (or as the root). `child`'s own parent word is set; `old`'s links are not touched.
+fn replace_child<W: Waiters + ?Sized>(w: &mut W, parent: usize, old: usize, child: usize) {
+    if parent == 0 {
+        w.head_mut().root = child;
+    } else if w.get(parent, Field::Left) == old {
+        w.set(parent, Field::Left, child);
+    } else {
+        w.set(parent, Field::Right, child);
+    }
+    set_parent(w, child, parent);
+}
+
+fn rotate_left<W: Waiters + ?Sized>(w: &mut W, x: usize) {
+    let y = w.get(x, Field::Right);
+    let yl = w.get(y, Field::Left);
+    w.set(x, Field::Right, yl);
+    set_parent(w, yl, x);
+    let p = w.get(x, Field::Parent);
+    replace_child(w, p, x, y);
+    w.set(y, Field::Left, x);
+    w.set(x, Field::Parent, y);
+}
+
+fn rotate_right<W: Waiters + ?Sized>(w: &mut W, x: usize) {
+    let y = w.get(x, Field::Left);
+    let yr = w.get(y, Field::Right);
+    w.set(x, Field::Left, yr);
+    set_parent(w, yr, x);
+    let p = w.get(x, Field::Parent);
+    replace_child(w, p, x, y);
+    w.set(y, Field::Right, x);
+    w.set(x, Field::Parent, y);
+}
+
+/// Restore the red-black rules after the red node `z` was inserted.
+fn insert_fixup<W: Waiters + ?Sized>(w: &mut W, mut z: usize) {
+    loop {
+        let p = w.get(z, Field::Parent);
+        if p == 0 || !red(w, p) {
+            break;
+        }
+        let g = w.get(p, Field::Parent);
+        if g == 0 {
+            break;
+        }
+        let p_left = w.get(g, Field::Left) == p;
+        let u = w.get(g, if p_left { Field::Right } else { Field::Left });
+        if red(w, u) {
+            set_red(w, p, false);
+            set_red(w, u, false);
+            set_red(w, g, true);
+            z = g;
+            continue;
+        }
+        let mut p = p;
+        if p_left {
+            if w.get(p, Field::Right) == z {
+                z = p;
+                rotate_left(w, z);
+                p = w.get(z, Field::Parent);
+            }
+            set_red(w, p, false);
+            set_red(w, g, true);
+            rotate_right(w, g);
+        } else {
+            if w.get(p, Field::Left) == z {
+                z = p;
+                rotate_right(w, z);
+                p = w.get(z, Field::Parent);
+            }
+            set_red(w, p, false);
+            set_red(w, g, true);
+            rotate_left(w, g);
+        }
+        break;
+    }
+    let r = w.head().root;
+    set_red(w, r, false);
+}
+
+fn minimum<W: Waiters + ?Sized>(w: &W, mut x: usize) -> usize {
+    loop {
+        let l = w.get(x, Field::Left);
+        if l == 0 {
+            return x;
+        }
+        x = l;
+    }
+}
+
+/// The entry after `x` in key order (0: none).
+fn successor<W: Waiters + ?Sized>(w: &W, x: usize) -> usize {
+    let r = w.get(x, Field::Right);
+    if r != 0 {
+        return minimum(w, r);
+    }
+    let mut c = x;
+    let mut p = w.get(c, Field::Parent);
+    while p != 0 && w.get(p, Field::Right) == c {
+        c = p;
+        p = w.get(p, Field::Parent);
+    }
+    p
+}
+
+/// Take entry `z` out of the tree, keeping the others' places (nodes are relinked, never copied: a name stays valid).
+fn tree_remove<W: Waiters + ?Sized>(w: &mut W, z: usize) {
+    let (zl, zr) = (w.get(z, Field::Left), w.get(z, Field::Right));
+    let mut y_red = red(w, z);
+    let x;
+    let xp;
+    if zl == 0 {
+        x = zr;
+        xp = w.get(z, Field::Parent);
+        replace_child(w, xp, z, zr);
+    } else if zr == 0 {
+        x = zl;
+        xp = w.get(z, Field::Parent);
+        replace_child(w, xp, z, zl);
+    } else {
+        let y = minimum(w, zr);
+        y_red = red(w, y);
+        x = w.get(y, Field::Right);
+        if w.get(y, Field::Parent) == z {
+            xp = y;
+        } else {
+            xp = w.get(y, Field::Parent);
+            replace_child(w, xp, y, x);
+            w.set(y, Field::Right, zr);
+            set_parent(w, zr, y);
+        }
+        let zp = w.get(z, Field::Parent);
+        replace_child(w, zp, z, y);
+        w.set(y, Field::Left, zl);
+        set_parent(w, zl, y);
+        let zred = red(w, z);
+        set_red(w, y, zred);
+    }
+    if !y_red {
+        delete_fixup(w, x, xp);
+    }
+}
+
+/// Restore the red-black rules after a black node left: `x` (maybe 0) carries an extra black, `xp` is its parent.
+fn delete_fixup<W: Waiters + ?Sized>(w: &mut W, mut x: usize, mut xp: usize) {
+    while x != w.head().root && !red(w, x) {
+        if xp == 0 {
+            break;
+        }
+        let x_left = w.get(xp, Field::Left) == x;
+        let (near, far) = if x_left {
+            (Field::Left, Field::Right)
+        } else {
+            (Field::Right, Field::Left)
+        };
+        let mut s = w.get(xp, far);
+        if red(w, s) {
+            set_red(w, s, false);
+            set_red(w, xp, true);
+            if x_left {
+                rotate_left(w, xp);
+            } else {
+                rotate_right(w, xp);
+            }
+            s = w.get(xp, far);
+        }
+        if s == 0 {
+            // (not a valid tree: stop rather than loop)
+            break;
+        }
+        let (sn, sf) = (w.get(s, near), w.get(s, far));
+        if !red(w, sn) && !red(w, sf) {
+            set_red(w, s, true);
+            x = xp;
+            xp = w.get(x, Field::Parent);
+            continue;
+        }
+        if !red(w, sf) {
+            set_red(w, sn, false);
+            set_red(w, s, true);
+            if x_left {
+                rotate_right(w, s);
+            } else {
+                rotate_left(w, s);
+            }
+            s = w.get(xp, far);
+        }
+        let xr = red(w, xp);
+        set_red(w, s, xr);
+        set_red(w, xp, false);
+        let sf = w.get(s, far);
+        set_red(w, sf, false);
+        if x_left {
+            rotate_left(w, xp);
+        } else {
+            rotate_right(w, xp);
+        }
+        x = w.head().root;
+        break;
+    }
+    set_red(w, x, false);
+}
+
+/// Make `new` (not in the tree) take the tree place of the entry `old`, with `old`'s colour: a replacement of the same key, nothing rebalanced.
+fn tree_replace<W: Waiters + ?Sized>(w: &mut W, old: usize, new: usize) {
+    let (p, l, r) = (
+        w.get(old, Field::Parent),
+        w.get(old, Field::Left),
+        w.get(old, Field::Right),
+    );
+    let c = w.get(old, Field::Red);
+    w.set(new, Field::Left, l);
+    w.set(new, Field::Right, r);
+    w.set(new, Field::Red, c);
+    set_parent(w, l, new);
+    set_parent(w, r, new);
+    replace_child(w, p, old, new);
+    w.set(new, Field::InTree, 1);
+}
+
+/// The unsent list, at the back (a new request) or at the front (a request that was not written: it is still the first).
+fn unsent_push<W: Waiters + ?Sized>(w: &mut W, e: usize, front: bool) {
+    let (f, l) = (w.head().ufirst, w.head().ulast);
+    w.set(e, Field::Req, usize::from(REQ_UNSENT));
+    if front {
+        w.set(e, Field::UPrev, 0);
+        w.set(e, Field::UNext, f);
+        if f == 0 {
+            w.head_mut().ulast = e;
+        } else {
+            w.set(f, Field::UPrev, e);
+        }
+        w.head_mut().ufirst = e;
+    } else {
+        w.set(e, Field::UNext, 0);
+        w.set(e, Field::UPrev, l);
+        if l == 0 {
+            w.head_mut().ufirst = e;
+        } else {
+            w.set(l, Field::UNext, e);
+        }
+        w.head_mut().ulast = e;
+    }
+}
+
+/// Take `e` off the unsent list (its request is no longer unsent: the caller sets it).
+fn unsent_remove<W: Waiters + ?Sized>(w: &mut W, e: usize) {
+    let (p, n) = (w.get(e, Field::UPrev), w.get(e, Field::UNext));
+    if p == 0 {
+        w.head_mut().ufirst = n;
+    } else {
+        w.set(p, Field::UNext, n);
+    }
+    if n == 0 {
+        w.head_mut().ulast = p;
+    } else {
+        w.set(n, Field::UPrev, p);
+    }
+    w.set(e, Field::UPrev, 0);
+    w.set(e, Field::UNext, 0);
+}
+
+/// `new` takes `old`'s place on the unsent list.
+fn unsent_replace<W: Waiters + ?Sized>(w: &mut W, old: usize, new: usize) {
+    let (p, n) = (w.get(old, Field::UPrev), w.get(old, Field::UNext));
+    w.set(new, Field::UPrev, p);
+    w.set(new, Field::UNext, n);
+    if p == 0 {
+        w.head_mut().ufirst = new;
+    } else {
+        w.set(p, Field::UNext, new);
+    }
+    if n == 0 {
+        w.head_mut().ulast = new;
+    } else {
+        w.set(n, Field::UPrev, new);
+    }
+}
+
+/// The words a record has when it is on no index (and when it links).
+fn reset<W: Waiters + ?Sized>(w: &mut W, id: usize) {
+    for f in [
+        Field::Parent,
+        Field::Left,
+        Field::Right,
+        Field::UNext,
+        Field::UPrev,
+        Field::Red,
+        Field::InTree,
+        Field::Req,
+    ] {
+        w.set(id, f, 0);
+    }
+    w.set(id, Field::RingNext, id);
+    w.set(id, Field::RingPrev, id);
+}
+
+/// Link `id` (on no index) as the newest waiter of its page: with its request **unsent** when no linked waiter names its page (the first: its request is
+/// to be written), with **none** otherwise. Whether it carries the request. O(log n).
+pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
+    let key = key_of(w, id);
+    reset(w, id);
+    w.mark_linked(id, true);
+    w.head_mut().waiters = w.head().waiters.saturating_add(1);
+    let pr = w.prio(id);
+    // (negative control `fault-prio-max-ever`: the best is the greatest priority seen since the index was last empty, as the first form was)
+    if cfg!(feature = "fault-prio-max-ever") {
+        if pr > w.head().prios.best() {
+            w.head_mut().prios.up(pr);
+        }
+    } else {
+        w.head_mut().prios.up(pr);
+    }
+    let mut cur = w.head().root;
+    let (mut parent, mut left) = (0usize, false);
+    while cur != 0 {
+        let k = key_of(w, cur);
+        if key == k {
+            // (the page is asked for already: join the ring at its end)
+            let tail = w.get(cur, Field::RingPrev);
+            w.set(tail, Field::RingNext, id);
+            w.set(id, Field::RingPrev, tail);
+            w.set(id, Field::RingNext, cur);
+            w.set(cur, Field::RingPrev, id);
+            return false;
+        }
+        parent = cur;
+        left = key < k;
+        cur = w.get(cur, if left { Field::Left } else { Field::Right });
+    }
+    w.set(id, Field::Parent, parent);
+    if parent == 0 {
+        w.head_mut().root = id;
+    } else {
+        w.set(parent, if left { Field::Left } else { Field::Right }, id);
+    }
+    w.set(id, Field::Red, 1);
+    w.set(id, Field::InTree, 1);
+    insert_fixup(w, id);
+    unsent_push(w, id, false);
+    w.head_mut().pages = w.head().pages.saturating_add(1);
+    true
+}
+
+/// Take the linked waiter `id` off the index (no result stored). A request its entry carried (unsent, or sending: a flusher is writing it) passes to the
+/// next waiter of its page, if one; with none, an unsent request is forgotten (nobody needs the page), and a sending one is the flusher's to finish.
+fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) {
+    w.head_mut().waiters = w.head().waiters.saturating_sub(1);
+    let pr = w.prio(id);
+    if !cfg!(feature = "fault-prio-max-ever") {
+        w.head_mut().prios.down(pr);
+    }
+    if w.head().waiters == 0 {
+        // (empty: the sticky levels go too)
+        w.head_mut().prios = PrioCounts::new();
+    }
+    let (p, n) = (w.get(id, Field::RingPrev), w.get(id, Field::RingNext));
+    if w.get(id, Field::InTree) == 0 {
+        w.set(p, Field::RingNext, n);
+        w.set(n, Field::RingPrev, p);
+        reset(w, id);
+        w.mark_linked(id, false);
+        return;
+    }
+    let req = w.get(id, Field::Req);
+    if n != id {
+        // (the next waiter takes the entry's place, in the tree and on the unsent list, with its request)
+        w.set(p, Field::RingNext, n);
+        w.set(n, Field::RingPrev, p);
+        tree_replace(w, id, n);
+        // (negative control `fault-pager-no-handover`: the next waiter does not take the request)
+        if !cfg!(feature = "fault-pager-no-handover") {
+            w.set(n, Field::Req, req);
+        }
+        if req == usize::from(REQ_UNSENT) {
+            unsent_replace(w, id, n);
+        } else if req == usize::from(REQ_SENDING) {
+            w.head_mut().sending = n;
+        }
+    } else {
+        tree_remove(w, id);
+        if req == usize::from(REQ_UNSENT) {
+            unsent_remove(w, id);
+        } else if req == usize::from(REQ_SENDING) {
+            w.head_mut().sending = 0;
+        }
+        w.head_mut().pages = w.head().pages.saturating_sub(1);
+    }
+    reset(w, id);
+    w.mark_linked(id, false);
+}
+
+/// The waiter `id` gives up (killed or interrupted): it leaves, and a request it carried passes to the next waiter of its page, if one. O(log n).
+pub fn cancel<W: Waiters + ?Sized>(w: &mut W, id: usize) {
+    unlink(w, id);
+}
+
+/// The flusher's claim: the first request not written ([`REQ_UNSENT`]) becomes [`REQ_SENDING`], and the pager's claim is taken; the request's `(vmo, page)`
+/// to write with no lock held. `None` when a claim is held already (the order of the requests is kept: the holder writes the first first) or no request is
+/// unsent. O(1).
+pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(VmoRef, u64)> {
+    if w.head().claimed {
+        // (AVR1: turned away while the holder writes (its request is the one waiting, and more may be): the holder is told when it gives the claim back, so that a flush that came for room it was just given is
+        // not lost; one flag, so the holder looks again once however many were turned away)
+        w.head_mut().again = true;
         return None;
     }
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        if w.req(id) == REQ_UNSENT {
-            let (_, v, p) = w.node(id);
-            // (the negative control `fault-pager-no-claim`: the request is copied and left unsent, so a second flusher writes it again)
-            if !cfg!(feature = "fault-pager-no-claim") {
-                w.set_req(id, REQ_SENDING);
-                w.set_claimed(true);
-            }
-            return Some((v, p));
-        }
-        cur = w.next(id);
+    let e = w.head().ufirst;
+    if e == 0 {
+        return None;
     }
-    None
+    let (_, v, p) = w.info(e);
+    // (the negative control `fault-pager-no-claim`: the request is copied and left unsent, so a second flusher writes it again)
+    if !cfg!(feature = "fault-pager-no-claim") {
+        unsent_remove(w, e);
+        w.set(e, Field::Req, usize::from(REQ_SENDING));
+        w.head_mut().sending = e;
+        w.head_mut().claimed = true;
+    }
+    Some((v, p))
+}
+
+/// The priority of the waiter whose request [`claim`] took (AVR6, F3): the starved mark of its area carries it. 0 with no claim held.
+pub fn sending_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
+    let id = w.head().sending;
+    if id == 0 {
+        0
+    } else {
+        w.prio(id)
+    }
+}
+
+/// The best priority among the waiters linked now (AVR6, F3; [`PagerIndex::prios`]).
+pub fn best_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
+    w.head().prios.best()
+}
+
+/// The entry of `key`, if a waiter names it (a descent).
+fn find<W: Waiters + ?Sized>(w: &W, key: Key) -> usize {
+    let mut cur = w.head().root;
+    while cur != 0 {
+        let k = key_of(w, cur);
+        if key == k {
+            return cur;
+        }
+        cur = w.get(cur, if key < k { Field::Left } else { Field::Right });
+    }
+    0
 }
 
 /// The flusher's write of its claimed request is over: `written` it went on the channel (the waiter that holds the request now has none), or it did not
-/// (full, or no room in the pager's job: it is unsent again and waits for the next flush). A waiter that left meanwhile passed it on (`cancel`); with none
-/// left, nothing is to do. The claim is given back.
-pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (u64, u64), written: bool) {
+/// (full: it is unsent again, **first** again, and waits for the next flush). A waiter that left meanwhile passed it on (`cancel`); with none left, nothing
+/// is to do. The claim is given back. Whether a flusher was turned away meanwhile (`PagerIndex::again`): the holder tries again. O(1).
+pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (VmoRef, u64), written: bool) -> bool {
     if cfg!(feature = "fault-pager-no-claim") {
-        // (the control's claim took nothing: the request is the oldest unsent of its page, marked written here)
+        // (the control's claim took nothing: the request is the first unsent of its page, marked written here)
         if written {
-            let mut cur = w.first();
-            while let Some(id) = cur {
-                let (_, v, p) = w.node(id);
-                if (v, p) == key && w.req(id) == REQ_UNSENT {
-                    w.set_req(id, REQ_NONE);
-                    return;
-                }
-                cur = w.next(id);
+            let e = find(w, (key.0.uid, key.1));
+            if e != 0 && w.get(e, Field::Req) == usize::from(REQ_UNSENT) {
+                unsent_remove(w, e);
+                w.set(e, Field::Req, usize::from(REQ_NONE));
             }
         }
-        return;
+        return false;
     }
-    w.set_claimed(false);
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        if w.req(id) == REQ_SENDING {
-            w.set_req(id, if written { REQ_NONE } else { REQ_UNSENT });
-            return;
-        }
-        cur = w.next(id);
+    w.head_mut().claimed = false;
+    let again = core::mem::take(&mut w.head_mut().again);
+    let s = core::mem::take(&mut w.head_mut().sending);
+    if s == 0 {
+        return again;
     }
+    if written {
+        w.set(s, Field::Req, usize::from(REQ_NONE));
+    } else {
+        unsent_push(w, s, true);
+    }
+    again
 }
 
-/// End up to [`BATCH`] waits whose page `keep` selects, with `result` (see [`encode`]): each leaves the list, then its result is stored (the last touch),
-/// and its thread is copied into `out`. How many were ended: the caller lets go of the lock, wakes them, and calls again while this returned a full batch.
-pub fn end_where<W: Waiters + ?Sized>(
+/// The first entry whose key is at least `key` (0: none). A descent.
+fn lower_bound<W: Waiters + ?Sized>(w: &W, key: Key) -> usize {
+    let (mut cur, mut best) = (w.head().root, 0usize);
+    while cur != 0 {
+        let k = key_of(w, cur);
+        if k >= key {
+            best = cur;
+            cur = w.get(cur, Field::Left);
+        } else {
+            cur = w.get(cur, Field::Right);
+        }
+    }
+    best
+}
+
+/// End up to [`BATCH`] waits for the pages `lo .. hi` (`(vmo uid, page)`; `hi` `None`: no end) with `result` (see [`encode`]), lowest page first: each leaves
+/// the index, then its result is stored (the last touch), and its thread is copied into `out`. How many were ended: the caller lets go of the lock, wakes
+/// them, and calls again while this returned a full batch. O(log n + waiters ended).
+pub fn end_range<W: Waiters + ?Sized>(
     w: &mut W,
-    keep: &dyn Fn(u64, u64) -> bool,
+    (lo, hi): ((u64, u64), Option<(u64, u64)>),
     result: u32,
-    out: &mut [Tid; BATCH],
+    out: &mut [Woken; BATCH],
 ) -> usize {
     let mut n = 0usize;
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        if n >= BATCH {
+    // (negative control `fault-pager-range-from-first`: the range is found by walking from the tree's first entry, not by a descent)
+    #[cfg(feature = "fault-pager-range-from-first")]
+    let mut e = {
+        let mut e = minimum(w, w.head().root);
+        while e != 0 && key_of(w, e) < lo {
+            e = successor(w, e);
+        }
+        e
+    };
+    #[cfg(not(feature = "fault-pager-range-from-first"))]
+    let mut e = lower_bound(w, lo);
+    while e != 0 {
+        if hi.is_some_and(|h| key_of(w, e) >= h) {
             break;
         }
-        // (the next is read before the node leaves: after `end` the node is not touched)
-        cur = w.next(id);
-        let (tid, v, p) = w.node(id);
-        if keep(v, p) {
-            w.unlink(id);
-            w.end(id, result);
+        // (the next entry is named before this one's waiters leave: a name stays valid while its entry is in the tree)
+        let next = successor(w, e);
+        loop {
+            if n >= BATCH {
+                return n;
+            }
+            let (tid, _, _) = w.info(e);
+            let req = w.req(e);
+            let more = w.get(e, Field::RingNext);
+            unlink(w, e);
+            w.end(e, result);
             if let Some(slot) = out.get_mut(n) {
-                *slot = tid;
+                *slot = Woken { tid, req };
             }
             n = n.saturating_add(1);
+            // (the waiter after it took the entry's place; none: the page is done)
+            if more == e {
+                break;
+            }
+            e = more;
         }
+        e = next;
     }
     n
 }
 
-/// How many waiters are linked (a leak check, a report).
+/// End up to [`BATCH`] waits for pages `first .. end` of the VMO whose uid is `uid` (see [`end_range`]).
+pub fn end_pages<W: Waiters + ?Sized>(
+    w: &mut W,
+    (uid, first, end): (u64, u64, u64),
+    result: u32,
+    out: &mut [Woken; BATCH],
+) -> usize {
+    end_range(w, ((uid, first), Some((uid, end))), result, out)
+}
+
+/// End up to [`BATCH`] waits of any page (the pager's death or destruction: the first entry each time).
+pub fn end_all<W: Waiters + ?Sized>(w: &mut W, result: u32, out: &mut [Woken; BATCH]) -> usize {
+    end_range(w, ((0, 0), None), result, out)
+}
+
+/// How many waiters are linked (a leak check, a report). O(1).
 pub fn count<W: Waiters + ?Sized>(w: &W) -> usize {
-    let mut n = 0usize;
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        n = n.saturating_add(1);
-        cur = w.next(id);
-    }
-    n
+    w.head().waiters
 }
 
-/// Is a request waiting to be written (a waiter's 10 ms tick flushes then)?
+/// Is a request waiting to be written (a read of the request channel that makes room flushes then)? O(1).
 pub fn has_unsent<W: Waiters + ?Sized>(w: &W) -> bool {
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        if w.req(id) == REQ_UNSENT {
-            return true;
-        }
-        cur = w.next(id);
-    }
-    false
+    w.head().ufirst != 0
 }
 
-/// How many distinct pages the linked waiters ask for (a leak check: the requests pending), counted with no allocation.
+/// How many distinct pages the linked waiters ask for (a leak check: the requests pending). O(1).
 pub fn pending_pages<W: Waiters + ?Sized>(w: &W) -> usize {
-    let mut n = 0usize;
-    let mut cur = w.first();
-    while let Some(id) = cur {
-        let (_, v, p) = w.node(id);
-        // (counted at the first waiter of each page)
-        if find_key(w, (v, p)) == Some(id) {
-            n = n.saturating_add(1);
-        }
-        cur = w.next(id);
-    }
-    n
+    w.head().pages
 }
 
-/// A model of [`Waiters`] over a `Vec` (the host tests' oracle, and the model checks'): records in an arena by index, the list a vector of indices.
-#[derive(Debug, Default, Clone)]
-pub struct VecWaiters {
-    /// Every record ever made: `(tid, vmo, page, req, result)`.
-    pub recs: alloc::vec::Vec<(Tid, u64, u64, u8, u32)>,
-    /// The linked records, oldest first.
-    pub list: alloc::vec::Vec<usize>,
-    pub claimed: bool,
+/// One line of a stall report: a waiter's thread, its VMO's uid, its page, and its page's request.
+pub type Seen = (Tid, u64, u64, u8);
+
+/// The first `out.len()` waiters in page order (a stall report), and how many were written. O(log n + out.len()).
+pub fn first_waiters<W: Waiters + ?Sized>(w: &W, out: &mut [Seen]) -> usize {
+    let mut k = 0usize;
+    let mut e = lower_bound(w, (0, 0));
+    while e != 0 && k < out.len() {
+        let req = u8::try_from(w.get(e, Field::Req)).unwrap_or(REQ_NONE);
+        let mut cur = e;
+        loop {
+            let Some(slot) = out.get_mut(k) else {
+                return k;
+            };
+            let (t, v, p) = w.info(cur);
+            *slot = (t, v.uid, p, if cur == e { req } else { REQ_NONE });
+            k = k.saturating_add(1);
+            cur = w.get(cur, Field::RingNext);
+            if cur == e {
+                break;
+            }
+        }
+        e = successor(w, e);
+    }
+    k
 }
 
-impl VecWaiters {
-    /// A record for `tid`'s wait for `(vmo, page)`, not linked: its index.
-    pub fn make(&mut self, tid: Tid, vmo: u64, page: u64) -> usize {
-        self.recs.push((tid, vmo, page, REQ_NONE, 0));
-        self.recs.len().saturating_sub(1)
+/// Whether the flush that was refused for room (the channel is full) tries once more: **a first refusal always** (the mark was just stored: a read that took its message
+/// before the mark is seen by this second try), a later one only when a flusher was turned away while this one held the claim (`again`: a reader's, which made room).
+/// Negative control `fault-pager-no-again`: the holder never looks again for that reader.
+pub const fn retry_after_refusal(refused_before: bool, again: bool) -> bool {
+    !refused_before || (again && !cfg!(feature = "fault-pager-no-again"))
+}
+
+/// A flush's memory of its refusals (`ksys::pager::flush_inner`, and the models' copies of it): the retry rule of [`retry_after_refusal`] **for the request in hand**.
+/// A write that went through is progress, and the next request's refusal is a first refusal again, with its own mark stored and its own second try: a flush that wrote
+/// one request, was refused on the next (mark, retry: a reader's read had made room, the retry wrote it) and was refused on a third, did not store a mark for the third, and no
+/// read came that would flush it: its waiter was never woken (the 130th request of `a_full_pager_channel_is_written_when_the_pager_reads` under load, T382).
+/// Negative control `fault-pager-refused-sticky`: the memory is never cleared.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    refused: bool,
+}
+
+impl Refusals {
+    /// No refusal yet.
+    pub const fn new() -> Self {
+        Self { refused: false }
     }
 
-    /// The result word of record `i`.
-    pub fn result(&self, i: usize) -> u32 {
-        self.recs.get(i).map_or(0, |r| r.4)
+    /// A step made progress (a request was written, a read begun, a page ended): the next refusal is a first one.
+    pub fn progress(&mut self) {
+        if !cfg!(feature = "fault-pager-refused-sticky") {
+            self.refused = false;
+        }
     }
 
-    /// Is record `i` linked?
-    pub fn linked(&self, i: usize) -> bool {
-        self.list.contains(&i)
+    /// The channel refused the write for room (`again`: a flusher was turned away while this one held the claim): whether to store the mark and try once more.
+    pub fn refused(&mut self, again: bool) -> bool {
+        let retry = retry_after_refusal(self.refused, again);
+        if retry {
+            self.refused = true;
+        }
+        retry
     }
 }
 
-impl Waiters for VecWaiters {
-    type Id = usize;
-    fn first(&self) -> Option<usize> {
-        self.list.first().copied()
+/// Host-test support (feature `std-cells`, which the kernel never turns on): the index's whole-structure check and the arena [`Waiters`] the model, step and
+/// model-checker tests drive. Never built into the kernel.
+#[cfg(feature = "std-cells")]
+pub use host::*;
+
+#[cfg(feature = "std-cells")]
+mod host {
+    #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: host-test support behind `std-cells`, never built into the kernel
+    use super::*;
+
+    /// A failure message, built out of line so that the check's own frame stays small.
+    #[inline(never)]
+    fn fail(args: core::fmt::Arguments<'_>) -> alloc::string::String {
+        alloc::fmt::format(args)
     }
-    fn next(&self, id: usize) -> Option<usize> {
-        let at = self.list.iter().position(|&x| x == id)?;
-        self.list.get(at.saturating_add(1)).copied()
+
+    /// The index's own rules, looked at whole (the host tests' check after every step): the tree is a red-black tree in key order with correct parent links,
+    /// every entry's ring is circular with one entry in it, the unsent list is exactly the entries whose request is unsent, `sending` names the sending entry, and
+    /// the counts are right. `Err` says which rule broke.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the host tests' invariant check)
+    pub fn check<W: Waiters + ?Sized>(w: &W) -> Result<(), alloc::string::String> {
+        let h = *w.head();
+        let (mut waiters, mut pages, mut unsent, mut sending) = (0usize, 0usize, 0usize, 0usize);
+        if h.root != 0 && w.get(h.root, Field::Parent) != 0 {
+            return Err(fail(format_args!("root {} has a parent", h.root)));
+        }
+        if red(w, h.root) {
+            return Err("the root is red".into());
+        }
+        // (an in-order walk by successors: key order and the counts)
+        let mut prev: Option<Key> = None;
+        let mut e = if h.root == 0 { 0 } else { minimum(w, h.root) };
+        while e != 0 {
+            let k = key_of(w, e);
+            if prev.is_some_and(|p| p >= k) {
+                return Err(fail(format_args!("keys out of order at {e}")));
+            }
+            prev = Some(k);
+            if w.get(e, Field::InTree) != 1 {
+                return Err(fail(format_args!("entry {e} is not marked in the tree")));
+            }
+            pages += 1;
+            // (the ring: circular, one entry, all of this page, links agree)
+            let mut cur = e;
+            loop {
+                waiters += 1;
+                if waiters > h.waiters.saturating_add(1) {
+                    return Err("a ring does not end".into());
+                }
+                let n = w.get(cur, Field::RingNext);
+                if w.get(n, Field::RingPrev) != cur {
+                    return Err(fail(format_args!("ring links of {cur} and {n} disagree")));
+                }
+                if cur != e && (w.get(cur, Field::InTree) != 0 || key_of(w, cur) != k) {
+                    return Err(fail(format_args!(
+                        "ring member {cur} of {e} is in the tree or has another key"
+                    )));
+                }
+                cur = n;
+                if cur == e {
+                    break;
+                }
+            }
+            for c in [Field::Left, Field::Right] {
+                let ch = w.get(e, c);
+                if ch != 0 && w.get(ch, Field::Parent) != e {
+                    return Err(fail(format_args!("child {ch} of {e} names another parent")));
+                }
+                if red(w, e) && red(w, ch) {
+                    return Err(fail(format_args!("red {e} has a red child {ch}")));
+                }
+            }
+            match u8::try_from(w.get(e, Field::Req)).unwrap_or(9) {
+                REQ_UNSENT => unsent += 1,
+                REQ_SENDING => {
+                    sending += 1;
+                    if h.sending != e {
+                        return Err(fail(format_args!(
+                            "entry {e} is sending, the head names {}",
+                            h.sending
+                        )));
+                    }
+                }
+                REQ_NONE => {}
+                r => return Err(fail(format_args!("entry {e} has request {r}"))),
+            }
+            e = successor(w, e);
+        }
+        if sending > 1 || (sending == 0 && h.sending != 0) {
+            return Err(fail(format_args!(
+                "{sending} entries sending, the head names {}",
+                h.sending
+            )));
+        }
+        // (equal black height on every path; recursion only in this check, which runs on the host)
+        fn black_height<W: Waiters + ?Sized>(
+            w: &W,
+            n: usize,
+        ) -> Result<usize, alloc::string::String> {
+            if n == 0 {
+                return Ok(1);
+            }
+            let l = black_height(w, w.get(n, Field::Left))?;
+            let r = black_height(w, w.get(n, Field::Right))?;
+            if l != r {
+                return Err(fail(format_args!(
+                    "black heights differ under {n}: {l} and {r}"
+                )));
+            }
+            Ok(l + usize::from(!red(w, n)))
+        }
+        black_height(w, h.root)?;
+        if waiters != h.waiters || pages != h.pages {
+            return Err(fail(format_args!(
+                "counted {waiters} waiters in {pages} pages, the head says {} in {}",
+                h.waiters, h.pages
+            )));
+        }
+        // (the unsent list: doubly linked, exactly the unsent entries)
+        let (mut n, mut prev_u, mut cur) = (0usize, 0usize, h.ufirst);
+        while cur != 0 {
+            n += 1;
+            if n > pages + 1 {
+                return Err("the unsent list does not end".into());
+            }
+            if w.get(cur, Field::UPrev) != prev_u {
+                return Err(fail(format_args!("unsent links of {cur} disagree")));
+            }
+            if w.get(cur, Field::Req) != usize::from(REQ_UNSENT) || w.get(cur, Field::InTree) != 1 {
+                return Err(fail(format_args!(
+                    "{cur} is on the unsent list but not an unsent entry"
+                )));
+            }
+            prev_u = cur;
+            cur = w.get(cur, Field::UNext);
+        }
+        if prev_u != h.ulast || n != unsent {
+            return Err(fail(format_args!(
+                "unsent list has {n} entries ending at {prev_u}; {unsent} are unsent, the head ends at {}",
+                h.ulast
+            )));
+        }
+        Ok(())
     }
-    fn node(&self, id: usize) -> (Tid, u64, u64) {
-        self.recs.get(id).map_or((0, 0, 0), |r| (r.0, r.1, r.2))
+
+    /// A record of [`ArenaWaiters`].
+    #[derive(Debug, Clone)]
+    pub struct Rec {
+        pub tid: Tid,
+        pub vmo: VmoRef,
+        pub page: u64,
+        pub words: [usize; FIELDS],
+        pub result: u32,
+        pub linked: bool,
     }
-    fn req(&self, id: usize) -> u8 {
-        self.recs.get(id).map_or(REQ_NONE, |r| r.3)
+
+    /// An arena of records and an index head, the host tests' [`Waiters`] (an oracle's world, and the model checks'): record `i` is named `i + 1`. It counts the
+    /// **distinct records touched** since [`ArenaWaiters::begin_op`] (a step test's measure of nodes visited).
+    #[derive(Debug, Default)]
+    pub struct ArenaWaiters {
+        pub recs: alloc::vec::Vec<Rec>,
+        pub index: PagerIndex,
+        touched: core::cell::RefCell<alloc::vec::Vec<usize>>,
+        counting: bool,
+        /// The records ended, in order: `(id, result)`.
+        pub ended: alloc::vec::Vec<(usize, u32)>,
     }
-    fn set_req(&mut self, id: usize, r: u8) {
-        if let Some(rec) = self.recs.get_mut(id) {
-            rec.3 = r;
+
+    impl ArenaWaiters {
+        /// A record for `tid`'s wait for `(vmo, page)`, not linked: its id.
+        pub fn make(&mut self, tid: Tid, vmo: VmoRef, page: u64) -> usize {
+            self.recs.push(Rec {
+                tid,
+                vmo,
+                page,
+                words: [0; FIELDS],
+                result: 0,
+                linked: false,
+            });
+            self.recs.len()
+        }
+
+        /// The result word of record `id`.
+        pub fn result(&self, id: usize) -> u32 {
+            id.checked_sub(1)
+                .and_then(|i| self.recs.get(i))
+                .map_or(0, |r| r.result)
+        }
+
+        /// Is record `id` linked?
+        pub fn linked(&self, id: usize) -> bool {
+            id.checked_sub(1)
+                .and_then(|i| self.recs.get(i))
+                .is_some_and(|r| r.linked)
+        }
+
+        /// Start counting the records touched.
+        pub fn begin_op(&mut self) {
+            self.touched.borrow_mut().clear();
+            self.counting = true;
+        }
+
+        /// The distinct records touched since `begin_op`.
+        pub fn visits(&self) -> usize {
+            self.touched.borrow().len()
+        }
+
+        fn touch(&self, id: usize) {
+            if self.counting {
+                let mut t = self.touched.borrow_mut();
+                if !t.contains(&id) {
+                    t.push(id);
+                }
+            }
         }
     }
-    fn push_back(&mut self, id: usize) {
-        self.list.push(id);
-    }
-    fn unlink(&mut self, id: usize) {
-        self.list.retain(|&x| x != id);
-    }
-    fn end(&mut self, id: usize, result: u32) {
-        if let Some(rec) = self.recs.get_mut(id) {
-            rec.4 = result;
+
+    impl Waiters for ArenaWaiters {
+        fn head(&self) -> &PagerIndex {
+            &self.index
         }
-    }
-    fn claimed(&self) -> bool {
-        self.claimed
-    }
-    fn set_claimed(&mut self, on: bool) {
-        self.claimed = on;
+        fn head_mut(&mut self) -> &mut PagerIndex {
+            &mut self.index
+        }
+        fn get(&self, id: usize, f: Field) -> usize {
+            self.touch(id);
+            self.recs[id - 1].words[f as usize]
+        }
+        fn set(&mut self, id: usize, f: Field, v: usize) {
+            self.touch(id);
+            self.recs[id - 1].words[f as usize] = v;
+        }
+        fn info(&self, id: usize) -> (Tid, VmoRef, u64) {
+            self.touch(id);
+            let r = &self.recs[id - 1];
+            (r.tid, r.vmo, r.page)
+        }
+        fn mark_linked(&mut self, id: usize, on: bool) {
+            self.touch(id);
+            self.recs[id - 1].linked = on;
+        }
+        fn end(&mut self, id: usize, result: u32) {
+            self.touch(id);
+            self.recs[id - 1].result = result;
+            self.ended.push((id, result));
+        }
     }
 }

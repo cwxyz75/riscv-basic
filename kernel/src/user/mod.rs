@@ -597,7 +597,13 @@ pub fn report_processes() {
         // handle is what keeps a process alive)
         let mut live = [0usize; KIND_NAMES.len()];
         let mut process_objs = alloc::vec::Vec::new();
-        for o in reg.live_ids() {
+        // (a report on a machine with no memory left says so, and does not panic the kernel it reports on)
+        let Some(ids) = reg.try_live_ids() else {
+            return alloc::vec![alloc::string::String::from(
+                "leak: the report was skipped: no memory for the list of live objects"
+            )];
+        };
+        for o in ids {
             let Some(k) = ipc::kind_index_of(reg, o) else {
                 continue;
             };
@@ -690,6 +696,11 @@ pub fn report_stall() {
         let _ = writeln!(out, "stalldiag: {l}");
     }
     let _ = writeln!(out, "stalldiag: futex sleepers {}", futex_sleepers());
+    let (w, r, q, m) = kcore::swap::stall_figures();
+    let _ = writeln!(
+        out,
+        "stalldiag: swap writes in flight {w} reads {r} waiters {q} starved marks {m:#x}"
+    );
 }
 
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
@@ -826,10 +837,12 @@ pub fn futex_sleepers() -> usize {
 /// is (a wait not cancelled, an object not destroyed, or a pager not unlisted).
 pub fn pager_leftover_parts() -> ((usize, usize, usize), alloc::string::String) {
     let ends = report_read(|reg, _| {
-        reg.live_ids()
-            .iter()
-            .filter(|&&o| ipc::pager_end(reg, o).is_some())
-            .count()
+        // (no memory for the list: the count is not known, as when the registry is not up)
+        reg.try_live_ids().map_or(0, |ids| {
+            ids.iter()
+                .filter(|&&o| ipc::pager_end(reg, o).is_some())
+                .count()
+        })
     })
     .unwrap_or(0);
     let (waits, listed) = pagers::pager_leftovers();

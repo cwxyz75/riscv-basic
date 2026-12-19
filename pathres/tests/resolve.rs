@@ -282,3 +282,35 @@ fn the_empty_path_names_nothing() {
     let (m, t) = (model(), root_table());
     assert_eq!(run(&m, &t, "").unwrap_err(), Fail::NoMount);
 }
+
+/// IOL1/IOL2: `PATH_MAX` bounds the path a program gives (the C library's check), not what resolution is handed: a directory's remembered path
+/// joined with a short name (the `*at` calls, `openat`) is placed however long it is, and the wire's message is its only bound.
+#[test]
+fn a_joined_path_longer_than_path_max_is_placed() {
+    let t = Table {
+        mounts: vec![(c("/"), 1)],
+        cwd: None,
+        cwd_handle: None,
+    };
+    let path = |n: usize| {
+        let mut p = String::from("/");
+        while p.len() < n {
+            p.push(if p.len() % 2 == 1 { 'a' } else { '/' });
+        }
+        p.truncate(n);
+        if p.ends_with('/') {
+            p.pop();
+            p.push('a');
+        }
+        p
+    };
+    for n in [PATH_MAX - 1, PATH_MAX, PATH_MAX + 5000] {
+        let p = path(n);
+        let seen = std::cell::Cell::new(0usize);
+        let r = open_following(&t, p.as_bytes(), |_, rel| -> Result<(), Stop> {
+            seen.set(rel.len());
+            Ok(())
+        });
+        assert!(r.is_ok() && seen.get() >= n - 1, "{n} bytes are placed");
+    }
+}

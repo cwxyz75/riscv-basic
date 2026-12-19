@@ -34,9 +34,14 @@ fn world(sleepers: &[(u64, u8)]) -> (Fam, HostGraph) {
     (f, d)
 }
 
+/// The fake VMOs of this model: their uid is their id.
+fn vr(id: u64) -> kcore::aspace::VmoRef {
+    kcore::aspace::VmoRef { id, uid: id }
+}
+
 /// Thread `me`'s access to `vmo` was refused, and no walk has ended since; it joins (one hold).
 fn enter(f: &mut Fam, d: &HostGraph, me: u64, vmo: u64) -> Entered {
-    let id = f.s.make(me, vmo);
+    let id = f.s.make(me, vr(vmo));
     f.node.insert(me, id);
     let walker = f.walkers.get(&vmo).copied();
     fence_join(&mut f.s, d, (id, me), walker, (7, 7), &mut |_| {})
@@ -62,7 +67,8 @@ fn end_walk_by(f: &mut Fam, d: &HostGraph, vmos: &[u64], walker: u64) -> Vec<u64
     // (bounded: a collection that kept giving the same threads would loop forever)
     for _ in 0..50 {
         let mut out = [0u64; BATCH];
-        let n = collect(&mut f.s, vmos, &mut out);
+        let refs: Vec<kcore::aspace::VmoRef> = vmos.iter().map(|&id| vr(id)).collect();
+        let n = collect(&mut f.s, &refs, &mut out);
         for &t in &out[..n] {
             fence_unlend(d, t, walker, &mut |_| {});
         }
@@ -88,7 +94,7 @@ fn end_walk(f: &mut Fam, d: &HostGraph, vmos: &[u64]) -> Vec<u64> {
 fn a_held_off_thread_lends_its_priority_to_the_walker_until_the_walk_ends() {
     // a walker at 5, a busy thread at 30, a faulter at 50
     let (mut f, d) = world(&[(1, 50)]);
-    let id = f.s.make(1, SRC);
+    let id = f.s.make(1, vr(SRC));
     f.node.insert(1, id);
     let mut changes = Vec::new();
     let e = fence_join(&mut f.s, &d, (id, 1), Some(WALKER), (0, 0), &mut |c| {
@@ -126,7 +132,7 @@ fn a_held_off_thread_lends_its_priority_to_the_walker_until_the_walk_ends() {
 fn a_join_after_a_walks_end_or_without_a_walker_does_not_link() {
     let (mut f, d) = world(&[(1, 50), (2, 50)]);
     // the access was refused with the count at 0; a walk ended since (the bump came first): not linked, nothing lent
-    let id = f.s.make(1, SRC);
+    let id = f.s.make(1, vr(SRC));
     let e = fence_join(&mut f.s, &d, (id, 1), Some(WALKER), (1, 0), &mut |_| {});
     assert_eq!(e, Entered::Ended);
     assert!(!f.s.linked(id));

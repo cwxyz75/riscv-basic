@@ -10,7 +10,7 @@
 
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, VmoRef, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
@@ -34,7 +34,7 @@ struct World {
     spaces: Vec<AddressSpace>,
     job: JobId,
     /// the VMO behind each mapping (a source, then each child), in the space it is mapped in
-    members: Vec<(u64, usize, u64)>,
+    members: Vec<(VmoRef, usize, u64)>,
     /// what the first byte of each page of each member must read
     expect: Vec<Vec<u8>>,
 }
@@ -90,9 +90,11 @@ fn run() {
     let spaces: Vec<AddressSpace> = (0..2)
         .map(|_| AddressSpace::new(PageTable::new(&mut mm).unwrap()))
         .collect();
-    let src = vmos.create_in(&mut jobs, PAGES, job).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, PAGES, job, vmos.host_uids(1))
+        .unwrap();
     for p in 0..PAGES {
-        vmos.write(&mut mm, &mut jobs, src, p * PAGE, &[10 + p as u8])
+        vmos.write(&mut mm, &mut jobs, src.id, p * PAGE, &[10 + p as u8])
             .unwrap();
     }
     let mut w = World {
@@ -111,10 +113,18 @@ fn run() {
     w.vmos.reserve_n(2).unwrap();
     let c = w
         .vmos
-        .child_prepare(&mut w.jobs, src, 0, PAGES, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            PAGES,
+            job,
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
-        .child_attach(&mut w.jobs, c, src, 0, PAGES, ChildMode::Snapshot);
+        .child_attach(&mut w.jobs, c.id, src.id, 0, PAGES, ChildMode::Snapshot);
     w.spaces[0].write_protect_vmo(&mut w.mm, src);
     w.spaces[1]
         .map_region(&mut w.vmos, BASE[1], PAGES, c, 0, Perms::RW)
@@ -143,10 +153,24 @@ fn run() {
                             w.vmos.reserve_n(2).unwrap();
                             let c = w
                                 .vmos
-                                .child_prepare(&mut w.jobs, src, 0, PAGES, job, ChildMode::Snapshot)
+                                .child_prepare(
+                                    &mut w.jobs,
+                                    src.id,
+                                    0,
+                                    PAGES,
+                                    job,
+                                    ChildMode::Snapshot,
+                                    w.vmos.host_uids(2),
+                                )
                                 .unwrap();
-                            w.vmos
-                                .child_attach(&mut w.jobs, c, src, 0, PAGES, ChildMode::Snapshot);
+                            w.vmos.child_attach(
+                                &mut w.jobs,
+                                c.id,
+                                src.id,
+                                0,
+                                PAGES,
+                                ChildMode::Snapshot,
+                            );
                             w.spaces[0].write_protect_vmo(&mut w.mm, src);
                             w.spaces[1]
                                 .map_region(&mut w.vmos, BASE[2], PAGES, c, 0, Perms::RW)
@@ -169,12 +193,12 @@ fn run() {
     }
     let mut w = Arc::try_unwrap(world).ok().unwrap().into_inner().unwrap();
     w.vmos.audit_families(true).unwrap();
-    let ids: Vec<(u64, usize, u64)> = w.members.clone();
+    let ids: Vec<(VmoRef, usize, u64)> = w.members.clone();
     for (id, si, base) in ids {
         w.spaces[si]
             .unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, base)
             .unwrap();
-        w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
+        w.vmos.release(&mut w.mm, &mut w.jobs, id.id).unwrap();
     }
     let World {
         mut mm,

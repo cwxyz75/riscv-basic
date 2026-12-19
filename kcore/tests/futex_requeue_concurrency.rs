@@ -14,6 +14,7 @@
 //! (`make os-models` does both, and the negative controls below it). Without either cfg this file is empty.
 #![cfg(any(loom, shuttle))]
 
+use kcore::aspace::VmoRef;
 use kcore::futex::{bucket_of, Buckets, FutexTable, Futexes, Key, ProcIndex, ALL_BITS};
 use kcore::sync::{AtomicU32, AtomicU64, Ordering};
 
@@ -63,6 +64,11 @@ type Table = FutexTable<Held>;
 const N64: usize = 64;
 const N256: usize = 256;
 
+/// A VMO as the host tests name one: its place and its uid the same number.
+fn vmo(n: u64) -> VmoRef {
+    VmoRef { id: n, uid: n }
+}
+
 fn table(n: usize) -> Arc<Table> {
     Arc::new(FutexTable::new(Held(Locks::new(n))))
 }
@@ -71,9 +77,9 @@ fn table(n: usize) -> Arc<Table> {
 /// the buckets upwards meets a sleeper that a requeue moves down after it has passed, only when the source is the higher).
 fn keys(n: usize, first_is_lower: bool) -> (Key, Key) {
     for first in (0x40..0x80u64).step_by(4) {
-        let a = Key::shared(7, first);
+        let a = Key::shared(vmo(7), first);
         for off in (0x84..0x4000u64).step_by(4) {
-            let b = Key::shared(7, off);
+            let b = Key::shared(vmo(7), off);
             // (in a table of more than 64 buckets, buckets of two words of a process's index: the bit a requeue clears and the one it sets are not in one word)
             if bucket_of(a, n) != bucket_of(b, n)
                 && (bucket_of(a, n) < bucket_of(b, n)) == first_is_lower
@@ -183,7 +189,7 @@ fn destroy_takes_requeued_sleepers(n: usize, first_is_lower: bool) {
 /// SFU3 (the bound): requeues of **other** processes' sleepers, whatever their number, make the end of a process no longer than the one pass.
 fn unrelated_requeues_add_no_pass(n: usize) {
     let (k1, k2) = keys(n, true);
-    let (u1, u2) = (Key::shared(8, 0x1000), Key::shared(8, 0x2000));
+    let (u1, u2) = (Key::shared(vmo(8), 0x1000), Key::shared(vmo(8), 0x2000));
     let t = table(n);
     let (mine, theirs) = (ProcIndex::new(n).unwrap(), ProcIndex::new(n).unwrap());
     t.enqueue_indexed(k1, (5, ALL_BITS), 1, Some(&mine), || true)
@@ -398,11 +404,11 @@ fn shuttle_keyed_look_takes_a_requeued_sleeper_for_woken() {
 /// asleep: the search that follows the first requeue to `k2` meets the second only through the epoch (it has looked at `k3`'s bucket before the sleeper
 /// arrives there), and a search that looks once misses the sleeper (the negative control `fault-futex-search-one-pass`).
 fn a_twice_requeued_sleeper_is_found(remove: bool) {
-    let k1 = Key::shared(7, 0x40);
+    let k1 = Key::shared(vmo(7), 0x40);
     let mut pair = None;
     'found: for o2 in (0x44..0x1000u64).step_by(4) {
         for o3 in (0x44..0x1000u64).step_by(4) {
-            let (k2, k3) = (Key::shared(7, o2), Key::shared(7, o3));
+            let (k2, k3) = (Key::shared(vmo(7), o2), Key::shared(vmo(7), o3));
             if bucket_of(k3, N64) < bucket_of(k2, N64)
                 && bucket_of(k2, N64) != bucket_of(k1, N64)
                 && bucket_of(k3, N64) != bucket_of(k1, N64)

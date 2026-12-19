@@ -46,14 +46,15 @@ pub const THREAD_RECORD_BYTES: u64 = 6400;
 /// parts fit (`klock::ttab::node_bytes`, `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
 pub const KERNEL_THREAD_BYTES: u64 = 1280;
 /// The same for one process record (the record, its handle table, its address space and the first chunk and spare of its map of regions),
-/// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it).
-pub const PROCESS_RECORD_BYTES: u64 = 2048;
+/// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it). 2048 to 2560 (VID1: a
+/// region holds a `VmoRef`, so the first chunk of the map of regions is bigger: the host test measured 3680 bytes held against 3224 charged).
+pub const PROCESS_RECORD_BYTES: u64 = 2560;
 /// The same for one VMO record (its slot in the store, and what its page index and its list of mappings hold with their first entries: the
 /// first chunk and spare of each), charged with the VMO object; each leaf of its index is `pagemap::LEAF_BYTES` more. Since T305 B a VMO made
 /// is a family made, so it pays for the family's own heap too (its chunk of slots and the kernel's cell, `vmofam::FAMILY_CELL_BYTES`; a child
 /// joins its source's family and pays the same, a bound). Held by `kcore/tests/record_bytes.rs` (3072 fails it), which since OF6 gives every VMO it measures a
-/// 32-byte display name, the cell the name is kept in (`Vmos::set_name`) being part of what the record pays for. 3712 to 3776 (KLIM2: an `FMap`'s spare chunks moved into a list of their own behind a box, made at the first `reserve`, so each map of the VMO holds one more small block: 64 bytes a VMO, measured).
-pub const VMO_RECORD_BYTES: u64 = 3776;
+/// 32-byte display name, the cell the name is kept in (`Vmos::set_name`) being part of what the record pays for. 3712 to 3776 (KLIM2: an `FMap`'s spare chunks moved into a list of their own behind a box, made at the first `reserve`, so each map of the VMO holds one more small block: 64 bytes a VMO, measured). 3776 to 4032 (VID1: the VMO's uid, and a `VmoRef` where each mapping and region held a bare id: with two regions of a one-page VMO in a family of its own the heap grew by 736 bytes a VMO and the old figure fell 193 short at 64 VMOs, measured).
+pub const VMO_RECORD_BYTES: u64 = 4032;
 /// What the kernel's directory keeps for one job slot beyond the [`JobSlot`] itself: the job's lock and body (`klock::Spin<JobBody>`, class `JOB`), as an upper
 /// bound the kernel asserts at build time (`kernel/src/kmem.rs`), as `kernel/src/vmofam.rs` does for a family's cell. KLIM1.
 pub const KERNEL_JOB_SLOT_EXTRA: u64 = 448;

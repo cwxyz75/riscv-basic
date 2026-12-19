@@ -59,7 +59,7 @@ fn a_table_of_thousands_of_vmos_never_asks_for_a_large_block() {
     LARGEST.store(0, Ordering::Relaxed);
     for _ in 0..VMOS {
         vmos.reserve_one().unwrap();
-        ids.push(vmos.create(&mut jobs, 1));
+        ids.push(vmos.create(&mut jobs, 1).id);
     }
     assert_eq!(ids.len(), VMOS);
     let largest = LARGEST.load(Ordering::Relaxed);
@@ -77,7 +77,7 @@ fn a_table_of_thousands_of_vmos_never_asks_for_a_large_block() {
     LARGEST.store(0, Ordering::Relaxed);
     for _ in 0..VMOS {
         vmos.reserve_one().unwrap();
-        let _ = vmos.create(&mut jobs, 1);
+        let _ = vmos.create(&mut jobs, 1).id;
     }
     let again = LARGEST.load(Ordering::Relaxed);
     assert!(
@@ -125,7 +125,7 @@ fn twenty_thousand_vmos_in_a_random_order_ask_for_at_most_a_chunk() {
                 vmos.release(&mut mm, &mut jobs, id).unwrap();
             } else {
                 vmos.reserve_one().unwrap();
-                live.push(vmos.create(&mut jobs, 1));
+                live.push(vmos.create(&mut jobs, 1).id);
             }
         }
         // down: every one, in a random order

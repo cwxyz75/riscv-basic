@@ -20,7 +20,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -102 | `NOT_EMPTY` | A directory to remove has entries. | `ENOTEMPTY` 39 | fsd, memfsd |
 | -103 | `IS_DIRECTORY` | The operation needs a file and the name is a directory. | `EISDIR` 21 | devd, fsd, memfsd, procd |
 | -104 | `NOT_DIRECTORY` | The operation needs a directory and the name is not one. | `ENOTDIR` 20 | devd, fsd, memfsd, procd |
-| -105 | `NAME_TOO_LONG` | A component is longer than `MAX_COMPONENT`. | `ENAMETOOLONG` 36 | fsd, memfsd |
+| -105 | `NAME_TOO_LONG` | A component is longer than `MAX_COMPONENT`, or a path (or a pair of paths) does not fit a request (`MAX_IO`, 32 KiB; IOL1). | `ENAMETOOLONG` 36 | fsd, memfsd |
 | -106 | `QUOTA` | An account's or a job's limit is reached (OD188). | `EDQUOT` 122 | devd, fsd, launcher, memfsd, procd, registryd |
 | -107 | `BAD_ELF` | The file to start is not a loadable program (launcher). | `EIO` 5 | launcher |
 | -108 | `BAD_REQUEST` | A malformed request, argument or path the server refuses. | `EINVAL` 22 | devd, fsd, launcher, memfsd, procd, registryd |

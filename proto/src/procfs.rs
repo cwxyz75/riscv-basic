@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Unbounded};
 
 /// The names of the system files under `/proc`, in the order they are listed (after every pid).
-pub const SYS_NAMES: [&[u8]; 4] = [b"meminfo", b"cpuinfo", b"uptime", b"loadavg"];
+pub const SYS_NAMES: [&[u8]; 5] = [b"meminfo", b"cpuinfo", b"uptime", b"loadavg", b"threads"];
 
 /// One page: the entries and how many map entries and system-file names were visited to make it (for the step-count test).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,9 +219,12 @@ mod tests {
         assert_eq!(names(&p)[0], "4");
         assert_eq!(p.entries.len(), pids.range(4..).count() + SYS_NAMES.len());
         // inside the system files
-        assert_eq!(names(&root_page(&pids, b"uptime", 100)), ["loadavg"]);
+        assert_eq!(
+            names(&root_page(&pids, b"uptime", 100)),
+            ["loadavg", "threads"]
+        );
         assert!(root_page(&pids, b"nonsense", 100).entries.is_empty());
-        assert!(root_page(&pids, b"loadavg", 100).entries.is_empty());
+        assert!(root_page(&pids, b"threads", 100).entries.is_empty());
         // past the last pid number
         assert_eq!(
             root_page(&pids, b"99999999999", 100).entries.len(),

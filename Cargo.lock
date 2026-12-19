@@ -202,6 +202,7 @@ version = "0.1.0"
 name = "doofs"
 version = "0.1.0"
 dependencies = [
+ "doofs",
  "fsfmt",
  "memfs",
  "proto",
@@ -442,6 +443,7 @@ dependencies = [
  "kfuzz-gen",
  "klock",
  "ksys",
+ "shuttle",
 ]
 
 [[package]]
@@ -545,6 +547,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "memfs"
 version = "0.1.0"
 dependencies = [
+ "memfs",
  "proto",
 ]
 
@@ -947,6 +950,8 @@ version = "0.1.0"
 name = "svc"
 version = "0.1.0"
 dependencies = [
+ "abi",
+ "kcore",
  "names",
 ]
 

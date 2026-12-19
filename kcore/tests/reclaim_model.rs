@@ -58,16 +58,16 @@ fn world() -> W {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mine = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let pv = vmos.create_pager_in(&mut jobs, N, mine, (7, None), 0x77);
+    let pv = vmos.create_pager_in(&mut jobs, N, mine, (7, None), 0x77, vmos.host_uids(1));
     a.map_region(&mut vmos, BASE, N, pv, 0, Perms::RW).unwrap();
-    let src = vmos.create(&mut jobs, N);
+    let src = vmos.create(&mut jobs, N).id;
     let frames0 = mm.db.free_count() as i64 + a.table().table_frames(&mm.mem, false) as i64;
     W {
         mm,
         vmos,
         jobs,
         a,
-        pv,
+        pv: pv.id,
         src,
         mine,
         st: [St::Absent; N as usize],
@@ -165,7 +165,7 @@ impl W {
         };
         let pick =
             pick.unwrap_or_else(|| panic!("{tag}: the reference has a step, the store none"));
-        assert_eq!(pick.vmo, self.pv, "{tag}");
+        assert_eq!(pick.vmo, self.vmos.vr(self.pv), "{tag}");
         let got_aged: Vec<u64> = (0..64)
             .filter(|b| pick.aged >> b & 1 != 0)
             .map(|b| pick.base + b)
@@ -199,7 +199,7 @@ impl W {
             used == 0,
             "{tag}: aging with a change is a downgrade for the shootdown, with none it is nothing"
         );
-        self.vmos.reclaim_keep(pick.vmo, pick.base, used);
+        self.vmos.reclaim_keep(pick.vmo.id, pick.base, used);
         for b in 0..64u64 {
             if used >> b & 1 != 0 {
                 self.recent[(pick.base + b) as usize] = true;
@@ -224,8 +224,9 @@ impl W {
                 .vmos
                 .range_step(&mut self.jobs, self.pv, &mut out, &|_, _| false)
                 .unwrap();
+            let vr_pv = self.vmos.vr(self.pv);
             self.a
-                .unmap_vmo_pages(&mut self.mm, self.pv, st.lo, st.next - st.lo);
+                .unmap_vmo_pages(&mut self.mm, vr_pv, st.lo, st.next - st.lo);
             let _ = self.a.take_batch();
             self.vmos.range_free(&mut self.mm, &out[..st.n]);
             dropped.extend(st.lo..st.next);
@@ -397,7 +398,8 @@ fn the_sweep_follows_a_reference_clock_and_never_drops_what_it_must_not() {
                         Ok(moved as u64),
                         "{tag}"
                     );
-                    w.a.write_protect_vmo_range(&mut w.mm, w.pv, lo, len);
+                    let vr_pv = w.vmos.vr(w.pv);
+                    w.a.write_protect_vmo_range(&mut w.mm, vr_pv, lo, len);
                     let _ = w.a.take_batch();
                     for i in lo..lo + len {
                         if w.st[i as usize] == St::Dirty {

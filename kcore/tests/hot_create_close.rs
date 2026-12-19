@@ -123,7 +123,7 @@ fn hot_timer(w: &mut World) -> Result<Handle, HotError> {
     r
 }
 
-fn hot_vmo(w: &mut World, id: u64) -> Result<Handle, HotError> {
+fn hot_vmo(w: &mut World, id: kcore::aspace::VmoRef) -> Result<Handle, HotError> {
     let p = payer(w, abi::deny::VMO);
     let mut room = CreateRoom::one(w.reg.shared()).unwrap();
     let mut ans = Answer::new();
@@ -209,12 +209,12 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
         &mut Quota::new(&mut full.jobs, pt),
     )
     .unwrap();
-    let vm = hot_vmo(&mut w, 77).unwrap();
+    let vm = hot_vmo(&mut w, kcore::aspace::VmoRef { id: 77, uid: 77 }).unwrap();
     let pv = payer(&full, abi::deny::VMO);
     let fv = vmo_object_create_with(
         &mut full.reg.cx(),
         &mut full.t,
-        77,
+        kcore::aspace::VmoRef { id: 77, uid: 77 },
         Rights::VMO,
         &mut Quota::new(&mut full.jobs, pv),
     )
@@ -255,7 +255,7 @@ fn a_hot_close_credits_the_job_back_exactly() {
     let e = hot_event(&mut w).unwrap();
     let p = hot_port(&mut w).unwrap();
     let t = hot_timer(&mut w).unwrap();
-    let vm = hot_vmo(&mut w, 5).unwrap();
+    let vm = hot_vmo(&mut w, kcore::aspace::VmoRef { id: 5, uid: 5 }).unwrap();
     assert_eq!(usage(&w).0, 6, "six objects charged");
     // a queued message's bytes are the channel's to credit with it
     channel_write_in(&mut w.reg.cx(), &mut w.t, a, b"queued", &[], &mut w.jobs).unwrap();
@@ -268,7 +268,7 @@ fn a_hot_close_credits_the_job_back_exactly() {
     let c = close_hot(&mut w, vm).unwrap();
     assert_eq!(
         c.vmo,
-        Some(5),
+        Some(kcore::aspace::VmoRef { id: 5, uid: 5 }),
         "the VMO's store id is the caller's to release"
     );
     assert_eq!(usage(&w), before, "everything comes back, with no settle");
@@ -675,8 +675,15 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
         &mut tickets,
         |koid| {
             given = Some(koid);
-            other = Some(shared.create(KObj::Vmo(1), None).unwrap());
-            KObj::Vmo(koid)
+            other = Some(
+                shared
+                    .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }), None)
+                    .unwrap(),
+            );
+            KObj::Vmo(kcore::aspace::VmoRef {
+                id: koid,
+                uid: koid,
+            })
         },
         None,
     );
