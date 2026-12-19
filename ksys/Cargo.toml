@@ -22,6 +22,7 @@ fault-collect-help-whole = []
 # nobody), and the holder of the claim whose retry was refused does not look again for a flusher that was turned away while it held it
 fault-pager-no-flush-after-read = []
 fault-pager-no-again = ["kcore/fault-pager-no-again"]
+fault-area-no-again = ["kcore/fault-area-no-again"]
 fault-pager-refused-sticky = ["kcore/fault-pager-refused-sticky"]
 fault-pager-died-end-first = []
 # AVR6's fix-round negative controls (`tests/swap_flush.rs` must FAIL with each, the test named): `fault-area-refused-two-holds` (a refused area request's claim is given back in one hold and

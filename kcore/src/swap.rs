@@ -396,6 +396,9 @@ pub struct Area {
     io: Vec<Option<Io>>,
     /// The next I/O's number.
     next_seq: u64,
+    /// A flusher was turned away by [`Area::claim`] while another held the claim: the holder, when it gives the claim back, looks again once (AVR1's rule for the
+    /// pagers' waiters, `kcore::pager::claim`): a reader that made room and flushed found the claim held, and the holder's refused write was made before that room.
+    again: bool,
 }
 
 /// What `Area::new` refuses.
@@ -422,6 +425,7 @@ impl Area {
             pager,
             slot: AREAS,
             next_seq: 1,
+            again: false,
             window_vmo,
             window,
             io,
@@ -518,6 +522,10 @@ impl Area {
             .iter()
             .any(|s| s.is_some_and(|i| i.sent == IO_SENDING))
         {
+            // (turned away while the holder writes: the holder is told when it gives the claim back, so that a flush that came for room it was just given is not lost. T382)
+            if !cfg!(feature = "fault-area-no-again") {
+                self.again = true;
+            }
             return None;
         }
         let (idx, io) = self.unsent()?;
@@ -529,12 +537,15 @@ impl Area {
 
     /// The claimed request `seq` on window page `idx` was written (`written`) or not (it is unsent again). An I/O the area no longer has there (answered or
     /// undone meanwhile, and perhaps a later one put on the page) is left alone.
-    pub fn claim_done(&mut self, idx: usize, seq: u64, written: bool) {
+    /// Whether a flusher was turned away while this claim was held (`claim`): the holder looks again once (`false` for a claim the area no longer has).
+    pub fn claim_done(&mut self, idx: usize, seq: u64, written: bool) -> bool {
         if let Some(Some(io)) = self.io.get_mut(idx) {
             if io.sent == IO_SENDING && io.seq == seq {
                 io.sent = if written { IO_SENT } else { IO_UNSENT };
+                return core::mem::take(&mut self.again);
             }
         }
+        false
     }
 
     /// Is an I/O in flight on this area for page `page` of VMO `vmo` (a read or a write)? A page is never put out again while one is (on any area: the
