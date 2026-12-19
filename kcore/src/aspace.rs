@@ -10826,7 +10826,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// `TooMany` only for a space with no operation and no slot (nothing was ever mapped in it: no memory for its first, and nothing to free).
     pub fn op_begin_unmap(&mut self, tid: crate::sched::Tid) -> Result<u32, RegionError> {
         match self.op_begin(OpKind::Unmap, tid) {
-            Err(RegionError::TooMany) => match self.ops.ops.first() {
+            // (a live operation is waited for: one that has ended only waits for its sleepers to be collected, and the unmapper would find it ended at once)
+            Err(RegionError::TooMany) => match self
+                .ops
+                .ops
+                .iter()
+                .find(|o| !o.ended)
+                .or(self.ops.ops.first())
+            {
                 Some(o) => {
                     self.refused_by = o.token;
                     Err(RegionError::Held)

@@ -42,7 +42,11 @@ pub(super) fn wait(pid: u64, token: u32) -> Waited {
     let own = own_pid().and_then(proc_space);
     let node = FenceSleeper::new(thread::current(), kcore::aspace::VmoRef::NONE);
     match join(&cell, &node, token) {
-        ksys::spaceop::Entered::Ended | ksys::spaceop::Entered::NoWalk => return Waited::Remake,
+        ksys::spaceop::Entered::Ended | ksys::spaceop::Entered::NoWalk => {
+            // (an operation that has ended but is not released yet, which an unmap out of memory may name: a preemption point, so its ender runs)
+            crate::irq::window();
+            return Waited::Remake;
+        }
         ksys::spaceop::Entered::Lent => {}
         ksys::spaceop::Entered::Unlent => {
             // (SCHED-SMP-SPEC 4.8's diagnostic: a lend the graph refused; the thread is still woken at the holder's end)
