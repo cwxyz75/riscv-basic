@@ -2907,7 +2907,20 @@ pub fn channel_reply_in(
 /// freed: its bytes off the meter and the end's job's charge, its handles released (left to the full path, `Answer::release`). A request still in the server's
 /// queue stays there; the reply to it will say CALLER_GONE. Ending a call that has no record (it ended already, or its end went) does nothing.
 pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
+    call_end_if(v, end, id, jobs, false);
+}
+
+/// [`call_end`], ending the call only if it is parked when the record is taken out (`parked_only`): the abandon of a handle close, whose list of ids was made in an
+/// earlier take, finds a call a resume has taken back since still alive.
+fn call_end_if(
+    v: &mut View<'_, KObj>,
+    end: ObjId,
+    id: u64,
+    jobs: &mut dyn JobsAt,
+    parked_only: bool,
+) {
     let mut ended = crate::observe::CallEnded::new();
+    ended.parked_only = parked_only;
     if !v.call_remove(end, id, &mut ended) {
         return;
     }
@@ -3201,7 +3214,7 @@ fn abandon_through(
             return;
         }
         for &id in ids.iter().take(found) {
-            call_end(v, obj, id, jobs);
+            call_end_if(v, obj, id, jobs, true);
         }
         if next == 0 {
             return;

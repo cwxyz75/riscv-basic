@@ -60,7 +60,7 @@ pub struct UThread {
     pub vec_charge: Option<(kcore::job::JobId, u64)>,
     /// The `channel_call`s the thread keeps (parked) for `channel_call_resume`, at most four (CALL3, OD421). Only the thread itself changes it (a park, a resume, its exit), under
     /// this lock, which comes before `OBJ`.
-    pub calls: Option<alloc::boxed::Box<kcore::parkedset::ParkedSet>>,
+    pub calls: Option<kcore::fbox::FBox<kcore::parkedset::ParkedSet>>,
 }
 
 impl UThread {

@@ -984,14 +984,34 @@ pub struct Call {
     pub rd_max_handles: u16,
     /// Whether the call was **kept** (parked) instead of ended: the thread keeps it in its set of parked calls and answers its id in `a3` (CALL3).
     pub kept: core::cell::Cell<bool>,
+    /// Whether the call was **withdrawn**: its handles are back in the slots they left, and the slots are no longer the call's to release.
+    pub withdrawn: core::cell::Cell<bool>,
     /// The handles the request carried, whose slots in the caller's table are **held** until the call can no longer be withdrawn (CALL3: `HandleTable::hold_transfer`).
     /// A withdraw puts them back; the call's end (or its parking) frees the slots. Empty for a call with no handles, which pays nothing for any of it.
-    pub held: Option<alloc::boxed::Box<HeldSlots>>,
+    pub held: Option<kcore::fbox::FBox<HeldSlots>>,
 }
 
 /// The handles a call's request carried, by value (a box of its own, so a call with none is one word: KT13).
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct HeldSlots(pub Vec<Handle>);
+
+impl HeldSlots {
+    /// The room for the box of a request that carries `n` handles, made **before** the request is sent (the call cannot fail for want of it after): `Ok(None)` for none.
+    pub fn room(n: usize) -> Result<Option<kcore::fbox::Room<HeldSlots>>, Status> {
+        if n == 0 {
+            return Ok(None);
+        }
+        kcore::fbox::FBox::room().map(Some).ok_or(Status::NoMemory)
+    }
+
+    /// The handles of a sent request, in the room made for them (allocates nothing).
+    pub fn fill(
+        room: Option<kcore::fbox::Room<HeldSlots>>,
+        list: Vec<Handle>,
+    ) -> Option<kcore::fbox::FBox<HeldSlots>> {
+        room.map(|r| r.fill_with(|| HeldSlots(list)))
+    }
+}
 
 impl PartialEq for Call {
     // (by hand, like `Debug`: field by field, one frame each)
@@ -1032,6 +1052,7 @@ impl Call {
             deadline: self.deadline,
             held: core::mem::take(&mut self.held),
             kept: core::cell::Cell::new(false),
+            withdrawn: core::cell::Cell::new(false),
         }
     }
 
@@ -1041,7 +1062,7 @@ impl Call {
         (ch, end, id): (Handle, kcore::object::ObjId, u64),
         (rd_bytes, rd_handles): (u64, u64),
         (max_bytes, max_handles): (usize, usize),
-        (deadline, held): (u64, Vec<Handle>),
+        (deadline, held): (u64, Option<kcore::fbox::FBox<HeldSlots>>),
     ) -> Call {
         Call {
             ch,
@@ -1053,12 +1074,16 @@ impl Call {
             rd_max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
             rd_max_handles: u16::try_from(max_handles).unwrap_or(u16::MAX),
             kept: core::cell::Cell::new(false),
-            held: (!held.is_empty()).then(|| alloc::boxed::Box::new(HeldSlots(held))),
+            withdrawn: core::cell::Cell::new(false),
+            held,
         }
     }
 
     /// The slots the request's handles left held (empty for a call with none).
     pub fn held(&self) -> &[Handle] {
+        if self.withdrawn.get() {
+            return &[];
+        }
         self.held.as_deref().map_or(&[], |h| &h.0)
     }
 
@@ -1190,7 +1215,7 @@ fn call_write<M: PhysMem>(
     (ch, caller, call, rec): (Handle, u64, u64, Option<u32>),
     r: &CallRecord,
     staged: Option<crate::Staged>,
-) -> Result<(u64, Vec<Handle>), Status> {
+) -> Result<(u64, Option<kcore::fbox::FBox<HeldSlots>>), Status> {
     let (data, raw) = call_message(space, mem, r, staged)?;
     send_call(
         objs,
@@ -1208,7 +1233,7 @@ fn call_of(
     (ch, end): (Handle, kcore::object::ObjId),
     id: u64,
     r: &CallRecord,
-    held: Vec<Handle>,
+    held: Option<kcore::fbox::FBox<HeldSlots>>,
 ) -> Call {
     Call {
         ch,
@@ -1219,8 +1244,9 @@ fn call_of(
         rd_max_bytes: u32::try_from(r.rd_max_bytes).unwrap_or(u32::MAX),
         rd_max_handles: u16::try_from(r.rd_max_handles).unwrap_or(u16::MAX),
         deadline: r.deadline,
-        held: (!held.is_empty()).then(|| alloc::boxed::Box::new(HeldSlots(held))),
+        held,
         kept: core::cell::Cell::new(false),
+        withdrawn: core::cell::Cell::new(false),
     }
 }
 
@@ -1338,12 +1364,14 @@ fn send_call(
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
     (caller, call, rec): (kcore::sched::Tid, u64, Option<u32>),
-) -> Result<(u64, Vec<Handle>), Status> {
+) -> Result<(u64, Option<kcore::fbox::FBox<HeldSlots>>), Status> {
     let via = kcore::observe::Via {
         table: kcore::hview::Lookup::id(&*handles.table()),
         handle: ch.0,
     };
     let list = crate::handle_list(raw)?;
+    // (the box that keeps the held slots is made before anything is sent: no allocation after the send)
+    let room = HeldSlots::room(list.len())?;
     let id = ipc::channel_write_from(
         objs,
         handles.table(),
@@ -1358,7 +1386,7 @@ fn send_call(
             via,
         }),
     )?;
-    Ok((id, list))
+    Ok((id, HeldSlots::fill(room, list)))
 }
 
 /// The test that ends a call's sleep: the thread was killed or interrupted, or a reply with its transaction id (or the peer closing) is there. `table` is the
@@ -1419,7 +1447,7 @@ fn resume_call(
     id: u64,
     r: &CallRecord,
 ) {
-    *call = Some(call_of(chend, id, r, Vec::new()));
+    *call = Some(call_of(chend, id, r, None));
 }
 
 /// `channel_call_resume`'s checks: the record read, the handle's end and whether the thread keeps the call there (a frame of its own: KT13).
@@ -1524,6 +1552,7 @@ fn call_interrupted<M: PhysMem>(
     objs.release_noted();
     match fate {
         ipc::Interrupt::Withdrawn => {
+            c.withdrawn.set(true);
             take_interrupt();
             fail(Status::NotDelivered)
         }

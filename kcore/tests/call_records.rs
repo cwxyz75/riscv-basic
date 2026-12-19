@@ -1044,3 +1044,37 @@ fn a_call_registers_over_a_live_registration_of_the_same_record() {
     let _id = w.call_w(1, true);
     w.reg.cx().obs_audit().unwrap();
 }
+
+/// A call parked while a one-section read had its request, put back by the failed read, resumed, and interrupted again: it was read (claimed), so it parks.
+#[test]
+fn a_claimed_call_put_back_and_resumed_is_never_withdrawn() {
+    use kcore::ipc::hot::{once_end, read_once, OnceAsk, OnceRead};
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    let mut once = OnceRead::new();
+    {
+        let mut c = w.reg.cx();
+        let mut v = c.view();
+        let (me, peer) = once_end(&v, &w.server, w.b).unwrap();
+        let ask = OnceAsk {
+            reply: None,
+            max: (64, 4),
+            calls_only: true,
+        };
+        read_once(&mut v, None, (me, peer), &ask, &mut w.jobs, &mut once).unwrap();
+    }
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+    {
+        let mut c = w.reg.cx();
+        once.restore(&mut c.view(), None, &mut w.jobs);
+        c.release_noted();
+    }
+    let end = w.caller_end();
+    assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+    assert_eq!(
+        w.interrupt(id, &[]),
+        Interrupt::Parked,
+        "a claimed call is not withdrawn"
+    );
+    w.end(id);
+}

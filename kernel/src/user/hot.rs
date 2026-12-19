@@ -1779,7 +1779,7 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
                 (le32(40) as usize).min(MAX_MSG_BYTES),
                 (le32(44) as usize).min(MAX_MSG_HANDLES),
             ),
-            (le64(48), Vec::new()),
+            (le64(48), None),
         ),
     })
 }
@@ -1831,11 +1831,21 @@ fn call_send_wait(
     rec: u32,
 ) -> Out {
     let me = thread::current();
+    // (a3 of a call that was not kept is 0, whatever the caller left in it: CALL3)
+    cx.a3 = Some(0);
+    // (the box that keeps the held slots is made before anything is sent; none: the full path, with nothing changed)
+    let Ok(room) = ksys::HeldSlots::room(handles.len()) else {
+        return Out::Fallback;
+    };
     // (DC1: the call is this thread's in the donation graph before a reader can take its request; its number is the thread's own next, CALL2)
     let call = thread::pi_call_begin(me);
     let sent = send_call(cx, ans, (c.ch, data, &handles), (me as u64, call), rec);
     // (the slots of the handles the request carried stay held for a withdraw, until the call ends or is parked: `release_held`)
-    let held = if sent.is_ok() { handles } else { Vec::new() };
+    let held = if sent.is_ok() {
+        ksys::HeldSlots::fill(room, handles)
+    } else {
+        None
+    };
     // (the request is queued and this thread blocks next: the server it woke runs on this hart, L24)
     deliver(cx, ans, sent.is_ok());
     let (id, registered, end) = match sent {
@@ -1854,7 +1864,10 @@ fn call_awaited(
     cx: &mut Ctx,
     ans: &mut Answer,
     (c, me, rec): (&ksys::Call, Tid, u32),
-    ((id, end, registered), held): ((u64, kcore::object::ObjId, bool), Vec<Handle>),
+    ((id, end, registered), held): (
+        (u64, kcore::object::ObjId, bool),
+        Option<kcore::fbox::FBox<ksys::HeldSlots>>,
+    ),
 ) -> Out {
     let mut made = ksys::Call::new(
         (c.ch, end, id),

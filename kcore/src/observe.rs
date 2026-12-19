@@ -363,6 +363,8 @@ pub struct CallEnded {
     pub cost: usize,
     pub reply: crate::ipc::Message,
     pub job: Option<crate::job::JobId>,
+    /// Remove the record only if it is **parked** at the take (an abandon by a handle close must not end a call a resume took back in between: CALL3).
+    pub parked_only: bool,
 }
 
 impl CallEnded {
@@ -372,6 +374,7 @@ impl CallEnded {
             cost: 0,
             reply: crate::ipc::Message::empty(),
             job: None,
+            parked_only: false,
         }
     }
 }
@@ -2704,6 +2707,9 @@ fn remove_call_in<T: Object>(
     let Some(rec) = map.get_mut(&id) else {
         return false;
     };
+    if out.parked_only && !rec.is_parked() {
+        return false;
+    }
     let waiter = rec.waiter;
     let replied = matches!(rec.state, CallState::Replied);
     out.cost = 0;

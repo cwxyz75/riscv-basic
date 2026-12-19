@@ -1229,12 +1229,15 @@ fn resume_begin(
             thread::keeps_call(end, id)
         },
         call,
-    )?;
-    // (the thread's array and the end's list agree: the end's said yes, so this call is no longer parked anywhere)
+    );
+    // (the thread's array and the end's list agree: the end's said yes, so this call is no longer parked anywhere. An end that does not hold the call any more (a close of
+    // the handle abandoned it) is a stale entry of the array: it goes too, so a live call is never pushed out for it)
     if let Some(end) = ended {
-        thread::unpark_call(end, id);
+        if resumed.is_ok() || resumed == Err(Status::BadState) {
+            thread::unpark_call(end, id);
+        }
     }
-    Ok(resumed)
+    resumed
 }
 
 fn channel_call_inner(
@@ -1263,10 +1266,19 @@ pub(super) fn call_finish(cx: &mut super::call::CallCx, call: &ksys::Call) {
         return;
     }
     release_held(cx, call.held());
-    if let Some(old) = thread::park_call(kcore::parkedset::ParkedRef {
+    let parked = thread::park_call(kcore::parkedset::ParkedRef {
         end: call.end,
         id: call.id,
-    }) {
+    });
+    let Ok(pushed) = parked else {
+        // (no memory for the thread's array: the call is not kept, and its record goes; a resume of its id is BAD_STATE)
+        let mut objs = cx.objs();
+        let mut mem = crate::vmofam::Session::call();
+        ipc::call_end(&mut objs.view(), call.end, call.id, mem.ledger());
+        objs.release_noted();
+        return;
+    };
+    if let Some(old) = pushed {
         // (the call a fifth park pushed out: its record goes, its reply is freed with its handles closed, and a later reply to it is CALLER_GONE)
         let mut objs = cx.objs();
         let mut mem = crate::vmofam::Session::call();

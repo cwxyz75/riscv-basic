@@ -694,7 +694,7 @@ pub struct Left {
     pub had_pending_regs: bool,
     pub had_suspend: bool,
     /// The calls the thread kept parked: ended by its exit (CALL3).
-    pub parked: Option<alloc::boxed::Box<kcore::parkedset::ParkedSet>>,
+    pub parked: Option<kcore::fbox::FBox<kcore::parkedset::ParkedSet>>,
     /// The threads of the process left after this one (set by [`ProcCx::finish_leave`]).
     pub alive: usize,
 }

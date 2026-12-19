@@ -2724,20 +2724,23 @@ pub fn pi_call_resume(tid: Tid, call: u64, reader: u64) {
 }
 
 /// The calling thread keeps call `r` parked (CALL3): the oldest it keeps goes out of its array when the array is full, and is returned for the caller to end. Under the
-/// thread's own lock, which comes before `OBJ`, and nothing else.
-pub fn park_call(r: kcore::parkedset::ParkedRef) -> Option<kcore::parkedset::ParkedRef> {
-    let p = own_part()?;
-    // (the set is boxed, so a thread's record stays small: made at the thread's first park, outside its lock)
-    let fresh = p
-        .lock()
-        .calls
-        .is_none()
-        .then(|| alloc::boxed::Box::new(kcore::parkedset::ParkedSet::new()));
+/// thread's own lock, which comes before `OBJ`, and nothing else. `Err`: no memory for the thread's array (made at its first park, outside the lock, and it can say no):
+/// the call is not kept.
+pub fn park_call(
+    r: kcore::parkedset::ParkedRef,
+) -> Result<Option<kcore::parkedset::ParkedRef>, ()> {
+    let p = own_part().ok_or(())?;
+    // (the set is boxed, so a thread's record stays small)
+    let fresh = if p.lock().calls.is_none() {
+        Some(kcore::fbox::FBox::try_new(kcore::parkedset::ParkedSet::new()).map_err(|_| ())?)
+    } else {
+        None
+    };
     let mut g = p.lock();
     if g.calls.is_none() {
         g.calls = fresh;
     }
-    g.calls.as_mut().and_then(|c| c.push(r))
+    Ok(g.calls.as_mut().and_then(|c| c.push(r)))
 }
 
 /// Does the calling thread keep call `id` of end `end` parked (CALL3)?
