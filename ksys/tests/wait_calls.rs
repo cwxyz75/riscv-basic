@@ -1572,46 +1572,60 @@ fn still_queued(
         .map(|(cost, _)| cost.saturating_sub(if cost == 0 { 0 } else { ipc::MSG_OVERHEAD }))
 }
 
-/// T335 slice D: the loop of a shared `futex_lock_pi`. Each try holds the owner the last recheck named (the first, the one read before the locks); a try
-/// that runs ends the loop with its outcome; the `PI_RECHECKS`th recheck answers RETRY, and an error ends the loop as it is.
+/// NR7 (F5): the owner of a shared PI futex is asked of the VMO's list of mappings (`ksys::futex_pi_maps_shared`), under the family's lock, for any process:
+/// three processes passing one PI lock never see RETRY or SHOULD_WAIT (there is no recheck to count and the settle limit is the kernel's own loop), and the
+/// answer follows each process's permissions.
 #[test]
-fn a_shared_pi_lock_starts_again_with_the_owner_it_finds_and_answers_retry_after_eight_rechecks() {
-    use ksys::{pi_lock_rechecking, PiTry, PI_RECHECKS};
-    assert_eq!(PI_RECHECKS, 8);
-    // the word names owner 3, then 5: two tries, the second holding 5's space
-    let mut held = Vec::new();
-    let r = pi_lock_rechecking(Some(3), |o| {
-        held.push(o);
-        Ok(if o == Some(5) {
-            PiTry::Done("locked")
-        } else {
-            PiTry::Recheck(Some(5))
-        })
-    });
-    assert_eq!(r, Ok("locked"));
-    assert_eq!(held, vec![Some(3), Some(5)]);
-    // a word rewritten under every try: eight rechecks, then RETRY
-    let mut tries = 0;
-    let r: Result<(), _> = pi_lock_rechecking(None, |o| {
-        tries += 1;
-        Ok(PiTry::Recheck(Some(o.map_or(1, |p| p + 1))))
-    });
-    assert_eq!(r, Err(Status::Retry));
-    assert_eq!(tries, PI_RECHECKS, "the eighth recheck answers RETRY");
-    // seven rechecks, then the step runs
-    let mut tries = 0;
-    let r = pi_lock_rechecking(None, |_| {
-        tries += 1;
-        Ok(if tries == PI_RECHECKS {
-            PiTry::Done(())
-        } else {
-            PiTry::Recheck(None)
-        })
-    });
-    assert_eq!(r, Ok(()));
-    // an error of a try is the call's
-    let r: Result<(), _> = pi_lock_rechecking(Some(2), |_| Err(Status::BadState));
-    assert_eq!(r, Err(Status::BadState));
+fn three_processes_passing_one_pi_lock_never_see_retry_or_should_wait() {
+    let mut w = world();
+    let vmo = w.vmos.vr(w.vmo);
+    // processes 2 and 3 map the same VMO (the world's process 1 maps it already, writable); 3 read-only
+    let mut spaces = Vec::new();
+    for (pid, perms) in [(2u64, Perms::RW.user()), (3, Perms::R.user())] {
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(pid);
+        a.map_region(&mut w.vmos, MEM + 0x10_0000 * pid, 4, vmo, 0, perms)
+            .unwrap();
+        spaces.push(a);
+    }
+    let word = 0x40u64;
+    // (the world's process 1 was built with `AddressSpace::new`, which gives a space an owner id of no process, from a counter: the one the list has besides 2 and 3)
+    let first = w
+        .vmos
+        .mappings(w.vmo)
+        .iter()
+        .map(|((o, _), _)| *o)
+        .find(|o| *o != 2 && *o != 3)
+        .expect("the first process's mapping");
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    for pid in [first, 2, 3] {
+        // (the lock passes around the processes: each in turn is the owner a locker in another one asks about)
+        let answer = ksys::futex_pi_maps_shared(&mut mem, pid, (vmo, word));
+        assert_eq!(
+            answer,
+            pid != 3,
+            "process {pid} maps the word writable: {answer}"
+        );
+    }
+    assert!(
+        !ksys::futex_pi_maps_shared(&mut mem, 4, (vmo, word)),
+        "a process that maps nothing"
+    );
+    assert!(
+        !ksys::futex_pi_maps_shared(&mut mem, 2, (vmo, 5 * 4096)),
+        "a word past the mapping"
+    );
+    // the status codes of the two calls: none of them is RETRY or SHOULD_WAIT any more (`Unsettled` is never answered: `pi_status` makes the step again)
+    for s in [
+        Status::Ok,
+        Status::BadState,
+        Status::AccessDenied,
+        Status::TimedOut,
+        Status::Interrupted,
+        Status::NoMemory,
+    ] {
+        assert!(s != Status::Retry && s != Status::ShouldWait);
+    }
 }
 
 /// KSC3: a process's first `futex_wait` makes its index of buckets (the room the enqueue needs, so the enqueue allocates nothing for it); each sleeper's

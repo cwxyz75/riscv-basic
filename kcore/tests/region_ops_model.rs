@@ -363,6 +363,28 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
             // ML1: every region is in its VMO's list of mappings with the same window, and nothing else is
             vmos.audit_maps(&[&a])
                 .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            // NR7: the VMO's index answers "does this process map (VMO, offset) writable" as the scan of the space's regions does, for every offset (the scan
+            // is the oracle: it is what `AddressSpace::maps_writable` did); another process maps nothing
+            for &id in &ids {
+                let v = vmos.vr(id);
+                for off in (0..(VPAGES + 1) * PAGE).step_by(PAGE as usize / 2) {
+                    let scan = infos.iter().any(|r| {
+                        r.vmo == v
+                            && r.perms.write
+                            && off >= r.vmo_page * PAGE
+                            && off < (r.vmo_page + r.pages) * PAGE
+                    });
+                    assert_eq!(
+                        vmos.maps_writable_by(v, a.owner(), off),
+                        scan,
+                        "{ctx}: the index and the scan differ for VMO {id} offset {off:#x}"
+                    );
+                    assert!(
+                        !vmos.maps_writable_by(v, a.owner() + 1, off),
+                        "{ctx}: another process maps nothing"
+                    );
+                }
+            }
             // translations: the model's permissions, the VMO's frame, and each frame's references
             let mut mappers: std::collections::BTreeMap<u64, u64> = Default::default();
             for p in 0..WIN {

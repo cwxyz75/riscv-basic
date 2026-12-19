@@ -584,11 +584,11 @@ fn a_dead_owner_s_late_poison_leaves_a_word_another_thread_has_taken_over() {
     assert_eq!(w.0.get(), 2, "the word is thread 2's now");
 }
 
-/// T335 slice D: a shared PI futex's lock holds the address space of the owner it read from the word before its locks. Under the bucket lock the word
-/// may name another owner (a process rewrote it): `live` answers `Recheck`, and the lock changes nothing (no word, no record, no donation) and says which
-/// owner to start again with.
+/// NR7 (F5): the owner of a shared PI futex is asked of the VMO's list of mappings, so a word that names an owner in a third process is just an owner: the
+/// lock accepts it (a live one is waited for and lent a priority), with no recheck and nothing refused; and one in a process that does not map the word
+/// writable is BAD_STATE, the word poisoned. (`pi_shared_owner.rs` drives this over real mappings.)
 #[test]
-fn an_owner_the_caller_did_not_prepare_for_is_answered_recheck_with_nothing_changed() {
+fn an_owner_in_a_third_process_that_maps_the_word_writable_is_accepted_with_no_recheck() {
     let mut d = HostGraph::new();
     let mut pi = PiFutexes::new();
     let w = W(Cell::new(0));
@@ -604,33 +604,33 @@ fn an_owner_the_caller_did_not_prepare_for_is_answered_recheck_with_nothing_chan
         pi.lock(&d, &w, (1, 0), 2, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     );
-    let word = w.0.get();
-    // thread 3's call prepared for owner 7 (another process): the word names 1
-    let r = pi.lock(
-        &d,
-        &w,
-        (1, 0),
-        3,
-        |t| if t == 7 { Owner::Live } else { Owner::Recheck },
-        true,
-        &mut |_| {},
-    );
-    assert_eq!(r, Ok(Lock::Recheck(1)));
-    assert_eq!(w.0.get(), word, "the word is as it was");
-    assert!(!pi.still_waiting(3), "nothing was queued");
+    // thread 3 is in a third process: the word names 1, a live owner that maps the word writable, so it queues behind it and lends to it
+    let r = pi.lock(&d, &w, (1, 0), 3, |_| Owner::Live, true, &mut |_| {});
+    assert_eq!(r, Ok(Lock::Blocked));
+    assert!(pi.still_waiting(3));
+    assert_eq!(donate::target(&d, 3), Some(1), "and lends to the owner");
     d.audit().unwrap();
     pi.audit(&d).unwrap();
-    // a poll is answered the same way
+    // a poll that finds it held says so, with nothing queued
     assert_eq!(
-        pi.lock(&d, &w, (1, 0), 3, |_| Owner::Recheck, false, &mut |_| {}),
-        Ok(Lock::Recheck(1))
+        pi.lock(
+            &d,
+            &W(Cell::new(1)),
+            (1, 4),
+            3,
+            |_| Owner::Live,
+            false,
+            &mut |_| {}
+        ),
+        Ok(Lock::WouldBlock)
     );
-    // and an owner that is gone is still poisoned, as before
+    // an owner in a process that does not map the word writable is poisoned, as before
+    let x = W(Cell::new(1));
     assert_eq!(
-        pi.lock(&d, &w, (1, 0), 3, |_| Owner::Gone, true, &mut |_| {}),
+        pi.lock(&d, &x, (1, 8), 3, |_| Owner::Gone, true, &mut |_| {}),
         Err(PiError::BadState)
     );
-    assert!(w.0.get() & OWNER_DIED != 0);
+    assert!(x.0.get() & OWNER_DIED != 0);
 }
 
 /// T218 (1): an unlock with `n` waiters does work linear in `n`, whatever `n` is (a walk of the donors for each waiter would be quadratic). A count of the node locks taken (`HostGraph::takes`), not a clock.
