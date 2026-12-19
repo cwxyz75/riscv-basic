@@ -41,7 +41,7 @@ impl Clock {
                     crate::io::nap(wait);
                     wait = (wait * 2).min(500);
                 }
-                Err(e) => return Err(ClockError::Sys(e)),
+                Err(e) => return Err(ClockError::Sys(e.status())),
             }
         }
     }

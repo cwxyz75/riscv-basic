@@ -1306,29 +1306,16 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
 /// What `Status` says: per child (running, restarts, last exit code), then down and the generation.
 type SupStatus = ([(bool, u32, i32); 3], bool, u64);
 
-/// One request on `netsup`'s control channel under a **fresh transaction id** (OD208): the reply is the one that carries it; a reply that
-/// carries another (a late answer to an earlier call that timed out) is discarded. `None` on a timeout.
+/// One request on `netsup`'s control channel, a `channel_call` made once (OD421): the reply is the call's own, by the kernel's reply id. `None` on a timeout.
 fn sup_call(f: &Full, op: u8, extra: &[u8]) -> Option<Vec<u8>> {
     static TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x5000);
     let txid = TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut req = txid.to_le_bytes().to_vec();
     req.extend_from_slice(&[op, 0, 0, 0]);
     req.extend_from_slice(extra);
-    sys::channel_write(f.ctl, req.as_ptr(), req.len(), core::ptr::null(), 0);
-    let until = sys::clock_get() + 3000;
-    loop {
-        if sys::object_wait(f.ctl, sig::READABLE, until).status != 0 {
-            return None;
-        }
-        let mut b = [0u8; 128];
-        let r = sys::channel_read(f.ctl, b.as_mut_ptr(), 128, core::ptr::null_mut(), 0);
-        if r.status != 0 {
-            continue;
-        }
-        if r.a1 >= 4 && b[..4] == txid.to_le_bytes() {
-            return Some(b[..r.a1].to_vec());
-        }
-    }
+    let mut b = [0u8; 128];
+    let (n, _) = rt::rpc::call(f.ctl, &req, &[], &mut b, &mut [], sys::clock_get() + 3000).ok()?;
+    Some(b[..n].to_vec())
 }
 
 fn sup_status(f: &Full) -> Option<SupStatus> {

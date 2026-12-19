@@ -89,7 +89,7 @@ impl Net {
         loop {
             match svc.open(name, 0, proto::file::rights::READ) {
                 Ok(fs) => return Ok(Net::new(fs.ch)),
-                Err(UNAVAILABLE) if sys::clock_get() + wait < give_up => {
+                Err(e) if e.status() == UNAVAILABLE && sys::clock_get() + wait < give_up => {
                     let gate = sys::event_create();
                     if gate.status == 0 {
                         sys::object_wait(gate.a1 as u64, 1 << 24, sys::clock_get() + wait);
@@ -97,7 +97,7 @@ impl Net {
                     }
                     wait = (wait * 2).min(1000);
                 }
-                Err(e) => return Err(NetError::Sys(e)),
+                Err(e) => return Err(NetError::Sys(e.status())),
             }
         }
     }

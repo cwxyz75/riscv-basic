@@ -33,7 +33,7 @@ impl Direct {
             Ok(h) => h,
             Err(e) => {
                 sys::handle_close(data);
-                return Err(e);
+                return Err(e.status());
             }
         };
         let me = sys::process_self();

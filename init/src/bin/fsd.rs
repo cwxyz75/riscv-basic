@@ -64,7 +64,7 @@ use rt::abi::status::Status;
 use rt::blk::BlkDevice;
 use rt::pipeline::{Backend, Event};
 use rt::ring::DOORBELL;
-use rt::service::{self, Core, Sent, Service};
+use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits as Limits2;
@@ -138,9 +138,9 @@ impl Disk for BlkDisk {
 
 /// A request that waits for a block, to be run again.
 enum Work {
-    /// A client's, on connection `key` (parked), with the handle that came with it.
+    /// A client's, on connection `rq.key` (parked), with the handle that came with it; its reply is made with `rq`.
     Request {
-        key: u64,
+        rq: Req,
         msg: Vec<u8>,
         handle: Option<u64>,
     },
@@ -503,7 +503,8 @@ impl Service for Server {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], handles: &[u64]) {
+        let key = rq.key;
         if self.core.conn(key).is_some_and(|c| c.memd) {
             for &h in handles {
                 sys::handle_close(h);
@@ -515,18 +516,17 @@ impl Service for Server {
         }
         // (the runtime reads at most one handle: more is a protocol violation it has already ended)
         let handle = handles.first().copied();
-        let Some(wait) = self.attempt(key, msg, handle, 0) else {
+        let Some(wait) = self.attempt(rq, msg, handle, 0) else {
             return;
         };
         match service::try_copy(msg) {
             Some(msg) => {
                 self.core.park(key);
-                self.suspended
-                    .push(wait, Work::Request { key, msg, handle });
+                self.suspended.push(wait, Work::Request { rq, msg, handle });
             }
             // (no memory to keep it: it waits for the disk here)
             None => {
-                let _ = self.attempt(key, msg, handle, MAX_RESTARTS);
+                let _ = self.attempt(rq, msg, handle, MAX_RESTARTS);
             }
         }
     }
@@ -598,10 +598,10 @@ impl Service for Server {
 
 impl Server {
     /// Run a client's request, `runs` times run before. `Some`: it missed, has said and changed nothing, and is to be run again.
-    fn attempt(&mut self, key: u64, msg: &[u8], handle: Option<u64>, runs: u32) -> Option<Wait> {
+    fn attempt(&mut self, rq: Req, msg: &[u8], handle: Option<u64>, runs: u32) -> Option<Wait> {
         self.link_stop = None;
         self.fs.device_mut().begin(runs);
-        self.handle_request(key, msg, handle);
+        self.handle_request(rq, msg, handle);
         self.fs.device_mut().end(runs)
     }
 
@@ -622,18 +622,16 @@ impl Server {
             // (running it may wait for the disk: a reply kept back goes first)
             self.core.flush();
             match work {
-                Work::Request { key, msg, handle } => {
-                    if !self.core.has_conn(key) {
+                Work::Request { rq, msg, handle } => {
+                    if !self.core.has_conn(rq.key) {
                         if let Some(h) = handle {
                             sys::handle_close(h);
                         }
                         continue;
                     }
-                    match self.attempt(key, &msg, handle, wait.runs) {
-                        Some(wait) => self
-                            .suspended
-                            .push(wait, Work::Request { key, msg, handle }),
-                        None => self.core.resume(key),
+                    match self.attempt(rq, &msg, handle, wait.runs) {
+                        Some(wait) => self.suspended.push(wait, Work::Request { rq, msg, handle }),
+                        None => self.core.resume(rq.key),
                     }
                 }
                 Work::Page { node, page, count } => self.page_in(node, page, count, wait.runs),
@@ -1068,13 +1066,13 @@ impl Server {
     }
 
     /// A reply that carries only a status, except that `SYMLINK` carries the stop `link_on_path` remembered.
-    fn send_status(&mut self, key: u64, txid: u32, st: i32) {
+    fn send_status(&mut self, rq: Req, txid: u32, st: i32) {
         if st == status::SYMLINK {
             if let Some((consumed, target)) = self.link_stop.take() {
-                return self.send(key, txid, st, consumed as u64, &target, None);
+                return self.send(rq, txid, st, consumed as u64, &target, None);
             }
         }
-        self.send(key, txid, st, 0, &[], None);
+        self.send(rq, txid, st, 0, &[], None);
     }
 
     /// Ask the clock service for the time, if it is time to; the answer is an event of the loop (`Service::backend`).
@@ -1236,7 +1234,7 @@ impl Server {
     /// client that never reads stalls itself) and ends the connection if it cannot.
     fn send(
         &mut self,
-        key: u64,
+        rq: Req,
         txid: u32,
         status: i32,
         a: u64,
@@ -1255,15 +1253,16 @@ impl Server {
             if let Some(h) = handle {
                 sys::handle_close(h);
             }
-            self.close_conn(key);
+            self.close_conn(rq.key);
             return;
         };
-        if self.core.reply(key, bytes, handle) == Sent::Closed {
+        if self.core.reply(rq, bytes, handle) == Sent::Closed {
             self.release_closed();
         }
     }
 
-    fn handle_request(&mut self, key: u64, msg: &[u8], endpoint: Option<u64>) {
+    fn handle_request(&mut self, rq: Req, msg: &[u8], endpoint: Option<u64>) {
+        let key = rq.key;
         // file times are the time of the change, not of the last open (review finding 9)
         self.stamp();
         let close_ep = |ep: Option<u64>| {
@@ -1276,7 +1275,7 @@ impl Server {
             self.fs.device_mut().commit_point();
             close_ep(endpoint);
             match file::peek_txid(msg) {
-                Some(t) => self.send(key, t, status::BAD_REQUEST, 0, &[], None),
+                Some(t) => self.send(rq, t, status::BAD_REQUEST, 0, &[], None),
                 None => self.close_conn(key),
             }
             return;
@@ -1285,7 +1284,7 @@ impl Server {
         let want = op::handles(req.op);
         if want.is_none() || want != Some(usize::from(endpoint.is_some())) {
             close_ep(endpoint);
-            self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+            self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
             return;
         }
         let (is_dir, conn_rights, node) = {
@@ -1310,7 +1309,7 @@ impl Server {
             } else {
                 status::NOT_DIRECTORY
             };
-            self.send(key, txid, st, 0, &[], None);
+            self.send(rq, txid, st, 0, &[], None);
             return;
         }
         let need = |r: u32| conn_rights & r == r;
@@ -1320,7 +1319,7 @@ impl Server {
                 let path: &[u8] = if req.op == op::OPEN { req.payload } else { &[] };
                 if (req.op == op::OPEN && !need(pr::READ)) || req.rights & !conn_rights != 0 {
                     close_ep(endpoint);
-                    self.send(key, txid, denied, 0, &[], None);
+                    self.send(rq, txid, denied, 0, &[], None);
                     return;
                 }
                 let account = self
@@ -1338,13 +1337,13 @@ impl Server {
                     endpoint.unwrap(),
                 );
                 match st {
-                    Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
+                    Ok(kind) => self.send(rq, txid, 0, u64::from(kind), &[], None),
                     Err(s) => {
                         // (the endpoint of a request that will be run again stays)
                         if !self.fs.device_mut().missed() {
                             close_ep(endpoint);
                         }
-                        self.send_status(key, txid, s);
+                        self.send_status(rq, txid, s);
                     }
                 }
             }
@@ -1356,12 +1355,12 @@ impl Server {
                 // says: a root with every right on a read-only node writes nothing there).
                 if req.rights & !conn_rights != 0 {
                     close_ep(endpoint);
-                    self.send(key, txid, denied, 0, &[], None);
+                    self.send(rq, txid, denied, 0, &[], None);
                     return;
                 }
                 let Ok(held_bytes) = u32::try_from(req.b) else {
                     close_ep(endpoint);
-                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 };
                 // `c`, the file bytes (OD197): this server holds none, so it is checked against the account's and otherwise ignored
@@ -1369,7 +1368,7 @@ impl Server {
                     .and_then(Limits2::file_bytes_from_wire)
                 else {
                     close_ep(endpoint);
-                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 };
                 let limits = Limits2 {
@@ -1387,18 +1386,18 @@ impl Server {
                     Ok(a) => a,
                     Err(svc::Refuse::Quota) => {
                         close_ep(endpoint);
-                        self.send(key, txid, status::QUOTA, 0, &[], None);
+                        self.send(rq, txid, status::QUOTA, 0, &[], None);
                         return;
                     }
                     Err(svc::Refuse::NoMemory) => {
                         close_ep(endpoint);
-                        self.send(key, txid, Status::NoMemory.code(), 0, &[], None);
+                        self.send(rq, txid, Status::NoMemory.code(), 0, &[], None);
                         return;
                     }
                     Err(_) => {
                         // looser than the connection's own account allows
                         close_ep(endpoint);
-                        self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                        self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                         return;
                     }
                 };
@@ -1412,26 +1411,26 @@ impl Server {
                     true,
                     endpoint.unwrap(),
                 ) {
-                    Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
+                    Ok(kind) => self.send(rq, txid, 0, u64::from(kind), &[], None),
                     Err(s) => {
                         let _ = self.core.accounts().close(account);
                         if !self.fs.device_mut().missed() {
                             close_ep(endpoint);
                         }
-                        self.send_status(key, txid, s);
+                        self.send_status(rq, txid, s);
                     }
                 }
             }
             op::READDIR => {
                 if !need(pr::ENUMERATE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let cookie = if req.payload.is_empty() {
                     None
                 } else if file::valid_name(req.payload).is_ok() {
                     Some(req.payload)
                 } else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 match self.fs.read_dir(node, cookie, 128) {
                     Ok(list) => {
@@ -1444,15 +1443,15 @@ impl Server {
                             })
                             .collect();
                         let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
-                        self.send(key, txid, 0, n as u64, &bytes, None);
+                        self.send(rq, txid, 0, n as u64, &bytes, None);
                     }
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 }
             }
             op::MKDIR | op::UNLINK => {
                 self.changed();
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let r = if req.op == op::MKDIR {
                     self.fs.mkdir(node, req.payload).map(|_| ())
@@ -1460,25 +1459,25 @@ impl Server {
                     self.fs.unlink(node, req.payload)
                 };
                 let st = r.map_or_else(|e| fstat(e, req.payload.len()), |_| 0);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::RENAME => {
                 self.changed();
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 // `a` bytes of old path, then the new path (the payload holds nothing else)
                 let split = usize::try_from(req.a)
                     .ok()
                     .filter(|n| *n <= req.payload.len());
                 let Some(n) = split else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let (old, new) = req.payload.split_at(n);
                 let (old, new) = match (file::split_path(old), file::split_path(new)) {
                     (Ok(o), Ok(n)) => (o, n),
                     (Err(e), _) | (_, Err(e)) => {
-                        return self.send(key, txid, file::path_status(e), 0, &[], None)
+                        return self.send(rq, txid, file::path_status(e), 0, &[], None)
                     }
                 };
                 let (old_last, old_parents) =
@@ -1501,11 +1500,11 @@ impl Server {
                         self.fs.rename(from, old_last, to, new_last)
                     });
                 let st = r.map_or_else(|e| fstat(e, new_last.len().max(old_last.len())), |_| 0);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::STAT => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let target = if req.payload.is_empty() {
                     Ok(node)
@@ -1513,36 +1512,36 @@ impl Server {
                     match file::split_path(req.payload) {
                         Ok(comps) => {
                             if self.link_on_path(node, &comps, req.flags & flags::NOFOLLOW == 0) {
-                                return self.send_status(key, txid, status::SYMLINK);
+                                return self.send_status(rq, txid, status::SYMLINK);
                             }
                             self.fs.walk(node, &comps)
                         }
-                        Err(e) => return self.send(key, txid, file::path_status(e), 0, &[], None),
+                        Err(e) => return self.send(rq, txid, file::path_status(e), 0, &[], None),
                     }
                 };
-                self.stat_reply(key, txid, target);
+                self.stat_reply(rq, txid, target);
             }
             op::FSTAT => {
                 // (a descriptor opened for writing may describe itself, as POSIX `fstat` allows: `tar` does it on its archive)
                 if !need(pr::READ) && !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
-                self.stat_reply(key, txid, Ok(node));
+                self.stat_reply(rq, txid, Ok(node));
             }
             op::GETSIZE => {
                 // (a writer may learn the size too: `lseek(SEEK_END)` and append need it)
                 if !need(pr::READ) && !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 match self.fs.size(node) {
-                    Ok(n) => self.send(key, txid, 0, n, &[], None),
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Ok(n) => self.send(rq, txid, 0, n, &[], None),
+                    Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 }
             }
             op::SETSIZE => {
                 self.changed();
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 if !self.hold_to_publish(node) {
                     return;
@@ -1553,37 +1552,37 @@ impl Server {
                     .set_size(&mut self.kernel, &mut self.fs, node, req.a)
                     .map_or_else(op_status, |_| 0);
                 self.publish(node);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::READ => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 if req.b as usize > file::MAX_IO {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 }
                 let len = req.b as usize;
                 // a mapping of this file may have stored to it: `read` sees those stores (the page cache is the file's newest bytes)
                 if self.cache.is_writable(node) {
                     let st = self.flush_file(node);
                     if st != 0 {
-                        return self.send(key, txid, st, 0, &[], None);
+                        return self.send(rq, txid, st, 0, &[], None);
                     }
                 }
                 match self.fs.read(node, req.a, len) {
                     Ok(data) => {
-                        self.send(key, txid, 0, data.len() as u64, &data, None);
+                        self.send(rq, txid, 0, data.len() as u64, &data, None);
                         if !self.fs.device_mut().missed() {
                             self.read_ahead(key, req.a, data.len() as u64);
                         }
                     }
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 }
             }
             op::WRITE => {
                 self.changed();
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 if !self.hold_to_publish(node) {
                     return;
@@ -1593,90 +1592,90 @@ impl Server {
                     .write(&mut self.kernel, &mut self.fs, node, req.a, req.payload);
                 self.publish(node);
                 match r {
-                    Ok(n) => self.send(key, txid, 0, n as u64, &[], None),
-                    Err(e) => self.send(key, txid, op_status(e), 0, &[], None),
+                    Ok(n) => self.send(rq, txid, 0, n as u64, &[], None),
+                    Err(e) => self.send(rq, txid, op_status(e), 0, &[], None),
                 }
             }
             op::APPEND => {
                 self.changed();
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 if !self.hold_to_publish(node) {
                     return;
                 }
                 let at = match self.fs.size(node) {
                     Ok(n) => n,
-                    Err(e) => return self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Err(e) => return self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 };
                 let r = self
                     .cache
                     .write(&mut self.kernel, &mut self.fs, node, at, req.payload);
                 self.publish(node);
                 match r {
-                    Ok(n) => self.send(key, txid, 0, n as u64, &at.to_le_bytes(), None),
-                    Err(e) => self.send(key, txid, op_status(e), 0, &[], None),
+                    Ok(n) => self.send(rq, txid, 0, n as u64, &at.to_le_bytes(), None),
+                    Err(e) => self.send(rq, txid, op_status(e), 0, &[], None),
                 }
             }
             op::DATA_VMO => {
                 if !need(pr::READ) && !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 if req.a > 1 {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 }
                 let len = match (self.fs.kind(node), self.fs.size(node)) {
                     (Ok(Kind::File), Ok(len)) => len,
                     (Err(e), _) | (_, Err(e)) => {
-                        return self.send(key, txid, fstat(e, 0), 0, &[], None)
+                        return self.send(rq, txid, fstat(e, 0), 0, &[], None)
                     }
-                    _ => return self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
+                    _ => return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None),
                 };
                 match self.data_vmo(key, node, len, conn_rights, req.a) {
-                    Ok(h) => self.send(key, txid, 0, 0, &[], Some(h)),
-                    Err(st) => self.send(key, txid, st, 0, &[], None),
+                    Ok(h) => self.send(rq, txid, 0, 0, &[], Some(h)),
+                    Err(st) => self.send(rq, txid, st, 0, &[], None),
                 }
             }
             op::ATTR_SET => {
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let Ok((ty, name, value)) = file::decode_attr_set(req.payload) else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let Some(ty) = AttrType::from_code(ty) else {
-                    return self.send(key, txid, status::BAD_VALUE, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_VALUE, 0, &[], None);
                 };
                 self.changed();
                 let st = self
                     .fs
                     .attr_set(node, name, ty, value)
                     .map_or_else(|e| fstat(e, name.len()), |_| 0);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::ATTR_GET => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 match self.fs.attr_get(node, req.payload) {
-                    Ok((ty, v)) => self.send(key, txid, 0, ty as u64, &v, None),
-                    Err(e) => self.send(key, txid, fstat(e, req.payload.len()), 0, &[], None),
+                    Ok((ty, v)) => self.send(rq, txid, 0, ty as u64, &v, None),
+                    Err(e) => self.send(rq, txid, fstat(e, req.payload.len()), 0, &[], None),
                 }
             }
             op::ATTR_REMOVE => {
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 self.changed();
                 let st = self
                     .fs
                     .attr_remove(node, req.payload)
                     .map_or_else(|e| fstat(e, req.payload.len()), |_| 0);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::ATTR_LIST => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 match self.fs.attr_list(node) {
                     Ok(names) => {
@@ -1686,35 +1685,35 @@ impl Server {
                             .filter(|n| req.payload.is_empty() || n.as_slice() > req.payload)
                             .collect();
                         let (bytes, n) = file::encode_names(&rest, file::MAX_IO);
-                        self.send(key, txid, 0, u64::from(n < rest.len()), &bytes, None);
+                        self.send(rq, txid, 0, u64::from(n < rest.len()), &bytes, None);
                     }
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 }
             }
             op::MAKE_INDEX => {
                 // (the INDEX right is not defined yet, T109(3): writing is what the server asks for)
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let Ok((ty, name)) = file::decode_make_index(req.payload) else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let Some(ty) = AttrType::from_code(ty) else {
-                    return self.send(key, txid, status::BAD_VALUE, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_VALUE, 0, &[], None);
                 };
                 self.changed();
                 let st = self
                     .fs
                     .make_index(name, ty)
                     .map_or_else(|e| fstat(e, name.len()), |_| 0);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::QUERY => {
                 if !need(pr::ENUMERATE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let Ok(q) = file::decode_query(req.a, req.b, req.payload) else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let term = match q.term {
                     file::QueryTerm::Eq(v) => Term::Eq(v.to_vec()),
@@ -1744,34 +1743,34 @@ impl Server {
                         }
                         if n == 0 && !hits.is_empty() {
                             // one hit (a very long path) does not fit a reply: say so instead of `more` forever (T117 11)
-                            return self.send(key, txid, Status::TooBig.code(), 0, &[], None);
+                            return self.send(rq, txid, Status::TooBig.code(), 0, &[], None);
                         }
                         let more = r.more || n < hits.len();
                         let mut a = u64::from(more) * file::query_reply::MORE;
                         if wrote {
                             a |= file::query_reply::RESUME;
                         }
-                        self.send(key, txid, 0, a, &bytes, None);
+                        self.send(rq, txid, 0, a, &bytes, None);
                     }
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 }
             }
             op::GETVMO => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 // A regular file has a VMO (the page cache, T316); a directory or a symlink has no bytes to map.
                 let len = match (self.fs.kind(node), self.fs.size(node)) {
                     (Ok(Kind::File), Ok(len)) => len,
                     (Err(e), _) | (_, Err(e)) => {
-                        return self.send(key, txid, fstat(e, 0), 0, &[], None)
+                        return self.send(rq, txid, fstat(e, 0), 0, &[], None)
                     }
-                    _ => return self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
+                    _ => return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None),
                 };
                 let store = self.may_store(node, conn_rights);
                 match self.get_vmo(node, len, store) {
-                    Ok(h) => self.send(key, txid, 0, 0, &len.to_le_bytes(), Some(h)),
-                    Err(st) => self.send(key, txid, st, 0, &[], None),
+                    Ok(h) => self.send(rq, txid, 0, 0, &len.to_le_bytes(), Some(h)),
+                    Err(st) => self.send(rq, txid, st, 0, &[], None),
                 }
             }
             op::SYNC => {
@@ -1782,27 +1781,27 @@ impl Server {
                 // (the files that may be dirty, and the file the call names)
                 self.cache.note_dirty(node);
                 let st = self.sync();
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::SYMLINK => {
                 if !need(pr::CREATE) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 // `a` bytes of path, then the target
                 let split = usize::try_from(req.a)
                     .ok()
                     .filter(|n| *n <= req.payload.len());
                 let Some(n) = split else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let (path, target) = req.payload.split_at(n);
                 let comps = match file::split_path(path) {
                     Ok(c) => c,
-                    Err(e) => return self.send(key, txid, file::path_status(e), 0, &[], None),
+                    Err(e) => return self.send(rq, txid, file::path_status(e), 0, &[], None),
                 };
                 let (last, parents) = comps.split_last().expect("a split path is never empty");
                 if self.link_on_path(node, parents, true) {
-                    return self.send_status(key, txid, status::SYMLINK);
+                    return self.send_status(rq, txid, status::SYMLINK);
                 }
                 let r = self
                     .fs
@@ -1810,32 +1809,32 @@ impl Server {
                     .and_then(|parent| self.fs.symlink(parent, last, target, node));
                 self.changed();
                 let st = r.map_or_else(|e| fstat(e, last.len()), |_| 0);
-                self.send(key, txid, st, 0, &[], None);
+                self.send(rq, txid, st, 0, &[], None);
             }
             op::READLINK => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[], None);
+                    return self.send(rq, txid, denied, 0, &[], None);
                 }
                 let comps = match file::split_path(req.payload) {
                     Ok(c) => c,
-                    Err(e) => return self.send(key, txid, file::path_status(e), 0, &[], None),
+                    Err(e) => return self.send(rq, txid, file::path_status(e), 0, &[], None),
                 };
                 // (the link itself is the last component: only links in the middle stop the walk)
                 if self.link_on_path(node, &comps, false) {
-                    return self.send_status(key, txid, status::SYMLINK);
+                    return self.send_status(rq, txid, status::SYMLINK);
                 }
                 match self
                     .fs
                     .walk(node, &comps)
                     .and_then(|id| self.fs.read_link(id))
                 {
-                    Ok(t) => self.send(key, txid, 0, t.len() as u64, &t, None),
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Ok(t) => self.send(rq, txid, 0, t.len() as u64, &t, None),
+                    Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
                 }
             }
             _ => {
                 close_ep(endpoint);
-                self.send(key, txid, status::BAD_REQUEST, 0, &[], None)
+                self.send(rq, txid, status::BAD_REQUEST, 0, &[], None)
             }
         }
     }
@@ -1859,7 +1858,7 @@ impl Server {
         })
     }
 
-    fn stat_reply(&mut self, key: u64, txid: u32, target: Result<NodeId, FsError>) {
+    fn stat_reply(&mut self, rq: Req, txid: u32, target: Result<NodeId, FsError>) {
         // bytes stored through a data handle or a mapping are in the VMO until written back: the time a `stat` says is theirs too
         if let Ok(id) = target {
             if self.cache.is_writable(id) {
@@ -1867,8 +1866,8 @@ impl Server {
             }
         }
         match target.and_then(|id| self.stat_info(id)) {
-            Ok(s) => self.send(key, txid, 0, s.size, &s.encode_payload(), None),
-            Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+            Ok(s) => self.send(rq, txid, 0, s.size, &s.encode_payload(), None),
+            Err(e) => self.send(rq, txid, fstat(e, 0), 0, &[], None),
         }
     }
 

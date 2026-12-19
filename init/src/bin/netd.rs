@@ -40,7 +40,7 @@ use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
 use rt::ring;
-use rt::service::{self, Core, Sent, Service};
+use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::{AccountId, CookieBegin, Limits};
@@ -747,13 +747,14 @@ impl Netd {
 
     // ---- clients ----
 
-    fn reply(&mut self, key: u64, txid: u32, status: i32, body: &[u8]) {
+    fn reply(&mut self, rq: Req, txid: u32, status: i32, body: &[u8]) {
         let _ = self
             .core
-            .reply(key, pn::encode_reply(txid, status, body), None);
+            .reply(rq, pn::encode_reply(txid, status, body), None);
     }
 
-    fn open_conn(&mut self, key: u64, class: Class, msg: &[u8], hs: &[u64]) {
+    fn open_conn(&mut self, rq: Req, class: Class, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
@@ -764,17 +765,17 @@ impl Netd {
             Err(m) => {
                 close_all(hs);
                 if let Some(t) = m.txid {
-                    self.reply(key, t, pn::status::BAD_REQUEST, &[]);
+                    self.reply(rq, t, pn::status::BAD_REQUEST, &[]);
                 }
                 return;
             }
         };
         if !matches!(req, Request::Open { .. }) && !hs.is_empty() {
             close_all(hs);
-            return self.reply(key, txid, pn::status::BAD_REQUEST, &[]);
+            return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
         }
         match req {
-            Request::Info => self.reply(key, txid, pn::status::OK, &pn::encode_info(&self.info())),
+            Request::Info => self.reply(rq, txid, pn::status::OK, &pn::encode_info(&self.info())),
             Request::Open {
                 kind,
                 local_port,
@@ -786,7 +787,7 @@ impl Netd {
             } => {
                 if class == Class::Config {
                     close_all(hs);
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 // an unknown kind, a wrong handle count (a request may carry more than one: S9's `Accept` does, on an
                 // endpoint channel) or unknown flags are malformed. Every handle passed is closed either way.
@@ -803,12 +804,12 @@ impl Netd {
                     okind != pn::OpenKind::TcpListener && (backlog, snd_buf, rcv_buf) != (0, 0, 0);
                 if hs.len() != 1 || bad_flags || bad_listen || okind == pn::OpenKind::Invalid {
                     close_all(hs);
-                    return self.reply(key, txid, pn::status::BAD_REQUEST, &[]);
+                    return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
                 }
                 let privileged = class == Class::Privileged;
                 if stream_kind {
                     return self.open_stream_endpoint(
-                        key,
+                        rq,
                         txid,
                         okind,
                         class,
@@ -824,7 +825,7 @@ impl Netd {
                         && !privileged)
                 {
                     close_all(hs);
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 let addr = (local_addr != [0; 4]).then_some(local_addr);
                 let made = if kind == pn::kind::UDP {
@@ -836,11 +837,11 @@ impl Netd {
                     Ok(x) => x,
                     Err(netcore::BindError::AddrInUse) => {
                         close_all(hs);
-                        return self.reply(key, txid, pn::status::ADDR_IN_USE, &[]);
+                        return self.reply(rq, txid, pn::status::ADDR_IN_USE, &[]);
                     }
                     Err(netcore::BindError::NoPorts) => {
                         close_all(hs);
-                        return self.reply(key, txid, pn::status::NO_BUFFERS, &[]);
+                        return self.reply(rq, txid, pn::status::NO_BUFFERS, &[]);
                     }
                 };
                 let account = self.core.account_of(key).unwrap_or(svc::ROOT);
@@ -848,7 +849,7 @@ impl Netd {
                 if let Err(status) = self.charge(account, ENDPOINT_BYTES) {
                     self.net.close(ep);
                     close_all(hs);
-                    return self.reply(key, txid, status, &[]);
+                    return self.reply(rq, txid, status, &[]);
                 }
                 match self.core.try_add_conn(
                     hs[0],
@@ -862,7 +863,7 @@ impl Netd {
                     Ok(k) => {
                         self.eps.insert(ep, k);
                         self.reply(
-                            key,
+                            rq,
                             txid,
                             pn::status::OK,
                             &pn::encode_open_reply(port, [0; 4]),
@@ -872,7 +873,7 @@ impl Netd {
                         self.refund(account, ENDPOINT_BYTES);
                         self.net.close(ep);
                         close_all(hs);
-                        self.reply(key, txid, status_of_refusal(e), &[]);
+                        self.reply(rq, txid, status_of_refusal(e), &[]);
                     }
                 }
             }
@@ -883,10 +884,10 @@ impl Netd {
                 dns,
             } => {
                 if class != Class::Config {
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 if addr == [0; 4] || mask == [0; 4] {
-                    return self.reply(key, txid, pn::status::BAD_REQUEST, &[]);
+                    return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
                 }
                 self.net.configure(
                     Config {
@@ -905,37 +906,37 @@ impl Netd {
                         dns,
                     }));
                 }
-                self.reply(key, txid, pn::status::OK, &[]);
+                self.reply(rq, txid, pn::status::OK, &[]);
                 self.more = true;
             }
             Request::ClearConfig => {
                 if class != Class::Config {
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 self.net.clear_config();
                 self.reset_all_streams();
                 if let Some(b) = &self.blob {
                     b.write_iface(None);
                 }
-                self.reply(key, txid, pn::status::OK, &[]);
+                self.reply(rq, txid, pn::status::OK, &[]);
             }
             Request::GetArp => {
                 if class != Class::Config {
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 // (the table's rows and the reply are built here: a heap with no room for them is a plain refusal, not an abort)
                 if !svc::Room::room(
                     &mut rt::service::HeapRoom,
                     2 * (4 + 24 * pn::limits::ARP_MAX),
                 ) {
-                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                    return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
                 }
                 let t = self.net.arp_table(now_ns());
-                self.reply(key, txid, pn::status::OK, &pn::encode_arp(&t));
+                self.reply(rq, txid, pn::status::OK, &pn::encode_arp(&t));
             }
             Request::GetStats => {
                 if class != Class::Config {
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 let mut pairs: Vec<(u16, u64)> = self
                     .net
@@ -980,7 +981,7 @@ impl Netd {
                 {
                     pairs.push((base + i as u16, self.shm.load64(ctl::STATS + 8 * s)));
                 }
-                self.reply(key, txid, pn::status::OK, &pn::encode_stats(&pairs));
+                self.reply(rq, txid, pn::status::OK, &pn::encode_stats(&pairs));
             }
         }
     }
@@ -1219,7 +1220,7 @@ impl Netd {
     #[allow(clippy::too_many_arguments)]
     fn open_stream_endpoint(
         &mut self,
-        key: u64,
+        rq: Req,
         txid: u32,
         kind: pn::OpenKind,
         class: Class,
@@ -1228,48 +1229,48 @@ impl Netd {
         (backlog, snd_buf, rcv_buf): (u32, u32, u32),
         ch: u64,
     ) {
-        let account = self.account_of_key(key);
+        let account = self.account_of_key(rq.key);
         match kind {
             pn::OpenKind::TcpStream => {
                 // a stream binds no port at open: the local port is chosen at connect
                 if local_port != 0 || local_addr != [0; 4] {
                     sys::handle_close(ch);
-                    return self.reply(key, txid, pn::status::BAD_REQUEST, &[]);
+                    return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
                 }
                 let mut st = StreamState::new(account);
                 st.nodelay = oflags & pn::oflags::NODELAY != 0;
                 if let Err(status) = self.charge(account, CONN_BYTES) {
                     sys::handle_close(ch);
-                    return self.reply(key, txid, status, &[]);
+                    return self.reply(rq, txid, status, &[]);
                 }
                 let Ok(boxed) = try_box(st) else {
                     // (the stream's state is a block of the heap, asked for before anything is charged to stay: a plain refusal)
                     self.refund(account, CONN_BYTES);
                     sys::handle_close(ch);
-                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                    return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
                 };
                 match self.core.try_add_conn(ch, account, Conn::Stream(boxed)) {
                     Ok(k) => {
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(k) {
                             st.key = k;
                         }
-                        self.reply(key, txid, pn::status::OK, &pn::encode_open_reply(0, [0; 4]))
+                        self.reply(rq, txid, pn::status::OK, &pn::encode_open_reply(0, [0; 4]))
                     }
                     Err(e) => {
                         self.refund(account, CONN_BYTES);
                         sys::handle_close(ch);
-                        self.reply(key, txid, status_of_refusal(e), &[]);
+                        self.reply(rq, txid, status_of_refusal(e), &[]);
                     }
                 }
             }
             _ => {
                 if local_port == 0 {
                     sys::handle_close(ch);
-                    return self.reply(key, txid, pn::status::BAD_REQUEST, &[]);
+                    return self.reply(rq, txid, pn::status::BAD_REQUEST, &[]);
                 }
                 if local_port < pn::limits::FIRST_UNPRIVILEGED_PORT && class != Class::Privileged {
                     sys::handle_close(ch);
-                    return self.reply(key, txid, pn::status::REFUSED, &[]);
+                    return self.reply(rq, txid, pn::status::REFUSED, &[]);
                 }
                 let addr = (local_addr != [0; 4]).then_some(local_addr);
                 // Linux: a backlog of 0 is 1, and one past `somaxconn` is `somaxconn`. The listener's connections are made with its
@@ -1280,17 +1281,17 @@ impl Netd {
                     Ok(l) => l,
                     Err(netcore::ListenError::NoMemory) => {
                         sys::handle_close(ch);
-                        return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                        return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
                     }
                     Err(_) => {
                         sys::handle_close(ch);
-                        return self.reply(key, txid, pn::status::ADDR_IN_USE, &[]);
+                        return self.reply(rq, txid, pn::status::ADDR_IN_USE, &[]);
                     }
                 };
                 if let Err(status) = self.charge(account, CONN_BYTES) {
                     self.net.tcp_close_listener(lid);
                     sys::handle_close(ch);
-                    return self.reply(key, txid, status, &[]);
+                    return self.reply(rq, txid, status, &[]);
                 }
                 // (the room for this listener's place in the queue of those to tell `ROOM` is kept now, so that a refusal for want of memory
                 // can be recorded when the heap has none)
@@ -1305,7 +1306,7 @@ impl Netd {
                     self.refund(account, CONN_BYTES);
                     self.net.tcp_close_listener(lid);
                     sys::handle_close(ch);
-                    return self.reply(key, txid, pn::status::NO_MEMORY, &[]);
+                    return self.reply(rq, txid, pn::status::NO_MEMORY, &[]);
                 }
                 match self.core.try_add_conn(
                     ch,
@@ -1319,7 +1320,7 @@ impl Netd {
                     Ok(k) => {
                         self.listeners.insert(lid, k);
                         self.reply(
-                            key,
+                            rq,
                             txid,
                             pn::status::OK,
                             &pn::encode_open_reply(local_port, [0; 4]),
@@ -1331,7 +1332,7 @@ impl Netd {
                         self.refund(account, CONN_BYTES);
                         self.net.tcp_close_listener(lid);
                         sys::handle_close(ch);
-                        self.reply(key, txid, status_of_refusal(e), &[]);
+                        self.reply(rq, txid, status_of_refusal(e), &[]);
                     }
                 }
             }
@@ -2432,7 +2433,7 @@ impl Netd {
                         // the client shut its write side down (or closed): a FIN follows what was written. A client that
                         // sends Abort on the endpoint channel and then closes its socket (SO_LINGER {1,0}) must be seen
                         // as a reset, not a FIN: serve whatever is queued on the channel before choosing
-                        while let service::Read::Msg(m, hs) = self.core.read(key) {
+                        while let service::Read::Msg(m, hs, _) = self.core.read(key) {
                             self.stream_request(key, &m, &hs);
                         }
                         self.net.tcp_shutdown_write(id);
@@ -2488,7 +2489,8 @@ impl Service for Netd {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         enum K {
             Listener(Class),
             Service(Class),
@@ -2538,7 +2540,7 @@ impl Service for Netd {
                     let _ = self.core.accounts().close(account);
                 }
             }
-            K::Service(class) => self.open_conn(key, class, msg, hs),
+            K::Service(class) => self.open_conn(rq, class, msg, hs),
             K::Endpoint(ep) => self.endpoint_request(key, ep, msg, hs),
             K::Stream => self.stream_request(key, msg, hs),
             K::TcpListener(lid) => self.listener_request(key, lid, msg, hs),
@@ -2838,8 +2840,8 @@ fn loop_with_sup(d: &mut Netd, sup: u64) -> i32 {
         fn core(&mut self) -> &mut Core<Conn> {
             self.d.core()
         }
-        fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
-            self.d.request(key, msg, hs)
+        fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+            self.d.request(rq, msg, hs)
         }
         fn closed(&mut self, conn: Conn) {
             self.d.closed(conn)

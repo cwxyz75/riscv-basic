@@ -33,7 +33,7 @@ use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::pipeline::{Backend, Event};
-use rt::service::{self, Core, Sent, Service};
+use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::{Limits, Room};
@@ -115,7 +115,7 @@ struct Procd {
     memd_figures: Option<proto::memd::Stat>,
     /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
     /// outstanding for all of them.
-    memd_waiters: BTreeMap<u64, Vec<u8>>,
+    memd_waiters: BTreeMap<u64, (Req, Vec<u8>)>,
     ctl: u64,
     /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
     /// each is admitted through the heap's room.
@@ -179,10 +179,10 @@ impl Procd {
             }
             Event::Unavailable { .. } => None,
         };
-        for (key, msg) in core::mem::take(&mut self.memd_waiters) {
+        for (key, (rq, msg)) in core::mem::take(&mut self.memd_waiters) {
             // (the client may have gone meanwhile)
             if self.core.has_conn(key) {
-                self.answer(key, &msg, None);
+                self.answer(rq, &msg, None);
                 self.core.resume(key);
             }
         }
@@ -411,11 +411,11 @@ impl Procd {
     }
 
     /// The heap cannot hold the answer: a header with NO_MEMORY, and the connection lives.
-    fn no_memory(&mut self, key: u64, txid: u32) {
-        self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]);
+    fn no_memory(&mut self, rq: Req, txid: u32) {
+        self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]);
     }
 
-    fn send(&mut self, key: u64, txid: u32, st: i32, a: u64, payload: &[u8]) {
+    fn send(&mut self, rq: Req, txid: u32, st: i32, a: u64, payload: &[u8]) {
         match (file::Reply {
             txid,
             status: st,
@@ -426,15 +426,15 @@ impl Procd {
         {
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
             None if !payload.is_empty() => {
-                self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
-            None => self.core.close_conn(key),
+            None => self.core.close_conn(rq.key),
             Some(Ok(b)) => {
-                if self.core.reply(key, b, None) == Sent::Closed {
+                if self.core.reply(rq, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
-            Some(Err(_)) => self.core.close_conn(key),
+            Some(Err(_)) => self.core.close_conn(rq.key),
         }
     }
 
@@ -543,7 +543,8 @@ impl Service for Procd {
         }
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], handles: &[u64]) {
+        let key = rq.key;
         // take what the shell has told us first: a program may ask before the port reported the shell's message
         self.control();
         // (these requests carry no handle: one that does is refused at once)
@@ -561,12 +562,12 @@ impl Service for Procd {
                 if self.ask_memd() {
                     self.core.park(key);
                     // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
-                    self.memd_waiters.insert(key, copy);
+                    self.memd_waiters.insert(key, (rq, copy));
                     return;
                 }
             }
         }
-        self.answer(key, msg, handles.first().copied());
+        self.answer(rq, msg, handles.first().copied());
     }
 
     fn backend(&mut self, _key: u64) {
@@ -586,7 +587,8 @@ impl Service for Procd {
 
 impl Procd {
     /// Answer one request.
-    fn answer(&mut self, key: u64, msg: &[u8], ep: Option<u64>) {
+    fn answer(&mut self, rq: Req, msg: &[u8], ep: Option<u64>) {
+        let key = rq.key;
         let close_ep = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
@@ -595,7 +597,7 @@ impl Procd {
         let Ok(req) = file::decode_request(msg) else {
             close_ep(ep);
             match file::peek_txid(msg) {
-                Some(t) => self.send(key, t, status::BAD_REQUEST, 0, &[]),
+                Some(t) => self.send(rq, t, status::BAD_REQUEST, 0, &[]),
                 None => self.core.close_conn(key),
             }
             return;
@@ -603,7 +605,7 @@ impl Procd {
         let txid = req.txid;
         if op::handles(req.op) != Some(usize::from(ep.is_some())) {
             close_ep(ep);
-            return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+            return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
         }
         let (node, rights) = {
             let c = self
@@ -622,39 +624,39 @@ impl Procd {
             } else {
                 status::NOT_DIRECTORY
             };
-            return self.send(key, txid, st, 0, &[]);
+            return self.send(rq, txid, st, 0, &[]);
         }
         match req.op {
             op::OPEN | op::CLONE => {
                 let path: &[u8] = if req.op == op::OPEN { req.payload } else { &[] };
                 let Some(ep) = ep else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 if (req.op == op::OPEN && !need(pr::READ)) || req.rights & !rights != 0 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 // a read-only tree: nothing is created or truncated, and no connection may write
                 if req.flags & (flags::CREATE | flags::TRUNCATE) != 0 || req.rights & pr::WRITE != 0
                 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 if !path.is_empty() && file::split_path(path).is_err() {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 }
                 let Some(target) = self.resolve(node, path) else {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::NOT_FOUND, 0, &[]);
+                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                 };
                 if req.flags & flags::DIRECTORY != 0 && !target.is_dir() {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::NOT_DIRECTORY, 0, &[]);
+                    return self.send(rq, txid, status::NOT_DIRECTORY, 0, &[]);
                 }
                 if target.is_dir() && req.flags & flags::DIRECTORY == 0 && !path.is_empty() {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::IS_DIRECTORY, 0, &[]);
+                    return self.send(rq, txid, status::IS_DIRECTORY, 0, &[]);
                 }
                 let account = self
                     .core
@@ -681,24 +683,24 @@ impl Procd {
                             svc::Refuse::Quota => status::QUOTA,
                             _ => status::BAD_REQUEST,
                         };
-                        return self.send(key, txid, st, 0, &[]);
+                        return self.send(rq, txid, st, 0, &[]);
                     }
                 }
-                self.send(key, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
+                self.send(rq, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
             }
             op::READDIR => {
                 if !need(pr::ENUMERATE) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let page = file::dir_page(req.b);
                 match self.listing(node, req.payload, page) {
-                    Some((bytes, n)) => self.send(key, txid, 0, n as u64, &bytes),
-                    None => self.no_memory(key, txid),
+                    Some((bytes, n)) => self.send(rq, txid, 0, n as u64, &bytes),
+                    None => self.no_memory(rq, txid),
                 }
             }
             op::STAT | op::FSTAT => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let target = if req.op == op::FSTAT || req.payload.is_empty() {
                     Some(node)
@@ -706,13 +708,13 @@ impl Procd {
                     self.resolve(node, req.payload)
                 };
                 let Some(t) = target else {
-                    return self.send(key, txid, status::NOT_FOUND, 0, &[]);
+                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                 };
                 let size = if t.is_dir() {
                     0
                 } else {
                     let Some(text) = self.render(t) else {
-                        return self.no_memory(key, txid);
+                        return self.no_memory(rq, txid);
                     };
                     text.len() as u64
                 };
@@ -724,33 +726,33 @@ impl Procd {
                     uid: file::ABSENT,
                     gid: file::ABSENT,
                 };
-                self.send(key, txid, 0, 0, &info.to_bytes());
+                self.send(rq, txid, 0, 0, &info.to_bytes());
             }
             op::GETSIZE => {
                 let Some(text) = self.render(node) else {
-                    return self.no_memory(key, txid);
+                    return self.no_memory(rq, txid);
                 };
-                self.send(key, txid, 0, text.len() as u64, &[]);
+                self.send(rq, txid, 0, text.len() as u64, &[]);
             }
             op::READ => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let len = req.b as usize;
                 if len > file::MAX_IO {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 }
                 let Some(data) = self.render(node) else {
-                    return self.no_memory(key, txid);
+                    return self.no_memory(rq, txid);
                 };
                 let from = (req.a as usize).min(data.len());
                 let to = from.saturating_add(len).min(data.len());
-                self.send(key, txid, 0, (to - from) as u64, &data[from..to]);
+                self.send(rq, txid, 0, (to - from) as u64, &data[from..to]);
             }
             _ => {
                 // writes, size changes, renames, unlinks: this tree is read-only
                 close_ep(ep);
-                self.send(key, txid, denied, 0, &[]);
+                self.send(rq, txid, denied, 0, &[]);
             }
         }
     }

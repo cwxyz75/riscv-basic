@@ -26,7 +26,7 @@ use proto::startup::Role;
 use rngcore::Drbg;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits;
@@ -264,7 +264,8 @@ impl Service for Rngd {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         if matches!(self.core.conn(key), Some(Conn::Listener)) {
             // a forwarded Open: the client's endpoint becomes a connection in an account of its own
             let ok = proto::file::decode_request(msg)
@@ -300,7 +301,7 @@ impl Service for Rngd {
                     &mut proto::reserve_exact,
                 ) {
                     Some(b) => {
-                        let _ = self.core.reply(key, b, None);
+                        let _ = self.core.reply(rq, b, None);
                     }
                     None => self.core.close_conn(key),
                 }
@@ -330,7 +331,7 @@ impl Service for Rngd {
         };
         match reply {
             Some(b) => {
-                let _ = self.core.reply(key, b, None);
+                let _ = self.core.reply(rq, b, None);
             }
             None => self.core.close_conn(key),
         }

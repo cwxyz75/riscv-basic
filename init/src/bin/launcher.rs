@@ -28,7 +28,7 @@ use rt::abi;
 use rt::abi::signals;
 use rt::aread::{Reader, Sink};
 use rt::fs::Fs;
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::spawn::{self, Load, LoadStep, SpawnError};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -63,7 +63,8 @@ fn account_namespace(startup: &Head, fwd: &mut [u64]) -> Result<(), i32> {
     for &(_, idx) in &startup.namespace {
         let slot = &mut fwd[idx as usize];
         let mut dir = Fs::new(*slot);
-        match shell_core::mint_outcome(dir.account_same_rights(&PROGRAM_ACCOUNT)) {
+        match shell_core::mint_outcome(dir.account_same_rights(&PROGRAM_ACCOUNT).map_err(i32::from))
+        {
             shell_core::Mint::Made(accounted) => {
                 dir.close();
                 *slot = accounted.ch;
@@ -102,8 +103,8 @@ impl Service for Launcher {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
-        self.spawn_for(key, msg, hs);
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        self.spawn_for(rq, msg, hs);
     }
 
     fn closed(&mut self, _conn: ()) {}
@@ -177,7 +178,8 @@ const INLINE_TURNS: usize = 32;
 /// One request being served (AVR4). Everything it holds is closed by its `Drop`, in the order that matters: the pending read request first (the cancel), then
 /// the process the image's load made, then the program's job, then the copied strings.
 struct Start {
-    conn: u64,
+    /// The request: its connection, and the reply id its answer is made with.
+    rq: Req,
     txid: u32,
     stage: Stage,
     /// The program's job, with MANAGE (ours): 0 until it is made.
@@ -215,13 +217,7 @@ impl Start {
     /// Decode the request, account the namespace, make the program's job and make the first read request; or the status to answer, with every handle of the
     /// request closed. A malformed request is BAD_REQUEST (the runtime already ended a connection whose message did not even fit the buffers). Nothing here waits for
     /// the client's memory.
-    fn begin(
-        jobs: u64,
-        conn: u64,
-        txid: u32,
-        msg: &[u8],
-        hs: &[u64],
-    ) -> Result<(Start, Next), i32> {
+    fn begin(jobs: u64, rq: Req, txid: u32, msg: &[u8], hs: &[u64]) -> Result<(Start, Next), i32> {
         let no_memory = abi::status::Status::NoMemory.code();
         // (the copies the start owns are asked of the heap before anything is made: a refusal is NO_MEMORY and the connection lives)
         let mut fwd: Vec<u64> = Vec::new();
@@ -231,7 +227,7 @@ impl Start {
         }
         fwd.extend_from_slice(hs.get(1..).unwrap_or(&[]));
         let mut st = Start {
-            conn,
+            rq,
             txid,
             stage: Stage::Idle,
             job: 0,
@@ -392,15 +388,16 @@ impl Start {
 }
 
 impl Launcher {
-    fn reply(&mut self, key: u64, txid: u32, status: i32) {
+    fn reply(&mut self, rq: Req, txid: u32, status: i32) {
         let _ = self
             .core
-            .reply_copy(key, &launch::reply_bytes(txid, status), None);
+            .reply_copy(rq, &launch::reply_bytes(txid, status), None);
     }
 
     /// Begin one request: everything up to the first read runs here, and then the connection is parked (read no more, as a request waits for its answer), the
     /// request's completion and the client's channel closing are bound, and the loop goes on (AVR4). A refusal is answered with its status, never made to wait.
-    fn spawn_for(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn spawn_for(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         // (the map's node is asked of the heap before anything is made)
         if !svc::tree_ask(
@@ -409,11 +406,11 @@ impl Launcher {
             self.pending.len(),
         ) {
             close_all(hs);
-            return self.reply(key, txid, abi::status::Status::NoMemory.code());
+            return self.reply(rq, txid, abi::status::Status::NoMemory.code());
         }
-        let (start, next) = match Start::begin(self.jobs, key, txid, msg, hs) {
+        let (start, next) = match Start::begin(self.jobs, rq, txid, msg, hs) {
             Ok(x) => x,
-            Err(st) => return self.reply(key, txid, st),
+            Err(st) => return self.reply(rq, txid, st),
         };
         let id = self.next;
         self.next += 1;
@@ -472,7 +469,7 @@ impl Launcher {
         let Some(st) = self.pending.remove(&id) else {
             return;
         };
-        let conn = st.conn;
+        let conn = st.rq.key;
         drop(st);
         sys::port_unbind(self.core.port(), GONE | id);
         sys::port_unbind(self.core.port(), TASK | id);
@@ -486,7 +483,7 @@ impl Launcher {
         };
         sys::port_unbind(self.core.port(), GONE | id);
         sys::port_unbind(self.core.port(), TASK | id);
-        let conn = st.conn;
+        let conn = st.rq.key;
         self.answer(st, res);
         self.core.resume(conn);
     }
@@ -494,13 +491,13 @@ impl Launcher {
     /// Answer the start's client: the status, or on success the process and the program's job (MANAGE and TRANSFER only, S4-SPEC amendment item 2). The `Start` is
     /// dropped first, so that what a refused start made is gone before the client sees the answer.
     fn answer(&mut self, st: Start, res: Result<u64, i32>) {
-        let (conn, txid) = (st.conn, st.txid);
+        let (rq, txid) = (st.rq, st.txid);
         let no_memory = abi::status::Status::NoMemory.code();
         let proc = match res {
             Ok(p) => p,
             Err(s) => {
                 drop(st);
-                return self.reply(conn, txid, s);
+                return self.reply(rq, txid, s);
             }
         };
         let job = sys::handle_duplicate(
@@ -525,11 +522,11 @@ impl Launcher {
             } else {
                 no_memory
             };
-            return self.reply(conn, txid, s);
+            return self.reply(rq, txid, s);
         }
         hv.push(proc);
         hv.push(job.a1 as u64);
-        let _ = self.core.reply_handles(conn, bytes.unwrap_or_default(), hv);
+        let _ = self.core.reply_handles(rq, bytes.unwrap_or_default(), hv);
     }
 }
 

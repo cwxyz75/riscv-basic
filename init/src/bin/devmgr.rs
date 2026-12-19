@@ -85,7 +85,7 @@ use proto::devmgr::{self, Status};
 use proto::startup::{Role, Startup};
 use rt::abi::rights::{DomainRights, Rights, VmoRights};
 use rt::abi::signals;
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
@@ -794,10 +794,10 @@ struct DevMgr {
 }
 
 impl DevMgr {
-    fn reply(&mut self, key: u64, txid: u32, status: Status, handle: Option<u64>) {
+    fn reply(&mut self, rq: Req, txid: u32, status: Status, handle: Option<u64>) {
         let _ = self
             .core
-            .reply_copy(key, &devmgr::reply_bytes(txid, status), handle);
+            .reply_copy(rq, &devmgr::reply_bytes(txid, status), handle);
     }
 }
 
@@ -809,7 +809,8 @@ impl Service for DevMgr {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let txid_of = |m: &[u8]| {
             m.get(..4)
                 .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -821,7 +822,7 @@ impl Service for DevMgr {
                 for &h in hs {
                     sys::handle_close(h);
                 }
-                return self.reply(key, txid_of(msg), Status::BadRequest, None);
+                return self.reply(rq, txid_of(msg), Status::BadRequest, None);
             };
             // (a second handle binds the new connection to a driver's job: it must be a job, which we inspect and duplicate for each
             // claim; MANAGE and SET_LIMITS are checked by the claim itself, which fails cleanly without them)
@@ -836,7 +837,7 @@ impl Service for DevMgr {
                 for &h in hs {
                     sys::handle_close(h);
                 }
-                return self.reply(key, txid, Status::BadRequest, None);
+                return self.reply(rq, txid, Status::BadRequest, None);
             }
             let account = self.core.account_of(key).unwrap_or(svc::ROOT);
             return match self.core.try_add_conn(hs[0], account, 0) {
@@ -847,7 +848,7 @@ impl Service for DevMgr {
                     if let Some(&j) = hs.get(1) {
                         self.bound.push((k, j));
                     }
-                    self.reply(key, txid, Status::Ok, None)
+                    self.reply(rq, txid, Status::Ok, None)
                 }
                 Err(e) => {
                     for &h in hs {
@@ -858,7 +859,7 @@ impl Service for DevMgr {
                         svc::Refuse::Quota => Status::Quota,
                         _ => Status::BadRequest,
                     };
-                    self.reply(key, txid, st, None)
+                    self.reply(rq, txid, st, None)
                 }
             };
         }
@@ -867,13 +868,13 @@ impl Service for DevMgr {
         // ClaimPci carries exactly one handle: the driver's job
         if devmgr::op_of(msg) == Some(devmgr::OP_CLAIM_PCI) {
             return match (devmgr::decode_claim_pci(msg), hs) {
-                (Ok((txid, rid)), &[job]) if !bound_here => self.claim_pci(key, txid, rid, job),
+                (Ok((txid, rid)), &[job]) if !bound_here => self.claim_pci(rq, txid, rid, job),
                 (r, _) => {
                     for &h in hs {
                         sys::handle_close(h);
                     }
                     match r {
-                        Ok((t, _)) | Err(Some(t)) => self.reply(key, t, Status::BadRequest, None),
+                        Ok((t, _)) | Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
                         Err(None) => {}
                     }
                 }
@@ -897,14 +898,14 @@ impl Service for DevMgr {
             });
             return match (r, hs, job) {
                 (Ok((txid, index)), &[], Some(job)) => {
-                    self.claim_by_class(key, txid, index, job, ByClass::ClaimRng)
+                    self.claim_by_class(rq, txid, index, job, ByClass::ClaimRng)
                 }
                 (r, _, job) => {
                     for &h in hs.iter().chain(job.iter()) {
                         sys::handle_close(h);
                     }
                     match r {
-                        Ok((t, _)) | Err(Some(t)) => self.reply(key, t, Status::BadRequest, None),
+                        Ok((t, _)) | Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
                         Err(None) => {}
                     }
                 }
@@ -913,14 +914,14 @@ impl Service for DevMgr {
         if let Some((r, what)) = by_class {
             return match (r, hs) {
                 (Ok((txid, index)), &[job]) if !bound_here => {
-                    self.claim_by_class(key, txid, index, job, what)
+                    self.claim_by_class(rq, txid, index, job, what)
                 }
                 (r, _) => {
                     for &h in hs {
                         sys::handle_close(h);
                     }
                     match r {
-                        Ok((t, _)) | Err(Some(t)) => self.reply(key, t, Status::BadRequest, None),
+                        Ok((t, _)) | Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
                         Err(None) => {}
                     }
                 }
@@ -930,7 +931,7 @@ impl Service for DevMgr {
             sys::handle_close(h);
         }
         if !hs.is_empty() {
-            return self.reply(key, txid_of(msg), Status::BadRequest, None);
+            return self.reply(rq, txid_of(msg), Status::BadRequest, None);
         }
         if devmgr::op_of(msg) == Some(devmgr::OP_LIST_PCI) {
             return match devmgr::decode_list_pci(msg) {
@@ -949,12 +950,12 @@ impl Service for DevMgr {
                         .collect();
                     match devmgr::encode_list_pci_reply(txid, &entries) {
                         Some(b) => {
-                            let _ = self.core.reply(key, b, None);
+                            let _ = self.core.reply(rq, b, None);
                         }
-                        None => self.reply(key, txid, Status::Failed, None),
+                        None => self.reply(rq, txid, Status::Failed, None),
                     }
                 }
-                Err(Some(t)) => self.reply(key, t, Status::BadRequest, None),
+                Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
                 Err(None) => {}
             };
         }
@@ -962,7 +963,7 @@ impl Service for DevMgr {
             return match devmgr::decode_claim_rtc(msg) {
                 Ok((txid, index)) => {
                     let Some(&vmo) = self.rtcs.get(usize::from(index)) else {
-                        return self.reply(key, txid, Status::NoDevice, None);
+                        return self.reply(rq, txid, Status::NoDevice, None);
                     };
                     // read-only: the claimant can map and read the time, nothing else
                     let d = sys::handle_duplicate(
@@ -973,20 +974,20 @@ impl Service for DevMgr {
                             | Rights::INSPECT.0,
                     );
                     if d.status != 0 {
-                        return self.reply(key, txid, Status::Failed, None);
+                        return self.reply(rq, txid, Status::Failed, None);
                     }
-                    self.reply(key, txid, Status::Ok, Some(d.a1 as u64))
+                    self.reply(rq, txid, Status::Ok, Some(d.a1 as u64))
                 }
-                Err(Some(t)) => self.reply(key, t, Status::BadRequest, None),
+                Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
                 Err(None) => {}
             };
         }
         match devmgr::decode_request(msg) {
-            Err(Some(t)) => self.reply(key, t, Status::BadRequest, None),
+            Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
             Err(None) => {}
             Ok((txid, index)) => match self.open_block(index) {
-                Ok(h) => self.reply(key, txid, Status::Ok, Some(h)),
-                Err(st) => self.reply(key, txid, st, None),
+                Ok(h) => self.reply(rq, txid, Status::Ok, Some(h)),
+                Err(st) => self.reply(rq, txid, st, None),
             },
         }
     }
@@ -1029,7 +1030,8 @@ impl Service for DevMgr {
 impl DevMgr {
     /// `ClaimPci` (IOMMU-SPEC 9; the order is the header comment's). `job` is the driver's job, which is closed here whatever
     /// happens (the domain and the DMA VMOs hold what they need of it).
-    fn claim_pci(&mut self, key: u64, txid: u32, rid: u16, job: u64) {
+    fn claim_pci(&mut self, rq: Req, txid: u32, rid: u16, job: u64) {
+        let key = rq.key;
         let r = self
             .pci
             .as_ref()
@@ -1040,26 +1042,26 @@ impl DevMgr {
                     .map(|c| (i, c))
             });
         sys::handle_close(job);
-        self.send_claim(key, txid, r);
+        self.send_claim(rq, txid, r);
     }
 
     /// Answer a claim: the reply with its handles, then (step 6) bus mastering on and the second message that says the device may
     /// start; or the status of a claim that failed.
     fn send_claim(
         &mut self,
-        key: u64,
+        rq: Req,
         txid: u32,
         r: Result<(usize, (devmgr::PciClaim, Vec<u64>)), Status>,
     ) {
         match r {
-            Err(st) => self.reply(key, txid, st, None),
+            Err(st) => self.reply(rq, txid, st, None),
             Ok((i, (claim, handles))) => {
                 // (`claim_function` checked that the reply encodes)
                 let reply = devmgr::encode_claim_pci_reply(txid, &claim).unwrap_or_default();
-                if let rt::service::Sent::Sent = self.core.reply_handles(key, reply, handles) {
+                if let rt::service::Sent::Sent = self.core.reply_handles(rq, reply, handles) {
                     // 6. bus mastering last, then the claimant is told the device may start
                     self.bus_master(i);
-                    self.reply(key, txid, Status::Ok, None);
+                    self.reply(rq, txid, Status::Ok, None);
                 }
                 // (not sent: the connection is closed, and `closed` releases the claim)
             }
@@ -1071,7 +1073,8 @@ impl DevMgr {
     /// entropy claim is the driver's own (`rngd`), as `ClaimPci`. A re-claim is allowed only on the connection that holds the
     /// network function's claim and with the claim's own job: the old claim is released (the release's order: MSI-X off, bus
     /// mastering off, the device reset, the domain destroyed) and the function claimed afresh with no DMA VMO made.
-    fn claim_by_class(&mut self, key: u64, txid: u32, index: u16, job: u64, what: ByClass) {
+    fn claim_by_class(&mut self, rq: Req, txid: u32, index: u16, job: u64, what: ByClass) {
+        let key = rq.key;
         let res = self.res;
         let plan = match what {
             ByClass::ClaimRng => &pcicore::claim::ENTROPY,
@@ -1104,7 +1107,7 @@ impl DevMgr {
                 .map(|c| (i, c))
         })();
         sys::handle_close(job);
-        self.send_claim(key, txid, r);
+        self.send_claim(rq, txid, r);
     }
 
     /// Turn bus mastering on for function `i` (step 6 of the claim), INTx staying disabled.

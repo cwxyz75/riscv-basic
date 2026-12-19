@@ -1398,7 +1398,7 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
         done.dedup();
         for &src in &done {
             if let Err(status) = crate::fd::dir_view(src).sync() {
-                crate::errno::set(crate::fd::errno_of(status));
+                crate::errno::set(crate::fd::errno_of(status.status()));
                 return -1;
             }
         }
