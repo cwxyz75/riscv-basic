@@ -120,6 +120,12 @@ fn leave(cell: &alloc::sync::Arc<klock::aslock::AsCell>, node: &FenceSleeper, to
     let woken = node.is_woken();
     let Some(head) = space.op_sleepers(token) else {
         debug_assert!(woken, "an operation went with a sleeper linked");
+        // (the target's teardown took the node off and let the operation go, with no holder to take the lend back from: the sleeper takes its own back)
+        drop(space);
+        if node.lent() {
+            node.set_lent(false);
+            irq::off(|| thread::pi_op(|d, sink| ksys::spaceop::op_take_back(d, me, sink)));
+        }
         return;
     };
     // SAFETY: as in `join`.

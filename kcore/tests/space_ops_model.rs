@@ -232,8 +232,24 @@ impl World {
                     .a
                     .op_begin(&mut self.jobs, OpKind::Replace, tid_of(i))
                     .unwrap();
+                let (s0, e0) = (start, start + len);
+                let had_dying = self
+                    .a
+                    .region_marks()
+                    .iter()
+                    .any(|m| m.3 && m.0 < e0 && m.0 + m.1 * 4096 > s0);
                 let mut mem = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-                match self.a.replace_begin_op_in(&mut mem, start, len, tok) {
+                let begun = self.a.replace_begin_op_in(&mut mem, start, len, tok);
+                // (a REPLACE takes over a dying region as an orphan only when no unmap is still stepping: that unmap would finish with its region gone from under it)
+                if begun.is_ok() && had_dying && self.actors.iter().any(|a| {
+                    a.call == Call::Unmap
+                        && matches!(a.phase, Phase::Running(t) if self.a.live_token(t).is_some())
+                }) {
+                    return Err(
+                        "a REPLACE adopted a dying region while an unmap was still stepping".into(),
+                    );
+                }
+                match begun {
                     Ok(()) => {
                         self.actors[i].phase = Phase::Running(tok);
                         self.actors[i].cursor = start;
@@ -263,7 +279,17 @@ impl World {
                         .unmap_step_in(&mut mem, start, start + len, 1, u64::MAX, &mut gone);
                 gone.release(&mut mem);
                 if done {
-                    // (the steps took every dying region of the range, whoever marked it)
+                    // (the steps took every dying region of the range, whoever marked it; and none was taken over meanwhile by a REPLACE that adopted it as an orphan
+                    // while this unmap was still stepping: it waits for a live unmap instead)
+                    let (s0, e0) = (start, start + len);
+                    if let Some(m) = self.a.region_marks().iter().find(|m| {
+                        m.3 && m.0 < e0 && m.0 + m.1 * 4096 > s0 && self.a.live_token(m.2).is_none()
+                    }) {
+                        return Err(format!(
+                            "an unmap reported done with an orphan left in its range (a dying region of a live unmap's is its own to clear): {m:?}, range {s0}..{e0}, marks {:?}",
+                            self.a.region_marks()
+                        ));
+                    }
                     self.end_op(tok)?;
                     self.arm(i, rng);
                 }

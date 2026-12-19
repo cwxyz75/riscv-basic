@@ -10919,6 +10919,36 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.ops.ops.first().map(|o| o.token)
     }
 
+    /// `Held` if the range has a dying region and an unmap is still live (NR5): the mark is one word, and a second unmap took it over, so a region may look an orphan
+    /// while a live unmap is still to clear it. The REPLACE waits for that unmap, as for any holder; once none is live every dying region in the range is an orphan.
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's range was checked when it was inserted
+    fn held_by_live_unmap(&mut self, start: u64, end: u64) -> Result<(), RegionError> {
+        let Some(t) = self.live_unmap() else {
+            return Ok(());
+        };
+        let before = self
+            .regions
+            .range(..start)
+            .next_back()
+            .is_some_and(|(&s, r)| r.dying && s + r.pages * PAGE_SIZE > start);
+        if before || self.regions.range(start..end).any(|(_, r)| r.dying) {
+            self.refused_by = t;
+            return Err(RegionError::Held);
+        }
+        Ok(())
+    }
+
+    /// The token of an unmap operation that is live (not ended), if any: a walk of the calls in flight, which are few (NR5).
+    fn live_unmap(&self) -> Option<u32> {
+        self.ops
+            .ops
+            .iter()
+            .find(|o| !o.ended && o.kind == OpKind::Unmap)
+            .map(|o| o.token)
+    }
+
     /// How many operations are in flight (a test's look).
     pub fn ops_in_flight(&self) -> usize {
         self.ops.ops.len()
@@ -12835,6 +12865,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if k > REPLACE_MAX_OLD {
             return Err(RegionError::Wide);
         }
+        self.held_by_live_unmap(start, end)?;
         // the most regions at once: the splits at the edges while the old regions are there, or, with none there (k = 0, and then no split), the new one
         let splits = self.splits_needed(start, end);
         let have = self.regions.len();
