@@ -36,7 +36,7 @@ impl Random {
                     crate::io::nap(wait);
                     wait = (wait * 2).min(500);
                 }
-                Err(e) => return Err(RandomError::Sys(e)),
+                Err(e) => return Err(RandomError::Sys(e.status())),
             }
         }
     }

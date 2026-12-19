@@ -372,7 +372,8 @@ fn run_program(
     out
 }
 
-fn fs_error(what: &str, path: &[u8], status: i32) -> String {
+fn fs_error(what: &str, path: &[u8], status: impl Into<i32>) -> String {
+    let status = status.into();
     use proto::file::status as st;
     let why = match status {
         st::NOT_FOUND => "not found",

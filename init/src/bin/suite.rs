@@ -31688,7 +31688,8 @@ extern "C" fn drain_for_big_write(arg: usize) -> ! {
 
 /// A failure detail that names the source line (for `?` on an `Option` or an opaque error).
 /// A failure detail for a protocol status that came back where it should not have.
-fn msg_e(status: i32, line: u32) -> Detail {
+fn msg_e(status: impl Into<i32>, line: u32) -> Detail {
+    let status = status.into();
     let mut d = Detail::new();
     let _ = core::fmt::Write::write_fmt(
         &mut d,
@@ -32349,8 +32350,8 @@ const RO_DIR: u32 = prt::READ | prt::ENUMERATE;
 const DENIED: i32 = -3; // the kernel's ACCESS_DENIED, which memfsd uses for rights and read-only
 const TOO_BIG: i32 = -9;
 
-fn code<T>(r: Result<T, i32>) -> Option<i32> {
-    r.err()
+fn code<T, E: Into<i32>>(r: Result<T, E>) -> Option<i32> {
+    r.err().map(Into::into)
 }
 
 /// Start memfsd from the boot image: (process handle, a root connection with every right, the
@@ -32502,7 +32503,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             rt::fs::Stopped::Link { consumed, target } => {
                 pathres::Stop::Symlink { consumed, target }
             }
-            rt::fs::Stopped::Status(s) => pathres::Stop::Status(s),
+            rt::fs::Stopped::Status(s) => pathres::Stop::Status(s.status()),
         })
     })
     .map_err(|_| msg_at(line!()))?;
@@ -33837,7 +33838,7 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         match acct.clone_conn(RO_DIR) {
             Ok(x) => conns.push(x),
             Err(e) => {
-                refused = Some(e);
+                refused = Some(e.status());
                 break;
             }
         }
@@ -33978,12 +33979,12 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
             ensure!(keep.len() < 200_000, "memfsd never ran out of memory");
             match a.clone_conn(RO_DIR) {
                 Ok(c) => keep.push(c),
-                Err(e) => break e,
+                Err(e) => break e.status(),
             }
             // (an account made on a connection of the root account: side by side, never nested, so the depth bound is not what ends it)
             match root.account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR) {
                 Ok(c) => keep.push(c),
-                Err(e) => break e,
+                Err(e) => break e.status(),
             }
         };
         keep.push(a);
@@ -34163,7 +34164,7 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
             match f.write(i * 32 * 1024, &chunk) {
                 Ok(n) => held += n,
                 Err(e) => {
-                    refused = Some(e);
+                    refused = Some(e.status());
                     files.push((name, f));
                     break 'fill;
                 }
@@ -43000,7 +43001,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
         match f.write(off, &chunk) {
             Ok(n) => off += n as u64,
             Err(e) => {
-                end = Some(e);
+                end = Some(e.status());
                 break;
             }
         }
@@ -43819,7 +43820,8 @@ fn volmgr_does_not_publish_an_unmountable_volume(res: u64, bi: u64) -> Outcome {
             .map_err(|e| msg_e(e, line!()))?;
         let got = view
             .open(b"vol-store", pfl::DIRECTORY, RO_DIR)
-            .map(|f| f.close());
+            .map(|f| f.close())
+            .map_err(|e| e.status());
         view.close();
         ensure_eq!(
             got,
@@ -44105,7 +44107,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         let (mut file, _) = pathres::open_following(&table, path, |_, rel| {
             view.open_stop(rel, 0, prt::READ).map_err(|e| match e {
                 Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
-                Stopped::Status(s) => pathres::Stop::Status(s),
+                Stopped::Status(s) => pathres::Stop::Status(s.status()),
             })
         })
         .map_err(|e| {
@@ -55700,15 +55702,19 @@ fn an_interrupted_file_call_resumes() -> Outcome {
     extern "C" fn caller(arg: usize) -> ! {
         let mut fs = rt::fs::Fs::new(CH.load(Ordering::SeqCst));
         let r = fs.call(proto::file::op::SYNC, 0, 0, 0, 0, &[], None);
-        STATUS.store(r.map_or_else(|e| e as u32, |_| 0), Ordering::SeqCst);
-        KEPT.store(fs.kept().unwrap_or(0), Ordering::SeqCst);
-        if arg == 1 && fs.kept().is_some() {
-            match fs.resume() {
+        STATUS.store(
+            r.as_ref().map_or_else(|e| e.status() as u32, |_| 0),
+            Ordering::SeqCst,
+        );
+        let kept = r.err().and_then(|e| e.kept());
+        KEPT.store(kept.unwrap_or(0), Ordering::SeqCst);
+        if let (1, Some(id)) = (arg, kept) {
+            match fs.resume(id) {
                 Ok(a) => {
                     RESUMED_A.store(a.a, Ordering::SeqCst);
                     RESUMED.store(a.status as u32, Ordering::SeqCst);
                 }
-                Err(e) => RESUMED.store(e as u32, Ordering::SeqCst),
+                Err(e) => RESUMED.store(e.status() as u32, Ordering::SeqCst),
             }
         }
         ENDED.store(1, Ordering::SeqCst);
@@ -55843,7 +55849,7 @@ fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
         fn core(&mut self) -> &mut Core<()> {
             &mut self.core
         }
-        fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
+        fn request(&mut self, req: rt::service::Req, msg: &[u8], handles: &[u64]) {
             for &h in handles {
                 sys::handle_close(h);
             }
@@ -55851,7 +55857,7 @@ fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
             if msg.get(4) == Some(&1) {
                 nap_ticks(300);
             }
-            let _ = self.core.reply_copy(key, msg, None);
+            let _ = self.core.reply_copy(req, msg, None);
         }
         fn closed(&mut self, _conn: ()) {}
         fn tick(&mut self) {

@@ -23,7 +23,7 @@ use clockmodel::{ClockModel, Quality};
 use proto::clock as pc;
 use proto::devmgr;
 use proto::startup::Role;
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits;
@@ -88,7 +88,8 @@ impl Service for Clockd {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         if matches!(self.core.conn(key), Some(Conn::Listener)) {
             // a forwarded Open: the client's endpoint becomes a connection in an account of its own
             let ok = proto::file::decode_request(msg)
@@ -118,7 +119,7 @@ impl Service for Clockd {
             Ok(t) => t,
             Err(Some(t)) => {
                 let _ = self.core.reply_copy(
-                    key,
+                    rq,
                     &pc::reply_bytes(t, pc::status::BAD_REQUEST, 0, 0),
                     None,
                 );
@@ -132,7 +133,7 @@ impl Service for Clockd {
             self.model.now(mono_ns()),
             quality_code(self.model.quality()),
         );
-        let _ = self.core.reply_copy(key, &reply, None);
+        let _ = self.core.reply_copy(rq, &reply, None);
     }
 
     fn closed(&mut self, _conn: Conn) {}

@@ -10,8 +10,8 @@
 //! * `reset-allowed` -> `ok` or `no`: would a `set` be honoured now (the manager asks before prompting for a new password).
 //! * `count` -> the number of credentials held.
 //!
-//! `check`, `reset-allowed` and `count` change nothing and carry no number. The session manager (`init/src/session.rs`) writes its request and
-//! reads the reply, without a timeout (a dead `authd` is the end of the channel), so this server answers with plain writes: its client is not in a `channel_call`.
+//! `check`, `reset-allowed` and `count` change nothing and carry no number. The session manager (`init/src/session.rs`) asks with a `channel_call` and no
+//! timeout (a dead `authd` is the end of the channel), and this server replies to it by the call's reply id.
 //!
 //! The reply never carries a verifier, a hash or a salt. The seed credentials come from the boot image (`etc/credentials`,
 //! read here, never by the manager) and the cost from the manifest (`etc/boot`, line `cost=test` for development images).
@@ -50,8 +50,9 @@ fn entry<'a>(img: &'a [u8], entries: &[proto::bootimg::Entry], name: &[u8]) -> O
     img.get(e.offset as usize..(e.offset + e.size) as usize)
 }
 
-fn reply(ch: u64, text: &str) {
-    sys::channel_write(ch, text.as_ptr(), text.len(), core::ptr::null(), 0);
+fn reply(ch: u64, rid: u64, text: &str) {
+    // (the session manager calls: the reply goes to its call by the reply id the read gave)
+    rt::service::answer(ch, rid, text.as_bytes(), &[]);
 }
 
 #[no_mangle]
@@ -108,6 +109,6 @@ pub fn app_main() -> i32 {
         }
         let req = core::str::from_utf8(&buf[..r.a1]).unwrap_or("");
         let out = st.handle(sys::clock_get(), req);
-        reply(ch, &out);
+        reply(ch, r.a3 as u64, &out);
     }
 }

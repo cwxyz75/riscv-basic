@@ -20,7 +20,7 @@ use proto::memd::{self as pm, Act, Job, Level, Reactor, Stat};
 use proto::startup::Role;
 use rt::abi::rights::{JobRights, Rights};
 use rt::abi::signals;
-use rt::service::{self, Core, Sent, Service};
+use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::{AccountId, Limits, Room};
@@ -115,13 +115,13 @@ impl Memd {
         self.bound = l;
     }
 
-    fn reply(&mut self, key: u64, txid: u32, status: i32, payload: &[u8]) {
+    fn reply(&mut self, rq: Req, txid: u32, status: i32, payload: &[u8]) {
         // (built without an abort: a reply that does not fit is NO_ROOM, and if not even that fits the connection ends)
         match pm::try_encode_reply(txid, status, payload, &mut proto::reserve_exact) {
             Some(b) => {
-                let _ = self.core.reply(key, b, None);
+                let _ = self.core.reply(rq, b, None);
             }
-            None => self.core.close_conn(key),
+            None => self.core.close_conn(rq.key),
         }
     }
 
@@ -362,7 +362,8 @@ impl Service for Memd {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let Some(class) = self.core.conn(key).map(|c| c.class) else {
             for &h in hs {
                 sys::handle_close(h);
@@ -379,7 +380,7 @@ impl Service for Memd {
                     sys::handle_close(h);
                 }
                 match t {
-                    Some(t) => self.reply(key, t, pm::status::BAD_REQUEST, &[]),
+                    Some(t) => self.reply(rq, t, pm::status::BAD_REQUEST, &[]),
                     None => self.core.violation(key),
                 }
                 return;
@@ -407,7 +408,7 @@ impl Service for Memd {
             } else {
                 pm::status::DENIED
             };
-            return self.reply(key, txid, st, &[]);
+            return self.reply(rq, txid, st, &[]);
         }
         let word = |p: &[u8]| -> Option<u64> { Some(u64::from_le_bytes(p.try_into().ok()?)) };
         match req.op {
@@ -417,7 +418,7 @@ impl Service for Memd {
                     Some(_) => pm::status::NO_ROOM,
                     None => pm::status::BAD_HANDLE,
                 };
-                self.reply(key, txid, st, &[]);
+                self.reply(rq, txid, st, &[]);
                 // (`evaluate` may kill a job: the client has its answer first)
                 self.core.flush();
                 self.evaluate();
@@ -426,12 +427,12 @@ impl Service for Memd {
                 if let [flags] = req.payload {
                     self.honor_offers = flags & pm::HONOR_OFFERS != 0;
                     say!("memd: policy honor-offers={}", u8::from(self.honor_offers));
-                    self.reply(key, txid, pm::status::OK, &[]);
+                    self.reply(rq, txid, pm::status::OK, &[]);
                 } else {
-                    self.reply(key, txid, pm::status::BAD_REQUEST, &[]);
+                    self.reply(rq, txid, pm::status::BAD_REQUEST, &[]);
                 }
             }
-            pm::OP_SCOPE => self.open_scope(key, txid, req.payload, hs),
+            pm::OP_SCOPE => self.open_scope(rq, txid, req.payload, hs),
             pm::OP_PAGER => match word(req.payload) {
                 Some(pages) => {
                     let Class::Client(scope) = class else { return };
@@ -440,13 +441,13 @@ impl Service for Memd {
                     if old.is_none()
                         && !svc::tree_ask(&mut service::HeapRoom, 8, self.book.pagers_len())
                     {
-                        return self.reply(key, txid, pm::status::NO_ROOM, &[]);
+                        return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
                     }
                     if let Some(c) = self.core.conn_mut(key) {
                         c.pager = Some(pages);
                     }
                     self.book.pager_set(scope, key, old, pages);
-                    self.reply(key, txid, pm::status::OK, &[]);
+                    self.reply(rq, txid, pm::status::OK, &[]);
                     // a pager that registers while the level is bad is asked at once
                     let level = self.level();
                     if level != Level::Normal {
@@ -459,7 +460,7 @@ impl Service for Memd {
                         }
                     }
                 }
-                None => self.reply(key, txid, pm::status::BAD_REQUEST, &[]),
+                None => self.reply(rq, txid, pm::status::BAD_REQUEST, &[]),
             },
             pm::OP_REPORT => match word(req.payload) {
                 Some(pages) => {
@@ -467,7 +468,7 @@ impl Service for Memd {
                         return;
                     };
                     let Some(old) = c.pager else {
-                        return self.reply(key, txid, pm::status::DENIED, &[]);
+                        return self.reply(rq, txid, pm::status::DENIED, &[]);
                     };
                     c.pager = Some(pages);
                     let answered = core::mem::take(&mut c.noticed);
@@ -485,9 +486,9 @@ impl Service for Memd {
                         );
                         say!("memd: pager={key} released={} held={pages}", old - pages);
                     }
-                    self.reply(key, txid, pm::status::OK, &[]);
+                    self.reply(rq, txid, pm::status::OK, &[]);
                 }
-                None => self.reply(key, txid, pm::status::BAD_REQUEST, &[]),
+                None => self.reply(rq, txid, pm::status::BAD_REQUEST, &[]),
             },
             _ => {
                 let scope = match class {
@@ -496,7 +497,7 @@ impl Service for Memd {
                     _ => return,
                 };
                 let s = self.stat_for(scope).to_bytes();
-                self.reply(key, txid, pm::status::OK, &s);
+                self.reply(rq, txid, pm::status::OK, &s);
             }
         }
     }
@@ -550,7 +551,7 @@ impl Service for Memd {
 }
 
 impl Memd {
-    fn open_scope(&mut self, key: u64, txid: u32, payload: &[u8], hs: &[u64]) {
+    fn open_scope(&mut self, rq: Req, txid: u32, payload: &[u8], hs: &[u64]) {
         let offered = match payload {
             [0] if hs.len() == 2 => false,
             [1] if hs.len() == 3 => true,
@@ -558,7 +559,7 @@ impl Memd {
                 for &h in hs {
                     sys::handle_close(h);
                 }
-                return self.reply(key, txid, pm::status::BAD_REQUEST, &[]);
+                return self.reply(rq, txid, pm::status::BAD_REQUEST, &[]);
             }
         };
         let listener = hs[0];
@@ -577,7 +578,7 @@ impl Memd {
             for &h in hs {
                 sys::handle_close(h);
             }
-            return self.reply(key, txid, pm::status::NO_ROOM, &[]);
+            return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
         };
         let Some(job) = Self::narrow_job(hs[1], Rights::INSPECT.0) else {
             sys::handle_close(listener);
@@ -585,7 +586,7 @@ impl Memd {
                 sys::handle_close(hs[2]);
             }
             let _ = self.core.accounts().close(account);
-            return self.reply(key, txid, pm::status::BAD_HANDLE, &[]);
+            return self.reply(rq, txid, pm::status::BAD_HANDLE, &[]);
         };
         let id = self.book.next_scope_id();
         let conn = Conn {
@@ -609,7 +610,7 @@ impl Memd {
                     sys::handle_close(hs[2]);
                 }
                 let _ = self.core.accounts().close(account);
-                return self.reply(key, txid, pm::status::BAD_HANDLE, &[]);
+                return self.reply(rq, txid, pm::status::BAD_HANDLE, &[]);
             }
         }
         let opened = self.book.open_scope(job, account.0);
@@ -629,7 +630,7 @@ impl Memd {
                 }
             }
         }
-        self.reply(key, txid, pm::status::OK, &[marked]);
+        self.reply(rq, txid, pm::status::OK, &[marked]);
         self.core.flush();
         self.evaluate();
     }

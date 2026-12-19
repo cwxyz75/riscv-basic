@@ -926,27 +926,13 @@ pub fn start_authd(
 }
 
 impl Authd {
-    /// One request, one reply (a lost `authd` answers `gone`).
+    /// One request, one reply, a `channel_call` made once with no deadline (a lost `authd` answers `gone`).
     pub fn ask(&self, req: &str) -> String {
-        use rt::abi::signals;
-        use rt::sys;
-        sys::channel_write(self.ch, req.as_ptr(), req.len(), core::ptr::null(), 0);
-        let w = sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
-        if w.status != 0 {
-            return String::from("gone");
-        }
         let mut buf = [0u8; 128];
-        let r = sys::channel_read(
-            self.ch,
-            buf.as_mut_ptr(),
-            buf.len(),
-            core::ptr::null_mut(),
-            0,
-        );
-        if r.status != 0 {
-            return String::from("gone");
+        match rt::rpc::call(self.ch, req.as_bytes(), &[], &mut buf, &mut [], u64::MAX) {
+            Ok((n, _)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            Err(_) => String::from("gone"),
         }
-        String::from_utf8_lossy(&buf[..r.a1]).into_owned()
     }
 
     /// One credential set, `authd`'s only request that changes state: it carries a number first (OD208), which `authd` checks and nothing more

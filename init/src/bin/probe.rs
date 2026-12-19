@@ -15,10 +15,10 @@ use proto::file::{flags, rights};
 use rt::fs::Fs;
 use rt::sys;
 
-fn code<T>(r: Result<T, i32>) -> i32 {
+fn code<T, E: Into<i32>>(r: Result<T, E>) -> i32 {
     match r {
         Ok(_) => 0,
-        Err(e) => e,
+        Err(e) => e.into(),
     }
 }
 
@@ -156,7 +156,7 @@ fn accounts(p: &prog::Prog) -> i32 {
     let end = loop {
         match dir.clone_conn(rights::READ | rights::ENUMERATE) {
             Ok(c) => held.push(c),
-            Err(e) => break e,
+            Err(e) => break e.status(),
         }
         if held.len() > 1000 {
             break 0;

@@ -15,7 +15,7 @@ use proto::file::{self, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::abi::status::Status;
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::{AccountId, Directory, Lookup, Room, View};
@@ -57,16 +57,16 @@ fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<Vec<u8
 }
 
 impl Registry {
-    fn send(&mut self, key: u64, txid: u32, status: i32, a: u64, payload: &[u8]) {
+    fn send(&mut self, rq: Req, txid: u32, status: i32, a: u64, payload: &[u8]) {
         match encode_reply(txid, status, a, payload) {
             Some(bytes) => {
-                let _ = self.core.reply(key, bytes, None);
+                let _ = self.core.reply(rq, bytes, None);
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
             None if !payload.is_empty() => {
-                self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
-            None => self.core.close_conn(key),
+            None => self.core.close_conn(rq.key),
         }
     }
 
@@ -142,7 +142,8 @@ impl Service for Registry {
         sys::port_unbind(self.core.port(), key);
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
@@ -152,7 +153,7 @@ impl Service for Registry {
         let Ok(req) = file::decode_request(msg) else {
             close_all(hs);
             match file::peek_txid(msg) {
-                Some(t) => self.send(key, t, status::BAD_REQUEST, 0, &[]),
+                Some(t) => self.send(rq, t, status::BAD_REQUEST, 0, &[]),
                 None => self.core.close_conn(key),
             }
             return;
@@ -161,7 +162,7 @@ impl Service for Registry {
         let want = op::handles(req.op);
         if want.is_none() || want != Some(hs.len()) {
             close_all(hs);
-            return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+            return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
         }
         let denied = Status::AccessDenied.code();
         let (view, rights) = {
@@ -176,21 +177,21 @@ impl Service for Registry {
                 let ep = endpoint.expect("OPEN carries one handle");
                 if rights & pr::READ == 0 || req.rights & !rights != 0 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let Ok(name) = core::str::from_utf8(req.payload).map(|s| s.as_bytes()) else {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 let listener = match self.dir.lookup(&view, name) {
                     Ok(l) => *l,
                     Err(Lookup::NotFound) => {
                         sys::handle_close(ep);
-                        return self.send(key, txid, status::NOT_FOUND, 0, &[]);
+                        return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                     }
                     Err(Lookup::Unavailable) => {
                         sys::handle_close(ep);
-                        return self.send(key, txid, status::UNAVAILABLE, 0, &[]);
+                        return self.send(rq, txid, status::UNAVAILABLE, 0, &[]);
                     }
                 };
                 // forward the client's request, with its endpoint, to the service: an Open with an empty path
@@ -206,28 +207,28 @@ impl Service for Registry {
                 .encode();
                 let Ok(bytes) = fwd else {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 let hs1 = [ep];
                 let r = sys::channel_write(listener, bytes.as_ptr(), bytes.len(), hs1.as_ptr(), 1);
                 match r.status() {
-                    Some(Status::Ok) => self.send(key, txid, 0, 1, &[]),
+                    Some(Status::Ok) => self.send(rq, txid, 0, 1, &[]),
                     Some(Status::PeerClosed) => {
                         // the service is gone: its name goes stale and the client may retry later
                         sys::handle_close(ep);
                         self.dir.mark_stale(name);
-                        self.send(key, txid, status::UNAVAILABLE, 0, &[]);
+                        self.send(rq, txid, status::UNAVAILABLE, 0, &[]);
                     }
                     _ => {
                         // the listener's queue is full (or out of memory): nothing is queued here
                         sys::handle_close(ep);
-                        self.send(key, txid, status::UNAVAILABLE, 0, &[]);
+                        self.send(rq, txid, status::UNAVAILABLE, 0, &[]);
                     }
                 }
             }
             op::READDIR => {
                 if rights & pr::ENUMERATE == 0 {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let after = req.payload;
                 // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
@@ -253,25 +254,25 @@ impl Service for Registry {
                         }
                     });
                 if refused {
-                    return self.send(key, txid, Status::NoMemory.code(), 0, &[]);
+                    return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
                 }
-                self.send(key, txid, 0, n, &out);
+                self.send(rq, txid, 0, n, &out);
             }
             op::CLONE => {
                 let ep = endpoint.expect("CLONE carries one handle");
                 if req.rights & !rights != 0 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 match self.add(key, ep, view, req.rights) {
-                    Ok(_) => self.send(key, txid, 0, 2, &[]),
+                    Ok(_) => self.send(rq, txid, 0, 2, &[]),
                     Err(e) => {
                         sys::handle_close(ep);
                         let st = match e {
                             svc::Refuse::NoMemory => Status::NoMemory.code(),
                             _ => status::QUOTA,
                         };
-                        self.send(key, txid, st, 0, &[]);
+                        self.send(rq, txid, st, 0, &[]);
                     }
                 }
             }
@@ -279,7 +280,7 @@ impl Service for Registry {
                 let ep = endpoint.expect("VIEW carries one handle");
                 if req.rights & !rights != 0 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 // (the list of names is a pointer and a length each: built with `try_reserve`, and a heap that cannot hold it is NO_MEMORY)
                 let mut names: Vec<&[u8]> = Vec::new();
@@ -287,7 +288,7 @@ impl Service for Registry {
                     let count = req.payload.iter().filter(|&&b| b == 0).count() + 1;
                     if names.try_reserve_exact(count).is_err() {
                         sys::handle_close(ep);
-                        return self.send(key, txid, Status::NoMemory.code(), 0, &[]);
+                        return self.send(rq, txid, Status::NoMemory.code(), 0, &[]);
                     }
                     names.extend(req.payload.split(|&b| b == 0));
                 }
@@ -301,18 +302,18 @@ impl Service for Registry {
                         } else {
                             status::BAD_REQUEST
                         };
-                        return self.send(key, txid, st, 0, &[]);
+                        return self.send(rq, txid, st, 0, &[]);
                     }
                 };
                 match self.add(key, ep, narrower, req.rights) {
-                    Ok(_) => self.send(key, txid, 0, 2, &[]),
+                    Ok(_) => self.send(rq, txid, 0, 2, &[]),
                     Err(e) => {
                         sys::handle_close(ep);
                         let st = match e {
                             svc::Refuse::NoMemory => Status::NoMemory.code(),
                             _ => status::QUOTA,
                         };
-                        self.send(key, txid, st, 0, &[]);
+                        self.send(rq, txid, st, 0, &[]);
                     }
                 }
             }
@@ -320,11 +321,11 @@ impl Service for Registry {
                 let ep = endpoint.expect("PUBLISH carries one handle");
                 if rights & pr::PUBLISH == 0 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 if !svc::directory::valid_name(req.payload) {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 }
                 // the listener must be something we can watch for closing (a channel end)
                 let probe =
@@ -342,7 +343,7 @@ impl Service for Registry {
                     != 0
                 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 }
                 let payer = self
                     .core
@@ -359,7 +360,7 @@ impl Service for Registry {
                         if let Some(o) = old {
                             self.name_gone(o);
                         }
-                        self.send(key, txid, 0, 0, &[]);
+                        self.send(rq, txid, 0, 0, &[]);
                     }
                     Err(e) => {
                         sys::port_unbind(self.core.port(), LISTENER_KEY | ep);
@@ -369,25 +370,25 @@ impl Service for Registry {
                             svc::Refuse::NoMemory => Status::NoMemory.code(),
                             _ => status::EXISTS,
                         };
-                        self.send(key, txid, st, 0, &[]);
+                        self.send(rq, txid, st, 0, &[]);
                     }
                 }
             }
             op::UNPUBLISH => {
                 if rights & pr::PUBLISH == 0 {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 match self.dir.unpublish(req.payload, self.core.accounts()) {
                     Some(g) => {
                         self.name_gone(g);
-                        self.send(key, txid, 0, 0, &[]);
+                        self.send(rq, txid, 0, 0, &[]);
                     }
-                    None => self.send(key, txid, status::NOT_FOUND, 0, &[]),
+                    None => self.send(rq, txid, status::NOT_FOUND, 0, &[]),
                 }
             }
             _ => {
                 close_all(hs);
-                self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
             }
         }
     }

@@ -680,8 +680,8 @@ pub(crate) fn errno_of(status: i32) -> c_int {
     }
 }
 
-fn fail(status: i32) -> c_int {
-    errno::set(errno_of(status));
+fn fail(status: impl Into<i32>) -> c_int {
+    errno::set(errno_of(status.into()));
     -1
 }
 
@@ -1150,7 +1150,7 @@ fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
                     break;
                 }
             }
-            Err(e) if done == 0 => return Err(e),
+            Err(e) if done == 0 => return Err(e.into()),
             Err(_) => break,
         }
     }
@@ -1160,7 +1160,7 @@ fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
     match s {
         rt::fs::Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
-        rt::fs::Stopped::Status(e) => pathres::Stop::Status(e),
+        rt::fs::Stopped::Status(e) => pathres::Stop::Status(e.status()),
     }
 }
 
@@ -1490,7 +1490,7 @@ fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
             Ok(0) => break,
             // (never more than was sent: a server's count is not trusted)
             Ok(k) => done += k.min(sent),
-            Err(e) if done == 0 => return Err(e),
+            Err(e) if done == 0 => return Err(e.into()),
             Err(_) => break,
         }
     }
@@ -1683,7 +1683,7 @@ fn append_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
             let k = write_at(ch, at, &data[..n])?;
             Ok((k, at + k as u64))
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1844,7 +1844,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
                 match transfer(CHUNK, DATA_FLOOR, |n| fs.read_dir_page(&cookie, n)).0 {
                     Ok(page) if page.is_empty() => break Ok(()),
                     Ok(page) => all.extend(page.into_iter().map(|e| (e.name, e.is_dir, e.is_link))),
-                    Err(e) => break Err(errno_of(e)),
+                    Err(e) => break Err(errno_of(e.status())),
                 }
             };
             fs.close();
@@ -2070,7 +2070,9 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
 
 /// `unlink` on a path already bounded (the `*at` calls pass a path joined from a directory's and a name, which `PATH_MAX` does not bound).
 pub(crate) fn unlink_b(p: &[u8]) -> c_int {
-    match with_parent(p, rights::READ | rights::WRITE, |d, name| d.unlink(name)) {
+    match with_parent(p, rights::READ | rights::WRITE, |d, name| {
+        Ok(d.unlink(name)?)
+    }) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -2088,7 +2090,11 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_int) -> c_int {
 
 /// `mkdir` on a path already bounded (see [`unlink_b`]).
 pub(crate) fn mkdir_b(p: &[u8], _mode: c_int) -> c_int {
-    let r = with_parent(p, rights::READ | rights::WRITE, |d, name| d.mkdir(name));
+    let r = with_parent(
+        p,
+        rights::READ | rights::WRITE,
+        |d, name| Ok(d.mkdir(name)?),
+    );
     match r {
         Ok(()) => {
             // the mode (less the mask) is an advisory attribute; the default needs no record
@@ -2312,7 +2318,7 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
                     Ok(c) => sync = c.ch,
                     Err(s) => {
                         rt::sys::handle_close(vmo);
-                        return Err(errno_of(s));
+                        return Err(errno_of(s.status()));
                     }
                 }
             }
@@ -2324,8 +2330,8 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
                 sync,
             })
         }
-        Err(ps::BAD_REQUEST) => Err(19),
-        Err(s) => Err(errno_of(s)),
+        Err(s) if s == ps::BAD_REQUEST => Err(19),
+        Err(s) => Err(errno_of(s.status())),
     }
 }
 
@@ -2408,7 +2414,7 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
     let mut f = open_node(path, rights::READ | rights::WRITE)?;
     let r = f.attr_set(2, name, &value.to_le_bytes());
     f.close();
-    r
+    Ok(r?)
 }
 
 #[no_mangle]
@@ -2523,7 +2529,7 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 
 /// `readlink` on a path already bounded (see [`unlink_b`]).
 pub(crate) unsafe fn readlink_b(p: &[u8], buf: *mut c_char, size: usize) -> isize {
-    match with_parent(p, rights::READ, |d, name| d.readlink(name)) {
+    match with_parent(p, rights::READ, |d, name| Ok(d.readlink(name)?)) {
         Ok(t) => {
             let n = t.len().min(size);
             core::ptr::copy_nonoverlapping(t.as_ptr(), buf as *mut u8, n);
@@ -2544,7 +2550,7 @@ pub(crate) fn symlink_b(t: &[u8], linkpath: &[u8]) -> c_int {
     match with_parent(
         linkpath,
         rights::READ | rights::WRITE | rights::CREATE,
-        |d, name| d.symlink(name, t),
+        |d, name| Ok(d.symlink(name, t)?),
     ) {
         Ok(()) => 0,
         Err(e) => fail(e),

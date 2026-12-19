@@ -206,7 +206,8 @@ fn abi_oneshot() -> u64 {
 }
 
 /// A start refused with `status` while `what` was being done: the status the asking program is answered (`shell_core::refusal_status`) and the words.
-fn refused(what: &str, status: i32) -> HostError {
+fn refused(what: &str, status: impl Into<i32>) -> HostError {
+    let status = status.into();
     HostError::Refused(
         shell_core::refusal_status(status),
         shell_core::refusal_text(what, status),
@@ -215,7 +216,8 @@ fn refused(what: &str, status: i32) -> HostError {
 
 /// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
 /// program is not given connections outside its account (the launcher does the same).
-fn refuses_room(e: i32) -> bool {
+fn refuses_room(e: impl Into<i32>) -> bool {
+    let e = e.into();
     e == proto::file::status::QUOTA
         || e == Status::NoMemory.code()
         || e == Status::Quota.code()
@@ -244,11 +246,11 @@ fn mint_account(src: &mut Fs, l: &svc::Limits, wait: bool) -> Result<Fs, i32> {
         match r {
             Err(e) if wait && refuses_room(e) && e != Status::TimedOut.code() => {
                 if sys::clock_get() >= deadline {
-                    return r;
+                    return Ok(r?);
                 }
                 io::nap(20);
             }
-            other => return other,
+            other => return Ok(other?),
         }
     }
 }
@@ -479,7 +481,8 @@ fn close_all(hs: &[u64]) {
 const ABI_MISMATCH_MSG: &str =
     "program was built for another ABI than this system's, or has no ABI note";
 
-fn host_err(e: i32) -> HostError {
+fn host_err(e: impl Into<i32>) -> HostError {
+    let e = e.into();
     if e == proto::file::status::NOT_FOUND {
         HostError::NotFound
     } else {
@@ -734,42 +737,29 @@ impl Os {
     fn control_query(&mut self, what: Control) -> Option<u32> {
         self.txid = self.txid.wrapping_add(1);
         let msg = ctl::encode(self.txid, what);
-        if sys::channel_write(self.ctl, msg.as_ptr(), msg.len(), core::ptr::null(), 0).status != 0 {
-            return None;
-        }
-        let deadline = sys::clock_get() + 2000;
-        loop {
-            let mut rb = [0u8; 16];
-            let r = sys::channel_read(
-                self.ctl,
-                rb.as_mut_ptr(),
-                rb.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if r.status == 0 {
-                if let Some((t, st, v)) = ctl::decode_reply_value(&rb[..r.a1]) {
-                    if t == self.txid {
-                        return (st == 0).then_some(v);
-                    }
-                    continue;
-                }
-                match ctl::decode_event(&rb[..r.a1]) {
-                    Some(ctl::Event::Interrupt) => self.interrupt = true,
-                    Some(ctl::Event::JobInterrupt) => self.sigint_foreground(),
-                    Some(ctl::Event::JobQuit) => self.quit_foreground(),
-                    Some(ctl::Event::JobStop) => self.stop_req = true,
-                    Some(ctl::Event::Hangup) => self.hangup_foreground(),
-                    _ => {}
-                }
-                continue;
-            }
-            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry))
-                || sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline)
-                    .status
-                    != 0
-            {
-                return None;
+        let (rb, n) = self.control_call(&msg, &[])?;
+        let (_, st, v) = ctl::decode_reply_value(&rb[..n])?;
+        (st == 0).then_some(v)
+    }
+
+    /// One request to the console server and its reply, a `channel_call` made once (OD421): the console's events share this channel and stay queued for the
+    /// shell's own read, and the kernel gives the reply to this call by its reply id. `None`: the call failed (the outcome of one that timed out is unknown),
+    /// with the handles closed unless the request left with them.
+    fn control_call(&mut self, msg: &[u8], handles: &[u64]) -> Option<([u8; 16], usize)> {
+        let mut rb = [0u8; 16];
+        match rt::rpc::call(
+            self.ctl,
+            msg,
+            handles,
+            &mut rb,
+            &mut [],
+            sys::clock_get() + 2000,
+        ) {
+            Ok((n, _)) => Some((rb, n)),
+            Err(_) => {
+                // (a refused request left them ours, a sent one left values that name nothing: closing is right in both cases)
+                close_all(handles);
+                None
             }
         }
     }
@@ -777,55 +767,10 @@ impl Os {
     fn control(&mut self, what: Control, handles: &[u64]) -> bool {
         self.txid = self.txid.wrapping_add(1);
         let msg = ctl::encode(self.txid, what);
-        let w = sys::channel_write(
-            self.ctl,
-            msg.as_ptr(),
-            msg.len(),
-            handles.as_ptr(),
-            handles.len(),
-        );
-        if w.status != 0 {
-            close_all(handles);
+        let Some((rb, n)) = self.control_call(&msg, handles) else {
             return false;
-        }
-        // One request, once (OD421): the reply is the next message that is not an event, and a console server that does not answer in time leaves the outcome
-        // unknown (`false`). The channel carries the console's events too, so this is a write and a read, not a `channel_call`: the server answers it plainly.
-        let deadline = sys::clock_get() + 2000;
-        loop {
-            let mut rb = [0u8; 16];
-            let r = sys::channel_read(
-                self.ctl,
-                rb.as_mut_ptr(),
-                rb.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if r.status == 0 {
-                match ctl::decode_reply(&rb[..r.a1]) {
-                    // (a reply that came after an earlier request gave up is not this one's: the id says which)
-                    Some((t, st)) if t == self.txid => return st == 0,
-                    Some(_) => {}
-                    None => {
-                        match ctl::decode_event(&rb[..r.a1]) {
-                            Some(ctl::Event::Interrupt) => self.interrupt = true,
-                            Some(ctl::Event::JobInterrupt) => self.sigint_foreground(),
-                            Some(ctl::Event::JobQuit) => self.quit_foreground(),
-                            Some(ctl::Event::JobStop) => self.stop_req = true,
-                            Some(ctl::Event::Hangup) => self.hangup_foreground(),
-                            _ => {}
-                        }
-                        continue;
-                    }
-                }
-            }
-            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
-                return false;
-            }
-            let w = sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline);
-            if w.status != 0 {
-                return false;
-            }
-        }
+        };
+        ctl::decode_reply(&rb[..n]).is_some_and(|(_, st)| st == 0)
     }
 
     /// The session's profile: the program grants and the identity it gives every program.
@@ -1820,9 +1765,9 @@ impl Os {
             None => &mut self.root,
         };
         if rel.is_empty() {
-            src.clone_conn(want)
+            Ok(src.clone_conn(want)?)
         } else {
-            src.open(rel, flags::DIRECTORY, want)
+            Ok(src.open(rel, flags::DIRECTORY, want)?)
         }
     }
 
@@ -1830,9 +1775,9 @@ impl Os {
     fn tmp_conn(&mut self, accts: &mut Accts, name: &[u8]) -> Result<Fs, i32> {
         let want = rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE;
         match accts.mem.as_mut() {
-            Some(a) => a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want),
+            Some(a) => Ok(a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want)?),
             None => match self.tmp.as_mut() {
-                Some(t) => t.open(name, flags::DIRECTORY, want),
+                Some(t) => Ok(t.open(name, flags::DIRECTORY, want)?),
                 None => Err(proto::file::status::NOT_FOUND),
             },
         }
@@ -1898,7 +1843,8 @@ impl Os {
                     go(p, want & (rights::READ | rights::ENUMERATE))
                 }
                 other => other,
-            };
+            }
+            .map_err(i32::from);
         }
         let reg = self
             .registry
@@ -1910,7 +1856,7 @@ impl Os {
         }
         let r = v.open(sub, flags::DIRECTORY, want);
         v.close();
-        r
+        Ok(r?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1942,13 +1888,13 @@ impl Os {
         };
         let mut file = self.root.open(&path, 0, rights::READ).map_err(|e| {
             drop_stdio(stdio);
-            no_image(e)
+            no_image(e.status())
         })?;
         let image = file.get_vmo();
         file.close();
         let (vmo, offset, len) = image.map_err(|e| {
             drop_stdio(stdio);
-            no_image(e)
+            no_image(e.status())
         })?;
         let want = rights::READ | rights::ENUMERATE;
         let trust = self.trusted.iter().position(|t| t.name == name);
@@ -2107,7 +2053,9 @@ impl Os {
                         true,
                     );
                 }
-                Err(e) if shell_core::out_of_room(e) => refuse_room!("a connection to /dev", e),
+                Err(e) if shell_core::out_of_room(i32::from(e)) => {
+                    refuse_room!("a connection to /dev", e)
+                }
                 Err(_) => {}
             }
         }
@@ -2124,7 +2072,9 @@ impl Os {
                         false,
                     );
                 }
-                Err(e) if shell_core::out_of_room(e) => refuse_room!("a connection to /proc", e),
+                Err(e) if shell_core::out_of_room(i32::from(e)) => {
+                    refuse_room!("a connection to /proc", e)
+                }
                 Err(_) => {}
             }
         }
@@ -2156,7 +2106,7 @@ impl Os {
             let name = format!("j{}", self.jobs).into_bytes();
             let made = match self.tmp.as_mut().map(|t| t.mkdir(&name)) {
                 Some(Ok(_)) => true,
-                Some(Err(e)) if shell_core::out_of_room(e) => {
+                Some(Err(e)) if shell_core::out_of_room(i32::from(e)) => {
                     refuse_room!("making the program's /tmp", e)
                 }
                 _ => false,

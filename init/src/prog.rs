@@ -72,7 +72,7 @@ impl Prog {
         let mut f = dir.open(rel, 0, proto::file::rights::READ)?;
         let data = f.read_all();
         f.close();
-        data
+        Ok(data?)
     }
 
     /// The entries of a directory.
@@ -87,7 +87,7 @@ impl Prog {
         };
         let list = d.read_dir();
         d.close();
-        list
+        Ok(list?)
     }
 
     /// The connection a path is relative to: `/` for absolute paths when the program was given a
@@ -130,7 +130,8 @@ impl Prog {
 }
 
 /// The word for a file-protocol status in the programs' messages.
-pub fn why(status: i32) -> &'static str {
+pub fn why(status: impl Into<i32>) -> &'static str {
+    let status = status.into();
     use proto::file::status as st;
     match status {
         st::NOT_FOUND => "not found",
