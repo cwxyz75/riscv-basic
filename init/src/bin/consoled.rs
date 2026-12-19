@@ -24,6 +24,7 @@ use proto::startup::Role;
 use proto::tty::Tty;
 use rt::abi::signals;
 use rt::abi::status::Status;
+use rt::service;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
@@ -59,10 +60,6 @@ struct Console {
     scroll: Vec<u8>,
     tty_sock: u64,
     ctl_ch: Option<u64>,
-    /// The outcomes of the control channel's recent requests that need an id (`SetForeground`: its handles travel once; OD189).
-    ctl_ids: svc::Standalone,
-    /// The same for the backend provider's channel (an attach carries the new socket).
-    term_ids: svc::Standalone,
     tty: Tty,
     /// Bytes taken from `tty` that the serial socket has not accepted yet.
     serial_buf: Vec<u8>,
@@ -327,15 +324,16 @@ impl Console {
         }
     }
 
-    fn reply(&self, ch: u64, txid: u32, status: i32) {
+    /// The reply to the request just read from `ch`, whose read returned the reply id `rid` (0: its client writes and reads). A call that has ended
+    /// (CALLER_GONE) is nobody's loss; a full or dead channel loses a plain reply, and the client's call then fails: its problem.
+    fn reply(&self, ch: u64, rid: u64, txid: u32, status: i32) {
         let bytes = ctl::reply_bytes(txid, status);
-        // (a full or dead channel loses the reply; the client's call then fails: its problem)
-        sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+        service::answer(ch, rid, &bytes, &[]);
     }
 
-    fn reply_value(&self, ch: u64, txid: u32, value: u32) {
+    fn reply_value(&self, ch: u64, rid: u64, txid: u32, value: u32) {
         let bytes = ctl::reply_value_bytes(txid, 0, value);
-        sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+        service::answer(ch, rid, &bytes, &[]);
     }
 
     fn on_ctl(&mut self) {
@@ -358,36 +356,8 @@ impl Console {
                 return;
             }
         }
-        let (nb, nh) = (r.a1, r.a2);
+        let (nb, nh, rid) = (r.a1, r.a2, r.a3 as u64);
         let hs = &handles[..nh];
-        // a request that needs an id is remembered, and a retry of one is answered from the table without acting again (OD189)
-        let mut id = None;
-        if let Some(k) = ctl::request_key(&bytes[..nb]) {
-            if k.retry {
-                proto::retry::clear(&mut bytes[..nb]);
-            }
-            if k.track {
-                match self.ctl_ids.begin(k.id, k.fp, k.retry) {
-                    svc::Begin::New => id = Some(k.id),
-                    svc::Begin::Replay(again) => {
-                        for &h in hs {
-                            sys::handle_close(h);
-                        }
-                        sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
-                        return;
-                    }
-                    svc::Begin::InFlight
-                    | svc::Begin::Quota
-                    | svc::Begin::NoMemory
-                    | svc::Begin::Lost => {
-                        for &h in hs {
-                            sys::handle_close(h);
-                        }
-                        return;
-                    }
-                }
-            }
-        }
         match ctl::decode(&bytes[..nb], nh) {
             Ok((txid, Control::SetForeground)) => {
                 self.clear_jobs();
@@ -402,10 +372,7 @@ impl Console {
                     }
                     Status::NoMemory.code()
                 };
-                self.reply(ch, txid, st);
-                if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, st));
-                }
+                self.reply(ch, rid, txid, st);
             }
             Ok((txid, Control::AddForeground)) => {
                 // (the set a `SetForeground` began: there is none to add to, or no room to hold the handles: they are closed and the shell told)
@@ -425,52 +392,44 @@ impl Console {
                     }
                 }
                 let st = refusal.map_or(0, |s| s.code());
-                self.reply(ch, txid, st);
-                if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, st));
-                }
+                self.reply(ch, rid, txid, st);
             }
             Ok((txid, Control::ClearForeground)) => {
                 self.clear_jobs();
                 self.fg_active = false;
-                self.reply(ch, txid, 0);
+                self.reply(ch, rid, txid, 0);
             }
             Ok((txid, Control::HoldForeground)) => {
                 self.clear_jobs();
                 self.fg_active = true;
-                self.reply(ch, txid, 0);
+                self.reply(ch, rid, txid, 0);
             }
             Ok((txid, Control::SetMode(m))) => {
                 self.tty.set_mode(m);
-                self.reply(ch, txid, 0);
+                self.reply(ch, rid, txid, 0);
             }
-            Ok((txid, Control::GetMode)) => self.reply_value(ch, txid, u32::from(self.tty.mode())),
+            Ok((txid, Control::GetMode)) => {
+                self.reply_value(ch, rid, txid, u32::from(self.tty.mode()))
+            }
             Ok((txid, Control::SetSize { cols, rows })) => {
                 self.tty.set_size(cols, rows);
-                self.reply(ch, txid, 0);
-                if id.is_some() {
-                    let _ = self.ctl_ids.record(txid, &ctl::reply_bytes(txid, 0));
-                }
+                self.reply(ch, rid, txid, 0);
             }
             Ok((txid, Control::GetSize)) => {
                 let (cols, rows) = self.tty.size();
-                self.reply_value(ch, txid, u32::from(cols) | u32::from(rows) << 16);
+                self.reply_value(ch, rid, txid, u32::from(cols) | u32::from(rows) << 16);
             }
             Ok((txid, Control::QuerySize)) => {
                 self.tty.query_size();
                 self.query_deadline = Some(sys::clock_get() + QUERY_MS);
-                self.reply(ch, txid, 0);
+                self.reply(ch, rid, txid, 0);
             }
             Err(_) => {
                 for &h in hs {
                     sys::handle_close(h);
                 }
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
-                self.reply(ch, txid, proto::file::status::BAD_REQUEST);
-                if id.is_some() {
-                    let reply = ctl::reply_bytes(txid, proto::file::status::BAD_REQUEST);
-                    let _ = self.ctl_ids.record(txid, &reply);
-                }
+                self.reply(ch, rid, txid, proto::file::status::BAD_REQUEST);
             }
         }
     }
@@ -500,51 +459,20 @@ impl Console {
                 return true;
             }
         }
-        let (nb, nh) = (r.a1, r.a2);
-        // an attach (its socket travels once) is remembered by its id, and a retry of one gets the first outcome (OD189)
-        let mut id = None;
-        if let Some(k) = proto::console::term::request_key(&bytes[..nb]) {
-            if k.retry {
-                proto::retry::clear(&mut bytes[..nb]);
-            }
-            if k.track {
-                match self.term_ids.begin(k.id, k.fp, k.retry) {
-                    svc::Begin::New => id = Some(k.id),
-                    svc::Begin::Replay(again) => {
-                        for &h in &handles[..nh] {
-                            sys::handle_close(h);
-                        }
-                        sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
-                        return true;
-                    }
-                    svc::Begin::InFlight
-                    | svc::Begin::Quota
-                    | svc::Begin::NoMemory
-                    | svc::Begin::Lost => {
-                        for &h in &handles[..nh] {
-                            sys::handle_close(h);
-                        }
-                        return true;
-                    }
-                }
-            }
-        }
+        let (nb, nh, rid) = (r.a1, r.a2, r.a3 as u64);
         match proto::console::term::decode(&bytes[..nb], nh) {
             Some((txid, proto::console::term::OP_ATTACH)) => {
                 self.attach(handles[0]);
-                self.reply(ch, txid, 0);
-                if id.is_some() {
-                    let _ = self.term_ids.record(txid, &ctl::reply_bytes(txid, 0));
-                }
+                self.reply(ch, rid, txid, 0);
                 true
             }
             Some((txid, proto::console::term::OP_DETACH)) => {
                 self.detach();
-                self.reply(ch, txid, 0);
+                self.reply(ch, rid, txid, 0);
                 true
             }
             Some((txid, _hangup)) => {
-                self.reply(ch, txid, 0);
+                self.reply(ch, rid, txid, 0);
                 self.event(ctl::Event::Hangup);
                 // SIGHUP reaches the programs through the shell (it has just been told): they get a moment to run their handlers
                 // or end by the default action before what is left is ended (the terminal is going, nothing else waits for this)
@@ -559,11 +487,7 @@ impl Console {
                     sys::handle_close(h);
                 }
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
-                self.reply(ch, txid, proto::file::status::BAD_REQUEST);
-                if id.is_some() {
-                    let reply = ctl::reply_bytes(txid, proto::file::status::BAD_REQUEST);
-                    let _ = self.term_ids.record(txid, &reply);
-                }
+                self.reply(ch, rid, txid, proto::file::status::BAD_REQUEST);
                 true
             }
         }
@@ -624,8 +548,6 @@ pub fn app_main() -> i32 {
         scroll: Vec::new(),
         tty_sock,
         ctl_ch: Some(ctl_ch),
-        ctl_ids: svc::Standalone::new(4096),
-        term_ids: svc::Standalone::new(4096),
         tty: Tty::new(OUT_CAP),
         serial_buf: Vec::new(),
         deliver: Vec::new(),

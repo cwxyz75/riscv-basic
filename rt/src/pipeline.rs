@@ -112,7 +112,8 @@ impl<T> Backend<T> {
             &mut self.link.rx,
             &mut [],
             u64::MAX,
-        )?;
+        )
+        .map_err(|e| e.status())?;
         Ok(&self.link.rx[..len])
     }
 }

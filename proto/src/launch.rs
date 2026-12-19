@@ -1,24 +1,10 @@
 //! The launcher protocol (S4-SPEC section 6): `Spawn` carries the image's extent in a VMO
 //! (element 0 of the message's handles) and the startup message to deliver to the child.
 
-use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64, startup};
 use alloc::vec::Vec;
 
 pub const OP_SPAWN: u16 = 1;
-/// Every request of the launcher protocol and how it is made safe to repeat after a timeout (OD189, OD193).
-pub const REQUESTS: &[(&str, u16, Retry)] = &[("launch::OP_SPAWN", OP_SPAWN, Retry::Id)];
-
-/// How `op` is made safe to repeat (`None`: not an operation).
-pub fn retry_class(op: u16) -> Option<Retry> {
-    crate::retry::class_in(REQUESTS, op)
-}
-
-/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
-pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
-    crate::retry::key_for(msg, retry_class)
-}
-
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
 pub const MAX_HANDLES: usize = abi::limits::MAX_MSG_HANDLES;
 pub const HEADER: usize = 28;

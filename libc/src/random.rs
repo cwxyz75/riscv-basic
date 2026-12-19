@@ -24,7 +24,7 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, _flags: u32) ->
             errno::set(13);
             return -1;
         }
-        let mut svc = rt::fs::Fs::new_at(h, 1 << 24);
+        let mut svc = rt::fs::Fs::new(h);
         match Random::connect(&mut svc, rt::sys::clock_get() + 2000) {
             Ok(r) => *g = Some(r),
             Err(_) => {

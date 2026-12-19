@@ -1270,6 +1270,16 @@ fn call_record<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     ptr: u64,
 ) -> Result<CallRecord, Status> {
+    call_record_in(space, mem, ptr, true)
+}
+
+/// The record read; `request`: the request's sizes are checked against the limits (a resume sends nothing: its request fields are not read for anything, CALL3).
+fn call_record_in<M: PhysMem>(
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    ptr: u64,
+    request: bool,
+) -> Result<CallRecord, Status> {
     let rec = copy_from_user_in(space, mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
     let r = CallRecord {
         req_bytes: le64(&rec, 0),
@@ -1282,7 +1292,7 @@ fn call_record<M: PhysMem>(
         rd_max_handles: (le32(&rec, 44) as usize).min(MAX_MSG_HANDLES),
         deadline: le64(&rec, 48),
     };
-    if r.nbytes > MAX_MSG_BYTES || r.nhandles > MAX_MSG_HANDLES {
+    if request && (r.nbytes > MAX_MSG_BYTES || r.nhandles > MAX_MSG_HANDLES) {
         return Err(Status::TooBig);
     }
     Ok(r)
@@ -1296,10 +1306,11 @@ fn call_rights(
     ch: Handle,
 ) -> Result<kcore::object::ObjId, Status> {
     let (r, code) = ipc::resolve_with(objs, handles, ch, None, Rights::NONE, |o| o.kind_code())?;
+    // (WRONG_TYPE comes before ACCESS_DENIED: a socket with READ and WRITE is no channel to resume a call on)
+    if code != abi::info::kind::CHANNEL {
+        return Err(Status::WrongType);
+    }
     if !(r.rights.contains(Rights::READ) && r.rights.contains(Rights::WRITE)) {
-        if code != abi::info::kind::CHANNEL {
-            return Err(Status::WrongType);
-        }
         return Err(Status::AccessDenied);
     }
     Ok(r.id)
@@ -1432,7 +1443,11 @@ pub fn channel_call_resume<M: PhysMem>(
 ) -> Result<kcore::ipc::Resumed, Status> {
     let end = resume_look((objs, handles), (space, mem), (ch, ptr), keeps, (id, call))?;
     // (the call is the caller's only once it is registered again: a refusal leaves `call` empty and the call parked)
-    let resumed = resume_register(objs, end, id, me);
+    let via = kcore::observe::Via {
+        table: kcore::hview::Lookup::id(&*handles.table()),
+        handle: ch.0,
+    };
+    let resumed = resume_register(objs, (end, via), id, me);
     if resumed.is_err() {
         *call = None;
     }
@@ -1459,7 +1474,7 @@ fn resume_look<M: PhysMem>(
     keeps: impl FnOnce(kcore::object::ObjId) -> bool,
     (id, call): (u64, &mut Option<Call>),
 ) -> Result<kcore::object::ObjId, Status> {
-    let r = call_record(space, mem, ptr)?;
+    let r = call_record_in(space, mem, ptr, false)?;
     let end = call_rights(objs, &*handles, ch)?;
     if !keeps(end) {
         return Err(Status::BadState);
@@ -1472,11 +1487,11 @@ fn resume_look<M: PhysMem>(
 #[inline(never)]
 fn resume_register(
     objs: &mut kcore::ipc::Kobjs,
-    end: kcore::object::ObjId,
+    (end, via): (kcore::object::ObjId, kcore::observe::Via),
     id: u64,
     me: kcore::sched::Tid,
 ) -> Result<kcore::ipc::Resumed, Status> {
-    ipc::call_resume(&objs.view(), end, id, me)
+    ipc::call_resume_via(&objs.view(), end, id, me, Some(via))
 }
 
 /// Whether `channel_call`'s reply half waits again after reply `r` (OSP4 part 3, review m4 and re-review A1): only for nothing to take (TIMED_OUT from

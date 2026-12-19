@@ -1315,14 +1315,6 @@ def check_syscall_tests():
     return [l for l in buf.getvalue().splitlines() if l.strip()]
 
 
-def check_request_ids():
-    """T296 (OD189, OD193): every request of every protocol of `proto` is in docs/reference/REQUEST-IDS.md with how it is made safe to repeat
-    after a timeout, and the document says what the protocol modules' `REQUESTS` tables say."""
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
-    import request_ids
-    return request_ids.problems()
-
-
 def check_file_status():
     """T298 (OD206): every status of `proto::file::status` is in docs/reference/FILE-STATUS.md with its number, its libc errno and its
     servers; the check's own self-test plants each fault."""
@@ -1353,6 +1345,10 @@ def check_layout():
             for f in os.listdir(ROOT) if f.endswith(".md") and f not in allowed]
 
 
+# Documents deleted on purpose that the specs (not edited) and work items still name, with what removed them.
+REMOVED_DOCS = {"docs/reference/REQUEST-IDS.md": "CALL4, OD421: nothing sends a request again, so no server keeps a table of request ids"}
+
+
 def check_links():
     """A document named in living text exists: a bare `NAME.md` by its file name anywhere in the tree, a path by its path."""
     names = set()
@@ -1371,6 +1367,9 @@ def check_links():
             elif "/" in ref:
                 here = os.path.normpath(os.path.join(os.path.dirname(f), ref))
                 if not (os.path.exists(os.path.join(ROOT, ref)) or os.path.exists(os.path.join(ROOT, here))):
+                    # a document retired by design (CALL4: the request-id table) may still be named by a spec, which is not edited, and by the work items that built it
+                    if ref in REMOVED_DOCS and (f.startswith("docs/specs/") or f.startswith("work/")):
+                        continue
                     # a closed work item's file is gone by design (`work.py done`); an old spec amendment may still name it, and a spec is not edited
                     m = re.match(r"^work/([A-Za-z0-9-]+)\.md$", ref)
                     if m and re.search(rf"(?m)^\|[^|]*\|\s*{re.escape(m.group(1))}\s*\|", read("docs/records/done.md")):
@@ -1447,7 +1446,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around()
     if problems:
         print("docs check FAILED:")
         for p in problems:

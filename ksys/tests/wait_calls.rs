@@ -1769,3 +1769,100 @@ fn the_pi_give_up_finds_its_word_by_translation_alone() {
         "the lookups made no frame"
     );
 }
+
+// ---- CALL3: the resume's checks, and what a withdrawn call keeps ----
+
+/// `channel_call_resume`'s first half in process 1: the call the thread keeps as `id` on `ch`, found by the record `ptr` (`keeps`: whether the thread's own array has it).
+fn resume(w: &mut W, (ch, id, ptr): (u64, u64, u64), keeps: bool) -> Result<ksys::Call, Status> {
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+    let UserState { shared, sec, .. } = &mut w.us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&1).ok_or(Status::BadState)?;
+    let mut handles = ksys::Handles::new(&p.handles);
+    let mut call = None;
+    ksys::channel_call_resume(
+        (objs, &mut handles),
+        &mut own.of(1),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (7, abi::Handle(ch), id, ptr),
+        |_| keeps,
+        &mut call,
+    )?;
+    call.ok_or(Status::BadState)
+}
+
+#[test]
+fn a_resume_finds_the_parked_call_by_its_id_and_reads_no_request_field() {
+    let mut w = world();
+    let (client, server) = w.channel();
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
+    let _ = server_reads(&mut w, server);
+    assert_eq!(
+        call_reply(&mut w, &call, true),
+        Err((Status::Interrupted, Some(call.id), None))
+    );
+    // (the resume's record names a request of an impossible size: it is not read for anything)
+    let _ = call_record(&mut w, client, u32::MAX, 9);
+    w.poke(MEM + 20, &u32::MAX.to_le_bytes());
+    // an id the thread does not keep is BAD_STATE, and the call stays parked
+    assert_eq!(
+        resume(&mut w, (client, call.id, MEM), false).err(),
+        Some(Status::BadState)
+    );
+    assert_eq!(
+        resume(&mut w, (client, call.id + 1000, MEM), true).err(),
+        Some(Status::BadState),
+        "an id the end has no parked call for"
+    );
+    let again = resume(&mut w, (client, call.id, MEM), true).unwrap();
+    assert_eq!((again.id, again.end), (call.id, call.end));
+    // the resumed call takes its reply
+    server_replies(&mut w, server, call.id, &[9u8; 4]).unwrap();
+    assert_eq!(call_reply(&mut w, &again, false), Ok((Some(4), Some(0))));
+}
+
+#[test]
+fn a_resume_on_a_socket_with_read_and_write_is_wrong_type() {
+    let mut w = world();
+    let (client, _server) = w.channel();
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let (s, _t) = ipc::socket_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
+    let _ = call_record(&mut w, client, 8, 9);
+    assert_eq!(
+        resume(&mut w, (s.0, 1, MEM), true).err(),
+        Some(Status::WrongType)
+    );
+}
+
+#[test]
+fn a_withdrawn_call_holds_no_slots_to_release() {
+    let mut w = world();
+    let (client, _server) = w.channel();
+    let a = call_record(&mut w, client, 8, 9);
+    let mut call = send(&mut w, a, false).unwrap();
+    let ev = {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::event_create(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            p.handles.held_mut(),
+        )
+        .unwrap()
+    };
+    // (a call that carried a handle, made by hand: the slot is held for it)
+    call.held = Some(
+        kcore::fbox::FBox::try_new(ksys::HeldSlots(vec![ev])).unwrap_or_else(|_| panic!("no room")),
+    );
+    assert_eq!(call.held(), &[ev]);
+    call.withdrawn.set(true);
+    assert!(
+        call.held().is_empty(),
+        "a withdrawn call's slots are the table's again: a late release must not free them (a second call may hold the same slot)"
+    );
+}

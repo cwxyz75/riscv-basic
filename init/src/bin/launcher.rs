@@ -55,8 +55,7 @@ const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
 
 /// Replace each namespace entry's connection with the root of a new account on the same node (`Account`, op 8). A server
 /// that does not serve accounts leaves the connection as it was (today's behaviour for that server).
-/// `Err` is a status for the spawn reply: a server that did not answer in time (its late reply would be taken for the
-/// program's own), has no room for the account (`QUOTA`, no memory), or found the limits wrong (`BAD_REQUEST`: a request looser than the
+/// `Err` is a status for the spawn reply: a server that did not answer in time, has no room for the account (`QUOTA`, no memory), or found the limits wrong (`BAD_REQUEST`: a request looser than the
 /// connection's own account, or a file-bytes limit it cannot hold), which ends the spawn as it ends the shell's start
 /// (`shell_core::mint_outcome`): the program is never run outside the account that was meant for it (a hung server makes spawns fail after its
 /// reply timeout); the caller closes every handle in `fwd`.
@@ -101,11 +100,6 @@ impl Service for Launcher {
 
     fn core(&mut self) -> &mut Core<()> {
         &mut self.core
-    }
-
-    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        proto::launch::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
@@ -401,7 +395,7 @@ impl Launcher {
     fn reply(&mut self, key: u64, txid: u32, status: i32) {
         let _ = self
             .core
-            .send_copy(key, &launch::reply_bytes(txid, status), None);
+            .reply_copy(key, &launch::reply_bytes(txid, status), None);
     }
 
     /// Begin one request: everything up to the first read runs here, and then the connection is parked (read no more, as a request waits for its answer), the
@@ -535,7 +529,7 @@ impl Launcher {
         }
         hv.push(proc);
         hv.push(job.a1 as u64);
-        let _ = self.core.send_handles(conn, bytes.unwrap_or_default(), hv);
+        let _ = self.core.reply_handles(conn, bytes.unwrap_or_default(), hv);
     }
 }
 

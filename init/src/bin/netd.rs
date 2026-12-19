@@ -750,7 +750,7 @@ impl Netd {
     fn reply(&mut self, key: u64, txid: u32, status: i32, body: &[u8]) {
         let _ = self
             .core
-            .send(key, pn::encode_reply(txid, status, body), None);
+            .reply(key, pn::encode_reply(txid, status, body), None);
     }
 
     fn open_conn(&mut self, key: u64, class: Class, msg: &[u8], hs: &[u64]) {
@@ -2488,15 +2488,6 @@ impl Service for Netd {
         &mut self.core
     }
 
-    /// Only a service connection's requests have replies and ids (OD189): the endpoint channels carry datagrams, and a listener
-    /// connection carries the registry's forwarded opens.
-    fn request_key(&mut self, key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        match self.core.conn(key) {
-            Some(Conn::Service { .. }) => pn::request_key(msg),
-            _ => None,
-        }
-    }
-
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
         enum K {
             Listener(Class),
@@ -2846,9 +2837,6 @@ fn loop_with_sup(d: &mut Netd, sup: u64) -> i32 {
         type Conn = Conn;
         fn core(&mut self) -> &mut Core<Conn> {
             self.d.core()
-        }
-        fn request_key(&mut self, key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-            self.d.request_key(key, msg)
         }
         fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
             self.d.request(key, msg, hs)

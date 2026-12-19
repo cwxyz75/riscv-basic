@@ -521,16 +521,39 @@ impl Default for CallMap {
     }
 }
 
+impl CallMap {
+    /// The record of call `id`, to change its state or fields. (Only this: making and removing a record are `CallMap`'s own methods, which keep the list of parked
+    /// calls and the count of staged replies; the map's `insert`, `remove` and `discard` are not reachable from outside.)
+    pub fn get_mut(&mut self, id: &u64) -> Option<&mut CallRec> {
+        self.map.get_mut(id)
+    }
+
+    /// Every record, to change (the staged replies' handles are popped: the walk is guarded by `replied_count`).
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut CallRec> {
+        self.map.values_mut()
+    }
+
+    /// Room for `n` more records (made on the registry's own path, before the take that makes one).
+    pub fn reserve(&mut self, n: usize) -> Result<(), crate::fmap::NoMem> {
+        self.map.reserve(n)
+    }
+
+    /// The record for a call, made in a room that was reserved.
+    pub fn insert_reserved(&mut self, id: u64, rec: CallRec) -> Option<CallRec> {
+        self.map.insert_reserved(id, rec)
+    }
+
+    /// The record of `id` dropped with nothing to give back: off the list of parked calls too. (A staged reply is not dropped here: `remove_call_in` swaps it out first.)
+    pub(crate) fn discard(&mut self, id: &u64) {
+        self.park_unlink(*id);
+        self.map.discard(id);
+    }
+}
+
 impl core::ops::Deref for CallMap {
     type Target = FMap<u64, CallRec>;
     fn deref(&self) -> &Self::Target {
         &self.map
-    }
-}
-
-impl core::ops::DerefMut for CallMap {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.map
     }
 }
 

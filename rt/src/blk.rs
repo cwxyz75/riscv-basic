@@ -457,10 +457,10 @@ fn channel_call(
     reply: &mut [u8],
     got: &mut [u64],
 ) -> Result<usize, i32> {
-    let mut r = Err(Sys::Retry.code());
+    let mut r: Result<(usize, usize), i32> = Err(Sys::Retry.code());
     // (RETRY: nothing was taken, call again now, KW1; the conflict is another call that is itself bounded)
     for _ in 0..1000 {
-        r = crate::rpc::call(ch, req, send, reply, got, u64::MAX);
+        r = crate::rpc::call(ch, req, send, reply, got, u64::MAX).map_err(|e| e.status());
         if r != Err(Sys::Retry.code()) {
             break;
         }

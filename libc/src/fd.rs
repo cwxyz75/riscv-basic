@@ -1055,34 +1055,25 @@ pub fn forget_sockets() {
     drop(gone);
 }
 
-/// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
-pub fn fork_child(prefix: u32) {
+/// In the child: its descriptor table is its own.
+pub fn fork_child() {
     // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
     // descriptions were not passed to this process)
     let mut t = FDS.lock();
     if let Some((_, child)) = t.vfork.take() {
         core::mem::forget(core::mem::replace(&mut t.own, child));
     }
-    drop(t);
-    TXIDS.store((prefix << 16) | 1, Ordering::Relaxed);
 }
 
-/// A txid range per view of a shared directory connection (see `Fs::new_at`).
-static TXIDS: AtomicU32 = AtomicU32::new(1);
-
+/// A view of a directory's connection for one call: `Fs` keeps no state a call needs but the connection, so views of one connection need no scheme of
+/// request ids (the kernel gives each call its own reply, CALL2).
 pub(crate) fn dir_view(h: u64) -> Fs {
-    Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
+    Fs::new(h)
 }
 
-/// Ids of a file connection one call may use (a `fchown` sends two requests; a resend keeps its id). Few, because a process
-/// that has forked numbers in 16 bits: an id comes back after 32,768 calls, and a server answers one connection's requests in
-/// the order they arrive.
-const FILE_IDS: u32 = 2;
-
-/// A view of a file's connection for one call: its requests have ids no other call in flight has, so that threads use one
-/// description at once, each getting its own replies (`channel_call`), with no lock.
+/// A view of a file's connection for one call, so that threads use one description at once, each getting its own replies (`channel_call`), with no lock.
 fn conn(ch: u64) -> Fs {
-    Fs::new_at(ch, TXIDS.fetch_add(FILE_IDS, Ordering::Relaxed))
+    Fs::new(ch)
 }
 
 /// What is queued with the servers for file data calls (a write's request, a read's reply, a directory's page) is charged to the

@@ -503,11 +503,6 @@ impl Service for Server {
         &mut self.core
     }
 
-    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        proto::file::request_key(msg)
-    }
-
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
         if self.core.conn(key).is_some_and(|c| c.memd) {
             for &h in handles {
@@ -1263,7 +1258,7 @@ impl Server {
             self.close_conn(key);
             return;
         };
-        if self.core.send(key, bytes, handle) == Sent::Closed {
+        if self.core.reply(key, bytes, handle) == Sent::Closed {
             self.release_closed();
         }
     }

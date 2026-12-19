@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -310,6 +311,38 @@ int spawnmany_test(int argc, char **argv) {
     return k == n ? 0 : (r > 0 && r < 256 ? r : 3);
 }
 
+/* CALL4 (OD421): a parent and its forked child call one server over the connection they share (the working directory's), at the same time, with no scheme
+ * of ids between them: each call is answered by the reply id the kernel gave it, so each gets its own file's size back, a thousand times each. */
+static int calls(void) {
+    struct stat sa, sb;
+    int fa = open("fork-calls-a.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fb = open("fork-calls-b.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fa < 0 || fb < 0) return 1;
+    if (write(fa, "aaaaa", 5) != 5 || write(fb, "bbbbbbbbb", 9) != 9) return 2;
+    close(fa);
+    close(fb);
+    int go[2];
+    if (pipe(go)) return 3;
+    pid_t p = fork();
+    if (p < 0) return 4;
+    if (p == 0) {
+        char c;
+        if (read(go[0], &c, 1) != 1) _exit(1);
+        for (int i = 0; i < 1000; i++)
+            if (stat("fork-calls-b.txt", &sb) || sb.st_size != 9) _exit(2);
+        _exit(0);
+    }
+    write(go[1], "g", 1);
+    int bad = 0;
+    for (int i = 0; i < 1000; i++)
+        if (stat("fork-calls-a.txt", &sa) || sa.st_size != 5) { bad = 1; break; }
+    int code = wait_code(p);
+    unlink("fork-calls-a.txt");
+    unlink("fork-calls-b.txt");
+    if (code != 0) return 10 + code;
+    return bad ? 5 : 0;
+}
+
 int fork_test(const char *which) {
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
@@ -317,6 +350,7 @@ int fork_test(const char *which) {
     if (!strcmp(which, "snapshot")) return snapshot();
     if (!strcmp(which, "shared")) return shared();
     if (!strcmp(which, "offsets")) return offsets();
+    if (!strcmp(which, "calls")) return calls();
     if (!strcmp(which, "killed")) return killed();
     if (!strcmp(which, "threaded")) return threaded();
     if (!strcmp(which, "limit")) return limit();

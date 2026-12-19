@@ -1,10 +1,12 @@
 //! A client of the file protocol (S4-SPEC section 7): one `Fs` is one connection to one node
-//! (a directory or a file). Calls are synchronous: one request, wait for its reply.
+//! (a directory or a file). Calls are synchronous: one request, wait for its reply (a `channel_call`, made once: nothing here sends a request again, OD421).
+//! A call interrupted after its server began to read the request is **kept**: [`Fs::kept`] names it and [`Fs::resume`] waits for its reply again (CALL3). One
+//! interrupted before that answers NOT_DELIVERED (-18): nothing was sent, and the request may be made again.
 
 extern crate alloc;
 
+use crate::rpc;
 use crate::sys;
-use abi::signals;
 use alloc::vec::Vec;
 use proto::file::{self, DirEntry, Reply, Request};
 
@@ -47,12 +49,6 @@ pub struct Answer {
     pub handle: Option<u64>,
 }
 
-/// A reply with the transaction id it answers.
-struct Tagged {
-    txid: u32,
-    answer: Answer,
-}
-
 /// Whether `op`'s payload is a path or a pair of paths (not data), so one that does not fit a request is a name too long.
 fn carries_path(op: u16) -> bool {
     use file::op;
@@ -86,19 +82,6 @@ impl Stopped {
     }
 }
 
-/// The top 16 bits of every transaction id this process uses, once it has taken part in a `fork` (0 before): a process that shares a connection with
-/// another numbers its requests in a range of its own, so the two never wait for the same id. Views of a connection then take 256 ids each (`view_step`).
-pub static TXID_PREFIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// How far apart the first ids of two views of one connection are.
-pub fn view_step() -> u32 {
-    if TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-        1 << 8
-    } else {
-        1 << 12
-    }
-}
-
 /// The message buffers of one call. They are the calling thread's own and are kept from call to call (`heap::take_buffers`), so that a
 /// file read or write allocates nothing and so takes no lock the process shares in the allocator (LSC2): both are of a size the
 /// allocator serves under its central lock.
@@ -121,38 +104,79 @@ fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
     r
 }
 
+/// The next transaction id of this process. The kernel gives a call its reply by an id of its own (CALL2) and reads none of the message, so an id is only
+/// the protocol's: it tells a server's records apart, and a process numbers all its requests from one counter, whatever connection they go on.
+static NEXT_TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 pub struct Fs {
     pub ch: u64,
-    txid: u32,
-    /// The last request left (a `channel_call` refused before that moved nothing).
-    sent: bool,
+    /// The call this connection kept when it was interrupted after its server began to read it (`Fs::resume`), and the status it answered.
+    kept: Option<u64>,
 }
 
 impl Fs {
     /// Wrap a connection (the channel end the server bound to a node).
     pub fn new(ch: u64) -> Fs {
-        Fs {
-            ch,
-            txid: 0,
-            sent: false,
-        }
-    }
-
-    /// Wrap a connection, numbering requests from `txid`: several short-lived views of one shared
-    /// connection must not reuse numbers, or a late reply to one would pass for the answer to the next.
-    pub fn new_at(ch: u64, txid: u32) -> Fs {
-        Fs {
-            ch,
-            txid,
-            sent: false,
-        }
+        Fs { ch, kept: None }
     }
 
     fn next_txid(&mut self) -> u32 {
-        let n = self.txid.wrapping_add(1);
-        let p = TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed);
-        self.txid = if p != 0 { (p << 16) | (n & 0xffff) } else { n };
-        self.txid
+        NEXT_TXID
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// The call a failed [`Fs::call`] (INTERRUPTED, or a reply that could not be copied) kept (CALL3): [`Fs::resume`] waits for its reply, and sends nothing.
+    /// `None` after any other outcome. A call that answered NOT_DELIVERED (-18) was withdrawn before the server read it: nothing was sent, and the request may be
+    /// made again.
+    pub fn kept(&self) -> Option<u64> {
+        self.kept
+    }
+
+    /// Wait again for the reply of the call [`Fs::kept`] names, as [`Fs::call`] did, and give it as `call` does. BAD_STATE if the connection kept none.
+    pub fn resume(&mut self) -> Result<Answer, i32> {
+        let Some(id) = self.kept.take() else {
+            return Err(abi::status::Status::BadState.code());
+        };
+        let r = with_buffers(|buffers| {
+            buffers.rep.resize(file::MAX_MESSAGE, 0);
+            let mut got = [0u64; 1];
+            let r = rpc::resume(
+                self.ch,
+                id,
+                &mut buffers.rep,
+                &mut got,
+                sys::clock_get() + REPLY_TIMEOUT,
+            );
+            let (len, nh) = self.finish(r)?;
+            let handle = (nh == 1).then_some(got[0]);
+            match file::decode_reply(&buffers.rep[..len]) {
+                Ok(reply) => Ok(Answer {
+                    status: reply.status,
+                    a: reply.a,
+                    payload: reply.payload.to_vec(),
+                    handle,
+                }),
+                Err(_) => {
+                    if let Some(h) = handle {
+                        sys::handle_close(h);
+                    }
+                    Err(-4)
+                }
+            }
+        });
+        r
+    }
+
+    /// A call's result as a status; a kept call is remembered (`Fs::kept`).
+    fn finish(&mut self, r: Result<(usize, usize), rpc::CallError>) -> Result<(usize, usize), i32> {
+        self.kept = None;
+        r.map_err(|e| {
+            if let rpc::CallError::Interrupted(id) | rpc::CallError::Kept(_, id) = e {
+                self.kept = Some(id);
+            }
+            e.status()
+        })
     }
 
     /// Send one raw request (with an optional handle) and read its reply.
@@ -216,126 +240,41 @@ impl Fs {
             })?;
             buffers.rep.resize(file::MAX_MESSAGE, 0);
             let Buffers { req, rep } = buffers;
-            // One `channel_call` (the kernel picks the reply with this request's transaction id out of the channel and leaves any other for its
-            // reader): a connection may be held by two processes after a `fork` (S11-FORK), and each must get its own reply.
+            let mut got = [0u64; 1];
+            // One `channel_call`, once: the kernel gives the reply to this call by the reply id it issued, so a connection that two processes hold after
+            // a `fork` (S11-FORK) needs no scheme of ids, and nothing is sent again (OD421): a timeout means the outcome is unknown, and a program that needs
+            // to know asks the server about the state.
             let hs = [send.unwrap_or(0)];
             let n = usize::from(send.is_some());
-            let r = self.exchange(req, &hs[..n], rep, REPLY_TIMEOUT / 2);
-            // A failed call before anything was sent moves nothing: the endpoint we meant to send is still ours (and is closed here, as a refused
-            // write always did). A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no
-            // reply in half the time is sent again, once, with the same id and the retry mark and without its handle (which went with the first and
-            // cannot go twice): the server answers a request it already did with the first outcome and does nothing twice (OD189).
-            let r = match r {
-                Err(e) if !self.sent => {
+            let r = rpc::call(
+                self.ch,
+                req,
+                &hs[..n],
+                rep,
+                &mut got,
+                sys::clock_get() + REPLY_TIMEOUT,
+            );
+            // A call that did not send its request (refused, or withdrawn: NOT_DELIVERED) moves nothing: the endpoint we meant to send is still ours (and
+            // is closed here, as a refused write always did).
+            if let Err(e) = &r {
+                if e.not_sent() {
                     if let Some(h) = send {
                         sys::handle_close(h);
                     }
-                    Err(e)
                 }
-                Err(e)
-                    if e == abi::status::Status::TimedOut.code()
-                        && proto::file::request_key(req).is_some_and(|k| k.track) =>
-                {
-                    let again = proto::retry::marked(req);
-                    self.exchange(&again, &[], rep, REPLY_TIMEOUT / 2)
+            }
+            let (len, nh) = self.finish(r)?;
+            let handle = (nh == 1).then_some(got[0]);
+            let reply = match file::decode_reply(&rep[..len]) {
+                Ok(reply) => reply,
+                Err(_) => {
+                    if let Some(h) = handle {
+                        sys::handle_close(h);
+                    }
+                    return Err(-4);
                 }
-                r => r,
             };
-            let (len, handle) = r?;
-            let reply = file::decode_reply(&rep[..len]).map_err(|_| -4)?;
             Ok(take(reply, handle))
-        })
-    }
-
-    /// Send `req` (with `hs` handles) and wait up to `ticks` for the reply with its transaction id, into `buf`: `channel_call`. The
-    /// reply's length and handle. `self.sent` says whether the request left (a refusal before that moves nothing).
-    fn exchange(
-        &mut self,
-        req: &[u8],
-        hs: &[u64],
-        buf: &mut [u8],
-        ticks: u64,
-    ) -> Result<(usize, Option<u64>), i32> {
-        let mut got = [0u64; 1];
-        let args = crate::CallArgs {
-            req_bytes: req.as_ptr() as u64,
-            req_handles: hs.as_ptr() as u64,
-            req_nbytes: req.len() as u32,
-            req_nhandles: hs.len() as u32,
-            rep_bytes: buf.as_mut_ptr() as u64,
-            rep_handles: got.as_mut_ptr() as u64,
-            rep_max_bytes: buf.len() as u32,
-            rep_max_handles: 1,
-            deadline: sys::clock_get() + ticks,
-        };
-        let r = sys::channel_call(self.ch, &args);
-        // (TIMED_OUT, PEER_CLOSED and a killed wait come after the request was queued; the others, before)
-        self.sent = r.status == 0
-            || r.status == abi::status::Status::TimedOut.code()
-            || r.status == abi::status::Status::PeerClosed.code();
-        if r.status != 0 {
-            return Err(r.status);
-        }
-        Ok((r.a1, (r.a2 == 1).then_some(got[0])))
-    }
-
-    /// Read the reply to the last request. A reply to an *earlier* request (one that arrived after
-    /// its call had given up) is discarded, with any handle it carried, instead of being taken for
-    /// this one's answer.
-    pub fn read_reply(&mut self) -> Result<Answer, i32> {
-        self.read_reply_within(REPLY_TIMEOUT)
-    }
-
-    fn read_reply_within(&mut self, ticks: u64) -> Result<Answer, i32> {
-        let deadline = sys::clock_get() + ticks;
-        loop {
-            let a = self.read_reply_any(deadline)?;
-            if a.txid == self.txid {
-                return Ok(a.answer);
-            }
-            if let Some(h) = a.answer.handle {
-                sys::handle_close(h);
-            }
-            if a.txid.wrapping_sub(self.txid) as i32 > 0 {
-                return Err(-4); // from the future: the server is broken
-            }
-        }
-    }
-
-    /// Read the next reply on this connection whatever request it answers (for callers that
-    /// pipeline several requests).
-    pub fn read_next_reply(&mut self) -> Result<Answer, i32> {
-        Ok(self
-            .read_reply_any(sys::clock_get() + REPLY_TIMEOUT)?
-            .answer)
-    }
-
-    fn read_reply_any(&mut self, deadline: u64) -> Result<Tagged, i32> {
-        let wait = sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
-        if wait.status != 0 {
-            return Err(wait.status);
-        }
-        let mut buf = alloc::vec![0u8; file::MAX_MESSAGE];
-        let mut h = [0u64; 1];
-        let r = sys::channel_read(self.ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), 1);
-        if r.status != 0 {
-            return Err(r.status);
-        }
-        let reply = file::decode_reply(&buf[..r.a1]).map_err(|_| -4)?;
-        let Reply {
-            txid,
-            status,
-            a,
-            payload,
-        } = reply;
-        Ok(Tagged {
-            txid,
-            answer: Answer {
-                status,
-                a,
-                payload: payload.to_vec(),
-                handle: (r.a2 == 1).then_some(h[0]),
-            },
         })
     }
 
