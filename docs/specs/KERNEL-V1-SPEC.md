@@ -1079,3 +1079,13 @@ In the syscall table: `channel_read` also returns the reply id; `channel_reply` 
 - The kernel still loads only static position-independent executables (`init`, and the system library's interpreter `libos.so`) and maps the system library itself.
 - A dynamically linked program names `libos.so` as its interpreter. The spawner starts `libos.so`, which loads the program and its libraries in user space.
 - Static programs and `libos.so` carry the `.note.sysabi` kernel ABI note, checked as before. A dynamic program instead depends on `libos.so`'s symbol versions, which the loader checks; it needs no ABI note.
+
+## Amendment 2026-12-19: the code-creation policy is also the VMO's (T384) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-19** (the "proper fix" of T384, which the owner approved). An agent may not amend a spec without such approval.
+
+The amendment of 2026-12-17 (third) makes the rule per mapping. Two ways round it are closed by a mark on the VMO. Under a job's code-creation policy:
+- **A VMO is marked written** when a process of the job maps it writable, raises a mapping of it to writable, or writes it with `vmo_write`. The mark is set once and cleared by nothing, not by an unmap. A child made of a marked VMO is marked.
+- **A marked VMO is never mapped or raised to execute by a process of the job.** Map writable, write, unmap, map executable is refused, as the two mappings at once are.
+- **`vmo_write` by a process of the job is refused while the VMO has an executable mapping anywhere**: the bytes would be code the moment they land.
+- Both checks cost constant time. A job outside the policy is as before, and leaves no mark. Receiving is unchanged: a handle with EXECUTE maps a VMO nobody under the policy wrote.

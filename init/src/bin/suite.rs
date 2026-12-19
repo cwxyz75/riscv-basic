@@ -9966,6 +9966,95 @@ fn a_job_that_may_not_make_code_cannot_make_code() -> Outcome {
     Ok(())
 }
 
+/// T384: the code-creation policy is the VMO's as well as the mapping's. A process that started before its job got `MAKE_EXEC` (crash role 87) writes, with `vmo_write`, a
+/// VMO that an executable mapping of its own space sees: refused, nothing written; with no executable mapping the write is made, and the VMO is never mapped executable
+/// afterwards (the writable mapping that is unmapped before the executable one is made is the same, a VMO that a writable mapping of the job's once held is never executable).
+fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
+    use rt::abi::deny as d;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 87, j)?;
+    child_ready(p, mine)?;
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(j, &l)),
+        Some(S::Ok),
+        "the bit is added to the running child's job"
+    );
+    let answer = |what: &str| -> Result<i32, Detail> {
+        wait_signal(mine, sig::READABLE | sig::PEER_CLOSED, 20_000, what)?;
+        let mut b = [0u8; 4];
+        let r = sys::channel_read(mine, b.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+        ensure_eq!(r.status, 0, "read the child's answer");
+        Ok(i32::from_le_bytes(b))
+    };
+    let (denied, fine) = (S::AccessDenied.code(), S::Ok.code());
+    // route 1: the VMO is executable in the child's space; the child's write is refused, and a VMO it may write is not executable after
+    let v = vmo(4)?;
+    let theirs = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let x = ok(
+        sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X),
+        "map X in the child",
+    )?
+    .a1 as u64;
+    let send = |h: Option<u64>| {
+        let hs = [h.unwrap_or(0)];
+        sys::channel_write(
+            mine,
+            b"x".as_ptr(),
+            1,
+            hs.as_ptr(),
+            usize::from(h.is_some()),
+        )
+    };
+    ensure_eq!(send(Some(theirs)).status, 0, "send the VMO");
+    ensure_eq!(
+        answer("the child's vmo_write")?,
+        denied,
+        "vmo_write into a VMO an executable mapping of the job sees"
+    );
+    let mut got = [0xffu8; 1];
+    ok(sys::vmo_read(v, 0, got.as_mut_ptr(), 1), "vmo_read")?;
+    ensure_eq!(got[0], 0, "nothing was written");
+    ok(sys::process_unmap(p, x), "unmap X")?;
+    ensure_eq!(send(None).status, 0, "ask again");
+    ensure_eq!(
+        answer("the child's second vmo_write")?,
+        fine,
+        "the write with no executable mapping"
+    );
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO written by the job is not mapped executable in it"
+    );
+    // route 2: map writable, unmap, map executable
+    let w = vmo(4)?;
+    let at = ok(
+        sys::process_map_anywhere(p, w, 0, 0x4000, PF_R | PF_W),
+        "map W in the child",
+    )?
+    .a1 as u64;
+    ok(sys::process_unmap(p, at), "unmap W")?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, w, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO the job once mapped writable is not mapped executable in it"
+    );
+    // (and a VMO nothing under the policy wrote is as it was: a received handle with EXECUTE maps executable)
+    let fresh = vmo(4)?;
+    ok(
+        sys::process_map_anywhere(p, fresh, 0, 0x4000, PF_R | PF_X),
+        "map X of a VMO nobody under the policy wrote",
+    )?;
+    sys::process_kill(p, 3);
+    wait_ended(p, 3000)?;
+    for h in [v, w, fresh, mine, p, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
 fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
     let root = root_job()?;
@@ -64265,6 +64354,10 @@ pub fn app_main() -> i32 {
         (
             "a_job_that_may_not_make_code_cannot_make_code",
             a_job_that_may_not_make_code_cannot_make_code,
+        ),
+        (
+            "a_job_under_the_policy_cannot_run_what_it_wrote",
+            a_job_under_the_policy_cannot_run_what_it_wrote,
         ),
         (
             "a_sealed_child_is_charged_what_it_owns",

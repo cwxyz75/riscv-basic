@@ -1148,6 +1148,13 @@ struct Vmo {
     /// How many swap areas use this VMO as their window (T324): its pages are pinned for the areas' lives, so it is never shrunk (the pinned frames would
     /// belong to no index).
     swap_windows: u32,
+    /// How many of the VMO's live mappings are executable (T384): kept with its list of mappings (`maps_insert`, `maps_remove`, `maps_set_perms`, `maps_shift`), so that
+    /// the code-creation policy asks "is it executable anywhere" in constant time (`Vmos::claim_code_write`). Saturating: a count the list could not hold.
+    exec_maps: u32,
+    /// Written under the code-creation policy (T384, `abi::deny::MAKE_EXEC`): a job under the policy mapped it writable, raised a mapping of it to writable, or wrote it
+    /// with `vmo_write` (`Vmos::claim_code_write`). Set once and cleared by nothing, not by an unmap, a protect or the end of the mapping: a job under the policy never
+    /// maps it executable (`Vmos::code_written`).
+    code_written: bool,
     /// A shallow SNAPSHOT's pending copy (VID5, `Pend`): `Source` for the source (a reference of the walk's is held on it, and a write to it is held off until the copy is made),
     /// `Child` for the child whose staged frames are not filled yet. Set when the child is attached under the source's hidden parent with frames staged, cleared by
     /// `snapshot_unfence`; one byte, in the padding beside `walk` (a VMO's slot keeps its size, KT13).
@@ -3221,12 +3228,15 @@ impl Vmos {
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.insert_reserved(key, m);
+            v.exec_maps = v.exec_maps.saturating_add(u32::from(m.executable()));
         }
     }
 
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            v.maps.remove(&key);
+            if v.maps.remove(&key).is_some_and(|m| m.executable()) {
+                v.exec_maps = v.exec_maps.saturating_sub(1);
+            }
             // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
             v.maps.trim();
         }
@@ -3245,7 +3255,12 @@ impl Vmos {
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
+                let was = m.executable();
                 m.set_perms(writable, exec);
+                v.exec_maps = v
+                    .exec_maps
+                    .saturating_add(u32::from(exec))
+                    .saturating_sub(u32::from(was));
             }
         }
     }
@@ -3261,7 +3276,12 @@ impl Vmos {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if v.maps.rekey(&(owner, old), (owner, new)) {
                 if let Some(e) = v.maps.get_mut(&(owner, new)) {
+                    let was = e.executable();
                     *e = m;
+                    v.exec_maps = v
+                        .exec_maps
+                        .saturating_add(u32::from(m.executable()))
+                        .saturating_sub(u32::from(was));
                 }
             }
         }
@@ -4012,6 +4032,31 @@ impl Vmos {
             .flat_map(|v| v.maps.iter().map(|(k, m)| (k.0, *m)))
     }
 
+    /// Does VMO `id` have a live executable mapping, in any space (T384)? Constant time.
+    pub fn is_exec_mapped(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.exec_maps > 0)
+    }
+
+    /// Was VMO `id` written under the code-creation policy (T384, `claim_code_write`)? Nothing clears it.
+    pub fn code_written(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.code_written)
+    }
+
+    /// A job under the code-creation policy (`abi::deny::MAKE_EXEC`) writes, or is made able to write, VMO `id` (T384, KERNEL-V1-SPEC amendment of 2026-12-19): a write by
+    /// `vmo_write`, or a mapping of it made or raised to writable. Refused (`false`, nothing changed) while the VMO has an executable mapping anywhere, since the bytes
+    /// would be code the moment they land; otherwise the VMO is marked written for good (`code_written`) and the answer is `true`. One section of the VMO's family,
+    /// constant time. A VMO that is gone answers `true` and marks nothing (the caller's own lookup refuses it).
+    pub fn claim_code_write(&mut self, id: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return true;
+        };
+        if v.exec_maps > 0 {
+            return false;
+        }
+        v.code_written = true;
+        true
+    }
+
     /// Is VMO `id` read-only: a child made from a handle without WRITE (OD213 (9)) or a private child that was sealed (`seal`)? No handle to it can write it, and a
     /// mapping of it is never writable, whatever rights the handle carries.
     pub fn is_read_only(&self, id: u64) -> bool {
@@ -4398,6 +4443,8 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            exec_maps: 0,
+            code_written: false,
             pend: Pend::None,
             name: None,
         })
@@ -4446,6 +4493,8 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            exec_maps: 0,
+            code_written: false,
             pend: Pend::None,
             name: None,
         })
@@ -6630,6 +6679,9 @@ impl Vmos {
         }
         jobs.ledger().retain(job);
         let child = self.place_child(job, pages, (hidden_floor, hidden_frames), uid);
+        // (T384: a child shows the bytes its source was written with, so it is written as the source is: a job under the code-creation policy does not run them
+        // through the child either)
+        self.inherit_code_mark(source, child.id);
         if !writable {
             if let Some(mut c) = Self::vmo_in(&mut self.slots, child.id) {
                 c.charge = 0;
@@ -6638,6 +6690,16 @@ impl Vmos {
             }
         }
         Ok(child)
+    }
+
+    /// A new child of `source` is marked written (`Vmo::code_written`) if its source is (T384). A frame of its own (KT13).
+    #[inline(never)]
+    fn inherit_code_mark(&mut self, source: u64, child: u64) {
+        if self.code_written(source) {
+            if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+                c.code_written = true;
+            }
+        }
     }
 
     /// The leaves a SNAPSHOT of RESERVE VMO `source` must pay for to bring its index floor up to its size (0 for any other).
@@ -6750,6 +6812,8 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            exec_maps: 0,
+            code_written: false,
             pend: Pend::None,
             name: None,
         })
@@ -12096,8 +12160,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(), ProtectError> {
         let end = Self::range_end(start, len).map_err(|_| ProtectError::BadRange)?;
         self.protect_check(start, end, perms, no_make_exec)?;
-        if no_make_exec && perms.write {
-            self.protect_write_check(mem, start, end)?;
+        if no_make_exec && (perms.write || perms.exec) {
+            self.protect_code_check(mem, start, end, perms)?;
         }
         if !self.large_cuts_ok(start, end) {
             return Err(ProtectError::Block);
@@ -12127,7 +12191,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(ProtectError::TooMany);
         }
-        self.protect_set(mem, start, end, perms);
+        self.protect_set(mem, start, end, (perms, no_make_exec));
         self.merge_near_in(mem, start, end);
         self.settle_regions(mem.ledger());
         Ok(())
@@ -12172,16 +12236,19 @@ impl<F: PageTableFormat> AddressSpace<F> {
         Ok(())
     }
 
-    /// `protect_begin_policed`'s second check, for a protect that makes regions writable under the code-creation policy (DL3): a region that is not writable now does not
-    /// become so while another mapping of its VMO is executable (one VMO writable in one place and executable in another is making code, as `process_map` refuses it).
-    /// ACCESS_DENIED, nothing changed. One look at each region's VMO's list of mappings (the family's lock, after this space's). A frame of its own (KT13).
+    /// `protect_begin_policed`'s second check, for a protect under the code-creation policy that makes regions writable or executable (DL3, T384): a region that is not
+    /// writable now does not become so while its VMO is executable in any mapping (one VMO writable in one place and executable in another is making code, as `process_map`
+    /// refuses it), and a region that is not executable now does not become so if its VMO was ever written under the policy (`Vmos::code_written`, the mark a writable
+    /// mapping or a `vmo_write` of a job under the policy leaves, which no unmap clears). ACCESS_DENIED, nothing changed (the writable mark is made in `protect_set`, when
+    /// nothing can fail). Constant time for each region, on its VMO's family (after this space's lock). A frame of its own (KT13).
     #[inline(never)]
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: region page counts bound every sum
-    fn protect_write_check<M: PhysMem>(
+    fn protect_code_check<M: PhysMem>(
         &self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         end: u64,
+        perms: Perms,
     ) -> Result<(), ProtectError> {
         let mut at = start;
         while at < end {
@@ -12193,12 +12260,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             else {
                 return Err(ProtectError::NotMapped);
             };
-            if !r.perms.get().write
-                && mem
-                    .fam_keyed(r.vmo, r.fam)
-                    .vmos
-                    .maps_live(r.vmo.id)
-                    .any(|(_, m)| m.executable())
+            let vmos = &*mem.fam_keyed(r.vmo, r.fam).vmos;
+            let cur = r.perms.get();
+            if perms.write && !cur.write && vmos.is_exec_mapped(r.vmo.id)
+                || perms.exec && !cur.exec && vmos.code_written(r.vmo.id)
             {
                 return Err(ProtectError::Denied);
             }
@@ -12215,7 +12280,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         end: u64,
-        perms: Perms,
+        (perms, no_make_exec): (Perms, bool),
     ) {
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
@@ -12232,6 +12297,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             // (DL3: a mapping that was writable at any time remembers it)
             r.shape = r.shape.with_written(perms.write);
             r.gen = gen;
+            // (T384: under the code-creation policy a region made writable marks its VMO written, for good: the check was made, and nothing after it fails)
+            if no_make_exec && perms.write {
+                let (vmo, fam) = (r.vmo, r.fam);
+                mem.fam_keyed(vmo, fam).vmos.claim_code_write(vmo.id);
+            }
             // (NR7: the VMO's list of mappings says whether the region is writable; the family's lock, after the space's, for this one entry)
             let (vmo, fam) = (r.vmo, r.fam);
             mem.fam_keyed(vmo, fam).vmos.maps_set_perms(

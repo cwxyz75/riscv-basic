@@ -9,7 +9,7 @@ use abi::syscall as nr;
 use abi::Handle;
 use kcore::aspace::VmoRef;
 use kcore::ipc;
-use kcore::job::Payer;
+use kcore::job::{JobId, Payer};
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::{copy_from_user_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
@@ -607,7 +607,7 @@ fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    vmo_rw_resolved(writing, c.aspace, &mut *c.mem, id, *a)
+    vmo_rw_resolved(writing, c.aspace, &mut *c.mem, (id, c.job), *a)
 }
 
 /// The most parent links `debug_stat` 396 counts.
@@ -687,10 +687,10 @@ pub fn vmo_rw_resolved<M: PhysMem>(
     writing: bool,
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    id: VmoRef,
+    (id, job): (VmoRef, JobId),
     a: [u64; 6],
 ) -> Reply {
-    match vmo_rw_in(writing, (aspace, mem), id, &a) {
+    match vmo_rw_in(writing, (aspace, mem), (id, job), &a) {
         Ok(()) => Ok((None, None)),
         Err(e) => fail(e),
     }
@@ -728,16 +728,37 @@ fn rw_range<M: PhysMem>(
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    id: VmoRef,
+    (id, job): (VmoRef, JobId),
     a: &[u64; 6],
 ) -> Result<(), Status> {
     let (offset, buf, len) = (a[1], a[2], a[3]);
     let len = rw_range(mem, id, offset, len)?;
     if writing {
+        write_claim(mem, id, job)?;
         let data = copy_from_user_in(aspace, mem, buf, len)?;
         vmo_write_bytes(mem, id, offset, &data)
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
+    }
+}
+
+/// A write through `vmo_write` by a caller of job `job`, under the code-creation policy (T384, KERNEL-V1-SPEC amendment of 2026-12-19): when `job` may not make
+/// executable memory (`abi::deny::MAKE_EXEC`), the write is ACCESS_DENIED while the VMO has an executable mapping anywhere (the bytes would be code the moment they
+/// land), and otherwise marks the VMO written for good, so that no mapping of it is made executable by a job under the policy (`process_map`, `process_protect`). One
+/// read of the lock-free policy and one constant-time look at the VMO; a job that is not under the policy changes nothing. A frame of its own (KT13).
+#[inline(never)]
+fn write_claim<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    id: VmoRef,
+    job: JobId,
+) -> Result<(), Status> {
+    if mem.ledger().at(|j| j.may_make_exec(job)) {
+        return Ok(());
+    }
+    if mem.fam(id).vmos.claim_code_write(id.id) {
+        Ok(())
+    } else {
+        Err(Status::AccessDenied)
     }
 }
 

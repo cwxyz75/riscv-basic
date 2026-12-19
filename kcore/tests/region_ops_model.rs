@@ -416,11 +416,25 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
             for (&pfn, &m) in &mappers {
                 assert_eq!(mm.db.refs(pfn), Some(1 + m as u32), "{ctx}: frame {pfn}");
             }
+            // T384: the VMO's count of executable mappings, kept by every insert, removal, split, merge and protect, says what a look at its list says
+            for &id in &ids {
+                assert_eq!(
+                    vmos.is_exec_mapped(id),
+                    vmos.maps_live(id).any(|(_, m)| m.executable()),
+                    "{ctx}: VMO {id}'s count of executable mappings"
+                );
+            }
         }
         // everything back
         a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
             .unwrap();
         assert_eq!(a.region_count(), 0);
+        for &id in &ids {
+            assert!(
+                !vmos.is_exec_mapped(id),
+                "seed {seed}: nothing maps VMO {id}"
+            );
+        }
         for id in ids {
             vmos.release(&mut mm, &mut jobs, id).unwrap();
         }
@@ -1009,4 +1023,36 @@ fn a_replacement_never_leaves_the_vmos_list_without_the_owners_mapping_between_s
     );
     drop(probe);
     assert!(vmos.maps_writable_by(va, owner, 0) && vmos.maps_writable_by(va, owner, PAGE));
+}
+
+/// T384: a VMO's mark for the code-creation policy. A claim to write is refused while any mapping of it is executable and marks it otherwise, for good: the unmap of the
+/// writable mapping, a protect and the end of every mapping clear nothing. A child made of a marked VMO is marked as it is.
+#[test]
+fn a_vmo_written_under_the_policy_stays_written_and_is_not_claimed_while_it_executes() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 500),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let v = vmos.create(&mut jobs, 4);
+    let (x, w) = (pm(true, false, true), pm(true, true, false));
+    a.map_region(&mut vmos, BASE, 2, v, 0, x).unwrap();
+    assert!(vmos.is_exec_mapped(v.id));
+    assert!(!vmos.claim_code_write(v.id), "executable: no claim");
+    assert!(!vmos.code_written(v.id), "and no mark");
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, 2 * PAGE)
+        .unwrap();
+    assert!(!vmos.is_exec_mapped(v.id));
+    assert!(vmos.claim_code_write(v.id));
+    assert!(vmos.code_written(v.id));
+    // nothing clears it: a writable mapping made and unmapped, a mapping made read-only
+    a.map_region(&mut vmos, BASE, 2, v, 0, w).unwrap();
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, 2 * PAGE)
+        .unwrap();
+    assert!(vmos.code_written(v.id));
+    // a VMO that is gone is not claimed (and the call is not refused: the caller's lookup is)
+    assert!(!vmos.code_written(u64::MAX));
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
 }

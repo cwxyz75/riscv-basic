@@ -3026,7 +3026,10 @@ fn map_where<M: PhysMem, X: Machine>(
 /// * **The code-creation policy** (`abi::deny::MAKE_EXEC` of the target's job; a read of the lock-free policy): a handle with both WRITE and EXECUTE would let one VMO be
 ///   written in one place and executed in another, which is making code, so the mapping's ceiling has one of the two, and which is chosen by this call's flags (X, or
 ///   else W: a protect cannot switch it); and the call is ACCESS_DENIED if the VMO already has a mapping of the other kind (a writable one for an X request, an
-///   executable one for a W request): one look at the VMO's list of mappings, which is only made for such a handle.
+///   executable one for a W request): one look at the VMO's list of mappings, which is only made for such a handle;
+/// * **and the VMO's own mark** (T384): an X request is ACCESS_DENIED for a VMO a job under the policy ever wrote (`Vmos::code_written`: a `vmo_write` by one, or a mapping
+///   of it made or raised to writable in one), and a W request marks it (`Vmos::claim_code_write`), so the unmapping of the writable mapping before the executable one is
+///   made does not matter. Constant time.
 ///
 /// A frame of its own (KT13).
 #[inline(never)]
@@ -3056,6 +3059,11 @@ fn map_policy<M: PhysMem, X: Machine>(
         perms.write && vmos.maps_live(vid.id).any(|(_, m)| m.executable())
     };
     if other {
+        return Err(Status::AccessDenied);
+    }
+    // (T384: the VMO's own memory of what a job under the policy wrote: executable only if it never was, and writable marks it, in this same section as the mapping
+    // that follows. The mark stays if a later step of the call fails: it only ever refuses more)
+    if perms.exec && vmos.code_written(vid.id) || perms.write && !f.vmos.claim_code_write(vid.id) {
         return Err(Status::AccessDenied);
     }
     Ok(if !(max.write && max.exec) {
@@ -4492,10 +4500,14 @@ fn clone_policy<M: PhysMem>(
     } else {
         max
     };
-    let vmos = &*mem.fam(map_vmo).vmos;
+    let vmos = &mut *mem.fam(map_vmo).vmos;
     let refused = map_vmo == region.vmo
         && (region.perms.write && vmos.maps_live(map_vmo.id).any(|(_, m)| m.executable())
             || region.perms.exec && vmos.maps_live(map_vmo.id).any(|(_, m)| m.writable()));
+    // (T384: the VMO's own mark, as `map_policy`: a region executable here is refused for a VMO a job under the policy wrote, and a region writable here marks it)
+    let refused = refused
+        || region.perms.exec && vmos.code_written(map_vmo.id)
+        || region.perms.write && !vmos.claim_code_write(map_vmo.id);
     (max, refused)
 }
 
