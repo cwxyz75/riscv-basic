@@ -59,6 +59,9 @@ pub mod status {
         /// the range or the VMO, a supply's source in motion, a restart limit reached, a page a pager owed that has arrived since the call began).
         /// SHOULD_WAIT means only "would block".
         Retry = -16,
+        /// `channel_reply` named a reply id whose call is not waiting any more (it timed out, was abandoned, its thread ended, or it was never a call, or it
+        /// has its reply already). The reply was not kept and the handles it carried were closed (OD421, CALL2). -17; -16 stays retired (OD419).
+        CallerGone = -17,
     }
 
     impl Status {
@@ -85,6 +88,7 @@ pub mod status {
                 -14 => Status::Interrupted,
                 -15 => Status::Quota,
                 -16 => Status::Retry,
+                -17 => Status::CallerGone,
                 _ => return None,
             })
         }
@@ -1117,9 +1121,16 @@ pub mod reply_wait {
     /// The size of each packet record (`port_wait_many`'s `record_size`).
     pub const RECORD_SIZE: usize = 9;
     /// The words of the first version of the record.
-    pub const WORDS: usize = 10;
-    /// Its size in bytes: the smallest, and today the only, size a caller may pass.
-    pub const BYTES_V1: usize = WORDS * 8;
+    pub const WORDS_V1: usize = 10;
+    /// Its size in bytes: the smallest size a caller may pass.
+    pub const BYTES_V1: usize = WORDS_V1 * 8;
+    /// The reply id the write half answers (CALL2, OD421; the second version): when it is not zero the write is a `channel_reply` to that id, with the same bytes
+    /// and handles, and **never** a plain write; 0 is a plain `channel_write`, as the first version's record always was.
+    pub const REPLY_ID: usize = 10;
+    /// The words of the record the kernel knows.
+    pub const WORDS: usize = 11;
+    /// Its size in bytes: a longer record is accepted only with a zero tail (NOT_SUPPORTED otherwise), a shorter one down to [`BYTES_V1`] reads as zeros.
+    pub const BYTES_V2: usize = WORDS * 8;
 }
 
 /// The limits record `job_create` and `job_set_limits` read (AC3, SYSCALLS.md "Versioned records"): a versioned `(ptr, size)` record of little-endian `u64` words.
@@ -1407,7 +1418,9 @@ pub mod syscall {
         CHANNEL_CREATE = 20,
         CHANNEL_WRITE = 21,
         CHANNEL_READ = 22,
-        CHANNEL_READ_TXID = 23,
+        /// `channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles)` (CALL2, OD421): answer the call the reply id (what `channel_read` returned in `a3` for its
+        /// request) names. The reply goes straight to the waiting call and never enters the channel's queue; CALLER_GONE when the call has ended.
+        CHANNEL_REPLY = 23,
         CHANNEL_CALL = 24,
         /// `channel_reply_wait(args, size) -> (status, count, sent)` (IPF1, OD364): write one message to a channel, then wait on a port for up to
         /// `capacity` packets, as `port_wait_many` does (seL4's ReplyRecv, QNX's reply-then-receive). `args` is a versioned record ([`reply_wait`]).

@@ -57,7 +57,7 @@ fn the_first_message_of_an_end_is_the_full_paths_and_the_next_are_hot() {
     {
         let mut v = view(&reg.reg, &mut ans);
         assert_eq!(
-            hot::channel_write(&mut v, &mut t, a, b"one".to_vec(), &[], &mut jobs, None),
+            hot::channel_write(&mut v, &mut t, a, b"one".to_vec(), &[], &mut jobs),
             Err(HotError::Full(Full::QueueRoom))
         );
     }
@@ -65,7 +65,7 @@ fn the_first_message_of_an_end_is_the_full_paths_and_the_next_are_hot() {
     channel_write_in(&mut reg.cx(), &mut t, a, b"one", &[], &mut jobs).unwrap();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, a, b"two".to_vec(), &[], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, b"two".to_vec(), &[], &mut jobs).unwrap();
     }
     for want in [&b"one"[..], b"two"] {
         let got = channel_read_in(&mut reg.cx(), &mut t, b, 8, 0, &mut jobs).unwrap();
@@ -84,7 +84,7 @@ fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, a, b"hello".to_vec(), &[ev], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, b"hello".to_vec(), &[ev], &mut jobs).unwrap();
     }
     assert_eq!(
         t.get(ev),
@@ -157,7 +157,7 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
     let mut ans = Answer::new();
     let mut v = view(&reg.reg, &mut ans);
     for m in [&b"one"[..], b"two"] {
-        hot::channel_write(&mut v, &mut t, a, m.to_vec(), &[], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, m.to_vec(), &[], &mut jobs).unwrap();
     }
     let read = |v: &mut View<'_, KObj>, t: &mut HandleTable, jobs: &mut Jobs| {
         hot::channel_read(
@@ -178,7 +178,7 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
         Some(HotError::Status(Status::ShouldWait))
     );
     // a message too big for the buffer is refused with its sizes, and stays
-    hot::channel_write(&mut v, &mut t, a, vec![7; 40], &[], &mut jobs, None).unwrap();
+    hot::channel_write(&mut v, &mut t, a, vec![7; 40], &[], &mut jobs).unwrap();
     assert_eq!(
         hot::channel_read(
             &mut v,
@@ -211,7 +211,7 @@ fn a_queue_at_its_capacity_answers_full_and_the_full_path_grows_it() {
     let mut n = 0u8;
     loop {
         let mut v = view(&reg.reg, &mut ans);
-        match hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs, None) {
+        match hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs) {
             Ok(()) => n += 1,
             Err(e) => {
                 assert_eq!(e, HotError::Full(Full::QueueRoom));
@@ -225,7 +225,7 @@ fn a_queue_at_its_capacity_answers_full_and_the_full_path_grows_it() {
     {
         let mut v = view(&reg.reg, &mut ans);
         assert_eq!(
-            hot::channel_write(&mut v, &mut t, a, vec![99], &[ev], &mut jobs, None),
+            hot::channel_write(&mut v, &mut t, a, vec![99], &[ev], &mut jobs),
             Err(HotError::Full(Full::QueueRoom))
         );
     }
@@ -347,80 +347,145 @@ fn socket_bytes_move_in_and_a_failed_copy_takes_nothing() {
 /// The caller of `channel_call` (its thread) in the observer tests.
 const CALLER: u64 = 7;
 
-/// A `channel_call`'s reply wait (`ObsKind::Call`) on `end`, through the registry's own view (which may make the call's entry): registered or not.
-fn call_register(reg: &mut kcore::ipc::Kobjs<'_>, t: &HandleTable, end: Handle, txid: u32) -> bool {
-    let rec = reg.obs_rec_of(CALLER).unwrap();
-    let mut v = reg.view();
-    hot::wait_register(&mut v, t, end, rec, kcore::observe::ObsKind::Call(txid)).unwrap()
+/// A call's first request on the end `end`, by the full path (which makes the room of the end's call map: the hot path never allocates under a lock): the
+/// call's reply id. Its wait is registered in the take that queues the request (`rec` is the caller's observer record).
+fn start_call(
+    reg: &mut kcore::ipc::KOwned,
+    t: &mut HandleTable,
+    jobs: &mut Jobs,
+    end: Handle,
+    call_no: u64,
+) -> u64 {
+    let rec = reg.cx().obs_rec_of(CALLER).unwrap();
+    let via = kcore::observe::Via {
+        table: t.id(),
+        handle: end.0,
+    };
+    channel_write_from(
+        &mut reg.cx(),
+        t,
+        end,
+        b"first",
+        &[],
+        jobs,
+        Some(kcore::observe::CallStart {
+            tid: CALLER,
+            call_no,
+            rec: Some(rec),
+            via,
+        }),
+    )
+    .unwrap()
 }
 
-/// The reply numbered `txid`, as the server writes it.
-fn reply_of(txid: u32) -> Vec<u8> {
-    let mut m = txid.to_le_bytes().to_vec();
-    m.extend_from_slice(b"reply");
-    m
+/// The server's end of a call: read the request, which is a call's (the tag it carries names the caller and its call number).
+fn server_reads(
+    reg: &kcore::object::Registry<KObj>,
+    t: &HandleTable,
+    jobs: &mut Jobs,
+    server: Handle,
+) -> (Vec<u8>, Option<CallTag>) {
+    let mut ans = Answer::new();
+    let mut lent = None;
+    let mut v = view(reg, &mut ans);
+    let held = hot::read_begin(&v, t, server, None, (64, 0), usize::MAX).unwrap();
+    let got = held.commit(&mut v, jobs, &mut |c| lent = Some(c));
+    (got.data, lent)
 }
 
-/// OSP4 part 3, review M1: a call whose reply another read of the same end holds (its copy under way) registers its wait (the reply is not there to
-/// take: a read by its number answers SHOULD_WAIT), rather than being told the reply is there and looking again at once for ever; and M5: when that
-/// read's copy fails, its abort puts the reply back **and wakes the call**. Mutations: `met` by the entry's count alone (`reply_ready` ignored) fails the
-/// first assert; `HeldRead::abort` without its settle (the old put-back under the end's lock alone) fails the second.
+/// CALL2: a reply is staged in its call's record (`hot::channel_reply`, by the id the server's read returned) and wakes the call; the caller reads it from the
+/// record by its id, and the caller's own queue never holds it. A copy that fails puts the reply back **and wakes the call** (the record keeps it). Mutations:
+/// the reply queued as a message too fails the last assert; `HeldRead::abort` without its settle fails the wake assert.
 #[test]
-fn a_call_whose_reply_another_read_holds_waits_and_the_holders_abort_wakes_it() {
+fn a_reply_is_staged_in_its_calls_record_and_an_aborted_read_puts_it_back() {
     let (mut reg, mut t, mut jobs) = world();
     reg.cx().obs_enable().unwrap();
     reg.cx().obs_admit(CALLER).unwrap();
     let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
-    let txid = 0x8000_0001u32;
-    // the call waits for its reply on its end `a`; the server's reply arrives and wakes it (the entry counts it)
+    let id = start_call(&mut reg, &mut t, &mut jobs, a, 40);
+    let (req, lent) = server_reads(&reg.reg, &t, &mut jobs, b);
+    assert_eq!(req, b"first");
+    let tag = lent.expect("a call's request carries its caller");
+    assert_eq!((tag.tid, tag.call_no, tag.id), (CALLER, 40, id));
     assert!(
-        call_register(&mut reg.cx(), &t, a, txid),
-        "nothing to read yet"
+        reg.cx().obs_call_waits(t.get(a).unwrap().obj, id),
+        "the call's wait is registered"
     );
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, b, reply_of(txid), &[], &mut jobs, None).unwrap();
+        hot::channel_reply(
+            &mut v,
+            &mut t,
+            b,
+            id,
+            (b"reply".to_vec(), hot::WriteRoom::new(0).unwrap()),
+            &[],
+            &mut jobs,
+            &mut |_, _| {},
+        )
+        .unwrap();
     }
     assert!(
         ans.threads().iter().any(|&x| x == CALLER),
         "the reply woke the call"
     );
-    // before the call reads it, a sibling thread's plain read of the same end takes the reply and holds it (its copy under way)
+    // the caller's first read of it fails to copy: the reply goes back to the record, and the call is woken to read it
     let held = {
         let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, a, None, (64, 0), usize::MAX).unwrap()
+        hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
     };
+    assert_eq!(held.data(), b"reply");
     {
         let v = view(&reg.reg, &mut ans);
         assert_eq!(
-            hot::read_begin(&v, &t, a, Some(txid), (64, 0), usize::MAX).err(),
+            hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).err(),
             Some(HotError::Status(Status::ShouldWait)),
-            "the call's read finds nothing to take"
+            "a reply held by a read is not taken twice"
         );
     }
-    assert!(
-        call_register(&mut reg.cx(), &t, a, txid),
-        "M1: the call's wait is not registered while another read holds its reply (the call would look again at once, for ever)"
-    );
-    // the sibling's copy fails: the reply goes back, and the call is woken to read it
     let mut ans2 = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans2);
         held.abort(&mut v);
     }
-    assert!(
-        ans2.threads().iter().any(|&x| x == CALLER),
-        "M5: the abort put the reply back and did not wake the call waiting for it"
-    );
+    // (the caller is the one reader of its reply and is awake: nobody is left to wake)
+    assert!(ans2.threads().is_empty(), "the abort woke nobody");
     let got = {
         let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, a, Some(txid), (64, 0), usize::MAX).unwrap()
+        hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
     };
-    assert_eq!(got.data(), &reply_of(txid)[..]);
+    assert_eq!(got.data(), b"reply");
     {
         let mut v = view(&reg.reg, &mut ans);
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
+    }
+    // (the reply never entered the caller's queue; a second reply to the answered call is refused)
+    assert_eq!(
+        channel_read_in(&mut reg.cx(), &mut t, a, 64, 0, &mut jobs).err(),
+        Some(ReadError::Status(Status::ShouldWait)),
+        "the caller's queue holds no reply"
+    );
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        assert!(matches!(
+            hot::channel_reply(
+                &mut v,
+                &mut t,
+                b,
+                id,
+                (b"again".to_vec(), hot::WriteRoom::new(0).unwrap()),
+                &[],
+                &mut jobs,
+                &mut |_, _| {},
+            ),
+            Err(HotError::Status(Status::CallerGone))
+        ));
+    }
+    let end = t.get(a).unwrap().obj;
+    {
+        let mut c = reg.cx();
+        call_end(&mut c.view(), end, id, &mut jobs);
     }
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
@@ -437,7 +502,7 @@ fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs).unwrap();
     }
     t.close(&mut reg.cx(), a).unwrap();
     let held = {
@@ -482,7 +547,7 @@ fn once_read(
     read: &mut hot::OnceRead,
 ) -> Result<(), HotError> {
     let ask = hot::OnceAsk {
-        txid: None,
+        reply: None,
         max: (64, 4),
         calls_only: false,
     };
@@ -490,6 +555,54 @@ fn once_read(
     let at = hot::once_end(&v, t, end)?;
     let table = hot::once_wants_table(&v, at, ask.max.1).then_some(t);
     hot::read_once(&mut v, table, at, &ask, jobs, read)
+}
+
+/// CALL2: a request read **in one section** (the hot read's usual path) marks its call read just as the held read does: the reply is accepted. A request whose read
+/// was undone (the copy failed: `OnceRead::restore`) is unread again: a reply is CALLER_GONE until it is read afresh. Mutation: no `mark_read` in the one-section take
+/// fails the first reply.
+#[test]
+fn a_request_read_in_one_section_is_read_and_a_restored_one_is_not() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.cx().obs_enable().unwrap();
+    reg.cx().obs_admit(CALLER).unwrap();
+    let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
+    let id = start_call(&mut reg, &mut t, &mut jobs, a, 41);
+    let reply = |reg: &mut kcore::ipc::KOwned, t: &mut HandleTable, jobs: &mut Jobs| {
+        let mut ans = Answer::new();
+        let mut v = view(&reg.reg, &mut ans);
+        hot::channel_reply(
+            &mut v,
+            t,
+            b,
+            id,
+            (b"r".to_vec(), hot::WriteRoom::new(0).unwrap()),
+            &[],
+            jobs,
+            &mut |_, _| {},
+        )
+    };
+    let mut ans = Answer::new();
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    assert_eq!(read.data(), b"first");
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        read.restore(&mut v, Some(&mut t), &mut jobs);
+    }
+    assert_eq!(
+        reply(&mut reg, &mut t, &mut jobs).err(),
+        Some(HotError::Status(Status::CallerGone)),
+        "a request put back is unread: no reply yet"
+    );
+    let mut read = hot::OnceRead::new();
+    once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
+    {
+        let mut v = view(&reg.reg, &mut ans);
+        let got = read.done(&mut v, None, &mut jobs);
+        assert_eq!(got.lent.map(|c| c.id), Some(id));
+    }
+    reply(&mut reg, &mut t, &mut jobs)
+        .expect("the call was read in one section: the reply is accepted");
 }
 
 /// IPF1: while a one-section read has the last message of a closed peer's end out, a second read is not told PEER_CLOSED; its handles are named by no
@@ -505,7 +618,7 @@ fn a_message_out_with_a_one_section_read_is_not_the_end_of_the_stream() {
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[ev], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[ev], &mut jobs).unwrap();
     }
     t.close(&mut reg.cx(), a).unwrap();
     let mut read = hot::OnceRead::new();
@@ -563,7 +676,7 @@ fn a_reader_turned_away_is_told_the_stream_ended_when_the_copy_succeeds() {
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs).unwrap();
     }
     t.close(&mut reg.cx(), a).unwrap();
     let mut read = hot::OnceRead::new();
@@ -605,7 +718,7 @@ fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
     let mut n = 1u8;
     loop {
         let mut v = view(&reg.reg, &mut ans);
-        match hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs, None) {
+        match hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs) {
             Ok(()) => n += 1,
             Err(e) => {
                 assert_eq!(e, HotError::Full(Full::QueueRoom));
@@ -618,7 +731,7 @@ fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
     {
         let mut v = view(&reg.reg, &mut ans);
         assert_eq!(
-            hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs, None),
+            hot::channel_write(&mut v, &mut t, a, vec![n], &[], &mut jobs),
             Err(HotError::Full(Full::QueueRoom)),
             "a write took the place of the message out with a read"
         );
@@ -645,7 +758,7 @@ fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
     let mut ans = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans);
-        hot::channel_write(&mut v, &mut t, a, b"gone".to_vec(), &[ev], &mut jobs, None).unwrap();
+        hot::channel_write(&mut v, &mut t, a, b"gone".to_vec(), &[ev], &mut jobs).unwrap();
     }
     let mut read = hot::OnceRead::new();
     once_read(&reg.reg, &mut ans, &mut t, b, &mut jobs, &mut read).unwrap();
@@ -825,10 +938,10 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
     audit_bound_index(&reg.reg).unwrap();
 }
 
-/// OSP4 part 3 (review test gap): `hot::channel_call` queues the request and registers the call's wait on the caller's own end **in one take** of the
-/// pair's locks (`Answer::call`, `register_call_in`): it answers "registered", the request is on the server's end with the caller's call number, and the
-/// server's reply (which can only follow the request) wakes the caller, whose read by number finds it. Mutation: the registration left out of the take
-/// (`Answer::call` not handed to it) answers "not registered" and the reply wakes nobody.
+/// OSP4 part 3 (review test gap), CALL2: `hot::channel_call` queues the request, makes the call's record on the caller's own end and registers its wait **in
+/// one take** of the pair's locks (`Answer::call`, `register_call_in`): it answers the reply id and "registered", the request is on the server's end with the
+/// caller's tag and that id, and the server's reply by the id (which can only follow the request) wakes the caller, whose read by the id finds it. Mutation: the
+/// registration left out of the take (`Answer::call` not handed to it) answers "not registered" and the reply wakes nobody.
 #[test]
 fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
     let (mut reg, mut t, mut jobs) = world();
@@ -836,26 +949,26 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
     reg.cx().obs_admit(CALLER).unwrap();
     let rec = reg.cx().obs_rec_of(CALLER).unwrap();
     let (a, b) = floored_pair(&mut reg, &mut t, &mut jobs);
-    let txid = 0x8000_0002u32;
-    let mut ans = Answer::new();
-    // (the call's entry in its end's map needs room, made by the full path's first call on the end: the registry's own view)
-    assert!(call_register(&mut reg.cx(), &t, a, txid));
+    let end = t.get(a).unwrap().obj;
+    // (the call's entry in its end's map needs room, made by the full path's first call on the end: this one, which then ends)
+    let first = start_call(&mut reg, &mut t, &mut jobs, a, 40);
+    let _ = server_reads(&reg.reg, &t, &mut jobs, b);
     {
         let mut c = reg.cx();
-        let mut v = c.view();
-        v.forget(rec);
+        call_end(&mut c.view(), end, first, &mut jobs);
     }
-    let registered = {
+    let mut ans = Answer::new();
+    let (id, registered, at) = {
         let mut v = view(&reg.reg, &mut ans);
         hot::channel_call(
             &mut v,
             &mut t,
             a,
-            (reply_of(txid), hot::WriteRoom::new(0).unwrap()),
+            (b"ask".to_vec(), hot::WriteRoom::new(0).unwrap()),
             &[],
             &mut jobs,
             (CALLER, 41),
-            (rec, txid),
+            rec,
         )
         .unwrap()
     };
@@ -863,23 +976,31 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
         registered,
         "the call's wait was registered in the take that queued its request"
     );
-    // the server reads the request: the caller's call number came with it
-    let mut lent = None;
-    let req = {
-        let mut v = view(&reg.reg, &mut ans);
-        let r = hot::read_begin(&v, &t, b, None, (64, 0), usize::MAX).unwrap();
-        r.commit(&mut v, &mut jobs, &mut |c| lent = Some(c))
-    };
-    assert_eq!(req.data, reply_of(txid));
+    assert_eq!(at, end);
+    assert!(id > first, "ids are never reused");
+    // the server reads the request: the caller's tag came with it
+    let (req, lent) = server_reads(&reg.reg, &t, &mut jobs, b);
+    assert_eq!(req, b"ask");
+    let tag = lent.expect("the request carries its caller (DC1)");
     assert_eq!(
-        lent,
-        Some((CALLER, 41)),
-        "the request carries its caller and call number (DC1)"
+        (tag.tid, tag.call_no, tag.id),
+        (CALLER, 41, id),
+        "the request carries its caller, call number and reply id"
     );
     let mut ans2 = Answer::new();
     {
         let mut v = view(&reg.reg, &mut ans2);
-        hot::channel_write(&mut v, &mut t, b, reply_of(txid), &[], &mut jobs, None).unwrap();
+        hot::channel_reply(
+            &mut v,
+            &mut t,
+            b,
+            id,
+            (b"reply".to_vec(), hot::WriteRoom::new(0).unwrap()),
+            &[],
+            &mut jobs,
+            &mut |_, _| {},
+        )
+        .unwrap();
     }
     assert!(
         ans2.threads().iter().any(|&x| x == CALLER),
@@ -887,11 +1008,13 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
     );
     let got = {
         let v = view(&reg.reg, &mut ans);
-        hot::read_begin(&v, &t, a, Some(txid), (64, 0), usize::MAX).unwrap()
+        hot::read_begin(&v, &t, a, Some(id), (64, 0), usize::MAX).unwrap()
     };
+    assert_eq!(got.data(), b"reply");
     {
         let mut v = view(&reg.reg, &mut ans);
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
+        call_end(&mut v, end, id, &mut jobs);
     }
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();

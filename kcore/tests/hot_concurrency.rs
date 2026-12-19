@@ -25,13 +25,14 @@
 
 use abi::rights::Rights;
 use abi::signals;
+use abi::status::Status;
 use abi::Handle;
 use abi::{port_flags, port_packet};
 use kcore::handle::HandleTable;
 use kcore::ipc::{
     audit_bound_index, channel_create, channel_read, channel_write, hot, port_audit,
     port_bind_flags_in, port_bind_in, port_create, port_poll_many, port_poll_many_in, port_queue,
-    port_rearm_in, port_unbind, signals_of, KObj, Kobjs, PortItem, PortQ,
+    port_rearm_in, port_unbind, signals_of, HotError, KObj, Kobjs, PortItem, PortQ,
 };
 use kcore::job::Jobs;
 use kcore::object::{Aux, ObjId, QCell, Shared, Slot, SlotCells};
@@ -249,7 +250,7 @@ fn pair_worker(
     own.fit(&shared).unwrap();
     let run = |ans: &mut Answer, table: &mut HandleTable, jobs: &mut Jobs| {
         let mut view = View::new(&shared, &timers, ans);
-        hot::channel_write(&mut view, table, w, b"hi".to_vec(), &[], jobs, None).unwrap();
+        hot::channel_write(&mut view, table, w, b"hi".to_vec(), &[], jobs).unwrap();
         let got = hot::channel_read(
             &mut view,
             table,
@@ -459,7 +460,7 @@ fn writer(w: Arc<World>, mut jobs: Jobs) {
         let mut t = w.wtable.lock().unwrap();
         let mut view = View::new(&w.shared, &timers, &mut ans);
         // (refused once the closer has gone first: the handle or the peer is gone)
-        let _ = hot::channel_write(&mut view, &mut t, w.w, b"x".to_vec(), &[], &mut jobs, None);
+        let _ = hot::channel_write(&mut view, &mut t, w.w, b"x".to_vec(), &[], &mut jobs);
     }
     if w.v == Race::WakeFromTheListsAfterTheSection {
         // the answer is dropped; whom to wake is decided from the lists after the section, which took the waiter off
@@ -613,7 +614,7 @@ fn full_run<R>(reg: &Mutex<kcore::ipc::KOwned>, f: impl FnOnce(&mut Kobjs) -> R)
 /// A hot write of one byte on `w`.
 fn hot_write(shared: &Shared<KObj>, wtable: &mut HandleTable, w: Handle) {
     hot_run(shared, |v, jobs| {
-        hot::channel_write(v, wtable, w, b"x".to_vec(), &[], jobs, None).unwrap()
+        hot::channel_write(v, wtable, w, b"x".to_vec(), &[], jobs).unwrap()
     });
 }
 
@@ -855,6 +856,122 @@ fn unbind_model() {
         },
     );
     port_holds(&reg, &btable, port, "a lost packet");
+}
+
+// --- a call's reply, its timeout and its kill (CALL2) ---
+
+/// The thread of the call in the reply models.
+const CALLER_TID: u64 = 7;
+
+/// Outcomes seen across the runs of `reply_race_model` (host atomics: outside the checker's model): replies delivered and replies answered CALLER_GONE.
+static REPLY_DELIVERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REPLY_GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// CALL2: a server's reply to a call (`hot::channel_reply`, carrying a handle), the caller's timeout and its kill (each `call_end` on the caller's end, with no
+/// registry lock) race. Whatever the order, the call has exactly one outcome: the reply was **delivered** (staged in the call's record in the take that woke
+/// the caller, which the call's end then freed with its handle) or answered **CALLER_GONE** (the call had ended: nothing staged, the handle closed);
+/// never both, never neither. After the three: the record is gone, the meter is as before the call, no wait is registered, and the handle left the server's
+/// table.
+fn reply_race_model() {
+    let Bw {
+        reg,
+        shared,
+        btable: mut ctable,
+        r: a,
+        mut wtable,
+        w: b,
+        ..
+    } = bind_world();
+    // (`a` is the caller's end in the caller's table `ctable`; `b` the server's in `wtable`)
+    let end = ctable.get(a).unwrap().obj;
+    let (id, base, ev, rec) = {
+        let mut g = reg.lock().unwrap();
+        g.cx().obs_admit(CALLER_TID).unwrap();
+        let rec = g.cx().obs_rec_of(CALLER_TID).unwrap();
+        let start = kcore::observe::CallStart {
+            tid: CALLER_TID,
+            call_no: 1,
+            rec: Some(rec),
+            via: kcore::observe::Via {
+                table: ctable.id(),
+                handle: a.0,
+            },
+        };
+        let id = kcore::ipc::channel_write_from(
+            &mut g.cx(),
+            &mut ctable,
+            a,
+            b"ask",
+            &[],
+            &mut Jobs::new(),
+            Some(start),
+        )
+        .unwrap();
+        // (the server reads the request: only a call that was read is answered)
+        let got = channel_read(&mut g.cx(), &mut wtable, b, 64, 0).unwrap();
+        assert_eq!(got.lent.map(|t| t.id), Some(id));
+        let ev = kcore::ipc::event_create(&mut g.cx(), &mut wtable).unwrap();
+        (id, g.cx().meter(), ev, rec)
+    };
+    let _ = rec;
+    let (s1, s2, s3) = (shared.clone(), shared.clone(), shared.clone());
+    let replier = thread::spawn(move || {
+        let timers = TimerSet::new();
+        let mut jobs = Jobs::new();
+        let mut ans = Answer::new();
+        ans.fit(&s1).unwrap();
+        let r = {
+            let mut v = View::new(&s1, &timers, &mut ans);
+            hot::channel_reply(
+                &mut v,
+                &mut wtable,
+                b,
+                id,
+                (b"reply".to_vec(), hot::WriteRoom::new(1).unwrap()),
+                &[ev],
+                &mut jobs,
+                &mut |_, _| {},
+            )
+        };
+        let woke = ans.threads().contains(&CALLER_TID);
+        (r, woke, wtable)
+    });
+    let timeout = thread::spawn(move || {
+        hot_run(&s2, |v, jobs| kcore::ipc::call_end(v, end, id, jobs));
+    });
+    let kill = thread::spawn(move || {
+        hot_run(&s3, |v, jobs| kcore::ipc::call_end(v, end, id, jobs));
+    });
+    let (r, woke, wtable) = replier.join().unwrap();
+    timeout.join().unwrap();
+    kill.join().unwrap();
+    match r {
+        Ok(()) => {
+            assert!(
+                woke,
+                "a delivered reply woke the caller in the take that staged it"
+            );
+            REPLY_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(HotError::Status(Status::CallerGone)) => {
+            assert!(!woke, "a refused reply woke nobody");
+            REPLY_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(e) => panic!("a reply to a live or ended call: {e:?}"),
+    }
+    assert!(
+        wtable.get(ev).is_err(),
+        "the reply's handle left the server's table, delivered or refused"
+    );
+    let g = reg.lock().unwrap();
+    g.obs_audit().unwrap();
+    assert!(!g.obs_call_replied(end, id), "the call's record is gone");
+    assert!(
+        !g.obs_call_waits(end, id),
+        "no wait is registered for the ended call"
+    );
+    assert_eq!(g.obs_len(), 0, "the caller's wait ended and left its list");
+    assert_eq!(g.meter(), base, "what the reply charged was given back");
 }
 
 // --- the checkers ---
@@ -1250,6 +1367,14 @@ const UNBIND_SEEDS: &[u64] = &[
     17554564333056786512,
     5427382933495152962,
 ];
+
+#[test]
+fn a_reply_races_a_timeout_and_a_kill_with_exactly_one_outcome() {
+    explore(reply_race_model);
+    // (under shuttle's random schedules both outcomes occur; loom's exhaustive search sees both)
+    assert!(REPLY_DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(REPLY_GONE.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
 
 #[test]
 fn a_write_races_a_level_bind_with_no_lost_readiness() {

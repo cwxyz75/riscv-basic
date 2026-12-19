@@ -49,7 +49,7 @@
 use super::*;
 use kcore::hview::Lookup;
 use kcore::ipc::hot;
-use kcore::ipc::HotError;
+use kcore::ipc::{CallTag, HotError};
 use kcore::observe::{Answer, ObsKind, View};
 
 /// The timers the hot views carry: a set over the kernel's timer queues (OSP5: `timer_create` enters a new timer in its hart's queue, and the last
@@ -92,7 +92,7 @@ pub fn is_hot(n: usize) -> bool {
         n,
         nr::CHANNEL_WRITE
             | nr::CHANNEL_READ
-            | nr::CHANNEL_READ_TXID
+            | nr::CHANNEL_REPLY
             | nr::CHANNEL_CALL
             | nr::CHANNEL_REPLY_WAIT
             | nr::SOCKET_WRITE
@@ -132,6 +132,8 @@ struct Ctx {
     /// another value exactly when the thread was switched somewhere in the call that did not set `moved` (a window of the full path's release that a
     /// last close hands over, `finish_full`; the cleanup after it), and publishes again.
     pid: u64,
+    /// The third result register (CALL2): a `channel_read`'s reply id of the request it read, 0 for a plain message; written to the frame's `a3` by that call alone.
+    a3: Option<u64>,
     /// The hart's page-table register at entry: a call that installs another table with no switch (a last close handed to the full path that tears down a
     /// never-started child process, whose `lifecycle::teardown` loads the kernel's table first) leaves a different value, and the return installs the
     /// thread's own space again (`activate_current_quiet`).
@@ -177,6 +179,7 @@ fn enter() -> Option<Ctx> {
         seen,
         moved: false,
         pid: me.cur_pid.load(Ordering::Relaxed),
+        a3: None,
         table: crate::arch::aspace_current(),
     })
 }
@@ -334,8 +337,8 @@ fn windows_end() {
 fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
     match n {
         nr::CHANNEL_WRITE => channel_write_hot(cx, ans, a, false),
-        nr::CHANNEL_READ => channel_read_hot(cx, ans, a, None),
-        nr::CHANNEL_READ_TXID => channel_read_hot(cx, ans, a, Some(a[1] as u32)),
+        nr::CHANNEL_READ => channel_read_hot(cx, ans, a),
+        nr::CHANNEL_REPLY => channel_reply_hot(cx, ans, a, false),
         nr::CHANNEL_CALL => channel_call_hot(cx, ans, a),
         nr::CHANNEL_REPLY_WAIT => reply_wait_hot(cx, ans, a),
         nr::SOCKET_WRITE => socket_write_hot(cx, ans, a),
@@ -499,6 +502,10 @@ fn finish_full(ans: &mut Answer) {
 /// sleep's; then the heap above its mark, nothing owed, and the thread's space still installed on this hart or installed again from its own record);
 /// otherwise the full return.
 fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
+    // (a `channel_read`'s third result, CALL2: the reply id of the request it read)
+    if let Some(id) = cx.a3 {
+        frame.set_a3(id);
+    }
     // (a switch anywhere in the call, one that set no `moved` included: the full path's release a close handed over has windows, `finish_full`, and a
     // switch there leaves this hart on the kernel's table or another process's, and its `cur_as` another process's. Returning to user mode without
     // installing the thread's own space made the instruction after the `ecall` fault for ever, each fault "resolved" in the space `cur_as` named: the
@@ -647,12 +654,62 @@ fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], sync: bool) ->
             room,
             &handles,
             &mut kmem::lazy_jobs(),
-            None,
         )
     };
     // (`sync`: a `channel_reply_wait`, whose caller waits next: the woken thread runs on this hart, L24)
     deliver(cx, ans, sync && r.is_ok());
     reply_of(r.map(|()| (None, None)))
+}
+
+/// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the bytes and handle numbers staged, then the reply staged in the call's record under
+/// the caller's `HT` in one pin, its caller woken in the same take (`hot::channel_reply`). CALLER_GONE closes the handles; the lend of the call's reader ends
+/// after the take. `sync`: a `channel_reply_wait`, whose caller waits next (L24).
+#[inline(never)]
+fn channel_reply_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], sync: bool) -> Out {
+    let Some((data, handles, room)) = reply_staged_args(cx, a) else {
+        return Out::Fallback;
+    };
+    let r = reply_locked(cx, ans, (Handle(a[0]), a[1]), (data, room), &handles);
+    deliver(cx, ans, sync && r.is_ok());
+    reply_of(r.map(|()| (None, None)))
+}
+
+/// `channel_reply`'s bytes and handle numbers staged, and the room for the handles' entries (before `HT`: nothing is allocated under it). `None`: the full path
+/// makes the call (too large, or a copy or an allocation that failed). A frame of its own (KT13).
+#[inline(never)]
+fn reply_staged_args(cx: &mut Ctx, a: [u64; 6]) -> Option<(Vec<u8>, Vec<Handle>, hot::WriteRoom)> {
+    let (nbytes, nhandles) = (a[3] as usize, a[5] as usize);
+    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
+        return None;
+    }
+    let data = stage(cx, a[2], nbytes)?;
+    let handles = stage_handles(cx, a[4], nhandles)?;
+    let room = hot::WriteRoom::new(nhandles).ok()?;
+    Some((data, handles, room))
+}
+
+/// The reply staged in its call's record under the caller's `HT`, in one pin. A frame of its own (KT13).
+#[inline(never)]
+fn reply_locked(
+    cx: &Ctx,
+    ans: &mut Answer,
+    (ch, id): (Handle, u64),
+    (data, room): (Vec<u8>, hot::WriteRoom),
+    handles: &[Handle],
+) -> Result<(), HotError> {
+    let mut g = cx.ht.lock();
+    let _pin = klock::kdomain::pin();
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    hot::channel_reply(
+        &mut v,
+        &mut g,
+        ch,
+        id,
+        (data, room),
+        handles,
+        &mut kmem::lazy_jobs(),
+        &mut |tid, call_no| thread::pi_call_replied(tid as Tid, call_no),
+    )
 }
 
 /// `channel_reply_wait(record, size)` with no `OBJ0` (IPF1, OD364): the record staged, the write as `channel_write_hot` makes it (one section of the
@@ -663,7 +720,13 @@ fn reply_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let Some(rw) = reply_wait_staged(cx, a) else {
         return Out::Fallback;
     };
-    match channel_write_hot(cx, ans, rw.write, true) {
+    // (CALL2: a record with a reply id answers that call: the write half is a `channel_reply`)
+    let sent = if rw.reply_id != 0 {
+        channel_reply_hot(cx, ans, rw.reply_args(), true)
+    } else {
+        channel_write_hot(cx, ans, rw.write, true)
+    };
+    match sent {
         Out::Done(Ok(_)) => reply_wait_then(cx, ans, rw.wait),
         Out::Done(Err((s, _, _))) => Out::Done(Err((s, Some(0), Some(0)))),
         other => other,
@@ -691,33 +754,32 @@ fn reply_wait_then(cx: &mut Ctx, ans: &mut Answer, wait: [u64; 6]) -> Out {
 fn reply_wait_staged(cx: &mut Ctx, a: [u64; 6]) -> Option<ksys::ReplyWait> {
     let len = kcore::usercopy::versioned_fit(a[1], abi::reply_wait::BYTES_V1).ok()?;
     let raw = stage(cx, a[0], len)?;
-    let raw = kcore::usercopy::versioned_finish(raw, abi::reply_wait::BYTES_V1).ok()?;
+    let raw = kcore::usercopy::versioned_finish(raw, abi::reply_wait::BYTES_V2).ok()?;
     Some(ksys::reply_wait_args(&raw))
 }
 
-/// `channel_read(ch, bytes, max_bytes, handles, max_handles)` and `channel_read_txid(ch, txid, ...)`: the hot read ([`read_message`]); a call request
-/// read lends its caller's priority to this thread after the read's section, with no object lock (DC1). A copy that failed put everything back: the
+/// `channel_read(ch, bytes, max_bytes, handles, max_handles)`: the hot read ([`read_message`]); a call request read lends its caller's priority to this thread
+/// after the read's section, with no object lock (DC1), and its reply id is returned in `a3` (`Ctx::a3`, CALL2). A copy that failed put everything back: the
 /// full path makes the read again and reports the error.
 #[inline(never)]
-fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u32>) -> Out {
-    let (bytes_at, max_bytes, handles_at, max_handles) = if txid.is_none() {
-        (a[1], a[2] as usize, a[3], a[4] as usize)
-    } else {
-        (a[2], a[3] as usize, a[4], a[5] as usize)
-    };
+fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     let me = thread::current();
     let mut fallback = false;
+    let mut id = 0u64;
     let r = read_message(
         cx,
         ans,
-        (Handle(a[0]), txid),
+        (Handle(a[0]), 0),
         (bytes_at, handles_at),
         (max_bytes, max_handles),
         &mut fallback,
-        (true, &mut |(caller, call)| {
-            thread::pi_donate_for_call(caller as Tid, call, me)
+        (true, &mut |tag| {
+            id = tag.id;
+            thread::pi_donate_for_call(tag.tid as Tid, tag.call_no, me)
         }),
     );
+    cx.a3 = Some(if r.is_ok() { id } else { 0 });
     deliver(cx, ans, false);
     if fallback {
         return Out::Fallback;
@@ -736,11 +798,11 @@ fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u3
 fn read_message(
     cx: &mut Ctx,
     ans: &mut Answer,
-    (ch, txid): (Handle, Option<u32>),
+    (ch, reply): (Handle, u64),
     (bytes_at, handles_at): (u64, u64),
     (max_bytes, max_handles): (usize, usize),
     fallback: &mut bool,
-    (calls_only, donate): (bool, &mut dyn FnMut((u64, u64))),
+    (calls_only, donate): (bool, &mut dyn FnMut(CallTag)),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
     let max = (
         max_bytes.min(MAX_MSG_BYTES),
@@ -750,7 +812,7 @@ fn read_message(
     let whole = read_one_section(
         cx,
         ans,
-        (ch, txid, max, calls_only),
+        (ch, reply, max, calls_only),
         (bytes_at, handles_at),
         fallback,
         (&mut *donate, &mut held),
@@ -762,7 +824,7 @@ fn read_message(
         Err(HotError::Full(_)) => read_held_way(
             cx,
             ans,
-            (ch, txid, max),
+            (ch, reply, max),
             (bytes_at, handles_at),
             fallback,
             donate,
@@ -792,20 +854,20 @@ fn read_held_on(
 fn read_held_way(
     cx: &mut Ctx,
     ans: &mut Answer,
-    (ch, txid, max): (Handle, Option<u32>, (usize, usize)),
+    (ch, reply, max): (Handle, u64, (usize, usize)),
     at: (u64, u64),
     fallback: &mut bool,
     donate: &mut Lend<'_>,
 ) -> Result<Counts, HotError> {
     // (a match, not `?`: the frame keeps one copy of the held read, KT13)
-    match read_take(cx, ans, (ch, txid), max) {
+    match read_take(cx, ans, (ch, reply), max) {
         Ok(held) => read_held(cx, ans, held, at, fallback, donate),
         Err(e) => Err(e),
     }
 }
 
 /// What lends a call request's caller to the reader (DC1).
-type Lend<'a> = dyn FnMut((u64, u64)) + 'a;
+type Lend<'a> = dyn FnMut(CallTag) + 'a;
 
 /// A read's two counts (bytes, handles).
 type Counts = (Option<u64>, Option<u64>);
@@ -816,13 +878,13 @@ type Counts = (Option<u64>, Option<u64>);
 fn read_one_section(
     cx: &mut Ctx,
     ans: &mut Answer,
-    (ch, txid, max, calls_only): (Handle, Option<u32>, (usize, usize), bool),
+    (ch, reply, max, calls_only): (Handle, u64, (usize, usize), bool),
     (bytes_at, handles_at): (u64, u64),
     fallback: &mut bool,
     (donate, held): (&mut Lend<'_>, &mut Option<hot::HeldRead>),
 ) -> Result<Option<Counts>, HotError> {
     let ask = hot::OnceAsk {
-        txid,
+        reply: (reply != 0).then_some(reply),
         max,
         calls_only,
     };
@@ -914,12 +976,19 @@ fn once_restore(cx: &Ctx, ans: &mut Answer, read: &mut hot::OnceRead) {
 fn read_take(
     cx: &Ctx,
     ans: &mut Answer,
-    (ch, txid): (Handle, Option<u32>),
+    (ch, reply): (Handle, u64),
     max: (usize, usize),
 ) -> Result<hot::HeldRead, HotError> {
     let _pin = klock::kdomain::pin();
     let v = View::new(cx.shared, cx.timers, ans);
-    hot::read_begin(&v, cx.ht, ch, txid, max, usize::MAX)
+    hot::read_begin(
+        &v,
+        cx.ht,
+        ch,
+        (reply != 0).then_some(reply),
+        max,
+        usize::MAX,
+    )
 }
 
 /// A hot read after its take: the bytes copied with no lock held, the handles moved, the commit. A copy that fails, or a mark of the process or an
@@ -931,7 +1000,7 @@ fn read_held(
     held: hot::HeldRead,
     (bytes_at, handles_at): (u64, u64),
     fallback: &mut bool,
-    donate: &mut dyn FnMut((u64, u64)),
+    donate: &mut dyn FnMut(CallTag),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
     // (QUOTA before any byte reaches the caller's buffer, as the full path orders it (its take looks at the table's room): the take had no `HT`, so a
     // message with handles looks at the room here, under `HT`, before the copy; the move looks again: OSP4 part 3, review n8)
@@ -955,7 +1024,7 @@ fn read_finish(
     held: hot::HeldRead,
     handles_at: u64,
     fallback: &mut bool,
-    donate: &mut dyn FnMut((u64, u64)),
+    donate: &mut dyn FnMut(CallTag),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
     if held.handles() == 0 {
         return read_commit(cx, ans, held, donate);
@@ -979,7 +1048,7 @@ fn read_commit(
     cx: &Ctx,
     ans: &mut Answer,
     held: hot::HeldRead,
-    donate: &mut dyn FnMut((u64, u64)),
+    donate: &mut dyn FnMut(CallTag),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
     let rx = {
         let _pin = klock::kdomain::pin();
@@ -1663,10 +1732,7 @@ fn poller_sleep(
     }
 }
 
-/// The call numbers of hot `channel_call`s (DC1): their own range, the top bit set, so that none is a number the full path gives (`UserState::next_call`).
-static HOT_CALLS: AtomicU64 = AtomicU64::new(1 << 63);
-
-/// A `channel_call` record, read and checked as `ksys` reads it (the sizes, and at least the transaction id).
+/// A `channel_call` record, read and checked as `ksys` reads it (the sizes).
 struct CallRec {
     req_bytes: u64,
     req_handles: u64,
@@ -1685,7 +1751,7 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
     let le64 = |at: usize| u64::from_le_bytes(rec[at..at + 8].try_into().unwrap_or([0; 8]));
     let le32 = |at: usize| u32::from_le_bytes(rec[at..at + 4].try_into().unwrap_or([0; 4]));
     let (nbytes, nhandles) = (le32(16) as usize, le32(20) as usize);
-    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES || nbytes < 4 {
+    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
         return None;
     }
     Some(CallRec {
@@ -1695,7 +1761,8 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
         nhandles,
         call: ksys::Call {
             ch: Handle(a[0]),
-            txid: 0,
+            end: kcore::object::ObjId::NONE,
+            id: 0,
             rd_bytes: le64(24),
             rd_handles: le64(32),
             rd_max_bytes: (le32(40) as usize).min(MAX_MSG_BYTES),
@@ -1711,7 +1778,7 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
 /// ([`Out::CallCold`]) whenever the hot one cannot finish it as the full path would.
 #[inline(never)]
 fn channel_call_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
-    let Some(mut r) = call_record(cx, a) else {
+    let Some(r) = call_record(cx, a) else {
         return Out::Fallback;
     };
     // (an interrupt already pending ends the call before anything is sent: the full path takes the flag)
@@ -1730,12 +1797,6 @@ fn channel_call_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let Some(handles) = stage_handles(cx, r.req_handles, r.nhandles) else {
         return Out::Fallback;
     };
-    r.call.txid = u32::from_le_bytes([
-        data.first().copied().unwrap_or(0),
-        data.get(1).copied().unwrap_or(0),
-        data.get(2).copied().unwrap_or(0),
-        data.get(3).copied().unwrap_or(0),
-    ]);
     call_send_wait(cx, ans, &r.call, (data, handles), rec)
 }
 
@@ -1757,32 +1818,47 @@ fn call_send_wait(
     (data, handles): (Vec<u8>, Vec<Handle>),
     rec: u32,
 ) -> Out {
-    let txid = c.txid;
     let me = thread::current();
-    let call = HOT_CALLS.fetch_add(1, Ordering::Relaxed);
-    // (DC1: the call is this thread's in the donation graph before a reader can take its request)
-    thread::pi_call_begin(me, call);
-    let sent = send_call(
-        cx,
-        ans,
-        (c.ch, data, &handles),
-        (me as u64, call),
-        (rec, txid),
-    );
+    // (DC1: the call is this thread's in the donation graph before a reader can take its request; its number is the thread's own next, CALL2)
+    let call = thread::pi_call_begin(me);
+    let sent = send_call(cx, ans, (c.ch, data, &handles), (me as u64, call), rec);
     // (the request is queued and this thread blocks next: the server it woke runs on this hart, L24)
     deliver(cx, ans, sent.is_ok());
-    let registered = match sent {
-        Ok(reg) => reg,
+    let (id, registered, end) = match sent {
+        Ok(x) => x,
         Err(e) => {
             thread::pi_call_end(me);
             return reply_of(Err(e));
         }
     };
-    let out = call_wait_reply(cx, ans, rec, c, registered);
+    let made = ksys::Call {
+        ch: c.ch,
+        end,
+        id,
+        rd_bytes: c.rd_bytes,
+        rd_handles: c.rd_handles,
+        rd_max_bytes: c.rd_max_bytes,
+        rd_max_handles: c.rd_max_handles,
+        deadline: c.deadline,
+    };
+    let out = call_wait_reply(cx, ans, rec, &made, registered);
     if !matches!(out, Out::CallCold(_)) {
+        // (the call is over: its record leaves the caller's end, with the wait's registration and a reply no read took, CALL2)
+        call_record_end(cx, ans, &made);
         call_end(me);
     }
     out
+}
+
+/// A hot call's record out of the caller's end (`ipc::call_end`), in a pin, what it freed released after (`deliver`). A frame of its own (KT13).
+#[inline(never)]
+fn call_record_end(cx: &mut Ctx, ans: &mut Answer, call: &ksys::Call) {
+    {
+        let _pin = klock::kdomain::pin();
+        let mut v = View::new(cx.shared, cx.timers, ans);
+        ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
+    }
+    deliver(cx, ans, false);
 }
 
 /// The request queued and the reply's wait registered, under the caller's `HT` in one pin (a frame of its own, KT13).
@@ -1792,8 +1868,8 @@ fn send_call(
     ans: &mut Answer,
     (ch, data, handles): (Handle, Vec<u8>, &[Handle]),
     caller: (u64, u64),
-    wait: (u32, u32),
-) -> Result<bool, HotError> {
+    wait: u32,
+) -> Result<(u64, bool, kcore::object::ObjId), HotError> {
     // (the room for the handles' entries before `HT`, review n9; none: the full path, with nothing sent)
     let room = hot::WriteRoom::new(handles.len())
         .map_err(|_| HotError::Full(kcore::ipc::Full::NotObserving))?;
@@ -1831,7 +1907,8 @@ fn call_wait_reply(
     let cold = || {
         Out::CallCold(ksys::Call {
             ch: call.ch,
-            txid: call.txid,
+            end: call.end,
+            id: call.id,
             rd_bytes: call.rd_bytes,
             rd_handles: call.rd_handles,
             rd_max_bytes: call.rd_max_bytes,
@@ -1847,7 +1924,7 @@ fn call_wait_reply(
         let r = read_message(
             cx,
             ans,
-            (call.ch, Some(call.txid)),
+            (call.ch, call.id),
             (call.rd_bytes, call.rd_handles),
             (call.rd_max_bytes, call.rd_max_handles),
             &mut fallback,
@@ -1875,7 +1952,7 @@ fn call_wait_reply(
         let reg = {
             let _pin = klock::kdomain::pin();
             let mut v = View::new(cx.shared, cx.timers, ans);
-            hot::wait_register(&mut v, cx.ht, call.ch, rec, ObsKind::Call(call.txid))
+            hot::wait_register(&mut v, cx.ht, call.ch, rec, ObsKind::Call(call.id))
         };
         registered = match reg {
             Ok(r) => r,
@@ -1892,6 +1969,8 @@ fn call_cold(call: &ksys::Call) -> Reply {
     let r = match super::call::CallCx::new_patient() {
         Ok(mut cx) => {
             let r = super::waits::call_reply(&mut cx, call);
+            // (the call is over, whichever way: its record leaves the caller's end, CALL2)
+            super::waits::call_end_free(&mut cx, call);
             super::call::call_end(cx);
             r
         }

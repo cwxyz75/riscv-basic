@@ -135,12 +135,14 @@ pub struct PortPacket {
 
 const _: () = assert!(core::mem::size_of::<PortPacket>() == abi::limits::PORT_PACKET_BYTES);
 
-/// The result of a raw syscall: the status code and the two result registers.
+/// The result of a raw syscall: the status code and the result registers (`a3` is written by `channel_read` alone: the reply id of the request it read, 0
+/// for a plain message; a call that does not write it leaves what its wrapper returns, which is meaningless).
 #[derive(Debug, Clone, Copy)]
 pub struct Ret {
     pub status: i32,
     pub a1: usize,
     pub a2: usize,
+    pub a3: usize,
 }
 
 impl Ret {
@@ -172,7 +174,7 @@ pub fn count_syscalls() -> u64 {
 
 /// Call the library's entry point `f` (a wrapper, or `sys_raw`, which takes `number` in `a6`).
 fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
-    let (status, a1, a2): (usize, usize, usize);
+    let (status, a1, a2, a3): (usize, usize, usize, usize);
     // SAFETY: `f` is the address of a wrapper in the library the kernel mapped (read-only, executable); it issues the call and returns, touching only `a7` and
     // the result registers (SYSCALLS.md: the kernel preserves every other register), which `clobber_abi` and the outputs declare. No memory is touched
     // except through pointers the caller passed, which the kernel validates, and the wrapper's own frame below `sp` (`sys_port_wait`'s record, given back
@@ -184,7 +186,7 @@ fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
             inlateout("a0") args[0] => status,
             inlateout("a1") args[1] => a1,
             inlateout("a2") args[2] => a2,
-            in("a3") args[3],
+            inlateout("a3") args[3] => a3,
             in("a4") args[4],
             in("a5") args[5],
             in("a6") number,
@@ -196,6 +198,7 @@ fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
         status: status as i32,
         a1,
         a2,
+        a3,
     }
 }
 
@@ -610,29 +613,31 @@ pub mod sys {
             ],
         )
     }
-    pub fn channel_read_txid(
+    /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
+    /// request), staged in the call's record, never in the caller's queue. CALLER_GONE when the call has ended (the handles are closed).
+    pub fn channel_reply(
         ch: u64,
-        txid: u32,
-        bytes: *mut u8,
-        max_bytes: usize,
-        handles: *mut u64,
-        max_handles: usize,
+        reply_id: u64,
+        bytes: *const u8,
+        nbytes: usize,
+        handles: *const u64,
+        nhandles: usize,
     ) -> Ret {
         syscall(
-            CHANNEL_READ_TXID,
+            CHANNEL_REPLY,
             [
                 ch as usize,
-                txid as usize,
+                reply_id as usize,
                 bytes as usize,
-                max_bytes,
+                nbytes,
                 handles as usize,
-                max_handles,
+                nhandles,
             ],
         )
     }
     /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes the receiving job is charged per
     /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one maximum message with its
-    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,256 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
+    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,156 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
     pub fn channel_set_capacity(ch: u64, bytes: u64) -> Ret {
         syscall(
             CHANNEL_SET_CAPACITY,
@@ -782,6 +787,7 @@ pub mod sys {
             status: 0,
             a1: a1 as usize,
             a2: a2 as usize,
+            a3: 0,
         }
     }
     fn refused(s: abi::status::Status) -> Ret {
@@ -789,6 +795,7 @@ pub mod sys {
             status: s as i32,
             a1: 0,
             a2: 0,
+            a3: 0,
         }
     }
     /// The koid of the object `h` names (`a1`) and of its peer (`a2`, 0 for none): HANDLE_BASIC.
@@ -1614,6 +1621,18 @@ pub mod sys {
         buf: &mut [super::PortPacket],
         deadline: u64,
     ) -> Ret {
+        channel_reply_wait_id(ch, 0, bytes, handles, port, buf, deadline)
+    }
+    /// `channel_reply_wait` whose write half is `channel_reply(ch, reply_id, ...)` when `reply_id` is not zero (CALL2: the record's `REPLY_ID` word).
+    pub fn channel_reply_wait_id(
+        ch: u64,
+        reply_id: u64,
+        bytes: &[u8],
+        handles: &[u64],
+        port: u64,
+        buf: &mut [super::PortPacket],
+        deadline: u64,
+    ) -> Ret {
         use abi::reply_wait as w;
         let mut record = [0u64; w::WORDS];
         for (at, v) in [
@@ -1622,6 +1641,7 @@ pub mod sys {
             (w::NBYTES, bytes.len() as u64),
             (w::HANDLES, handles.as_ptr() as u64),
             (w::NHANDLES, handles.len() as u64),
+            (w::REPLY_ID, reply_id),
             (w::PORT, port),
             (w::BUFFER, buf.as_mut_ptr() as u64),
             (w::CAPACITY, buf.len() as u64),

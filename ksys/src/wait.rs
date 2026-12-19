@@ -89,11 +89,22 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usi
 pub struct ReplyWait {
     /// `channel_write(ch, bytes, nbytes, handles, nhandles)`.
     pub write: [u64; 6],
+    /// The reply id of the V2 record (CALL2): non-zero, the write half is `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (`reply_args`); zero
+    /// (and always for a V1 record, whose tail the kernel reads as zero), a `channel_write`.
+    pub reply_id: u64,
     /// `port_wait_many(port, buffer, capacity, deadline, record_size)`.
     pub wait: [u64; 6],
 }
 
-/// The record's bytes `raw` (at least `reply_wait::BYTES_V1` of them: `versioned_finish` made them that long) as [`ReplyWait`].
+/// The write half of a record whose `reply_id` is not zero, as `channel_reply`'s arguments.
+impl ReplyWait {
+    pub fn reply_args(&self) -> [u64; 6] {
+        let w = self.write;
+        [w[0], self.reply_id, w[1], w[2], w[3], w[4]]
+    }
+}
+
+/// The record's bytes `raw` (at least `reply_wait::BYTES_V2` of them: `versioned_finish` made them that long) as [`ReplyWait`].
 pub fn reply_wait_args(raw: &[u8]) -> ReplyWait {
     use abi::reply_wait as r;
     let word = |i: usize| {
@@ -110,6 +121,7 @@ pub fn reply_wait_args(raw: &[u8]) -> ReplyWait {
             word(r::NHANDLES),
             0,
         ],
+        reply_id: word(r::REPLY_ID),
         wait: [
             word(r::PORT),
             word(r::BUFFER),
@@ -135,7 +147,7 @@ pub fn reply_wait_record<M: PhysMem>(
         ptr,
         size,
         abi::reply_wait::BYTES_V1,
-        abi::reply_wait::BYTES_V1,
+        abi::reply_wait::BYTES_V2,
     )?;
     Ok(reply_wait_args(&raw))
 }
@@ -968,7 +980,10 @@ pub fn futex_requeue<M: PhysMem, B: Buckets>(
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     pub ch: Handle,
-    pub txid: u32,
+    /// The caller's end of the channel, which holds the call's record (CALL2).
+    pub end: kcore::object::ObjId,
+    /// The call's reply id: the key of its record, which a read of the reply names.
+    pub id: u64,
     pub rd_bytes: u64,
     pub rd_handles: u64,
     pub rd_max_bytes: usize,
@@ -996,7 +1011,7 @@ pub fn channel_call_send<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (caller, call): (u64, u64),
+    (caller, call, rec): (u64, u64, Option<u32>),
     a: [u64; 6],
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
@@ -1004,7 +1019,7 @@ pub fn channel_call_send<M: PhysMem>(
         objs,
         handles,
         (space, mem),
-        (caller, call),
+        (caller, call, rec),
         a,
         None,
         take_interrupt,
@@ -1018,17 +1033,16 @@ pub fn channel_call_send_staged<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (caller, call): (u64, u64),
+    (caller, call, rec): (u64, u64, Option<u32>),
     a: [u64; 6],
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
-    let r = call_record(space, mem, a[1])?;
     call_send_record(
         (objs, handles),
         (space, mem),
-        (caller, call),
-        (a, &r),
+        (caller, call, rec),
+        a,
         staged,
         take_interrupt,
     )
@@ -1039,17 +1053,25 @@ pub fn channel_call_send_staged<M: PhysMem>(
 fn call_send_record<M: PhysMem>(
     (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (caller, call): (u64, u64),
-    (a, r): ([u64; 6], &CallRecord),
+    (caller, call, rec): (u64, u64, Option<u32>),
+    a: [u64; 6],
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
     let ch = Handle(a[0]);
+    let r = &call_record(space, mem, a[1])?;
     // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
     if r.deadline != 0 && take_interrupt() {
         return Err(Status::Interrupted);
     }
-    call_send((objs, handles), space, mem, (ch, caller, call), r, staged)
+    call_send(
+        (objs, handles),
+        space,
+        mem,
+        (ch, caller, call, rec),
+        r,
+        staged,
+    )
 }
 
 /// Send `channel_call`'s request (after the record and the interrupt check): the rights, the bytes and handle words, the call's id, and the
@@ -1059,26 +1081,34 @@ fn call_send<M: PhysMem>(
     (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    (ch, caller, call): (Handle, u64, u64),
+    (ch, caller, call, rec): (Handle, u64, u64, Option<u32>),
     r: &CallRecord,
     staged: Option<crate::Staged>,
 ) -> Result<Call, Status> {
-    call_rights(objs, &*handles, ch)?;
-    let txid = call_write((objs, handles), space, mem, (ch, caller, call), r, staged)?;
+    let end = call_rights(objs, &*handles, ch)?;
+    let id = call_write(
+        (objs, handles),
+        space,
+        mem,
+        (ch, caller, call, rec),
+        r,
+        staged,
+    )?;
     // (from here until the call ends, a server that reads the request lends it the caller's priority: L22, by the donation graph's own call record)
-    Ok(call_of(ch, txid, r))
+    Ok(call_of((ch, end), id, r))
 }
 
-/// The request of `call_send`, made (`call_message`) and written on `ch` (`send_call`): its transaction id (the request's first four bytes). A frame of its own (KT13).
+/// The request of `call_send`, made (`call_message`) and written on `ch` (`send_call`): the call's reply id (CALL2: the kernel's, issued in the take that queues
+/// the request; no byte of the request is read for it). A frame of its own (KT13).
 #[inline(never)]
 fn call_write<M: PhysMem>(
     (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    (ch, caller, call): (Handle, u64, u64),
+    (ch, caller, call, rec): (Handle, u64, u64, Option<u32>),
     r: &CallRecord,
     staged: Option<crate::Staged>,
-) -> Result<u32, Status> {
+) -> Result<u64, Status> {
     let (data, raw) = call_message(space, mem, r, staged)?;
     send_call(
         objs,
@@ -1086,17 +1116,17 @@ fn call_write<M: PhysMem>(
         mem.ledger(),
         ch,
         (&data, &raw),
-        (caller, call),
-    )?;
-    Ok(le32(&data, 0))
+        (caller, call, rec),
+    )
 }
 
-/// The call a sent request waits on: its channel, its transaction id and where its reply goes.
+/// The call a sent request waits on: its channel (the handle, and the end it names), its reply id and where its reply goes.
 #[inline(never)]
-fn call_of(ch: Handle, txid: u32, r: &CallRecord) -> Call {
+fn call_of((ch, end): (Handle, kcore::object::ObjId), id: u64, r: &CallRecord) -> Call {
     Call {
         ch,
-        txid,
+        end,
+        id,
         rd_bytes: r.rd_bytes,
         rd_handles: r.rd_handles,
         rd_max_bytes: r.rd_max_bytes,
@@ -1140,9 +1170,6 @@ fn call_record<M: PhysMem>(
     if r.nbytes > MAX_MSG_BYTES || r.nhandles > MAX_MSG_HANDLES {
         return Err(Status::TooBig);
     }
-    if r.nbytes < 4 {
-        return Err(Status::InvalidArgs);
-    }
     Ok(r)
 }
 
@@ -1152,7 +1179,7 @@ fn call_rights(
     objs: &ipc::Kobjs,
     handles: &dyn kcore::hview::Lookup,
     ch: Handle,
-) -> Result<(), Status> {
+) -> Result<kcore::object::ObjId, Status> {
     let (r, code) = ipc::resolve_with(objs, handles, ch, None, Rights::NONE, |o| o.kind_code())?;
     if !(r.rights.contains(Rights::READ) && r.rights.contains(Rights::WRITE)) {
         if code != abi::info::kind::CHANNEL {
@@ -1160,7 +1187,7 @@ fn call_rights(
         }
         return Err(Status::AccessDenied);
     }
-    Ok(())
+    Ok(r.id)
 }
 
 /// The request's bytes and handle words (`call_bytes`, `call_handle_words`). A frame of its own (KT13).
@@ -1221,8 +1248,12 @@ fn send_call(
     jobs: &mut dyn JobsAt,
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
-    (caller, call): (kcore::sched::Tid, u64),
-) -> Result<(), Status> {
+    (caller, call, rec): (kcore::sched::Tid, u64, Option<u32>),
+) -> Result<u64, Status> {
+    let via = kcore::observe::Via {
+        table: kcore::hview::Lookup::id(&*handles.table()),
+        handle: ch.0,
+    };
     ipc::channel_write_from(
         objs,
         handles.table(),
@@ -1230,9 +1261,13 @@ fn send_call(
         data,
         &crate::handle_list(raw)?,
         jobs,
-        Some((caller, call)),
-    )?;
-    Ok(())
+        Some(kcore::observe::CallStart {
+            tid: caller,
+            call_no: call,
+            rec,
+            via,
+        }),
+    )
 }
 
 /// The test that ends a call's sleep: the thread was killed or interrupted, or a reply with its transaction id (or the peer closing) is there. `table` is the
@@ -1251,12 +1286,23 @@ pub fn channel_call_ready(
             reg,
             table,
             c.ch,
-            Some(c.txid),
+            Some(c.id),
             c.rd_max_bytes,
             c.rd_max_handles
         ),
         Err(ReadError::Status(Status::ShouldWait))
     )
+}
+
+/// `channel_call` is over, whichever way it ended (CALL2): its record is removed from the caller's end, with the wait's registration, and a reply no read took is
+/// freed (`ipc::call_end`). Nothing to do for a call whose end went or that ended already.
+pub fn channel_call_end<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    mem: &mut dyn MemAccess<M>,
+    c: &Call,
+) {
+    ipc::call_end(&mut objs.view(), c.end, c.id, mem.ledger());
+    objs.release_noted();
 }
 
 /// Whether `channel_call`'s reply half waits again after reply `r` (OSP4 part 3, review m4 and re-review A1): only for nothing to take (TIMED_OUT from
@@ -1330,7 +1376,7 @@ fn call_reply_read<M: PhysMem>(
         pa,
         mem,
         c.ch,
-        Some(c.txid),
+        Some(c.id),
         c.rd_bytes,
         c.rd_max_bytes,
         c.rd_handles,

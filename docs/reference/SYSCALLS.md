@@ -12,7 +12,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 ## ABI (decision OD36)
 
 - A call is a function of the system library, named `sys_` and the call's name (`sys_vmo_create`). Arguments are in `a0` to `a5`; nothing else is read. On
-  return `a0` is a **status** (0 or a negative code, below) and `a1`, `a2` carry results where an entry says so. Every other register is preserved except
+  return `a0` is a **status** (0 or a negative code, below) and `a1`, `a2` (and `a3` for `channel_read`, which returns a call request's reply id there) carry results where an entry says so. Every other register is preserved except
   `ra` and `a7` (the function is called with `jalr`). A program finds the functions in the library's `.dynsym`, starting from the base the kernel passes in
   `a2` of every thread's first instruction; `sys_raw` takes a call number in `a6` and is for a number no function names. The `ecall` inside the library is the
   only place the kernel accepts one (INVARIANTS ABI1).
@@ -76,6 +76,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 | TOO_BIG | -9 | a message or list is over a limit |
 | BAD_STATE | -10 | the object is not in a state that allows this |
 | INTERRUPTED | -14 | a blocking call that `thread_interrupt` told to stop (`object_wait`, `port_wait`, `futex_wait`, `channel_call`) |
+| CALLER_GONE | -17 | `channel_reply` named a call that is not live: it ended (timed out, was interrupted, its caller was killed or exited), was never read, or has its reply already. The reply's handles are **closed** and nothing is queued anywhere (CALL2, OD421) |
 | NOT_SUPPORTED | -11 | valid request the kernel will not do (e.g. a channel endpoint sent over itself) |
 | TIMED_OUT | -12 | a wait reached its deadline |
 | BAD_SYSCALL | -13 | no such call number (through `sys_raw`) |
@@ -274,8 +275,8 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | channel_create | `a0` job (0: the caller's) | `a1`, `a2` the two handles | capped(objects) + sliced(objects, 256) |
 | channel_reply_wait | `a0` args pointer, `a1` args size | `a1` packets written, `a2` 1 if the message was sent (else 0) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, PORT_PACKETS_MAX, queued bytes) + sliced(bytes, 16384) + blocking(the port, a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
 | channel_set_capacity | `a0` channel, `a1` bytes |  | const |
-| channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, harts, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
-| channel_read_txid | `a0` channel, `a1` txid, `a2` bytes buf, `a3` max_bytes, `a4` handles buf, `a5` max_handles | `a1`, `a2` as 22 | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, harts, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
+| channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL), `a3` reply id (OK only; 0 for a plain message) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, harts, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
+| channel_reply | `a0` channel, `a1` reply id, `a2` bytes, `a3` nbytes, `a4` handles, `a5` nhandles |  | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | clock_get |  | `a1` nanoseconds since boot (computed by the library; the kernel answers the number BAD_SYSCALL) | const |
 | debug_stat | `a0` debug (INSPECT), `a1` which, `a2`/`a3` for some selectors | `a1` the kernel counter or the selector's answer | capped(objects, frames, processes, user threads) + sliced(readings, 1) |
@@ -398,7 +399,7 @@ locks with one instance only in a per-hart cache's refill or drain, or where LOC
 there only records `need_resched`, and the window's own switch point makes the switch, X7) and the return to user mode. `debug_stat` 300 reads how many
 windows the calling thread's last call passed (AC6).
 
-**The hot calls (OSP4 part 3, OD321, INVARIANTS HOT1).** `channel_write`, `channel_read`, `channel_read_txid`, `channel_call`, `channel_reply_wait`, `socket_write`,
+**The hot calls (OSP4 part 3, OD321, INVARIANTS HOT1).** `channel_write`, `channel_read`, `channel_reply`, `channel_call`, `channel_reply_wait`, `socket_write`,
 `socket_read`, `socket_shutdown`, `event_signal`, `port_queue`, `port_wait_many` and `object_wait` are taken by the trap's quiet path with no lock over the whole kernel: the caller's handle table under its own `HT`, each object under its own `OBJ` (and a port's `PORTQ`), the bytes copied in before and out
 after those locks, the wakes made after them, a wait registered under its object's lock and slept with no lock. Whenever the quiet path cannot finish a
 call as the full path would (the return is not quiet, the thread is not yet an observer, a copy fails, an allocation would be needed under a lock), it
@@ -493,8 +494,8 @@ tag's generation; the job's end hands what the harts hold for it up its chain, a
 state an invariant forbids: the reachability sweep's start (one section, SW1: the collector's unit) and a teardown's final section (the wakes a section made are taken at its end, C3b).
 
 The kernel does not touch the user's `sp`, `gp` or `tp` (it has its own stack and uses no thread pointer). Handles are full 64-bit registers (a value
-that names nothing is BAD_HANDLE from the table). Arguments declared 32-bit (rights, signal masks, `txid`) must fit in 32 bits: a value with higher bits
-set is ACCESS_DENIED (rights) or INVALID_ARGS (a signal mask or `txid`), never silently truncated.
+that names nothing is BAD_HANDLE from the table). Arguments declared 32-bit (rights, signal masks) must fit in 32 bits: a value with higher bits
+set is ACCESS_DENIED (rights) or INVALID_ARGS (a signal mask), never silently truncated.
 
 ### Copying from and to user memory
 
@@ -523,7 +524,7 @@ real exhaustion of the machine, QUOTA only a job at its limit (OD188); RETRY onl
 | `StackNoMemory`: the same, for want of a frame or of room for the commit's bookkeeping | NO_MEMORY |
 | `Fenced`: a walk over the mappings of the page's VMO holds the access off (T335 C, OD283): a write to a page the VMO does not own while a SNAPSHOT of it (or of its source) is under way, or any access to the source of a `pager_supply` under way; nothing changed. The thread sleeps until that walk has ended, **lending the walker its priority** (OD284), and the kernel **makes the call again**, so the caller never sees it (an interrupt does not end the sleep: the walk is bounded; a kill does, and the thread ends; a `channel_call` takes its reply again, as for a pager's page) | RETRY |
 
-**Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the
+**Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `socket_read` and the
 reply of `channel_call` find what they would deliver, check the destinations against it, copy it out, and only then remove it from the
 queue (a channel read holds the message from the moment it finds it, so no other read takes it meanwhile; a message's handles are put in the
 caller's table and their numbers written as part of that last step, and taken out of the table again if the write fails). A copy that fails for any reason (a bad pointer, a sibling thread that unmapped or decommitted the buffer during
@@ -780,14 +781,14 @@ Tests: `wait_*` in `init`, `closing_many_handles_wakes_no_bystander`, `closing_a
 
 ### channel_call(channel, args) -> status, nbytes, nhandles
 
-Sends one request and waits for the reply with the same transaction id, in one call.
+Sends one request and waits for its reply, in one call. The kernel issues the call a **reply id** (a counter of the caller's channel end, never reused on it), makes the call's **record** on the caller's end in the same hold of the pair's locks that queues the request, and the server answers it with `channel_reply` or `channel_reply_wait` naming the id (`channel_read` returns it in `a3`); the reply is staged **in the record, never in the channel's queue**, and wakes the caller in the same take. **The kernel reads no byte of the request or the reply** to match them: a request may be any bytes, of any length (a call of 0 bytes is allowed), and a plain `channel_write` is never taken for a reply.
 `args` points to a 56-byte record in user memory (little endian):
 
 | offset | field |
 |---|---|
 | 0 | `u64` request bytes pointer |
 | 8 | `u64` request handles pointer |
-| 16 | `u32` request byte count (at least 4: the first 4 bytes are the transaction id) |
+| 16 | `u32` request byte count |
 | 20 | `u32` request handle count |
 | 24 | `u64` reply bytes buffer |
 | 32 | `u64` reply handles buffer |
@@ -796,28 +797,23 @@ Sends one request and waits for the reply with the same transaction id, in one c
 | 48 | `u64` deadline (absolute nanoseconds, `u64::MAX` for none) |
 
 Rights: WRITE and READ on `channel`; TRANSFER on the request handles.
-Effects: as `channel_write` then `channel_read_txid` with the request's transaction id.
-Messages with other transaction ids stay queued, for other readers or later reads.
-Blocking: until the reply arrives, the peer closes, or the deadline. The caller observes its transaction id on its end and the peer going (C3b), so a reply for another caller, or any other message, does not wake it, and a reply wakes the callers waiting for its number only; the server the request woke is handed to the caller's hart (L24), after the channel's lock is let go.
+Effects: the request is queued as `channel_write` queues it and the call's record is made in that take (so the reply, which can only follow the request's read, finds it); the reply is taken from the record. Other messages of the caller's end are not touched.
+Blocking: until the reply arrives, the peer closes, or the deadline. The caller observes its call's record on its end and the peer going (C3b), so a message for another caller, or any plain message, does not wake it; a reply wakes the call that owns the record only, in the take that stages it; the server the request woke is handed to the caller's hart (L24), after the channel's lock is let go.
+**The call ends** when the reply is taken, the deadline passes, the call is interrupted, its caller is killed or exits, or the peer goes: its record is removed under the caller's end's lock, a reply staged in it and not taken is freed (its bytes off the budget, its handles closed), and the request, if the server has not read it, stays in the server's queue. A `channel_reply` to it afterwards answers CALLER_GONE.
 Errors before anything is sent, in order: INVALID_ARGS (a bad `args` pointer); BAD_HANDLE;
-TOO_BIG (request over the limits); INVALID_ARGS (a request under
-4 bytes); WRONG_TYPE, then ACCESS_DENIED (no READ or no WRITE on the channel); INVALID_ARGS
+TOO_BIG (request over the limits); WRONG_TYPE, then ACCESS_DENIED (no READ or no WRITE on the channel); INVALID_ARGS
 (a bad request pointer); then those of `channel_write` for the request (BAD_HANDLE for a listed
 handle, ACCESS_DENIED for one without TRANSFER, INVALID_ARGS for a duplicate, NOT_SUPPORTED,
-PEER_CLOSED, SHOULD_WAIT for a full queue). **Errors after the request was sent** (it is
+PEER_CLOSED, SHOULD_WAIT for a full queue; NO_MEMORY when the room for the call's record cannot be made, with nothing sent). **Errors after the request was sent** (it is
 not taken back, and its handles have gone): PEER_CLOSED (the peer closed before replying),
-TIMED_OUT (the deadline passed first; the reply may still arrive and can be read with
-`channel_read_txid`), BUFFER_TOO_SMALL (the reply is too big for the capacity; it stays queued
-and the sizes come back in `nbytes`, `nhandles`), INVALID_ARGS (the reply buffer or reply handles
-buffer is not writable, or stops being writable during the copy; the reply stays queued), QUOTA (the reply carries handles and the
-table has no room); NO_MEMORY (there is no memory to commit a page of the reply buffers or for the kernel's copy of a reply of 1 KiB or more; it
-stays queued). A call takes nothing until the copy has succeeded (OD161); if another thread reads the reply off the channel while the full path
-copies it, the call waits again for a reply with its transaction id, to its deadline.
+TIMED_OUT (the deadline passed first; the call is over, a reply that comes later is answered CALLER_GONE to its server and reaches nobody), BUFFER_TOO_SMALL (the reply is too big for the capacity; the sizes come back in `nbytes`, `nhandles`, and the **call is over: the reply is dropped**, its handles closed), INVALID_ARGS (the reply buffer or reply handles
+buffer is not writable, or stops being writable during the copy), QUOTA (the reply carries handles and the
+table has no room); NO_MEMORY (there is no memory to commit a page of the reply buffers or for the kernel's copy of a reply of 1 KiB or more). **A copy that fails ends the call** and drops the reply (a call that is resumable after an interrupt or a failed copy is CALL3's, `channel_call_resume`). A call takes nothing from its record until the copy has succeeded (OD161), and a reply that another read holds is waited for to the deadline.
 **The two sections (IPF1, OD326 (5), OD364).** On the fast path the call takes its channel's locks twice: once to queue the request and register
-for the reply, once to take the reply, which leaves the queue in that section and is copied after it with no lock; a copy that fails puts the
-message back at its place and the full path reads it again and reports. Handles that came with it are in the reader's table meanwhile, but **no value
+for the reply, once to take the reply, which leaves its record in that section and is copied after it with no lock; a copy that fails puts the
+reply back in its record and the full path reads it again and reports. Handles that came with it are in the reader's table meanwhile, but **no value
 names them until the copy has succeeded**: no other thread can close, duplicate or send one, so a failed copy puts the message back with all of them.
-The message keeps its place in the queue while it is out (a write meanwhile cannot take it), and a reader of the same end that finds nothing else
+A queued request or message keeps its place in the queue while it is out (a write meanwhile cannot take it), and a reader of the same end that finds nothing else
 there is told SHOULD_WAIT, not PEER_CLOSED, even if the peer has closed; when the copy then succeeds PEER_CLOSED is asserted again (an EDGE binding of it fires once more). The same holds for a `channel_read` of a `channel_call` request. (Each
 handle sent also takes its own object's lock once, to end the waits made through the value that left the sender's table, as for `channel_write`.)
 The server that read the request runs at the caller's effective priority while the caller is in the call (DC1).
@@ -827,7 +823,7 @@ Tests: `channel_call_*` in `init`.
 
 `channel_write` of one message, then `port_wait_many`, in one call (seL4's ReplyRecv, QNX's reply-then-receive; IPF1, OD364): a server replies to
 one request and waits for the next with one trap. `args` points to a versioned record of `u64` words, little endian, `size` bytes long
-(`abi::reply_wait`; 80 bytes today, OD258):
+(`abi::reply_wait`; 88 bytes today, 80 in version 1, OD258; a shorter record than 88 reads the missing words as zeros):
 
 | offset | field |
 |---|---|
@@ -841,13 +837,14 @@ one request and waits for the next with one trap. `args` points to a versioned r
 | 56 | packet capacity (1 to 64 records) |
 | 64 | deadline (absolute nanoseconds, 0: do not block, `u64::MAX`: none) |
 | 72 | packet record size (`port_wait_many`'s `record_size`) |
+| 80 | reply id (CALL2: 0 writes the message plainly, as `channel_write`; non-zero answers the call of that reply id on `channel`, as `channel_reply`) |
 
 Rights: WRITE on the channel, TRANSFER on each listed handle, WAIT on the port.
-Effects: as `channel_write` then `port_wait_many`. `sent` is 1 once the message is queued, whatever the status then says, and 0 when it was not.
+Effects: as `channel_write` then `port_wait_many` (CALL2: with a non-zero `reply_id` in the record, the write half is a `channel_reply` to that call, and its errors include CALLER_GONE, with nothing waited for). `sent` is 1 once the message is queued, whatever the status then says, and 0 when it was not.
 The thread the message woke is handed to the caller's hart if the call blocks (L24).
 Blocking: as `port_wait_many`.
-Errors, in order: INVALID_ARGS (`size` below 80 or above 4096, or `args` not readable); NOT_SUPPORTED (a byte past the record's 80 that is not
-zero); then those of `channel_write` for the message, with nothing sent and nothing waited for: TOO_BIG, BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
+Errors, in order: INVALID_ARGS (`size` below 80 or above 4096, or `args` not readable); NOT_SUPPORTED (a byte past the record's 88 that is not
+zero); then those of `channel_write` for the message (and, with a reply id, of `channel_reply`, CALLER_GONE among them), with nothing sent and nothing waited for: TOO_BIG, BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
 NOT_SUPPORTED, INVALID_ARGS, PEER_CLOSED, SHOULD_WAIT, QUOTA, NO_MEMORY; then, with the message sent, those of `port_wait_many`: INVALID_ARGS,
 BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, BUFFER_TOO_SMALL, INTERRUPTED, TIMED_OUT, NO_MEMORY.
 
@@ -1796,7 +1793,7 @@ Invariants: H2, H3. Tests: `handle_model`, `rights_escalation_is_refused`.
 
 A channel is a pair of endpoints. A message is up to MAX_MSG_BYTES bytes and up to
 MAX_MSG_HANDLES handles, delivered in order to the *other* endpoint's queue. The
-first 4 bytes of a message are by convention a transaction id (`channel_call`).
+kernel reads no message's bytes: a `channel_call`'s reply is matched by the reply id the kernel issues, not by anything in the message (`channel_call`, `channel_reply`).
 
 ### channel_create(job) -> status, handle0, handle1
 
@@ -1845,7 +1842,7 @@ Work: const. Tests: `channel_set_capacity_checks_its_arguments`, `a_channel_capa
 ### channel_read(channel, max_bytes, max_handles) -> status, bytes, handles
 
 Dequeues the oldest message. Its handles are inserted into the caller's table (rights
-unchanged) and returned.
+unchanged) and returned. **`a3` is the message's reply id** (CALL2, OD421): for the request of a `channel_call` the id the kernel issued for that call, which the reader names in `channel_reply` or `channel_reply_wait` to answer it; 0 for any other message (set on OK only). **The kernel reads no message's bytes**: nothing in a message's bytes marks it as a request or a reply, and a read never skips, matches or picks a message by them (`channel_read_txid` is gone). A reply to a call is never in the queue to read: it goes to the call's record.
 Rights: `channel` needs READ. Blocking: never (the syscall layer adds a blocking
 variant with a wait; see `object_wait`).
 Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; SHOULD_WAIT (queue empty and the peer is
@@ -1887,18 +1884,16 @@ review M5; the same while a message is out with a one-section read, IPF1); a put
 its reply half never answers SHOULD_WAIT: nothing to take before the deadline is waited for again (review M1, m4), except by a caller whose
 process is killed or ending, whose call ends at once with TIMED_OUT (re-review A1).
 
-### channel_read_txid(channel, txid, max_bytes, max_handles) -> status, bytes, handles
+### channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles) -> status
 
-As `channel_read` but takes the oldest message whose first 4 bytes (little endian) equal
-`txid`, skipping others. Used by `channel_call` to pick its reply out of a busy channel.
-Errors as `channel_read`, with one difference: if no queued message matches, the result is
-PEER_CLOSED when the peer is gone (nothing more can ever arrive, even though other
-messages may still be queued) and SHOULD_WAIT otherwise.
-Tests: `channel_txid`, `a_txid_read_on_a_closed_channel_does_not_wait_forever`.
+(CALL2, OD421.) Answers the `channel_call` whose request `channel_read` returned `reply_id` for: the message (a `channel_write`'s bytes and handles, with its checks, limits and copies) is staged **in the call's record** on the peer end, never in any queue, and the caller is woken in the same take of the pair's locks. The lend of the caller's priority to this thread (DC1) for that call ends when the call returns.
+Rights: WRITE on `channel`; TRANSFER on each listed handle. Blocking: never. Work: as `channel_write`.
+Errors, in order: those of `channel_write` for the message (TOO_BIG, BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, NOT_SUPPORTED, INVALID_ARGS, PEER_CLOSED when the peer end is gone), then QUOTA and NO_MEMORY (nothing staged, the handles back in the table; the reply is charged as queued data to the caller's end's job and the system's budget), then **CALLER_GONE** (-17): the call is not live, because it ended (timed out, was interrupted, its caller was killed or exited, its reply buffer was too small), because `reply_id` names no call this end read, or because the call was answered already. On CALLER_GONE the message's **handles are closed**: they have left the sender's table, the caller never gets them, and the objects' other holders see the end of this grant (the peer end of a channel sent in it is told PEER_CLOSED); nothing is queued anywhere and nothing wakes. The lookup of the call is O(log n) in the caller's calls.
+Tests: `ksys/tests/ipc_calls.rs` (`channel_reply_names_its_call_by_id_and_orders_its_errors`), `kcore/tests/call_records.rs`, `a_reply_never_enters_the_callers_queue`, `a_killed_caller_leaves_nothing_queued`, `channel_call_times_out_but_the_request_was_sent`, `a_plain_message_with_a_txid_wakes_no_call` in `init`.
 
 ### channel_call (planned, S3b)
 
-`channel_write` then wait for a reply with the same transaction id, in one call. The
+`channel_write` then wait for the call's reply (staged in the call's record by `channel_reply`), in one call. The
 point of a distinct call is priority donation (OS-ARCHITECTURE 5.3): the thread that reads the
 request is lent the caller's effective priority while the caller is in the call (INVARIANTS DC1).
 
@@ -2019,7 +2014,7 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | Call | Status |
 |---|---|
 | handle_close, handle_duplicate, handle_replace | specified (S3a); implemented in S3b |
-| channel_create, channel_write, channel_read, channel_read_txid | specified (S3a); implemented in S3b |
+| channel_create, channel_write, channel_read | specified (S3a); implemented in S3b |
 | channel_set_capacity | specified and implemented (KLIM6) |
 | event_create, event_signal | specified (S3a); implemented in S3b |
 | timer_create, timer_set, timer_cancel, timer_take | specified and implemented (OF1) |
@@ -2171,7 +2166,7 @@ INVALID_ARGS (a flag bit not defined, or `address` not 8-aligned or outside user
 ### channel_call, priority (L22, built)
 
 The caller lends its effective priority to the thread that reads its request, until the call ends for any reason (the
-reply, a timeout, a kill, an interrupt, the peer closing) or that thread ends. A request left queued by a call that
+reply, a timeout, a kill, an interrupt, the peer closing), the reader answers it (`channel_reply`, `channel_reply_wait`) or that thread ends. A call's number is its thread's own counter (CALL2), so a hot call and a full-path call number the same way and none is reused. A request left queued by a call that
 timed out lends nothing when it is read later. The THREAD topic of `object_get_info` shows the reader's raised effective priority.
 
 ## Planned changes (KERNEL-V1-SPEC.md, OD126 to OD141)

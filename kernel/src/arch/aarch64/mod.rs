@@ -360,6 +360,9 @@ pub mod trap {
         pub fn set_general(&mut self, words: &[u64; 32]) {
             unimplemented!()
         }
+        pub fn set_a3(&mut self, v: u64) {
+            unimplemented!()
+        }
         pub fn set_return(&mut self, a0: u64, a1: Option<u64>, a2: Option<u64>) {
             unimplemented!()
         }

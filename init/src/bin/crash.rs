@@ -1220,6 +1220,7 @@ fn hostile_driver() -> i32 {
                     status: 0,
                     a1: 0,
                     a2: 0,
+                    a3: 0,
                 }
             }
             5 => {
@@ -1237,6 +1238,7 @@ fn hostile_driver() -> i32 {
                     status: 0,
                     a1: v as usize,
                     a2: 0,
+                    a3: 0,
                 }
             }
             6 => {
@@ -1262,6 +1264,7 @@ fn hostile_driver() -> i32 {
                     status,
                     a1: ok,
                     a2: 0,
+                    a3: 0,
                 }
             }
             _ => return 0,
@@ -2816,13 +2819,13 @@ fn hand_send_messages(ch: u64, n: u8) {
         for (o, b) in buf[..len].iter_mut().enumerate() {
             *b = msg_byte(i, o);
         }
-        if !send_with_two_events(ch, &buf[..len]) {
+        if !send_with_two_events(ch, 0, &buf[..len]) {
             break;
         }
     }
 }
 
-/// T266, the socket hand's 'S': serve `channel_call`s on `ch` until the peer closes: a request is (txid, i); the reply is message i with the
+/// T266, the socket hand's 'S': serve `channel_call`s on `ch` until the peer closes: a request is (txid, i); the reply (by the request's reply id) is message i with the
 /// txid in its first four bytes, and two fresh events. (Not inlined, as `hand_send_messages`.)
 #[inline(never)]
 fn hand_serve_calls(ch: u64) {
@@ -2844,7 +2847,7 @@ fn hand_serve_calls(ch: u64) {
             *b = msg_byte(i, o);
         }
         buf[..4].copy_from_slice(&req[..4]);
-        if !send_with_two_events(ch, &buf[..len]) {
+        if !send_with_two_events(ch, r.a3 as u64, &buf[..len]) {
             return;
         }
     }
@@ -2852,7 +2855,7 @@ fn hand_serve_calls(ch: u64) {
 
 /// Write `bytes` with two fresh events on `ch`, waiting out a full queue or a job at its limit. False when the peer has closed (or
 /// the events cannot be made).
-fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
+fn send_with_two_events(ch: u64, reply_id: u64, bytes: &[u8]) -> bool {
     use rt::abi::signals as sig;
     let (a, b) = (rt::sys::event_create(), rt::sys::event_create());
     if a.status != 0 || b.status != 0 {
@@ -2860,8 +2863,13 @@ fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
     }
     let hs = [a.a1 as u64, b.a1 as u64];
     loop {
-        let w = rt::sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2);
-        if w.status == 0 {
+        // (a reply, when `reply_id` is not 0: a call that has ended answers CALLER_GONE and closes the handles, which is the end of this one)
+        let w = if reply_id == 0 {
+            rt::sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2)
+        } else {
+            rt::sys::channel_reply(ch, reply_id, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2)
+        };
+        if w.status == 0 || w.status == rt::abi::status::Status::CallerGone as i32 {
             return true;
         }
         use rt::abi::status::Status as St;
@@ -3465,7 +3473,7 @@ mod alloc_free {
     }
 }
 
-/// Mode 153: echo each request read on the bootstrap channel (a `channel_call` reply carries the request's transaction id, its first four bytes), until
+/// Mode 153: echo each request read on the bootstrap channel (a `channel_call` reply is made by the request's reply id, `a3` of its read), until
 /// the peer closes. Exit 0.
 fn call_server() -> i32 {
     use rt::abi::signals as sig;
@@ -3481,7 +3489,14 @@ fn call_server() -> i32 {
         );
         match r.status {
             0 => {
-                rt::sys::channel_write(rt::BOOTSTRAP, buf.as_ptr(), r.a1, core::ptr::null(), 0);
+                rt::sys::channel_reply(
+                    rt::BOOTSTRAP,
+                    r.a3 as u64,
+                    buf.as_ptr(),
+                    r.a1,
+                    core::ptr::null(),
+                    0,
+                );
             }
             s if s as i64 == i64::from(rt::abi::status::Status::ShouldWait.code()) => {}
             _ => return 0,

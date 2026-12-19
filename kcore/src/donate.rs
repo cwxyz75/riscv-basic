@@ -101,6 +101,8 @@ pub struct DonateNode {
     /// The `channel_call` this thread is in (0: none; DC1): a server that reads one of its requests lends it the priority only while this is that request's
     /// call, checked in the hold that makes the edge, so a donation cannot outlive the call (`call_end` clears it and revokes).
     call: u64,
+    /// How many calls this thread has begun: its next call's number (DC1, CALL2: a counter of the thread's own, in place of a global one; a number is never reused).
+    calls: u64,
     /// The thread is leaving: no edge is made to or from it.
     gone: bool,
     /// The head of the list of donors (0: none), their links in their [`Side`].
@@ -123,6 +125,7 @@ impl DonateNode {
             h: 0,
             out: None,
             call: 0,
+            calls: 0,
             gone: false,
             first_in: 0,
             n_in: 0,
@@ -957,6 +960,26 @@ pub fn call_begin<G: Graph>(g: &G, tid: Tid, call: u64) {
     if let Some(s) = g.slot(tid) {
         s.node.lock().call = call;
     }
+}
+
+/// `tid` begins a call: its number is the thread's next (a counter of its own node, CALL2), which it is in from now on. The number (0 for a thread not in the
+/// graph: it is in no call that a read could lend for).
+pub fn call_next<G: Graph>(g: &G, tid: Tid) -> u64 {
+    let Some(s) = g.slot(tid) else { return 0 };
+    let mut n = s.node.lock();
+    n.calls = n.calls.saturating_add(1);
+    n.call = n.calls;
+    n.call
+}
+
+/// The reply to `tid`'s call `call` was staged (CALL2): what the call's reader lent goes back, if `tid` is still in that call (a call that ended already has had
+/// its lend revoked, and the thread may be in a later one, whose lend is not this reply's to end).
+pub fn call_replied<G: Graph>(g: &G, (tid, call): (Tid, u64), sink: &mut dyn FnMut(Change)) {
+    let Some(s) = g.slot(tid) else { return };
+    if s.node.lock().call != call {
+        return;
+    }
+    revoke_edge(g, tid, |o| o.kind == Kind::Call, sink);
 }
 
 /// `tid`'s call ended (DC1): it is in none, and whatever it lent goes back.

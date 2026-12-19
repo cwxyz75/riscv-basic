@@ -107,9 +107,9 @@ pub use vmo::{
     LINKS_STAT_MAX,
 };
 pub use wait::{
-    channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
-    channel_call_send_staged, channel_call_waits_again, encode_record, futex_flags,
-    futex_pi_maps_shared, futex_pi_peek, futex_pi_resolve, futex_pi_word_of_owner,
+    channel_call_end, channel_call_ready, channel_call_reply, channel_call_reply_deferred,
+    channel_call_send, channel_call_send_staged, channel_call_waits_again, encode_record,
+    futex_flags, futex_pi_maps_shared, futex_pi_peek, futex_pi_resolve, futex_pi_word_of_owner,
     futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
@@ -223,9 +223,10 @@ pub struct Ctx<'a, M: PhysMem> {
     /// `deferred` instead of copying it.
     pub defer_out: bool,
     pub deferred: Option<Deferred>,
-    /// The `channel_call` request a read took (L22, DC1): the calling thread and its call number, for the caller of the read to lend the reader that
-    /// thread's priority after the call. Set by the read alone.
-    pub lent: Option<(u64, u64)>,
+    /// The call a channel call touched (L22, DC1, CALL2): for a `channel_read` that took a `channel_call` request, its caller (thread, call number) and its
+    /// reply id, for the caller of the read to lend the reader that thread's priority after the call and to return the id in `a3`; for a `channel_reply` that
+    /// staged a reply, the call it answered, for the caller to end the lend. Set by those calls alone.
+    pub lent: Option<kcore::ipc::CallTag>,
 }
 
 /// What a write call's caller copied in for it (T215): the message or stream bytes, and the raw handle numbers of a message.
@@ -292,7 +293,6 @@ pub fn wide_argument_error(n: usize, a: &[u64; 6]) -> Option<Status> {
     match n {
         nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE if over(1) => Some(Status::AccessDenied),
         nr::EVENT_SIGNAL if over(1) || over(2) => Some(Status::InvalidArgs),
-        nr::CHANNEL_READ_TXID if over(1) => Some(Status::InvalidArgs),
         _ => None,
     }
 }
@@ -396,7 +396,8 @@ pub fn ipc_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::SOCKET_WRITE => ipc_socket_write(a, c),
         nr::SOCKET_READ => ipc_socket_read(a, c),
         nr::CHANNEL_WRITE => ipc_channel_write(a, c),
-        nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => ipc_channel_read(n, a, c),
+        nr::CHANNEL_READ => ipc_channel_read(a, c),
+        nr::CHANNEL_REPLY => ipc_channel_reply(a, c),
         nr::TIMER_SET => ipc_timer_set(a, c),
         _ => return None,
     })
@@ -806,13 +807,50 @@ fn channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Sta
     .map(|_| ())
 }
 
+/// `channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): a `channel_write`'s checks, copies and refusals, then the reply staged in the
+/// record of call `reply_id` of the peer end (`ipc::channel_reply_in`); CALLER_GONE when the call is not live. The call answered is left in `c.lent`, for the
+/// caller to end the lend (the revoke is the kernel's: it runs after the section).
 #[inline(never)]
-fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let (txid, bytes_at, max_bytes, handles_at, max_handles) = if n == nr::CHANNEL_READ {
-        (None, a[1], a[2] as usize, a[3], a[4] as usize)
-    } else {
-        (Some(a[1] as u32), a[2], a[3] as usize, a[4], a[5] as usize)
-    };
+fn ipc_channel_reply<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    status_reply(channel_reply(a, c).map(|()| (None, None)))
+}
+
+/// [`ipc_channel_reply`]'s work: the arguments as a write's (`channel, bytes, nbytes, handles, nhandles`), the reply id apart.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES (checked first), so nhandles * 8 is small
+#[inline(never)]
+fn channel_reply<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
+    let w = [a[0], a[2], a[3], a[4], a[5], 0];
+    let (nbytes, nhandles) = channel_write_checks(&w, &c.handles)?;
+    let (data, raw) = message_in(&w, c, nbytes, nhandles)?;
+    reply_send(a, c, (&data, &raw))
+}
+
+/// `channel_reply`'s send, the bytes and handle words copied in. A frame of its own (KT13).
+#[inline(never)]
+fn reply_send<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    (data, raw): (&[u8], &[u8]),
+) -> Result<(), Status> {
+    let id = a[1];
+    let mut answered = None;
+    let r = ipc::channel_reply_in(
+        &mut c.objs,
+        c.handles.table(),
+        h(a, 0),
+        id,
+        data,
+        &handle_list(raw)?,
+        c.mem.ledger(),
+        &mut |tid, call_no| answered = Some(kcore::ipc::CallTag { tid, call_no, id }),
+    );
+    c.lent = answered;
+    r
+}
+
+#[inline(never)]
+fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     // A message never exceeds the limits, so larger declared buffers act as the limit.
     let (mb, mh) = (
         max_bytes.min(MAX_MSG_BYTES),
@@ -824,7 +862,7 @@ fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> R
         c.aspace,
         &mut *c.mem,
         h(a, 0),
-        txid,
+        None,
         bytes_at,
         mb,
         handles_at,
@@ -853,16 +891,16 @@ pub(crate) fn read_message<M: PhysMem>(
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ch: Handle,
-    txid: Option<u32>,
+    reply: Option<u64>,
     bytes_at: u64,
     max_bytes: usize,
     handles_at: u64,
     max_handles: usize,
     defer_out: bool,
-    (deferred, lent): (&mut Option<Deferred>, &mut Option<(u64, u64)>),
+    (deferred, lent): (&mut Option<Deferred>, &mut Option<kcore::ipc::CallTag>),
 ) -> Reply {
     // (a match, not `?`: the frame keeps one copy of the held read, KT13)
-    match take_message(objs, handles, ch, txid, (max_bytes, max_handles)) {
+    match take_message(objs, handles, ch, reply, (max_bytes, max_handles)) {
         Ok(held) => read_held(
             (objs, handles, aspace, mem),
             held,
@@ -887,7 +925,7 @@ fn read_held<M: PhysMem>(
     held: ipc::hot::HeldRead,
     (bytes_at, handles_at): (u64, u64),
     defer_out: bool,
-    (deferred, lent): (&mut Option<Deferred>, &mut Option<(u64, u64)>),
+    (deferred, lent): (&mut Option<Deferred>, &mut Option<kcore::ipc::CallTag>),
 ) -> Reply {
     match read_copy(aspace, mem, (bytes_at, handles_at), &held, defer_out) {
         Err(e) => abort_read(objs, held, e),
@@ -931,10 +969,10 @@ fn take_message(
     objs: &mut Kobjs,
     handles: &HandleTable,
     ch: Handle,
-    txid: Option<u32>,
+    reply: Option<u64>,
     (max_bytes, max_handles): (usize, usize),
 ) -> Result<ipc::hot::HeldRead, ReplyErr> {
-    match ipc::channel_take(objs, handles, ch, txid, max_bytes, max_handles) {
+    match ipc::channel_take(objs, handles, ch, reply, max_bytes, max_handles) {
         Ok(held) => Ok(held),
         Err(ReadError::TooSmall { bytes, handles }) => Err((
             Status::BufferTooSmall,
@@ -978,7 +1016,7 @@ fn finish_channel<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     held: ipc::hot::HeldRead,
     handles_at: u64,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
     match ipc::channel_finish_with(
         objs,
@@ -1080,7 +1118,7 @@ pub fn deferred_commit<M: PhysMem>(
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     d: Deferred,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Committed {
     match d.read {
         DeferredRead::Channel(held) => Committed::Done(finish_channel(

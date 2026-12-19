@@ -153,7 +153,7 @@ fn calls_that_copy_memory_are_neither_kind() {
     let mut b = Bare::new();
     for n in [
         nr::CHANNEL_READ,
-        nr::CHANNEL_READ_TXID,
+        nr::CHANNEL_REPLY,
         nr::SOCKET_READ,
         nr::CHANNEL_WRITE,
         nr::SOCKET_WRITE,

@@ -159,19 +159,6 @@ fn scenarios() -> Vec<Scenario> {
             },
         },
         Scenario {
-            name: "channel_read_txid",
-            run: |w, go| {
-                let (x, y) = w.pair(nr::CHANNEL_CREATE);
-                w.poke(BASE, &[7, 0, 0, 0, 1, 2, 3, 4]);
-                w.ok(nr::CHANNEL_WRITE, [x, BASE, 8, BASE, 0, 0]);
-                vec![go(
-                    w,
-                    nr::CHANNEL_READ_TXID,
-                    [y, 7, BASE + 0x200, 64, BASE + 0x300, 4],
-                )]
-            },
-        },
-        Scenario {
             // (OD161, T285) a big read as the kernel makes it: claimed, copied out to a lazily backed destination, committed; a failure at any
             // step is NO_MEMORY with the message still queued (the same read, made again with memory, succeeds)
             name: "channel_read_big_deferred",

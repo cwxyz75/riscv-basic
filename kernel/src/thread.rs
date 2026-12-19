@@ -2708,10 +2708,15 @@ pub fn push_owed() {
     });
 }
 
-/// `tid` is in `channel_call` number `call` (DC1, OSP4 part 3): from here until [`pi_call_end`], a reader of its request lends it the priority
-/// ([`pi_donate_for_call`]). The thread's own node lock alone (`PI`); no big lock.
-pub fn pi_call_begin(tid: Tid, call: u64) {
-    irq::off(|| kcore::donate::call_begin(&KGraph::new(), tid, call));
+/// `tid` begins a `channel_call` (DC1, OSP4 part 3): its number is the thread's own next (CALL2: a counter in its donation node, no global one), returned; from
+/// here until [`pi_call_end`], a reader of its request lends it the priority ([`pi_donate_for_call`]). The thread's own node lock alone (`PI`); no big lock.
+pub fn pi_call_begin(tid: Tid) -> u64 {
+    irq::off(|| kcore::donate::call_next(&KGraph::new(), tid))
+}
+
+/// The reply to `tid`'s call `call` was staged (CALL2): the priority its reader was lent goes back, if `tid` is still in that call.
+pub fn pi_call_replied(tid: Tid, call: u64) {
+    irq::off(|| pi_op(|g, sink| kcore::donate::call_replied(g, (tid, call), sink)));
 }
 
 /// The reader `to` of call `call`'s request, made by `from`, is lent `from`'s priority if that call is still `from`'s (DC1): the check and the edge under the
