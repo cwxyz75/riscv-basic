@@ -293,6 +293,8 @@ pub struct RegionInfo {
     pub max_perms: Perms,
     /// The mapping grows down by the fault (`GROWSDOWN`, KLIM4).
     pub grows: bool,
+    /// The mapping has been writable at some time (DL3: a clone of it keeps the fact, and a job under the code-creation policy cannot raise it to execute).
+    pub written: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1565,8 +1567,9 @@ impl core::ops::AddAssign for VmoTotals {
 
 /// What a region says about its window onto the VMO (a copy kept in the VMO's `maps`; ML1 says it equals the region's own): its pages, the first VMO page it shows
 /// and whether its permissions allow writing now (NR7: kept current by whoever makes or changes the region: map, split, protect, replace; a shared PI futex's
-/// owner is asked of this, not of the owner's space, `Vmos::maps_writable_by`). The bit is the top bit of the page count, so the entry keeps its 16 bytes
-/// (a region's record is charged by its size, `REGION_ENTRIES_BYTES`, and a VMO's slot is held at its own, KT13).
+/// owner is asked of this, not of the owner's space, `Vmos::maps_writable_by`) and whether they allow execution now (DL3: `process_map` under the code-creation policy
+/// refuses to map a VMO writable where it is executable and the other way round, `Vmos::maps_any`). The two bits are the top two bits of the page count, so the entry
+/// keeps its 16 bytes (a region's record is charged by its size, `REGION_ENTRIES_BYTES`, and a VMO's slot is held at its own, KT13).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MapRef {
     pages_and_write: u64,
@@ -1575,20 +1578,42 @@ pub struct MapRef {
 
 impl MapRef {
     const WRITABLE: u64 = 1 << 63;
+    const EXECUTABLE: u64 = 1 << 62;
+    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE;
 
-    /// A window of `pages` pages from VMO page `vmo_page`, writable or not.
+    /// A window of `pages` pages from VMO page `vmo_page`, writable or not, and not executable (`with_exec` says it is).
     pub const fn new(pages: u64, vmo_page: u64, writable: bool) -> MapRef {
-        debug_assert!(pages & Self::WRITABLE == 0, "a page count has no top bit");
+        debug_assert!(pages & Self::FLAGS == 0, "a page count has no top bits");
         MapRef {
             pages_and_write: pages | if writable { Self::WRITABLE } else { 0 },
             vmo_page,
         }
     }
 
+    /// A window with both permission bits set at once (one value, no temporaries).
+    pub const fn of(pages: u64, vmo_page: u64, writable: bool, exec: bool) -> MapRef {
+        debug_assert!(pages & Self::FLAGS == 0, "a page count has no top bits");
+        MapRef {
+            pages_and_write: pages
+                | if writable { Self::WRITABLE } else { 0 }
+                | if exec { Self::EXECUTABLE } else { 0 },
+            vmo_page,
+        }
+    }
+
+    /// The same window, executable or not.
+    pub const fn with_exec(self, exec: bool) -> MapRef {
+        MapRef {
+            pages_and_write: (self.pages_and_write & !Self::EXECUTABLE)
+                | if exec { Self::EXECUTABLE } else { 0 },
+            vmo_page: self.vmo_page,
+        }
+    }
+
     /// How many pages of the VMO the region maps.
     #[inline(always)]
     pub const fn pages(&self) -> u64 {
-        self.pages_and_write & !Self::WRITABLE
+        self.pages_and_write & !Self::FLAGS
     }
 
     /// The first VMO page the region shows.
@@ -1601,6 +1626,11 @@ impl MapRef {
         self.pages_and_write & Self::WRITABLE != 0
     }
 
+    /// Does the region's permission allow execution?
+    pub const fn executable(&self) -> bool {
+        self.pages_and_write & Self::EXECUTABLE != 0
+    }
+
     /// Does the window show any of the VMO's pages `lo .. hi`?
     #[inline(always)]
     pub(crate) const fn shows(&self, lo: u64, hi: u64) -> bool {
@@ -1608,11 +1638,11 @@ impl MapRef {
     }
 
     fn set_pages(&mut self, pages: u64) {
-        *self = MapRef::new(pages, self.vmo_page, self.writable());
+        *self = MapRef::new(pages, self.vmo_page, self.writable()).with_exec(self.executable());
     }
 
-    fn set_writable(&mut self, writable: bool) {
-        *self = MapRef::new(self.pages(), self.vmo_page, writable);
+    fn set_perms(&mut self, writable: bool, exec: bool) {
+        *self = MapRef::new(self.pages(), self.vmo_page, writable).with_exec(exec);
     }
 }
 
@@ -1622,6 +1652,7 @@ impl core::fmt::Debug for MapRef {
             .field("pages", &self.pages())
             .field("vmo_page", &self.vmo_page)
             .field("writable", &self.writable())
+            .field("executable", &self.executable())
             .finish()
     }
 }
@@ -3164,11 +3195,11 @@ impl Vmos {
         }
     }
 
-    /// A region's permissions changed (`protect`): whether it allows writing now.
-    fn maps_set_writable(&mut self, id: u64, key: (u64, u64), writable: bool) {
+    /// A region's permissions changed (`protect`, a seal): whether it allows writing and executing now.
+    fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
-                m.set_writable(writable);
+                m.set_perms(writable, exec);
             }
         }
     }
@@ -3927,6 +3958,66 @@ impl Vmos {
             .unwrap_or_default()
     }
 
+    /// The regions that map `id` now as (the owner's id, the window), in (owner, base) order, with no allocation: what the code-creation policy asks of a VMO's other
+    /// mappings (DL3: is any of them writable, or executable, and whose). Nothing for a VMO that is gone.
+    pub fn maps_live(&self, id: u64) -> impl Iterator<Item = (u64, MapRef)> + '_ {
+        self.vmo(id)
+            .into_iter()
+            .flat_map(|v| v.maps.iter().map(|(k, m)| (k.0, *m)))
+    }
+
+    /// Is VMO `id` read-only: a child made from a handle without WRITE (OD213 (9)) or a private child that was sealed (`seal`)? No handle to it can write it, and a
+    /// mapping of it is never writable, whatever rights the handle carries.
+    pub fn is_read_only(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.read_only)
+    }
+
+    /// `vmo_seal`'s first section (DL3, OD423, KERNEL-V1-SPEC third amendment of 2026-12-17), in one hold of the family's lock: the PRIVATE child `id` becomes
+    /// **read-only for the rest of its life** (`Vmo::read_only`, so every write, commit, decommit and resize is refused, as for a child made from a handle without
+    /// WRITE), and is charged what such a child is charged, the frames it owns: the pages of the whole-size charge a writable child pays at creation (OD192) that no
+    /// frame of its own holds go back to its job, and so do the index leaves of its floor that its index does not hold. The VMO is marked as walked (`WALK_PROTECT`, as a
+    /// writeback's begin is: another walk, range call or supply of it is refused `Busy` until `protect_end`) because the caller now takes the write permission off its
+    /// mappings a space at a time (`AddressSpace::seal_vmo`). `NotCopyable`: not a PRIVATE child (a root, a SNAPSHOT child or a node over which a SNAPSHOT hangs, a hidden,
+    /// LARGE, pager's, RESERVE or device VMO); `ReadOnly`: sealed already (or never writable); `Busy`: a walk or a range call is under way. Nothing changes on an error.
+    #[inline(never)]
+    pub fn seal(&mut self, jobs: &mut dyn JobsAt, id: u64) -> Result<(), VmoError> {
+        let walker = self.section_thread();
+        let v = self.vmo(id).ok_or(VmoError::Gone)?;
+        if v.read_only {
+            return Err(VmoError::ReadOnly);
+        }
+        let ordinary_parent = v
+            .parent
+            .and_then(|l| self.vmo(l.id))
+            .is_some_and(|p| !p.hidden && p.kind == VmoKind::Plain);
+        if v.kind != VmoKind::Plain || v.hidden || v.large || v.tracked() || !ordinary_parent {
+            return Err(VmoError::NotCopyable);
+        }
+        if v.busy.is_some() || Self::walking(v) {
+            return Err(self.walk_refused(id));
+        }
+        let mut g = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let v = &mut *g;
+        // (the frames it owns, a page out on swap among them: the whole-size charge covered each; what no frame holds goes back)
+        let own = (v.committed.len() as u64).saturating_add(v.committed.swapped() as u64);
+        let give = v.charge.saturating_sub(own);
+        v.charge = v.charge.saturating_sub(give);
+        jobs.ledger().credit(v.job, Resource::Pages, give);
+        // (the leaves of the floor paid ahead and not built: as a shrink's end gives them back, `range_end`; the promise of the heap's frames for them follows the floor)
+        let before = v.leaves_charged();
+        v.leaf_floor = 0;
+        let back = before.saturating_sub(v.leaves_charged());
+        jobs.ledger().credit(
+            v.job,
+            Resource::KernelBytes,
+            back.saturating_mul(crate::pagemap::LEAF_BYTES),
+        );
+        v.read_only = true;
+        v.walk |= WALK_PROTECT;
+        v.walker = walker.unwrap_or(0);
+        Ok(())
+    }
+
     /// ML1, checked: every region of every space in `spaces` has its entry in its VMO's list with the same window, every entry names a region of one of
     /// them, and every VMO holds one reference for each entry (the rest of `refs` are handles and children, which this does not know).
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
@@ -3945,7 +4036,10 @@ impl Vmos {
                     )
                 })?;
                 match v.maps.get(&(sp.owner, base)) {
-                    Some(m) if *m == MapRef::new(r.pages, r.vmo_page, r.perms.get().write) => {}
+                    Some(m)
+                        if *m
+                            == MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
+                                .with_exec(r.perms.get().exec) => {}
                     other => {
                         return Err(format!(
                             "ML1: region {base:#x} of owner {} says {} pages from {} but the VMO lists {other:?}",
@@ -10286,12 +10380,30 @@ struct Region {
 /// * LARGE (T318): the region maps a LARGE VMO; its protect, unmap and replace cut only at block boundaries, and it does not merge across one that is not.
 /// * GROWS (KLIM4, `abi::map_flags::GROWSDOWN`): its VMO is a RESERVE one, and a fault on a page of it that is not committed commits the `STACK_GROW_PAGES`
 ///   pages that hold it instead of ending the process. A split gives both halves the flag; a merge needs both to agree (the shapes are equal).
+///
+/// and, in the third bit, whether the mapping **was ever writable** (DL3, OD423: a job under the code-creation policy may not raise such a mapping to execute,
+/// `Perms` of a region cannot say it: a protect to read-only forgets the write). Set when the region is made writable or made from one that was; it is never cleared.
+/// A split gives both halves the bit, and a merge keeps it if either half has it (it is a "may": regions that differ only in it merge).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Shape(u8);
 
 impl Shape {
+    fn of(large: bool, grows: bool, written: bool) -> Shape {
+        Shape(u8::from(large) | u8::from(grows) << 1 | u8::from(written) << 2)
+    }
     fn new(large: bool, grows: bool) -> Shape {
         Shape(u8::from(large) | u8::from(grows) << 1)
+    }
+    /// The same shape, with the "was ever writable" bit set when `written` (it is never cleared by this).
+    fn with_written(self, written: bool) -> Shape {
+        Shape(self.0 | u8::from(written) << 2)
+    }
+    fn written(self) -> bool {
+        self.0 & 4 != 0
+    }
+    /// Are the two the same kind of mapping (LARGE, grows), whether either has been written or not?
+    fn same_kind(self, other: Shape) -> bool {
+        (self.0 | 4) == (other.0 | 4)
     }
     fn large(self) -> bool {
         self.0 & 1 != 0
@@ -10675,14 +10787,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying: false,
                 fam: vmos.family_key(),
                 replacing: 0,
-                shape: Shape::new(vmos.is_large(vmo.id), false),
+                shape: Shape::of(vmos.is_large(vmo.id), false, perms.write),
             },
         );
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
         vmos.maps_insert(
             vmo.id,
             (self.owner, start),
-            MapRef::new(pages, vmo_page, perms.write),
+            MapRef::of(pages, vmo_page, perms.write, perms.exec),
             self.meter,
         );
         Ok(())
@@ -10694,7 +10806,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn set_growsdown(&mut self, vmos: &Vmos, start: u64) -> bool {
         match self.regions.get_mut(&start) {
             Some(r) if vmos.is_reserve(r.vmo.id) => {
-                r.shape = Shape::new(r.shape.large(), true);
+                r.shape = Shape::new(r.shape.large(), true).with_written(r.shape.written());
                 true
             }
             _ => false,
@@ -10833,6 +10945,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             perms: r.perms.get(),
             max_perms: r.max_perms.get(),
             grows: r.shape.grows(),
+            written: r.shape.written(),
         }
     }
 
@@ -11213,11 +11326,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.next_gen = self.next_gen.saturating_add(2);
         let mut koid = 0;
         let mut growsdown = false;
+        let mut written = false;
         if let Some(low) = self.regions.get_mut(&start) {
             low.pages = lower_pages;
             low.gen = lower_gen;
             koid = low.koid; // (the upper half maps the same VMO object)
             growsdown = low.shape.grows(); // (and grows as the lower half does)
+            written = low.shape.written(); // (and has been written as the lower half has)
         }
         self.regions.insert_reserved(
             va,
@@ -11232,7 +11347,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying,
                 fam: vmos.family_key(),
                 replacing: 0,
-                shape: Shape::new(vmos.is_large(vmo.id), growsdown),
+                shape: Shape::new(vmos.is_large(vmo.id), growsdown).with_written(written),
             },
         );
         vmos.maps_set_pages(vmo.id, (self.owner, start), lower_pages);
@@ -11243,7 +11358,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 pages - lower_pages,
                 vmo_page + lower_pages,
                 perms.get().write,
-            ),
+            )
+            .with_exec(perms.get().exec),
             self.meter,
         );
     }
@@ -11566,7 +11682,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             if let Some(r) = self.regions.get_mut(&start) {
                 r.pages -= n;
                 r.vmo_page += n;
-                let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write);
+                let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
+                    .with_exec(r.perms.get().exec);
                 let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);
@@ -11624,8 +11741,27 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
         perms: Perms,
     ) -> Result<(), ProtectError> {
+        self.protect_begin_policed(mem, start, len, perms, false)
+    }
+
+    /// `protect_begin_in` for a space whose job's code-creation policy says whether it may make executable memory (DL3, OD423): with `no_make_exec` (the job has
+    /// `abi::deny::MAKE_EXEC`), a region that is not executable may not be raised to execute if it was ever writable (`Shape::written`) or its ceiling allows writing
+    /// (a mapping made before the bit was set: after it, a W+X handle's mapping has one of the two): ACCESS_DENIED, nothing changed. A region that is executable keeps
+    /// it, and a protect that does not ask for execute is as before.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start + len was checked; region page counts bound every sum
+    pub fn protect_begin_policed<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+        perms: Perms,
+        no_make_exec: bool,
+    ) -> Result<(), ProtectError> {
         let end = Self::range_end(start, len).map_err(|_| ProtectError::BadRange)?;
-        self.protect_check(start, end, perms)?;
+        self.protect_check(start, end, perms, no_make_exec)?;
+        if no_make_exec && perms.write {
+            self.protect_write_check(mem, start, end)?;
+        }
         if !self.large_cuts_ok(start, end) {
             return Err(ProtectError::Block);
         }
@@ -11661,7 +11797,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// (KT13).
     #[inline(never)]
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: region page counts bound every sum
-    fn protect_check(&self, start: u64, end: u64, perms: Perms) -> Result<(), ProtectError> {
+    fn protect_check(
+        &self,
+        start: u64,
+        end: u64,
+        perms: Perms,
+        no_make_exec: bool,
+    ) -> Result<(), ProtectError> {
         // (no access at all is allowed, T306: a guard page; write with execute never is, M2)
         if perms.write && perms.exec || perms.validate_region().is_err() {
             return Err(ProtectError::Denied);
@@ -11677,10 +11819,50 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 .ok_or(ProtectError::NotMapped)?;
             denied |=
                 perms.write && !r.max_perms.get().write || perms.exec && !r.max_perms.get().exec;
+            // (DL3: under the code-creation policy a mapping that could ever hold code of its own making does not become executable)
+            denied |= no_make_exec
+                && perms.exec
+                && !r.perms.get().exec
+                && (r.shape.written() || r.max_perms.get().write);
             at = s + r.pages * PAGE_SIZE;
         }
         if denied {
             return Err(ProtectError::Denied);
+        }
+        Ok(())
+    }
+
+    /// `protect_begin_policed`'s second check, for a protect that makes regions writable under the code-creation policy (DL3): a region that is not writable now does not
+    /// become so while another mapping of its VMO is executable (one VMO writable in one place and executable in another is making code, as `process_map` refuses it).
+    /// ACCESS_DENIED, nothing changed. One look at each region's VMO's list of mappings (the family's lock, after this space's). A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: region page counts bound every sum
+    fn protect_write_check<M: PhysMem>(
+        &self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) -> Result<(), ProtectError> {
+        let mut at = start;
+        while at < end {
+            let Some((&s, r)) = self
+                .regions
+                .range(..=at)
+                .next_back()
+                .filter(|(&s, r)| at < s + r.pages * PAGE_SIZE && !r.dying)
+            else {
+                return Err(ProtectError::NotMapped);
+            };
+            if !r.perms.get().write
+                && mem
+                    .fam_keyed(r.vmo, r.fam)
+                    .vmos
+                    .maps_live(r.vmo.id)
+                    .any(|(_, m)| m.executable())
+            {
+                return Err(ProtectError::Denied);
+            }
+            at = s + r.pages * PAGE_SIZE;
         }
         Ok(())
     }
@@ -11707,12 +11889,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 user: r.perms.get().user,
                 ..perms
             });
+            // (DL3: a mapping that was writable at any time remembers it)
+            r.shape = r.shape.with_written(perms.write);
             r.gen = gen;
             // (NR7: the VMO's list of mappings says whether the region is writable; the family's lock, after the space's, for this one entry)
             let (vmo, fam) = (r.vmo, r.fam);
-            mem.fam_keyed(vmo, fam)
-                .vmos
-                .maps_set_writable(vmo.id, (self.owner, s), perms.write);
+            mem.fam_keyed(vmo, fam).vmos.maps_set_perms(
+                vmo.id,
+                (self.owner, s),
+                perms.write,
+                perms.exec,
+            );
         }
     }
 
@@ -11906,7 +12093,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     && (!x.shape.large() || y.vmo_page.is_multiple_of(BLOCK_PAGES))
                     && x.perms == y.perms
                     && x.max_perms == y.max_perms
-                    && x.shape == y.shape
+                    // (DL3: "was ever writable" is a may, not a kind: a merge keeps it if either half has it, so regions that differ only in it still merge)
+                    && x.shape.same_kind(y.shape)
             }
             _ => false,
         }
@@ -11929,6 +12117,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             if let Some(x) = self.regions.get_mut(&cur) {
                 x.pages += y.pages;
                 x.gen = gen;
+                x.shape = x.shape.with_written(y.shape.written());
                 s.vmos.maps_set_pages(y.vmo.id, (self.owner, cur), x.pages);
             }
             s.vmos.maps_remove(y.vmo.id, (self.owner, next));
@@ -12003,6 +12192,46 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
         }
         changed
+    }
+
+    /// The region that starts at `start` was writable at some time (DL3: a clone of a region that was writable and is not now; `RegionInfo::written`).
+    pub fn note_written(&mut self, start: u64) {
+        if let Some(r) = self.regions.get_mut(&start) {
+            r.shape = r.shape.with_written(true);
+        }
+    }
+
+    /// The walk of a seal (DL3, `Vmos::seal`) over this space: every region that maps the VMO `vmo` (the sealed child) loses its write permission and its ceiling's
+    /// (a sealed child is mapped read-only and cannot be raised: it cannot be written), each with a new generation as a protect gives, the VMO's list of mappings
+    /// follows (NR7: the entry says whether the region is writable), and the translations that allowed writing lose it (`write_protect_vmo`). Returns how many translations
+    /// changed: the caller shoots the harts that ran the space down if any did (TLB2). A region's own page-table entries that are read-only already are not touched.
+    /// Holding this space's lock and the VMO's family's.
+    pub fn seal_vmo<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        vmo: VmoRef,
+    ) -> u64 {
+        let mut from = 0u64;
+        while let Some((start, _, _)) = self.region_of_vmo(vmo, from) {
+            from = start.saturating_add(1);
+            let gen = self.next_gen;
+            let Some(r) = self.regions.get_mut(&start) else {
+                continue;
+            };
+            let (mut now, mut max) = (r.perms.get(), r.max_perms.get());
+            if !now.write && !max.write {
+                continue;
+            }
+            (now.write, max.write) = (false, false);
+            (r.perms, r.max_perms, r.gen) = (PermBits::new(now), PermBits::new(max), gen);
+            let (v, fam) = (r.vmo, r.fam);
+            self.next_gen = self.next_gen.saturating_add(1);
+            mem.fam_keyed(v, fam)
+                .vmos
+                .maps_set_perms(v.id, (self.owner, start), false, now.exec);
+        }
+        let f = mem.fam(vmo);
+        self.write_protect_vmo_range(f.mm, vmo, 0, u64::MAX)
     }
 
     /// Take the accessed flag from the mapped leaves of the pages `mask` names (bit `i` is page `first + i` of VMO `vmo`) in this address space (T321: NT's
@@ -12511,14 +12740,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying: false,
                 fam,
                 replacing: 0,
-                shape: Shape::new(large, false),
+                shape: Shape::of(large, false, perms.write),
             },
         );
         self.next_gen = self.next_gen.saturating_add(1);
         mem.fam_keyed(vmo, fam).vmos.maps_insert(
             vmo.id,
             (self.owner, start),
-            MapRef::new(pages, vmo_page, perms.write),
+            MapRef::of(pages, vmo_page, perms.write, perms.exec),
             self.meter,
         );
         self.settle_regions(mem.ledger());

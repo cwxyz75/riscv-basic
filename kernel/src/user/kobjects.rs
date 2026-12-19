@@ -205,8 +205,9 @@ pub fn ktable_close(h: Handle) {
     notify();
 }
 
-/// A read-only VMO (READ, MAP, DUPLICATE, TRANSFER) holding `bytes`, as a handle in the
-/// kernel's table.
+/// A read-only VMO (READ, MAP, EXECUTE, DUPLICATE, TRANSFER) holding `bytes`, as a handle in the kernel's table. It is the boot image's: **the kernel is the authority for
+/// its own image, so the handle carries EXECUTE** (DL3, OD423: a read-only child of it, made by the file server for each file, keeps the right, as a child has EXECUTE only if
+/// the handle it was made from had it). It is never writable, so no code can be put into it.
 pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
     kernel_call(|objs, kt| {
         let id = crate::vmofam::vmo_with_bytes(bytes, JobId::ROOT)?;
@@ -232,6 +233,7 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
             Rights(
                 Rights::READ.0
                     | abi::rights::VmoRights::MAP.bits()
+                    | abi::rights::VmoRights::EXECUTE.bits()
                     | Rights::DUPLICATE.0
                     | Rights::TRANSFER.0
                     | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)

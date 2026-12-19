@@ -2475,6 +2475,13 @@ impl Jobs {
             .fold(0, |m, h| m | h.deny.load(Ordering::Acquire))
     }
 
+    /// Does the code-creation policy let `job` (and so a process of it, or an object charged to it) make executable memory (DL3, OD423, `abi::deny::MAKE_EXEC`)? True
+    /// when no job from it up to the root has the bit. A read of the lock-free `deny` words ([`Jobs::effective_deny`]), taking nothing, so a creating call on a hot
+    /// path may ask it. It is no part of [`Jobs::admit`]: a job that may not make code still makes VMOs, whose handles lack EXECUTE.
+    pub fn may_make_exec(&self, job: JobId) -> bool {
+        self.effective_deny(job) & abi::deny::MAKE_EXEC == 0
+    }
+
     /// The payer of a creating call that charges `job` and makes objects of `kinds` (bits of `abi::deny`, never 0: every policed charge names what it makes; 0 is `Denied`),
     /// if the job's creation policy lets it (AC4, T329): [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has any of the kinds. A [`Payer`] is
     /// the only way to charge a job for a new object (`ipc::Quota::new`), and the charge asks [`Jobs::policy`] again, so a creating call cannot

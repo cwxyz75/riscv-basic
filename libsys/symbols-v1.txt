@@ -88,6 +88,7 @@ sys_vmo_decommit
 sys_vmo_read
 sys_vmo_read_async
 sys_vmo_read_result
+sys_vmo_seal
 sys_vmo_set_size
 sys_vmo_write
 sys_iodomain_create
