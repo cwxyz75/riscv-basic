@@ -1077,7 +1077,7 @@ fn flush_inner<M: PhysMem, E: Env + ?Sized>(
     finder: Finder,
     ended: &mut bool,
 ) {
-    let mut refused = false;
+    let mut refusals = kcore::pager::Refusals::new();
     let mut starve = Starve::default();
     let mut steps = 0usize;
     // (a step that ends a page's waiters NO_MEMORY costs no step: each ends at least one waiter, so the loop is bounded by the waiters, not by `FLUSH_STEPS`)
@@ -1095,17 +1095,19 @@ fn flush_inner<M: PhysMem, E: Env + ?Sized>(
         steps = steps.saturating_add(1);
         match flush_once(env, mem, obj, finder, ended) {
             // (a step that made progress, a read begun or a request written, ends the entry's look: the next read that finds no frame has its own one more try)
-            Step::Go => starve.entry.began(),
+            Step::Go => {
+                starve.entry.began();
+                refusals.progress();
+            }
             Step::Stop => return,
             // (the channel is full: **the mark is stored, then the write is tried once more** (AVR1, no lost wake): a reader that took its message before the
             // mark was stored is seen by this second try, one that takes it after sees the mark and flushes. Nothing waits and nothing is tried a third time)
             // A flusher turned away while this one held the claim (`again`) was a reader's, which made room and found the claim held: this one tries again
             // for it. (Each retry is for an event, a read or a begin that was turned away: not a poll.)
             Step::Refused(again) => {
-                if !kcore::pager::retry_after_refusal(refused, again) {
+                if !refusals.refused(again) {
                     return;
                 }
-                refused = true;
                 mark_user_end(env, obj);
             }
             Step::Starved { vmo, page, writes } => {
