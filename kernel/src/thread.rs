@@ -2350,6 +2350,28 @@ pub fn size_for(harts: usize) {
     let _ = harts;
 }
 
+/// When this hart must wake for an idle reclaim or swap batch that is only waiting for its backoff (the idle loop's conditions, less the backoff): the earlier of the
+/// two ends, `None` when nothing waits.
+#[inline(never)]
+fn idle_reclaim_wake() -> Option<u64> {
+    if crate::percpu::this().hart_state.load(Ordering::Acquire) != crate::percpu::HART_ONLINE
+        || crate::ledger::PRESSURE.level() < kcore::pressure::Level::Low
+    {
+        return None;
+    }
+    let now = now_ns();
+    let mut at = None;
+    if kcore::reclaim::RECLAIM_PENDING.load(Ordering::Acquire) {
+        at = kcore::reclaim::IDLE.wake_at(now);
+    }
+    if kcore::swap::SWAP_PENDING.load(Ordering::Acquire) && kcore::swap::on() {
+        if let Some(t) = kcore::swap::IDLE.wake_at(now) {
+            at = Some(at.map_or(t, |a| a.min(t)));
+        }
+    }
+    at
+}
+
 /// Arm this hart's one-shot timer (L13: there is no periodic tick) for the earliest of its scheduler's next event (a sleeper's hard
 /// expiry, a slice end when an equal peer waits) and, in debug builds while the hart has queued work, the next watchdog sample. Called
 /// wherever the answer can change: after a timer interrupt, at the end of a switch, after a wake or enqueue here, before idling.
@@ -2376,6 +2398,11 @@ pub fn program_timer() -> Option<u64> {
         if let Some(t) = crate::deferred::starve_deadline() {
             ev = Some(ev.map_or(t, |e| e.min(t)));
         }
+    }
+    // (T321, T324: an idle hart's reclaim and swap batches wait out a backoff after a batch that took nothing; the hart that finds one waiting arms its end, or it halts with
+    // nothing armed and the batch never runs: T382)
+    if let Some(t) = idle_reclaim_wake() {
+        ev = Some(ev.map_or(t, |e| e.min(t)));
     }
     let ev = crate::pause::cap(ev); // (T284: a heartbeat while a timing test watches for pauses of the host)
     crate::timer::program(ev);
