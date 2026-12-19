@@ -235,6 +235,7 @@ os-models-pager-swap:
 	@scripts/neg_control.sh 'fault-pager-no-handover was not caught by pager_index' cargo test -p kcore --release --features fault-pager-no-handover --test pager_index --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-no-flush-after-read was not caught by pager_events' cargo test -p ksys --features fault-pager-no-flush-after-read --test pager_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-no-again was not caught by pager_events' cargo test -p ksys --features fault-pager-no-again --test pager_events --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-pager-refused-sticky was not caught by pager_events' cargo test -p ksys --features fault-pager-refused-sticky --test pager_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_events (kcore)' cargo test -p kcore --features fault-swap-keep-s5 --test swap_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-swap-keep-s5 was not caught by swap_flush (ksys)' cargo test -p ksys --features fault-swap-keep-s5 --test swap_flush --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-tables-count-then-expect was not caught by table_alloc_fail' cargo test -p kcore --features fault-tables-count-then-expect --test table_alloc_fail --target-dir target/neg-host

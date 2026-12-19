@@ -1101,6 +1101,39 @@ pub const fn retry_after_refusal(refused_before: bool, again: bool) -> bool {
     !refused_before || (again && !cfg!(feature = "fault-pager-no-again"))
 }
 
+/// A flush's memory of its refusals (`ksys::pager::flush_inner`, and the models' copies of it): the retry rule of [`retry_after_refusal`] **for the request in hand**.
+/// A write that went through is progress, and the next request's refusal is a first refusal again, with its own mark stored and its own second try: a flush that wrote
+/// one request, was refused on the next (mark, retry: a reader's read had made room, the retry wrote it) and was refused on a third, did not store a mark for the third, and no
+/// read came that would flush it: its waiter was never woken (the 130th request of `a_full_pager_channel_is_written_when_the_pager_reads` under load, T382).
+/// Negative control `fault-pager-refused-sticky`: the memory is never cleared.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    refused: bool,
+}
+
+impl Refusals {
+    /// No refusal yet.
+    pub const fn new() -> Self {
+        Self { refused: false }
+    }
+
+    /// A step made progress (a request was written, a read begun, a page ended): the next refusal is a first one.
+    pub fn progress(&mut self) {
+        if !cfg!(feature = "fault-pager-refused-sticky") {
+            self.refused = false;
+        }
+    }
+
+    /// The channel refused the write for room (`again`: a flusher was turned away while this one held the claim): whether to store the mark and try once more.
+    pub fn refused(&mut self, again: bool) -> bool {
+        let retry = retry_after_refusal(self.refused, again);
+        if retry {
+            self.refused = true;
+        }
+        retry
+    }
+}
+
 /// Host-test support (feature `std-cells`, which the kernel never turns on): the index's whole-structure check and the arena [`Waiters`] the model, step and
 /// model-checker tests drive. Never built into the kernel.
 #[cfg(feature = "std-cells")]
