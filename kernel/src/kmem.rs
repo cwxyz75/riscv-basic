@@ -1318,6 +1318,15 @@ pub(crate) fn frame_ops_held() -> bool {
     op_slot().depth.load(Ordering::Relaxed) != 0 || plain_slot().claimed.load(Ordering::Relaxed)
 }
 
+/// The order of the largest block the leaf has free, plus one (0: none), for `debug_stat` 408 (asked of `has_order`, one take of the leaf's lock an order, as the
+/// allocator's other questions are).
+pub fn leaf_largest_order_plus_one() -> u64 {
+    (0..=kcore::buddy::MAX_ORDER)
+        .rev()
+        .find(|&k| KernelLeaf.has_order(k))
+        .map_or(0, |k| (k as u64).saturating_add(1))
+}
+
 /// The frames the leaf has free (under the leaf's own lock).
 pub fn leaf_free_count() -> usize {
     KernelLeaf.free_count()
