@@ -136,6 +136,30 @@ impl Channel {
         self.queued_cost
     }
 
+    /// NR8: the count of held messages is the walk's, and READABLE's takeable count is the queue less them. A frame of its own (KT13).
+    #[inline(never)]
+    fn audit_takeable(&self) -> Result<(), alloc::string::String> {
+        if self.held_msgs != self.queue.values().filter(|m| m.is_held()).count() {
+            return Err("a channel's count of held messages is not the walk's".into());
+        }
+        if self.takeable() != self.queue.values().filter(|m| !m.is_held()).count() {
+            return Err("a channel's takeable count is not the walk's".into());
+        }
+        Ok(())
+    }
+
+    /// The messages of the queue a read can take now (NR8): those no read holds. A message a one-section read took out is not in the queue, and the messages
+    /// held where they are are counted by `held_msgs` (`Message::out` is set only on a held one), so this is exact and is never a walk. READABLE is `> 0`.
+    pub(crate) fn takeable(&self) -> usize {
+        self.queue.len().saturating_sub(self.held_msgs)
+    }
+
+    /// Whether a read that has just held a queued message changed this end's word: it held the last takeable message (READABLE goes down, and PEER_CLOSED of a
+    /// closed peer's end, which stays up while a message is takeable).
+    pub(crate) fn hold_changed_word(&self) -> bool {
+        self.takeable() == 0
+    }
+
     /// The message a read holds or would take: in the queue, or a call's reply staged in its record.
     pub(crate) fn msg_at(&mut self, src: Src) -> Option<&mut Message> {
         match src {
@@ -276,6 +300,7 @@ impl Channel {
         if self.queued_cost != self.queue_scan() {
             return Err("a channel's queued cost is not the walk's".into());
         }
+        self.audit_takeable()?;
         self.calls.audit()?;
         // (the room for the one more message is made by the next write's admit: what must always hold is the places of what is queued, held and out)
         let n = self
@@ -343,6 +368,10 @@ pub struct Channel {
     /// The messages of `queue` a read holds where they are (`hot::HeldRead`: `Message::held`), so that "is one held?" is a count, not a scan.
     held_msgs: usize,
     peer_closed: bool,
+    /// The peer is closed and a message of this end's queue is out with a one-section read (`Shared::lent`): PEER_CLOSED is down until the last of them ends (NR8).
+    /// Set under the end's lock where the lend is made or the peer's close is told, with the lent word's WANTED bit in the same atomic step (`Shared::lent_wanted`), so
+    /// that the read that ends the last of them settles the end (`hot::end_of_stream`); cleared there, and by a put-back that ends the last.
+    lent_hold: bool,
     /// The owner's watch of the death of this end's peer (KSC4): the kind and tag the registry counts when the peer is destroyed (`Shared::dead_peers_take`,
     /// ORG1). Armed until then.
     close_tag: Option<(usize, u64)>,
@@ -1421,11 +1450,12 @@ impl Object for KObj {
         }
     }
 
-    fn peer_destroyed(&mut self) {
+    fn peer_destroyed(&mut self, lent: bool) {
         match self {
             KObj::Channel(c) => {
                 c.peer = None;
                 c.peer_closed = true;
+                c.lent_hold = lent;
                 c.close_tag = None;
             }
             KObj::Socket(s) => {
@@ -2404,6 +2434,7 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         capacity: CHANNEL_CAPACITY_DEFAULT,
         held_msgs: 0,
         peer_closed: false,
+        lent_hold: false,
         close_tag: None,
         next_serial: 0,
         reserved: 0,
@@ -3741,7 +3772,7 @@ pub fn channel_take(
     max_handles: usize,
 ) -> Result<hot::HeldRead, ReadError> {
     hot::read_begin(
-        &reg.view(),
+        &mut reg.view(),
         table,
         ch,
         reply,
@@ -4261,11 +4292,16 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
         }
         KObj::Channel(c) => {
             let mut s = 0;
-            if !c.queue.is_empty() {
+            // (NR8: READABLE and PEER_CLOSED count only what a read can take now, so a reader that waited on them is never answered SHOULD_WAIT. A message a
+            // read holds (`held_msgs`) or has out (`lent_hold`) is not takeable; it comes back, or it is taken for good, and the settle of either says so)
+            if c.takeable() > 0 {
                 s |= signals::READABLE;
             }
             if c.peer_closed {
-                s |= signals::PEER_CLOSED;
+                // (while a message is takeable a woken reader takes it, so PEER_CLOSED stays up and does not flicker with every read of a draining end)
+                if c.takeable() > 0 || (c.held_msgs == 0 && !c.lent_hold) {
+                    s |= signals::PEER_CLOSED;
+                }
             } else if let Some(KObj::Channel(p)) = peer {
                 if p.writable() {
                     s |= signals::WRITABLE;
@@ -4278,6 +4314,9 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             if !e.buf.is_empty() {
                 s |= signals::READABLE;
             }
+            // (NR8: a socket's READABLE is `buf` not empty, and that is exactly what a read can take. A read claims bytes and leaves them in `buf` until its
+            // commit, which takes them only if no other read took them first (`CommitError::Moved`, the read starts again inside the kernel): a second reader
+            // of the same bytes is never answered SHOULD_WAIT on a claim, so there is no claimed-but-uncommitted state to hide from the signal)
             if e.peer_closed {
                 s |= signals::PEER_CLOSED;
             } else if let Some(KObj::Socket(p)) = peer {

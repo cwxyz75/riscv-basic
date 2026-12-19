@@ -361,7 +361,7 @@ impl core::fmt::Debug for HeldRead {
 /// user under the lock. A frame of its own (KT13).
 #[inline(never)]
 pub fn read_begin(
-    v: &View<'_, KObj>,
+    v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     ch: Handle,
     reply: Option<u64>,
@@ -393,12 +393,16 @@ fn read_end(v: &View<'_, KObj>, table: &dyn Lookup, ch: Handle) -> Result<ObjId,
 /// The take under the end's lock: the message picked, its sizes checked, the message held. A frame of its own (KT13).
 #[inline(never)]
 fn read_take(
-    v: &View<'_, KObj>,
+    v: &mut View<'_, KObj>,
     me: ObjId,
     reply: Option<u64>,
     max: (usize, usize),
     room: usize,
 ) -> Result<HeldRead, HotError> {
+    if reply.is_none() {
+        return queue_take(v, me, max, room);
+    }
+    // (a call's reply is staged in its record, not in the queue: holding it changes no signal word)
     let shared = v.shared();
     v.with_obj(me, |o| {
         let KObj::Channel(c) = o else {
@@ -408,6 +412,79 @@ fn read_take(
         hold(c, me, src)
     })
     .ok_or(Status::BadHandle)?
+}
+
+/// The take of the oldest takeable queued message, in one take of the end's and its peer's locks (the peer by the hint, checked under the lock): the message
+/// is held, and when that changes the end's word (the last takeable message is held: READABLE goes down; the first message held on a closed peer's end:
+/// PEER_CLOSED goes down) the end is settled in the same take, so a reader that waits on the signals is never woken to a SHOULD_WAIT (NR8). A frame of its
+/// own (KT13).
+#[inline(never)]
+fn queue_take(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max: (usize, usize),
+    room: usize,
+) -> Result<HeldRead, HotError> {
+    let mut peer = v.shared().peer_hint(me).filter(|&p| p != me);
+    let mut held = None;
+    // (a hint that is not the peer under the lock is replaced by the peer the end names: it changes at most once, to none, when the peer is destroyed)
+    loop {
+        match queue_settle(v, (me, peer), (max, room), &mut held) {
+            None => return Err(Status::BadHandle.into()),
+            Some(Err(HotError::Full(Full::Route))) => peer = peer_now(v, me),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(())) => break,
+        }
+    }
+    match held {
+        Some(h) => Ok(h),
+        None => Err(Status::BadState.into()),
+    }
+}
+
+/// The peer end `me` names now, under its lock (none if it is gone or its peer was destroyed). A frame of its own (KT13).
+#[inline(never)]
+fn peer_now(v: &mut View<'_, KObj>, me: ObjId) -> Option<ObjId> {
+    v.with_obj(me, |o| o.peer()).flatten()
+}
+
+/// `queue_take`'s take of the pair's locks, the end settled in it when the hold changed its word. `None`: the end is gone. A frame of its own (KT13).
+#[inline(never)]
+fn queue_settle(
+    v: &mut View<'_, KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    ask: ((usize, usize), usize),
+    held: &mut Option<HeldRead>,
+) -> Option<Result<(), HotError>> {
+    v.with_pair_settled(me, peer, |cx, ms, _| {
+        let changed = queue_hold(cx.shared, ms, (me, peer), ask, held);
+        Settled {
+            changed: matches!(changed, Ok(true)),
+            out: changed.map(|_| ()),
+            asserted: 0,
+            arrived: None,
+        }
+    })
+}
+
+/// `queue_take`'s step under the pair's locks: the message picked and held into `held`; whether the end's word changed. A frame of its own (KT13).
+#[inline(never)]
+fn queue_hold(
+    shared: &crate::object::Shared<KObj>,
+    ms: &mut crate::object::Slot<KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    (max, room): ((usize, usize), usize),
+    held: &mut Option<HeldRead>,
+) -> Result<bool, HotError> {
+    let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
+        return Err(Status::WrongType.into());
+    };
+    if c.peer != peer {
+        return Err(HotError::Full(Full::Route));
+    }
+    let src = read_pick(c, None, max, (room, &|| shared.lent_wanted(me)))?;
+    once_hold(c, src, me, held)?;
+    Ok(c.hold_changed_word())
 }
 
 /// The message a read takes, under the end's lock, and its sizes checked: TOO_SMALL, then QUOTA for the table's room. `reply`: the reply of that call, which is
@@ -1004,8 +1081,10 @@ fn once_take(
                 (room, have_table, &|| cx.shared.lent_wanted(me)),
                 read,
             );
-            // (a reply's read changes no signal word: it locked the caller's end alone, and the word of an end follows its peer too)
-            let changed = read.live && matches!(read.src, Src::Queue(_));
+            // (a reply's read changes no signal word: it locked the caller's end alone, and the word of an end follows its peer too. A message held where it is
+            // changes it when it was the last takeable one: NR8)
+            let changed = (read.live && matches!(read.src, Src::Queue(_)))
+                || (ask.reply.is_none() && read.held.is_some() && hold_changed_word(ms));
             if read.live {
                 once_taken(cx.shared, read, jobs);
                 // (a call's request: its call is marked read, on the caller's end, in the same take, so a reply is accepted from here on)
@@ -1016,6 +1095,10 @@ fn once_take(
                 // messages are charged for, as one drained by `read_commit` does; allocates nothing)
                 if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
                     c.lower_maps(lent_places(cx.shared, me));
+                }
+                // (NR8: on a closed peer's end PEER_CLOSED stays down while a message is out; the last read to end settles the end, `end_of_stream`)
+                if matches!(read.src, Src::Queue(_)) {
+                    lend_holds_peer_closed(cx.shared, ms, me);
                 }
             }
             Settled {
@@ -1031,6 +1114,27 @@ fn once_take(
         v.answer().set_flush(mark);
     }
     r.unwrap_or(Err(Status::BadHandle.into()))
+}
+
+/// Whether the message the take just held changed the end's word (the last takeable one: NR8). A frame of its own (KT13).
+#[inline(never)]
+fn hold_changed_word(ms: &crate::object::Slot<KObj>) -> bool {
+    matches!(ms.obj.as_ref(), Some(KObj::Channel(c)) if c.hold_changed_word())
+}
+
+/// A message just went out of the end's queue with a one-section read: on a closed peer's end PEER_CLOSED is down until the last of them ends (NR8; the end's lock
+/// held). A frame of its own (KT13).
+#[inline(never)]
+fn lend_holds_peer_closed(
+    shared: &crate::object::Shared<KObj>,
+    ms: &mut crate::object::Slot<KObj>,
+    me: ObjId,
+) {
+    if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
+        if c.peer_closed && shared.lent_wanted(me) {
+            c.lent_hold = true;
+        }
+    }
 }
 
 /// The message of the take, under the end's lock: held where it is, or out of the queue into `read` (nothing changed by an error). A frame of its own
@@ -1238,8 +1342,13 @@ impl OnceRead {
             }
             let back = once_put_back(cx.shared, me, ms, (src, &mut msg));
             if back && matches!(src, Src::Queue(_)) {
-                // (the put back asserts READABLE: a reader turned away is told by it)
-                let _ = cx.shared.unlend(me);
+                // (the put back asserts READABLE: a reader turned away is told by it; the last message out of a closed peer's end back, PEER_CLOSED is up
+                // again with it: NR8)
+                if cx.shared.unlend(me) {
+                    if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
+                        c.lent_hold = false;
+                    }
+                }
             }
             let queued = back && matches!(src, Src::Queue(_));
             Settled {
@@ -1259,11 +1368,17 @@ impl OnceRead {
     }
 }
 
-/// The last message out of a closed peer's end was read, after a read was told SHOULD_WAIT for it: PEER_CLOSED is asserted again, so that the end's
-/// waiters and EDGE bindings look once more and are told the stream ended. A frame of its own (KT13).
+/// The last message out of a closed peer's end was read: PEER_CLOSED, down while it was out (NR8), is up, and asserted, so that the end's waiters and EDGE
+/// bindings look once more and are told the stream ended. A frame of its own (KT13).
 #[inline(never)]
 fn end_of_stream(v: &mut View<'_, KObj>, (me, peer): (ObjId, Option<ObjId>)) {
-    let _ = v.with_pair_settled(me, peer, |_, ms, _| {
+    let _ = v.with_pair_settled(me, peer, |cx, ms, _| {
+        // (a read that took another message out of the end since keeps the hold: its own last one ends it. The lend rises only under this lock)
+        if cx.shared.lent(me) == 0 {
+            if let Some(KObj::Channel(c)) = ms.obj.as_mut() {
+                c.lent_hold = false;
+            }
+        }
         let closed = matches!(ms.obj.as_ref(), Some(KObj::Channel(c)) if c.peer_closed);
         Settled {
             out: (),
