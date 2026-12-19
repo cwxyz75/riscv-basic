@@ -61,6 +61,13 @@ compile. -16 is never given another meaning.
    - Add a `debug_assert!` in `reply` that no need is pending when a reply is written to the frame.
    - Every host test of a refusal path asserts that the refusal posted its need. NR1-NR8 wrote those tests; check that none was missed.
    - Why not a cargo feature that keeps a kernel-only variant: features unify across the workspace, so user crates would see it.
+   - **`ksys::pi_make_again` goes (added 2026-12-19, owner).** NR7 landed the settle retry of `futex_lock_pi` and `futex_unlock_pi` as
+     a private loop in that function, because no need-keyed remake loop existed then. That loop is deleted, not moved: the two calls
+     post `Need::Settle` through `ksys::refuse` like every other refusal, and `dispatch_and_retry`'s one loop handles it (`irq::window()`,
+     no sleep, then remake; ends on a kill, on INTERRUPTED, and at the call's deadline with TIMED_OUT, checked before the remake). No
+     second loop for the PI calls remains anywhere in `ksys`, `kcore` or `kernel`. Move NR7's host test of the interrupt, deadline,
+     poll and error exits onto the dispatch loop, and keep it. Also restore what NR7 deviated on: after this ticket `SYSCALLS.md`
+     lists no RETRY for `futex_lock_pi` and `futex_unlock_pi`, and libc's RETRY arms around them are gone (item 4 covers libc).
 2. **The internal "stale" meanings get their own types.**
    - `tables_gone` returns a `Stale` error type of `ksys::rounds`, not a `Status`.
    - `no_stack` and `stack_map_made` return the `Stale` that `proccalls` already converts to.
@@ -103,3 +110,5 @@ compile. -16 is never given another meaning.
 - `abi_conformance`'s -16 sweep passes, which needs a boot: the epic's smoke, not a local run. One `make kquick` of `abi_conformance`
   to watch it pass is fine.
 - The suite has no `retrying` and no RETRY loop.
+- `grep -rn pi_make_again` over the repo finds nothing, and the PI calls' settle remake is the dispatch loop's (test: a lock against a word
+  another hart keeps storing to finishes once the stores stop; a deadline ends it with TIMED_OUT).
