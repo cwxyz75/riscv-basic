@@ -24188,6 +24188,8 @@ fn own_stack() -> Result<u64, Detail> {
         sys::process_map(me()?, v, base, 0, 4 * 4096, PF_R | PF_W),
         "map a stack",
     )?;
+    // (the mapping keeps the VMO and its frames until the process ends; the handle is not needed again: T382, Round 7, a handle and a registry cell a stack)
+    sys::handle_close(v);
     Ok(base + 4 * 4096)
 }
 
@@ -60483,6 +60485,17 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     Ok(())
 }
 
+/// The tests that need **a fresh machine** (TESTING.md, "Tests that need a fresh machine"): 2 MiB blocks. Kernel-held frames (the object registry's cells, the heap's runs, the
+/// stacks) are taken for good as the suite goes and sit in every 2 MiB window, and the swap tests and the object-cap test run the machine down: after them a test that needs
+/// two blocks may find none (T382, Rounds 6 and 7). The runner runs these **first** (in the order of the suite's list of tests), before every other test of the boot or of its slice; the harness reads
+/// this list and fails a boot whose log has one of them after a test that consumes the machine (the swap tests and `the_object_cap_is_reached_without_a_kernel_panic`: `MACHINE_CONSUMERS` of the harness, `fresh_machine_problems`).
+/// A test added here needs no other change; a test that a test of this list needs first (an image) is not one of them.
+const FRESH_MACHINE: &[&str] = &[
+    "a_large_vmo_maps_with_no_level_zero_tables",
+    "a_jobs_large_page_limit_refuses_one_more",
+    "vmo_create_takes_windows_in_slices",
+];
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     // AC1: the kernel hands the suite the root job, the root resource and a debug resource as the first message on its bootstrap channel (no call
@@ -62900,7 +62913,12 @@ pub fn app_main() -> i32 {
             || name.starts_with("fetch_")
             || (slice_hash(name) % (slice >> 8)) == (slice & 0xff)
     };
-    for (name, test) in tests {
+    // (the tests that need a fresh machine first, then the rest, each in the order of the list: `FRESH_MACHINE`)
+    for (name, test) in tests
+        .iter()
+        .filter(|(n, _)| FRESH_MACHINE.contains(n))
+        .chain(tests.iter().filter(|(n, _)| !FRESH_MACHINE.contains(n)))
+    {
         if lossy && !LOSSY_TESTS.contains(name) {
             continue;
         }

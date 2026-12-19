@@ -1148,6 +1148,27 @@ def _suite_tests():
 
 SUITE_TESTS = _suite_tests()
 
+
+def _fresh_machine():
+    """`FRESH_MACHINE` of init/src/bin/suite.rs: the tests that need a fresh machine (2 MiB blocks), which the suite runs first (TESTING.md)."""
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "init", "src", "bin", "suite.rs")).read()
+    m = re.search(r"const FRESH_MACHINE: &\[&str\] = &\[(.*?)\];", src, re.S)
+    return re.findall(r'"([a-z0-9_]+)"', m.group(1)) if m else []
+
+
+FRESH_MACHINE = _fresh_machine()
+# The tests that take the machine down or fill it with kernel-held frames for good: the object registry's fill to its backstop, and the swap tests (which are defined above).
+MACHINE_CONSUMERS = ["the_object_cap_is_reached_without_a_kernel_panic"] + SWAP_HEAVY + SWAP_HALF_ONLY
+
+
+def fresh_machine_problems(order):
+    """A test that needs a fresh machine ran after one that takes the machine down (the names in the order the log has them)."""
+    first_consumer = next((i for i, n in enumerate(order) if n in MACHINE_CONSUMERS), None)
+    if first_consumer is None:
+        return []
+    late = [n for i, n in enumerate(order) if n in FRESH_MACHINE and i > first_consumer]
+    return [f"tests that need a fresh machine ran after {order[first_consumer]}: {late}"] if late else []
+
 # HD4 part 3 (`make os-ktest-release-content`): the kernel is built with the `release-suite` feature, which has the release content (no boot self-tests,
 # no scheduler or SMP tests) and still runs the suite and `user_tests.rs`'s checks. So the kernel's own boot tests are not required of it: what stays is
 # every test of the suite, what `user_tests.rs` reports, and the scheduler class line.
@@ -1821,6 +1842,7 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append(f"a slice {SLICE[0]}/{SLICE[1]} boot ran tests of another slice: {[n for n, _, _ in tests if n in SUITE_TESTS and not in_slice(n)]}")
     if SHARD == "k" and any(is_system_test(n) for n, _, _ in tests):
         found.append(f"a kernel-only boot ran System tests: {[n for n, _, _ in tests if is_system_test(n)]}")
+    found += fresh_machine_problems([n for n, _, _ in tests])
     if missing:
         found.append(f"required tests not reported: {missing}")
     if len({n for n, _, _ in tests}) != len(tests):
@@ -1924,6 +1946,7 @@ def selftest_k() -> int:
     need = shard_required(None)
     assert need and all(not is_system_test(n) for n in need), "the required list of a k boot holds a System test"
     def lines_for(names):
+        names = [n for n in names if n in FRESH_MACHINE] + [n for n in names if n not in FRESH_MACHINE]  # (the suite runs the fresh-machine tests first)
         out = ["##BOOT kernel test"]
         out += [f"##TEST {n} PASS" for n in names]
         out.append(f"##DONE pass={len(names)} fail=0")
@@ -1931,7 +1954,12 @@ def selftest_k() -> int:
     ok = problems(lines_for(need), 0, False, False)
     missing_case = problems(lines_for(need[1:]), 0, False, False)
     extra_case = problems(lines_for(need + ["memfsd_rename"]), 0, False, False)
-    results = {"a complete boot passes": not any("required" in f or "System" in f for f in ok),
+    consumer = "the_object_cap_is_reached_without_a_kernel_panic"
+    late = [n for n in need if n not in FRESH_MACHINE]
+    late_case = problems(["##BOOT kernel test"] + [f"##TEST {n} PASS" for n in late[:late.index(consumer) + 1] + FRESH_MACHINE[:1] + late[late.index(consumer) + 1:]] + [f"##DONE pass={len(need)} fail=0"], 0, False, False)
+    results = {"a fresh-machine test after a test that takes the machine down is reported": any("need a fresh machine" in f for f in late_case),
+               "the fresh-machine tests are named and are tests of the suite": bool(FRESH_MACHINE) and all(n in SUITE_TESTS for n in FRESH_MACHINE),
+               "a complete boot passes": not any("required" in f or "System" in f for f in ok),
                "a missing Kernel test is reported": any("required tests not reported" in f for f in missing_case),
                "a System test is reported": any("System tests" in f for f in extra_case)}
     # the slices of a kernel-only boot (`OS_KSLICE`): together they are the boot, and no test but the images' fetches is in two of them

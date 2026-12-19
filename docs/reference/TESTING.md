@@ -127,6 +127,8 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
 12. **Reviews are separate from tests** and unchanged: a kernel or security slice gets its fresh-context review on its
     own feature pull request, before it merges into the epic.
 
+**Tests that need a fresh machine (2026-12-19).** A test that needs 2 MiB blocks (`a_large_vmo_maps_with_no_level_zero_tables`, `a_jobs_large_page_limit_refuses_one_more`, `vmo_create_takes_windows_in_slices`) depends on a property of the machine that the suite uses up as it goes: the kernel holds frames for good (the object registry's cells, the heap's runs, stacks: by design, T382 Rounds 6 and 7), and the swap tests and `the_object_cap_is_reached_without_a_kernel_panic` run memory down, so after them 5 to 9 blocks are left of 128, scattered. That dependency is declared, not left to the order of the list: `FRESH_MACHINE` in `init/src/bin/suite.rs` names these tests, the runner runs them **first** in every boot and every slice that has them (before the other tests of the suite; the kernel's own tests come before the suite in any case), and `scripts/os_boot_test.py` reads the same list and fails a boot whose log has one of them after a test that consumes the machine (`MACHINE_CONSUMERS`: the object-cap test and every swap test; `--selftest-k` checks the check). A new test with this need is added to `FRESH_MACHINE` and nothing else; it gets no job of its own (the CI queue makes each job cost time). The tests keep their retry for a block (`large_block`).
+
 ## When an epic's smoke is red
 
 The feature that broke the boot is one of the epic's commits, and none of them was booted. Find it mechanically:

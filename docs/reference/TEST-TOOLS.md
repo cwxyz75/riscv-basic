@@ -72,6 +72,8 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 
 After a passing boot the harness prints the suite's guest time and the six slowest tests.
 
+**`FRESH_MACHINE`** (`init/src/bin/suite.rs`): the tests that need a fresh machine (2 MiB blocks). The suite's runner runs them first in a boot or a slice; the harness (`fresh_machine_problems`) fails a boot in which one ran after the object-cap test or a swap test (`MACHINE_CONSUMERS`), and `python3 scripts/os_boot_test.py --selftest-k` checks that the check fires. TESTING.md, "Tests that need a fresh machine".
+
 ## Finding a failure
 
 **Which commit of an epic.** `make epic-bisect [TARGET=<target>]` (`scripts/epic_bisect.sh`) bisects the first-parent
