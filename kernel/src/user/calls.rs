@@ -297,6 +297,10 @@ impl ksys::Machine for KernelMachine {
     ) -> usize {
         crate::smp::flush_space(cell, batch, remote)
     }
+    fn held_off(&mut self, pid: u64, token: u32) {
+        // (NR5: the calling thread's own record, as a pager's page is: `trap::fence_restart` takes it after the call)
+        crate::vmofam::put_need(kcore::aspace::PagerNeed::space_op(pid, token));
+    }
     fn icache_sync(&mut self, pages: u64) {
         crate::smp::icache_sync(pages);
     }
@@ -439,6 +443,8 @@ fn call_section_in<R>(
     f: impl FnOnce(&mut ksys::CallCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
 ) -> R {
     let mut machine = KernelMachine::default();
+    // (NR5: the thread that runs the call, which an operation of the space names for those it holds off to lend their priority to)
+    machine.current_tid = thread::current();
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::CallCtx {
         objs,
@@ -1142,6 +1148,8 @@ fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> 
             Ok(())
         });
     }
+    // (NR5: the replacement's operation ends after its swap or its abort, on every path, and wakes the calls it held off)
+    super::spaceop::ended(call.tpid, call.token);
     r
 }
 
@@ -1361,6 +1369,9 @@ fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
         irq::window();
         r = part(cx, false);
     }
+    // (NR5: the unmap's steps are over, done or stopped by a kill or by the target's end; its operation ends here, on every path, so that what it holds off wakes
+    // (a REPLACE that waited for its regions adopts the ones a killed unmapper left). The tables below are not what a held-off call waits for)
+    super::spaceop::ended(call.tpid, call.token);
     // (the end runs on every path: what the unmap did not finish is given back, and a target that is gone has nothing to give: T297)
     while part(cx, true) == Ok(false) {
         irq::window();

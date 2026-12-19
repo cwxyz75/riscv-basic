@@ -1,0 +1,227 @@
+//! Threads a call in flight on an address space's ranges holds off (NR5, OD419): an unmap, a protect or a REPLACE refused for a range an unmap or a REPLACE holds
+//! (`kcore::aspace::AddressSpace::op_begin`, the region's `held` token) sleeps **until that call ends, lending its effective priority to the thread that runs it**,
+//! and the kernel makes the call again (`trap::fence_restart`), so the caller never sees the refusal. The model is the walk's fence (`super::fence`): the wait is bounded by
+//! the holder's call (KW1), and it ends with the holder's end, the holder's kill (the killed unmapper ends its operation first), the target's teardown, a kill or an
+//! interrupt of the sleeper.
+//!
+//! **Everything is in the target space, under its `AS` lock** (no new lock): the holder (`AddressSpace::op_holder`) and the operation's list of sleepers
+//! (`op_sleepers`, nodes on the sleepers' own stacks: `kcore::fence::FenceSleeper`, `klock::waitlist::WaitList`, with the node's VMO `VmoRef::NONE`: the list is the
+//! operation's own). The join reads the holder and links in one hold, and makes the lend in that hold (`AS` comes before `PI`); the end marks the operation ended in a
+//! hold (after which a join finds no holder and links nothing: a sleeper either joins before that hold, and the end's collection, a later hold, finds it, or it sees
+//! the operation ended) and then collects the sleepers 16 a hold, waking them with no lock held. A sleeper holds a share of the target's cell from its join to its
+//! leave (`proc_space`): the cell its node is in is not vacated while the node may be linked, and the target's teardown ends every operation of the space and wakes
+//! what each holds off (`abandon_all`) before it waits for the shares. No table, no cap, no timed look.
+
+use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+use kcore::fence::{FenceSleeper, BATCH};
+use klock::waitlist::WaitList;
+
+/// The sleepers linked on an operation's list now, in every space (`debug_stat` 420): up at each join, down at each unlink. 0 at rest.
+pub(crate) static SPACEOP_LINKED: AtomicU64 = AtomicU64::new(0);
+/// The joins since boot (`debug_stat` 421): the suite's positive control that a call was held off.
+pub(crate) static SPACEOP_JOINS: AtomicU64 = AtomicU64::new(0);
+
+/// How a held-off call's wait ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Waited {
+    /// The holder's call has ended (or the target is gone, or the operation was never there): make the call again.
+    Remake,
+    /// An interrupt ended the wait (`thread_interrupt`): the call answers INTERRUPTED, having changed nothing.
+    Interrupted,
+    /// The thread was killed: it gives up, and the kill ends it on its way out.
+    Killed,
+}
+
+/// Sleep until the call of operation `token` on process `pid`'s space has ended, lending it this thread's priority. The wait holds no lock.
+#[inline(never)]
+pub(super) fn wait(pid: u64, token: u32) -> Waited {
+    if super::lifecycle::killed_now().is_some() {
+        return Waited::Killed;
+    }
+    // (no space: the process is gone or going; the remade call answers what a call on one answers)
+    let Some(cell) = proc_space(pid) else {
+        return Waited::Remake;
+    };
+    let own = own_pid().and_then(proc_space);
+    let node = FenceSleeper::new(thread::current(), kcore::aspace::VmoRef::NONE);
+    match join(&cell, &node, token) {
+        ksys::spaceop::Entered::Ended | ksys::spaceop::Entered::NoWalk => return Waited::Remake,
+        ksys::spaceop::Entered::Lent => {}
+        ksys::spaceop::Entered::Unlent => {
+            // (SCHED-SMP-SPEC 4.8's diagnostic: a lend the graph refused; the thread is still woken at the holder's end)
+            thread::DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let ready = || {
+        node.is_woken()
+            || own.as_ref().is_some_and(|a| a.ending() & 1 != 0)
+            || thread::interrupt_pending_own()
+    };
+    thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
+    // (woken by the end, killed or interrupted: the thread leaves the list if the end has not taken it off, and its lend goes if the end has not taken it back)
+    leave(&cell, &node, token);
+    let woken = node.is_woken();
+    drop(cell);
+    if super::lifecycle::killed_now().is_some() {
+        return Waited::Killed;
+    }
+    if !woken && super::lifecycle::take_interrupt() {
+        return Waited::Interrupted;
+    }
+    Waited::Remake
+}
+
+/// The look at the holder and the join, in one hold of the target's `AS` lock, and the lend in the same hold. A frame of its own (KT13).
+#[inline(never)]
+fn join(
+    cell: &alloc::sync::Arc<klock::aslock::AsCell>,
+    node: &FenceSleeper,
+    token: u32,
+) -> ksys::spaceop::Entered {
+    let mut space = cell.lock();
+    let holder = space.op_holder(token);
+    let Some(head) = space.op_sleepers(token) else {
+        return ksys::spaceop::Entered::NoWalk;
+    };
+    // SAFETY: the target's `AS` lock is held (`space`) for the length of the list, and every node linked through the head is a sleeper's on its own stack, which stays
+    // until its owner unlinks it under this lock or sees it woken (`leave`; the module's contract, `klock::waitlist`).
+    let mut l = unsafe { WaitList::<FenceSleeper>::new(head) };
+    let id = WaitList::id_of(node);
+    let me = node.tid();
+    let entered = irq::off(|| {
+        thread::pi_op(|d, sink| ksys::spaceop::op_join(&mut l, d, (id, me), holder, sink))
+    });
+    if matches!(
+        entered,
+        ksys::spaceop::Entered::Lent | ksys::spaceop::Entered::Unlent
+    ) {
+        // (counted in the hold that linked it: the end's count down is in a later hold)
+        SPACEOP_LINKED.fetch_add(1, Ordering::Relaxed);
+        SPACEOP_JOINS.fetch_add(1, Ordering::Relaxed);
+    }
+    entered
+}
+
+/// The sleeper leaves its wait: a node an end took off is its own already, and only its lend is taken back (no lock but the graph's); one still linked (a kill or
+/// an interrupt woke it) is taken off under the target's `AS` lock, and its lend with it. A frame of its own (KT13).
+#[inline(never)]
+fn leave(cell: &alloc::sync::Arc<klock::aslock::AsCell>, node: &FenceSleeper, token: u32) {
+    let me = node.tid();
+    if node.is_woken() {
+        if node.lent() {
+            node.set_lent(false);
+            irq::off(|| thread::pi_op(|d, sink| ksys::spaceop::op_take_back(d, me, sink)));
+        }
+        return;
+    }
+    let mut space = cell.lock();
+    // (read under the lock: an end that took the node off since the look above marked it in a hold of this same lock)
+    let woken = node.is_woken();
+    let Some(head) = space.op_sleepers(token) else {
+        debug_assert!(woken, "an operation went with a sleeper linked");
+        // (the target's teardown took the node off and let the operation go, with no holder to take the lend back from: the sleeper takes its own back)
+        drop(space);
+        if node.lent() {
+            node.set_lent(false);
+            irq::off(|| thread::pi_op(|d, sink| ksys::spaceop::op_take_back(d, me, sink)));
+        }
+        return;
+    };
+    // SAFETY: as in `join`.
+    let mut l = unsafe { WaitList::<FenceSleeper>::new(head) };
+    let id = WaitList::id_of(node);
+    let unlinked = irq::off(|| {
+        thread::pi_op(|d, sink| ksys::spaceop::op_leave(&mut l, d, (id, me), woken, sink))
+    });
+    if unlinked {
+        SPACEOP_LINKED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The call that ran operation `token` on process `tpid`'s space has ended (its steps are done or stopped, its swap or abort has run, or its caller was killed):
+/// the operation is marked ended in a hold of the space, so that a call refused for its regions after that finds them orphans or gone and joins no list; then its
+/// sleepers are taken off, 16 a hold, woken with no lock held, and their lends to this thread taken back, with a preemption point between two batches; the
+/// operation's record goes with the last. A target that is gone has no operation left: its teardown ended them all. Called with no lock held.
+pub(super) fn ended(tpid: u64, token: u32) {
+    let Some(cell) = proc_space(tpid) else {
+        return;
+    };
+    let holder = thread::current();
+    cell.lock().op_end(token);
+    loop {
+        let mut batch = [0u64; BATCH];
+        let (n, done) = collect_pass(&cell, token, &mut batch);
+        if let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) {
+            wake_and_unlend(w, Some(holder));
+        }
+        if done {
+            break;
+        }
+        irq::window();
+    }
+}
+
+/// One pass of an end: up to `batch.len()` sleepers of operation `token` taken off its list (one hold of the space), and the record dropped when the list is empty.
+/// How many, and whether the operation is gone. A frame of its own (KT13).
+#[inline(never)]
+fn collect_pass(
+    cell: &alloc::sync::Arc<klock::aslock::AsCell>,
+    token: u32,
+    batch: &mut [u64],
+) -> (usize, bool) {
+    let mut space = cell.lock();
+    let n = match space.op_sleepers(token) {
+        None => return (0, true),
+        Some(head) => {
+            // SAFETY: as in `join`.
+            let mut l = unsafe { WaitList::<FenceSleeper>::new(head) };
+            let got = ksys::spaceop::op_collect(&mut l, batch);
+            // (counted down in the hold that unlinked them)
+            SPACEOP_LINKED.fetch_sub(got as u64, Ordering::Relaxed);
+            got
+        }
+    };
+    let gone = space.op_release(&mut kmem::lazy_jobs(), token);
+    (n, gone)
+}
+
+/// The sleepers `w` collected are woken, then their lends to `holder` (the thread that ran the operation, if it is still to take them back) revoked, with no lock but the
+/// graph's. A frame of its own (KT13).
+#[inline(never)]
+fn wake_and_unlend(w: &[u64], holder: Option<u64>) {
+    super::wake::wake_ids(w);
+    if let Some(holder) = holder {
+        irq::off(|| {
+            thread::pi_op(|d, sink| {
+                for &t in w {
+                    ksys::spaceop::op_unlend(d, t, holder, sink);
+                }
+            })
+        });
+    }
+}
+
+/// The teardown of a process's space, before it waits for the shares of its cell (`lifecycle::teardown_memory`): every operation the space still has ends, and each
+/// one's sleepers are woken, so that none holds a share of the cell for ever (the holder that would have ended it is a thread of another process that gave up, or
+/// was killed with its call unmade). No new join is possible: the process is out of the table, so `proc_space` finds nothing. The lends the sleepers made are taken
+/// back by the sleepers themselves as they leave. Called with no lock held.
+pub(super) fn abandon_all(cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
+    loop {
+        let Some(token) = cell.lock().op_first() else {
+            break;
+        };
+        cell.lock().op_end(token);
+        loop {
+            let mut batch = [0u64; BATCH];
+            let (n, done) = collect_pass(cell, token, &mut batch);
+            if let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) {
+                wake_and_unlend(w, None);
+            }
+            if done {
+                break;
+            }
+            irq::window();
+        }
+    }
+}

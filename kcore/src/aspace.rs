@@ -132,6 +132,43 @@ pub struct PagerNeed {
     pub page: u64,
 }
 
+/// What a posted need is, by its `pager`: the kernel's remake loop is keyed on it (NR5; NR9 makes it the loop's one key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedKind {
+    /// A page of a pager's VMO (or of a swap area) that nobody has supplied.
+    Page,
+    /// A walk's fence (`FENCE_PAGER`): wait for `WALKS_ENDED` to move.
+    Fence,
+    /// A bounded look's budget ended (`LOOK_PAGER`): make the call again after a preemption point.
+    Look,
+    /// A call held off by the call of operation `token` on process `pid`'s address space (`SPACE_OP_PAGER`, NR5): wait for it to end, lending it the priority.
+    SpaceOp { pid: u64, token: u32 },
+}
+
+impl PagerNeed {
+    /// The need of a call that process `pid`'s address space refused for the range that operation `token` holds (NR5): `vmo.id` is the process, `page` the token.
+    pub const fn space_op(pid: u64, token: u32) -> PagerNeed {
+        PagerNeed {
+            pager: SPACE_OP_PAGER,
+            vmo: VmoRef { id: pid, uid: 0 },
+            page: token as u64,
+        }
+    }
+
+    /// What kind of need this is.
+    pub fn kind(&self) -> NeedKind {
+        match self.pager {
+            FENCE_PAGER => NeedKind::Fence,
+            LOOK_PAGER => NeedKind::Look,
+            SPACE_OP_PAGER => NeedKind::SpaceOp {
+                pid: self.vmo.id,
+                token: self.page as u32,
+            },
+            _ => NeedKind::Page,
+        }
+    }
+}
+
 /// A pager VMO's pager (MM9; OMM1): its number, the key its requests carry and its object, packed so that the VMO's record keeps its size (KT13). A
 /// pager's number is below 2^32 (`pager_create` refuses past it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,8 +300,9 @@ pub enum ProtectError {
     TooMany,
     /// Splitting at the edges would pass the job's limit on regions (`set_region_limit`): QUOTA.
     Quota,
-    /// Part of the range is being replaced (`replace_begin_in`, T306): RETRY, nothing changed; call again when the replacement is done.
-    Busy,
+    /// Part of the range is held by a call under way (a replacement, NR5): nothing changed; the caller waits for its end (the operation `AddressSpace::refused_by` names) and
+    /// makes the call again. (The token is not in the variant: an error of eight bytes instead of one made every function over it a frame larger, KT13.)
+    Held,
     /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
     Block,
 }
@@ -313,8 +351,11 @@ pub enum RegionError {
     TooMany,
     /// The address space already has as many regions as its job's limit allows (`set_region_limit`): QUOTA.
     Quota,
-    /// Part of the range is being unmapped or replaced by a call under way (T306): RETRY, nothing changed; call again.
+    /// A sibling mapped into a hole of the range a replacement holds (T306): the replacement's end finds it and the caller starts the pass again (NR6 removes it).
     Busy,
+    /// Part of the range is held by a call under way (NR5): nothing changed; the caller waits for that call's end (the operation `AddressSpace::refused_by` names) and
+    /// makes the call again. The one conflict that waits.
+    Held,
     /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
     Block,
     /// A replacement would take more than `REPLACE_MAX_OLD` regions away in its one swapping section (T306, X4): TOO_BIG, nothing changed.
@@ -2646,6 +2687,11 @@ pub const FENCE_PAGER: u64 = u64::MAX;
 /// with nothing changed and its look kept in the family's store, and the kernel makes the call again after a preemption point, so that the caller never
 /// sees it. No pager has this id either.
 pub const LOOK_PAGER: u64 = u64::MAX - 1;
+
+/// The pager of a `PagerNeed` that says a call was **held off by another call in flight on the address space** (NR5): an unmap, a protect or a REPLACE met a range
+/// that an unmap or a REPLACE holds. `PagerNeed::space_op` makes it; the kernel sleeps on the holder's list, lending it the priority, and makes the call again.
+/// No pager has this id either.
+pub const SPACE_OP_PAGER: u64 = u64::MAX - 2;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
@@ -10362,18 +10408,28 @@ struct Region {
     /// and later finds a region with another number (or none) at that start knows it was unmapped (and maybe replaced) meanwhile.
     gen: u64,
     /// Being unmapped in chunks (`unmap_begin`): a fault on it is `NoRegion`, a protect or a merge leaves it alone, `find_gap` and a map see it as
-    /// occupied, until `unmap_step` has taken its last page and removed it.
+    /// occupied, until `unmap_step` has taken its last page and removed it. The kind bit of `held` (NR5): a region with `held != 0` is dying (an unmap's) or
+    /// replacing (a replacement's).
     dying: bool,
     /// The key of the VMO's family (`Vmos::family_key`, T305 B): the kernel reaches the family's lock from it with no lookup in the store, so a fault
     /// takes no store lock (KERNEL-V1-SPEC 4.3). The region's reference on its VMO keeps the family alive while the region is there.
     fam: u64,
-    /// Being replaced (`process_map` with REPLACE, T306): the region is still the mapping a fault sees (a sibling reads the old contents until the
+    /// The call that holds the region (NR5): the token of the operation (`AddressSpace::op_begin`) that marked it, 0 for none. With `dying` it is an unmap's mark;
+    /// without, a replacement's (`process_map` with REPLACE, T306): the region is still the mapping a fault sees (a sibling reads the old contents until the
     /// replacement is made, never a hole), but its translations are being cleared in steps, so a fault that maps a page of it counts in
-    /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (RETRY).
-    /// The replacement's token (`AddressSpace::replace_begin_in`), 0 when none: a replacement swaps or puts back only the regions it marked.
-    replacing: u32,
+    /// `AddressSpace::refaults` and the clearing starts again. A replacement swaps or puts back only the regions it marked. A call that meets a held region
+    /// looks the token up in the space's operations: a **live** one is a call under way, which the refused call waits for; one with no live operation (`OP_ORPHAN`,
+    /// or the token of an operation that ended: its unmapper was killed) is an orphan, which an unmap goes on over as over any dying region and a replacement adopts.
+    held: u32,
     /// What kind of mapping this is (`Shape`): a LARGE VMO's (T318), a grow-down one (KLIM4). In a byte of its own so that the record does not grow a word.
     shape: Shape,
+}
+
+impl Region {
+    /// Held by a replacement (a region with `held` and not `dying`).
+    fn is_replacing(&self) -> bool {
+        self.held != 0 && !self.dying
+    }
 }
 
 /// The two kinds of mapping a `Region` may be besides the plain one, in a byte (so that a region does not grow a word):
@@ -10403,7 +10459,14 @@ impl Shape {
     }
     /// Are the two the same kind of mapping (LARGE, grows), whether either has been written or not?
     fn same_kind(self, other: Shape) -> bool {
-        (self.0 | 4) == (other.0 | 4)
+        (self.0 | 4 | 8) == (other.0 | 4 | 8)
+    }
+    /// Set in the fourth bit while a replacement holds a region it **adopted** from a killed unmapper (an orphan: it was dying); its abort makes it an orphan again.
+    fn adopted(self) -> bool {
+        self.0 & 8 != 0
+    }
+    fn with_adopted(self, on: bool) -> Shape {
+        Shape(self.0 & !8 | u8::from(on) << 3)
     }
     fn large(self) -> bool {
         self.0 & 1 != 0
@@ -10440,6 +10503,62 @@ impl TableCount {
 
     fn set(&self, n: u64) {
         self.0.store(n, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What an operation on a range of an address space is (NR5): the two calls that hold a range off for their length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// `process_unmap`: its regions are dying until its steps have taken them.
+    Unmap,
+    /// `process_map` with REPLACE: its regions are replacing until its swap or its abort.
+    Replace,
+}
+
+/// The token of a mark that no operation holds: a region of an unmap that nobody waits for (the kernel's own, the host tests'), or one a killed unmapper left and a
+/// replacement's abort gave back. It is never the token of an operation (`SpaceOps::begin` skips it), so the region is an orphan.
+pub const OP_ORPHAN: u32 = u32::MAX;
+
+/// One call in flight on a range of the space (NR5): the thread that runs it (the one a refused call lends its priority to), whether it has ended, and the head of the
+/// list of threads it holds off (`klock::waitlist::WaitList`, under the space's `AS` lock). An operation that has ended takes no more sleepers; it goes when its
+/// list is empty (`AddressSpace::op_release`).
+struct Op {
+    token: u32,
+    kind: OpKind,
+    tid: crate::sched::Tid,
+    ended: bool,
+    sleepers: crate::pager::WaitHead,
+}
+
+/// The operations in flight on one address space, sorted by token: a lookup is a binary search. Bounded by the calls that are in an unmap or a REPLACE of the space
+/// at once; each is made room for (`try_reserve`) and charged to the space's job as a region's record is (`op_begin`), before the call changes anything.
+struct SpaceOps {
+    ops: alloc::vec::Vec<Op>,
+    /// The token the next operation tries first (never 0 or `OP_ORPHAN`).
+    next: u32,
+}
+
+/// What one operation's record is charged in kernel bytes (OD201).
+const OP_RECORD_BYTES: u64 = core::mem::size_of::<Op>() as u64;
+
+impl SpaceOps {
+    const fn new() -> SpaceOps {
+        SpaceOps {
+            ops: alloc::vec::Vec::new(),
+            next: 1,
+        }
+    }
+
+    fn find(&self, token: u32) -> Result<usize, usize> {
+        self.ops.binary_search_by_key(&token, |o| o.token)
+    }
+
+    fn get(&self, token: u32) -> Option<&Op> {
+        self.find(token).ok().and_then(|i| self.ops.get(i))
+    }
+
+    fn get_mut(&mut self, token: u32) -> Option<&mut Op> {
+        self.find(token).ok().and_then(|i| self.ops.get_mut(i))
     }
 }
 
@@ -10480,7 +10599,7 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// (`PROCESS_RECORD_BYTES`).
     prune_ring: [PruneRec; PRUNE_RING],
     /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
-    /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
+    /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::held`).
     refaults: u64,
     /// Where the latest `REFAULT_RING` of those faults mapped (OD322): fault `k` (the count after it) at `(k - 1) % REFAULT_RING`, as the page number
     /// of the base of the window it may have mapped, its low bit set for a block slot (2 MiB) and clear for the fault-around window
@@ -10491,8 +10610,11 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// place ANYWHERE keeps `ANYWHERE_STACK_GAP_PAGES` away from, as page numbers (the user half is 2^27 pages); `(0, 0)` before the start (and for a stack that was not a
     /// region): the record is charged by its size (`PROCESS_RECORD_BYTES`), so it is kept small.
     main_stack: (u32, u32),
-    /// The last replacement token handed out (`replace_begin_in`; never 0).
-    replace_token: u32,
+    /// The calls in flight on this space's ranges (NR5): an unmap or a REPLACE each, found by the token its regions carry (`Region::held`). Under the space's `AS`
+    /// lock. A thread that a call holds off sleeps on the call's list and is woken by the call's end.
+    ops: SpaceOps,
+    /// The token of the operation whose range the last call refused with `Held` met (NR5): read by the caller, in the same hold of the space's lock.
+    refused_by: u32,
     /// The pages whose translations this space has taken away or downgraded since the last [`AddressSpace::take_batch`] (T312, OD158 (1), TLB2):
     /// every path that writes an entry to less notes it here, and the shootdown that follows flushes exactly these, by the ASIDs the space ran under.
     /// Under the space's `AS` lock like the rest of it.
@@ -10549,7 +10671,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             refaults: 0,
             refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
-            replace_token: 0,
+            ops: SpaceOps::new(),
+            refused_by: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
             futex_index: None,
         }
@@ -10615,7 +10738,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             refaults: 0,
             refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
-            replace_token: 0,
+            ops: SpaceOps::new(),
+            refused_by: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
             futex_index: None,
         }
@@ -10661,6 +10785,173 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let (vmo, key) = self.family_at(va).unwrap_or((VmoRef::NONE, 0));
         let s = mem.fam_keyed(vmo, key);
         self.split_at(s.vmos, va)
+    }
+
+    /// Begin an operation of `kind` run by thread `tid` on this space (NR5): made room for (`try_reserve`) and charged to the space's job in kernel bytes, as a region's
+    /// record is, before the call changes anything. Returns its token, which the call's regions carry (`Region::held`). `TooMany` (NO_MEMORY) or `Quota`: nothing changed.
+    pub fn op_begin(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        kind: OpKind,
+        tid: crate::sched::Tid,
+    ) -> Result<u32, RegionError> {
+        let mut token = self.ops.next;
+        // (at most one step per operation there is: each step passes one that has the token, and the two reserved values are skipped)
+        loop {
+            if token == 0 || token == OP_ORPHAN {
+                token = 1;
+            }
+            match self.ops.find(token) {
+                Ok(_) => token = token.wrapping_add(1),
+                Err(_) => break,
+            }
+        }
+        let at = self.ops.find(token).unwrap_or_else(|i| i);
+        self.ops
+            .ops
+            .try_reserve(1)
+            .map_err(|_| RegionError::TooMany)?;
+        if let Some(job) = self.meter {
+            jobs.ledger()
+                .charge(job, Resource::KernelBytes, OP_RECORD_BYTES)
+                .map_err(|e| {
+                    if e == crate::job::JobError::Exceeded {
+                        RegionError::Quota
+                    } else {
+                        RegionError::TooMany
+                    }
+                })?;
+        }
+        self.ops.ops.insert(
+            at,
+            Op {
+                token,
+                kind,
+                tid,
+                ended: false,
+                sleepers: crate::pager::WaitHead::new(),
+            },
+        );
+        self.ops.next = token.wrapping_add(1);
+        Ok(token)
+    }
+
+    /// `token` if it names a live operation (begun, not ended): the call it names is under way. An orphan's token, or 0, names none.
+    pub fn live_token(&self, token: u32) -> Option<u32> {
+        (token != 0 && self.ops.get(token).is_some_and(|o| !o.ended)).then_some(token)
+    }
+
+    /// The thread that runs live operation `token` (what a refused call lends its priority to), `None` once it has ended or if there never was one.
+    pub fn op_holder(&self, token: u32) -> Option<crate::sched::Tid> {
+        self.ops.get(token).filter(|o| !o.ended).map(|o| o.tid)
+    }
+
+    /// The kind of operation `token`, if the space has it.
+    pub fn op_kind(&self, token: u32) -> Option<OpKind> {
+        self.ops.get(token).map(|o| o.kind)
+    }
+
+    /// Operation `token` has ended (its regions are cleared or given back, or its unmapper was killed): a call refused for it afterwards finds its regions orphans or
+    /// gone, and joins no list. Whether the space had it. The sleepers it holds off are still on its list: [`AddressSpace::op_sleepers`] gives it, and
+    /// [`AddressSpace::op_release`] drops the record when it is empty.
+    pub fn op_end(&mut self, token: u32) -> bool {
+        match self.ops.get_mut(token) {
+            Some(o) => {
+                o.ended = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The head of operation `token`'s list of sleepers (live or ended). The caller wraps it in a `klock::waitlist::WaitList` for the length of its hold of the space.
+    pub fn op_sleepers(&mut self, token: u32) -> Option<&mut crate::pager::WaitHead> {
+        self.ops.get_mut(token).map(|o| &mut o.sleepers)
+    }
+
+    /// Drop the record of operation `token` once it has ended and holds no sleeper, and give its charge back. Whether it went.
+    pub fn op_release(&mut self, jobs: &mut dyn JobsAt, token: u32) -> bool {
+        let Ok(i) = self.ops.find(token) else {
+            return false;
+        };
+        if !self
+            .ops
+            .ops
+            .get(i)
+            .is_some_and(|o| o.ended && o.sleepers.is_empty())
+        {
+            return false;
+        }
+        self.drop_op(jobs, i);
+        true
+    }
+
+    /// An operation that was begun and then refused before it marked a region (a conflict, a refusal for room): its record goes with no sleeper, for none knew its token.
+    pub fn op_cancel(&mut self, jobs: &mut dyn JobsAt, token: u32) {
+        if let Ok(i) = self.ops.find(token) {
+            debug_assert!(
+                self.ops.ops.get(i).is_some_and(|o| o.sleepers.is_empty()),
+                "a cancelled operation has sleepers"
+            );
+            self.drop_op(jobs, i);
+        }
+    }
+
+    fn drop_op(&mut self, jobs: &mut dyn JobsAt, i: usize) {
+        self.ops.ops.remove(i);
+        if let Some(job) = self.meter {
+            jobs.ledger()
+                .credit(job, Resource::KernelBytes, OP_RECORD_BYTES);
+        }
+        // (the vector is not kept at the size of its busiest moment: a space with no call in flight holds none)
+        if self.ops.ops.is_empty() {
+            self.ops.ops = alloc::vec::Vec::new();
+        }
+    }
+
+    /// The operation whose range the last call refused with `Held` met (NR5); 0 if none.
+    pub fn refused_by(&self) -> u32 {
+        self.refused_by
+    }
+
+    /// The token of any operation the space still has (the teardown's: it ends every one and wakes what each holds off).
+    pub fn op_first(&self) -> Option<u32> {
+        self.ops.ops.first().map(|o| o.token)
+    }
+
+    /// `Held` if the range has a dying region and an unmap is still live (NR5): the mark is one word, and a second unmap took it over, so a region may look an orphan
+    /// while a live unmap is still to clear it. The REPLACE waits for that unmap, as for any holder; once none is live every dying region in the range is an orphan.
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's range was checked when it was inserted
+    fn held_by_live_unmap(&mut self, start: u64, end: u64) -> Result<(), RegionError> {
+        let Some(t) = self.live_unmap() else {
+            return Ok(());
+        };
+        let before = self
+            .regions
+            .range(..start)
+            .next_back()
+            .is_some_and(|(&s, r)| r.dying && s + r.pages * PAGE_SIZE > start);
+        if before || self.regions.range(start..end).any(|(_, r)| r.dying) {
+            self.refused_by = t;
+            return Err(RegionError::Held);
+        }
+        Ok(())
+    }
+
+    /// The token of an unmap operation that is live (not ended), if any: a walk of the calls in flight, which are few (NR5).
+    fn live_unmap(&self) -> Option<u32> {
+        self.ops
+            .ops
+            .iter()
+            .find(|o| !o.ended && o.kind == OpKind::Unmap)
+            .map(|o| o.token)
+    }
+
+    /// How many operations are in flight (a test's look).
+    pub fn ops_in_flight(&self) -> usize {
+        self.ops.ops.len()
     }
 
     /// The error for a table at its limit: QUOTA when the limit is the job's (`set_region_limit` lowered it), TooMany when it is the backstop.
@@ -10786,7 +11077,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 gen: self.next_gen,
                 dying: false,
                 fam: vmos.family_key(),
-                replacing: 0,
+                held: 0,
                 shape: Shape::of(vmos.is_large(vmo.id), false, perms.write),
             },
         );
@@ -11267,6 +11558,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .collect()
     }
 
+    /// The regions a call holds, in address order (tests and audits, NR5): each one's start, its pages, the token it carries and whether it is an unmap's (dying) mark.
+    pub fn region_marks(&self) -> alloc::vec::Vec<(u64, u64, u32, bool)> {
+        self.regions
+            .iter()
+            .filter(|(_, r)| r.held != 0)
+            .map(|(&s, r)| (s, r.pages, r.held, r.dying))
+            .collect()
+    }
+
     /// Split the region that contains `va` in two at `va` (page aligned): both halves hold a reference on the VMO, keep the permissions and
     /// take fresh generations (a fault looked up before the split must look again). Nothing happens when `va` is at a region's start or
     /// in no region. `Err(TooMany)` when the table of regions is full.
@@ -11289,7 +11589,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let lower_pages = (va - start) / PAGE_SIZE;
         let (vmo, vmo_page, perms, max_perms, pages, dying) =
             (r.vmo, r.vmo_page, r.perms, r.max_perms, r.pages, r.dying);
-        let replacing = r.replacing;
+        let (held, adopted) = (r.held, r.shape.adopted());
         self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
         vmos.maps_reserve(vmo.id)
             .map_err(|_| RegionError::TooMany)?;
@@ -11300,7 +11600,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             (vmo, vmo_page, perms, max_perms, pages, dying),
         );
         if let Some(up) = self.regions.get_mut(&va) {
-            up.replacing = replacing;
+            up.held = held;
+            up.shape = up.shape.with_adopted(adopted);
         }
         Ok(())
     }
@@ -11346,7 +11647,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 gen: upper_gen,
                 dying,
                 fam: vmos.family_key(),
-                replacing: 0,
+                held: 0,
                 shape: Shape::new(vmos.is_large(vmo.id), growsdown).with_written(written),
             },
         );
@@ -11390,8 +11691,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if !self.large_cuts_ok(start, end) {
             return Err(RegionError::Block);
         }
-        if self.replacing_in(start, end) {
-            return Err(RegionError::Busy);
+        if let Some(t) = self.replacing_in(start, end) {
+            {
+                self.refused_by = t;
+                return Err(RegionError::Held);
+            }
         }
         // (room for the splits this range needs, before anything changes: none at all for a range on region boundaries)
         let splits = self.splits_needed(start, end);
@@ -11407,7 +11711,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(e);
         }
-        let n = self.mark_dying(start, end);
+        // (no operation: the marks are made and cleared in this one call, which nobody can wait for; a token that names none)
+        let n = self.mark_dying(start, end, OP_ORPHAN);
         self.unmap_marked_in(mem, start, end);
         self.settle_regions(mem.ledger());
         Ok(n)
@@ -11445,8 +11750,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
     ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
-        if self.replacing_in(start, end) {
-            return Err(RegionError::Busy);
+        if let Some(t) = self.replacing_in(start, end) {
+            {
+                self.refused_by = t;
+                return Err(RegionError::Held);
+            }
         }
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
@@ -11454,7 +11762,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         self.split_at(vmos, start)?;
         self.split_at(vmos, end)?;
-        Ok(self.mark_dying(start, end))
+        // (no operation: the host tests' and the kernel's own unmaps, whose steps nobody waits for; a token that names none)
+        Ok(self.mark_dying(start, end, OP_ORPHAN))
     }
 
     /// Does cutting at `start` and at `end` split no block of a LARGE VMO's mapping (T318)? A cut inside a region of a LARGE VMO lies on a boundary of the
@@ -11471,19 +11780,35 @@ impl<F: PageTableFormat> AddressSpace<F> {
             })
     }
 
-    /// `unmap_begin` with the VMOs of the regions split reached through their families (T305 B).
+    /// `unmap_begin` with the VMOs of the regions split reached through their families (T305 B), for a kernel unmap that no call waits for (a thread's stack): the
+    /// regions are marked with no operation (`OP_ORPHAN`).
     pub fn unmap_begin_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         len: u64,
     ) -> Result<u64, RegionError> {
+        self.unmap_begin_op_in(mem, start, len, OP_ORPHAN)
+    }
+
+    /// `unmap_begin_in` for the call that operation `token` (`op_begin`) names: the regions are marked dying with the token, so that a call refused for them waits for
+    /// the operation's end (NR5). `Held(t)`: part of the range is held by a replacement's live operation `t`; nothing changes.
+    pub fn unmap_begin_op_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+        token: u32,
+    ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
         if !self.large_cuts_ok(start, end) {
             return Err(RegionError::Block);
         }
-        if self.replacing_in(start, end) {
-            return Err(RegionError::Busy);
+        if let Some(t) = self.replacing_in(start, end) {
+            {
+                self.refused_by = t;
+                return Err(RegionError::Held);
+            }
         }
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
@@ -11491,31 +11816,43 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         self.split_at_in(mem, start)?;
         self.split_at_in(mem, end)?;
-        Ok(self.mark_dying(start, end))
+        Ok(self.mark_dying(start, end, token))
     }
 
-    /// `unmap_begin` for the one region that starts at `start` (a length of 0 in the call): it is marked dying; returns where it ends.
+    /// `unmap_begin` for the one region that starts at `start` (a length of 0 in the call): it is marked dying; returns where it ends. No operation (`OP_ORPHAN`).
     pub fn unmap_region_begin(&mut self, start: u64) -> Result<u64, RegionError> {
+        self.unmap_region_begin_op(start, OP_ORPHAN)
+    }
+
+    /// `unmap_region_begin` for the call that operation `token` names (NR5).
+    pub fn unmap_region_begin_op(&mut self, start: u64, token: u32) -> Result<u64, RegionError> {
         let r = self.regions.get(&start).ok_or(RegionError::NoRegion)?;
         if r.dying {
             return Err(RegionError::NoRegion);
         }
-        if r.replacing != 0 {
-            return Err(RegionError::Busy);
+        if r.is_replacing() {
+            if let Some(t) = self.live_token(r.held) {
+                {
+                    self.refused_by = t;
+                    return Err(RegionError::Held);
+                }
+            }
         }
         let end = start.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
-        self.mark_dying(start, start.saturating_add(1));
+        self.mark_dying(start, start.saturating_add(1), token);
         Ok(end)
     }
 
-    /// Mark the regions that start in `[start, end)` dying; a new `gen` makes a fault that looked one up before find it stale. Allocates nothing.
-    fn mark_dying(&mut self, start: u64, end: u64) -> u64 {
+    /// Mark the regions that start in `[start, end)` dying under operation `token` (a mark of another call over a region is taken over: its marker's steps clear
+    /// the region all the same); a new `gen` makes a fault that looked one up before find it stale. Allocates nothing.
+    fn mark_dying(&mut self, start: u64, end: u64, token: u32) -> u64 {
         let (mut n, mut from) = (0u64, start);
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             let gen = self.next_gen;
             self.next_gen = self.next_gen.saturating_add(1);
             if let Some(r) = self.regions.get_mut(&s) {
                 r.dying = true;
+                r.held = token;
                 r.gen = gen;
             }
             n = n.saturating_add(1);
@@ -11765,8 +12102,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if !self.large_cuts_ok(start, end) {
             return Err(ProtectError::Block);
         }
-        if self.replacing_in(start, end) {
-            return Err(ProtectError::Busy);
+        if let Some(t) = self.replacing_in(start, end) {
+            {
+                self.refused_by = t;
+                return Err(ProtectError::Held);
+            }
         }
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
@@ -12084,8 +12424,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 cur + x.pages * PAGE_SIZE == next
                     && !x.dying
                     && !y.dying
-                    && x.replacing == 0
-                    && y.replacing == 0
+                    && x.held == 0
+                    && y.held == 0
                     && x.vmo == y.vmo
                     && x.koid == y.koid
                     && x.vmo_page + x.pages == y.vmo_page
@@ -12416,19 +12756,22 @@ impl<F: PageTableFormat> AddressSpace<F> {
         n
     }
 
-    /// Is any region that overlaps `[start, end)` being replaced (T306)?
+    /// The live operation (NR5) that holds a region that overlaps `[start, end)` replacing (T306): its token, for the call that is refused to wait on. A replacing
+    /// region whose operation is not live (none is: a replacement ends its operation only after its abort or its swap) does not hold a range off.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
-    fn replacing_in(&self, start: u64, end: u64) -> bool {
+    fn replacing_in(&self, start: u64, end: u64) -> Option<u32> {
         let below = self
             .regions
             .range(..start)
             .next_back()
-            .is_some_and(|(&s, r)| s + r.pages * PAGE_SIZE > start && r.replacing != 0);
-        below
-            || self
-                .regions
+            .filter(|(&s, r)| s + r.pages * PAGE_SIZE > start && r.is_replacing())
+            .and_then(|(_, r)| self.live_token(r.held));
+        below.or_else(|| {
+            self.regions
                 .range(start..end)
-                .any(|(_, r)| r.replacing != 0)
+                .filter(|(_, r)| r.is_replacing())
+                .find_map(|(_, r)| self.live_token(r.held))
+        })
     }
 
     /// How many faults have mapped a page of a region being replaced (see `refaults`); a replacement compares it across its steps.
@@ -12458,19 +12801,20 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (lo, lo + len)
     }
 
-    /// The regions that overlap `[start, end)`: how many, and whether one of them is dying or being replaced.
+    /// The regions that overlap `[start, end)`: how many, and the live operation (NR5) of one of them that is held, dying or replacing, if there is one. A held region
+    /// whose operation is not live is an orphan (its unmapper was killed): it is counted, and the replacement that meets it adopts it.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
-    fn overlapping(&self, start: u64, end: u64) -> (usize, bool) {
-        let (mut n, mut busy) = (0usize, false);
+    fn overlapping(&self, start: u64, end: u64) -> (usize, Option<u32>) {
+        let (mut n, mut busy) = (0usize, None);
         if let Some((&s, r)) = self.regions.range(..start).next_back() {
             if s + r.pages * PAGE_SIZE > start {
                 n += 1;
-                busy |= r.dying || r.replacing != 0;
+                busy = busy.or_else(|| self.live_token(r.held));
             }
         }
         for (_, r) in self.regions.range(start..end) {
             n += 1;
-            busy |= r.dying || r.replacing != 0;
+            busy = busy.or_else(|| self.live_token(r.held));
         }
         (n, busy)
     }
@@ -12479,26 +12823,49 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// `[start, start + len)` are split at its edges and marked **replacing**, and the records the call will need at its peak are charged. Nothing a
     /// sibling sees changes: a replacing region is still the mapping its faults find. Then `replace_clear_step` clears its translations a batch at a
     /// time, and `replace_prepare_in` and `replace_swap_in` swap the regions for the new one in one section; `replace_abort_in` puts everything
-    /// back. Returns the replacement's token, which the end and the abort name. `Busy`: part of the range is being unmapped or replaced already;
-    /// `Wide`: more than `REPLACE_MAX_OLD` regions overlap it. Nothing changes on `Err`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k regions overlap the range and are among the `have` there are
+    /// back. Returns the replacement's token, which the end and the abort name: an operation begun here (`op_begin`, held by no thread: the host tests' form).
+    /// `Held(t)`: part of the range is held by the live call of operation `t` (an unmap or another replacement); the caller waits for it. Orphaned dying regions
+    /// (their unmapper was killed) are adopted. `Wide`: more than `REPLACE_MAX_OLD` regions overlap it. Nothing changes on `Err`.
     pub fn replace_begin_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         len: u64,
     ) -> Result<u32, RegionError> {
+        let token = self.op_begin(mem.ledger(), OpKind::Replace, 0)?;
+        match self.replace_begin_op_in(mem, start, len, token) {
+            Ok(()) => Ok(token),
+            Err(e) => {
+                self.op_cancel(mem.ledger(), token);
+                Err(e)
+            }
+        }
+    }
+
+    /// `replace_begin_in` for the call that operation `token` (`op_begin`) names: the regions are marked with it. See there.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k regions overlap the range and are among the `have` there are
+    pub fn replace_begin_op_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+        token: u32,
+    ) -> Result<(), RegionError> {
         let end = Self::range_end(start, len)?;
         if !self.large_cuts_ok(start, end) {
             return Err(RegionError::Block);
         }
         let (k, busy) = self.overlapping(start, end);
-        if busy {
-            return Err(RegionError::Busy);
+        if let Some(t) = busy {
+            {
+                self.refused_by = t;
+                return Err(RegionError::Held);
+            }
         }
         if k > REPLACE_MAX_OLD {
             return Err(RegionError::Wide);
         }
+        self.held_by_live_unmap(start, end)?;
         // the most regions at once: the splits at the edges while the old regions are there, or, with none there (k = 0, and then no split), the new one
         let splits = self.splits_needed(start, end);
         let have = self.regions.len();
@@ -12516,19 +12883,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(e);
         }
-        self.replace_token = match self.replace_token.wrapping_add(1) {
-            0 => 1,
-            t => t,
-        };
-        let token = self.replace_token;
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             if let Some(r) = self.regions.get_mut(&s) {
-                r.replacing = token;
+                // (an orphan, a dying region whose unmapper was killed, is adopted: it is one of the old regions the swap takes, and an abort makes it an orphan again)
+                r.shape = r.shape.with_adopted(r.dying);
+                r.dying = false;
+                r.held = token;
             }
             from = s.saturating_add(1);
         }
-        Ok(token)
+        Ok(())
     }
 
     /// Merge back what a replacement split at `start` and `end` (T306), with no allocation (`merge_near_in` needs a list, and a refused
@@ -12640,7 +13005,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
         }
         for (&s, r) in self.regions.range(start..end) {
-            if r.replacing != token || r.dying || s + r.pages * PAGE_SIZE > end {
+            if r.held != token || r.dying || s + r.pages * PAGE_SIZE > end {
                 return Err(RegionError::Busy);
             }
             k += 1;
@@ -12739,7 +13104,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 gen: self.next_gen,
                 dying: false,
                 fam,
-                replacing: 0,
+                held: 0,
                 shape: Shape::of(large, false, perms.write),
             },
         );
@@ -12767,11 +13132,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
         while let Some(s) = self
             .regions
             .range(from..end)
-            .find(|(_, r)| r.replacing == token)
+            .find(|(_, r)| r.held == token)
             .map(|(&s, _)| s)
         {
             if let Some(r) = self.regions.get_mut(&s) {
-                r.replacing = 0;
+                if r.shape.adopted() {
+                    // (put back as it was: dying, held by no live call)
+                    r.shape = r.shape.with_adopted(false);
+                    r.dying = true;
+                    r.held = OP_ORPHAN;
+                } else {
+                    r.held = 0;
+                }
             }
             from = s.saturating_add(1);
         }
@@ -13354,7 +13726,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     #[inline(never)]
     fn fault_map_check(&mut self, plan: &FaultPlan) -> Result<(), FaultMapError> {
         let replacing = match self.regions.get(&plan.start) {
-            Some(r) if r.gen == plan.gen => r.replacing != 0,
+            Some(r) if r.gen == plan.gen => r.is_replacing(),
             _ => return Err(FaultMapError::Stale),
         };
         if replacing {
@@ -13634,6 +14006,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// table shares the kernel's upper half.
     pub fn finish_destroy_user<M: PhysMem>(self, mm: &mut Mm<M>) {
         self.table.destroy_user(mm);
+    }
+
+    /// `finish_destroy_user` on a space the caller keeps (NR5: the kernel's teardown passes the space by reference, which holds one copy of it on the stack, not
+    /// three, KT13): its table is freed, and what stays is a vacant one.
+    pub fn finish_destroy_user_in_place<M: PhysMem>(&mut self, mm: &mut Mm<M>) {
+        core::mem::replace(&mut self.table, PageTable::vacant()).destroy_user(mm);
     }
 
     /// Unmap everything and free the tables.

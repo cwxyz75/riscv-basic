@@ -915,6 +915,9 @@ pub fn app_main() -> i32 {
         // KLIM4 follow-up: threads with a stack of more than one slice of page tables (130 MiB: `ksys::TABLE_CHUNK_PAGES` is 128 MiB), made and ended three times:
         // the tables are built and freed in slices; 0 when each ran and ended, 900 + the step otherwise
         172 => return big_stack_threads(),
+        // NR5: a stranger that unmaps a range of its parent's space on command (the parent's process handle comes with a 16-byte record, address and length): it says
+        // `r` when it has the handle, then, on a byte from the parent, makes the call once and says its status on the channel
+        173 => return space_unmapper(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -3040,6 +3043,33 @@ fn cloned_signaller() -> i32 {
 /// status is `thread_set_sched`'s, or a refused sleep's); `b'P'` at priority `a` (0: as it is), store an increasing 64-bit count at o1, sleeping `c` ms
 /// between two stores (0: none), for `b` ms or until the word at o2 is not 0 (a1 is how many stores, a2 the longest store in ms: OMM2's writers that a
 /// walk's fence holds off). The process ends when the channel closes or a command is not one of these.
+fn space_unmapper() -> i32 {
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let (mut b, mut got) = ([0u8; 16], [0u64; 1]);
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 16, got.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 1;
+    }
+    let word = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b[at..at + 8]);
+        u64::from_le_bytes(w)
+    };
+    let (target, addr, len) = (got[0], word(0), word(8));
+    rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let mut go = [0u8; 1];
+    rt::sys::channel_read(rt::BOOTSTRAP, go.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+    let r = rt::sys::process_unmap_range(target, addr, len);
+    let st = (r.status as i32).to_le_bytes();
+    rt::sys::channel_write(rt::BOOTSTRAP, st.as_ptr(), 4, core::ptr::null(), 0);
+    0
+}
+
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {

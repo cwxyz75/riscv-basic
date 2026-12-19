@@ -107,6 +107,10 @@ pub trait Machine {
     fn current_tid(&self) -> Tid {
         0
     }
+    /// A call on process `pid`'s ranges was refused because the call of operation `token` holds them (an unmap or a REPLACE under way, NR5): the thread posts the need
+    /// that the kernel's remake keys on, so that it sleeps until that call ends (lending it its priority) and makes the call again, the caller seeing no refusal. The
+    /// default (the host tests) posts nothing.
+    fn held_off(&mut self, _pid: u64, _token: u32) {}
     /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
     /// know it (it has ended) or there is no scheduler.
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
@@ -1387,6 +1391,9 @@ pub struct UnmapCall {
     pub tpid: u64,
     pub start: u64,
     pub end: u64,
+    /// The operation the call runs as (`AddressSpace::op_begin`, NR5): its regions carry the token, and a call refused for them waits for the operation's end
+    /// (`space_op_end`).
+    pub token: u32,
 }
 
 /// Mappings one unmap step clears at most, and the page-table entries it may look at (T207 PR 3b).
@@ -1482,22 +1489,26 @@ fn unmap_range_begin<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     start: u64,
-    len: u64,
-) -> Result<(), Status> {
+    (len, token): (u64, u32),
+) -> Result<(), kcore::aspace::RegionError> {
     let splits = aspace.splits_for(start, len);
-    aspace
-        .reserve_regions(mem.ledger(), splits)
-        .map_err(region_status)?;
-    if let Err(x) = aspace.unmap_begin_in(mem, start, len) {
+    aspace.reserve_regions(mem.ledger(), splits)?;
+    if let Err(x) = aspace.unmap_begin_op_in(mem, start, len, token) {
         aspace.settle_regions(mem.ledger());
-        return Err(match x {
-            kcore::aspace::RegionError::TooMany => Status::NoMemory,
-            kcore::aspace::RegionError::Quota => Status::Quota,
-            kcore::aspace::RegionError::Busy => Status::Retry,
-            _ => Status::InvalidArgs,
-        });
+        return Err(x);
     }
     Ok(())
+}
+
+/// The status of a refusal of the regions of an unmap, and the need a call held off posts (NR5).
+fn unmap_status(x: kcore::aspace::RegionError) -> Status {
+    match x {
+        kcore::aspace::RegionError::TooMany => Status::NoMemory,
+        kcore::aspace::RegionError::Quota => Status::Quota,
+        // (the caller posted the need: the kernel makes the call again after the holder's end)
+        kcore::aspace::RegionError::Held => Status::Retry,
+        _ => Status::InvalidArgs,
+    }
 }
 
 /// `process_unmap`, first part: resolve and check the arguments, split the regions at the edges and mark the ones inside dying. Every failure is
@@ -1511,7 +1522,13 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     c.end();
     let tpid = map_target(&c.objs, c.handles, a[0])?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
-    let CallCtx { mem, spaces, .. } = c;
+    let me = c.machine.current_tid();
+    let CallCtx {
+        mem,
+        spaces,
+        machine,
+        ..
+    } = c;
     let space = spaces.get_mut(tpid);
     // length 0: the region that starts at `vaddr`, whole (the original call). Otherwise (MM7) every page of `[vaddr, vaddr + length)`:
     // holes are fine, regions are split at the edges.
@@ -1519,25 +1536,56 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
         if whole_region_in_stack_arena(space, a[1]) {
             return Err(Status::InvalidArgs);
         }
-        let end = space.unmap_region_begin(a[1]).map_err(|x| match x {
-            kcore::aspace::RegionError::Busy => Status::Retry,
-            _ => Status::InvalidArgs,
-        })?;
-        return Ok(UnmapCall {
+    } else if !in_user_range(a[1], a[2]) || in_stack_arena(a[1], a[2]) {
+        return Err(Status::InvalidArgs);
+    }
+    match unmap_op(space, mem, (a[1], a[2]), me) {
+        Ok((end, token)) => Ok(UnmapCall {
             tpid,
             start: a[1],
             end,
-        });
+            token,
+        }),
+        Err((status, held_by)) => {
+            if let Some(t) = held_by {
+                machine.held_off(tpid, t);
+            }
+            Err(status)
+        }
     }
-    if !in_user_range(a[1], a[2]) || in_stack_arena(a[1], a[2]) {
-        return Err(Status::InvalidArgs);
+}
+
+/// What a refused call of the space's operations answers: its status, and the operation that held its range when that was the reason (the need to post).
+type Refusal = (Status, Option<u32>);
+
+/// The unmap's operation and its marks (NR5): the call is an operation of the space from here, its record made room for and charged first, so that nothing has
+/// changed when there is none; `(end, token)`. A frame of its own (KT13).
+#[inline(never)]
+fn unmap_op<M: PhysMem>(
+    space: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    (start, len): (u64, u64),
+    me: Tid,
+) -> Result<(u64, u32), Refusal> {
+    let token = space
+        .op_begin(mem.ledger(), kcore::aspace::OpKind::Unmap, me)
+        .map_err(|x| (unmap_status(x), None))?;
+    let begun = if len == 0 {
+        space.unmap_region_begin_op(start, token)
+    } else {
+        unmap_range_begin(space, mem, start, (len, token)).map(|()| start.saturating_add(len))
+    };
+    match begun {
+        Ok(end) => Ok((end, token)),
+        Err(x) => {
+            let held_by = space.refused_by();
+            space.op_cancel(mem.ledger(), token);
+            Err((
+                unmap_status(x),
+                (x == kcore::aspace::RegionError::Held).then_some(held_by),
+            ))
+        }
     }
-    unmap_range_begin(space, mem, a[1], a[2])?;
-    Ok(UnmapCall {
-        tpid,
-        start: a[1],
-        end: a[1].saturating_add(a[2]),
-    })
 }
 
 /// One step of the unmap: clear a batch of mappings, have every hart drop its translations, then give back the references of the regions that
@@ -1579,6 +1627,23 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
 /// How many pages of address space one slice of building or freeing page tables covers (64 leaf tables, 128 MiB): a huge sparse mapping's tables are
 /// built and freed in slices with the locks let go between them, so that no section is proportional to what the process mapped (X4, T297).
 pub const TABLE_CHUNK_PAGES: u64 = if cfg!(miri) { 512 * 2 } else { 512 * 64 };
+
+/// The call that ran operation `token` on process `tpid`'s space has ended (NR5: an unmap's steps are done or stopped, a replacement's swap or abort has run): the
+/// operation ends, so a call that finds its regions marked finds an orphan or nothing and no longer waits, and its record goes. **For a caller with no thread to wake**
+/// (the host tests, which have no sleeper): the kernel's calls end it with `user::spaceop::ended`, which wakes the threads the operation held off, in batches with no
+/// lock held. A target that is gone has nothing to end.
+pub fn process_op_end<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, tpid: u64, token: u32) {
+    let c = &mut c.call();
+    c.end();
+    let CallCtx {
+        procs, mem, spaces, ..
+    } = c;
+    if target_present(*procs, spaces, &mut **mem, tpid) {
+        let space = spaces.get_mut(tpid);
+        space.op_end(token);
+        space.op_release(mem.ledger(), token);
+    }
+}
 
 /// The end of the unmap, one slice at a time: the page tables of the range that hold nothing and that no region needs are freed and credited to the
 /// process's job (T297: a region's tables are built and charged when it is mapped, and stay while a region needs them, a mapping that was split
@@ -2043,7 +2108,7 @@ pub struct ReplaceCall {
     pub start: u64,
     pub end: u64,
     /// The token of the replacement's mark (`AddressSpace::replace_begin_in`): its end and its abort touch only the regions it marked.
-    token: u32,
+    pub token: u32,
     cursor: u64,
     /// The target's `refaults` when the clearing pass began: a fault that mapped a page of the range since makes the pass start again.
     seen: u64,
@@ -2059,7 +2124,9 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
     match x {
         kcore::aspace::RegionError::Quota => Status::Quota,
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
-        kcore::aspace::RegionError::Busy => Status::Retry,
+        // (a sibling mapped into a hole of the range: the end's, which the caller starts again; NR6. A call held off by another call's operation: the caller has posted
+        // the need and the kernel makes the call again, `process_replace_begin`)
+        kcore::aspace::RegionError::Busy | kcore::aspace::RegionError::Held => Status::Retry,
         kcore::aspace::RegionError::Wide => Status::TooBig,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
@@ -2095,6 +2162,29 @@ fn replace_admitted<M: PhysMem, X: Machine>(
     Ok(perms)
 }
 
+/// The REPLACE's operation and its marks (NR5): the call is an operation of the space from here, its record made room for and charged first, so that nothing has
+/// changed when there is none. A frame of its own (KT13).
+#[inline(never)]
+fn replace_op<M: PhysMem>(
+    space: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    (start, len): (u64, u64),
+    me: Tid,
+) -> Result<u32, Refusal> {
+    let token = space
+        .op_begin(mem.ledger(), kcore::aspace::OpKind::Replace, me)
+        .map_err(|x| (replace_status(x), None))?;
+    if let Err(x) = space.replace_begin_op_in(mem, start, len, token) {
+        let held_by = space.refused_by();
+        space.op_cancel(mem.ledger(), token);
+        return Err((
+            replace_status(x),
+            (x == kcore::aspace::RegionError::Held).then_some(held_by),
+        ));
+    }
+    Ok(token)
+}
+
 /// `process_map` with REPLACE (T306), first part, in one section: every check of the mapping, then the regions in the range split at its edges and marked
 /// replacing (`AddressSpace::replace_begin_in`), the records the call needs charged. A sibling sees the old mapping throughout. Every refusal of the
 /// arguments is here; the end checks them again (a handle may be closed between).
@@ -2107,11 +2197,23 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     let (tpid, _, _, _, _) = replace_check(c, &a)?;
-    let CallCtx { mem, spaces, .. } = c;
+    let me = c.machine.current_tid();
+    let CallCtx {
+        mem,
+        spaces,
+        machine,
+        ..
+    } = c;
     let space = spaces.get_mut(tpid);
-    let token = space
-        .replace_begin_in(&mut **mem, a[2], a[4])
-        .map_err(replace_status)?;
+    let token = match replace_op(space, mem, (a[2], a[4]), me) {
+        Ok(token) => token,
+        Err((status, held_by)) => {
+            if let Some(t) = held_by {
+                machine.held_off(tpid, t);
+            }
+            return Err(status);
+        }
+    };
     Ok(ReplaceCall {
         tpid,
         start: a[2],
@@ -2390,6 +2492,7 @@ fn replace_run<M: PhysMem, X: Machine>(
     if r.is_err() {
         process_replace_abort(c, &call);
     }
+    process_op_end(c, call.tpid, call.token);
     r
 }
 
@@ -2404,6 +2507,7 @@ fn process_unmap_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, a: [u64;
             Err(s) => break Err(s),
         }
     };
+    process_op_end(c, call.tpid, call.token);
     if r.is_ok() {
         process_unmap_end(c, call);
     }
@@ -2430,14 +2534,32 @@ fn target_forbids_code<M: PhysMem, X: Machine>(
     Ok(!c.mem.ledger().at(|j| j.may_make_exec(tjob)))
 }
 
-/// `process_protect`, first part: every check, the split, and the new permissions of the regions. Every failure is here.
-pub fn process_protect_begin<M: PhysMem, X: Machine>(
-    c: &mut impl AsCall<M, X>,
-    a: [u64; 6],
-) -> Result<ProtectCall, Status> {
-    let c = &mut c.call();
-    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.end();
+/// The protect's begin over the space and the refusal it makes (NR5): the status and, for a range a call holds, that call's operation. A frame of its own (KT13).
+#[inline(never)]
+fn protect_op<M: PhysMem>(
+    space: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    (vaddr, length): (u64, u64),
+    (perms, no_make_exec): (Perms, bool),
+) -> Result<(), Refusal> {
+    space
+        .protect_begin_policed(mem, vaddr, length, perms, no_make_exec)
+        .map_err(|x| match x {
+            kcore::aspace::ProtectError::Denied => (Status::AccessDenied, None),
+            kcore::aspace::ProtectError::TooMany => (Status::NoMemory, None),
+            kcore::aspace::ProtectError::Quota => (Status::Quota, None),
+            kcore::aspace::ProtectError::Held => (Status::Retry, Some(space.refused_by())),
+            _ => (Status::InvalidArgs, None),
+        })
+}
+
+/// `process_protect`'s checks before the space is touched: the target, the flags and the range, the target ready, and whether its job may make code (DL3, OD423: a
+/// read of the lock-free policy; a protect that raises a mapping to execute asks it). A frame of its own (KT13).
+#[inline(never)]
+fn protect_check<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    a: &[u64; 6],
+) -> Result<(u64, bool), Status> {
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
     let tpid = map_target(&c.objs, c.handles, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
@@ -2447,20 +2569,38 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
         return Err(Status::InvalidArgs);
     }
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
-    // (DL3, OD423: whether the target's job may make executable memory: a read of the lock-free policy; a protect that raises a mapping to execute asks it)
-    let no_make_exec = target_forbids_code(c, tpid)?;
-    let CallCtx { mem, spaces, .. } = c;
+    Ok((tpid, target_forbids_code(c, tpid)?))
+}
+
+/// `process_protect`, first part: every check, the split, and the new permissions of the regions. Every failure is here.
+pub fn process_protect_begin<M: PhysMem, X: Machine>(
+    c: &mut impl AsCall<M, X>,
+    a: [u64; 6],
+) -> Result<ProtectCall, Status> {
+    let c = &mut c.call();
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.end();
+    let (vaddr, length, flags) = (a[1], a[2], a[3]);
+    let (tpid, no_make_exec) = protect_check(c, &a)?;
+    let CallCtx {
+        mem,
+        spaces,
+        machine,
+        ..
+    } = c;
     let perms = flag_perms(flags);
-    spaces
-        .get_mut(tpid)
-        .protect_begin_policed(mem, vaddr, length, perms, no_make_exec)
-        .map_err(|x| match x {
-            kcore::aspace::ProtectError::Denied => Status::AccessDenied,
-            kcore::aspace::ProtectError::TooMany => Status::NoMemory,
-            kcore::aspace::ProtectError::Quota => Status::Quota,
-            kcore::aspace::ProtectError::Busy => Status::Retry,
-            _ => Status::InvalidArgs,
-        })?;
+    if let Err((status, held_by)) = protect_op(
+        spaces.get_mut(tpid),
+        mem,
+        (vaddr, length),
+        (perms, no_make_exec),
+    ) {
+        // (a replacement holds the range: the need is posted, and the kernel makes the call again after its end; NR5)
+        if let Some(t) = held_by {
+            machine.held_off(tpid, t);
+        }
+        return Err(status);
+    }
     Ok(ProtectCall {
         tpid,
         cursor: vaddr,
