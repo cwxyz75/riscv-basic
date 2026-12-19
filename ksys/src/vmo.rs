@@ -734,8 +734,8 @@ fn vmo_rw_in<M: PhysMem>(
     let (offset, buf, len) = (a[1], a[2], a[3]);
     let len = rw_range(mem, id, offset, len)?;
     if writing {
-        write_claim(mem, id, job)?;
         let data = copy_from_user_in(aspace, mem, buf, len)?;
+        write_claim(mem, id, job)?;
         vmo_write_bytes(mem, id, offset, &data)
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))

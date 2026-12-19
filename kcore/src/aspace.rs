@@ -3227,7 +3227,9 @@ impl Vmos {
             self.look_note(id, key.0, m, meter);
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            v.maps.insert_reserved(key, m);
+            if let Some(old) = v.maps.insert_reserved(key, m) {
+                v.exec_maps = v.exec_maps.saturating_sub(u32::from(old.executable()));
+            }
             v.exec_maps = v.exec_maps.saturating_add(u32::from(m.executable()));
         }
     }
@@ -6898,6 +6900,8 @@ impl Vmos {
         pages: u64,
         mode: ChildMode,
     ) {
+        // (T384: the source's family was let go between the prepare and here: a write under the policy in that window marked the source, and the child shows its bytes)
+        self.inherit_code_mark(source, child);
         let link = match mode {
             ChildMode::Private => {
                 let place = self.vmo(child).map_or(0, |c| c.uid);
@@ -12206,7 +12210,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(ProtectError::TooMany);
         }
-        self.protect_set(mem, start, end, (perms, no_make_exec));
+        self.protect_set(mem, start, end, perms);
         self.merge_near_in(mem, start, end);
         self.settle_regions(mem.ledger());
         Ok(())
@@ -12275,9 +12279,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             else {
                 return Err(ProtectError::NotMapped);
             };
-            let vmos = &*mem.fam_keyed(r.vmo, r.fam).vmos;
+            let vmos = &mut *mem.fam_keyed(r.vmo, r.fam).vmos;
             let cur = r.perms.get();
-            if perms.write && !cur.write && vmos.is_exec_mapped(r.vmo.id)
+            // (a region made writable marks its VMO here, in the section that looked: a mapping of it made executable in another space meanwhile is refused by the mark.
+            // The mark stays if a later check of the call refuses: it only ever refuses more)
+            if perms.write && !cur.write && !vmos.claim_code_write(r.vmo.id)
                 || perms.exec && !cur.exec && vmos.code_written(r.vmo.id)
             {
                 return Err(ProtectError::Denied);
@@ -12295,7 +12301,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         end: u64,
-        (perms, no_make_exec): (Perms, bool),
+        perms: Perms,
     ) {
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
@@ -12312,11 +12318,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
             // (DL3: a mapping that was writable at any time remembers it)
             r.shape = r.shape.with_written(perms.write);
             r.gen = gen;
-            // (T384: under the code-creation policy a region made writable marks its VMO written, for good: the check was made, and nothing after it fails)
-            if no_make_exec && perms.write {
-                let (vmo, fam) = (r.vmo, r.fam);
-                mem.fam_keyed(vmo, fam).vmos.claim_code_write(vmo.id);
-            }
             // (NR7: the VMO's list of mappings says whether the region is writable; the family's lock, after the space's, for this one entry)
             let (vmo, fam) = (r.vmo, r.fam);
             mem.fam_keyed(vmo, fam).vmos.maps_set_perms(
