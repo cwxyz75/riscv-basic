@@ -7,7 +7,9 @@
 use kcore::aspace::VmoRef;
 use kcore::donate::{self, host::HostGraph, Kind};
 use kcore::fence::{VecSleepers, BATCH};
-use ksys::spaceop::{op_collect, op_join, op_leave, op_unlend, Entered};
+use ksys::spaceop::{
+    op_collect, op_join, op_leave, op_take_back, op_unlend, settle, Entered, Waited,
+};
 use std::collections::HashMap;
 
 const HOLDER: u64 = 10;
@@ -227,5 +229,92 @@ fn a_holder_that_left_the_graph_still_wakes_its_sleepers_and_they_leave_cleanly(
     leave(&mut s, &d, 1);
     assert!(!asleep(&s, 1));
     assert_eq!(donate::target(&d, 1), None);
+    d.audit().unwrap();
+}
+
+/// The kernel's decision at the end of a wait (`spaceop::wait`): a kill gives up, whatever else; a wake by the end makes the call again and leaves a pending interrupt
+/// for the next wait; an interrupt with no wake answers INTERRUPTED (and is taken); nothing at all is a spurious wake and the call is made again.
+#[test]
+fn a_wait_ends_as_killed_remade_or_interrupted() {
+    let mut taken = false;
+    assert_eq!(
+        settle(true, true, || {
+            taken = true;
+            true
+        }),
+        Waited::Killed
+    );
+    assert!(!taken, "a kill takes no interrupt");
+    assert_eq!(
+        settle(false, true, || {
+            taken = true;
+            true
+        }),
+        Waited::Remake
+    );
+    assert!(!taken, "a wake by the end leaves the interrupt pending");
+    assert_eq!(
+        settle(false, false, || {
+            taken = true;
+            true
+        }),
+        Waited::Interrupted
+    );
+    assert!(taken);
+    assert_eq!(
+        settle(false, false, || false),
+        Waited::Remake,
+        "a spurious wake"
+    );
+}
+
+/// An interrupted sleeper (the kernel's slow `leave`: not woken, still linked): off the list in the hold of the space, its lend gone, the holder back to its own
+/// priority, and the end that follows finds nobody (nothing is woken twice). The sleeper's own call then answers INTERRUPTED (`settle`).
+#[test]
+fn an_interrupted_sleeper_leaves_the_list_and_its_lend_and_the_end_wakes_nobody() {
+    let (mut s, d) = world(&[(1, 50), (2, 40)]);
+    assert_eq!(enter(&mut s, &d, 1, 1), Entered::Lent);
+    assert_eq!(enter(&mut s, &d, 2, 1), Entered::Lent);
+    assert_eq!(donate::eff(&d, HOLDER), Some(50));
+    // 1 is interrupted: not woken, so it takes itself off
+    assert!(!s.lists[&1].woken(s.node[&1].1));
+    leave(&mut s, &d, 1);
+    assert!(!asleep(&s, 1));
+    assert_eq!(donate::target(&d, 1), None);
+    assert_eq!(
+        donate::eff(&d, HOLDER),
+        Some(40),
+        "the holder keeps only 2's lend"
+    );
+    assert_eq!(settle(false, false, || true), Waited::Interrupted);
+    assert_eq!(
+        end_op(&mut s, &d, 1, HOLDER),
+        vec![2],
+        "the end wakes the one left"
+    );
+    d.audit().unwrap();
+}
+
+/// The target's teardown collects every sleeper with no holder to take lends back from (`abandon_all`): a sleeper that was on its slow leave meanwhile finds its
+/// operation gone and takes its own lend back (review finding 2): no lend outlives the wait.
+#[test]
+fn a_sleeper_collected_by_the_teardown_takes_its_own_lend_back() {
+    let (mut s, d) = world(&[(1, 50)]);
+    assert_eq!(enter(&mut s, &d, 1, 1), Entered::Lent);
+    // the teardown: the operation ends, its sleepers are collected, nobody unlends (no holder is named)
+    s.holders.remove(&1);
+    let mut out = [0u64; BATCH];
+    let n = op_collect(s.lists.get_mut(&1).unwrap(), &mut out);
+    assert_eq!(n, 1);
+    assert_eq!(
+        donate::eff(&d, HOLDER),
+        Some(50),
+        "nobody took the lend back"
+    );
+    // the sleeper's leave: the operation is gone, so it takes its own lend back
+    s.node.remove(&1);
+    op_take_back(&d, 1, &mut |_| {});
+    assert_eq!(donate::target(&d, 1), None);
+    assert_eq!(donate::eff(&d, HOLDER), Some(5));
     d.audit().unwrap();
 }

@@ -1567,9 +1567,13 @@ fn unmap_op<M: PhysMem>(
     (start, len): (u64, u64),
     me: Tid,
 ) -> Result<(u64, u32), Refusal> {
-    let token = space
-        .op_begin(mem.ledger(), kcore::aspace::OpKind::Unmap, me)
-        .map_err(|x| (unmap_status(x), None))?;
+    // (an unmap never fails for want of a record; see `AddressSpace::op_begin_unmap`)
+    let token = space.op_begin_unmap(me).map_err(|x| {
+        (
+            unmap_status(x),
+            (x == kcore::aspace::RegionError::Held).then_some(space.refused_by()),
+        )
+    })?;
     let begun = if len == 0 {
         space.unmap_region_begin_op(start, token)
     } else {
@@ -1579,7 +1583,7 @@ fn unmap_op<M: PhysMem>(
         Ok(end) => Ok((end, token)),
         Err(x) => {
             let held_by = space.refused_by();
-            space.op_cancel(mem.ledger(), token);
+            space.op_cancel(token);
             Err((
                 unmap_status(x),
                 (x == kcore::aspace::RegionError::Held).then_some(held_by),
@@ -1641,7 +1645,7 @@ pub fn process_op_end<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, tpid: u
     if target_present(*procs, spaces, &mut **mem, tpid) {
         let space = spaces.get_mut(tpid);
         space.op_end(token);
-        space.op_release(mem.ledger(), token);
+        space.op_release(token);
     }
 }
 
@@ -2109,6 +2113,8 @@ pub struct ReplaceCall {
     pub end: u64,
     /// The token of the replacement's mark (`AddressSpace::replace_begin_in`): its end and its abort touch only the regions it marked.
     pub token: u32,
+    /// How many dying regions of a killed unmapper it adopted (NR5): the kernel counts them for the suite's positive control.
+    pub adopted: u32,
     cursor: u64,
     /// The target's `refaults` when the clearing pass began: a fault that mapped a page of the range since makes the pass start again.
     seen: u64,
@@ -2170,19 +2176,21 @@ fn replace_op<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (start, len): (u64, u64),
     me: Tid,
-) -> Result<u32, Refusal> {
+) -> Result<(u32, u32), Refusal> {
     let token = space
-        .op_begin(mem.ledger(), kcore::aspace::OpKind::Replace, me)
+        .op_begin(kcore::aspace::OpKind::Replace, me)
         .map_err(|x| (replace_status(x), None))?;
-    if let Err(x) = space.replace_begin_op_in(mem, start, len, token) {
-        let held_by = space.refused_by();
-        space.op_cancel(mem.ledger(), token);
-        return Err((
-            replace_status(x),
-            (x == kcore::aspace::RegionError::Held).then_some(held_by),
-        ));
+    match space.replace_begin_op_in(mem, start, len, token) {
+        Ok(adopted) => Ok((token, adopted)),
+        Err(x) => {
+            let held_by = space.refused_by();
+            space.op_cancel(token);
+            Err((
+                replace_status(x),
+                (x == kcore::aspace::RegionError::Held).then_some(held_by),
+            ))
+        }
     }
-    Ok(token)
 }
 
 /// `process_map` with REPLACE (T306), first part, in one section: every check of the mapping, then the regions in the range split at its edges and marked
@@ -2205,8 +2213,8 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
         ..
     } = c;
     let space = spaces.get_mut(tpid);
-    let token = match replace_op(space, mem, (a[2], a[4]), me) {
-        Ok(token) => token,
+    let (token, adopted) = match replace_op(space, mem, (a[2], a[4]), me) {
+        Ok(t) => t,
         Err((status, held_by)) => {
             if let Some(t) = held_by {
                 machine.held_off(tpid, t);
@@ -2219,6 +2227,7 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
         start: a[2],
         end: a[2] + a[4],
         token,
+        adopted,
         cursor: a[2],
         seen: space.refaults(),
         restarts: 0,

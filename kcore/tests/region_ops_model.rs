@@ -11,7 +11,9 @@
 //! and swapped for the new mapping in one step; or the replacement is given up, and everything is as it was.
 mod common;
 use common::{FakeMem, Rng};
-use kcore::aspace::{Access, AddressSpace, FaultError, ProtectError, RegionError, Vmos};
+use kcore::aspace::{
+    Access, AddressSpace, FaultError, Gone, OpKind, ProtectError, RegionError, Vmos,
+};
 use kcore::frame::FrameDb;
 use kcore::job::Jobs;
 use kcore::pagetable::{PageTable, Perms};
@@ -1055,4 +1057,73 @@ fn a_vmo_written_under_the_policy_stays_written_and_is_not_claimed_while_it_exec
     // a VMO that is gone is not claimed (and the call is not refused: the caller's lookup is)
     assert!(!vmos.code_written(u64::MAX));
     a.destroy(&mut mm, &mut vmos, &mut jobs);
+}
+
+/// NR5 (review finding 3): a killed unmapper's regions are orphans (dying, held by no live operation). A REPLACE that adopts them is one of the old mappings it
+/// swaps, and a sibling sees **the old mapping until the swap**, as for any mapping a REPLACE takes: a fault there is served (the unmapper's call never returned, so
+/// nobody was told the range was gone). If the REPLACE aborts they are orphans again (dying: a fault is refused), and what the faults mapped meanwhile is taken by
+/// the next unmap, which gives every frame back.
+#[test]
+fn an_adopted_orphan_is_served_as_the_old_mapping_and_is_an_orphan_again_after_an_abort() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let total = mm.db.free_count();
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 8).id;
+    let rw = Perms {
+        user: true,
+        ..pm(true, true, false)
+    };
+    let v = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 3, v, 0, rw).unwrap();
+    // an unmapper marks the range and is killed: its operation ends, nothing is cleared
+    let unmapper = a.op_begin(OpKind::Unmap, 1).unwrap();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    a.unmap_begin_op_in(&mut mem, BASE, 3 * PAGE, unmapper)
+        .unwrap();
+    a.op_end(unmapper);
+    a.op_release(unmapper);
+    assert!(
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
+            .is_err(),
+        "a dying region is no mapping"
+    );
+    // a REPLACE adopts it: the old mapping is served meanwhile
+    let token = a.op_begin(OpKind::Replace, 2).unwrap();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    a.replace_begin_op_in(&mut mem, BASE, 3 * PAGE, token)
+        .unwrap();
+    assert!(
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + PAGE, Access::Read)
+            .is_ok(),
+        "the old mapping is served until the swap"
+    );
+    // it aborts: the regions are orphans again, and a fault is refused
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    a.replace_abort_in(&mut mem, (BASE, BASE + 3 * PAGE), token);
+    a.op_end(token);
+    a.op_release(token);
+    assert!(
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 2 * PAGE, Access::Read)
+            .is_err(),
+        "an orphan again"
+    );
+    // the next unmap takes the orphans, with the page the fault mapped
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    a.unmap_range_in(&mut mem, BASE, 3 * PAGE).unwrap();
+    let mut gone = Gone::new();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    while !a
+        .unmap_step_in(&mut mem, BASE, BASE + 3 * PAGE, 64, u64::MAX, &mut gone)
+        .0
+    {}
+    gone.release(&mut mem);
+    assert_eq!(a.region_count(), 0, "nothing is left");
+    vmos.release(&mut mm, &mut jobs, id).ok();
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(mm.db.free_count(), total, "every frame is back");
 }

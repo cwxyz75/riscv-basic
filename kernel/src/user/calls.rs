@@ -1122,6 +1122,7 @@ fn process_replace_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> {
     let mut call = replace_section(cx, Some(&a), 0, |c| ksys::process_replace_begin(c, a))?;
+    super::spaceop::count_adopted(call.adopted);
     let r = loop {
         match replace_section(cx, None, call.tpid, |c| {
             ksys::process_replace_step(c, &mut call)
