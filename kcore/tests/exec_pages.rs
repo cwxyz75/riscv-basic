@@ -33,8 +33,9 @@ fn rx() -> Perms {
 fn n_code_pages_count_n_and_a_refault_counts_none() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let n = 5u64;
-    let id = vmos.create(&mut jobs, n);
-    a.map_region(&mut vmos, BASE, n, id, 0, rx()).unwrap();
+    let id = vmos.create(&mut jobs, n).id;
+    let vr_1150 = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, n, vr_1150, 0, rx()).unwrap();
     let mut total = 0;
     for p in 0..n {
         let m = a
@@ -61,17 +62,19 @@ fn n_code_pages_count_n_and_a_refault_counts_none() {
 #[test]
 fn data_pages_count_none_and_fault_around_counts_every_executable_neighbour() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let data = vmos.create(&mut jobs, 4);
-    a.map_region(&mut vmos, BASE, 4, data, 0, Perms::RW)
+    let data = vmos.create(&mut jobs, 4).id;
+    let vr_2054 = vmos.vr(data);
+    a.map_region(&mut vmos, BASE, 4, vr_2054, 0, Perms::RW)
         .unwrap();
     let m = a
         .handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, BASE, Access::Write)
         .unwrap();
     assert_eq!(m.exec, 0, "data is not code");
     // sixteen committed code pages, mapped by one fault and its fault-around
-    let code = vmos.create(&mut jobs, 16);
+    let code = vmos.create(&mut jobs, 16).id;
     vmos.commit(&mut mm, &mut jobs, code, 0, 16).unwrap();
-    a.map_region(&mut vmos, BASE + (1 << 21), 16, code, 0, rx())
+    let vr_2493 = vmos.vr(code);
+    a.map_region(&mut vmos, BASE + (1 << 21), 16, vr_2493, 0, rx())
         .unwrap();
     let m = a
         .handle_fault_mapped(

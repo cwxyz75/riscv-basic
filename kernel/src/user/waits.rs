@@ -336,16 +336,25 @@ pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
     irq::off(|| ksys::futex_wait_report(&futex_table(), key, mark, who, take_interrupt))
 }
 
+/// `futex_wait`'s translation under the memory locks (a session of its own, let go on return). A frame of its own (KT13).
+#[inline(never)]
+fn futex_wait_resolved(
+    s: &ksys::Shared,
+    own: &mut AsLocks,
+    me: u64,
+    a: [u64; 6],
+) -> Result<ksys::FutexWord, Status> {
+    let mut mem = crate::vmofam::Session::call();
+    ksys::futex_wait_resolve(s, own, &mut mem, me, (a, futex_table().bucket_count()))
+}
+
 /// `futex_wait`'s translation and queueing (a frame of its own: KT13).
 #[inline(never)]
 fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
-    let w = {
-        let mut mem = crate::vmofam::Session::call();
-        ksys::futex_wait_resolve(s, &mut own, &mut mem, me, (a, futex_table().bucket_count()))
-    }?; // (the memory locks are let go: `FUTEX` is before them in the order)
+    let w = futex_wait_resolved(s, &mut own, me, a)?; // (the memory locks are let go: `FUTEX` is before them in the order)
     Ok(ksys::futex_wait_enqueue(
         &futex_table(),
         &kmem::DirectMap,

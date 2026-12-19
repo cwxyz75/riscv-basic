@@ -19,6 +19,7 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fence_model --target-dir target/shuttle
 #![cfg(any(loom, shuttle))]
 
+use kcore::aspace::VmoRef;
 use kcore::fence::{self, Sleepers, VecSleepers, BATCH};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use shuttle::{
     thread,
 };
 
-const VMO: u64 = 10;
+const VMO: VmoRef = VmoRef { id: 10, uid: 10 };
 const W1: u64 = 100;
 const W2: u64 = 200;
 

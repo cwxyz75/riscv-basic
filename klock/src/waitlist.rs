@@ -1,7 +1,8 @@
-//! The lists of waiters whose nodes live on their own stacks: an **intrusive, doubly linked FIFO**, headed by a [`kcore::pager::WaitHead`] that a lock
-//! guards. Two kinds of node use it: a pager's waiters (OMM1: [`kcore::pager::WaitNode`], headed in the pager object's body under its `OBJ`; the rules are
-//! `kcore::pager`'s, which run over this list through [`kcore::pager::Waiters`]) and a walk's fence sleepers (OMM2: [`kcore::fence::FenceSleeper`],
-//! headed in the fenced VMO's family under its `VMO`; the rules are `kcore::fence`'s, through [`kcore::fence::Sleepers`]). Linking, unlinking and ending
+//! The waiters whose nodes live on their own stacks, in two shapes. A pager's waiters (OMM1, AVR1: [`kcore::pager::WaitNode`]) are an **intrusive index**
+//! ([`WaitIndex`]: a balanced tree of page entries with a ring of waiters each and a list of unsent requests, headed by a [`kcore::pager::PagerIndex`] in the
+//! pager object's body under its `OBJ`; the rules are `kcore::pager`'s, which run over it through [`kcore::pager::Waiters`]). A walk's fence sleepers (OMM2:
+//! [`kcore::fence::FenceSleeper`], headed in the fenced VMO's family under its `VMO`; the rules are `kcore::fence`'s, through
+//! [`kcore::fence::Sleepers`]) are an **intrusive, doubly linked list** ([`WaitList`]) headed by a [`kcore::pager::WaitHead`]. Linking, unlinking and ending
 //! allocate nothing and cost what they touch. The pointers (and so the `unsafe`) are here.
 //!
 //! **The contract** ([`WaitList::new`]): the caller holds the lock that guards the head (it has `&mut` to it), and every node linked through the head is
@@ -13,17 +14,17 @@
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use kcore::fence::{FenceSleeper, Sleepers};
-use kcore::pager::{ListNode, WaitHead, WaitNode, Waiters};
+use kcore::pager::{Field, ListNode, PagerIndex, WaitHead, WaitNode, Waiters};
 use kcore::sched::Tid;
 
-/// A list of nodes of kind `N` over its head, for one hold of the lock that guards the head (a pager's waiters by default).
-pub struct WaitList<'h, N: ListNode = WaitNode> {
+/// A list of nodes of kind `N` over its head, for one hold of the lock that guards the head.
+pub struct WaitList<'h, N: ListNode> {
     head: &'h mut WaitHead,
     kind: PhantomData<fn(&N)>,
 }
 
 /// A node's name in the list: its address.
-pub type NodeRef<N = WaitNode> = NonNull<N>;
+pub type NodeRef<N> = NonNull<N>;
 
 impl<'h, N: ListNode> WaitList<'h, N> {
     /// The list headed by `head`.
@@ -138,10 +139,36 @@ impl<'h, N: ListNode> WaitList<'h, N> {
     }
 }
 
-impl WaitList<'_, WaitNode> {
-    /// Unlink `node` if it is on this list (the owner's leave: false when an ender took it off already).
+/// A pager's index of waiters over its head, for one hold of the pager's `OBJ`. A node is named by its address (`usize`, exposed provenance: the head's and
+/// the neighbours' words hold addresses).
+pub struct WaitIndex<'h> {
+    head: &'h mut PagerIndex,
+}
+
+impl<'h> WaitIndex<'h> {
+    /// The index headed by `head`.
+    ///
+    /// # Safety
+    /// The caller holds the lock that guards `head` for as long as the index lives, and every node linked through `head` (now, or by this index) is alive
+    /// and in place until it is unlinked under that lock (the module's contract).
+    pub unsafe fn new(head: &'h mut PagerIndex) -> WaitIndex<'h> {
+        WaitIndex { head }
+    }
+
+    /// The name of `node` (to link it, or to find it): its address, with its provenance exposed for the words that will hold it.
+    pub fn id_of(node: &WaitNode) -> usize {
+        core::ptr::from_ref(node).expose_provenance()
+    }
+
+    fn at(&self, id: usize) -> &WaitNode {
+        // SAFETY: every id given to the index is a linked node (or the one being linked or just unlinked under this same hold), alive by `new`'s contract;
+        // its address was exposed by `id_of`.
+        unsafe { &*core::ptr::with_exposed_provenance::<WaitNode>(id) }
+    }
+
+    /// Unlink `node` if it is linked (the owner's leave: false when an ender took it off already).
     pub fn remove_own(&mut self, node: &WaitNode) -> bool {
-        if !node.is_linked() || !self.contains(node) {
+        if !node.is_linked() {
             return false;
         }
         kcore::pager::cancel(self, Self::id_of(node));
@@ -149,50 +176,48 @@ impl WaitList<'_, WaitNode> {
     }
 }
 
-impl Waiters for WaitList<'_, WaitNode> {
-    type Id = NodeRef;
-
-    fn first(&self) -> Option<NodeRef> {
-        self.head_node()
+impl Waiters for WaitIndex<'_> {
+    fn head(&self) -> &PagerIndex {
+        self.head
     }
 
-    fn next(&self, id: NodeRef) -> Option<NodeRef> {
-        self.after(id)
+    fn head_mut(&mut self) -> &mut PagerIndex {
+        self.head
     }
 
-    fn node(&self, id: NodeRef) -> (Tid, u64, u64) {
+    fn get(&self, id: usize, f: Field) -> usize {
+        #[cfg(feature = "count-visits")]
+        INDEX_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.at(id).word(f)
+    }
+
+    fn set(&mut self, id: usize, f: Field, v: usize) {
+        #[cfg(feature = "count-visits")]
+        INDEX_VISITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.at(id).set_word(f, v);
+    }
+
+    fn info(&self, id: usize) -> (Tid, kcore::aspace::VmoRef, u64) {
         let n = self.at(id);
         let (v, p) = n.key();
         (n.tid(), v, p)
     }
 
-    fn req(&self, id: NodeRef) -> u8 {
+    fn prio(&self, id: usize) -> u8 {
+        self.at(id).prio()
+    }
+
+    fn req(&self, id: usize) -> usize {
         self.at(id).req()
     }
 
-    fn set_req(&mut self, id: NodeRef, r: u8) {
-        self.at(id).set_req(r);
+    fn mark_linked(&mut self, id: usize, on: bool) {
+        self.at(id).set_linked(on);
     }
 
-    fn push_back(&mut self, id: NodeRef) {
-        self.link_back(id);
-    }
-
-    fn unlink(&mut self, id: NodeRef) {
-        self.unlink_node(id);
-    }
-
-    fn end(&mut self, id: NodeRef, result: u32) {
-        // (the last touch: the owner may free the node as soon as it reads this)
-        self.at(id).set_result(result);
-    }
-
-    fn claimed(&self) -> bool {
-        self.head.claimed
-    }
-
-    fn set_claimed(&mut self, on: bool) {
-        self.head.claimed = on;
+    fn end(&mut self, id: usize, result: u32) {
+        // (the last touch of a thread's node: the owner may free it as soon as it reads this; a request's word moves to STEPPING: its record is the ender's)
+        self.at(id).end(result);
     }
 }
 
@@ -207,7 +232,7 @@ impl Sleepers for WaitList<'_, FenceSleeper> {
         self.after(id)
     }
 
-    fn sleeper(&self, id: Self::Id) -> (Tid, u64) {
+    fn sleeper(&self, id: Self::Id) -> (Tid, kcore::aspace::VmoRef) {
         let n = self.at(id);
         (n.tid(), n.vmo())
     }
@@ -235,11 +260,35 @@ impl Sleepers for WaitList<'_, FenceSleeper> {
     }
 }
 
-/// Run `f` over the list headed by `head`, for the host tests' worlds only (`host-cell`, which the kernel never turns on): the tests hold their nodes in
+/// Run `f` over the index headed by `head`, for the host tests' worlds only (`host-cell`, which the kernel never turns on): the tests hold their nodes in
 /// boxes they keep until each is unlinked, and run one thread of control over the head they own (`&mut`), which is `new`'s contract.
 #[cfg(feature = "host-cell")]
-pub fn with_list_host<R>(head: &mut WaitHead, f: impl FnOnce(&mut WaitList<'_>) -> R) -> R {
+pub fn with_index_host<R>(head: &mut PagerIndex, f: impl FnOnce(&mut WaitIndex<'_>) -> R) -> R {
     // SAFETY: host tests only (see above): the caller owns the head and keeps every node it links alive until it is unlinked.
-    let mut l = unsafe { WaitList::new(head) };
+    let mut l = unsafe { WaitIndex::new(head) };
     f(&mut l)
+}
+
+/// The index's field reads and writes since the process began (feature `count-visits`, the host tests): a step count is the difference of two readings.
+#[cfg(feature = "count-visits")]
+pub static INDEX_VISITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The read request at `addr` (AVR2): the address a node's `req` word and an ender's `Woken` carry (`ReadReq::addr`, exposed provenance), the same names the index
+/// keeps for its nodes. The records are heap cells that never move; each is freed once ([`free_req`]), by whoever its state word (INVARIANTS AR1) named the owner,
+/// and a holder of an address uses it only while the word makes it the owner or while the request's object holds the record, as the callers in `ksys::aread` do.
+pub fn req_at<'a>(addr: usize) -> &'a kcore::aread::ReadReq {
+    // SAFETY: `addr` is the address of a live `ReadReq` cell (`ReadReq::addr` of a record `ksys::aread::create` boxed and `free_req` has not yet freed); AR1 says
+    // that nobody frees a request while another thread may use it (the closer frees only what the word says is its own), and the cell never moves.
+    unsafe { &*core::ptr::with_exposed_provenance::<kcore::aread::ReadReq>(addr) }
+}
+
+/// Free the read request at `addr` (the one free: AR1). Its cell was leaked by `kcore::aread::leak`.
+pub fn free_req(addr: usize) {
+    // SAFETY: the address came from `kcore::aread::leak` (a leaked box of a `ReadReq`, the same layout as the one-element array) and the word named the caller the one who frees it (AR1), so no other
+    // reference to it is live and it is freed once.
+    drop(unsafe {
+        alloc::boxed::Box::from_raw(core::ptr::with_exposed_provenance_mut::<
+            [kcore::aread::ReadReq; 1],
+        >(addr))
+    });
 }

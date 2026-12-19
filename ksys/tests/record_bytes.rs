@@ -134,23 +134,25 @@ fn a_threads_record_pays_for_what_it_holds() {
     ksys::put_process(&us.shared.procs, 2, process(&mut mm, &kernel, JobId::ROOT));
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
-    let code = vmos.create(&mut jobs, 1);
+    let code = vmos.create(&mut jobs, 1).id;
     {
         let p2 = us.shared.procs.get(&2).unwrap();
         let s = p2.aspace.held_mut();
         s.set_meter(JobId::ROOT);
         s.reserve_regions(&mut jobs, 2).unwrap();
-        s.map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+        let vr_5599 = vmos.vr(code);
+        s.map_region(&mut vmos, CODE, 1, vr_5599, 0, Perms::RX.user())
             .unwrap();
     }
-    let rec = vmos.create(&mut jobs, 1);
+    let rec = vmos.create(&mut jobs, 1).id;
+    let vr_5844 = vmos.vr(rec);
     us.shared
         .procs
         .get(&1)
         .unwrap()
         .aspace
         .held_mut()
-        .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
+        .map_region(&mut vmos, REC, 1, vr_5844, 0, Perms::RW.user())
         .unwrap();
     let p = us.shared.procs.get(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
@@ -246,7 +248,7 @@ fn a_processs_record_pays_for_what_it_holds() {
     ksys::put_process(&us.shared.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
     // (a process's id is its object's koid: the processes made below get koids, which must not meet the id this world gave process 1 by hand)
     us.reg.fast_forward_koid(1000);
-    let code = vmos.create(&mut jobs, 1);
+    let code = vmos.create(&mut jobs, 1).id;
     // (the first round warms the process table and the pools every kernel has from boot; it is not measured)
     for (n, measured) in [
         (1u64, false),
@@ -272,7 +274,8 @@ fn a_processs_record_pays_for_what_it_holds() {
             let pid = us.procs.keys().max().unwrap();
             let s = us.shared.procs.get(&pid).unwrap().aspace.held_mut();
             s.reserve_regions(&mut jobs, 1).unwrap();
-            s.map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+            let vr_10273 = vmos.vr(code);
+            s.map_region(&mut vmos, CODE, 1, vr_10273, 0, Perms::RX.user())
                 .unwrap();
         }
         us.shared

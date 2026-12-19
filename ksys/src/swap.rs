@@ -19,7 +19,7 @@
 //! `kcore::swap`'s, read with no lock. A family's `VMO` is taken under an area's `OBJ` (the stage, a read's begin and answer: SCHED-SMP-SPEC amendment
 //! 2026-12-08 (l)); nothing here is under a global lock.
 
-use crate::pager::{pager_flush, Caller, Env, PagerRef};
+use crate::pager::{pager_flush, pager_flush_as, Caller, Env, Finder, PagerRef};
 use crate::proc::{visit_owner, Machine, PCtx, Shoot};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
@@ -39,7 +39,7 @@ use kcore::vmofam::MemAccess;
 /// `swap_attach`'s checked arguments, with the window pinned (`swap_attach_check`, in the call's section of handles): what `swap_attach_finish` makes an area of.
 pub struct Attach {
     pager: PagerRef,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     pages: u64,
     slots: u64,
     scope: Option<kcore::job::JobId>,
@@ -152,7 +152,7 @@ pub fn swap_attach_finish<M: PhysMem, E: Env + ?Sized>(
 fn attach_area<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
-    (pager, vmo): (PagerRef, u64),
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     pages: u64,
     (slots, scope): (u64, Option<kcore::job::JobId>),
     held: &mut Option<kcore::swapmap::Held>,
@@ -205,7 +205,7 @@ fn attach_state<E: Env + ?Sized>(env: &E, obj: ObjId) -> Result<(), Status> {
 #[inline(never)]
 fn attach_make<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (no, vmo): (u64, u64),
+    (no, vmo): (u64, kcore::aspace::VmoRef),
     window: Vec<Pfn>,
     slot: usize,
 ) -> Result<alloc::boxed::Box<ks::Area>, Status> {
@@ -315,7 +315,16 @@ fn attach_pager(caller: Caller<'_>, a: &[u64; 6]) -> Result<PagerRef, Status> {
 fn attach_args(
     caller: Caller<'_>,
     a: &[u64; 6],
-) -> Result<(PagerRef, u64, u64, u64, Option<kcore::job::JobId>), Status> {
+) -> Result<
+    (
+        PagerRef,
+        kcore::aspace::VmoRef,
+        u64,
+        u64,
+        Option<kcore::job::JobId>,
+    ),
+    Status,
+> {
     let pager = attach_pager(caller, a)?;
     let vmo = ipc::vmo_of(
         caller.reg,
@@ -341,14 +350,14 @@ fn attach_args(
 #[inline(never)]
 fn pin_window<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     pages: u64,
 ) -> Result<Vec<Pfn>, Status> {
     let f = mem.fam(vmo);
-    if f.vmos.pager_of(vmo).is_some() {
+    if f.vmos.pager_of(vmo.id).is_some() {
         return Err(Status::WrongType);
     }
-    if f.vmos.pages(vmo).is_none_or(|n| n < pages) {
+    if f.vmos.pages(vmo.id).is_none_or(|n| n < pages) {
         return Err(Status::InvalidArgs);
     }
     let mut frames: Vec<Pfn> = Vec::new();
@@ -356,7 +365,7 @@ fn pin_window<M: PhysMem>(
         .try_reserve_exact(pages as usize)
         .map_err(|_| Status::NoMemory)?;
     for p in 0..pages {
-        match f.vmos.own_frame(vmo, p) {
+        match f.vmos.own_frame(vmo.id, p) {
             Some(pfn) => frames.push(pfn),
             None => return Err(Status::BadState),
         }
@@ -376,15 +385,15 @@ fn pin_window<M: PhysMem>(
 
 /// The area takes the window VMO (a reference, and no shrink while it is held).
 #[inline(never)]
-fn hold_window<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) -> bool {
-    mem.fam(vmo).vmos.hold_swap_window(vmo)
+fn hold_window<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: kcore::aspace::VmoRef) -> bool {
+    mem.fam(vmo).vmos.hold_swap_window(vmo.id)
 }
 
 /// The area does not have the window any more.
 #[inline(never)]
-fn unhold_window<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) {
+fn unhold_window<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: kcore::aspace::VmoRef) {
     let f = mem.fam(vmo);
-    f.vmos.release_swap_window(f.mm, f.jobs, vmo);
+    f.vmos.release_swap_window(f.mm, f.jobs, vmo.id);
 }
 
 /// Give back the pins `pin_window` took.
@@ -470,7 +479,87 @@ pub fn swap_answer<M: PhysMem, E: Env + ?Sized>(
     }
     // (a window page was freed: the reads that waited for one go now, and the requests that did not fit the channel are written)
     pager_flush(env, mem, pager.obj);
+    // (AVR6, S4: a write's answer freed a frame, or a read's failure did, **in any area**: the count of writes in flight went down inside the hold above, and the
+    // areas marked starved are flushed now, the answering one's own was just)
+    starved_flush(env, mem, Some(pager.obj));
     Ok(())
+}
+
+/// Flush every area marked starved (AVR6), but `skip` (flushed already), as a finder that is no waiter: after the count of writes in flight went down (an answer,
+/// an area's death), **then** the marks are loaded (`kcore::starved::marked`), so a read that found no frame before the answer is begun by it, or its entry saw
+/// the count without the write. A flush that begins the last starved read of an area clears its mark; one that finds no frame again is a new entry. The areas
+/// are a fixed handful: `capped(AREAS)`. No lock held. (Negative control `fault-swap-flush-own-only`, in `kcore::starved::answer_set`.)
+pub fn starved_flush<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    skip: Option<ObjId>,
+) {
+    starved_flush_set(env, mem, ks::starved_set(), skip, Finder::Flush);
+}
+
+/// The memory worker's unit (AVR6, `SWAP_STARVED`): its swap-out pass has run; every area marked starved is flushed, a read that finds no frame with nothing in flight
+/// ends its page's waiters NO_MEMORY (the pass wrote nothing out). No lock held.
+pub fn starved_unit_flush<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dyn MemAccess<M>) {
+    let mut set = 0u32;
+    ks::starved_each(&mut |i| set |= 1u32.checked_shl(i as u32).unwrap_or(0));
+    starved_flush_set(env, mem, set, None, Finder::Worker);
+}
+
+/// `starved_flush`'s walk over the areas of `set` (bits of the areas' table slots). A frame of its own (KT13).
+#[inline(never)]
+fn starved_flush_set<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    set: u32,
+    skip: Option<ObjId>,
+    finder: Finder,
+) {
+    for i in 0..ks::AREAS {
+        if set.checked_shr(i as u32).unwrap_or(0) & 1 == 0 {
+            continue;
+        }
+        if let Some((_, obj)) = ks::area_at(i).filter(|&(_, o)| Some(o) != skip) {
+            if skip.is_some() && matches!(finder, Finder::Flush) {
+                kcore::starved::OTHER_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            pager_flush_as(env, mem, obj, finder);
+        }
+    }
+}
+
+/// The calls that take a page's swap slot away (a decommit, a shrink: S8) end the waits for it (AVR6): the threads waiting for pages `first .. end` of `vmo` out
+/// on swap look again (the page is a hole now, which reads as zeros). One load when nobody waits for a swap page (the waiter counted itself before it looked at
+/// the page, `kcore::swap::waiting_enter`, and the call looks after it freed the slot: a wait that began before the free is seen). Each area in turn, under its
+/// own `OBJ`: `capped(AREAS)`, O(log n + waiters ended) each. No lock held.
+pub fn swap_slots_taken<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (first, end): (u64, u64),
+) {
+    if ks::waiting() == 0 {
+        return;
+    }
+    for i in 0..ks::AREAS {
+        if let Some((_, obj)) = ks::area_at(i) {
+            // (the waiters of the pages the call took end; the area's waiters behind them have no event of their own now that the head is gone: the area is flushed,
+            // so that the next waiter is the head, begins its read or is starved on its own account)
+            crate::pager::end_waits(
+                env,
+                &crate::pager::Ending {
+                    obj,
+                    vmo,
+                    first,
+                    end,
+                    result: kcore::pager::encode(Ok(())),
+                },
+            );
+            // (negative control `fault-decommit-no-flush`: the waiters behind the ended ones have no event)
+            if !cfg!(feature = "fault-decommit-no-flush") {
+                pager_flush_as(env, mem, obj, Finder::Flush);
+            }
+        }
+    }
 }
 
 /// What an answer ended.
@@ -479,7 +568,7 @@ enum Answered {
     Write,
     /// A read: the waits for this page end with `result`.
     Page {
-        vmo: u64,
+        vmo: kcore::aspace::VmoRef,
         page: u64,
         result: u32,
     },
@@ -566,7 +655,7 @@ pub fn swap_settle<M: PhysMem>(c: &mut impl crate::WithMem<M>, step: &Step) -> O
     let victims = step.pick.victims();
     if step.used() != 0 {
         c.mem_mut().fam(step.pick.vmo).vmos.reclaim_keep(
-            step.pick.vmo,
+            step.pick.vmo.id,
             step.pick.base,
             step.used(),
         );
@@ -582,13 +671,13 @@ pub fn swap_settle<M: PhysMem>(c: &mut impl crate::WithMem<M>, step: &Step) -> O
 /// that map it begins in the same hold of the family's lock (T335 A). `None`: it is not one to take.
 pub fn swap_out_begin<M: PhysMem>(
     c: &mut impl crate::WithMem<M>,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     page: u64,
 ) -> Option<(Pfn, MapperWalk)> {
     let pfn = ks::out_begin(c.mem_mut(), vmo, page)?;
     Some((
         pfn,
-        MapperWalk::new(c.mem_mut().fam(vmo).vmos, vmo, page, 1),
+        MapperWalk::new(c.mem_mut().fam(vmo).vmos, vmo.id, page, 1),
     ))
 }
 
@@ -596,7 +685,7 @@ pub fn swap_out_begin<M: PhysMem>(
 /// spent: the caller lets go, passes a switch point and asks again, KW1) or `Done`.
 pub fn swap_unmap_next<M: PhysMem>(
     c: &mut impl crate::WithMem<M>,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     walk: &mut MapperWalk,
 ) -> WalkStep {
     walk.next(c.mem_mut().fam(vmo).vmos)
@@ -635,7 +724,7 @@ pub fn swap_unmap_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 pub fn swap_out_stage<M: PhysMem, E: Env + ?Sized>(
     env: &E,
     mem: &mut dyn MemAccess<M>,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     page: u64,
     pfn: Pfn,
 ) -> Stage {
@@ -661,8 +750,11 @@ pub fn swap_out_stage<M: PhysMem, E: Env + ?Sized>(
 
 /// The areas that take the VMO's job and have room in the ledger, by slot of the areas' table (0: none). A frame of its own (KT13).
 #[inline(never)]
-fn stage_candidates<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) -> [u64; ks::AREAS] {
-    let job = mem.fam(vmo).vmos.job_of(vmo);
+fn stage_candidates<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> [u64; ks::AREAS] {
+    let job = mem.fam(vmo).vmos.job_of(vmo.id);
     mem.end();
     let mut nos = [0u64; ks::AREAS];
     let Some(j) = job else { return nos };
@@ -681,7 +773,7 @@ fn stage_candidates<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) -> [u64; k
 
 /// Has the page an I/O in flight on any area (each area's `OBJ` in turn)? A frame of its own (KT13).
 #[inline(never)]
-fn stage_busy<E: Env + ?Sized>(env: &E, vmo: u64, page: u64) -> bool {
+fn stage_busy<E: Env + ?Sized>(env: &E, vmo: kcore::aspace::VmoRef, page: u64) -> bool {
     (0..ks::AREAS).any(|i| {
         ks::area_at(i).is_some_and(|(_, obj)| {
             ipc::with_pager(env.reg(), obj, |p| {
@@ -699,7 +791,7 @@ fn stage_on<M: PhysMem, E: Env + ?Sized>(
     env: &E,
     mem: &mut dyn MemAccess<M>,
     (i, no): (usize, u64),
-    (vmo, page, pfn): (u64, u64, Pfn),
+    (vmo, page, pfn): (kcore::aspace::VmoRef, u64, Pfn),
 ) -> Option<Stage> {
     let (n, obj) = ks::area_at(i)?;
     if n != no {

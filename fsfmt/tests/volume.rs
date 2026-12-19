@@ -426,3 +426,17 @@ fn probe_tells_an_unreadable_device_from_one_that_is_not_a_volume() {
     })
     .is_none());
 }
+
+/// IOL2: format 2 is not format 1. A volume whose every superblock slot says version 1 (with a good checksum) fails the mount closed.
+#[test]
+fn a_version_1_volume_is_refused() {
+    let mut d = fresh(200);
+    assert!(mount(d.clone()).is_ok());
+    for slot in 0..SLOTS {
+        let b = d.raw_mut(slot_addr(slot, 200)).unwrap();
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let crc = fsfmt::crc::crc32c(&b[..BLOCK - 4]);
+        b[BLOCK - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
+    assert!(mount(d).is_err());
+}

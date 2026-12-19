@@ -5,18 +5,14 @@ use crate::{errno, fd};
 use core::ffi::{c_char, c_int, c_void};
 
 const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
-const AT_REMOVEDIR: c_int = 0x200;
 const ENOSYS: c_int = 38;
 const EPERM: c_int = 1;
 
-/// Run `f` on the resolved path of (`dirfd`, `path`), or set `errno` and return -1.
-unsafe fn at<R: From<i8>>(
-    dirfd: c_int,
-    path: *const c_char,
-    f: impl FnOnce(*const c_char) -> R,
-) -> R {
+/// Run `f` on the resolved path of (`dirfd`, `path`), or set `errno` and return -1. The resolved path is bytes (no NUL): only the path
+/// given is bounded by `PATH_MAX`, not its join with the descriptor's (as on Linux).
+unsafe fn at<R: From<i8>>(dirfd: c_int, path: *const c_char, f: impl FnOnce(&[u8]) -> R) -> R {
     match fd::resolve_at(dirfd, path) {
-        Ok(p) => f(p.as_ptr() as *const c_char),
+        Ok(p) => f(&p),
         Err(e) => {
             errno::set(e);
             R::from(-1)
@@ -32,23 +28,14 @@ pub unsafe extern "C" fn fstatat(
     flags: c_int,
 ) -> c_int {
     at(dirfd, path, |p| {
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
-            fd::lstat(p, out)
-        } else {
-            fd::stat(p, out)
-        }
+        fd::stat_b(p, out, flags & AT_SYMLINK_NOFOLLOW != 0)
     })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
-    at(dirfd, path, |p| {
-        if flags & AT_REMOVEDIR != 0 {
-            fd::rmdir(p)
-        } else {
-            fd::unlink(p)
-        }
-    })
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, _flags: c_int) -> c_int {
+    // (`AT_REMOVEDIR` or not: `rmdir` is `unlink` here, the server tells a directory from a file)
+    at(dirfd, path, fd::unlink_b)
 }
 
 #[no_mangle]
@@ -58,7 +45,7 @@ pub unsafe extern "C" fn faccessat(
     mode: c_int,
     _flags: c_int,
 ) -> c_int {
-    at(dirfd, path, |p| fd::access(p, mode))
+    at(dirfd, path, |p| fd::access_b(p, mode))
 }
 
 #[no_mangle]
@@ -68,7 +55,7 @@ pub unsafe extern "C" fn fchmodat(
     mode: u32,
     _flags: c_int,
 ) -> c_int {
-    at(dirfd, path, |p| fd::chmod(p, mode))
+    at(dirfd, path, |p| fd::chmod_b(p, mode))
 }
 
 #[no_mangle]
@@ -77,20 +64,15 @@ pub unsafe extern "C" fn fchownat(
     path: *const c_char,
     uid: c_int,
     gid: c_int,
-    flags: c_int,
+    _flags: c_int,
 ) -> c_int {
-    at(dirfd, path, |p| {
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
-            crate::compat::lchown(p, uid, gid)
-        } else {
-            fd::chown(p, uid, gid)
-        }
-    })
+    // (`lchown` is `chown` here, as in compat.rs: a link's own attributes are the link's node's)
+    at(dirfd, path, |p| fd::chown_b(p, uid, gid))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int {
-    at(dirfd, path, |p| fd::mkdir(p, mode as c_int))
+    at(dirfd, path, |p| fd::mkdir_b(p, mode as c_int))
 }
 
 #[no_mangle]
@@ -100,7 +82,9 @@ pub unsafe extern "C" fn readlinkat(
     buf: *mut c_char,
     size: usize,
 ) -> isize {
-    at(dirfd, path, |p| fd::readlink(p, buf, size) as i64 as isize) as isize
+    at(dirfd, path, |p| {
+        fd::readlink_b(p, buf, size) as i64 as isize
+    }) as isize
 }
 
 #[no_mangle]
@@ -109,7 +93,14 @@ pub unsafe extern "C" fn symlinkat(
     dirfd: c_int,
     linkpath: *const c_char,
 ) -> c_int {
-    at(dirfd, linkpath, |p| fd::symlink(target, p))
+    let t = match fd::path_arg(target) {
+        Ok(t) => t,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
+    at(dirfd, linkpath, |p| fd::symlink_b(t, p))
 }
 
 #[no_mangle]
@@ -119,11 +110,14 @@ pub unsafe extern "C" fn renameat(
     newdirfd: c_int,
     new: *const c_char,
 ) -> c_int {
-    let (Ok(a), Ok(b)) = (fd::resolve_at(olddirfd, old), fd::resolve_at(newdirfd, new)) else {
-        errno::set(9);
-        return -1;
+    let (a, b) = match (fd::resolve_at(olddirfd, old), fd::resolve_at(newdirfd, new)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            errno::set(e);
+            return -1;
+        }
     };
-    fd::rename(a.as_ptr() as *const c_char, b.as_ptr() as *const c_char)
+    fd::rename_b(&a, &b)
 }
 
 /// Hard links are refused (the file protocol has none: `EPERM`, as `link`).

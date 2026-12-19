@@ -1,0 +1,45 @@
+ok: 100 nested directories of 39-byte names, each made by its full path
+ok: the bottom directory's path is about 4000 bytes
+ok: create and write a file by a path of 4000 bytes
+ok: stat it
+ok: read it back
+ok: unlink it
+ok: the path has room for names that make 4095 and 4096 bytes
+ok: a path of 4095 bytes names ENOENT
+ok: a path of 4096 bytes is ENAMETOOLONG
+ok: and so is opening it
+ok: and creating it
+ok: and making a directory of that path
+ok: and opening it as a directory
+ok: a name of 255 bytes works
+ok: and is removed
+ok: a name of 256 bytes is ENAMETOOLONG
+ok: also for a directory
+ok: a symlink with a 4095-byte target
+ok: readlink returns all 4095 bytes
+ok: the link is removed
+ok: a 4096-byte target is ENAMETOOLONG
+ok: fifty more directories, made by relative names below the bottom
+ok: a file at the 150th level
+ok: a directory descriptor at the 150th level
+ok: fstatat of a short name under a descriptor of about 6000 bytes
+ok: faccessat
+ok: openat reads the file
+ok: renameat
+ok: and back
+ok: symlinkat and readlinkat
+ok: unlinkat
+ok: mkdirat and unlinkat of a directory
+ok: but a name of PATH_MAX bytes is still ENAMETOOLONG
+ok: back to the root by its path
+ok: two links of 3000 bytes each
+ok: an expansion of about 6000 bytes opens the file at the bottom of the tree
+ok: and stat follows it
+ok: pathconf _PC_PATH_MAX is 4096
+ok: pathconf _PC_NAME_MAX is 255
+ok: fpathconf of a directory descriptor says the same
+ok: fpathconf of a closed descriptor is EBADF
+ok: an unknown name is EINVAL
+ok: FILENAME_MAX and PATH_MAX are 4096
+ok: everything is removed again
+paths: 0 failures

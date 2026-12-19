@@ -1,5 +1,5 @@
-//! OMM1 (P6, P7, PG1): a pager's waiters under its object's lock, with the waits of the kernel's protocol on separate threads, under loom and shuttle. The
-//! rules are `kcore::pager`'s, over its `Vec` model of the list (`VecWaiters`; `klock/tests/waitlist.rs` runs the real list). A mutex stands for the pager's
+//! OMM1, AVR1 (P6, P7, PG1): a pager's waiters under its object's lock, with the waits of the kernel's protocol on separate threads, under loom and shuttle. The
+//! rules are `kcore::pager`'s, over its arena of records (`ArenaWaiters`; `klock/tests/waitlist.rs` runs the real index). A mutex stands for the pager's
 //! `OBJ`, another for the page's family (`VMO`, taken under it); a fake channel counts the writes and can refuse one (full).
 //!
 //! * **A waiter** (`pager_wait_begin`): in one hold of the pager's lock, the page's presence (under the family's lock) and the link; then it flushes.
@@ -18,7 +18,8 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --target-dir target/shuttle
 #![cfg(any(loom, shuttle))]
 
-use kcore::pager::{self, VecWaiters, Waiters, REQ_UNSENT};
+use kcore::aspace::VmoRef;
+use kcore::pager::{self, ArenaWaiters, Field, REQ_UNSENT};
 use std::sync::Arc;
 
 #[cfg(loom)]
@@ -28,9 +29,13 @@ use shuttle::{sync::Mutex, thread};
 
 const VMO: u64 = 10;
 
+fn vmo() -> VmoRef {
+    VmoRef { id: VMO, uid: VMO }
+}
+
 /// The pager's state under its `OBJ`: the list (records `make`d up front, one per waiter), the records' end counts, and the fake channel.
 struct Pager {
-    w: VecWaiters,
+    w: ArenaWaiters,
     /// How many times each record was ended (by an ender's store) or cancelled.
     ends: Vec<u32>,
     /// The channel: writes per page, and how many more writes it refuses (full).
@@ -45,9 +50,9 @@ struct World {
 }
 
 fn world(waiters: &[(u64, u64)], refuse: u32) -> Arc<World> {
-    let mut w = VecWaiters::default();
+    let mut w = ArenaWaiters::default();
     for &(tid, page) in waiters {
-        w.make(tid, VMO, page);
+        w.make(tid, vmo(), page);
     }
     Arc::new(World {
         pager: Mutex::new(Pager {
@@ -72,14 +77,14 @@ fn begin(s: &World, i: usize) -> bool {
         }
         thread::yield_now();
         let mut p = s.pager.lock().unwrap();
-        pager::link(&mut p.w, i);
+        pager::link(&mut p.w, i + 1);
         return true;
     }
     let mut p = s.pager.lock().unwrap();
     if *s.family.lock().unwrap() {
         return false;
     }
-    pager::link(&mut p.w, i);
+    pager::link(&mut p.w, i + 1);
     true
 }
 
@@ -87,18 +92,13 @@ fn begin(s: &World, i: usize) -> bool {
 fn supply(s: &World) {
     let end = |s: &World| {
         let mut p = s.pager.lock().unwrap();
-        let mut out = [0u64; pager::BATCH];
+        let mut out = [pager::Woken::default(); pager::BATCH];
         let Pager { w, ends, .. } = &mut *p;
         // (the records ended are counted through the model's own results: a record whose result went from 0 to set)
-        let before: Vec<u32> = (0..ends.len()).map(|i| w.result(i)).collect();
-        let n = pager::end_where(
-            w,
-            &|v, pg| v == VMO && pg == 0,
-            pager::encode(Ok(())),
-            &mut out,
-        );
+        let before: Vec<u32> = (0..ends.len()).map(|i| w.result(i + 1)).collect();
+        let n = pager::end_pages(w, (VMO, 0, 1), pager::encode(Ok(())), &mut out);
         for (i, b) in before.iter().enumerate() {
-            if *b == 0 && w.result(i) != 0 {
+            if *b == 0 && w.result(i + 1) != 0 {
                 ends[i] += 1;
             }
         }
@@ -117,8 +117,8 @@ fn supply(s: &World) {
 /// The canceller: record `i` leaves if it is still linked (a kill), its request passed on.
 fn cancel(s: &World, i: usize) {
     let mut p = s.pager.lock().unwrap();
-    if p.w.linked(i) {
-        pager::cancel(&mut p.w, i);
+    if p.w.linked(i + 1) {
+        pager::cancel(&mut p.w, i + 1);
         p.ends[i] += 1;
     }
 }
@@ -142,7 +142,7 @@ fn flush_once(s: &World) -> bool {
         }
     };
     let mut p = s.pager.lock().unwrap();
-    pager::claim_done(&mut p.w, (VMO, page), written);
+    pager::claim_done(&mut p.w, (vmo(), page), written);
     true
 }
 
@@ -152,7 +152,7 @@ fn check(s: &World, writes_all_taken: bool) {
     let present = *s.family.lock().unwrap();
     for (i, e) in p.ends.iter().enumerate() {
         assert!(*e <= 1, "record {i} ended {e} times");
-        if p.w.linked(i) {
+        if p.w.linked(i + 1) {
             assert!(
                 !present,
                 "record {i} is linked with the page present: a lost wake-up"
@@ -235,7 +235,7 @@ fn a_request_is_written_once_by_racing_flushers_and_survives_a_cancel() {
         supply(&s);
         check(&s, true);
         let p = s.pager.lock().unwrap();
-        assert!(!p.w.linked(1), "the remaining waiter was ended");
+        assert!(!p.w.linked(2), "the remaining waiter was ended");
     });
 }
 
@@ -254,7 +254,10 @@ fn a_failed_write_leaves_the_request_on_a_linked_waiter() {
         a.join().unwrap();
         {
             let p = s.pager.lock().unwrap();
-            let unsent = (0..2).any(|i| p.w.linked(i) && p.w.req(i) == REQ_UNSENT);
+            let unsent = (0..2).any(|i| {
+                p.w.linked(i + 1)
+                    && p.w.recs[i].words[Field::Req as usize] == usize::from(REQ_UNSENT)
+            });
             let written = p.writes[0];
             assert!(
                 unsent || written == 1,
@@ -293,6 +296,6 @@ fn waiters_a_supplier_a_canceller_and_a_flusher() {
         }
         check(&s, true);
         let p = s.pager.lock().unwrap();
-        assert!(!p.w.linked(1), "the first waiter was ended by the supply");
+        assert!(!p.w.linked(2), "the first waiter was ended by the supply");
     });
 }

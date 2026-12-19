@@ -319,11 +319,16 @@ impl<N: Class, R: ModelRqs<N>> Sched2<N, R> {
         clock: crate::cpuclock::ClockTag,
     ) -> Result<Tid, Error> {
         let home = Arc::new(Home::new(0));
+        // (the creator is the thread running on `caller`: the new thread has its slack, as Linux's)
+        let slack = self
+            .timer_slack_of(self.current_on(caller))
+            .unwrap_or(crate::sched2::DEFAULT_SLACK);
         self.spawn_published(
             caller,
             attr,
             affinity,
             clock,
+            slack,
             &home,
             |tid| self.rqs.insert(tid, home.clone()),
             |tid| self.rqs.remove(tid),
@@ -1027,7 +1032,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         }
     }
 
-    /// Set a thread's timer slack (SCHED-SMP-SPEC 4.11): nanoseconds, clamped to 1 ms, applied to its next sleep.
+    /// Set a thread's timer slack (SCHED-SMP-SPEC 4.11): nanoseconds, no maximum, applied to its next sleep.
     pub fn set_timer_slack(&self, tid: Tid, slack: Time) -> Result<(), Error> {
         loop {
             let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
@@ -1486,6 +1491,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         attr: SchedAttr,
         affinity: Option<usize>,
         clock: crate::cpuclock::ClockTag,
+        slack: Time,
         home: &Arc<Home>,
         publish: impl FnOnce(Tid),
         unpublish: impl FnOnce(Tid),
@@ -1551,7 +1557,9 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                     } else {
                         Ok(())
                     }
-                });
+                })
+                // (the creator's slack, T363; `fresh_as` makes the record with the default)
+                .and_then(|()| q.set_timer_slack(tid, slack));
             if let Err(e) = made {
                 drop(q);
                 unpublish(tid);

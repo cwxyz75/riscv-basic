@@ -397,7 +397,11 @@ fn asid_generation() -> u64 {
 /// registry's slot cells, OD276), interrupts off for its length. The call is linearised here: a close that completed before the lookup answers BAD_HANDLE, one
 /// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then).
 #[inline(never)]
-fn vmo_resolve(cx: &mut super::call::CallCx, h: u64, need: Rights) -> Result<u64, ReplyErr> {
+fn vmo_resolve(
+    cx: &mut super::call::CallCx,
+    h: u64,
+    need: Rights,
+) -> Result<kcore::aspace::VmoRef, ReplyErr> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
@@ -410,7 +414,10 @@ fn vmo_resolve(cx: &mut super::call::CallCx, h: u64, need: Rights) -> Result<u64
 
 /// `vmo_resolve` with no right required, and the handle's rights (for `vmo_commit`, whose right depends on the VMO's kind: `ksys::commit_right`).
 #[inline(never)]
-fn vmo_resolve_rights(cx: &mut super::call::CallCx, h: u64) -> Result<(u64, Rights), ReplyErr> {
+fn vmo_resolve_rights(
+    cx: &mut super::call::CallCx,
+    h: u64,
+) -> Result<(kcore::aspace::VmoRef, Rights), ReplyErr> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
@@ -568,12 +575,102 @@ fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Repl
     r
 }
 
+/// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): a look at the request's state (its `OBJ`; **the handle is resolved there, once**), the room for the bytes
+/// made with no lock held, the bytes copied into the room a piece at a time (the request's `OBJ` retaken for each, with interrupts off for a piece alone, KW1), and the copy to the
+/// buffer under the caller's address-space lock (nothing is taken: a buffer that fails changes nothing).
+#[inline(never)]
+fn vmo_read_result_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    read_result_in(cx, a)
+        .map(|(outcome, n)| (Some(outcome), Some(n as u64)))
+        .map_err(|e| (e, None, None))
+}
+
+/// The steps of [`vmo_read_result_call`]. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_in(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, usize), Status> {
+    let (obj, outcome, len) = read_result_look(cx, a)?;
+    if len == 0 {
+        return Ok((outcome, 0));
+    }
+    let (bytes, n) = read_result_pieces(cx, obj, len)?;
+    let out = bytes.get(..n).ok_or(Status::BadState)?;
+    read_result_copy(cx.aspace(), a[1], out)?;
+    Ok((outcome, n))
+}
+
+/// The bytes of `vmo_read_result`, copied into room made with no lock held, a piece at a time: the room and the count read. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_pieces(
+    cx: &mut super::call::CallCx,
+    obj: kcore::object::ObjId,
+    len: usize,
+) -> Result<(Vec<u8>, usize), Status> {
+    let mut bytes = ksys::aread::result_room(len)?;
+    let mut n = 0usize;
+    while n < len {
+        let end = n.saturating_add(ksys::aread::RESULT_CHUNK).min(len);
+        let piece = bytes.get_mut(n..end).ok_or(Status::BadState)?;
+        let got = read_result_piece(cx, obj, (n, len), piece)?;
+        n = n.saturating_add(got);
+        if got == 0 {
+            break;
+        }
+    }
+    Ok((bytes, n))
+}
+
+/// The first look of `vmo_read_result`, under the request's `OBJ` alone (interrupts off, a pin on the epoch): the object, the state and the length. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_look(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+) -> Result<(kcore::object::ObjId, u64, usize), Status> {
+    let (objs, caller) = cx.split();
+    let was = crate::irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        ksys::aread::result_look(objs.registry_for_call(), caller.handles, Handle(a[0]), a[2])
+    };
+    crate::irq::restore(was);
+    r
+}
+
+/// One piece of the copy of `vmo_read_result`: the request's `OBJ` alone for the piece (interrupts off, a pin on the epoch), no handle looked up. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_piece(
+    cx: &mut super::call::CallCx,
+    obj: kcore::object::ObjId,
+    at: (usize, usize),
+    out: &mut [u8],
+) -> Result<usize, Status> {
+    let (objs, _) = cx.split();
+    let was = crate::irq::save_and_disable();
+    let r = {
+        let _pin = klock::kdomain::pin();
+        ksys::aread::result_piece(objs.registry_for_call(), obj, at, out)
+    };
+    crate::irq::restore(was);
+    r
+}
+
+/// The copy of `vmo_read_result`, under the caller's address-space lock. A frame of its own (KT13).
+#[inline(never)]
+fn read_result_copy(
+    aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
+    buf: u64,
+    bytes: &[u8],
+) -> Result<(), Status> {
+    let _as = klock::aslock::AsCell::hold(aspace);
+    let mut mem = crate::vmofam::Session::local();
+    ksys::aread::copy_out((aspace.held_mut(), &mut mem), buf, bytes)
+}
+
 /// The copy of `vmo_rw_call`, under the caller's address-space lock and the memory locks: its reply, and the pager need it met (the slot itself is left
 /// as it was found).
 #[inline(never)]
 fn vmo_rw_locked(
     writing: bool,
-    id: u64,
+    id: kcore::aspace::VmoRef,
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
@@ -626,7 +723,7 @@ fn vmo_commit_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 /// The zeroing of `vmo_commit_call`, under the memory locks: its reply and the pager need it met.
 #[inline(never)]
 fn vmo_commit_locked(
-    id: u64,
+    id: kcore::aspace::VmoRef,
     rights: Rights,
     offset: u64,
     len: u64,
@@ -663,6 +760,17 @@ fn collector_stat_of(reg: &kcore::object::Registry<ipc::KObj>, a: [u64; 6]) -> O
     if a[1] == 327 {
         return Some(reg.set_cap_checked(a[2] as usize) as u64);
     }
+    // (AVR6) 399: take free frames until `a[2]` are left (0: until none can be had; the frames are the kernel's, held until 400), answers the frames held; 400: give
+    // every held frame back, answers how many. Test kernels and the release-suite kernel only: the suite's swap tests need a machine with no free frame, which a user
+    // program cannot make (the commit is refused before the frames run out, `user_memory_is_refused_before_the_kernel_runs_dry`)
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if a[1] == 399 {
+        return Some(crate::kmem::hold_frames(a[2]));
+    }
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if a[1] == 400 {
+        return Some(crate::kmem::release_held_frames());
+    }
     // (KLIM15) 390 to 392: the channel ends alive, those with their maps' floor, those with room kept for the kernel's messages
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     if (390..=392).contains(&a[1]) {
@@ -697,6 +805,8 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         238 => crate::heap::headroom() as u64,
         239 => crate::heap::frames_held() as u64,
         240 => kmem::class_n_reserve(),
+        407 => kmem::leaf_free_count() as u64,
+        408 => kmem::leaf_largest_order_plus_one(),
         251 => crate::heap::inline_stats().0,
         252 => crate::heap::inline_stats().1,
         253 => crate::heap::drawn().0,
@@ -860,6 +970,11 @@ fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
         249 => crate::vmofam::family_count() as u64,
+        // (VID5) 396: the parent links above the VMO of the caller's handle `a2`, at most `ksys::LINKS_STAT_MAX` (all ones for a handle that is not a VMO's): how deep a forking
+        // parent's chain is. A section of the VMO's family, after the objects' locks
+        396 => ipc::vmo_of(objs, p.handles, Handle(a[2]), Rights::NONE)
+            .map(|id| ksys::vmo_links(&mut crate::vmofam::Session::local(), id))
+            .unwrap_or(u64::MAX),
         250 => crate::vmofam::cell_count(),
         _ => return None,
     })
@@ -981,6 +1096,30 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         // (OMM4) 376: 1 while a drain of dying VMOs is pending (`DRAIN_PENDING`), 377 the units of the drain begun since boot (by the memory worker, a helper or an idle
         // hart's scrub), 378 the items the memory worker has run since boot
         376..=378 => Some(drain_stat(a[1])),
+        // (VID4, OD418 (3)) 395: the walks up a chain that finished in one hold of the family's lock after two restarts (a run that leans on them shows up here)
+        395 => Some(kcore::aspace::CHAIN_ONE_HOLDS.load(Ordering::Relaxed)),
+        // (AVR1) 397: the reaps of dead pagers' waiters their closes' payers made since boot (a pager's death is the close's own act: no worker runs it)
+        397 => Some(super::pagers::reaps()),
+        // (AVR6) 398: the waiters registered on swap areas' pagers (a read for a page out on swap, a room wait): 0 when nothing waits for swap (test kernels and the release-suite kernel only, with 401 and 402)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        398 => Some(super::pagers::swap_waiters()),
+        // (AVR6) 401: the pages' waiters ended NO_MEMORY by the starved entry's S5 branch since boot; 402: the areas flushed by an answer on another area since boot
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        401 => Some(kcore::starved::S5_ENDS.load(Ordering::Relaxed)),
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        402 => Some(kcore::starved::OTHER_FLUSHES.load(Ordering::Relaxed)),
+        // (AVR6) 403: the areas' starved marks as a bitmask of their table slots; 404 (`a2` nonzero sets, zero clears; answers the old setting): `in_begin` finds no frame for a
+        // read; 405 (`a2`: the area's slot plus one, 0 clears): the entry/answer handshake of the swap tests, for the entries of that area (it also clears the handshake's flags); 406: 0 no entry has stopped, 1 an entry is (or was) stopped between its two accesses, 2 its stop ended by the bound and not by the answer. Test kernels only (the feature `test-knobs`)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        403 => Some(kcore::swap::starved_mask()),
+        // (AVR2) 410: the read requests' counters, by index in `kcore::aread::stats` (`a2`): steps run, requests registered with a pager, completed, freed, closes that found a request
+        // complete, in a step and registered, requests freed by a stepper that found the close (test kernels and the release-suite kernel only)
+        #[cfg(any(not(feature = "release"), feature = "release-suite"))]
+        410 => Some(kcore::aread::stats::read(a[2])),
+        #[cfg(feature = "test-knobs")]
+        404 | 405 => Some(kcore::swap::set_knob(a[1], a[2])),
+        #[cfg(feature = "test-knobs")]
+        406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
@@ -2189,7 +2328,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     }
     super::wake::pay_dying();
     debug_assert!(
-        crate::thread::dying_get().is_empty(),
+        crate::thread::dying_get().is_quiet(),
         "a call returned to user mode with its dying list unpaid (ORG1)"
     );
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
@@ -2266,6 +2405,8 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
     match n {
         nr::VMO_READ
         | nr::VMO_WRITE
+        | nr::VMO_READ_ASYNC
+        | nr::VMO_READ_RESULT
         | nr::VMO_COMMIT
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
@@ -2486,6 +2627,8 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
         // (OMM3: over the call's context, with no `OBJ0`)
         (nr::VMO_READ | nr::VMO_WRITE, Some(cx)) => vmo_rw_call(cx, n == nr::VMO_WRITE, a),
         (nr::VMO_COMMIT, Some(cx)) => vmo_commit_call(cx, a),
+        (nr::VMO_READ_ASYNC, Some(cx)) => super::calls::vmo_read_async_call(cx, a),
+        (nr::VMO_READ_RESULT, Some(cx)) => vmo_read_result_call(cx, a),
         (_, Some(_)) => return None,
         (n, None) => return direct_call_legacy(n, a),
     };
@@ -3291,12 +3434,19 @@ fn set_placement_call(objs: &mut ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Rep
 
 /// The retained device tree's VMO and length, written once at boot (`retain_dtb`) and read with no lock (ODV3): the length is the flag (the tree is never empty), stored last.
 static DTB_VMO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DTB_UID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DTB_LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// The retained tree's VMO id and length, once `retain_dtb` has made it.
-fn dtb_words() -> Option<(u64, u64)> {
+/// The retained tree's VMO and length, once `retain_dtb` has made it.
+fn dtb_words() -> Option<(kcore::aspace::VmoRef, u64)> {
     let len = DTB_LEN.load(Ordering::Acquire);
-    (len != 0).then(|| (DTB_VMO.load(Ordering::Relaxed), len))
+    (len != 0).then(|| {
+        let vmo = kcore::aspace::VmoRef {
+            id: DTB_VMO.load(Ordering::Relaxed),
+            uid: DTB_UID.load(Ordering::Relaxed),
+        };
+        (vmo, len)
+    })
 }
 
 /// `resource_dtb(resource, job)`: a read-only VMO object over the kernel's one retained copy of the device tree (T342, OD305), charged as an object to the job
@@ -3340,7 +3490,7 @@ fn resource_dtb_held(objs: &mut ipc::Kobjs, p: &Caller<'_>, job: kcore::job::Job
 fn dtb_object(
     objs: &mut ipc::Kobjs,
     p: &Caller<'_>,
-    id: u64,
+    id: kcore::aspace::VmoRef,
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     // (the caller's table for the insert alone: a lookup, the family's lock and the object's are taken with `HT` let go)
@@ -3365,7 +3515,8 @@ pub(crate) fn retain_dtb() -> Result<(), Status> {
     };
     let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?;
     let id = crate::vmofam::vmo_with_bytes(&copy, JobId::ROOT)?;
-    DTB_VMO.store(id, Ordering::Relaxed);
+    DTB_VMO.store(id.id, Ordering::Relaxed);
+    DTB_UID.store(id.uid, Ordering::Relaxed);
     DTB_LEN.store(blob.len() as u64, Ordering::Release);
     Ok(())
 }

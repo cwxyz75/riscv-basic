@@ -33,10 +33,12 @@ fn an_ordinary_vmos_leaves_are_paid_for_when_it_is_made_and_a_touch_charges_noth
     lim.pages = 1400;
     let job = jobs.create(JobId::ROOT, lim).unwrap();
     // the whole index the VMO can need (one leaf for every 64 pages) is charged by the call that makes it (OD192): a touch never meets a refusal
-    let id = vmos.create_in(&mut jobs, 64 * 20, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 64 * 20, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(kb(&jobs, job), 20 * LEAF_BYTES);
     for k in 0..20u64 {
-        vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+        vmos.write(&mut mm, &mut jobs, id.id, k * 64 * PAGE, &[1])
             .unwrap();
         assert_eq!(
             kb(&jobs, job),
@@ -44,8 +46,8 @@ fn an_ordinary_vmos_leaves_are_paid_for_when_it_is_made_and_a_touch_charges_noth
             "leaf {k}: already paid for"
         );
     }
-    assert_eq!(vmos.committed_pages(id), Some(20));
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    assert_eq!(vmos.committed_pages(id.id), Some(20));
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(kb(&jobs, job), 0, "release credits every leaf");
     // a job whose kernel-byte allowance cannot pay the leaves refuses the VMO, and keeps nothing
     let one = Limits {
@@ -56,7 +58,10 @@ fn an_ordinary_vmos_leaves_are_paid_for_when_it_is_made_and_a_touch_charges_noth
     // (a leaf costs more than the 512 bytes a one-page job has)
     const _: () = assert!(LEAF_BYTES > 512);
     let free = mm.db.free_count();
-    assert_eq!(vmos.create_in(&mut jobs, 1, one), Err(VmoError::Quota));
+    assert_eq!(
+        vmos.create_in(&mut jobs, 1, one, vmos.host_uids(1)),
+        Err(VmoError::Quota)
+    );
     assert_eq!(jobs.usage(one).unwrap().get(Resource::Pages), 0);
     assert_eq!((kb(&jobs, one), mm.db.free_count()), (0, free));
 }
@@ -73,12 +78,14 @@ fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_cha
         "the job runs out of kernel bytes before it runs out of pages"
     );
     // a RESERVE VMO charges nothing when it is made: its leaves are paid for as `vmo_commit` makes them
-    let id = vmos.create_with(&mut jobs, 64 * 20, job, true).unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 64 * 20, job, true, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(kb(&jobs, job), 0);
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
     let mut done = 0;
     for k in 0..16u64 {
-        match vmos.commit(&mut mm, &mut jobs, id, k * 64, 1) {
+        match vmos.commit(&mut mm, &mut jobs, id.id, k * 64, 1) {
             Ok(()) => done += 1,
             Err(e) => {
                 assert_eq!(e, VmoError::Quota);
@@ -94,7 +101,7 @@ fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_cha
     );
     assert_eq!(pages, fit, "the commit is charged page by page");
     assert_eq!(
-        vmos.commit(&mut mm, &mut jobs, id, fit * 64, 1),
+        vmos.commit(&mut mm, &mut jobs, id.id, fit * 64, 1),
         Err(VmoError::Quota)
     );
     assert_eq!(
@@ -102,15 +109,15 @@ fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_cha
             jobs.usage(job).unwrap().get(Resource::Pages),
             kb(&jobs, job),
             mm.db.free_count(),
-            vmos.committed_pages(id)
+            vmos.committed_pages(id.id)
         ),
         (pages, fit * LEAF_BYTES, free, Some(fit)),
         "a refused commit changed nothing"
     );
     // a page in a leaf that exists needs no new leaf
-    vmos.commit(&mut mm, &mut jobs, id, 1, 1).unwrap();
+    vmos.commit(&mut mm, &mut jobs, id.id, 1, 1).unwrap();
     assert_eq!(kb(&jobs, job), fit * LEAF_BYTES);
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(kb(&jobs, job), 0, "release credits every leaf");
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
 }
@@ -122,16 +129,18 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
     let mut lim = Limits::UNLIMITED;
     lim.pages = 1; // 512 kernel bytes: not even one leaf
     let poor = jobs.create(JobId::ROOT, lim).unwrap();
-    let src = vmos.create_with(&mut jobs, 4, rich, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
+    let src = vmos
+        .create_with(&mut jobs, 4, rich, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, src.id, 0, 2).unwrap();
     assert_eq!(kb(&jobs, rich), LEAF_BYTES);
     assert_eq!(jobs.usage(rich).unwrap().get(Resource::Pages), 2);
-    let pv = vmos.create_pager_in(&mut jobs, 4, poor, (7, None), 1);
+    let pv = vmos.create_pager_in(&mut jobs, 4, poor, (7, None), 1, vmos.host_uids(1));
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
+        vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, src.id, 0),
         Err((0, VmoError::Quota))
     );
-    assert_eq!(vmos.committed_pages(src), Some(2), "the source is whole");
+    assert_eq!(vmos.committed_pages(src.id), Some(2), "the source is whole");
     assert_eq!((kb(&jobs, rich), kb(&jobs, poor)), (LEAF_BYTES, 0));
     assert_eq!(
         (
@@ -141,17 +150,20 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
         (2, 0),
         "no page was charged for the supply that failed"
     );
-    let pv2 = vmos.create_pager_in(&mut jobs, 4, rich, (8, None), 2);
-    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv2, 0, 2, src, 0), Ok(2));
-    assert_eq!(vmos.committed_pages(src), Some(0));
+    let pv2 = vmos.create_pager_in(&mut jobs, 4, rich, (8, None), 2, vmos.host_uids(1));
+    assert_eq!(
+        vmos.supply(&mut mm, &mut jobs, pv2.id, 0, 2, src.id, 0),
+        Ok(2)
+    );
+    assert_eq!(vmos.committed_pages(src.id), Some(0));
     assert_eq!(
         jobs.usage(rich).unwrap().get(Resource::Pages),
         2,
         "the pages are the pager VMO's now (OD192 point 5)"
     );
-    vmos.release(&mut mm, &mut jobs, pv2).unwrap();
-    vmos.release(&mut mm, &mut jobs, pv).unwrap();
-    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    vmos.release(&mut mm, &mut jobs, pv2.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, pv.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
     assert_eq!((kb(&jobs, rich), kb(&jobs, poor)), (0, 0));
     assert_eq!(jobs.usage(rich).unwrap().get(Resource::Pages), 0);
 }
@@ -160,24 +172,34 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
 fn a_family_with_holes_gives_every_leaf_back() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 200, job).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, 200, job, vmos.host_uids(1))
+        .unwrap();
     for p in [0u64, 70, 130, 199] {
-        vmos.write(&mut mm, &mut jobs, src, p * PAGE, &[p as u8 + 1])
+        vmos.write(&mut mm, &mut jobs, src.id, p * PAGE, &[p as u8 + 1])
             .unwrap();
     }
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 200, job, ChildMode::Private)
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            200,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 200, ChildMode::Private);
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 200, ChildMode::Private);
     // decommit in the child over an inherited window makes holes (and leaves)
-    vmos.decommit(&mut mm, &mut jobs, c, 60, 100).unwrap();
+    vmos.decommit(&mut mm, &mut jobs, c.id, 60, 100).unwrap();
     let want = vmos.index_bytes_of_job(job);
     assert_eq!(kb(&jobs, job), want);
     assert!(want > 0);
     // the parent goes first: the child merges what it needs
-    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
     assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
     assert_eq!(kb(&jobs, job), 0);
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
 }
@@ -186,22 +208,32 @@ fn a_family_with_holes_gives_every_leaf_back() {
 fn a_shrink_drops_the_holes_past_the_end_with_their_leaves() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 200, job).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
-    let c = vmos
-        .child_prepare(&mut jobs, src, 0, 200, job, ChildMode::Private)
+    let src = vmos
+        .create_in(&mut jobs, 200, job, vmos.host_uids(1))
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 200, ChildMode::Private);
-    vmos.set_resizable(c);
-    vmos.decommit(&mut mm, &mut jobs, c, 150, 10).unwrap(); // holes in a far leaf
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[1]).unwrap();
+    let c = vmos
+        .child_prepare(
+            &mut jobs,
+            src.id,
+            0,
+            200,
+            job,
+            ChildMode::Private,
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    vmos.child_attach(&mut jobs, c.id, src.id, 0, 200, ChildMode::Private);
+    vmos.set_resizable(c.id);
+    vmos.decommit(&mut mm, &mut jobs, c.id, 150, 10).unwrap(); // holes in a far leaf
     let with_holes = kb(&jobs, job);
     assert_eq!(with_holes, vmos.index_bytes_of_job(job));
     // (a child with no children of its own can shrink)
-    vmos.set_size(&mut mm, &mut jobs, c, 100).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, c.id, 100).unwrap();
     assert!(kb(&jobs, job) < with_holes, "the far leaf went");
     assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
-    vmos.release(&mut mm, &mut jobs, src).unwrap();
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+    vmos.release(&mut mm, &mut jobs, src.id).unwrap();
     assert_eq!(kb(&jobs, job), 0);
 }
 
@@ -209,10 +241,12 @@ fn a_shrink_drops_the_holes_past_the_end_with_their_leaves() {
 fn a_dma_run_pays_for_its_leaves_with_its_pages() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_dma_in(&mut mm, &mut jobs, 3, job).unwrap();
+    let id = vmos
+        .create_dma_in(&mut mm, &mut jobs, 3, job, vmos.host_uids(1))
+        .unwrap();
     assert_eq!(kb(&jobs, job), LEAF_BYTES);
-    assert_eq!(vmos.index_leaves(id), Some(1));
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    assert_eq!(vmos.index_leaves(id.id), Some(1));
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(kb(&jobs, job), 0);
     // a job with no room for the leaf refuses the run and keeps nothing
     let mut lim = Limits::UNLIMITED;
@@ -220,7 +254,7 @@ fn a_dma_run_pays_for_its_leaves_with_its_pages() {
     let poor = jobs.create(JobId::ROOT, lim).unwrap();
     let free = mm.db.free_count();
     assert_eq!(
-        vmos.create_dma_in(&mut mm, &mut jobs, 1, poor),
+        vmos.create_dma_in(&mut mm, &mut jobs, 1, poor, vmos.host_uids(1)),
         Err(VmoError::Quota)
     );
     assert_eq!(
@@ -254,29 +288,43 @@ fn every_promised_byte_of_index_was_granted_when_it_was_promised() {
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let at = |vmos: &Vmos, jobs: &Jobs| (vmos.promised_bytes(), jobs.heap_grant());
         let b = at(&vmos, &jobs);
-        let a = vmos.create_in(&mut jobs, 64 * k, job).unwrap();
+        let a = vmos
+            .create_in(&mut jobs, 64 * k, job, vmos.host_uids(1))
+            .unwrap();
         covered(b, &vmos, &jobs, &format!("a create of {k} leaves"));
         // a RESERVE source with a page committed (so the snapshot makes a hidden node), its floor raised by the snapshot
-        let r = vmos.create_with(&mut jobs, 64 * k, job, true).unwrap();
-        vmos.commit(&mut mm, &mut jobs, r, 0, 1).unwrap();
+        let r = vmos
+            .create_with(&mut jobs, 64 * k, job, true, vmos.host_uids(1))
+            .unwrap();
+        vmos.commit(&mut mm, &mut jobs, r.id, 0, 1).unwrap();
         vmos.reserve_n(2).unwrap();
         let b = at(&vmos, &jobs);
         let c = vmos
-            .child_prepare(&mut jobs, r, 0, 64 * k, job, ChildMode::Snapshot)
+            .child_prepare(
+                &mut jobs,
+                r.id,
+                0,
+                64 * k,
+                job,
+                ChildMode::Snapshot,
+                vmos.host_uids(2),
+            )
             .unwrap();
-        vmos.child_attach(&mut jobs, c, r, 0, 64 * k, ChildMode::Snapshot);
+        vmos.child_attach(&mut jobs, c.id, r.id, 0, 64 * k, ChildMode::Snapshot);
         covered(b, &vmos, &jobs, &format!("a snapshot of {k} leaves"));
         // a grow of a VMO made empty, which promised no map before
-        let g = vmos.create_in(&mut jobs, 0, job).unwrap();
-        vmos.set_resizable(g);
+        let g = vmos
+            .create_in(&mut jobs, 0, job, vmos.host_uids(1))
+            .unwrap();
+        vmos.set_resizable(g.id);
         let b = at(&vmos, &jobs);
-        vmos.set_size(&mut mm, &mut jobs, g, 64 * k).unwrap();
+        vmos.set_size(&mut mm, &mut jobs, g.id, 64 * k).unwrap();
         covered(b, &vmos, &jobs, &format!("a grow to {k} leaves"));
         // touches build what was promised: the promise falls, the grant does not move
         let granted = jobs.heap_grant();
         let promised = vmos.promised_bytes();
         for p in 0..k {
-            vmos.write(&mut mm, &mut jobs, a, p * 64 * PAGE, &[1])
+            vmos.write(&mut mm, &mut jobs, a.id, p * 64 * PAGE, &[1])
                 .unwrap();
         }
         assert!(vmos.promised_bytes() < promised, "the touches built leaves");
@@ -291,45 +339,63 @@ fn every_promised_byte_of_index_was_granted_when_it_was_promised() {
 fn a_decommit_below_the_floor_keeps_the_leaf_and_promises_nothing_again() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 64 * 4, job).unwrap();
-    vmos.set_resizable(id);
+    let id = vmos
+        .create_in(&mut jobs, 64 * 4, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
     for k in 0..4u64 {
-        vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+        vmos.write(&mut mm, &mut jobs, id.id, k * 64 * PAGE, &[1])
             .unwrap();
     }
-    let built = (vmos.promised_bytes(), vmos.index_leaves(id), kb(&jobs, job));
+    let built = (
+        vmos.promised_bytes(),
+        vmos.index_leaves(id.id),
+        kb(&jobs, job),
+    );
     assert_eq!(built, (0, Some(4), 4 * LEAF_BYTES), "every leaf built");
     // the whole of leaf 2 decommitted: its pages go, its leaf stays, nothing is promised again
-    vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, 64).unwrap();
-    assert_eq!(vmos.committed_pages(id), Some(3));
+    vmos.decommit(&mut mm, &mut jobs, id.id, 2 * 64, 64)
+        .unwrap();
+    assert_eq!(vmos.committed_pages(id.id), Some(3));
     assert_eq!(
-        (vmos.promised_bytes(), vmos.index_leaves(id), kb(&jobs, job)),
+        (
+            vmos.promised_bytes(),
+            vmos.index_leaves(id.id),
+            kb(&jobs, job)
+        ),
         built,
         "a decommit below the floor re-promised the leaf"
     );
     // the touch after finds its leaf: nothing built, nothing promised, nothing charged
-    vmos.write(&mut mm, &mut jobs, id, 2 * 64 * PAGE + 5 * PAGE, &[2])
+    vmos.write(&mut mm, &mut jobs, id.id, 2 * 64 * PAGE + 5 * PAGE, &[2])
         .unwrap();
     assert_eq!(
-        (vmos.promised_bytes(), vmos.index_leaves(id), kb(&jobs, job)),
+        (
+            vmos.promised_bytes(),
+            vmos.index_leaves(id.id),
+            kb(&jobs, job)
+        ),
         built
     );
     // decommitted again and shrunk past it: the empty leaf goes with its charge
-    vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, 128).unwrap();
-    assert_eq!(vmos.index_leaves(id), Some(4), "kept, empty");
-    vmos.set_size(&mut mm, &mut jobs, id, 64 * 2).unwrap();
-    assert_eq!(vmos.index_leaves(id), Some(2));
+    vmos.decommit(&mut mm, &mut jobs, id.id, 2 * 64, 128)
+        .unwrap();
+    assert_eq!(vmos.index_leaves(id.id), Some(4), "kept, empty");
+    vmos.set_size(&mut mm, &mut jobs, id.id, 64 * 2).unwrap();
+    assert_eq!(vmos.index_leaves(id.id), Some(2));
     assert_eq!(kb(&jobs, job), 2 * LEAF_BYTES);
     assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
     assert_eq!(vmos.promised_bytes(), 0);
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    vmos.release(&mut mm, &mut jobs, id.id).unwrap();
     assert_eq!(kb(&jobs, job), 0);
     // a RESERVE VMO has no floor: its emptied leaf goes, and its charge with it
-    let r = vmos.create_with(&mut jobs, 64 * 2, job, true).unwrap();
-    vmos.commit(&mut mm, &mut jobs, r, 64, 1).unwrap();
-    assert_eq!(vmos.index_leaves(r), Some(1));
-    vmos.decommit(&mut mm, &mut jobs, r, 64, 1).unwrap();
-    assert_eq!((vmos.index_leaves(r), kb(&jobs, job)), (Some(0), 0));
+    let r = vmos
+        .create_with(&mut jobs, 64 * 2, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.commit(&mut mm, &mut jobs, r.id, 64, 1).unwrap();
+    assert_eq!(vmos.index_leaves(r.id), Some(1));
+    vmos.decommit(&mut mm, &mut jobs, r.id, 64, 1).unwrap();
+    assert_eq!((vmos.index_leaves(r.id), kb(&jobs, job)), (Some(0), 0));
 }
 
 /// OD229 (review of #700): the keep counts leaves, as the promise does. A RESERVE VMO whose floor a SNAPSHOT raised, grown, with a page
@@ -340,32 +406,42 @@ fn a_decommit_below_the_floor_keeps_the_leaf_and_promises_nothing_again() {
 fn a_raised_floor_keeps_leaves_by_count_and_a_shrink_promises_none_it_cannot_build() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let r = vmos.create_with(&mut jobs, 64 * 4, job, true).unwrap();
-    vmos.set_resizable(r);
-    vmos.commit(&mut mm, &mut jobs, r, 0, 1).unwrap();
+    let r = vmos
+        .create_with(&mut jobs, 64 * 4, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(r.id);
+    vmos.commit(&mut mm, &mut jobs, r.id, 0, 1).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare(&mut jobs, r, 0, 64 * 4, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            r.id,
+            0,
+            64 * 4,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, r, 0, 64 * 4, ChildMode::Snapshot);
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
-    vmos.set_size(&mut mm, &mut jobs, r, 64 * 8).unwrap();
-    vmos.commit(&mut mm, &mut jobs, r, 6 * 64, 1).unwrap();
+    vmos.child_attach(&mut jobs, c.id, r.id, 0, 64 * 4, ChildMode::Snapshot);
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, r.id, 64 * 8).unwrap();
+    vmos.commit(&mut mm, &mut jobs, r.id, 6 * 64, 1).unwrap();
     let (promised, granted) = (vmos.promised_bytes(), jobs.heap_grant());
-    let leaves = vmos.index_leaves(r).unwrap();
+    let leaves = vmos.index_leaves(r.id).unwrap();
     assert!(promised > 0, "the raised floor promised leaves");
-    vmos.decommit(&mut mm, &mut jobs, r, 6 * 64, 1).unwrap();
+    vmos.decommit(&mut mm, &mut jobs, r.id, 6 * 64, 1).unwrap();
     assert_eq!(
         (
             vmos.promised_bytes(),
             jobs.heap_grant(),
-            vmos.index_leaves(r)
+            vmos.index_leaves(r.id)
         ),
         (promised, granted, Some(leaves)),
         "a decommit past the floor's number re-promised a leaf"
     );
     // a shrink to one leaf: the floor is cut to what the VMO can still hold, and the promise does not rise
-    vmos.set_size(&mut mm, &mut jobs, r, 64).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, r.id, 64).unwrap();
     assert!(
         vmos.promised_bytes() <= promised,
         "a shrink promised leaves the VMO cannot build: {} > {promised}",
@@ -373,7 +449,7 @@ fn a_raised_floor_keeps_leaves_by_count_and_a_shrink_promises_none_it_cannot_bui
     );
     assert_eq!(vmos.promised_bytes(), 0, "one leaf, built");
     assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
-    vmos.release(&mut mm, &mut jobs, r).unwrap();
+    vmos.release(&mut mm, &mut jobs, r.id).unwrap();
     assert_eq!((vmos.promised_bytes(), kb(&jobs, job)), (0, 0));
 }
 
@@ -385,43 +461,55 @@ fn a_raised_floor_keeps_leaves_by_count_and_a_shrink_promises_none_it_cannot_bui
 fn a_shrink_credits_the_kept_leaves_it_sheds_and_grants_what_it_promises_again() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let r = vmos.create_with(&mut jobs, 64 * 4, job, true).unwrap();
-    vmos.set_resizable(r);
-    vmos.commit(&mut mm, &mut jobs, r, 0, 1).unwrap();
+    let r = vmos
+        .create_with(&mut jobs, 64 * 4, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(r.id);
+    vmos.commit(&mut mm, &mut jobs, r.id, 0, 1).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare(&mut jobs, r, 0, 64 * 4, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            r.id,
+            0,
+            64 * 4,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, r, 0, 64 * 4, ChildMode::Snapshot);
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
-    vmos.set_size(&mut mm, &mut jobs, r, 64 * 8).unwrap();
-    vmos.commit(&mut mm, &mut jobs, r, 6 * 64, 1).unwrap();
-    vmos.decommit(&mut mm, &mut jobs, r, 6 * 64, 1).unwrap();
+    vmos.child_attach(&mut jobs, c.id, r.id, 0, 64 * 4, ChildMode::Snapshot);
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, r.id, 64 * 8).unwrap();
+    vmos.commit(&mut mm, &mut jobs, r.id, 6 * 64, 1).unwrap();
+    vmos.decommit(&mut mm, &mut jobs, r.id, 6 * 64, 1).unwrap();
     for k in 1..4u64 {
-        vmos.commit(&mut mm, &mut jobs, r, k * 64, 1).unwrap();
+        vmos.commit(&mut mm, &mut jobs, r.id, k * 64, 1).unwrap();
     }
-    assert_eq!(vmos.index_leaves(r), Some(5));
+    assert_eq!(vmos.index_leaves(r.id), Some(5));
     assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
-    vmos.set_size(&mut mm, &mut jobs, r, 64 * 4).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, r.id, 64 * 4).unwrap();
     assert_eq!(
-        vmos.index_leaves(r),
+        vmos.index_leaves(r.id),
         Some(4),
         "the kept leaf past the end shed"
     );
     assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
     assert_eq!(vmos.promised_bytes(), 0);
-    vmos.release(&mut mm, &mut jobs, r).unwrap();
+    vmos.release(&mut mm, &mut jobs, r.id).unwrap();
     assert_eq!((kb(&jobs, job), vmos.promised_bytes()), (0, 0));
     // an ordinary VMO, leaves 0 and 3 built (or 3 alone), shrunk to 3 leaves: what the promise rises by was granted
     for touched in [&[0u64, 3][..], &[3]] {
-        let id = vmos.create_in(&mut jobs, 64 * 4, job).unwrap();
-        vmos.set_resizable(id);
+        let id = vmos
+            .create_in(&mut jobs, 64 * 4, job, vmos.host_uids(1))
+            .unwrap();
+        vmos.set_resizable(id.id);
         for &k in touched {
-            vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+            vmos.write(&mut mm, &mut jobs, id.id, k * 64 * PAGE, &[1])
                 .unwrap();
         }
         let (promised, granted) = (vmos.promised_bytes(), jobs.heap_grant());
-        vmos.set_size(&mut mm, &mut jobs, id, 64 * 3).unwrap();
+        vmos.set_size(&mut mm, &mut jobs, id.id, 64 * 3).unwrap();
         let rose = vmos.promised_bytes().saturating_sub(promised);
         assert!(
             kcore::pagemap::promise_frames(rose) <= jobs.heap_grant() - granted,
@@ -430,7 +518,7 @@ fn a_shrink_credits_the_kept_leaves_it_sheds_and_grants_what_it_promises_again()
         );
         assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
         assert_eq!(kb(&jobs, job), 3 * LEAF_BYTES);
-        vmos.release(&mut mm, &mut jobs, id).unwrap();
+        vmos.release(&mut mm, &mut jobs, id.id).unwrap();
         assert_eq!((kb(&jobs, job), vmos.promised_bytes()), (0, 0));
     }
 }
@@ -449,13 +537,15 @@ fn a_touch_after_a_shrink_charges_nothing_with_the_kernel_bytes_full() {
             },
         )
         .unwrap();
-    let id = vmos.create_in(&mut jobs, 64 * 4, job).unwrap();
-    vmos.set_resizable(id);
+    let id = vmos
+        .create_in(&mut jobs, 64 * 4, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
     for k in [2u64, 3] {
-        vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+        vmos.write(&mut mm, &mut jobs, id.id, k * 64 * PAGE, &[1])
             .unwrap();
     }
-    vmos.set_size(&mut mm, &mut jobs, id, 64 * 2).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, id.id, 64 * 2).unwrap();
     assert_eq!(
         kb(&jobs, job),
         2 * LEAF_BYTES,
@@ -463,11 +553,12 @@ fn a_touch_after_a_shrink_charges_nothing_with_the_kernel_bytes_full() {
     );
     // the rest of the job's kernel bytes taken by two one-page VMOs
     for _ in 0..2 {
-        vmos.create_in(&mut jobs, 1, job).unwrap();
+        vmos.create_in(&mut jobs, 1, job, vmos.host_uids(1))
+            .unwrap();
     }
     assert_eq!(kb(&jobs, job), 4 * LEAF_BYTES, "the limit is full");
     for k in [0u64, 1] {
-        vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+        vmos.write(&mut mm, &mut jobs, id.id, k * 64 * PAGE, &[1])
             .unwrap();
         assert_eq!(kb(&jobs, job), 4 * LEAF_BYTES, "a touch charged");
     }
@@ -499,12 +590,14 @@ fn random_calls_keep_the_index_charge_exact_and_never_promise_without_a_grant() 
                 let pages = 64 * (1 + next(8));
                 let reserve = next(2) == 0;
                 let id = if reserve {
-                    vmos.create_with(&mut jobs, pages, job, true).unwrap()
+                    vmos.create_with(&mut jobs, pages, job, true, vmos.host_uids(1))
+                        .unwrap()
                 } else {
-                    vmos.create_in(&mut jobs, pages, job).unwrap()
+                    vmos.create_in(&mut jobs, pages, job, vmos.host_uids(1))
+                        .unwrap()
                 };
-                vmos.set_resizable(id);
-                live.push((id, pages, reserve));
+                vmos.set_resizable(id.id);
+                live.push((id.id, pages, reserve));
                 what = "create";
             } else {
                 let at = next(live.len() as u64) as usize;
@@ -546,15 +639,21 @@ fn random_calls_keep_the_index_charge_exact_and_never_promise_without_a_grant() 
                     }
                     5 => {
                         vmos.reserve_n(2).unwrap();
-                        if let Ok(c) =
-                            vmos.child_prepare(&mut jobs, id, 0, pages, job, ChildMode::Snapshot)
-                        {
-                            vmos.child_attach(&mut jobs, c, id, 0, pages, ChildMode::Snapshot);
+                        if let Ok(c) = vmos.child_prepare(
+                            &mut jobs,
+                            id,
+                            0,
+                            pages,
+                            job,
+                            ChildMode::Snapshot,
+                            vmos.host_uids(2),
+                        ) {
+                            vmos.child_attach(&mut jobs, c.id, id, 0, pages, ChildMode::Snapshot);
                             if next(2) == 0 {
-                                vmos.release(&mut mm, &mut jobs, c).unwrap();
+                                vmos.release(&mut mm, &mut jobs, c.id).unwrap();
                             } else {
-                                vmos.set_resizable(c);
-                                live.push((c, pages, false));
+                                vmos.set_resizable(c.id);
+                                live.push((c.id, pages, false));
                             }
                         }
                         what = "snapshot";
@@ -594,21 +693,31 @@ fn a_shrink_that_cuts_a_leaf_grants_for_it_going() {
     use kcore::pagemap::promise_frames;
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let r = vmos.create_with(&mut jobs, 64 * 2, job, true).unwrap();
-    vmos.set_resizable(r);
-    vmos.commit(&mut mm, &mut jobs, r, 0, 1).unwrap();
+    let r = vmos
+        .create_with(&mut jobs, 64 * 2, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(r.id);
+    vmos.commit(&mut mm, &mut jobs, r.id, 0, 1).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare(&mut jobs, r, 0, 64 * 2, job, ChildMode::Snapshot)
+        .child_prepare(
+            &mut jobs,
+            r.id,
+            0,
+            64 * 2,
+            job,
+            ChildMode::Snapshot,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, c, r, 0, 64 * 2, ChildMode::Snapshot);
-    vmos.release(&mut mm, &mut jobs, c).unwrap();
-    vmos.set_size(&mut mm, &mut jobs, r, 64 * 8).unwrap();
+    vmos.child_attach(&mut jobs, c.id, r.id, 0, 64 * 2, ChildMode::Snapshot);
+    vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, r.id, 64 * 8).unwrap();
     for page in [0u64, 100, 320] {
-        vmos.commit(&mut mm, &mut jobs, r, page, 1).unwrap();
+        vmos.commit(&mut mm, &mut jobs, r.id, page, 1).unwrap();
     }
     let (promised, granted) = (vmos.promised_bytes(), jobs.heap_grant());
-    vmos.set_size(&mut mm, &mut jobs, r, 65).unwrap();
+    vmos.set_size(&mut mm, &mut jobs, r.id, 65).unwrap();
     let rose = vmos.promised_bytes().saturating_sub(promised);
     assert!(rose > 0, "the shrink freed the cut leaf and shed leaf 5");
     assert!(

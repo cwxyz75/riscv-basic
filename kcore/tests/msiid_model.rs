@@ -402,6 +402,8 @@ impl Sim {
     }
 
     fn check(&self) {
+        // (IOL5: the lists of a vector route's identities and the bitmap of Free ones are what a full scan finds)
+        self.ids.audit().expect("the indexes are what a scan finds");
         let mut live: BTreeMap<u32, u32> = BTreeMap::new();
         for hart in 0..self.harts {
             let mut free = 0;
@@ -705,7 +707,8 @@ fn a_move_keeps_the_old_identity_until_the_new_one_is_opened_and_retired_after()
 
 #[test]
 fn exhaustion_spills_to_another_hart_or_fails_cleanly() {
-    let mut ids = MsiIds::new(3, 7).unwrap();
+    // (a table with a route to spare: route 99 exists, and is refused for want of an identity, not a route)
+    let mut ids = MsiIds::with_routes(3, 7, 100).unwrap();
     let all = |_| true;
     let mut placed = Vec::new();
     // the fewest routes first: round the harts

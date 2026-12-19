@@ -65,7 +65,7 @@ fn startup_names_a_drivers_interrupts_by_what_they_are_for() {
     for q in 0..proto::startup::MAX_DEVICE_IRQ_QUEUES {
         let r = Role::device_irq(q).unwrap();
         assert_eq!(r.device_irq_what(), Some(q));
-        assert_eq!(Role::from_u32(r as u32), Some(r));
+        assert_eq!(Role::from_u32(r.to_u32()), Some(r));
     }
     assert_eq!(
         Role::device_irq(proto::startup::MAX_DEVICE_IRQ_QUEUES),
@@ -74,19 +74,59 @@ fn startup_names_a_drivers_interrupts_by_what_they_are_for() {
     assert_eq!(Role::DeviceIrqConfig.device_irq_what(), Some(IRQ_CONFIG));
     assert_eq!(Role::Debug.device_irq_what(), None);
     assert_eq!(
-        (Role::DeviceIrqConfig as u32, Role::DeviceIrqQueue7 as u32),
-        (44, 52)
+        (
+            Role::DeviceIrqConfig.to_u32(),
+            Role::DeviceIrqQueue(0).to_u32(),
+            Role::DeviceIrqQueue(7).to_u32()
+        ),
+        (44, 0x1000, 0x1007)
     );
+    // IOL4: MSI-X's 2047 queues have roles, and no more
+    assert_eq!(
+        Role::device_irq(2046),
+        Some(Role::DeviceIrqQueue(2046)),
+        "the last queue of a 2048-entry table"
+    );
+    assert_eq!(Role::device_irq(2047), None);
+    assert_eq!(
+        Role::device_irq_what(Role::DeviceIrqQueue(2046)),
+        Some(2046)
+    );
+    assert_eq!(
+        Role::from_u32(0x1000 + 2046),
+        Some(Role::DeviceIrqQueue(2046))
+    );
+    assert_eq!(
+        Role::from_u32(0x1000 + 2047),
+        None,
+        "at the end of the range"
+    );
+    assert_eq!(Role::from_u32(0xfff), None);
+    assert_eq!(Role::from_u32(45), None, "the old queue roles are gone");
+    // the wire numbers and the decoder agree for every role there is
+    for v in 0..0x2000u32 {
+        if let Some(r) = Role::from_u32(v) {
+            assert_eq!(r.to_u32(), v, "{r:?}");
+        }
+    }
+    // the last queue's role survives a startup message
+    let s = Startup {
+        args: vec![b"drv".to_vec()],
+        roles: vec![(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue(2046), 1)],
+        ..Startup::default()
+    };
+    let b = enc(&s);
+    assert_eq!(Startup::decode(&b, 2).unwrap(), s);
     // a driver's startup with its interrupts round-trips
     let s = Startup {
         args: vec![b"blkd".to_vec()],
-        roles: vec![(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue0, 1)],
+        roles: vec![(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue(0), 1)],
         ..Startup::default()
     };
     let b = s.encode().unwrap().inline().unwrap();
     let d = Startup::decode(&b, 2).unwrap();
     assert_eq!(d, s);
-    assert_eq!(d.handle_of(Role::DeviceIrqQueue0), Some(1));
+    assert_eq!(d.handle_of(Role::DeviceIrqQueue(0)), Some(1));
 }
 
 #[test]
@@ -703,11 +743,12 @@ fn path_validation() {
     assert_eq!(file::split_path(b"./a"), Err(Dots));
     assert_eq!(file::split_path(&vec![b'x'; 256]), Err(TooLong));
     assert!(file::split_path(&vec![b'x'; 255]).is_ok());
-    let deep = vec!["a"; 33].join("/");
-    assert_eq!(file::split_path(deep.as_bytes()), Err(TooDeep));
-    assert!(file::split_path(vec!["a"; 32].join("/").as_bytes()).is_ok());
-    let long = vec!["abcdefgh"; 129].join("/");
-    assert_eq!(file::split_path(long.as_bytes()), Err(TooLong));
+    // IOL1: no count of components and no length of the whole; the message bounds a path on the wire
+    assert_eq!(file::path_status(TooLong), file::status::NAME_TOO_LONG);
+    let deep = vec!["a"; 2000].join("/");
+    assert_eq!(file::split_path(deep.as_bytes()).unwrap().len(), 2000);
+    let long = vec!["abcdefgh"; 3555].join("/"); // 31,994 bytes
+    assert!(long.len() > 31_000 && file::split_path(long.as_bytes()).is_ok());
 }
 
 #[test]
@@ -818,6 +859,37 @@ fn launch_golden_and_errors() {
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
     assert_eq!(launch::MAX_HANDLES, 253);
+    // AVR4: the reply, golden (txid 9, status -108, version 2), and what is refused
+    assert_eq!(
+        launch::encode_reply(9, -108),
+        hex("09 00 00 00 94 ff ff ff 02 00 00 00")
+    );
+    assert_eq!(
+        launch::encode_reply(0x0102_0304, 0),
+        hex("04 03 02 01 00 00 00 00 02 00 00 00")
+    );
+    assert_eq!(
+        launch::decode_reply(&hex("04 03 02 01 00 00 00 00 02 00 00 00")),
+        Some((0x0102_0304, 0))
+    );
+    // the old reply (`txid, status`, eight bytes) is refused, as is any other version or length
+    assert_eq!(launch::decode_reply(&hex("09 00 00 00 94 ff ff ff")), None);
+    assert_eq!(
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 01 00 00 00")),
+        None
+    );
+    assert_eq!(
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 03 00 00 00")),
+        None
+    );
+    assert_eq!(
+        launch::decode_reply(&hex("09 00 00 00 94 ff ff ff 02 00 00 00 00")),
+        None
+    );
+    // success carries the process and the program's job; a refusal none
+    assert_eq!(launch::reply_handles(0), 2);
+    assert_eq!(launch::reply_handles(-108), 0);
+    assert_eq!(launch::reply_handles(3), 0);
 }
 
 #[test]
@@ -1245,23 +1317,83 @@ fn query_hit_goldens() {
         id: 3,
         path: b"d/a".to_vec(),
     };
-    let (bytes, n) = file::encode_hits(std::slice::from_ref(&h), 100);
-    assert_eq!(n, 1);
+    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), None, 100);
+    assert_eq!((n, wrote), (1, false));
     assert_eq!(
         bytes,
         hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61")
     );
-    assert_eq!(file::decode_hits(&bytes), Ok(vec![h.clone()]));
+    assert_eq!(file::decode_hits(1, &bytes), Ok((vec![h.clone()], None)));
     let two = [h.clone(), h.clone()];
-    let (bytes, n) = file::encode_hits(&two, 30);
+    let (bytes, n, _) = file::encode_hits(&two, None, 30);
     assert_eq!((n, bytes.len()), (1, 23), "the second hit does not fit");
     assert_eq!(
-        file::decode_hits(&hex("08 00 00")),
+        file::decode_hits(1, &hex("08 00 00")),
         Err(FrameError::BadLength)
     );
     assert_eq!(
-        file::decode_hits(&hex("00 00 01 00")),
+        file::decode_hits(1, &hex("00 00 01 00")),
         Err(FrameError::TooShort)
+    );
+}
+
+/// IOL2: a reply that stops for the server's work budget ends with a resume record `key_len:u16, key, id:u64` (no path), and the reply's
+/// `a` says so (`MORE | RESUME`, 3). Normative goldens (T27).
+#[test]
+fn query_resume_record_goldens() {
+    let h = file::QueryHit {
+        key: vec![0, 0, 0, 0, 0, 0, 7, 0xcf],
+        id: 3,
+        path: b"d/a".to_vec(),
+    };
+    let key = [0x61u8, 0x62];
+    // one hit, then the cursor: key "ab", node 9
+    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), Some((&key, 9)), 100);
+    assert_eq!((n, wrote), (1, true));
+    assert_eq!(
+        bytes,
+        hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61 02 00 61 62 09 00 00 00 00 00 00 00")
+    );
+    let resume = Some((key.to_vec(), 9));
+    assert_eq!(
+        file::decode_hits(file::query_reply::MORE | file::query_reply::RESUME, &bytes),
+        Ok((vec![h.clone()], resume.clone()))
+    );
+    // no hit at all: the record alone
+    let (bytes, n, wrote) = file::encode_hits(&[], Some((&key, 9)), 100);
+    assert_eq!((n, wrote), (0, true));
+    assert_eq!(bytes, hex("02 00 61 62 09 00 00 00 00 00 00 00"));
+    assert_eq!(file::decode_hits(3, &bytes), Ok((vec![], resume.clone())));
+    // without the bit the same bytes are a truncated hit
+    assert_eq!(file::decode_hits(1, &bytes), Err(FrameError::TooShort));
+    // the bit and no record
+    let (plain, _, _) = file::encode_hits(std::slice::from_ref(&h), None, 100);
+    assert_eq!(file::decode_hits(3, &plain), Err(FrameError::BadLength));
+    assert_eq!(file::decode_hits(3, &[]), Err(FrameError::BadLength));
+    // a record cut short is refused: in its key, in its id
+    assert_eq!(
+        file::decode_hits(3, &hex("02 00 61")),
+        Err(FrameError::BadLength)
+    );
+    assert_eq!(
+        file::decode_hits(3, &hex("02 00 61 62 09 00 00")),
+        Err(FrameError::TooShort)
+    );
+    // not every hit fits (room for the record is kept): no record is sent, and the last hit sent is the cursor
+    let two = [h.clone(), h.clone()];
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 50);
+    assert_eq!((n, wrote, bytes.len()), (1, false, 23));
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 35);
+    assert_eq!(
+        (n, wrote, bytes.len()),
+        (1, false, 23),
+        "the second hit does not fit, so no record follows"
+    );
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 33);
+    assert_eq!(
+        (n, wrote, bytes.len()),
+        (0, false, 0),
+        "room is kept for the record: the first hit does not fit"
     );
 }
 
@@ -1299,13 +1431,13 @@ fn symlink_payload_and_target_rule() {
             String::from_utf8_lossy(target)
         );
     }
+    // IOL1: 4095 bytes (PATH_MAX less the NUL, Linux's symlink limit) is the longest target
+    assert!(file::check_link_target(&[b"x/".repeat(2047), b"x".to_vec()].concat(), 0).is_ok());
+    assert_eq!(file::MAX_LINK_TARGET, 4095);
+    assert!(file::check_link_target(&[b"x/".repeat(2047), b"xx".to_vec()].concat(), 0).is_err());
     assert!(
-        file::check_link_target(&vec![b'x'; 1024], 0).is_err(),
-        "one 1024-byte component is too long as a name"
-    );
-    assert!(
-        file::check_link_target(&[b"x/".repeat(520), b"x".to_vec()].concat(), 0).is_err(),
-        "over 1024 bytes"
+        file::check_link_target(&vec![b'x'; 256], 0).is_err(),
+        "a 256-byte component is too long as a name"
     );
 }
 
@@ -1376,7 +1508,7 @@ fn the_new_decoders_never_panic_on_any_bytes() {
         let _ = file::decode_attr_set(&b);
         let _ = file::decode_make_index(&b);
         let _ = file::decode_names(&b);
-        let _ = file::decode_hits(&b);
+        let _ = file::decode_hits(r.below(4), &b);
         let _ = file::decode_symlink(r.below(50), &b);
         let _ = file::decode_query(r.below(10), r.below(32), &b);
         let _ = file::check_link_target(&b, r.below(4) as usize);
@@ -1422,8 +1554,18 @@ fn queries_and_hits_survive_a_round_trip() {
                 path: rnd(&mut r),
             })
             .collect();
-        let (bytes, n) = file::encode_hits(&hits, 4096);
-        assert_eq!(file::decode_hits(&bytes).unwrap(), hits[..n].to_vec());
+        let resume = rnd(&mut r);
+        let cursor = (r.below(2) == 0).then_some((&resume[..], r.below(1 << 30)));
+        let (bytes, n, wrote) = file::encode_hits(&hits, cursor, 4096);
+        let a = if wrote { file::query_reply::RESUME } else { 0 };
+        let (got, back) = file::decode_hits(a, &bytes).unwrap();
+        assert_eq!(got, hits[..n].to_vec());
+        assert_eq!(
+            back,
+            wrote
+                .then(|| cursor.map(|(k, i)| (k.to_vec(), i)))
+                .flatten()
+        );
     }
 }
 
@@ -1704,21 +1846,36 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
         decode_claim_pci_started(&encode_claim_pci_reply(9, &c).unwrap()),
         None
     );
-    let many = PciClaim {
-        dma_pages: vec![1; MAX_CLAIM_DMA + 1],
-        ..c.clone()
-    };
-    assert_eq!(encode_claim_pci_reply(9, &many), None);
-    let many = PciClaim {
-        irqs: (0..=MAX_CLAIM_IRQS as u16)
+    // IOL4: the bound is the handles one message carries (the BAR, the domain, the DMA VMOs, the interrupts), by name
+    let most = abi::limits::MAX_MSG_HANDLES;
+    let claim_of = |dma: usize, irqs: usize| PciClaim {
+        dma_pages: vec![1; dma],
+        irqs: (0..irqs as u16)
             .map(|q| PciIrq {
                 entry: q + 1,
                 what: q,
             })
             .collect(),
-        ..c
+        ..c.clone()
     };
-    assert_eq!(encode_claim_pci_reply(9, &many), None);
+    // 2 + 20 + (MAX_MSG_HANDLES - 22) handles encode and decode, one more is refused
+    let full = claim_of(20, most - 22);
+    assert_eq!(full.handles(), most);
+    let enc = encode_claim_pci_reply(9, &full).unwrap();
+    assert!(enc.len() <= MAX_CLAIM_REPLY);
+    let (_, st, back) = decode_claim_pci_reply(&enc).unwrap();
+    assert_eq!((st, back), (Status::Ok, Some(full)));
+    assert_eq!(encode_claim_pci_reply(9, &claim_of(20, most - 21)), None);
+    assert_eq!(encode_claim_pci_reply(9, &claim_of(21, most - 22)), None);
+    // a reply whose counts name more handles than one message carries is refused, without sizing anything from the counts
+    let mut over = encode_claim_pci_reply(9, &claim_of(20, most - 22)).unwrap();
+    let at_irqs = PCI_CLAIM_FIXED_LEN + 4 * 20;
+    over[at_irqs..at_irqs + 4].copy_from_slice(&(most as u32 - 21).to_le_bytes());
+    over.extend_from_slice(&[0u8; 4]);
+    assert_eq!(decode_claim_pci_reply(&over), None);
+    let mut huge = enc.clone();
+    huge[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode_claim_pci_reply(&huge), None);
     // random bytes never panic
     let mut r = Rng(0x5eed);
     for _ in 0..20000 {
@@ -1773,14 +1930,14 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
             (Role::BlkQueueDma, 2),
             (Role::BlkDma, 3),
             (Role::DeviceIrqConfig, 4),
-            (Role::DeviceIrqQueue0, 5),
+            (Role::DeviceIrqQueue(0), 5),
             (Role::ServiceBlk, 6),
         ],
         ..Startup::default()
     };
     assert_eq!(Startup::decode(s.encode().unwrap().bytes(), 7).unwrap(), s);
     assert_eq!(
-        (Role::DeviceDomain as u32, Role::BlkQueueDma as u32),
+        (Role::DeviceDomain.to_u32(), Role::BlkQueueDma.to_u32()),
         (53, 54)
     );
     assert_eq!(Role::from_u32(53), Some(Role::DeviceDomain));
@@ -1790,6 +1947,9 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::from_u32(57), Some(Role::MemdControl));
     assert_eq!(Role::from_u32(58), Some(Role::MemdAttach));
     assert_eq!(Role::from_u32(59), Some(Role::OwnJob));
+    assert_eq!(Role::from_u32(60), Some(Role::ServiceLaunchSecond));
+    assert_eq!(Role::ServiceLaunchSecond.to_u32(), 60);
+    assert_eq!(Role::from_u32(61), None);
     assert_eq!(
         Role::from_u32(13),
         None,

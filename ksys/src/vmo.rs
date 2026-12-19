@@ -7,6 +7,7 @@ use abi::rights::{Rights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
+use kcore::aspace::VmoRef;
 use kcore::ipc;
 use kcore::job::Payer;
 use kcore::pagetable::PhysMem;
@@ -40,7 +41,7 @@ fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
 
 /// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `payer`; without them the VMO goes again.
 #[inline(never)]
-fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: Payer) -> Reply {
+fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: VmoRef, rights: Rights, payer: Payer) -> Reply {
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
@@ -48,7 +49,7 @@ fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: P
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
+            let _ = f.vmos.release(f.mm, f.jobs, id.id);
             fail(e)
         }
     }
@@ -64,7 +65,7 @@ pub fn vmo_view_object<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &mut crate::Handles<'_>,
     mem: &mut dyn MemAccess<M>,
-    id: u64,
+    id: VmoRef,
     payer: Payer,
 ) -> Result<Handle, Status> {
     let rights = Rights(
@@ -74,7 +75,10 @@ pub fn vmo_view_object<M: PhysMem>(
             | Rights::TRANSFER.0
             | Rights::INSPECT.0,
     );
-    mem.fam(id).vmos.retain(id).map_err(|_| Status::BadState)?;
+    mem.fam(id)
+        .vmos
+        .retain(id.id)
+        .map_err(|_| Status::BadState)?;
     // (the section ends before the object is made: OSP4 part 2; the object and the handle are made the hot way, ODV3: the caller's table for the insert alone)
     mem.end();
     let made = crate::iodomain::make_object(
@@ -88,7 +92,7 @@ pub fn vmo_view_object<M: PhysMem>(
     .0;
     if made.is_err() {
         let f = mem.fam(id);
-        let _ = f.vmos.release(f.mm, f.jobs, id);
+        let _ = f.vmos.release(f.mm, f.jobs, id.id);
     }
     made
 }
@@ -134,8 +138,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
-            let f = c.mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
+            vmo_create_unmake(c.mem, id);
             fail(e)
         }
     }
@@ -158,7 +161,7 @@ pub fn vmo_create_store<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
     payer: Payer,
-) -> Result<(u64, Rights), Status> {
+) -> Result<(VmoRef, Rights), Status> {
     let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
     let id = vmo_create_made(
         mem,
@@ -175,9 +178,9 @@ pub fn vmo_create_store<M: PhysMem>(
 }
 
 /// A VMO [`vmo_create_store`] made whose object was not: it goes again (`vmo_create`'s failure path).
-pub fn vmo_create_unmake<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64) {
+pub fn vmo_create_unmake<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: VmoRef) {
     let f = mem.fam(id);
-    let _ = f.vmos.release(f.mm, f.jobs, id);
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
     mem.end();
 }
 
@@ -220,13 +223,9 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
-    let f = match c.mem.fresh() {
-        Ok(f) => f,
-        Err(e) => return fail(e),
-    };
-    let id = match f.vmos.create_large_in(f.mm, f.jobs, pages, payer.job()) {
+    let id = match large_made(c.mem, pages, payer.job()) {
         Ok(id) => id,
-        Err(e) => return fail(large_status(e)),
+        Err(e) => return fail(e),
     };
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
@@ -240,18 +239,47 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
-            let f = c.mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
+            vmo_create_unmake(c.mem, id);
             fail(e)
         }
     }
+}
+
+/// The store half of `vmo_create_large`: the VMO made and its charge taken, in one section of `mem` (`Status` if the uid, the family or the store refuses).
+/// A frame of its own (KT13).
+#[inline(never)]
+fn large_made<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pages: u64,
+    job: kcore::job::JobId,
+) -> Result<VmoRef, Status> {
+    let uid = mem.uids(1)?;
+    let f = mem.fresh()?;
+    f.vmos
+        .create_large_in(f.mm, f.jobs, pages, job, uid)
+        .map_err(large_status)
+}
+
+/// The store half of `vmo_create_large_begin`: room for the VMO, its uid, and the VMO made empty and charged. A frame of its own (KT13).
+#[inline(never)]
+fn large_prepared<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pages: u64,
+    job: kcore::job::JobId,
+) -> Result<VmoRef, Status> {
+    let uid = mem.uids(1)?;
+    let f = mem.fresh()?;
+    f.vmos.reserve_one().map_err(|_| Status::NoMemory)?;
+    f.vmos
+        .create_large(f.jobs, pages, job, uid)
+        .map_err(large_status)
 }
 
 /// A LARGE VMO the kernel is making a block at a time (T318): charged and empty (`vmo_create_large_begin`), then every block (`vmo_create_large_step`),
 /// then its handle (`vmo_create_large_finish`), or given back (`vmo_create_large_abort`).
 #[derive(Clone, Copy, Debug)]
 pub struct LargeMake {
-    pub id: u64,
+    pub id: VmoRef,
     pub blocks: u64,
     /// The job charged, admitted for a VMO (T329).
     pub payer: Payer,
@@ -273,12 +301,7 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
         c.mem.ledger(),
         (a[1], abi::deny::VMO),
     )?;
-    let f = c.mem.fresh()?;
-    f.vmos.reserve_one().map_err(|_| Status::NoMemory)?;
-    let id = f
-        .vmos
-        .create_large(f.jobs, pages, payer.job())
-        .map_err(large_status)?;
+    let id = large_prepared(c.mem, pages, payer.job())?;
     Ok(LargeMake {
         id,
         blocks: pages / (abi::vmo_flags::LARGE_BLOCK_BYTES / 4096),
@@ -296,7 +319,7 @@ pub fn vmo_create_large_step<M: PhysMem>(
 ) -> Result<(), Status> {
     let f = mem.fam(make.id);
     f.vmos
-        .large_commit_block(f.mm, f.jobs, make.id, block)
+        .large_commit_block(f.mm, f.jobs, make.id.id, block)
         .map_err(large_status)
 }
 
@@ -338,7 +361,7 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
 #[inline(never)]
 pub fn vmo_create_large_abort<M: PhysMem>(mem: &mut dyn MemAccess<M>, make: LargeMake) {
     let f = mem.fam(make.id);
-    let _ = f.vmos.release(f.mm, f.jobs, make.id);
+    let _ = f.vmos.release(f.mm, f.jobs, make.id.id);
 }
 
 /// `vmo_create`'s VMO, in a family of its own (T305 B): `(pages, job)`, `(RESERVE, RESIZABLE)`. A frame of its own (KT13).
@@ -347,18 +370,20 @@ fn vmo_create_made<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (pages, job): (u64, kcore::job::JobId),
     (reserve, resizable): (bool, bool),
-) -> Result<u64, Status> {
+) -> Result<VmoRef, Status> {
+    // (the uid first: a refusal of it changes nothing, as `reserve_one`'s does not)
+    let uid = mem.uids(1)?;
     let f = mem.fresh()?;
     f.vmos.reserve_one()?;
     // (OD192) an ordinary VMO is charged its whole size now, and fails with QUOTA (a job's limit) or NO_MEMORY (the machine's commit limit),
     // changing nothing; a RESERVE one is charged nothing until `vmo_commit`
-    let id = match f.vmos.create_with(f.jobs, pages, job, reserve) {
+    let id = match f.vmos.create_with(f.jobs, pages, job, reserve, uid) {
         Ok(id) => id,
         Err(kcore::aspace::VmoError::Quota) => return Err(Status::Quota),
         Err(_) => return Err(Status::NoMemory),
     };
     if resizable {
-        f.vmos.set_resizable(id);
+        f.vmos.set_resizable(id.id);
     }
     Ok(id)
 }
@@ -414,14 +439,22 @@ fn pager_vmo_make<M: PhysMem>(
     c: &mut Ctx<'_, M>,
     job: kcore::job::JobId,
     pager: (u64, kcore::object::ObjId),
-) -> Result<u64, Status> {
+) -> Result<VmoRef, Status> {
+    let uid = c.mem.uids(1)?;
     let f = c.mem.fresh()?;
     f.vmos.reserve_one()?;
-    let id = f
-        .vmos
-        .create_pager_in(f.jobs, a[2] / 4096, job, (pager.0, Some(pager.1)), a[1]);
+    // (the room for the note of this VMO's going: its free, by any path, never allocates)
+    f.vmos.reserve_pager_note()?;
+    let id = f.vmos.create_pager_in(
+        f.jobs,
+        a[2] / 4096,
+        job,
+        (pager.0, Some(pager.1)),
+        a[1],
+        uid,
+    );
     if a[3] & abi::vmo_flags::RESIZABLE != 0 {
-        f.vmos.set_resizable(id);
+        f.vmos.set_resizable(id.id);
     }
     Ok(id)
 }
@@ -462,7 +495,7 @@ pub(crate) fn physical_store<M: PhysMem>(
     ),
     mem: &mut dyn MemAccess<M>,
     windows: &[(u64, u64)],
-) -> Result<(u64, Rights, Payer), Status> {
+) -> Result<(VmoRef, Rights, Payer), Status> {
     kcore::ipc_dev::resource_of(objs, handles, Handle(a[0]))?;
     let job = kcore::ipc_dev::job_held(objs, handles, caller, a[3], mem.ledger())?;
     let r = physical_held(a, job, mem, windows);
@@ -479,7 +512,7 @@ fn physical_held<M: PhysMem>(
     job: kcore::job::JobId,
     mem: &mut dyn MemAccess<M>,
     windows: &[(u64, u64)],
-) -> Result<(u64, Rights, Payer), Status> {
+) -> Result<(VmoRef, Rights, Payer), Status> {
     let (pa, bytes) = (a[1], a[2]);
     if !kcore::devwin::in_window(windows, pa, bytes) {
         return Err(Status::InvalidArgs);
@@ -492,9 +525,10 @@ fn physical_held<M: PhysMem>(
         .ledger()
         .at(|j| j.admit(job, abi::deny::VMO))
         .map_err(crate::job_status)?;
+    let uid = mem.uids(1)?;
     let f = mem.fresh()?;
     f.vmos.reserve_one()?;
-    let id = f.vmos.create_physical(f.jobs, pa >> 12, bytes >> 12);
+    let id = f.vmos.create_physical(f.jobs, pa >> 12, bytes >> 12, uid);
     let rights = Rights(
         Rights::READ.0
             | Rights::WRITE.0
@@ -522,7 +556,7 @@ pub fn vmo_and_rights(
     objs: &ipc::Kobjs,
     handles: &dyn kcore::hview::Lookup,
     h: Handle,
-) -> Result<(u64, Rights), Status> {
+) -> Result<(VmoRef, Rights), Status> {
     let (r, id) = ipc::resolve_with(
         objs,
         handles,
@@ -562,18 +596,30 @@ fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     vmo_rw_resolved(writing, c.aspace, &mut *c.mem, id, *a)
 }
 
+/// The most parent links `debug_stat` 396 counts.
+pub const LINKS_STAT_MAX: u64 = 16;
+
+/// `debug_stat` 396 (VID5): the parent links above VMO `id` (at most `LINKS_STAT_MAX`), in a section of the VMO's family; all ones for a VMO that is gone. A test's
+/// reading of how deep a forking parent's chain is.
+pub fn vmo_links<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: VmoRef) -> u64 {
+    mem.fam(id)
+        .vmos
+        .links_above(id.id, LINKS_STAT_MAX)
+        .unwrap_or(u64::MAX)
+}
+
 /// `vmo_commit` once the handle is resolved (`id`): the part that touches the VMO store, the job ledger and the frames, so a caller may run it with the memory
 /// locks only (L20, T215: the pages are zeroed outside any object's lock).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the length is bounded (commit pages <= MAX_COMMIT_PAGES) before any sum
 pub fn vmo_commit_resolved<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    id: u64,
+    id: VmoRef,
     rights: Rights,
     offset: u64,
     len: u64,
 ) -> Reply {
     // (the right is checked first, as a handle's rights are, but against the VMO's kind, which only the store knows)
-    if commit_right(mem.fam(id).vmos, id).is_some_and(|need| !rights.contains(need)) {
+    if commit_right(mem.fam(id).vmos, id.id).is_some_and(|need| !rights.contains(need)) {
         return fail(Status::AccessDenied);
     }
     if !offset.is_multiple_of(4096) || !len.is_multiple_of(4096) {
@@ -583,8 +629,7 @@ pub fn vmo_commit_resolved<M: PhysMem>(
     if len / 4096 > abi::limits::MAX_COMMIT_PAGES {
         return fail(Status::TooBig);
     }
-    let f = mem.fam(id);
-    match f.vmos.commit(f.mm, f.jobs, id, offset / 4096, len / 4096) {
+    match commit_sliced(mem, id, (offset / 4096, len / 4096)) {
         Ok(()) => Ok((None, None)),
         Err(kcore::aspace::VmoError::Gone) => fail(Status::BadHandle),
         Err(kcore::aspace::VmoError::NoMemory) => fail(Status::NoMemory),
@@ -601,6 +646,25 @@ pub fn vmo_commit_resolved<M: PhysMem>(
     }
 }
 
+/// The commit of `vmo_commit`: the plan sliced, the apply in the section where it ended (VID4, as `vmo_write`'s). A frame of its own (KT13).
+#[inline(never)]
+fn commit_sliced<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    id: VmoRef,
+    range: (u64, u64),
+) -> Result<(), kcore::aspace::VmoError> {
+    let mut at = kcore::aspace::PlanAt::NEW;
+    loop {
+        let f = mem.fam(id);
+        if f.vmos
+            .commit_step(f.mm, f.jobs, id.id, range, false, &mut at)?
+        {
+            return Ok(());
+        }
+        mem.end();
+    }
+}
+
 /// `vmo_read` and `vmo_write` once the handle is resolved (`id`, with READ or WRITE checked): the copy between the caller's memory (its address space, the
 /// caller holds its lock) and the VMO, with the memory locks only (L20, T215: no object lock for the copy).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -609,13 +673,38 @@ pub fn vmo_rw_resolved<M: PhysMem>(
     writing: bool,
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    id: u64,
+    id: VmoRef,
     a: [u64; 6],
 ) -> Reply {
     match vmo_rw_in(writing, (aspace, mem), id, &a) {
         Ok(()) => Ok((None, None)),
         Err(e) => fail(e),
     }
+}
+
+/// The checks of `vmo_read` and `vmo_write` on the VMO: not device memory, the length within what one call moves, and the range inside the VMO. The length
+/// as a `usize`. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: a VMO's pages times 4096 fits a u64 (its size is below the user limit), and `checked_add` guards the range
+#[inline(never)]
+fn rw_range<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    id: VmoRef,
+    offset: u64,
+    len: u64,
+) -> Result<usize, Status> {
+    if mem.fam(id).vmos.kind(id.id) == Some(kcore::aspace::VmoKind::Device) {
+        // device memory is reached only by mapping it, never through the kernel
+        return Err(Status::NotSupported);
+    }
+    if len > MAX_MSG_BYTES as u64 {
+        return Err(Status::TooBig);
+    }
+    let size = mem.fam(id).vmos.pages(id.id).ok_or(Status::BadHandle)? * 4096;
+    if offset.checked_add(len).is_none_or(|end| end > size) {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(len as usize)
 }
 
 /// `vmo_rw_resolved`'s checks, then the copy (a frame of its own: KT13).
@@ -625,22 +714,11 @@ pub fn vmo_rw_resolved<M: PhysMem>(
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    id: u64,
+    id: VmoRef,
     a: &[u64; 6],
 ) -> Result<(), Status> {
-    if mem.fam(id).vmos.kind(id) == Some(kcore::aspace::VmoKind::Device) {
-        // device memory is reached only by mapping it, never through the kernel
-        return Err(Status::NotSupported);
-    }
     let (offset, buf, len) = (a[1], a[2], a[3]);
-    if len > MAX_MSG_BYTES as u64 {
-        return Err(Status::TooBig);
-    }
-    let len = len as usize;
-    let size = mem.fam(id).vmos.pages(id).ok_or(Status::BadHandle)? * 4096;
-    if offset.checked_add(len as u64).is_none_or(|end| end > size) {
-        return Err(Status::InvalidArgs);
-    }
+    let len = rw_range(mem, id, offset, len)?;
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
         vmo_write_bytes(mem, id, offset, &data)
@@ -653,14 +731,23 @@ fn vmo_rw_in<M: PhysMem>(
 #[inline(never)]
 fn vmo_write_bytes<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    id: u64,
+    id: VmoRef,
     offset: u64,
     data: &[u8],
 ) -> Result<(), Status> {
-    let f = mem.fam(id);
-    f.vmos
-        .write(f.mm, f.jobs, id, offset, data)
-        .map_err(write_status)
+    // (the plan of the write is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; the apply is one section, and its effect is
+    // what an unsliced write at that moment would have done)
+    let mut at = kcore::aspace::PlanAt::NEW;
+    loop {
+        let f = mem.fam(id);
+        if f.vmos
+            .write_step(f.mm, f.jobs, id.id, offset, data, &mut at)
+            .map_err(write_status)?
+        {
+            return Ok(());
+        }
+        mem.end();
+    }
 }
 
 /// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last
@@ -683,7 +770,6 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         // (not reached: the store's write returns none of these; NO_MEMORY as before)
         E::Fixed
         | E::NotResizable
-        | E::TooDeep
         | E::JobMismatch
         | E::HasChildren
         | E::NotSuppliable
@@ -698,7 +784,8 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
     match e {
         E::Gone => Status::BadHandle,
-        E::NeedPager => Status::Retry,
+        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `fence_restart`)
+        E::NeedPager | E::Busy => Status::Retry,
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
         // (not reached: the store's read returns none of these; INVALID_ARGS as before)
@@ -706,12 +793,10 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::Quota
         | E::Fixed
         | E::NotResizable
-        | E::TooDeep
         | E::JobMismatch
         | E::HasChildren
         | E::NotSuppliable
         | E::NotCopyable
-        | E::Busy
         | E::NotCommitted
         | E::ReadOnly
         | E::Unclean => Status::InvalidArgs,
@@ -722,18 +807,42 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
 #[inline(never)]
 fn vmo_read_out<M: PhysMem>(
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    id: u64,
+    id: VmoRef,
     (offset, buf, len): (u64, u64, usize),
 ) -> Result<(), Status> {
     verify_writable_in(aspace, mem, buf, len)?;
     let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     data.try_reserve_exact(len).map_err(|_| Status::NoMemory)?;
     data.resize(len, 0);
-    {
+    // (the walk up the VMO's chain is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; a read of a deep chain is not one
+    // atomic look at its pages)
+    let mut at = kcore::aspace::ReadAt::NEW;
+    loop {
         let f = mem.fam(id);
-        f.vmos
-            .read(f.mm, id, offset, &mut data)
-            .map_err(read_status)?;
+        if f.vmos
+            .read_step(f.mm, id.id, offset, &mut data, &mut at)
+            .map_err(read_status)?
+        {
+            break;
+        }
+        // (the section ends between slices: `fam` goes on with an open section of the same family, VID4)
+        mem.end();
     }
     kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
+}
+
+#[cfg(test)]
+mod read_status_tests {
+    use super::read_status;
+    use abi::status::Status;
+    use kcore::aspace::VmoError;
+
+    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is RETRY here (the
+    /// trap path sleeps on the fence and reads again), not INVALID_ARGS.
+    #[test]
+    fn a_read_held_off_by_the_fence_is_retry() {
+        assert_eq!(read_status(VmoError::Busy), Status::Retry);
+        assert_eq!(read_status(VmoError::NeedPager), Status::Retry);
+        assert_eq!(read_status(VmoError::OutOfRange), Status::InvalidArgs);
+    }
 }

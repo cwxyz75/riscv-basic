@@ -30,7 +30,10 @@ use kcore::vmofam::MemAccess;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkEnd {
     /// A SNAPSHOT's: the fence on its source and its child (`Vmos::snapshot_unfence`).
-    Snapshot { source: u64, child: u64 },
+    Snapshot {
+        source: kcore::aspace::VmoRef,
+        child: kcore::aspace::VmoRef,
+    },
     /// A `pager_writeback_begin`'s: the VMO's mark (`Vmos::protect_end`).
     Writeback,
     /// A `pager_supply`'s: the supply itself (`pager::pager_supply_finish`) ends it.
@@ -45,8 +48,6 @@ pub enum WalkEnd {
 pub enum CopyNext {
     /// An entry was taken and its walk begun in the `VmoWalk`.
     Begun,
-    /// The look's budget ended: let go, pass a point, ask again.
-    More,
     /// The thread has nothing left to sync in this family.
     None,
 }
@@ -85,25 +86,19 @@ impl VmoWalk {
     /// Begin, in place, the walk of the next copy-log entry thread `tid` logged in this family (`Vmos::copy_sync_begin`: the entry is taken and the
     /// bound read in this hold of the family's lock). `false`: the thread has nothing left to sync here. A frame of its own (KT13).
     #[inline(never)]
-    pub fn begin_copy(
-        &mut self,
-        vmos: &mut kcore::aspace::Vmos,
-        tid: u64,
-        cursor: &mut usize,
-    ) -> CopyNext {
-        match vmos.copy_sync_begin_within(tid, cursor, kcore::aspace::COPY_SCAN_BUDGET) {
-            kcore::aspace::CopyBegin::Walk(w) => {
+    pub fn begin_copy(&mut self, vmos: &mut kcore::aspace::Vmos, tid: u64) -> CopyNext {
+        match vmos.copy_sync_begin(tid) {
+            Some(w) => {
                 self.end = WalkEnd::Copy;
                 self.walk = w;
                 CopyNext::Begun
             }
-            kcore::aspace::CopyBegin::More => CopyNext::More,
-            kcore::aspace::CopyBegin::None => CopyNext::None,
+            None => CopyNext::None,
         }
     }
 
     /// The walked VMO (its family's lock is the one each step takes).
-    pub fn vmo(&self) -> u64 {
+    pub fn vmo(&self) -> kcore::aspace::VmoRef {
         self.walk.vmo()
     }
 
@@ -162,10 +157,15 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 /// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_finish`, which moves the frames first.
 /// `true` (a copy's only): not done, call again in a section of its own (`Vmos::copy_sync_end`, KW1).
 pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
-    let f = mem.fam(w.vmo());
+    // (a snapshot's and a copy's end is family-level work, and the walk holds no reference on its node: it may have been released meanwhile. The family is
+    // found by its tag, which no other live family has while the walk is owed (and a later one's uids differ): `MemAccess::family_of`; a stale `fam` would open the void and leave the mark up for good)
+    let f = match w.end {
+        WalkEnd::Snapshot { .. } | WalkEnd::Copy => mem.family_of(w.vmo()),
+        _ => mem.fam(w.vmo()),
+    };
     match w.end {
-        WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
-        WalkEnd::Writeback => f.vmos.protect_end(w.vmo()),
+        WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(f.mm, f.jobs, source, child),
+        WalkEnd::Writeback => f.vmos.protect_end(w.vmo().id),
         // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
         WalkEnd::Copy => return f.vmos.copy_sync_end(f.mm),
         WalkEnd::Supply => {}
@@ -193,8 +193,8 @@ pub fn walk_all<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
 #[inline(never)]
 pub fn snapshot_walk<M: PhysMem, X: Machine>(
     c: &mut crate::CallCtx<'_, M, X>,
-    source: u64,
-    child: u64,
+    source: kcore::aspace::VmoRef,
+    child: kcore::aspace::VmoRef,
 ) {
     if c.machine.defer_snapshot((source, child)) {
         return;
@@ -217,14 +217,14 @@ pub fn snapshot_walk<M: PhysMem, X: Machine>(
 #[inline(never)]
 pub fn snapshot_walk_begin<M: PhysMem>(
     c: &mut impl WithMem<M>,
-    (source, child): (u64, u64),
+    (source, child): (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
     w: &mut VmoWalk,
 ) {
     let f = c.mem_mut().fam(source);
-    let pages = f.vmos.pages(source).unwrap_or(0);
+    let pages = f.vmos.pages(source.id).unwrap_or(0);
     w.begin_own(
         f.vmos,
-        (source, 0, pages),
+        (source.id, 0, pages),
         WalkEnd::Snapshot { source, child },
     );
 }
@@ -280,30 +280,30 @@ pub fn walk_end_in<M: PhysMem>(c: &mut impl WithMem<M>, w: &VmoWalk) -> bool {
 }
 
 /// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
-/// entry thread `tid` logged there and begin its walk in `w`, looking at no more than `kcore::aspace::COPY_SCAN_BUDGET` entries of the family's log (KW1:
-/// `cursor`, started at `usize::MAX` for the family and kept, is where the look has got to). `None`: the thread has no entry left in that family; `More`:
-/// the look's budget ended, and the caller lets go, passes its point and asks again. The kernel then visits each owner as
+/// entry thread `tid` logged there and begin its walk in `w` (the log is kept by thread, so the section looks at no entry of another thread, VID3, KW1).
+/// `None`: the thread has no entry left in that family. The kernel then visits each owner as
 /// `walk_visit` does (its `AS` alone, then the family's), with a switch point between, ends the walk in a section of the family's lock alone
 /// (`walk_end`, which every begun walk reaches), and takes the next entry, until this answers `None`; the thread runs on only after that, for every
 /// family it logged into (`kcore::cowsync::Owed`).
 pub fn copy_next<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     fam: u64,
-    (tid, cursor): (u64, &mut usize),
+    tid: u64,
     w: &mut VmoWalk,
 ) -> CopyNext {
-    let f = mem.fam(fam);
-    w.begin_copy(f.vmos, tid, cursor)
+    // (the family by its tag: no VMO is meant, and the entries are found by the thread `tid`, which is never reused, so a tag that names another family now finds
+    // no entry of it: `MemAccess::family_of`)
+    let f = mem.family_of(kcore::aspace::VmoRef { id: fam, uid: 0 });
+    w.begin_copy(f.vmos, tid)
 }
 
 /// `copy_next` in a call's context (a section that holds no `AS`).
 pub fn copy_next_in<M: PhysMem>(
     c: &mut impl WithMem<M>,
     (fam, tid): (u64, u64),
-    cursor: &mut usize,
     w: &mut VmoWalk,
 ) -> CopyNext {
-    copy_next(c.mem_mut(), fam, (tid, cursor), w)
+    copy_next(c.mem_mut(), fam, tid, w)
 }
 
 /// Thread `tid`'s whole copy sync of the family of `fam` in one section that holds every space it may visit (the host tests' one-go form of what the
@@ -316,13 +316,7 @@ pub fn copy_sync_all<M: PhysMem, X: Machine>(
 ) -> u64 {
     let mut w = VmoWalk::EMPTY;
     let mut cleared = 0u64;
-    let mut cursor = usize::MAX;
-    loop {
-        match copy_next(mem, fam, (tid, &mut cursor), &mut w) {
-            CopyNext::Begun => {}
-            CopyNext::More => continue,
-            CopyNext::None => break,
-        }
+    while let CopyNext::Begun = copy_next(mem, fam, tid, &mut w) {
         while let Some(v) = walk_next_visit(mem, &mut w) {
             cleared =
                 cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));

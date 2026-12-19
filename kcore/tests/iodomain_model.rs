@@ -266,7 +266,7 @@ fn check_counts(w: &World, r: &Ref, seed: u64, step: u64) {
             };
             assert_eq!(
                 w.store.mapping_at(d, m.page << 12),
-                Some((m.pages, m.vmo, m.vmo_page, access)),
+                Some((m.pages, w.vmos.vr(m.vmo), m.vmo_page, access)),
                 "{ctx}: the record of {:#x}",
                 m.page
             );
@@ -310,17 +310,22 @@ fn check_counts(w: &World, r: &Ref, seed: u64, step: u64) {
     for &(_, t) in &r.leaked_doms {
         known_tables += t;
     }
-    let chained = w.counts.tables as i64 - known_tables as i64 - msi as i64;
+    assert_eq!(w.counts.msis, msi, "{ctx}: one MSI page table per domain");
+    let chained = w.counts.tables as i64 - known_tables as i64;
     assert!(
         chained >= 0,
-        "{ctx}: table frames held: {} < {known_tables} + {msi}",
+        "{ctx}: table frames held: {} < {known_tables}",
         w.counts.tables
     );
     // every frame held is a VMO's, a table, a root, or the bring-up's
     let held = FRAMES - w.mm.db.free_count();
     assert_eq!(
         held as u64,
-        w.fixed as u64 + vmo_frames + w.counts.tables + 4 * w.counts.roots,
+        w.fixed as u64
+            + vmo_frames
+            + w.counts.tables
+            + 4 * w.counts.roots
+            + MSI_FRAMES * w.counts.msis,
         "{ctx}: frames held"
     );
     assert_eq!(
@@ -494,7 +499,7 @@ fn settle_op(w: &mut World, r: &mut Ref, i: usize, timeout: bool, rng: &mut Rng)
                 (Some(rel), Some(at)) => {
                     hit(3);
                     let (_, m) = r.pending.remove(at);
-                    assert_eq!((rel.vmo(), rel.pages()), (m.vmo, m.pages));
+                    assert_eq!((rel.vmo().id, rel.pages()), (m.vmo, m.pages));
                     w.settle(rel);
                 }
                 (None, None) => hit(9), // the domain's destruction settled it
@@ -531,7 +536,7 @@ fn settle_op(w: &mut World, r: &mut Ref, i: usize, timeout: bool, rng: &mut Rng)
             let mut det = det;
             let mut got = vec![];
             while let Some(rel) = det.next_record() {
-                got.push((rel.vmo(), rel.pages()));
+                got.push((rel.vmo().id, rel.pages()));
                 w.settle(rel);
             }
             want.sort();
@@ -664,9 +669,15 @@ fn random_maps_unmaps_fences_and_destructions_agree_with_the_model() {
                     } else {
                         1 + rng.below(8)
                     };
-                    if let Ok(v) = w.vmos.create_dma_in(&mut w.mm, &mut w.jobs, pages, bufs) {
-                        r.vmo_pages.insert(v, pages);
-                        r.vmo_handles.push((rng.below(2) as usize, v));
+                    if let Ok(v) = w.vmos.create_dma_in(
+                        &mut w.mm,
+                        &mut w.jobs,
+                        pages,
+                        bufs,
+                        w.vmos.host_uids(1),
+                    ) {
+                        r.vmo_pages.insert(v.id, pages);
+                        r.vmo_handles.push((rng.below(2) as usize, v.id));
                     }
                 }
                 // map: an owner with a handle to a ready domain and to a VMO
@@ -981,7 +992,10 @@ fn random_maps_unmaps_fences_and_destructions_agree_with_the_model() {
                 .sum();
             assert_eq!(
                 (base_free - w.mm.db.free_count()) as u64,
-                leaked_vmo_pages + w.counts.tables + 4 * w.counts.roots,
+                leaked_vmo_pages
+                    + w.counts.tables
+                    + 4 * w.counts.roots
+                    + MSI_FRAMES * w.counts.msis,
                 "seed {seed}: the frames missing are the leaked ones"
             );
             assert_eq!(
@@ -991,7 +1005,7 @@ fn random_maps_unmaps_fences_and_destructions_agree_with_the_model() {
             );
             assert_eq!(
                 s.tables_leaked,
-                w.counts.tables + 4 * w.counts.roots,
+                w.counts.tables + 4 * w.counts.roots + MSI_FRAMES * w.counts.msis,
                 "seed {seed}: leaked table frames, roots and MSI tables counted exactly"
             );
             // J2: a job whose charges were leaked keeps its record (its usage stays); every other one goes with its creator's use
@@ -1030,19 +1044,19 @@ fn a_domain_takes_far_more_than_64_mappings_and_returns_every_record() {
     let d = ready(&mut w, 3, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 8, bufs)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 8, bufs, w.vmos.host_uids(1))
         .unwrap();
     let mut maps = vec![];
     for i in 0..300u64 {
-        let iova = map_ok(&mut w, d, v, i % 8, 1, Access::ReadWrite);
+        let iova = map_ok(&mut w, d, v.id, i % 8, 1, Access::ReadWrite);
         maps.push(iova);
         assert_eq!(
             w.sim.read(3, iova).unwrap() >> 12,
-            w.vmos.frame(v, i % 8).unwrap()
+            w.vmos.frame(v.id, i % 8).unwrap()
         );
     }
     assert_eq!(w.store.counts(d), Some((300, 0, 0)));
-    assert_eq!(w.vmos.refs(v), Some(301), "M8: one hold per mapping");
+    assert_eq!(w.vmos.refs(v.id), Some(301), "M8: one hold per mapping");
     assert_eq!(w.jobs.io_usage(job, IoResource::MappedPages), Some(300));
     assert_eq!(
         kernel_bytes(&w, job),
@@ -1052,7 +1066,7 @@ fn a_domain_takes_far_more_than_64_mappings_and_returns_every_record() {
     let mut rng = Rng::new(7);
     for _ in 0..150 {
         let iova = maps.swap_remove(rng.below(maps.len() as u64) as usize);
-        assert_eq!(unmap_ok(&mut w, d, iova, 1), (v, 1));
+        assert_eq!(unmap_ok(&mut w, d, iova, 1), (v.id, 1));
         assert!(w.sim.read(3, iova).is_err(), "an unmapped page faults");
     }
     assert_eq!(w.store.counts(d), Some((150, 0, 0)));
@@ -1060,19 +1074,21 @@ fn a_domain_takes_far_more_than_64_mappings_and_returns_every_record() {
     let got = destroy_ok(&mut w, d);
     assert_eq!(
         got,
-        vec![(v, 1); 150],
+        vec![(v.id, 1); 150],
         "the destruction returns every record"
     );
-    assert_eq!(w.vmos.refs(v), Some(1));
-    w.close_vmo(v);
+    assert_eq!(w.vmos.refs(v.id), Some(1));
+    w.close_vmo(v.id);
     assert_eq!(w.mm.db.free_count(), base, "M3");
     assert_eq!(kernel_bytes(&w, job), 0);
     assert_eq!(w.jobs.io_usage(job, IoResource::MappedPages), Some(0));
     assert_eq!(kernel_bytes(&w, bufs), 0);
 }
 
+/// A pending range is not handed out again before its fence completes, and every address is in the window. (The window's own bound,
+/// 2^28 pages, is the allocator's: `iommucore/tests/iova_chunks.rs` fills it, which a host test cannot do by mapping: 2^28 leaves.)
 #[test]
-fn the_window_bounds_a_domain_and_a_pending_range_is_not_reused_before_its_fence() {
+fn a_pending_range_is_not_reused_before_its_fence() {
     let mem = IoMem::new();
     let mut w = World::new(&mem, false);
     let base = w.mm.db.free_count();
@@ -1080,56 +1096,128 @@ fn the_window_bounds_a_domain_and_a_pending_range_is_not_reused_before_its_fence
     let d = ready(&mut w, 0, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 64, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 64, job, w.vmos.host_uids(1))
         .unwrap();
-    let n = IO_DMA_PAGES / 64;
-    assert_eq!(n, 4092);
-    let mut first = 0;
-    for i in 0..n {
-        let iova = map_ok(&mut w, d, v, 0, 64, Access::Read);
-        if i == 0 {
-            first = iova;
-        }
-    }
+    let first = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
     assert_eq!(
-        w.store.usage(d).unwrap().1,
-        IO_DMA_PAGES,
-        "the whole DMA part of the window is mapped"
+        first,
+        IO_BASE + IO_VECTOR_PAGES * PAGE,
+        "the lowest address of the DMA part"
     );
-    let io = w.jobs.io_usage(job, IoResource::MappedPages);
-    let kb = kernel_bytes(&w, job);
-    assert!(matches!(
-        w.map(d, v, 0, 1, Access::Read, None),
-        MapStart::Refused(IoError::NoMemory)
-    ));
-    assert_eq!(
-        (
-            w.jobs.io_usage(job, IoResource::MappedPages),
-            kernel_bytes(&w, job)
-        ),
-        (io, kb),
-        "refused: nothing charged"
-    );
-    assert_eq!(w.vmos.refs(v), Some(1 + n as u32), "refused: no hold left");
+    let second = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
+    assert_eq!(second, first + 64 * PAGE);
+    assert!(second + 64 * PAGE <= IO_BASE + IO_WINDOW_PAGES * PAGE);
     // an unmap whose fence has not completed: the range is not handed out again
     let p = w.unmap(d, first, 64).unwrap();
-    assert!(matches!(
-        w.map(d, v, 0, 64, Access::Read, None),
-        MapStart::Refused(IoError::NoMemory)
-    ));
+    let third = map_ok(&mut w, d, v.id, 0, 64, Access::Read);
+    assert_eq!(third, second + 64 * PAGE, "the pending range is skipped");
     w.sim.process_commands();
     assert_eq!(w.store.poll(&mut w.sim, p.ticket()), Fence::Done);
     let rel = w.store.complete(&p).unwrap().unwrap();
     w.settle(rel);
     assert_eq!(
-        map_ok(&mut w, d, v, 0, 64, Access::Read),
+        map_ok(&mut w, d, v.id, 0, 64, Access::Read),
         first,
         "after its fence it is free again"
     );
-    assert_eq!(destroy_ok(&mut w, d).len() as u64, n);
-    w.close_vmo(v);
+    assert_eq!(destroy_ok(&mut w, d).len() as u64, 3);
+    w.close_vmo(v.id);
     assert_eq!(w.mm.db.free_count(), base, "M3");
     assert_eq!(kernel_bytes(&w, job), 0);
+}
+
+/// IOL6: a domain maps past the old 1 GiB window (page 2^18 of it), the runs cross the edges of the allocator's chunks (2^15 pages), the
+/// chunks a map needs are charged to the job and credited with the domain, and IO3 holds across the edges: a frame a pending range names
+/// is not freed (the device still reaches it) until its fence, and the range's addresses fault afterwards.
+#[test]
+fn a_domain_maps_past_the_old_window_across_chunk_edges_and_no_frame_is_freed_before_its_fence() {
+    const RUN: u64 = 1 << 15; // a chunk's pages
+    let mem = IoMem::new();
+    let mut w = World::with_frames(&mem, false, 40_000, false);
+    let base = w.mm.db.free_count();
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 0, job);
+    w.vmos.set_dma_total_cap(40_000);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, RUN, job, w.vmos.host_uids(1))
+        .unwrap();
+    let kb0 = kernel_bytes(&w, job);
+    let at: Vec<u64> = (0..9)
+        .map(|_| map_ok(&mut w, d, v.id, 0, RUN, Access::Read))
+        .collect();
+    // 9 runs of 2^15 pages after the 2048-page vector window: the first starts at page 2048, and every run crosses an edge
+    for (i, a) in at.iter().enumerate() {
+        assert_eq!(
+            *a,
+            IO_BASE + (IO_VECTOR_PAGES + i as u64 * RUN) * PAGE,
+            "run {i}: lowest fit"
+        );
+    }
+    let last = at[8] + (RUN - 1) * PAGE;
+    assert!(
+        last >= IO_BASE + (1 << 18) * PAGE,
+        "the last address is beyond the old window"
+    );
+    assert!(last < IO_BASE + IO_WINDOW_PAGES * PAGE);
+    // the chunks the maps made (a run of 9 chunks' worth above the vectors: chunks 1 to 9) are charged with the domain's bytes
+    let made = 9;
+    assert_eq!(
+        kernel_bytes(&w, job) - kb0,
+        9 * MAPPING_BYTES + made * IOVA_CHUNK_BYTES + w.counts.tables * PAGE,
+        "the chunks are charged beside the mappings and the tables"
+    );
+    // the device reaches each run's frames across the edges
+    for (i, a) in at.iter().enumerate() {
+        for off in [0, RUN - 1] {
+            let pa = w
+                .sim
+                .read(0, a + off * PAGE)
+                .unwrap_or_else(|c| panic!("run {i} offset {off}: cause {c}"));
+            assert_eq!(
+                pa >> 12,
+                w.vmos.frame(v.id, off).unwrap(),
+                "run {i} offset {off}"
+            );
+        }
+    }
+    // the VMO is closed while it is mapped: its frames are held by the mappings
+    let held = w.mm.db.free_count();
+    w.close_vmo(v.id);
+    assert_eq!(
+        w.mm.db.free_count(),
+        held,
+        "IO3: the frames stay while a mapping names them"
+    );
+    // an unmap whose fence has not been processed: the range is pending, the device may reach the frames, and they are not free
+    let p = w.unmap(d, at[1], RUN).unwrap();
+    let pa = w.sim.read(0, at[1]).map(|pa| pa >> 12);
+    if let Ok(pfn) = pa {
+        assert!(
+            w.mm.db.refs(pfn).is_some(),
+            "IO3: the device reaches frame {pfn:#x} before the fence, and it is free"
+        );
+    }
+    assert_eq!(
+        w.mm.db.free_count(),
+        held,
+        "no frame is freed before the fence"
+    );
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, p.ticket()), Fence::Done);
+    assert!(
+        w.sim.read(0, at[1]).is_err(),
+        "after the fence the range faults"
+    );
+    let rel = w.store.complete(&p).unwrap().unwrap();
+    w.settle(rel);
+    assert_eq!(destroy_ok(&mut w, d).len(), 8);
+    assert_eq!(w.mm.db.free_count(), base, "M3: every frame came back");
+    assert_eq!(
+        kernel_bytes(&w, job),
+        0,
+        "the chunks are credited with the domain"
+    );
 }
 
 #[test]
@@ -1142,12 +1230,12 @@ fn the_io_page_limit_of_an_ancestor_binds_a_domain_job_and_a_refusal_charges_not
     let d = ready(&mut w, 2, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 64, parent)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 64, parent, w.vmos.host_uids(1))
         .unwrap();
-    map_ok(&mut w, d, v, 0, 64, Access::ReadWrite);
+    map_ok(&mut w, d, v.id, 0, 64, Access::ReadWrite);
     let kb = (kernel_bytes(&w, job), kernel_bytes(&w, parent));
     assert!(matches!(
-        w.map(d, v, 0, 64, Access::ReadWrite, None),
+        w.map(d, v.id, 0, 64, Access::ReadWrite, None),
         MapStart::Refused(IoError::NoMemory)
     ));
     assert_eq!(w.jobs.io_usage(job, IoResource::MappedPages), Some(64));
@@ -1157,8 +1245,8 @@ fn the_io_page_limit_of_an_ancestor_binds_a_domain_job_and_a_refusal_charges_not
         kb,
         "nothing charged on any job of the chain"
     );
-    assert_eq!(w.vmos.refs(v), Some(2), "no hold left");
-    map_ok(&mut w, d, v, 0, 36, Access::ReadWrite);
+    assert_eq!(w.vmos.refs(v.id), Some(2), "no hold left");
+    map_ok(&mut w, d, v.id, 0, 36, Access::ReadWrite);
     assert_eq!(
         w.jobs.io_usage(parent, IoResource::MappedPages),
         Some(100),
@@ -1170,7 +1258,7 @@ fn the_io_page_limit_of_an_ancestor_binds_a_domain_job_and_a_refusal_charges_not
         Some(0),
         "J2: credited once"
     );
-    w.close_vmo(v);
+    w.close_vmo(v.id);
 }
 
 #[test]
@@ -1194,9 +1282,9 @@ fn a_second_domain_for_a_live_device_is_refused_and_the_context_follows_the_doma
     );
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 2, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 2, job, w.vmos.host_uids(1))
         .unwrap();
-    let iova = map_ok(&mut w, d, v, 0, 2, Access::Read);
+    let iova = map_ok(&mut w, d, v.id, 0, 2, Access::Read);
     assert!(
         w.sim.write(5, iova, 1).is_err(),
         "IO4: a read-only mapping refuses a write"
@@ -1204,7 +1292,7 @@ fn a_second_domain_for_a_live_device_is_refused_and_the_context_follows_the_doma
     // while the destruction waits for its fence the domain refuses maps and unmaps, and a second domain
     let x = w.destroy(d).unwrap();
     assert!(matches!(
-        w.map(d, v, 0, 1, Access::Read, None),
+        w.map(d, v.id, 0, 1, Access::Read, None),
         MapStart::Refused(IoError::BadState)
     ));
     assert_eq!(w.unmap(d, iova, 2).unwrap_err(), IoError::BadState);
@@ -1236,7 +1324,7 @@ fn a_second_domain_for_a_live_device_is_refused_and_the_context_follows_the_doma
     assert_ne!(d2, d);
     assert_eq!(w.store.job_of(d), None, "the old id is dead");
     destroy_ok(&mut w, d2);
-    w.close_vmo(v);
+    w.close_vmo(v.id);
     assert_eq!(kernel_bytes(&w, job), 0);
 }
 
@@ -1379,10 +1467,10 @@ fn an_unmap_that_empties_a_table_invalidates_the_whole_soft_context() {
     let g = w.store.gscid_of(d).unwrap();
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 2, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 2, job, w.vmos.host_uids(1))
         .unwrap();
-    let a = map_ok(&mut w, d, v, 0, 1, Access::Read);
-    let b = map_ok(&mut w, d, v, 1, 1, Access::Read);
+    let a = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
+    let b = map_ok(&mut w, d, v.id, 1, 1, Access::Read);
     assert_eq!(a >> 21, b >> 21, "the two pages share a leaf table");
     // the first unmap leaves the table in use: the page alone is invalidated
     let at = w.sim.executed().len();
@@ -1400,7 +1488,7 @@ fn an_unmap_that_empties_a_table_invalidates_the_whole_soft_context() {
     );
     assert_eq!(w.store.usage(d).unwrap().0, 0, "the tables were freed");
     destroy_ok(&mut w, d);
-    w.close_vmo(v);
+    w.close_vmo(v.id);
 }
 
 /// Fill the stalled queue with maps of `v` until one finds no room: the maps that were queued, and the one that was not.
@@ -1420,6 +1508,160 @@ fn fill_queue(w: &mut World, d: DomainId, v: u64) -> (Vec<Mapped>, Mapped) {
     panic!("the queue never filled");
 }
 
+/// The slot-visit counter is the thread's: a destruction that another test's thread runs does not count in this thread's window (the flake of
+/// `a_destroy_walks_the_vectors_granted_and_leaves_the_baseline`, whose counter was the process's).
+#[test]
+fn the_slot_visit_count_is_the_threads_own() {
+    let before = slot_visits();
+    std::thread::spawn(|| {
+        let mem = IoMem::new();
+        let mut w = World::new(&mem, false);
+        let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let d = ready(&mut w, 1, job);
+        for k in 0..16u16 {
+            assert!(grant_in_store(&mut w, d, k).is_ok());
+        }
+        let b = slot_visits();
+        destroy_ok(&mut w, d);
+        assert!(slot_visits() > b, "the destruction visited its vectors");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        slot_visits(),
+        before,
+        "another thread's visits are not ours"
+    );
+}
+
+/// A vector whose fence was abandoned (leaked, IO8) is in the leaked bitmap and out of the granted one: the bitmaps and counts are what a scan of the slots says.
+#[test]
+fn an_abandoned_vector_is_in_the_leaked_bitmap_and_out_of_the_granted_one() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    for k in [3u16, 70, 2047] {
+        assert!(grant_in_store(&mut w, d, k).is_ok());
+    }
+    assert_eq!(w.store.audit_vectors(d), Ok(true));
+    assert!(w.store.vector_abandon(d, 70));
+    assert_eq!(w.store.vector_state(d, 70), Some(VectorState::Leaked));
+    assert_eq!(w.store.audit_vectors(d), Ok(true), "the bitmaps and counts");
+    destroy_ok(&mut w, d);
+}
+
+/// The `quarantined` mark of a destruction in its holds (IOL5): until the last hold has quarantined the device the worker is offered nothing and an unmap goes on
+/// (its record the destruction's to release); the quarantine is made once; and the holds that walk the vectors take nothing after it.
+#[test]
+fn a_destruction_in_its_holds_is_the_workers_and_takes_unmaps_only_once_quarantined() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
+        .unwrap();
+    let iova = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
+    let u = w.store.unmap_begin(d, iova, 1).unwrap();
+    assert!(w.store.destroy_begin(&mut w.sim, d, false));
+    assert!(
+        w.store.next_detaching().is_none(),
+        "the worker is offered nothing before the quarantine"
+    );
+    let step = w.store.unmap_step(w.mem, &mut w.sim, u);
+    assert!(
+        !matches!(step, UnmapStep::Taken),
+        "an unmap goes on while the destruction is in its holds"
+    );
+    let mut cursor = 0;
+    assert!(
+        !w.store.disable_step(w.mem, &mut w.sim, d, &mut cursor),
+        "no granted vector is left"
+    );
+    let x = w.store.destroy_quarantine(w.mem, &mut w.sim, d).unwrap();
+    assert!(
+        w.store.destroy_quarantine(w.mem, &mut w.sim, d).is_none(),
+        "the quarantine is made once"
+    );
+    let mut again = 0;
+    assert!(!w.store.disable_step(w.mem, &mut w.sim, d, &mut again));
+    assert_eq!(
+        again, 0,
+        "the holds that walk the vectors take nothing after it"
+    );
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+    let mut det = w.store.destroy_complete(w.mem, &x).unwrap().unwrap();
+    while let Some(rel) = det.next_record() {
+        w.settle(rel);
+    }
+    w.finish(det);
+    w.store.destroy_released();
+    // (the slot's mark for the worker is left set by the destruction that was finished by its caller: a destruction of the next domain of the slot, still in its holds, is not offered by it)
+    let d2 = ready(&mut w, 2, job);
+    assert_eq!(
+        d2.raw() & 0xffff_ffff,
+        d.raw() & 0xffff_ffff,
+        "the slot is reused"
+    );
+    // (another domain, in a slot after it, is quarantined, so that something is detaching and the set is looked at)
+    let e = ready(&mut w, 3, job);
+    assert!(w.store.destroy_begin(&mut w.sim, e, false));
+    let xe = w.store.destroy_quarantine(w.mem, &mut w.sim, e).unwrap();
+    assert!(w.store.destroy_begin(&mut w.sim, d2, false));
+    let offered = w
+        .store
+        .next_detaching()
+        .expect("the other domain is offered");
+    assert_eq!(
+        offered.domain(),
+        e,
+        "the mark the slot's earlier domain left offers no destruction that has not quarantined"
+    );
+    assert!(w.store.next_detaching().is_none());
+    let x2 = w.store.destroy_quarantine(w.mem, &mut w.sim, d2).unwrap();
+    assert_eq!(w.store.next_detaching().unwrap().domain(), d2);
+    w.sim.process_commands();
+    for x in [&xe, &x2] {
+        assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+        let det = w.store.destroy_complete(w.mem, x).unwrap().unwrap();
+        w.finish(det);
+    }
+    w.store.destroy_released();
+}
+
+/// A map whose commands were never queued (a full queue) while its domain's destruction has begun: `requeue_map` owes nothing (`Done`). The destruction's own
+/// fence, queued after the map's leaves were written (a map writes them in one hold, and a domain that is not attached takes no map), is a whole-domain invalidation
+/// (`iotinval.gvma` of the domain's GSCID): it covers the leaves, whether the quarantine is queued before or after the map's retry.
+#[test]
+fn a_map_not_queued_when_its_domain_is_destroyed_is_covered_by_the_destruction_fence() {
+    let mem = IoMem::new();
+    let mut w = World::new(&mem, false);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 1, job);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
+        .unwrap();
+    let (queued, mut m) = fill_queue(&mut w, d, v.id);
+    assert!(w.store.destroy_begin(&mut w.sim, d, true));
+    assert_eq!(
+        w.store.requeue_map(w.mem, &mut w.sim, d, &mut m),
+        Fence::Done,
+        "the destruction's fence is the map's"
+    );
+    // (the queue drains, then the destruction queues its whole-domain invalidation, and its fence completes)
+    w.sim.process_commands();
+    let x = w.store.destroy_quarantine(w.mem, &mut w.sim, d).unwrap();
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Done);
+    for q in &queued {
+        assert_eq!(w.store.poll(&mut w.sim, q.ticket), Fence::Done);
+    }
+}
+
 #[test]
 fn a_full_queue_is_queued_again_not_failed() {
     let mem = IoMem::new();
@@ -1428,11 +1670,11 @@ fn a_full_queue_is_queued_again_not_failed() {
     let d = ready(&mut w, 1, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
         .unwrap();
 
     // a map
-    let (queued, mut m) = fill_queue(&mut w, d, v);
+    let (queued, mut m) = fill_queue(&mut w, d, v.id);
     let stuck = w.store.stats().queue_stuck;
     assert!(stuck > 0);
     assert_eq!(
@@ -1459,7 +1701,7 @@ fn a_full_queue_is_queued_again_not_failed() {
     maps.push(m.iova);
 
     // an unmap
-    let (more, mut last) = fill_queue(&mut w, d, v);
+    let (more, mut last) = fill_queue(&mut w, d, v.id);
     let iova = maps.pop().unwrap();
     let mut p = w.unmap(d, iova, 1).unwrap();
     assert_eq!(w.store.poll(&mut w.sim, p.ticket()), Fence::Unqueued);
@@ -1492,7 +1734,7 @@ fn a_full_queue_is_queued_again_not_failed() {
     }
 
     // a destruction, and a create
-    let (rest, _) = fill_queue(&mut w, d, v);
+    let (rest, _) = fill_queue(&mut w, d, v.id);
     let mut x = w.destroy(d).unwrap();
     assert_eq!(w.store.poll(&mut w.sim, x.ticket()), Fence::Unqueued);
     let (d2, mut t2) = w.create(2, job).unwrap();
@@ -1522,7 +1764,7 @@ fn a_full_queue_is_queued_again_not_failed() {
         "the destruction returns the mappings, the unqueued one too"
     );
     destroy_ok(&mut w, d2);
-    w.close_vmo(v);
+    w.close_vmo(v.id);
     let s = w.store.stats();
     assert_eq!((s.fence_timeouts, s.holds_leaked), (0, 0));
     assert_eq!(kernel_bytes(&w, job), 0);
@@ -1537,9 +1779,9 @@ fn a_queue_error_or_a_head_out_of_range_fails_the_fence() {
     let d = ready(&mut w, 1, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
         .unwrap();
-    let iova = map_ok(&mut w, d, v, 0, 1, Access::Read);
+    let iova = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
 
     // a head out of range (an IOMMU that misbehaves): the fence fails
     struct BadHead<'a, 'm>(&'a mut iommucore::sim::Sim<'m, IoMem>);
@@ -1661,19 +1903,19 @@ fn a_map_rolled_back_after_writing_leaves_clears_them() {
     let d = ready(&mut w, 1, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 600, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 600, job, w.vmos.host_uids(1))
         .unwrap();
     // a filler that ends two pages before a leaf table's boundary (a leaf table maps 512 pages)
-    let a = map_ok(&mut w, d, v, 0, 1, Access::Read);
+    let a = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
     let to_edge = 512 - ((a >> 12) % 512);
     assert!(to_edge > 3, "the window starts away from a boundary");
-    let filler = map_ok(&mut w, d, v, 1, to_edge - 3, Access::Read);
+    let filler = map_ok(&mut w, d, v.id, 1, to_edge - 3, Access::Read);
     assert_eq!(filler, a + PAGE, "ranges are handed out in order");
     let start = filler + (to_edge - 3) * PAGE;
     assert_eq!((start >> 12) % 512, 510, "two pages before the boundary");
     let tables = w.counts.tables;
     // four pages: two in the filler's leaf table, two needing a new one, whose allocation fails
-    let p = match w.map(d, v, 100, 4, Access::ReadWrite, Some(0)) {
+    let p = match w.map(d, v.id, 100, 4, Access::ReadWrite, Some(0)) {
         MapStart::RolledBack(p) => p,
         _ => panic!("the map is rolled back"),
     };
@@ -1695,7 +1937,7 @@ fn a_map_rolled_back_after_writing_leaves_clears_them() {
     w.settle(rel);
     assert_eq!(w.counts.tables, tables, "no table frame kept");
     // the range is free again: the same four pages map, and the device reaches them
-    let again = map_ok(&mut w, d, v, 100, 4, Access::ReadWrite);
+    let again = map_ok(&mut w, d, v.id, 100, 4, Access::ReadWrite);
     assert_eq!(again, start);
     for i in 0..4 {
         assert!(w.sim.read(1, start + i * PAGE).is_ok());
@@ -1726,9 +1968,12 @@ fn a_map_of_no_pages_or_the_wrong_frame_count_is_refused() {
     let d = ready(&mut w, 1, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 2, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 2, job, w.vmos.host_uids(1))
         .unwrap();
-    let pfns = [w.vmos.frame(v, 0).unwrap(), w.vmos.frame(v, 1).unwrap()];
+    let pfns = [
+        w.vmos.frame(v.id, 0).unwrap(),
+        w.vmos.frame(v.id, 1).unwrap(),
+    ];
     let tables = w.counts.tables;
     for (pages, given) in [(0u64, 0usize), (2, 1), (1, 2)] {
         let rec = Record::new(v, 0, pages, Access::Read).unwrap();
@@ -1772,7 +2017,7 @@ fn the_queue_is_full_only_when_the_commands_and_fence_do_not_fit() {
     destroy_ok(&mut w, q);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
         .unwrap();
     let entries = 1u32 << ((w.sim.read64(iommucore::regs::CQB) & 0x1f) + 1);
     let used = |w: &mut World| {
@@ -1785,7 +2030,7 @@ fn the_queue_is_full_only_when_the_commands_and_fence_do_not_fit() {
     assert_eq!(used(&mut w), 0);
     let (q, t) = w.create(2, job).unwrap();
     assert_eq!(used(&mut w), 3, "a create on a quarantined device");
-    let (queued, m) = fill_queue(&mut w, d, v);
+    let (queued, m) = fill_queue(&mut w, d, v.id);
     assert_eq!(
         used(&mut w),
         3 + 2 * queued.len() as u32,
@@ -1814,5 +2059,96 @@ fn the_queue_is_full_only_when_the_commands_and_fence_do_not_fit() {
     }
     destroy_ok(&mut w, q);
     destroy_ok(&mut w, d);
-    w.close_vmo(v);
+    w.close_vmo(v.id);
+}
+
+/// Grant vector `k` of `d` in the store alone (the kernel's half, the route, is the vectors' model's business): its entry written, the file reset, the
+/// fence's commands queued. The address of the vector's page.
+fn grant_in_store(w: &mut World, d: DomainId, k: u16) -> Result<u64, IoError> {
+    let mut f = DbFrames {
+        db: &mut w.mm.db,
+        mem: w.mem,
+        counts: &mut w.counts,
+        fail: None,
+    };
+    let mem = w.mem;
+    w.store
+        .with_io(&mut w.sim, |s| {
+            // (the notice target: a page of an interrupt file, identity 2: the file's enable bit is the kernel's to set, so a message is only counted pending)
+            s.vector_grant(mem, &mut f, d, k, 0x2800_0000, 2)
+        })
+        .map(|_| IoDomains::vector_address(k))
+}
+
+/// IOL5 (OD410 (4)): a device has MSI-X's 2048 vectors. The last one's page is resolved by the simulated IOMMU to its own interrupt file (a message to it sets
+/// that file's pending bit and no other's); an index of 2048 is refused; and a destruction of a domain with every vector granted gives every frame back
+/// (INVARIANTS M3) while walking the vectors it holds, not the table: the vector slots it looks at, `kcore::iodomain::slot_visits`, are its granted vectors
+/// and no more at 8 and at 2048.
+#[test]
+fn a_destroy_walks_the_vectors_granted_and_leaves_the_baseline() {
+    let mut visited = Vec::new();
+    for granted in [8u16, 2048] {
+        let mem = IoMem::new();
+        let mut w = World::new(&mem, false);
+        let base = w.mm.db.free_count();
+        let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let d = ready(&mut w, 0, job);
+        // the first ones, and, of 8, the last two as well
+        let picks: Vec<u16> = if granted == 2048 {
+            (0..2048).collect()
+        } else {
+            (0..granted - 2).chain([2046, 2047]).collect()
+        };
+        for &k in &picks {
+            assert!(grant_in_store(&mut w, d, k).is_ok(), "vector {k}");
+        }
+        assert_eq!(
+            grant_in_store(&mut w, d, 2048),
+            Err(IoError::InvalidArgs),
+            "a device has 2048 vectors"
+        );
+        w.sim.process_commands();
+        // the last vector's page reaches the last vector's file, and only that
+        let file = w
+            .store
+            .vector_file(d, 2047)
+            .expect("vector 2047 has a file");
+        let others: Vec<u64> = picks
+            .iter()
+            .filter(|&&k| k != 2047)
+            .filter_map(|&k| w.store.vector_file(d, k))
+            .collect();
+        assert!(w.sim.write(0, IO_BASE + 2047 * PAGE, 1).is_ok());
+        assert_ne!(
+            w.mem.read(file) & 2,
+            0,
+            "the message set identity 1's pending bit in vector 2047's file"
+        );
+        for o in others {
+            assert_eq!(w.mem.read(o) & 2, 0, "no other file saw it");
+        }
+        assert_eq!(w.store.stats().vectors, picks.len() as u64);
+        assert_eq!(w.store.audit_vectors(d), Ok(true), "the bitmaps and counts");
+        let before = slot_visits();
+        destroy_ok(&mut w, d);
+        visited.push(slot_visits() - before);
+        assert_eq!(w.store.stats().vectors, 0, "no vector is left counted");
+        assert_eq!(
+            kernel_bytes(&w, job),
+            0,
+            "the domain's kernel bytes are all credited"
+        );
+        assert_eq!((w.counts.roots, w.counts.msis), (0, 0));
+        assert_eq!(
+            w.mm.db.free_count() + w.counts.tables as usize,
+            base,
+            "every frame is back, the directory pages aside (M3)"
+        );
+    }
+    // (twice, as the walks are two: the enable bits cleared, and the files looked at when the records are released; each visits the vectors granted)
+    assert_eq!(
+        visited,
+        vec![2 * 8, 2 * 2048],
+        "visits of vector slots: the granted ones, twice (the 256 frame groups the release looks at are a constant and no visit of a slot)"
+    );
 }

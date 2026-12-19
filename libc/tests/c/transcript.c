@@ -15,6 +15,9 @@
 #include <signal.h>
 #include <time.h>
 #include <search.h>
+#if defined(__linux__) || defined(__riscv)
+#include <sys/prctl.h>
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -413,6 +416,30 @@ static void misc(void) {
     printf("handler saw %d\n", got_signal);
     signal(SIGTERM, SIG_IGN);
     printf("ignored raise %d\n", raise(SIGTERM));
+}
+
+/* T363, VID6: a thread's timer slack through `prctl`, the same lines on a Linux host (the oracle): no maximum (2 s is more than the 1 ms the OS capped it at, and
+ * under the 2^31 ns an `int` return keeps), and 0 sets back the slack the thread was made with. An option that is not known is EINVAL. */
+static void timer_slack(void) {
+    section("timer slack");
+#if !(defined(__linux__) || defined(__riscv))
+    /* A host that is not Linux has no prctl (the oracle is a Linux host's: CI): the lines it prints */
+    printf("set 1 s: 0\nget: 1000000000\nset 2 s: 0\nget: 2000000000\nset 0: 0\nback to what it was made with: 1\nunknown option: -1 errno 22\n");
+    return;
+#else
+    long made_with = (long)prctl(PR_GET_TIMERSLACK);
+    printf("set 1 s: %d\n", (int)prctl(PR_SET_TIMERSLACK, 1000000000UL));
+    printf("get: %ld\n", (long)prctl(PR_GET_TIMERSLACK));
+    printf("set 2 s: %d\n", (int)prctl(PR_SET_TIMERSLACK, 2000000000UL));
+    printf("get: %ld\n", (long)prctl(PR_GET_TIMERSLACK));
+    printf("set 0: %d\n", (int)prctl(PR_SET_TIMERSLACK, 0UL));
+    printf("back to what it was made with: %d\n", (long)prctl(PR_GET_TIMERSLACK) == made_with);
+    /* (the call and the read of errno are separate statements: the order a call's arguments are evaluated in is the compiler's, and gcc on the host read errno first) */
+    errno = 0;
+    int unknown = (int)prctl(0x7ffe);
+    int unknown_errno = errno;
+    printf("unknown option: %d errno %d\n", unknown, unknown_errno);
+#endif
 }
 
 static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -815,6 +842,8 @@ int pollmany_test(int argc, char **argv);
 #define RUN_POLLMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pollmany") == 0)
 int fdkinds_test(int argc, char **argv);
 #define RUN_FDKINDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdkinds") == 0)
+int paths_test(int argc, char **argv);
+#define RUN_PATHS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "paths") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -868,6 +897,8 @@ static int pollmany_test(int argc, char **argv) { (void)argc; (void)argv; return
 #define RUN_POLLMANY(argc, argv) 0
 static int fdkinds_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_FDKINDS(argc, argv) 0
+static int paths_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PATHS(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -943,6 +974,7 @@ int main(int argc, char **argv) {
     if (RUN_EPOLL(argc, argv)) return epoll_test(argc, argv);
     if (RUN_POLLMANY(argc, argv)) return pollmany_test(argc, argv);
     if (RUN_FDKINDS(argc, argv)) return fdkinds_test(argc, argv);
+    if (RUN_PATHS(argc, argv)) return paths_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);
     formats();
@@ -956,6 +988,7 @@ int main(int argc, char **argv) {
     files();
     times();
     misc();
+    timer_slack();
     rva23();
     searching();
     threads();

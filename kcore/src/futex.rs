@@ -14,6 +14,7 @@
 //! buckets it has sleepers in, which every sleeper's record shares and the bucket keeps exact under its lock (a wait and a requeue's arrival set a
 //! bit, the last departure of the process from a bucket clears it), so the end of a process visits those buckets alone, one at a time.
 
+use crate::aspace::VmoRef;
 use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, FSet, NoMem};
 use crate::sync::{AtomicU64, Ordering};
@@ -211,13 +212,55 @@ impl Bits {
     }
 }
 
-/// A futex (OF4): a **private** one is a process and an address in its address space; a **shared** one is a VMO (by its id, which is never reused: CNT1)
-/// and a byte offset in it, so that two processes that map one VMO at different addresses name the same futex, and a private and a shared futex
-/// never meet whatever their numbers (a tuple of two numbers for both would let process 7 at address X meet VMO 7 at offset X).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A futex (OF4): a **private** one is a process and an address in its address space; a **shared** one is a VMO and a byte offset in it, so that two
+/// processes that map one VMO at different addresses name the same futex, and a private and a shared futex never meet whatever their numbers (a tuple of
+/// two numbers for both would let process 7 at address X meet VMO 7 at offset X).
+///
+/// A shared key **is** the VMO's uid and the offset (OD415, F3 (b)): the uid is never used for another VMO (CNT1), so a key never comes to name another VMO,
+/// and a sleeper that outlives its mapping stays queued under a key no later VMO can have. The `VmoRef` goes along for the paths that must find the word
+/// *in* the VMO (the priority-inheritance owner-died path: `ksys::futex_pi_word_of_owner` resolves it through `MemAccess::fam`, which checks the uid), and
+/// is **not** part of the key's identity: equality, order and hash are on `(vmo.uid, offset)` alone, by hand, so two keys are equal exactly when their uid
+/// and offset are.
+#[derive(Clone, Copy, Debug)]
 pub enum Key {
     Private { pid: u64, addr: u64 },
-    Shared { vmo: u64, offset: u64 },
+    Shared { vmo: VmoRef, offset: u64 },
+}
+
+impl Key {
+    /// The key's identity: its kind, and the two numbers that name the futex (a private key's process and address; a shared key's uid and offset).
+    const fn ident(&self) -> (u8, u64, u64) {
+        match *self {
+            Key::Private { pid, addr } => (0, pid, addr),
+            Key::Shared { vmo, offset } => (1, vmo.uid, offset),
+        }
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Key) -> bool {
+        self.ident() == other.ident()
+    }
+}
+
+impl Eq for Key {}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Key) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Key) -> core::cmp::Ordering {
+        self.ident().cmp(&other.ident())
+    }
+}
+
+impl core::hash::Hash for Key {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.ident().hash(state);
+    }
 }
 
 impl Key {
@@ -225,7 +268,7 @@ impl Key {
         Key::Private { pid, addr }
     }
 
-    pub const fn shared(vmo: u64, offset: u64) -> Key {
+    pub const fn shared(vmo: VmoRef, offset: u64) -> Key {
         Key::Shared { vmo, offset }
     }
 
@@ -255,7 +298,7 @@ pub const ALL_BITS: u32 = u32::MAX;
 /// The part of a mapping the key of a futex word needs (OF4): the VMO, the first page of it the region maps, and the region's start address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapped {
-    pub vmo: u64,
+    pub vmo: VmoRef,
     pub vmo_page: u64,
     pub start: u64,
 }
@@ -663,6 +706,7 @@ impl Futexes {
         then: &mut dyn FnMut(&[Waiter]),
         bump: &dyn Fn(),
     ) -> Result<(usize, usize), NoMem> {
+        let ks = (k1, k2);
         let have = src.queued_on(k1);
         if have == 0 {
             return Ok((0, 0));
@@ -673,40 +717,79 @@ impl Futexes {
             .min(have.saturating_sub(n_wake));
         // (the first room before anything is moved: when it cannot be made nothing moves, the wakes still happen (they need no memory), and the call
         // is an error only if it did nothing at all)
-        let mut n_move = n_move;
-        if n_move > 0 {
-            // (the arrival's room at the destination, and the room for the note of where the sleepers went: both before anything is moved)
-            let room = match dst.as_deref_mut() {
-                Some(d) => src.moved_to.reserve(1).and_then(|()| d.reserve_arrival(k2)),
-                None => src.reserve_arrival(k2),
-            };
-            if room.is_err() {
-                if n_wake == 0 {
-                    return Err(NoMem);
-                }
-                n_move = 0;
-            }
-        }
+        let n_move = Self::room_for_moves(src, &mut dst, k2, (n_wake, n_move))?;
         let woken = src.wake_into(k1, n_wake as u64, ALL_BITS, then);
-        let moved = Self::move_front(src, &mut dst, (k1, k2), n_move, bump);
+        let moved = Self::move_front(src, &mut dst, &ks, n_move, bump);
         if moved > 0 {
-            src.moved_out = src.moved_out.wrapping_add(1);
-            // (the negative control `fault-futex-requeue-no-mask`: where the sleepers went is not recorded, so a search that follows the record misses them)
-            if !cfg!(feature = "fault-futex-requeue-no-mask") {
-                if let Some(d) = dst.as_deref() {
-                    // (the negative control `fault-futex-moved-to-drops`: only the first destination of a bucket is kept, the later ones are dropped)
-                    if !cfg!(feature = "fault-futex-moved-to-drops") || src.moved_to.is_empty() {
-                        src.moved_to.insert_reserved(d.bucket);
-                    }
-                }
-            }
+            Self::note_moved(src, dst.as_deref());
         }
+        Self::drop_both(src, dst, &ks);
+        Ok((woken, moved))
+    }
+
+    /// The room `requeue` needs before it moves anything: how many of the `n_move` sleepers it may move (`n_move`, or 0 when the room could not be made but
+    /// the wakes can still happen), or `NoMem` when nothing at all can be done. A frame of its own (KT13).
+    #[inline(never)]
+    fn room_for_moves(
+        src: &mut Futexes,
+        dst: &mut Option<&mut Futexes>,
+        k2: Key,
+        (n_wake, n_move): (usize, usize),
+    ) -> Result<usize, NoMem> {
+        if n_move == 0 {
+            return Ok(0);
+        }
+        // (the arrival's room at the destination, and the room for the note of where the sleepers went: both before anything is moved)
+        let room = match dst.as_deref_mut() {
+            Some(d) => src.moved_to.reserve(1).and_then(|()| d.reserve_arrival(k2)),
+            None => src.reserve_arrival(k2),
+        };
+        if room.is_err() {
+            if n_wake == 0 {
+                return Err(NoMem);
+            }
+            return Ok(0);
+        }
+        Ok(n_move)
+    }
+
+    /// The two futexes of a requeue end with no sleeper: their queues go. A frame of its own (KT13).
+    #[inline(never)]
+    fn drop_both(src: &mut Futexes, dst: Option<&mut Futexes>, &(k1, k2): &(Key, Key)) {
         src.drop_if_empty(k1);
         match dst {
             Some(d) => d.drop_if_empty(k2),
             None => src.drop_if_empty(k2),
         }
-        Ok((woken, moved))
+    }
+
+    /// `requeue` moved sleepers: the source remembers it and where they went (`dst`, none when the buckets are one). A frame of its own (KT13).
+    #[inline(never)]
+    fn note_moved(src: &mut Futexes, dst: Option<&Futexes>) {
+        src.moved_out = src.moved_out.wrapping_add(1);
+        // (the negative control `fault-futex-requeue-no-mask`: where the sleepers went is not recorded, so a search that follows the record misses them)
+        if !cfg!(feature = "fault-futex-requeue-no-mask") {
+            if let Some(d) = dst {
+                // (the negative control `fault-futex-moved-to-drops`: only the first destination of a bucket is kept, the later ones are dropped)
+                if !cfg!(feature = "fault-futex-moved-to-drops") || src.moved_to.is_empty() {
+                    src.moved_to.insert_reserved(d.bucket);
+                }
+            }
+        }
+    }
+
+    /// Before a sleeper of `k1` moves to `dst`'s bucket: the destination's bit is set in the sleeper's process's index. A frame of its own (KT13).
+    #[inline(never)]
+    fn mark_destination(src: &Futexes, dst: &Option<&mut Futexes>, k1: Key) {
+        // (the destination's bit is set in the sleeper's process's index before the source's can be cleared: a reader of the index that holds no
+        // bucket lock, the end of a process, never sees the sleeper in neither, and the epoch that the requeue bumps after the moves then says it moved)
+        if let (Some(d), Some(w)) = (dst.as_deref(), src.queues.get(&k1).and_then(Queue::front)) {
+            if let Some(i) = src.sleeping_on.get(&w).and_then(|s| s.index.as_ref()) {
+                i.mark(d.bucket as usize);
+                // (SFU3: counted in the sleeper's own process's index, after the destination's bit is set and before any bit is cleared, as the epoch below is)
+                i.note_move();
+            }
+        }
     }
 
     /// Move up to `n` of the oldest sleepers of `k1` (in `src`) to the end of `k2`'s queue (in `dst`, or in `src` when `dst` is `None`), each after the room for
@@ -715,7 +798,7 @@ impl Futexes {
     fn move_front(
         src: &mut Futexes,
         dst: &mut Option<&mut Futexes>,
-        (k1, k2): (Key, Key),
+        &(k1, k2): &(Key, Key),
         n: usize,
         bump: &dyn Fn(),
     ) -> usize {
@@ -728,16 +811,7 @@ impl Futexes {
             if reserved.is_err() {
                 break; // (the rest stay where they are: the caller is told how many moved)
             }
-            // (the destination's bit is set in the sleeper's process's index before the source's can be cleared: a reader of the index that holds no
-            // bucket lock, the end of a process, never sees the sleeper in neither, and the epoch that the requeue bumps after the moves then says it moved)
-            if let (Some(d), Some(w)) = (dst.as_deref(), src.queues.get(&k1).and_then(Queue::front))
-            {
-                if let Some(i) = src.sleeping_on.get(&w).and_then(|s| s.index.as_ref()) {
-                    i.mark(d.bucket as usize);
-                    // (SFU3: counted in the sleeper's own process's index, after the destination's bit is set and before any bit is cleared, as the epoch below is)
-                    i.note_move();
-                }
-            }
+            Self::mark_destination(src, dst, k1);
             // (and the requeue is counted in the epoch after that bit is set and before any bit is cleared: a reader of the index that read it word by word,
             // and saw neither bucket's bit, read the epoch before it began and reads it again after the clearing it saw: the count has changed)
             // (before every sleeper's detach, not the first's alone: a reader that began after an earlier bump must still see the count change)
@@ -902,7 +976,7 @@ pub fn bucket_of(key: impl Into<Key>, buckets: usize) -> usize {
     debug_assert!(buckets.is_power_of_two());
     let (tag, id, at) = match key.into() {
         Key::Private { pid, addr } => (0u64, pid, addr),
-        Key::Shared { vmo, offset } => (1u64, vmo, offset),
+        Key::Shared { vmo, offset } => (1u64, vmo.uid, offset),
     };
     let h = (at >> 2)
         .wrapping_add(id.wrapping_mul(0x9e37_79b9_7f4a_7c15))

@@ -43,10 +43,13 @@ fn a_frame_its_vmo_let_go_of_is_held_by_the_mappings_that_remain() {
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 4);
+    let id = vmos.create(&mut jobs, 4).id;
     let mut frames = [0; 3];
     for (space, pages) in [(&mut a, 3u64), (&mut b, 2)] {
-        space.map_region(&mut vmos, BASE, 4, id, 0, rw()).unwrap();
+        let vr_1781 = vmos.vr(id);
+        space
+            .map_region(&mut vmos, BASE, 4, vr_1781, 0, rw())
+            .unwrap();
         for p in 0..pages {
             let va = BASE + p * 4096;
             space
@@ -93,14 +96,26 @@ fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
     };
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
     let mut stale = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let src = vmos.create(&mut jobs, 4);
+    let src = vmos.create(&mut jobs, 4).id;
     vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
     vmos.reserve_n(2).unwrap();
     let child = vmos
-        .child_prepare_as(&mut jobs, src, 0, 4, JobId::ROOT, ChildMode::Snapshot, true)
+        .child_prepare_as(
+            &mut jobs,
+            src,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, child, src, 0, 4, ChildMode::Snapshot);
-    stale.map_region(&mut vmos, BASE, 4, src, 0, rw()).unwrap();
+    vmos.child_attach(&mut jobs, child.id, src, 0, 4, ChildMode::Snapshot);
+    let vr_4264 = vmos.vr(src);
+    stale
+        .map_region(&mut vmos, BASE, 4, vr_4264, 0, rw())
+        .unwrap();
     stale
         .handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
         .unwrap();
@@ -111,7 +126,7 @@ fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
         vmos.copy_log_len() > 0,
         "the copy's invalidation is pending"
     );
-    vmos.release(&mut mm, &mut jobs, child).unwrap();
+    vmos.release(&mut mm, &mut jobs, child.id).unwrap();
     assert_eq!(vmos.totals().live, 1, "the node merged");
     assert_eq!(
         mm.db.refs(shared),
@@ -120,7 +135,7 @@ fn a_merge_keeps_a_frame_a_stale_mapping_still_names() {
     );
     assert_eq!(vmos.totals().frames, 2, "and counts it");
     let _walk = vmos.copy_sync_begin(0).unwrap();
-    assert_eq!(stale.unmap_vmo_pages(&mut mm, src, 0, 4), 1);
+    assert_eq!(stale.unmap_vmo_pages(&mut mm, vmos.vr(src), 0, 4), 1);
     assert_eq!(mm.db.refs(shared), Some(1), "the store's alone");
     assert!(!vmos.copy_sync_end(&mut mm), "nothing left");
     assert_eq!(mm.db.refs(shared), None, "freed when the walk ends");
@@ -141,22 +156,34 @@ fn the_frames_a_merge_kept_go_back_in_slices() {
     };
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
     let n = MERGED_HELD_SLICE as u64 + 16;
-    let src = vmos.create(&mut jobs, n);
+    let src = vmos.create(&mut jobs, n).id;
     for p in 0..n {
         vmos.write(&mut mm, &mut jobs, src, p * 4096, &[1]).unwrap();
     }
     vmos.reserve_n(2).unwrap();
     let child = vmos
-        .child_prepare_as(&mut jobs, src, 0, n, JobId::ROOT, ChildMode::Snapshot, true)
+        .child_prepare_as(
+            &mut jobs,
+            src,
+            0,
+            n,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, child, src, 0, n, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, child.id, src, 0, n, ChildMode::Snapshot);
     // (a mapper, so that the copies are logged; it maps nothing yet, so no frame has a reference but the node's)
     let mut other = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    other.map_region(&mut vmos, BASE, n, src, 0, rw()).unwrap();
+    let vr_6606 = vmos.vr(src);
+    other
+        .map_region(&mut vmos, BASE, n, vr_6606, 0, rw())
+        .unwrap();
     for p in 0..n {
         vmos.write(&mut mm, &mut jobs, src, p * 4096, &[2]).unwrap();
     }
-    vmos.release(&mut mm, &mut jobs, child).unwrap();
+    vmos.release(&mut mm, &mut jobs, child.id).unwrap();
     assert_eq!(vmos.totals().frames, 2 * n, "the source's and the kept");
     while vmos.copy_log_len() > 1 {
         vmos.take_copy_of(0).unwrap();
@@ -181,16 +208,25 @@ fn a_sole_holders_copy_keeps_a_merge_from_freeing_the_frame_it_replaced() {
         mem: FakeMem::default(),
     };
     let (mut vmos, mut jobs) = (Vmos::new(), Jobs::new());
-    let src = vmos.create(&mut jobs, 4);
+    let src = vmos.create(&mut jobs, 4).id;
     vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
     vmos.reserve_n(2).unwrap();
     let child = vmos
-        .child_prepare_as(&mut jobs, src, 0, 4, JobId::ROOT, ChildMode::Snapshot, true)
+        .child_prepare_as(
+            &mut jobs,
+            src,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(&mut jobs, child, src, 0, 4, ChildMode::Snapshot);
+    vmos.child_attach(&mut jobs, child.id, src, 0, 4, ChildMode::Snapshot);
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     a.map_region(&mut vmos, BASE, 4, child, 0, rw()).unwrap();
-    vmos.release(&mut mm, &mut jobs, child).unwrap();
+    vmos.release(&mut mm, &mut jobs, child.id).unwrap();
     a.handle_fault_mapped(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
         .unwrap();
     let shared = a.table().translate(&mm, BASE).unwrap().pfn;
@@ -230,16 +266,26 @@ fn a_sole_holders_cow_fault_flushes_in_the_fault_and_logs_nothing() {
     let mut acc = fams.access(&mut mm, &mut jobs);
     let f = acc.fresh().unwrap();
     f.vmos.reserve_n(3).unwrap();
-    let src = f.vmos.create(f.jobs, 4);
+    let src = f.vmos.create(f.jobs, 4).id;
     f.vmos.write(f.mm, f.jobs, src, 0, &[1]).unwrap();
     let child = f
         .vmos
-        .child_prepare_as(f.jobs, src, 0, 4, JobId::ROOT, ChildMode::Snapshot, true)
+        .child_prepare_as(
+            f.jobs,
+            src,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            f.vmos.host_uids(2),
+        )
         .unwrap();
     f.vmos
-        .child_attach(f.jobs, child, src, 0, 4, ChildMode::Snapshot);
+        .child_attach(f.jobs, child.id, src, 0, 4, ChildMode::Snapshot);
+    let vr_src0 = f.vmos.vr(src);
     a.map_region(f.vmos, BASE, 4, child, 0, rw()).unwrap();
-    f.vmos.release(f.mm, f.jobs, child).unwrap();
+    f.vmos.release(f.mm, f.jobs, child.id).unwrap();
     let mut flushed = 0;
     a.handle_fault_flushed_in(&mut acc, BASE, Access::Read, &mut |_| flushed += 1)
         .unwrap();
@@ -251,7 +297,12 @@ fn a_sole_holders_cow_fault_flushes_in_the_fault_and_logs_nothing() {
     .unwrap();
     assert_eq!(flushed, 1, "the replaced translation, once");
     assert_eq!(a.take_replaced(), 0, "nothing is left to flush");
-    assert_eq!(acc.fam(src).vmos.copy_log_len(), 0, "and nothing to sync");
+    let vr_src = vr_src0;
+    assert_eq!(
+        acc.fam(vr_src).vmos.copy_log_len(),
+        0,
+        "and nothing to sync"
+    );
 }
 
 #[test]

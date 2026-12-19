@@ -203,7 +203,7 @@ fn a_commit_the_job_cannot_pay_changes_nothing() {
     // room for three pages
     let mut fs = paged_fs_with(Limits::default(), 3);
     let f = file(&mut fs, b"f");
-    assert_eq!(fs.write(f, 0, &vec![1u8; pages(4)]), Err(Error::Quota));
+    assert_eq!(fs.write(f, 0, &vec![1u8; pages(4)]), Err(Error::NoMemory)); // (the job's quota is the store's refusal, OD409 (7))
     assert_eq!(fs.size(f), Ok(0));
     assert_eq!(
         fs.store().vmos.live(),
@@ -213,7 +213,7 @@ fn a_commit_the_job_cannot_pay_changes_nothing() {
     assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 0);
     fs.write(f, 0, &vec![2u8; pages(2)]).unwrap();
     // a growth of an existing file: the VMO is as large as it was
-    assert_eq!(fs.set_size(f, pages(5) as u64), Err(Error::Quota));
+    assert_eq!(fs.set_size(f, pages(5) as u64), Err(Error::NoMemory));
     assert_eq!(fs.size(f), Ok(pages(2) as u64));
     assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, CHUNK);
     check_paged_invariants(&fs, "after refusals");

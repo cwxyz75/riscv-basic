@@ -391,7 +391,7 @@ impl Device for TxDev<'_> {
         let ring = Ring::new(&self.shm, RingId::TxReady);
         let base = slot as usize * SLOT_SIZE;
         for i in 0..HDR_LEN {
-            tx_write(base + i, 0); // the virtio-net header is all zero: no offloads were negotiated
+            tx_write(base + i, 0); // the virtio-net header is all zero: no device features beyond the base were negotiated
         }
         for (i, b) in frame.iter().enumerate() {
             tx_write(base + HDR_LEN + i, *b);
@@ -597,7 +597,7 @@ impl Netd {
                 return;
             }
             let base = e.slot as usize * SLOT_SIZE;
-            // the virtio-net header: no offload, no GSO (anything else is dropped and counted)
+            // the virtio-net header: no device checksum, no GSO (anything else is dropped and counted)
             let (flags, gso) = (rx_byte(base), rx_byte(base + 1));
             if flags & 1 != 0 || gso != 0 {
                 self.shm.count(stat::RX_BAD_HEADER);

@@ -48,8 +48,6 @@ pub use crate::harts::MAX_HARTS;
 pub const NEVER: u64 = u64::MAX;
 /// The most timers one `pop` takes (KW1: a storm is taken in batches).
 pub const BATCH: usize = 16;
-/// The most slack a timer takes (as a thread's: SCHED-SMP-SPEC 4.11).
-pub const MAX_SLACK: u64 = crate::sched2::MAX_SLACK;
 /// The entry of "no entry".
 const NO_ENT: u32 = u32::MAX;
 
@@ -134,7 +132,7 @@ impl Timer {
             subject: Subject::None,
             deadline: NEVER,
             period: 0,
-            slack: slack.min(MAX_SLACK),
+            slack,
             hart: u32::try_from(hart).unwrap_or(0),
             ent: NO_ENT,
             gen: 0,
@@ -145,7 +143,10 @@ impl Timer {
     /// the scheduler's alarm finds it, `TimerSet::expire_cpu`).
     fn key(&self) -> u64 {
         if self.armed && !self.pending && self.clock == abi::timer::CLOCK_MONOTONIC {
-            self.deadline.saturating_add(self.slack)
+            // (no maximum on a slack, T363: the sum saturates, and stays below `NEVER`, which means "not waiting": a deadline is below it, since `NEVER` disarms)
+            self.deadline
+                .saturating_add(self.slack)
+                .min(NEVER.saturating_sub(1))
         } else {
             NEVER
         }
@@ -246,7 +247,7 @@ impl Timer {
         self.deadline = spec.deadline;
         self.period = spec.period;
         if let Some(sl) = spec.slack {
-            self.slack = sl.min(MAX_SLACK);
+            self.slack = sl;
         }
         self.armed = spec.deadline != NEVER;
         self.pending = false;
@@ -327,7 +328,7 @@ impl Timer {
         self.deadline = spec.deadline;
         self.period = spec.period;
         if let Some(sl) = spec.slack {
-            self.slack = sl.min(MAX_SLACK);
+            self.slack = sl;
         }
         self.armed = spec.deadline != NEVER;
         self.pending = false;

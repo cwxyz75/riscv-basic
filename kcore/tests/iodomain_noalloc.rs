@@ -12,6 +12,7 @@ mod iodomain_common;
 use iodomain_common::*;
 use iommucore::faultq::{FaultRecord, TransactionType};
 use iommucore::iopt::Access;
+use iommucore::iova::Spare;
 use kcore::iodomain::*;
 use kcore::job::{IoResource, JobId, Limits};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -82,7 +83,9 @@ fn failing_after<T>(n: usize, f: impl FnOnce() -> T) -> T {
 
 /// The settle of 6.1 step 4, with only the store's half counted.
 fn settle_counted(w: &mut World, rel: Released) {
-    w.vmos.release(&mut w.mm, &mut w.jobs, rel.vmo()).unwrap();
+    w.vmos
+        .release(&mut w.mm, &mut w.jobs, rel.vmo().id)
+        .unwrap();
     w.vmos.drain_all(&mut w.mm, &mut w.jobs);
     let World {
         mem,
@@ -148,8 +151,15 @@ fn removal_and_the_fault_path_allocate_nothing_with_hundreds_of_mappings() {
     let vmos: Vec<u64> = (0..4)
         .map(|i| {
             w.vmos
-                .create_dma_in(&mut w.mm, &mut w.jobs, 16 + 60 * i, job)
+                .create_dma_in(
+                    &mut w.mm,
+                    &mut w.jobs,
+                    16 + 60 * i,
+                    job,
+                    w.vmos.host_uids(1),
+                )
                 .unwrap()
+                .id
         })
         .collect();
     let mut maps = vec![];
@@ -290,10 +300,10 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
     let d = ready(&mut w, 4, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 40, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 40, job, w.vmos.host_uids(1))
         .unwrap();
     for (first, pages) in [(0, 1), (3, 37), (0, 40)] {
-        let before = snapshot(&w, job, Some(d), Some(v));
+        let before = snapshot(&w, job, Some(d), Some(v.id));
         let mut n = 0;
         let mut record_failed = false;
         let iova = loop {
@@ -301,18 +311,18 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
             let r = failing_after(n, || {
                 let mut pfns = Vec::new();
                 w.vmos
-                    .retain_for_io(v, first, pages, &mut pfns)
+                    .retain_for_io(v.id, first, pages, &mut pfns)
                     .map_err(|_| "hold")?;
                 let charge = match charge_map(&w.jobs, job, pages) {
                     Ok(c) => c,
                     Err(_) => {
-                        w.vmos.release(&mut w.mm, &mut w.jobs, v).unwrap();
+                        w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
                         return Err("charge");
                     }
                 };
                 let Some(rec) = Record::new(v, first, pages, Access::ReadWrite) else {
                     charge.refund(&w.jobs);
-                    w.vmos.release(&mut w.mm, &mut w.jobs, v).unwrap();
+                    w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
                     return Err("record");
                 };
                 let World {
@@ -342,7 +352,7 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
                 Err(at) => {
                     record_failed |= at == "record";
                     assert_eq!(
-                        snapshot(&w, job, Some(d), Some(v)),
+                        snapshot(&w, job, Some(d), Some(v.id)),
                         before,
                         "map failing at allocation {n} ({at})"
                     );
@@ -356,17 +366,146 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
         assert_eq!(w.store.poll(&mut w.sim, iova.ticket), Fence::Done);
         assert_eq!(
             w.sim.read(4, iova.iova).unwrap() >> 12,
-            w.vmos.frame(v, first).unwrap()
+            w.vmos.frame(v.id, first).unwrap()
         );
         unmap_ok(&mut w, d, iova.iova, pages);
         assert_eq!(
-            snapshot(&w, job, Some(d), Some(v)),
+            snapshot(&w, job, Some(d), Some(v.id)),
             before,
             "and unmapped, all is as before"
         );
     }
     destroy_ok(&mut w, d);
-    w.close_vmo(v);
+    w.close_vmo(v.id);
+    assert_eq!(kernel_bytes(&w, job), 0);
+}
+
+/// IOL6: a map that goes above the allocator's chunks charges the chunks to the job, makes them outside the store's lock, and is refused whole
+/// when any of that fails: at every allocation point the hold, the charges, the records, the allocator and the frames are as they were.
+#[test]
+fn a_map_above_the_made_chunks_fails_cleanly_when_its_spare_chunks_are_refused() {
+    const RUN: u64 = 1 << 15;
+    let mem = IoMem::new();
+    let mut w = World::with_frames(&mem, false, 40_000, false);
+    w.vmos.set_dma_total_cap(40_000);
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let d = ready(&mut w, 4, job);
+    let v = w
+        .vmos
+        .create_dma_in(&mut w.mm, &mut w.jobs, RUN, job, w.vmos.host_uids(1))
+        .unwrap();
+    // (the test memory makes a frame when it is first touched, which cannot fail politely: one whole map and its destruction in another domain
+    // touch every frame the sweep will)
+    let warm = ready(&mut w, 5, job);
+    map_ok(&mut w, warm, v.id, 0, RUN, Access::Read);
+    destroy_ok(&mut w, warm);
+    let before = snapshot(&w, job, Some(d), Some(v.id));
+    let (mut n, mut spare_failed) = (0, false);
+    let m = loop {
+        let r = failing_after(n, || {
+            let mut pfns = Vec::new();
+            w.vmos
+                .retain_for_io(v.id, 0, RUN, &mut pfns)
+                .map_err(|_| "hold")?;
+            let charge = match charge_map(&w.jobs, job, RUN) {
+                Ok(c) => c,
+                Err(_) => {
+                    w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
+                    return Err("charge");
+                }
+            };
+            let undo = |w: &mut World, charge: MapCharge| {
+                charge.refund(&w.jobs);
+                w.vmos.release(&mut w.mm, &mut w.jobs, v.id).unwrap();
+            };
+            let Some(rec) = Record::new(v, 0, RUN, Access::Read) else {
+                undo(&mut w, charge);
+                return Err("record");
+            };
+            let World {
+                mem,
+                sim,
+                store,
+                mm,
+                counts,
+                ..
+            } = &mut w;
+            let mut f = DbFrames {
+                db: &mut mm.db,
+                mem,
+                counts,
+                fail: None,
+            };
+            let rec = match store.map(*mem, sim, &mut f, d, rec, &pfns) {
+                Err(MapFailed::NeedChunks(rec)) => rec,
+                other => panic!("a run above the made chunks asks for chunks: {other:?}"),
+            };
+            // (the same record again after a refusal below: its chunks cost nothing until the spare is in)
+            let need = chunk_need(RUN);
+            let cc = match charge_chunks(&w.jobs, job, need) {
+                Ok(c) => c,
+                Err(_) => {
+                    undo(&mut w, charge);
+                    return Err("chunk charge");
+                }
+            };
+            let mut spare = Spare::empty();
+            if spare.fill(need.0, need.1).is_err() {
+                cc.settle(&w.jobs, (0, 0));
+                undo(&mut w, charge);
+                return Err("spare");
+            }
+            let World {
+                mem,
+                sim,
+                store,
+                mm,
+                counts,
+                ..
+            } = &mut w;
+            let mut f = DbFrames {
+                db: &mut mm.db,
+                mem,
+                counts,
+                fail: None,
+            };
+            let r = store.map_with(*mem, sim, &mut f, d, rec, &pfns, &mut spare);
+            cc.settle(&w.jobs, spare.used());
+            match r {
+                Ok(m) => {
+                    charge.settle(&w.jobs, m.tables);
+                    Ok(m)
+                }
+                Err(e) => panic!("the store's half of map allocated and failed: {e:?}"),
+            }
+        });
+        match r {
+            Ok(m) => break m,
+            Err(at) => {
+                spare_failed |= at == "spare";
+                assert_eq!(
+                    snapshot(&w, job, Some(d), Some(v.id)),
+                    before,
+                    "map failing at allocation {n} ({at})"
+                );
+            }
+        }
+        n += 1;
+        assert!(n < 100, "map never succeeded");
+    };
+    assert!(spare_failed, "the sweep reached the spare's allocations");
+    let kb = kernel_bytes(&w, job);
+    w.sim.process_commands();
+    assert_eq!(w.store.poll(&mut w.sim, m.ticket), Fence::Done);
+    unmap_ok(&mut w, d, m.iova, RUN);
+    // what stays after the unmap is the chunk the map made (credited with the domain)
+    assert_eq!(
+        kernel_bytes(&w, job),
+        before.kernel_bytes + IOVA_CHUNK_BYTES
+    );
+    assert!(kb > before.kernel_bytes);
+    destroy_ok(&mut w, d);
+    w.close_vmo(v.id);
     assert_eq!(kernel_bytes(&w, job), 0);
 }
 
@@ -465,12 +604,12 @@ fn queueing_again_allocates_nothing() {
     let d = ready(&mut w, 1, job);
     let v = w
         .vmos
-        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job)
+        .create_dma_in(&mut w.mm, &mut w.jobs, 1, job, w.vmos.host_uids(1))
         .unwrap();
-    let iova = map_ok(&mut w, d, v, 0, 1, Access::Read);
+    let iova = map_ok(&mut w, d, v.id, 0, 1, Access::Read);
     // fill the stalled queue with maps until one is not queued
     let mut m = loop {
-        match w.map(d, v, 0, 1, Access::Read, None) {
+        match w.map(d, v.id, 0, 1, Access::Read, None) {
             MapStart::Wait(m) => {
                 if w.store.poll(&mut w.sim, m.ticket) == Fence::Unqueued {
                     break m;
@@ -513,7 +652,7 @@ fn queueing_again_allocates_nothing() {
         w.store.complete(&p).unwrap().is_none(),
         "the destruction took it"
     );
-    w.close_vmo(v);
+    w.close_vmo(v.id);
     assert_eq!(kernel_bytes(&w, job), 0);
 }
 

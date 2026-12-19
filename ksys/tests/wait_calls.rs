@@ -224,9 +224,10 @@ fn world() -> W {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
-    let v = vmos.create(&mut jobs, 4);
+    let v = vmos.create(&mut jobs, 4).id;
+    let vr_6720 = vmos.vr(v);
     aspace
-        .map_region(&mut vmos, MEM, 4, v, 0, Perms::RW.user())
+        .map_region(&mut vmos, MEM, 4, vr_6720, 0, Perms::RW.user())
         .unwrap();
     let p = process(1, aspace);
     let us = UserState::new();
@@ -708,8 +709,9 @@ fn futex_wake_checks_the_address_and_counts() {
 fn share(w: &mut W, pid: u64, at: u64, first: u64, perms: Perms) {
     let kernel = PageTable::new(&mut w.mm).unwrap();
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(&mut w.mm, &kernel).unwrap());
+    let vr_vmo = w.vmos.vr(w.vmo);
     space
-        .map_region(&mut w.vmos, at, 4 - first, w.vmo, first, perms.user())
+        .map_region(&mut w.vmos, at, 4 - first, vr_vmo, first, perms.user())
         .unwrap();
     ksys::put_process(&w.us.shared.procs, pid, process(pid, space));
 }
@@ -725,7 +727,7 @@ fn a_shared_futex_is_the_vmo_and_the_offset() {
     share(&mut w, 2, OTHER, 1, Perms::RW);
     w.poke(MEM + 0x1000, &7u32.to_le_bytes());
     let (k, _) = slept(wait_in(&mut w, 2, 20, [OTHER, 7, 9, SHARED, 0, 0]));
-    assert_eq!(k, Key::shared(w.vmo, 0x1000));
+    assert_eq!(k, Key::shared(w.vmos.vr(w.vmo), 0x1000));
     // a private sleeper on the same word does not meet it, and one on another word of the VMO neither
     slept(wait_in(&mut w, 1, 10, [MEM + 0x1000, 7, 9, 0, 0, 0]));
     w.poke(MEM + 0x1004, &7u32.to_le_bytes());
@@ -788,9 +790,17 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() {
         w.vmos.reserve_n(2).unwrap();
         let c = w
             .vmos
-            .child_prepare(&mut w.jobs, w.vmo, 0, 4, JobId::ROOT, mode)
+            .child_prepare(
+                &mut w.jobs,
+                w.vmo,
+                0,
+                4,
+                JobId::ROOT,
+                mode,
+                w.vmos.host_uids(2),
+            )
             .unwrap();
-        w.vmos.child_attach(&mut w.jobs, c, w.vmo, 0, 4, mode);
+        w.vmos.child_attach(&mut w.jobs, c.id, w.vmo, 0, 4, mode);
         if w.us.shared.procs.get(&2).is_none() {
             share(&mut w, 2, 0x90_0000, 0, Perms::R);
         }
@@ -817,10 +827,11 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() {
         "a VMO with children"
     );
     // a plain mapping of a VMO of its own is fine; the refusal is made before the page is read
-    let v2 = w.vmos.create(&mut w.jobs, 1);
+    let v2 = w.vmos.create(&mut w.jobs, 1).id;
     let space = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+    let vr_26378 = w.vmos.vr(v2);
     space
-        .map_region(&mut w.vmos, 0x80_0000, 1, v2, 0, Perms::RW.user())
+        .map_region(&mut w.vmos, 0x80_0000, 1, vr_26378, 0, Perms::RW.user())
         .unwrap();
     assert!(matches!(
         wait_in(&mut w, 1, 32, [0x80_0000, 0, 9, SHARED, 0, 0]),
@@ -1014,9 +1025,17 @@ fn a_child_made_after_the_wait_does_not_strand_the_sleeper() {
         w.vmos.reserve_n(2).unwrap();
         let c = w
             .vmos
-            .child_prepare(&mut w.jobs, w.vmo, 0, 4, JobId::ROOT, mode)
+            .child_prepare(
+                &mut w.jobs,
+                w.vmo,
+                0,
+                4,
+                JobId::ROOT,
+                mode,
+                w.vmos.host_uids(2),
+            )
             .unwrap();
-        w.vmos.child_attach(&mut w.jobs, c, w.vmo, 0, 4, mode);
+        w.vmos.child_attach(&mut w.jobs, c.id, w.vmo, 0, 4, mode);
         // the wake, the requeue and the sleeper's own report go by the key: the VMO has a child now, and none of them is refused
         let mut ids = Vec::new();
         let n = ksys::futex_wake_in(

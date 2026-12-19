@@ -48,7 +48,7 @@ impl Step {
             let hi = 64u64.saturating_sub(u64::from(mask.leading_zeros()));
             MapperWalk::new(
                 vmos,
-                pick.vmo,
+                pick.vmo.id,
                 pick.base.saturating_add(lo),
                 hi.saturating_sub(lo),
             )
@@ -73,6 +73,7 @@ impl Step {
 
 /// What `reclaim_pick` found.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::large_enum_variant)] // (the step is the answer that matters, and a box would be an allocation in a section)
 pub enum Picked {
     /// No family is due: nothing to reclaim.
     Nothing,
@@ -147,7 +148,7 @@ pub fn reclaim_settle<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> bool 
     let f = c.mem_mut().fam(step.pick.vmo);
     if step.used != 0 {
         f.vmos
-            .reclaim_keep(step.pick.vmo, step.pick.base, step.used);
+            .reclaim_keep(step.pick.vmo.id, step.pick.base, step.used);
     }
     kcore::reclaim::note_aged(u64::from(step.pick.aged.count_ones()));
     kcore::reclaim::note_kept(u64::from(kept.count_ones()));
@@ -158,8 +159,12 @@ pub fn reclaim_settle<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> bool 
 pub fn reclaim_begin<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> Option<RangeCall> {
     let (a, b) = step.pick.run?;
     let f = c.mem_mut().fam(step.pick.vmo);
-    match f.vmos.range_begin(f.jobs, step.pick.vmo, a, b, None) {
-        Ok(true) => Some(RangeCall { id: step.pick.vmo }),
+    match f.vmos.range_begin(f.jobs, step.pick.vmo.id, a, b, None) {
+        Ok(true) => Some(RangeCall {
+            id: step.pick.vmo,
+            first: a,
+            end: b,
+        }),
         _ => None,
     }
 }
@@ -172,7 +177,7 @@ pub fn reclaim_end<M: PhysMem>(
     finished: bool,
 ) {
     let f = c.mem_mut().fam(call.id);
-    let _ = f.vmos.range_end(f.mm, f.jobs, call.id, finished);
+    let _ = f.vmos.range_end(f.mm, f.jobs, call.id.id, finished);
     kcore::reclaim::note_dropped(dropped);
 }
 
@@ -282,11 +287,14 @@ pub fn reclaim_drop_hold<M: PhysMem, S: DropSections<M>>(
                     run.at = DropAt::Over;
                     continue;
                 };
-                if s.section(|c| vmo_range_take(c, call, batch)).is_err() {
-                    run.ok = false;
-                    run.at = DropAt::End;
-                } else {
-                    run.at = DropAt::Walk;
+                match s.section(|c| vmo_range_take(c, call, batch)) {
+                    Err(_) => {
+                        run.ok = false;
+                        run.at = DropAt::End;
+                    }
+                    Ok(true) => run.at = DropAt::Walk,
+                    // (the plan of the step's credit spent its slice: nothing is taken and the VMO stays busy; the hold ends, and the next goes on from the plan)
+                    Ok(false) => return false,
                 }
             }
             DropAt::Walk => {
@@ -346,21 +354,23 @@ pub fn reclaim_all<M: PhysMem, X: Machine>(
     kcore::reclaim::note_pass();
     while dropped < want && steps < max_steps {
         steps = steps.saturating_add(1);
-        let mut step = match reclaim_pick(c) {
+        // (the step is used where `reclaim_pick` left it: a copy of it would be a frame of its own, KT13)
+        let mut picked = reclaim_pick(c);
+        let step = match &mut picked {
             Picked::Nothing => break,
             Picked::Drained => continue,
             Picked::Step(s) => s,
         };
         // (the host's one-go form: nothing runs between two steps, so a `NotYet` is asked again at once)
         loop {
-            match reclaim_age_next(c, &mut step) {
-                WalkStep::Visit(v) => reclaim_age_owner(c, &mut step, v),
+            match reclaim_age_next(c, step) {
+                WalkStep::Visit(v) => reclaim_age_owner(c, step, v),
                 WalkStep::NotYet => {}
                 WalkStep::Done => break,
             }
         }
-        if reclaim_settle(c, &step) {
-            dropped = dropped.saturating_add(reclaim_drop_all(c, &step));
+        if reclaim_settle(c, step) {
+            dropped = dropped.saturating_add(reclaim_drop_all(c, step));
         }
     }
     dropped

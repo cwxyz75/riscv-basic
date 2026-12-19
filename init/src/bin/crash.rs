@@ -385,6 +385,29 @@ pub fn app_main() -> i32 {
             unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
             return 0;
         }
+        9110 => {
+            // AVR2: a process that makes 40 read requests of a pager's VMO (its pages are not supplied) in its own job, says "r" and waits to be killed:
+            // the requests' handles go with the process, and every request is cancelled and freed.
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            let mut m = [0u8; 8];
+            let mut h = [0u64; 1];
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, m.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+            if r.status != 0 || r.a2 != 1 {
+                return -1;
+            }
+            for i in 0..40u64 {
+                if rt::sys::vmo_read_async(h[0], (i % 16) * 4096, 4096, 0).status != 0 {
+                    return -2;
+                }
+            }
+            if rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0).status
+                != 0
+            {
+                return -3;
+            }
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::PEER_CLOSED, u64::MAX);
+            return 0;
+        }
         110 => {
             // MM9: a reader of a pager's VMO. The parent sends the VMO; map it and read a byte of page 3 (which waits for the pager), and
             // exit with that byte.

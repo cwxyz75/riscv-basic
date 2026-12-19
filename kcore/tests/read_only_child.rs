@@ -42,10 +42,19 @@ fn child(
 ) -> u64 {
     vmos.reserve_n(2).unwrap();
     let c = vmos
-        .child_prepare_as(jobs, source, off, len, job, mode, writable)
+        .child_prepare_as(
+            jobs,
+            source,
+            off,
+            len,
+            job,
+            mode,
+            writable,
+            vmos.host_uids(2),
+        )
         .unwrap();
-    vmos.child_attach(jobs, c, source, off, len, mode);
-    c
+    vmos.child_attach(jobs, c.id, source, off, len, mode);
+    c.id
 }
 
 /// The ledger's identity for one job: what the job is charged in pages is what the VMOs are charged.
@@ -70,14 +79,14 @@ fn balanced(vmos: &Vmos, jobs: &Jobs, j: JobId) {
 #[test]
 fn a_read_only_private_child_costs_nothing_and_cannot_be_written_committed_or_decommitted() {
     let (mut mm, mut vmos, mut jobs, j) = world();
-    let src = vmos.create_in(&mut jobs, 8, j).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 4096 + 5, b"file")
+    let src = vmos.create_in(&mut jobs, 8, j, vmos.host_uids(1)).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 4096 + 5, b"file")
         .unwrap();
     let (p0, k0) = (pages(&jobs, j), kbytes(&jobs, j));
     let ro = child(
         &mut vmos,
         &mut jobs,
-        src,
+        src.id,
         (1, 2),
         j,
         ChildMode::Private,
@@ -114,7 +123,9 @@ fn a_read_only_private_child_costs_nothing_and_cannot_be_written_committed_or_de
     );
     // a mapping's read finds the source's page or the zero frame; a write fault is refused, whatever the mapping says
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    a.map_region(&mut vmos, BASE, 2, ro, 0, Perms::RW).unwrap();
+    let vr_ro = vmos.vr(ro);
+    a.map_region(&mut vmos, BASE, 2, vr_ro, 0, Perms::RW)
+        .unwrap();
     let free = mm.db.free_count();
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
         .unwrap();
@@ -139,7 +150,7 @@ fn a_read_only_private_child_costs_nothing_and_cannot_be_written_committed_or_de
     let rw = child(
         &mut vmos,
         &mut jobs,
-        src,
+        src.id,
         (0, 2),
         j,
         ChildMode::Private,
@@ -154,16 +165,16 @@ fn a_read_only_private_child_costs_nothing_and_cannot_be_written_committed_or_de
 #[test]
 fn a_read_only_snapshot_charges_its_hidden_node_and_a_merge_brings_the_charge() {
     let (mut mm, mut vmos, mut jobs, j) = world();
-    let src = vmos.create_in(&mut jobs, 8, j).unwrap();
+    let src = vmos.create_in(&mut jobs, 8, j, vmos.host_uids(1)).unwrap();
     for p in 0..3u64 {
-        vmos.write(&mut mm, &mut jobs, src, p * 4096, &[p as u8 + 1])
+        vmos.write(&mut mm, &mut jobs, src.id, p * 4096, &[p as u8 + 1])
             .unwrap();
     }
     let (p0, free0) = (pages(&jobs, j), mm.db.free_count());
     let ro = child(
         &mut vmos,
         &mut jobs,
-        src,
+        src.id,
         (0, 8),
         j,
         ChildMode::Snapshot,
@@ -177,13 +188,13 @@ fn a_read_only_snapshot_charges_its_hidden_node_and_a_merge_brings_the_charge() 
     assert_eq!(vmos.charge_of(ro), Some(0));
     balanced(&vmos, &jobs, j);
     // the source writes: its copies are paid by its own whole-size charge, and the node keeps the originals the child reads
-    vmos.write(&mut mm, &mut jobs, src, 0, &[9]).unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[9]).unwrap();
     let mut b = [0u8; 1];
     vmos.read(&mut mm, ro, 0, &mut b).unwrap();
     assert_eq!(b, [1], "the child sees the page as it was");
     balanced(&vmos, &jobs, j);
     // the source goes: the node is merged into the read-only child, whose frames now bring their charge
-    let _ = vmos.release(&mut mm, &mut jobs, src);
+    let _ = vmos.release(&mut mm, &mut jobs, src.id);
     vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(
         vmos.committed_pages(ro),
@@ -197,13 +208,15 @@ fn a_read_only_snapshot_charges_its_hidden_node_and_a_merge_brings_the_charge() 
     assert_eq!(b, [2]);
     // a read of a page it holds no frame for, now that it is a root, maps the zero frame and takes nothing
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    a.map_region(&mut vmos, BASE, 8, ro, 0, Perms::R).unwrap();
+    let vr_ro = vmos.vr(ro);
+    a.map_region(&mut vmos, BASE, 8, vr_ro, 0, Perms::R)
+        .unwrap();
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 6 * 4096, Access::Read)
         .unwrap();
     assert_eq!(vmos.committed_pages(ro), Some(3));
     // the frames it holds now are still never writable: a region that says RW gets a read-only translation of them, and a write faults
     let rw = BASE + 0x10_0000;
-    a.map_region(&mut vmos, rw, 8, ro, 0, Perms::RW).unwrap();
+    a.map_region(&mut vmos, rw, 8, vr_ro, 0, Perms::RW).unwrap();
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, rw, Access::Read)
         .unwrap();
     let t = a.table().translate(&mm, rw).unwrap();

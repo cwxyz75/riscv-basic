@@ -29,7 +29,7 @@ pub const BATCH: usize = 16;
 #[derive(Debug)]
 pub struct FenceSleeper {
     tid: Tid,
-    vmo: u64,
+    vmo: crate::aspace::VmoRef,
     woken: AtomicBool,
     lent: AtomicBool,
     prev: AtomicUsize,
@@ -39,7 +39,7 @@ pub struct FenceSleeper {
 
 impl FenceSleeper {
     /// Thread `tid`'s record of a wait on the walk that fences VMO `vmo` (linked by nobody yet).
-    pub fn new(tid: Tid, vmo: u64) -> FenceSleeper {
+    pub fn new(tid: Tid, vmo: crate::aspace::VmoRef) -> FenceSleeper {
         FenceSleeper {
             tid,
             vmo,
@@ -57,7 +57,7 @@ impl FenceSleeper {
     }
 
     /// The fenced VMO.
-    pub fn vmo(&self) -> u64 {
+    pub fn vmo(&self) -> crate::aspace::VmoRef {
         self.vmo
     }
 
@@ -125,7 +125,7 @@ pub trait Sleepers {
     /// The record after `id`.
     fn next(&self, id: Self::Id) -> Option<Self::Id>;
     /// The record's thread and fenced VMO.
-    fn sleeper(&self, id: Self::Id) -> (Tid, u64);
+    fn sleeper(&self, id: Self::Id) -> (Tid, crate::aspace::VmoRef);
     /// Link `id`.
     fn link(&mut self, id: Self::Id);
     /// Unlink `id`.
@@ -170,7 +170,11 @@ pub fn join<S: Sleepers + ?Sized>(
 /// The walk over `vmos` has ended (its last section bumped `WALKS_ENDED` in an earlier hold of this lock): up to `out.len()` linked records whose VMO is
 /// one of `vmos` leave the list, each marked woken last, and their threads are written to `out`. How many; the caller wakes them and calls again until a
 /// call fills less than `out`.
-pub fn collect<S: Sleepers + ?Sized>(s: &mut S, vmos: &[u64], out: &mut [Tid]) -> usize {
+pub fn collect<S: Sleepers + ?Sized>(
+    s: &mut S,
+    vmos: &[crate::aspace::VmoRef],
+    out: &mut [Tid],
+) -> usize {
     let mut n = 0usize;
     let mut cur = s.first();
     while let (Some(id), true) = (cur, n < out.len()) {
@@ -202,14 +206,14 @@ pub fn leave<S: Sleepers + ?Sized>(s: &mut S, id: S::Id, woken: bool) -> bool {
 #[derive(Debug, Default, Clone)]
 pub struct VecSleepers {
     /// Every record ever made: `(tid, vmo, woken, lent)`.
-    pub recs: alloc::vec::Vec<(Tid, u64, bool, bool)>,
+    pub recs: alloc::vec::Vec<(Tid, crate::aspace::VmoRef, bool, bool)>,
     /// The linked records, in the order they linked.
     pub list: alloc::vec::Vec<usize>,
 }
 
 impl VecSleepers {
     /// A record for `tid`'s wait on VMO `vmo`, not linked: its index.
-    pub fn make(&mut self, tid: Tid, vmo: u64) -> usize {
+    pub fn make(&mut self, tid: Tid, vmo: crate::aspace::VmoRef) -> usize {
         self.recs.push((tid, vmo, false, false));
         self.recs.len().saturating_sub(1)
     }
@@ -241,8 +245,10 @@ impl Sleepers for VecSleepers {
         let at = self.list.iter().position(|&x| x == id)?;
         self.list.get(at.saturating_add(1)).copied()
     }
-    fn sleeper(&self, id: usize) -> (Tid, u64) {
-        self.recs.get(id).map_or((0, 0), |r| (r.0, r.1))
+    fn sleeper(&self, id: usize) -> (Tid, crate::aspace::VmoRef) {
+        self.recs
+            .get(id)
+            .map_or((0, crate::aspace::VmoRef::NONE), |r| (r.0, r.1))
     }
     fn link(&mut self, id: usize) {
         self.list.push(id);

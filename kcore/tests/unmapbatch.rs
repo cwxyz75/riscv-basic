@@ -381,13 +381,13 @@ fn fill(
     let mut out = [(0, 0, 0); 3];
     let mut at = BASE;
     for (i, n) in [40u64, 100, 12].into_iter().enumerate() {
-        let id = vmos.create_in(jobs, n, job).unwrap();
+        let id = vmos.create_in(jobs, n, job, vmos.host_uids(1)).unwrap();
         a.map_region(vmos, at, n, id, 0, Perms::RW).unwrap();
         for p in 0..n {
             a.handle_fault(mm, vmos, jobs, at + p * PAGE, Access::Write)
                 .unwrap();
         }
-        out[i] = (at, n, id);
+        out[i] = (at, n, id.id);
         at += (n + 3) * PAGE;
     }
     // (the faults are mappings, not changes: nothing is waiting)
@@ -448,11 +448,11 @@ fn every_operation_that_takes_a_translation_away_or_lowers_one_notes_it() {
             }
             3 => {
                 what = "write-protect (a SNAPSHOT's)";
-                assert!(a.write_protect_vmo(&mut mm, id1) > 0);
+                assert!(a.write_protect_vmo(&mut mm, vmos.vr(id1)) > 0);
             }
             4 => {
                 what = "unmap_vmo_pages (decommit, shrink, pager supply, copy log)";
-                assert!(a.unmap_vmo_pages(&mut mm, id1, 20, 15) > 0);
+                assert!(a.unmap_vmo_pages(&mut mm, vmos.vr(id1), 20, 15) > 0);
             }
             5 => {
                 what = "unmap_region";
@@ -550,12 +550,12 @@ fn freeing_tables_makes_the_batch_whole() {
 #[test]
 fn a_writeback_begin_notes_a_downgrade_of_exactly_the_dirty_pages() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1);
+    let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1, vmos.host_uids(1));
     a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
     for p in 0..16 {
-        let src = vmos.create(&mut jobs, 1);
+        let src = vmos.create(&mut jobs, 1).id;
         vmos.write(&mut mm, &mut jobs, src, 0, &[1; 4096]).unwrap();
-        assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, p, 1, src, 0), Ok(1));
+        assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, p, 1, src, 0), Ok(1));
         // pages 2..6 and 9 are stored to, the others only read
         let access = if (2..6).contains(&p) || p == 9 {
             Access::Write
@@ -567,7 +567,7 @@ fn a_writeback_begin_notes_a_downgrade_of_exactly_the_dirty_pages() {
     }
     assert!(!a.batch_pending(), "faults are mappings, not changes");
     let before = snapshot(&a, &mm);
-    assert_eq!(vmos.writeback_begin(pv, 0, 16), Ok(5));
+    assert_eq!(vmos.writeback_begin(pv.id, 0, 16), Ok(5));
     assert_eq!(a.write_protect_vmo_range(&mut mm, pv, 0, 16), 5);
     let after = snapshot(&a, &mm);
     let lost = lowered(&before, &after);
@@ -583,7 +583,7 @@ fn a_writeback_begin_notes_a_downgrade_of_exactly_the_dirty_pages() {
     assert_eq!(batch.kind(), Some(Change::Downgrade));
     assert_eq!(pages_of(&batch), lost.iter().copied().collect());
     // a second begin has nothing dirty to move, and so nothing to shoot down
-    assert_eq!(vmos.writeback_begin(pv, 0, 16), Ok(0));
+    assert_eq!(vmos.writeback_begin(pv.id, 0, 16), Ok(0));
     assert_eq!(a.write_protect_vmo_range(&mut mm, pv, 0, 16), 0);
     assert!(!a.batch_pending());
 }
@@ -595,7 +595,7 @@ fn a_two_mib_leaf_is_one_range() {
     use kcore::aspace::{BLOCK_BYTES, BLOCK_PAGES};
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
     let id = vmos
-        .create_large_in(&mut mm, &mut jobs, 2 * BLOCK_PAGES, job)
+        .create_large_in(&mut mm, &mut jobs, 2 * BLOCK_PAGES, job, vmos.host_uids(1))
         .unwrap();
     let at = 0x10_0000_0000;
     let user_rw = Perms {
@@ -604,7 +604,7 @@ fn a_two_mib_leaf_is_one_range() {
     };
     a.map_region(&mut vmos, at, 2 * BLOCK_PAGES, id, 0, user_rw)
         .unwrap();
-    let geo = vmos.large_geo(id, at, 2 * BLOCK_PAGES, 0);
+    let geo = vmos.large_geo(id.id, at, 2 * BLOCK_PAGES, 0);
     a.reserve_tables_geo(&mut mm, &mut jobs, job, at, 2 * BLOCK_PAGES, geo)
         .unwrap();
     for b in 0..2 {
@@ -662,12 +662,12 @@ fn a_two_mib_leaf_is_one_range() {
 #[test]
 fn aging_a_mapped_page_notes_a_downgrade_of_exactly_the_pages_that_were_accessed() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1);
+    let pv = vmos.create_pager_in(&mut jobs, 16, job, (1, None), 1, vmos.host_uids(1));
     a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
     for p in 0..16 {
-        let src = vmos.create(&mut jobs, 1);
+        let src = vmos.create(&mut jobs, 1).id;
         vmos.write(&mut mm, &mut jobs, src, 0, &[1; 4096]).unwrap();
-        assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, p, 1, src, 0), Ok(1));
+        assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, p, 1, src, 0), Ok(1));
         a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + p * PAGE, Access::Read)
             .unwrap();
     }

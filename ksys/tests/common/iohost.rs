@@ -159,6 +159,10 @@ pub struct Host<'m> {
     /// The caller's process is told to end (`IoEnv::caller_killed`); `kill_at_relax` sets it at the next `relax` (a build between two of its steps).
     pub caller_killed: bool,
     pub kill_at_relax: bool,
+    /// IOL5: a domain whose last handle is being closed: every `relax` in the middle of its destruction's holds probes it (a second destroyer is refused, the device worker is
+    /// offered nothing), and counts itself in `probes`.
+    pub probe: Option<kcore::iodomain::DomainId>,
+    pub probes: u64,
     pub obj_ran: bool,
     pub in_look_hook: bool,
     pub looks: u64,
@@ -174,6 +178,18 @@ pub struct Host<'m> {
     pub fence_looks: u64,
     /// The model IOMMU of `iodomain_calls`'s lock counts: when set, the commands are processed only at every this many looks at a fence (`relax` leaves them).
     pub fence_every: Option<u64>,
+}
+
+thread_local! {
+    /// Whether this thread is inside a memory or frame section of the host (a lock held in the kernel): a test's allocator may look at it.
+    pub static IN_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn section<T>(f: impl FnOnce() -> T) -> T {
+    IN_SECTION.with(|c| c.set(true));
+    let r = f();
+    IN_SECTION.with(|c| c.set(false));
+    r
 }
 
 impl<'m> IoEnv for Host<'m> {
@@ -276,13 +292,15 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(&mut dyn kcore::vmofam::MemAccess<FakeMem>, &IoMem) -> T,
     ) -> T {
-        f(
-            &mut kcore::vmofam::Single::new(&mut self.w.mm, &mut self.w.vmos, &mut self.w.jobs),
-            self.io,
-        )
+        section(|| {
+            f(
+                &mut kcore::vmofam::Single::new(&mut self.w.mm, &mut self.w.vmos, &mut self.w.jobs),
+                self.io,
+            )
+        })
     }
     fn frame<T>(&mut self, f: impl FnOnce(&mut FrameDb, &mut FakeMem, &IoMem) -> T) -> T {
-        f(&mut self.w.mm.db, &mut self.w.mm.mem, self.io)
+        section(|| f(&mut self.w.mm.db, &mut self.w.mm.mem, self.io))
     }
     fn iommu<T>(
         &mut self,
@@ -349,6 +367,17 @@ impl<'m> IoEnv for Host<'m> {
     fn relax(&mut self) {
         self.clock += 1;
         self.caller_killed |= self.kill_at_relax;
+        if let Some(d) = self.probe {
+            self.probes += 1;
+            assert!(
+                !self.store.destroy_begin(&mut self.sim, d, false),
+                "a second destroyer began between the holds"
+            );
+            assert!(
+                self.store.next_detaching().is_none(),
+                "the device worker was offered a destruction that is not quarantined"
+            );
+        }
         if !self.stall {
             // (the device's work, not the kernel's: exempt from the allocation-failure sweep)
             EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -613,6 +642,8 @@ impl<'m> Host<'m> {
             after_obj_hook: None,
             caller_killed: false,
             kill_at_relax: false,
+            probe: None,
+            probes: 0,
             obj_ran: false,
             in_look_hook: false,
             looks: 0,
@@ -704,7 +735,7 @@ impl<'m> Host<'m> {
                 any = true;
                 match o {
                     KObj::Vmo(id) => {
-                        let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
+                        let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id.id);
                     }
                     KObj::Job(j) => {
                         assert!(
@@ -713,7 +744,9 @@ impl<'m> Host<'m> {
                 );
                     }
                     KObj::IoDomain(d) => {
-                        self.store_io(|s, mem, _| kio::iodomain_closed(s, mem, d.domain));
+                        self.probe = Some(kcore::iodomain::DomainId::from_raw(d.domain));
+                        kio::iodomain_closed(self, d.domain);
+                        self.probe = None;
                         self.w.jobs.release(d.job);
                     }
                     KObj::Interrupt(i) => {
@@ -753,7 +786,7 @@ impl<'m> Host<'m> {
     /// whose last holder went are freed.
     pub fn settle_domains(&mut self) {
         for d in std::mem::take(&mut self.w.io_dead) {
-            self.store_io(|s, mem, _| kio::iodomain_closed(s, mem, d.domain));
+            kio::iodomain_closed(self, d.domain);
             self.w.jobs.release(d.job);
         }
         for v in std::mem::take(&mut self.w.vec_dead) {
@@ -1001,7 +1034,7 @@ impl<'m> Host<'m> {
             KObj::Vmo(id) => Some(*id),
             _ => None,
         }) {
-            Some(Some(id)) => id,
+            Some(Some(id)) => id.id,
             _ => panic!("not a VMO"),
         }
     }

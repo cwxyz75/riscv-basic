@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: no-retry
-blocked_by: [VID0]
+blocked_by: []
 refs: [NR0, OD419, OD284, OD283, OD291, T207, T321, T335, VID1, CONCURRENCY, INVARIANTS, SYSCALLS, SCHED-SMP-SPEC]
 ---
 

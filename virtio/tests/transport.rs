@@ -732,3 +732,28 @@ fn a_vector_map_gives_each_queue_its_entry_or_shares_the_last() {
     assert_eq!(VectorMap::none().queue(0), 0xffff);
     assert_eq!(VectorMap::none().config, 0xffff);
 }
+
+/// IOL4: the queue a driver takes is the largest power of two no larger than its wish and the device's maximum, and a device that cannot give
+/// the least one request needs is refused.
+#[test]
+fn queue_size_takes_the_devices_when_it_is_smaller() {
+    use virtio::queue_size;
+    assert_eq!(queue_size(8, 256, 4), Some(8));
+    assert_eq!(queue_size(8, 4, 4), Some(4));
+    assert_eq!(queue_size(8, 2, 4), None);
+    assert_eq!(queue_size(128, 64, 1), Some(64));
+    assert_eq!(
+        queue_size(8, 6, 4),
+        Some(4),
+        "a maximum that is no power of two is rounded down"
+    );
+    assert_eq!(queue_size(4, 1, 1), Some(1));
+    assert_eq!(queue_size(4, 0, 1), None, "no such queue");
+    assert_eq!(queue_size(0, 8, 1), None);
+    assert_eq!(queue_size(8, 8, 0), Some(8), "a least of 0 is 1");
+    assert_eq!(queue_size(u16::MAX, u16::MAX, 1), Some(32768));
+    for w in 1..=u16::MAX {
+        let r = queue_size(w, u16::MAX, 1).unwrap();
+        assert!(r.is_power_of_two() && r <= w && r > w / 2, "{w} -> {r}");
+    }
+}

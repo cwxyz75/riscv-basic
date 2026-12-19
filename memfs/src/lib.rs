@@ -15,8 +15,10 @@ extern crate alloc;
 
 mod store;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+#[cfg(any(test, feature = "model"))]
+use core::cell::Cell;
 
 pub use store::{ChunkStore, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
 
@@ -24,7 +26,7 @@ pub type NodeId = u32;
 
 /// A principal that pays for file bytes (T294): the server's whole pool, or an account below it. Files belong to the owner that was acting when
 /// they were created, and its bytes count against its limit and every ancestor's; when it is gone they pass to the nearest living owner above it (OD198).
-pub type OwnerId = u32;
+pub type OwnerId = u64;
 
 /// The owner of the server's whole pool: its limit is unlimited until `Fs::set_held_limit`.
 pub const ROOT_OWNER: OwnerId = 0;
@@ -56,19 +58,144 @@ struct Owner {
     conns: u32,
     /// Living owners opened directly under it.
     kids: u32,
+    /// The head of the list of the nodes charged to it (`Node::owner_next`), `NO_NODE` when it has none. A node is on exactly one list: its
+    /// owner's, so the files of an owner that dies are found without a walk of every node (IOL7).
+    first: NodeId,
 }
 
-/// What a node costs against `max_meta` beyond its name.
-const NODE_OVERHEAD: usize = 96;
+/// The owners of file bytes: a slab, a slot for each, with a free list. An owner's id is its slot (low 32 bits) and the slot's generation (high 32 bits),
+/// so an id is never reused while the slot is (a file's owner is never mistaken for a later one) and every operation is O(1). Its growth is `try_reserve`,
+/// so a heap that refuses leaves the table as it was and the caller answers `NoMemory`.
+struct OwnerTable {
+    slots: Vec<OwnerSlot>,
+    /// The first free slot, `NO_SLOT` for none.
+    free: u32,
+    live: usize,
+    /// The tests' heap that refuses: growth fails as `try_reserve` does when the allocator says no.
+    #[cfg(any(test, feature = "model"))]
+    refuse_growth: bool,
+}
 
-/// Longest attribute name and value (FS-SPEC 9.1), longest indexable value, most indexes, most results of one query and
-/// longest symlink target.
+struct OwnerSlot {
+    gen: u32,
+    /// The owner, or the next free slot (as `Err`).
+    state: Result<Owner, u32>,
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+impl OwnerTable {
+    fn new() -> OwnerTable {
+        OwnerTable {
+            slots: Vec::new(),
+            free: NO_SLOT,
+            live: 0,
+            #[cfg(any(test, feature = "model"))]
+            refuse_growth: false,
+        }
+    }
+
+    fn split(id: OwnerId) -> (usize, u32) {
+        (id as u32 as usize, (id >> 32) as u32)
+    }
+
+    fn get(&self, id: OwnerId) -> Option<&Owner> {
+        let (i, gen) = Self::split(id);
+        match self.slots.get(i) {
+            Some(OwnerSlot {
+                gen: g,
+                state: Ok(o),
+            }) if *g == gen => Some(o),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, id: OwnerId) -> Option<&mut Owner> {
+        let (i, gen) = Self::split(id);
+        match self.slots.get_mut(i) {
+            Some(OwnerSlot {
+                gen: g,
+                state: Ok(o),
+            }) if *g == gen => Some(o),
+            _ => None,
+        }
+    }
+
+    /// Add an owner: its id, or `NoMemory` (nothing changed) when the table cannot grow, `Quota` when the slots are used up.
+    fn insert(&mut self, o: Owner) -> Result<OwnerId, Error> {
+        if self.free != NO_SLOT {
+            let i = self.free as usize;
+            let slot = &mut self.slots[i];
+            let Err(next) = slot.state else {
+                return Err(Error::Invalid);
+            };
+            self.free = next;
+            slot.state = Ok(o);
+            self.live += 1;
+            return Ok((u64::from(slot.gen) << 32) | i as u64);
+        }
+        let i = u32::try_from(self.slots.len())
+            .ok()
+            .filter(|&i| i != NO_SLOT)
+            .ok_or(Error::Quota)?;
+        #[cfg(any(test, feature = "model"))]
+        if self.refuse_growth {
+            return Err(Error::NoMemory);
+        }
+        self.slots.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        self.slots.push(OwnerSlot {
+            gen: 0,
+            state: Ok(o),
+        });
+        self.live += 1;
+        Ok(u64::from(i))
+    }
+
+    fn remove(&mut self, id: OwnerId) -> Option<Owner> {
+        self.get(id)?;
+        let (i, _) = Self::split(id);
+        let slot = &mut self.slots[i];
+        let Ok(o) = core::mem::replace(&mut slot.state, Err(NO_SLOT)) else {
+            return None;
+        };
+        self.live -= 1;
+        // (a slot whose generation would wrap is retired: its ids are never made again)
+        match slot.gen.checked_add(1) {
+            Some(g) => {
+                slot.gen = g;
+                slot.state = Err(self.free);
+                self.free = i as u32;
+            }
+            None => slot.state = Err(NO_SLOT),
+        }
+        Some(o)
+    }
+
+    fn len(&self) -> usize {
+        self.live
+    }
+}
+
+/// No node: the end of an owner's list.
+const NO_NODE: NodeId = NodeId::MAX;
+
+/// What a node costs against `max_meta` beyond its name: its record, the two links of its owner's list (16 bytes) and its three built-in index entries.
+const NODE_OVERHEAD: usize = 96 + OWNER_LINK_BYTES;
+/// The two links of a node's place on its owner's list.
+const OWNER_LINK_BYTES: usize = 16;
+/// What an entry of a user index costs beyond its key and the node's id (8 bytes), charged to the node's attribute cost.
+const INDEX_ENTRY_OVERHEAD: usize = 32;
+/// The most work one `query` call does: index entries examined plus parent-walk steps (16 pages' worth of `MAX_QUERY`; doofs's figure) and, so that
+/// a call always makes progress, the rest of its first entry's walk. A call that spends it answers the hits so far with a resume cursor. A bound on
+/// one call's work, not a count of anything in the tree.
+pub const QUERY_BUDGET: usize = 16 * MAX_QUERY;
+
+/// Longest attribute name and value (FS-SPEC 9.1), longest indexable value, most indexes, most results of one query.
 pub const MAX_ATTR_NAME: usize = 255;
-pub const MAX_ATTR_VALUE: usize = 1024;
+/// An attribute value of at most 4 KiB (owner, 2026-12-15, OD410: ext4's practical figure; the wire carries it in one message).
+pub const MAX_ATTR_VALUE: usize = 4096;
 pub const MAX_INDEX_VALUE: usize = 255;
-pub const MAX_INDEXES: usize = 16;
 pub const MAX_QUERY: usize = 1000;
-pub const MAX_LINK_TARGET: usize = 1024;
 /// What an attribute costs against `max_meta` beyond its name and value, and an index beyond its name.
 const ATTR_OVERHEAD: usize = 32;
 const INDEX_OVERHEAD: usize = 64;
@@ -144,8 +271,40 @@ pub struct Hit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryResult {
     pub hits: Vec<Hit>,
-    /// There were more matches than `max`.
+    /// There were more matches than `max`, or the call's work budget ran out.
     pub more: bool,
+    /// Set only when the budget stopped the call: the `(key, id)` of the last index entry examined, to ask again `after`. (When `max` stopped it,
+    /// the last hit is the cursor.)
+    pub resume: Option<(Vec<u8>, NodeId)>,
+}
+
+/// One entry of an index: the node's key and its id, in `(key, id)` order.
+type Entry = (Vec<u8>, NodeId);
+
+/// How one parent walk of a query ended.
+enum Walk {
+    /// The node is not below the directory (or is unlinked).
+    Outside,
+    /// The call's budget ran out before the walk ended.
+    OutOfBudget,
+    /// The path relative to the directory.
+    Below(Vec<u8>),
+}
+
+impl Limits {
+    /// Linux's tmpfs defaults for a machine of `ram_pages` 4 KiB pages (OD410): `size` is half of RAM (a file may be all of it) and `nr_inodes` is half of
+    /// RAM's pages. The names and per-node overhead are memory of the same heap, so `max_meta` is half of RAM too: the heap and the server's job refuse
+    /// first if the data has used it.
+    pub fn for_ram(ram_pages: u64) -> Limits {
+        let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let bytes = to_usize(ram_pages.saturating_mul(PAGE as u64) / 2);
+        Limits {
+            max_nodes: to_usize(ram_pages / 2),
+            max_bytes: bytes,
+            max_file: bytes,
+            max_meta: bytes,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -176,7 +335,7 @@ pub enum Error {
     NotEmpty,
     IsDirectory,
     NotDirectory,
-    /// The node-count or total-bytes quota.
+    /// One of the `Limits` figures: the node count, the total bytes or the metadata bytes.
     Quota,
     /// One file would exceed its size limit.
     TooBig,
@@ -200,11 +359,9 @@ pub enum Error {
     BadTarget,
     /// A shrink the store refuses because a process holds the tail of the file mapped (NT's `STATUS_USER_MAPPED_FILE`, T16).
     Busy,
+    /// The heap (or the creating job's quota) refused memory the operation needed (OD409 (7)): not a `Limits` figure, which is `Quota`.
+    NoMemory,
 }
-
-/// Owners alive at once: the table of owners is `max_nodes` plus this (a living owner is held by a connection or by a living owner under
-/// it, so the connections bound it; the node limit is a round bound that no number of connections' accounts need reach).
-pub const OWNER_SPARE: usize = 1024;
 
 /// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
 const NO_OWNER: OwnerId = OwnerId::MAX;
@@ -260,6 +417,9 @@ struct Node<F> {
     attr_cost: usize,
     /// Who pays for this file's bytes (the acting owner when it was made).
     owner: OwnerId,
+    /// The neighbours on the owner's list of nodes (`NO_NODE` at an end, and for a node of no owner).
+    owner_prev: NodeId,
+    owner_next: NodeId,
     /// A handle to the file's store object has been handed out (`share_file`): the file then holds, and is charged, at least one chunk, so a
     /// client cannot hold a store object per empty file for nothing (the object costs the server memory whatever the file's length).
     pinned: bool,
@@ -277,16 +437,43 @@ pub struct Fs<S: Store = ChunkStore> {
     now: u64,
     /// User indexes: attribute name to type.
     indexes: BTreeMap<Vec<u8>, AttrType>,
-    /// The owners of file bytes, the root owner (the pool) first.
-    owners: Vec<(OwnerId, Owner)>,
-    next_owner: OwnerId,
+    /// The owners of file bytes, the root owner (the pool) among them.
+    owners: OwnerTable,
+    /// The built-in indexes, `(key, node)` of every node but the root: the node's name, its size and its modification time (the last two
+    /// as 8 bytes, big-endian), and the user indexes, by attribute name. `query` is a range of one of them.
+    name_set: BTreeSet<Entry>,
+    size_set: BTreeSet<Entry>,
+    mtime_set: BTreeSet<Entry>,
+    index_sets: BTreeMap<Vec<u8>, BTreeSet<Entry>>,
+    /// Bytes of `meta` that are the user-index entries (`entry_cost`): memory of this tree's own structures.
+    entry_meta: usize,
+    /// The nodes that have an attribute of each name: a `make_index` visits those and no others.
+    attr_nodes: BTreeMap<Vec<u8>, BTreeSet<NodeId>>,
+    /// Work counted for the tests of the step bounds: nodes visited by `owner_release`, entries and parent steps visited by `query`.
+    #[cfg(any(test, feature = "model"))]
+    steps: Cell<u64>,
     /// The owner new nodes are made for (`set_actor`).
     actor: OwnerId,
 }
 
+/// What an index entry of `key` costs: the key, the node's id and the set's own overhead.
+fn entry_cost(key: &[u8]) -> usize {
+    key.len() + 8 + INDEX_ENTRY_OVERHEAD
+}
+
+/// The size a node reports (and the built-in `size` index keys): a file's length, a directory's entry count, an image's extent, a link's target.
+fn node_size<F>(n: &Node<F>) -> u64 {
+    match &n.data {
+        Data::File { len, .. } => *len as u64,
+        Data::Dir(m) => m.len() as u64,
+        Data::Image { len, .. } => *len,
+        Data::Symlink(t) => t.len() as u64,
+    }
+}
+
 fn store_error(e: StoreError) -> Error {
     match e {
-        StoreError::NoMemory => Error::Quota,
+        StoreError::NoMemory => Error::NoMemory,
         StoreError::Busy => Error::Busy,
     }
 }
@@ -323,18 +510,20 @@ impl<S: Store> Fs<S> {
             attrs: BTreeMap::new(),
             attr_cost: 0,
             owner: ROOT_OWNER,
+            owner_prev: NO_NODE,
+            owner_next: NO_NODE,
             pinned: false,
         };
-        let owners = alloc::vec![(
-            ROOT_OWNER,
-            Owner {
-                parent: None,
-                limit: usize::MAX,
-                used: 0,
-                conns: 1,
-                kids: 0,
-            },
-        )];
+        let mut owners = OwnerTable::new();
+        // (the first slot: the root owner's id is 0)
+        let _ = owners.insert(Owner {
+            parent: None,
+            limit: usize::MAX,
+            used: 0,
+            conns: 1,
+            kids: 0,
+            first: ROOT,
+        });
         Fs {
             limits,
             store,
@@ -346,7 +535,14 @@ impl<S: Store> Fs<S> {
             now: 0,
             indexes: BTreeMap::new(),
             owners,
-            next_owner: 1,
+            name_set: BTreeSet::new(),
+            size_set: BTreeSet::new(),
+            mtime_set: BTreeSet::new(),
+            index_sets: BTreeMap::new(),
+            entry_meta: 0,
+            attr_nodes: BTreeMap::new(),
+            #[cfg(any(test, feature = "model"))]
+            steps: Cell::new(0),
             actor: ROOT_OWNER,
         }
     }
@@ -362,49 +558,86 @@ impl<S: Store> Fs<S> {
 
     /// A new owner under `parent` (a client account's), holding the new owner once (the caller releases it when it has made the connection that
     /// holds it): its own limit is `cap` bytes of whole chunks, or none of its own when `cap` is 0 (it is then held only by the owners above
-    /// it, which it is charged to, so it can use all of their room, shared). The caller checks `cap` against its parent's. `Err(Quota)` when the
-    /// table of owners is full (`MAX_OWNERS`) or has no memory for the record, `NotFound` for an owner that is gone.
+    /// it, which it is charged to, so it can use all of their room, shared). The caller checks `cap` against its parent's. The table of owners has
+    /// no ceiling of its own (a living owner is held by a connection, which the accounts bound): `NotFound` for an owner that is gone, `NoMemory` when
+    /// the table cannot grow (nothing changed).
     pub fn owner_open(&mut self, parent: OwnerId, cap: usize) -> Result<OwnerId, Error> {
         self.ow(parent).ok_or(Error::NotFound)?;
         let limit = if cap == 0 { usize::MAX } else { cap };
-        let id = self.next_owner;
-        // (an owner id is never reused, so a file's owner is never mistaken for a later one)
-        let next = id.checked_add(1).ok_or(Error::Quota)?;
-        // (ids only grow, so the table stays sorted by pushing; the room for the record is asked for, so no memory is not an abort)
-        if self.owners.len() >= self.owner_cap() {
-            return Err(Error::Quota);
-        }
-        self.owners.try_reserve(1).map_err(|_| Error::Quota)?;
-        self.owners.push((
-            id,
-            Owner {
-                parent: Some(parent),
-                limit,
-                used: 0,
-                conns: 1,
-                kids: 0,
-            },
-        ));
-        self.next_owner = next;
+        // (the table grows by a reservation that can fail: nothing is changed then, and the answer is `NoMemory`)
+        let id = self.owners.insert(Owner {
+            parent: Some(parent),
+            limit,
+            used: 0,
+            conns: 1,
+            kids: 0,
+            first: NO_NODE,
+        })?;
         if let Some(p) = self.ow_mut(parent) {
             p.kids += 1;
         }
         Ok(id)
     }
 
-    /// The most owners alive at once.
-    pub fn owner_cap(&self) -> usize {
-        self.limits.max_nodes.saturating_add(OWNER_SPARE)
-    }
-
     fn ow(&self, id: OwnerId) -> Option<&Owner> {
-        let i = self.owners.binary_search_by_key(&id, |e| e.0).ok()?;
-        self.owners.get(i).map(|e| &e.1)
+        self.owners.get(id)
     }
 
     fn ow_mut(&mut self, id: OwnerId) -> Option<&mut Owner> {
-        let i = self.owners.binary_search_by_key(&id, |e| e.0).ok()?;
-        self.owners.get_mut(i).map(|e| &mut e.1)
+        self.owners.get_mut(id)
+    }
+
+    /// Put node `id` at the head of `owner`'s list (a node of an owner that is not living is on no list).
+    fn list_link(&mut self, id: NodeId, owner: OwnerId) {
+        let first = match self.owners.get_mut(owner) {
+            Some(o) => core::mem::replace(&mut o.first, id),
+            None => NO_NODE,
+        };
+        if let Some(Some(n)) = self.nodes.get_mut(id as usize) {
+            n.owner_prev = NO_NODE;
+            n.owner_next = first;
+        }
+        if first != NO_NODE {
+            if let Some(Some(f)) = self.nodes.get_mut(first as usize) {
+                f.owner_prev = id;
+            }
+        }
+    }
+
+    /// Take a node that has been removed from `self.nodes` (its `owner`, `prev` and `next` as it was) off its owner's list.
+    fn list_unlink(&mut self, owner: OwnerId, prev: NodeId, next: NodeId) {
+        if prev != NO_NODE {
+            if let Some(Some(p)) = self.nodes.get_mut(prev as usize) {
+                p.owner_next = next;
+            }
+        } else if let Some(o) = self.owners.get_mut(owner) {
+            o.first = next;
+        }
+        if next != NO_NODE {
+            if let Some(Some(x)) = self.nodes.get_mut(next as usize) {
+                x.owner_prev = prev;
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "model"))]
+    fn step(&self) {
+        self.steps.set(self.steps.get() + 1);
+    }
+
+    #[cfg(not(any(test, feature = "model")))]
+    fn step(&self) {}
+
+    /// Make the table of owners refuse to grow, as a heap that has no memory does (the tests of `NoMemory`).
+    #[cfg(any(test, feature = "model"))]
+    pub fn refuse_owner_growth(&mut self, on: bool) {
+        self.owners.refuse_growth = on;
+    }
+
+    /// The work counted so far: nodes visited by `owner_release`, index entries and parent steps visited by `query` (the tests of the step bounds).
+    #[cfg(any(test, feature = "model"))]
+    pub fn steps(&self) -> u64 {
+        self.steps.get()
     }
 
     /// One more hold on an owner (a connection).
@@ -436,30 +669,40 @@ impl<S: Store> Fs<S> {
         if heir == id {
             return; // still living
         }
-        // every file of an owner on the way (below the heir) passes to the heir
-        for n in self.nodes.iter_mut().flatten() {
-            let mut c = id;
-            while c != heir {
-                if n.owner == c {
-                    n.owner = heir;
-                    break;
-                }
-                c = match self.owners.binary_search_by_key(&c, |e| e.0) {
-                    Ok(i) => self.owners[i].1.parent.unwrap_or(heir),
-                    Err(_) => break,
-                };
-            }
-        }
-        // and they go
+        // every owner on the way (below the heir) goes, and its files pass to the heir: only that owner's own list is walked (each node on it is
+        // its own), then the whole list is put at the head of the heir's
         let mut c = id;
         while c != heir {
             if self.actor == c {
                 self.actor = NO_OWNER;
             }
-            let Ok(i) = self.owners.binary_search_by_key(&c, |e| e.0) else {
+            let Some(gone) = self.owners.remove(c) else {
                 break;
             };
-            let (_, gone) = self.owners.remove(i);
+            let (mut at, mut last) = (gone.first, NO_NODE);
+            while at != NO_NODE {
+                self.step();
+                let Some(Some(n)) = self.nodes.get_mut(at as usize) else {
+                    break;
+                };
+                n.owner = heir;
+                last = at;
+                at = n.owner_next;
+            }
+            if last != NO_NODE {
+                let head = self.owners.get(heir).map_or(NO_NODE, |h| h.first);
+                if let Some(Some(l)) = self.nodes.get_mut(last as usize) {
+                    l.owner_next = head;
+                }
+                if head != NO_NODE {
+                    if let Some(Some(h)) = self.nodes.get_mut(head as usize) {
+                        h.owner_prev = last;
+                    }
+                }
+                if let Some(h) = self.owners.get_mut(heir) {
+                    h.first = gone.first;
+                }
+            }
             let Some(parent) = gone.parent else {
                 break;
             };
@@ -542,6 +785,12 @@ impl<S: Store> Fs<S> {
         self.meta
     }
 
+    /// The part of `meta_used` that is memory of this tree's own structures, which a doofs volume's count does not have (its lists and entries are on the
+    /// disk): the two links of each node's owner list, and the entries of the user indexes. The differential against doofs compares the rest.
+    pub fn structure_meta(&self) -> usize {
+        (self.live - 1) * OWNER_LINK_BYTES + self.entry_meta // (the root costs nothing)
+    }
+
     /// Heap bytes the file data really occupies (capacity, not length): what the server's own
     /// memory use depends on.
     pub fn data_capacity(&self) -> usize {
@@ -580,12 +829,7 @@ impl<S: Store> Fs<S> {
 
     /// Size of a file or image extent in bytes (a directory has the number of its entries).
     pub fn size(&self, id: NodeId) -> Result<u64, Error> {
-        Ok(match &self.node(id)?.data {
-            Data::File { len, .. } => *len as u64,
-            Data::Dir(m) => m.len() as u64,
-            Data::Image { len, .. } => *len,
-            Data::Symlink(t) => t.len() as u64,
-        })
+        Ok(node_size(self.node(id)?))
     }
 
     pub fn is_readonly(&self, id: NodeId) -> Result<bool, Error> {
@@ -661,24 +905,32 @@ impl<S: Store> Fs<S> {
             attrs: BTreeMap::new(),
             attr_cost: 0,
             owner: self.actor,
+            owner_prev: NO_NODE,
+            owner_next: NO_NODE,
             pinned: false,
         };
         let id = if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = Some(node);
             id
         } else {
-            self.nodes.try_reserve(1).map_err(|_| Error::Quota)?;
+            self.nodes.try_reserve(1).map_err(|_| Error::NoMemory)?;
             self.nodes.push(Some(node));
             (self.nodes.len() - 1) as NodeId
         };
         self.live += 1;
         self.meta += cost;
+        let actor = self.actor;
+        self.list_link(id, actor);
+        self.name_in(id);
+        self.sm_in(id);
         let now = self.now;
+        self.sm_out(dir);
         let d = self.node_mut(dir)?;
         d.mtime = now;
         if let Data::Dir(m) = &mut d.data {
             m.insert(name.to_vec(), id);
         }
+        self.sm_in(dir);
         Ok(id)
     }
 
@@ -732,11 +984,13 @@ impl<S: Store> Fs<S> {
             }
         }
         let now = self.now;
+        self.sm_out(dir);
         let d = self.node_mut(dir)?;
         d.mtime = now;
         if let Data::Dir(m) = &mut d.data {
             m.remove(name);
         }
+        self.sm_in(dir);
         self.node_mut(target)?.links = 0;
         self.collect(target);
         Ok(())
@@ -808,6 +1062,10 @@ impl<S: Store> Fs<S> {
         {
             return Err(Error::Quota);
         }
+        // (the built-in index entries of what changes: the two directories' sizes and times, and the moved node's name)
+        self.sm_out(from_dir);
+        self.sm_out(to_dir);
+        self.name_out(src);
         if let Some(d) = dst {
             if let Data::Dir(m) = &mut self.node_mut(to_dir)?.data {
                 m.remove(to_name);
@@ -831,6 +1089,9 @@ impl<S: Store> Fs<S> {
         moved.cost = new_cost;
         moved.parent = to_dir;
         moved.name = to_name.to_vec();
+        self.name_in(src);
+        self.sm_in(from_dir);
+        self.sm_in(to_dir);
         Ok(())
     }
 
@@ -872,6 +1133,8 @@ impl<S: Store> Fs<S> {
                 continue;
             }
             if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
+                self.list_unlink(n.owner, n.owner_prev, n.owner_next);
+                self.entry_meta -= self.index_remove(id, &n);
                 self.meta -= n.cost + n.attr_cost;
                 match n.data {
                     Data::File { len, file } => {
@@ -907,7 +1170,7 @@ impl<S: Store> Fs<S> {
                     usize::try_from(offset).unwrap_or(usize::MAX),
                     len,
                 )
-                .ok_or(Error::Quota),
+                .ok_or(Error::NoMemory),
             Data::Dir(_) => Err(Error::IsDirectory),
             Data::Image { .. } => Err(Error::ReadOnly),
             Data::Symlink(_) => Err(Error::Invalid),
@@ -917,6 +1180,14 @@ impl<S: Store> Fs<S> {
     /// Write `data` at `offset`, growing the file (a gap is zero-filled and counts against the
     /// quota). Nothing changes on error. Returns the bytes written.
     pub fn write(&mut self, id: NodeId, offset: u64, data: &[u8]) -> Result<usize, Error> {
+        // (the node's built-in index entries, its size and time, are taken out before the change and put back after it, whatever it came to)
+        self.sm_out(id);
+        let r = self.write_inner(id, offset, data);
+        self.sm_in(id);
+        r
+    }
+
+    fn write_inner(&mut self, id: NodeId, offset: u64, data: &[u8]) -> Result<usize, Error> {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(Error::BadRange)?;
@@ -955,6 +1226,13 @@ impl<S: Store> Fs<S> {
 
     /// Make the file `size` bytes long (zero-filled growth, truncating shrink).
     pub fn set_size(&mut self, id: NodeId, size: u64) -> Result<(), Error> {
+        self.sm_out(id);
+        let r = self.set_size_inner(id, size);
+        self.sm_in(id);
+        r
+    }
+
+    fn set_size_inner(&mut self, id: NodeId, size: u64) -> Result<(), Error> {
         let n = self.node(id)?;
         match &n.data {
             Data::Dir(_) => return Err(Error::IsDirectory),
@@ -1121,23 +1399,35 @@ impl<S: Store> Fs<S> {
         (n.links != 0).then(|| n.name.clone())
     }
 
-    /// The path of `id` relative to `below` (components joined by `/`), if `id` is strictly below it and linked.
-    fn path_below(&self, id: NodeId, below: NodeId) -> Option<Vec<u8>> {
+    /// The path of `id` relative to `below` (components joined by `/`), if `id` is strictly below it and linked. `left` is the call's remaining
+    /// budget of steps: a walk that would spend more than it gives up (`OutOfBudget`), except when `first` (a call always finishes its first
+    /// walk, so that it makes progress). Steps taken are subtracted and counted.
+    fn path_below(&self, id: NodeId, below: NodeId, left: &mut usize, first: bool) -> Walk {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut at = id;
         while at != below {
-            let n = self.node(at).ok()?;
-            if n.links == 0 || at == ROOT {
-                return None;
+            if !first && *left == 0 {
+                return Walk::OutOfBudget;
             }
-            parts.push(self.name_of(at)?);
+            *left = left.saturating_sub(1);
+            self.step();
+            let Ok(n) = self.node(at) else {
+                return Walk::Outside;
+            };
+            if n.links == 0 || at == ROOT {
+                return Walk::Outside;
+            }
+            let Some(name) = self.name_of(at) else {
+                return Walk::Outside;
+            };
+            parts.push(name);
             at = n.parent;
         }
         if parts.is_empty() {
-            return None;
+            return Walk::Outside;
         }
         parts.reverse();
-        Some(parts.join(&b'/'))
+        Walk::Below(parts.join(&b'/'))
     }
 
     /// How many directories below `root` `dir` is (0 for `root` itself); `Invalid` if `dir` is not at or below it.
@@ -1190,14 +1480,35 @@ impl<S: Store> Fs<S> {
                 return Err(Error::TooBig);
             }
         }
-        let new_cost = name.len() + value.len() + ATTR_OVERHEAD;
-        let old_cost = n
+        // (an attribute that an index covers costs its index entry as well: the entry is the node's memory too)
+        let new_entry = self.entry_for(id, name, ty, value);
+        let new_cost = name.len()
+            + value.len()
+            + ATTR_OVERHEAD
+            + new_entry.as_ref().map_or(0, |k| entry_cost(k));
+        let old_entry = n
             .attrs
             .get(name)
-            .map_or(0, |(_, v)| name.len() + v.len() + ATTR_OVERHEAD);
+            .and_then(|(t, v)| self.entry_for(id, name, *t, v));
+        let old_cost = n.attrs.get(name).map_or(0, |(_, v)| {
+            name.len() + v.len() + ATTR_OVERHEAD + old_entry.as_ref().map_or(0, |k| entry_cost(k))
+        });
         if new_cost > old_cost && self.meta + (new_cost - old_cost) > self.limits.max_meta {
             return Err(Error::Quota);
         }
+        if let Some(k) = old_entry {
+            self.entry_meta -= entry_cost(&k);
+            if let Some(set) = self.index_sets.get_mut(name) {
+                set.remove(&(k, id));
+            }
+        }
+        if let Some(k) = new_entry {
+            self.entry_meta += entry_cost(&k);
+            if let Some(set) = self.index_sets.get_mut(name) {
+                set.insert((k, id));
+            }
+        }
+        self.attr_nodes.entry(name.to_vec()).or_default().insert(id);
         let node = self.node_mut(id)?;
         node.attrs.insert(name.to_vec(), (ty, value.to_vec()));
         node.attr_cost = node.attr_cost - old_cost + new_cost;
@@ -1217,8 +1528,23 @@ impl<S: Store> Fs<S> {
             return Err(Error::ReadOnly);
         }
         let node = self.node_mut(id)?;
-        let (_, v) = node.attrs.remove(name).ok_or(Error::NoAttr)?;
-        let cost = name.len() + v.len() + ATTR_OVERHEAD;
+        let (ty, v) = node.attrs.remove(name).ok_or(Error::NoAttr)?;
+        if let Some(set) = self.attr_nodes.get_mut(name) {
+            set.remove(&id);
+            if set.is_empty() {
+                self.attr_nodes.remove(name);
+            }
+        }
+        let entry = self.entry_for(id, name, ty, &v);
+        let mut cost = name.len() + v.len() + ATTR_OVERHEAD;
+        if let Some(k) = entry {
+            cost += entry_cost(&k);
+            self.entry_meta -= entry_cost(&k);
+            if let Some(set) = self.index_sets.get_mut(name) {
+                set.remove(&(k, id));
+            }
+        }
+        let node = self.node_mut(id)?;
         node.attr_cost -= cost;
         self.meta -= cost;
         Ok(())
@@ -1235,23 +1561,55 @@ impl<S: Store> Fs<S> {
         if self.indexes.contains_key(name) {
             return Err(Error::Exists);
         }
-        if self.indexes.len() >= MAX_INDEXES {
-            return Err(Error::Quota);
-        }
-        // the back-fill: every value of that type must be indexable
-        for n in self.nodes.iter().flatten() {
-            if let Some((t, v)) = n.attrs.get(name) {
-                if *t == ty && v.len() > MAX_INDEX_VALUE {
+        // the back-fill: every value of that type must be indexable, and its entries are charged. Only the nodes that have the attribute are visited
+        // (`attr_nodes`), twice: the work follows the attributes of that name, not the nodes of the tree
+        let ids: Vec<NodeId> = self
+            .attr_nodes
+            .get(name)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let mut entries = 0usize;
+        for &i in &ids {
+            self.step();
+            let Some((t, v)) = self.node(i).ok().and_then(|n| n.attrs.get(name)) else {
+                continue;
+            };
+            if *t == ty {
+                if v.len() > MAX_INDEX_VALUE {
                     return Err(Error::TooBig);
+                }
+                if i != ROOT {
+                    // (a key is as long as its value: the numbers are 8 bytes either way)
+                    entries += v.len() + 8 + INDEX_ENTRY_OVERHEAD;
                 }
             }
         }
         let cost = name.len() + INDEX_OVERHEAD;
-        if self.meta + cost > self.limits.max_meta {
+        if self.meta + cost + entries > self.limits.max_meta {
             return Err(Error::Quota);
         }
-        self.meta += cost;
+        let mut set = BTreeSet::new();
+        for &i in &ids {
+            self.step();
+            if i == ROOT {
+                continue;
+            }
+            let Some(Some(n)) = self.nodes.get_mut(i as usize) else {
+                continue;
+            };
+            if let Some((t, v)) = n.attrs.get(name) {
+                if *t == ty {
+                    if let Ok(k) = ty.key(v) {
+                        n.attr_cost += entry_cost(&k);
+                        set.insert((k, i));
+                    }
+                }
+            }
+        }
+        self.meta += cost + entries;
+        self.entry_meta += entries;
         self.indexes.insert(name.to_vec(), ty);
+        self.index_sets.insert(name.to_vec(), set);
         Ok(())
     }
 
@@ -1260,7 +1618,260 @@ impl<S: Store> Fs<S> {
         self.indexes.iter().map(|(n, t)| (n.clone(), *t)).collect()
     }
 
+    // ------------------------------------------------------------------------------------------------ the index sets (IOL7)
+
+    /// The user-index entry that attribute `name` (of type `ty`, value `value`) of node `id` makes, if an index of that name and type exists and the
+    /// node is not the root (which no query returns): its key.
+    fn entry_for(&self, id: NodeId, name: &[u8], ty: AttrType, value: &[u8]) -> Option<Vec<u8>> {
+        if id == ROOT || self.indexes.get(name) != Some(&ty) {
+            return None;
+        }
+        ty.key(value).ok()
+    }
+
+    /// Put the node's `size` and `mtime` entries in the built-in sets.
+    fn sm_in(&mut self, id: NodeId) {
+        if id == ROOT {
+            return;
+        }
+        if let Some(Some(n)) = self.nodes.get(id as usize) {
+            self.size_set
+                .insert((node_size(n).to_be_bytes().to_vec(), id));
+            self.mtime_set.insert((n.mtime.to_be_bytes().to_vec(), id));
+        }
+    }
+
+    /// Take them out again (before the size or the time changes).
+    fn sm_out(&mut self, id: NodeId) {
+        if id == ROOT {
+            return;
+        }
+        if let Some(Some(n)) = self.nodes.get(id as usize) {
+            self.size_set
+                .remove(&(node_size(n).to_be_bytes().to_vec(), id));
+            self.mtime_set.remove(&(n.mtime.to_be_bytes().to_vec(), id));
+        }
+    }
+
+    fn name_in(&mut self, id: NodeId) {
+        if id != ROOT {
+            if let Some(Some(n)) = self.nodes.get(id as usize) {
+                self.name_set.insert((n.name.clone(), id));
+            }
+        }
+    }
+
+    fn name_out(&mut self, id: NodeId) {
+        if id != ROOT {
+            if let Some(Some(n)) = self.nodes.get(id as usize) {
+                self.name_set.remove(&(n.name.clone(), id));
+            }
+        }
+    }
+
+    /// A node that has been taken from `self.nodes` leaves every index: its name, size and time, and an entry for each attribute an index covers.
+    /// Returns the bytes of its entries in the user indexes (they were part of its `attr_cost`).
+    fn index_remove(&mut self, id: NodeId, n: &Node<S::File>) -> usize {
+        let mut freed = 0;
+        if id == ROOT {
+            return freed;
+        }
+        self.name_set.remove(&(n.name.clone(), id));
+        self.size_set
+            .remove(&(node_size(n).to_be_bytes().to_vec(), id));
+        self.mtime_set.remove(&(n.mtime.to_be_bytes().to_vec(), id));
+        for name in n.attrs.keys() {
+            if let Some(set) = self.attr_nodes.get_mut(name) {
+                set.remove(&id);
+                if set.is_empty() {
+                    self.attr_nodes.remove(name);
+                }
+            }
+        }
+        for (name, (ty, v)) in &n.attrs {
+            if self.indexes.get(name) == Some(ty) {
+                if let (Ok(k), Some(set)) = (ty.key(v), self.index_sets.get_mut(name)) {
+                    freed += entry_cost(&k);
+                    set.remove(&(k, id));
+                }
+            }
+        }
+        freed
+    }
+
+    /// The type of an index and its set, for `query`.
+    fn index_set(&self, index: &[u8]) -> Result<(AttrType, &BTreeSet<Entry>), Error> {
+        Ok(if index == BUILTIN_NAME {
+            (AttrType::Bytes, &self.name_set)
+        } else if index == BUILTIN_SIZE {
+            (AttrType::U64, &self.size_set)
+        } else if index == BUILTIN_MTIME {
+            (AttrType::U64, &self.mtime_set)
+        } else {
+            let ty = *self.indexes.get(index).ok_or(Error::NoIndex)?;
+            (ty, self.index_sets.get(index).ok_or(Error::NoIndex)?)
+        })
+    }
+
+    /// A term's values as keys of the index's type: `(lo, hi, eq)`.
+    #[allow(clippy::type_complexity)]
+    fn term_keys(
+        ty: AttrType,
+        term: &Term,
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>), Error> {
+        Ok(match term {
+            Term::Eq(v) => (None, None, Some(ty.key(v)?)),
+            Term::Range { lo, hi } => (
+                lo.as_deref().map(|v| ty.key(v)).transpose()?,
+                hi.as_deref().map(|v| ty.key(v)).transpose()?,
+                None,
+            ),
+        })
+    }
+
+    /// The live, linked nodes strictly below `dir` whose key in `index` matches `term`, ordered by `(key, id)`, strictly after `after` when given, at
+    /// most `min(max, MAX_QUERY)` of them (FS-SPEC 9.1): a range of the index's set, each entry's path checked on the way up. One call does at most
+    /// [`QUERY_BUDGET`] steps (entries examined and parent steps; the first entry's walk is always finished): spent, it answers the hits so far with
+    /// `more` and `resume`, the cursor to ask again `after`.
+    pub fn query(
+        &self,
+        dir: NodeId,
+        index: &[u8],
+        term: &Term,
+        after: Option<(&[u8], NodeId)>,
+        max: usize,
+    ) -> Result<QueryResult, Error> {
+        use core::ops::Bound;
+        if !matches!(self.node(dir)?.data, Data::Dir(_)) {
+            return Err(Error::NotDirectory);
+        }
+        let (ty, set) = self.index_set(index)?;
+        let (lo, hi, eq) = Self::term_keys(ty, term)?;
+        // the first entry that can match, and the first that is past the term
+        let mut start: Bound<Entry> = match (&eq, &lo) {
+            (Some(k), _) | (None, Some(k)) => Bound::Included((k.clone(), 0)),
+            (None, None) => Bound::Unbounded,
+        };
+        if let Some((ak, aid)) = after {
+            let past = (ak.to_vec(), aid);
+            let later = match &start {
+                Bound::Included(s) => past >= *s,
+                _ => true,
+            };
+            if later {
+                start = Bound::Excluded(past);
+            }
+        }
+        let in_term = |key: &[u8]| match (&eq, &hi) {
+            (Some(e), _) => key == e.as_slice(),
+            (None, Some(h)) => key < h.as_slice(),
+            (None, None) => true,
+        };
+        let max = max.min(MAX_QUERY);
+        let mut hits: Vec<Hit> = Vec::new();
+        let (mut more, mut spent) = (false, false);
+        let mut resume: Option<(Vec<u8>, NodeId)> = None;
+        let mut left = QUERY_BUDGET;
+        let mut examined = false;
+        for (key, id) in set.range((start, Bound::Unbounded)) {
+            if !in_term(key) {
+                break;
+            }
+            if left == 0 {
+                // the budget is spent: stop where the last examined entry was (it is in `resume`)
+                more = true;
+                spent = true;
+                break;
+            }
+            left -= 1;
+            self.step();
+            if *id == dir {
+                resume = Some((key.clone(), *id));
+                examined = true;
+                continue;
+            }
+            match self.path_below(*id, dir, &mut left, !examined) {
+                Walk::OutOfBudget => {
+                    // not examined: the cursor stays at the entry before it
+                    more = true;
+                    spent = true;
+                    break;
+                }
+                Walk::Outside => {}
+                Walk::Below(path) => {
+                    if hits.len() == max {
+                        more = true;
+                        break;
+                    }
+                    hits.push(Hit {
+                        id: *id,
+                        key: key.clone(),
+                        path,
+                    });
+                }
+            }
+            resume = Some((key.clone(), *id));
+            examined = true;
+        }
+        // (`resume` is for the budget only: when `max` stopped the call, the last hit is the cursor)
+        let resume = if spent { resume } else { None };
+        Ok(QueryResult { hits, more, resume })
+    }
+
+    /// The independent reading of `query`: every node of the tree looked at (its key rebuilt from the node itself), no index set, no budget. Every
+    /// match, ordered by `(key, id)`. The model tests check `query`, paged to the end, against it.
+    #[cfg(any(test, feature = "model"))]
+    pub fn query_by_scan(&self, dir: NodeId, index: &[u8], term: &Term) -> Result<Vec<Hit>, Error> {
+        if !matches!(self.node(dir)?.data, Data::Dir(_)) {
+            return Err(Error::NotDirectory);
+        }
+        let ty = if index == BUILTIN_NAME {
+            AttrType::Bytes
+        } else if index == BUILTIN_SIZE || index == BUILTIN_MTIME {
+            AttrType::U64
+        } else {
+            *self.indexes.get(index).ok_or(Error::NoIndex)?
+        };
+        let (lo, hi, eq) = Self::term_keys(ty, term)?;
+        let mut found: Vec<(Vec<u8>, NodeId)> = Vec::new();
+        for (i, slot) in self.nodes.iter().enumerate() {
+            let id = i as NodeId;
+            if slot.is_none() || id == ROOT || id == dir {
+                continue;
+            }
+            let Some(key) = self.key_of(id, index, ty) else {
+                continue;
+            };
+            let hit = match (&eq, &lo, &hi) {
+                (Some(e), _, _) => &key == e,
+                (None, l, h) => {
+                    l.as_ref().is_none_or(|l| key >= *l) && h.as_ref().is_none_or(|h| key < *h)
+                }
+            };
+            if !hit {
+                continue;
+            }
+            let mut left = usize::MAX;
+            if let Walk::Below(_) = self.path_below(id, dir, &mut left, true) {
+                found.push((key, id));
+            }
+        }
+        found.sort();
+        Ok(found
+            .into_iter()
+            .map(|(key, id)| {
+                let mut left = usize::MAX;
+                let path = match self.path_below(id, dir, &mut left, true) {
+                    Walk::Below(p) => p,
+                    _ => Vec::new(),
+                };
+                Hit { id, key, path }
+            })
+            .collect())
+    }
+
     /// The index key of `id` for index `index`, if it has one.
+    #[cfg(any(test, feature = "model"))]
     fn key_of(&self, id: NodeId, index: &[u8], ty: AttrType) -> Option<Vec<u8>> {
         let n = self.node(id).ok()?;
         if index == BUILTIN_NAME {
@@ -1277,76 +1888,6 @@ impl<S: Store> Fs<S> {
             return None;
         }
         ty.key(v).ok()
-    }
-
-    /// The live, linked nodes strictly below `dir` whose key in `index` matches `term`, ordered by `(key, id)`, strictly
-    /// after `after` when given, at most `min(max, MAX_QUERY)` of them (FS-SPEC 9.1).
-    pub fn query(
-        &self,
-        dir: NodeId,
-        index: &[u8],
-        term: &Term,
-        after: Option<(&[u8], NodeId)>,
-        max: usize,
-    ) -> Result<QueryResult, Error> {
-        if !matches!(self.node(dir)?.data, Data::Dir(_)) {
-            return Err(Error::NotDirectory);
-        }
-        let ty = if index == BUILTIN_NAME {
-            AttrType::Bytes
-        } else if index == BUILTIN_SIZE || index == BUILTIN_MTIME {
-            AttrType::U64
-        } else {
-            *self.indexes.get(index).ok_or(Error::NoIndex)?
-        };
-        // the term's values, as keys (the built-ins take their 8-byte values big-endian from a little-endian wire value)
-        let enc = |v: &[u8]| -> Result<Vec<u8>, Error> { ty.key(v) };
-        let (lo, hi, eq) = match term {
-            Term::Eq(v) => (None, None, Some(enc(v)?)),
-            Term::Range { lo, hi } => (
-                lo.as_deref().map(enc).transpose()?,
-                hi.as_deref().map(enc).transpose()?,
-                None,
-            ),
-        };
-        let mut found: Vec<(Vec<u8>, NodeId)> = Vec::new();
-        for (i, slot) in self.nodes.iter().enumerate() {
-            let id = i as NodeId;
-            if slot.is_none() || id == ROOT || id == dir {
-                continue;
-            }
-            let Some(key) = self.key_of(id, index, ty) else {
-                continue;
-            };
-            let hit = match (&eq, &lo, &hi) {
-                (Some(e), _, _) => &key == e,
-                (None, l, h) => {
-                    l.as_ref().is_none_or(|l| key >= *l) && h.as_ref().is_none_or(|h| key < *h)
-                }
-            };
-            if !hit || self.path_below(id, dir).is_none() {
-                continue;
-            }
-            if let Some((ak, aid)) = after {
-                if (key.as_slice(), id) <= (ak, aid) {
-                    continue;
-                }
-            }
-            found.push((key, id));
-        }
-        found.sort();
-        let max = max.min(MAX_QUERY);
-        let more = found.len() > max;
-        found.truncate(max);
-        let hits = found
-            .into_iter()
-            .map(|(key, id)| Hit {
-                id,
-                key,
-                path: self.path_below(id, dir).unwrap_or_default(),
-            })
-            .collect();
-        Ok(QueryResult { hits, more })
     }
 
     /// Create the symlink `name` in `dir` with `target`. `root` is the connection root the link is created through

@@ -12,7 +12,7 @@ mod plain {
 
     use kcore::handle::HandleTable;
     use kcore::ipc::{self};
-    use kcore::object::{ObjId, CLOSE_JOB_EXC, CLOSE_PAGER};
+    use kcore::object::{ObjId, CLOSE_JOB_EXC};
 
     /// The oracle: every watched end (by tag) whose peer has gone, as a scan of what the owner keeps.
     fn scan(
@@ -45,7 +45,7 @@ mod plain {
             match rng.below(8) {
                 0 | 1 if owned.len() < 60 => {
                     let (k, u) = ipc::channel_create(&mut reg, &mut table).unwrap();
-                    ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_PAGER, next_tag)
+                    ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_JOB_EXC, next_tag)
                         .unwrap();
                     owned.push((next_tag, k));
                     users.push((next_tag, u));
@@ -66,7 +66,7 @@ mod plain {
                 }
                 5 => {
                     // the owner's reaper: a swap, and a scan when it was not 0
-                    if reg.shared().dead_peers_take(CLOSE_PAGER) != 0 {
+                    if reg.shared().dead_peers_take(CLOSE_JOB_EXC) != 0 {
                         for t in scan(&reg, &table, &owned) {
                             if !reaped.contains(&t) {
                                 reaped.push(t);
@@ -83,15 +83,14 @@ mod plain {
                 .collect();
             if !missed.is_empty() {
                 assert_ne!(
-                    reg.shared().dead_peers_pending(CLOSE_PAGER),
+                    reg.shared().dead_peers_pending(CLOSE_JOB_EXC),
                     0,
                     "{ctx}: {missed:?} lost its peer and the counter says nothing"
                 );
             }
-            assert_eq!(
-                reg.shared().dead_peers_pending(CLOSE_JOB_EXC),
-                0,
-                "{ctx}: no job watch was made"
+            assert!(
+                !reg.shared().pager_dead_pending(),
+                "{ctx}: no pager watch was made"
             );
         }
     }
@@ -112,32 +111,32 @@ mod plain {
         let (k, u) = ipc::channel_create(&mut reg, &mut table).unwrap();
         let ev = ipc::event_create(&mut reg, &mut table).unwrap();
         assert_eq!(
-            ipc::channel_watch_peer_close(&mut reg, &table, ev, CLOSE_PAGER, 1),
+            ipc::channel_watch_peer_close(&mut reg, &table, ev, CLOSE_JOB_EXC, 1),
             Err(abi::status::Status::BadHandle)
         );
         assert_eq!(
-            ipc::channel_watch_peer_close(&mut reg, &table, abi::Handle(999), CLOSE_PAGER, 1),
+            ipc::channel_watch_peer_close(&mut reg, &table, abi::Handle(999), CLOSE_JOB_EXC, 1),
             Err(abi::status::Status::BadHandle)
         );
         assert_eq!(
             ipc::channel_watch_peer_close(&mut reg, &table, k, 7, 1),
             Err(abi::status::Status::InvalidArgs)
         );
-        ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_PAGER, 1).unwrap();
+        ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_JOB_EXC, 1).unwrap();
         assert_eq!(
-            ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_PAGER, 2),
+            ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_JOB_EXC, 2),
             Err(abi::status::Status::BadState),
             "one watch to an end"
         );
-        assert_eq!(reg.shared().dead_peers_pending(CLOSE_PAGER), 0);
+        assert_eq!(reg.shared().dead_peers_pending(CLOSE_JOB_EXC), 0);
         table.close(&mut reg, u).unwrap();
         assert_eq!(
-            reg.shared().dead_peers_pending(CLOSE_PAGER),
+            reg.shared().dead_peers_pending(CLOSE_JOB_EXC),
             1,
             "the watch fired"
         );
-        assert_eq!(reg.shared().dead_peers_take(CLOSE_PAGER), 1);
-        assert_eq!(reg.shared().dead_peers_take(CLOSE_PAGER), 0, "taken");
+        assert_eq!(reg.shared().dead_peers_take(CLOSE_JOB_EXC), 1);
+        assert_eq!(reg.shared().dead_peers_take(CLOSE_JOB_EXC), 0, "taken");
         assert_eq!(
             ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_JOB_EXC, 3),
             Err(abi::status::Status::BadState),
@@ -153,7 +152,7 @@ mod plain {
         let mut table = HandleTable::new(64);
         // a watched kernel end whose user end is only reachable from a cycle
         let (k, u) = ipc::channel_create(&mut reg, &mut table).unwrap();
-        ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_PAGER, 5).unwrap();
+        ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_JOB_EXC, 5).unwrap();
         let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
         // u goes into x's peer's queue and y goes into ... the cycle: x and y each hold the other's end
         let (a, b) = ipc::channel_create(&mut reg, &mut table).unwrap();
@@ -168,7 +167,7 @@ mod plain {
         // the cycle is freed or not, whichever: the count must agree with the live ends
         let alive = !ipc::channel_peer_closed(&reg, &table, k);
         assert_eq!(
-            reg.shared().dead_peers_take(CLOSE_PAGER),
+            reg.shared().dead_peers_take(CLOSE_JOB_EXC),
             u64::from(!alive),
             "one death, once"
         );
@@ -186,7 +185,7 @@ mod plain {
 #[cfg(any(loom, shuttle))]
 mod concurrent {
     use kcore::ipc::Kobjs;
-    use kcore::object::CLOSE_PAGER;
+    use kcore::object::CLOSE_JOB_EXC;
     use kcore::sync::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -207,14 +206,14 @@ mod concurrent {
                 for w in words.iter() {
                     // (the survivor's word first, then the counter: `Dying::peer_told`)
                     w.store(true, Ordering::Release);
-                    assert!(shared.dead_peer_bump_for_test(CLOSE_PAGER));
+                    assert!(shared.dead_peer_bump_for_test(CLOSE_JOB_EXC));
                 }
             })
         };
         // the reaper: swap, then scan the words, as `reap_closed_channels`
         let mut seen = [false, false];
         for _ in 0..3 {
-            if shared.dead_peers_take(CLOSE_PAGER) != 0 {
+            if shared.dead_peers_take(CLOSE_JOB_EXC) != 0 {
                 for (s, w) in seen.iter_mut().zip(words.iter()) {
                     *s |= w.load(Ordering::Acquire);
                 }
@@ -223,7 +222,7 @@ mod concurrent {
         }
         deaths.join().unwrap();
         // the last reap, after the deaths: it finds whatever the earlier ones did not
-        if shared.dead_peers_take(CLOSE_PAGER) != 0 {
+        if shared.dead_peers_take(CLOSE_JOB_EXC) != 0 {
             for (s, w) in seen.iter_mut().zip(words.iter()) {
                 *s |= w.load(Ordering::Acquire);
             }

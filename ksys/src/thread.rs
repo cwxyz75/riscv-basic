@@ -355,8 +355,28 @@ fn spawn_tail<M: PhysMem>(
     image: NewImage,
     (target, inner): (&Process, &mut ProcInner),
 ) -> Result<Spawn, Status> {
-    let (stack, room) =
-        spawn_stack_or_back(us, spaces, mem, (me, args, pre), made, (target, inner))?;
+    let placed = spawn_stack_or_back(us, spaces, mem, (me, args, pre), made, (target, inner));
+    spawn_finish(us, spaces, mem, args, (made, image, target), placed)
+}
+
+/// `spawn_tail`'s last step: with the stack placed (a refusal is the answer), the sections end and the thread is registered. A frame of its own (KT13).
+#[allow(clippy::type_complexity)]
+#[inline(never)]
+fn spawn_finish<M: PhysMem>(
+    us: &mut ProcCx<'_>,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    args: &SpawnArgs,
+    (made, image, target): (Option<(Handle, ObjId)>, NewImage, &Process),
+    placed: Result<
+        (
+            Option<crate::SpawnStack>,
+            Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+        ),
+        Status,
+    >,
+) -> Result<Spawn, Status> {
+    let (stack, room) = placed?;
     // (the stack's section and the target's space end before the registration takes the thread's object: OBJ comes first)
     mem.end();
     spaces.release();
@@ -979,14 +999,15 @@ fn stack_map<M: PhysMem>(
     t: ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     mem: &mut dyn MemAccess<M>,
     (region, stack_len, pre): (u64, u64, u128),
-) -> Result<u64, Status> {
+) -> Result<kcore::aspace::VmoRef, Status> {
     // (a VMO of its own, so a family of its own, T305 B)
+    let uid = mem.uids(1)?;
     let f = mem.fresh()?;
     f.vmos.reserve_one()?;
     // (the stack is charged whole, now: a thread that has a stack never meets an exhausted machine touching it, OD192)
     let vmo = f
         .vmos
-        .create_in(f.jobs, stack_len / 4096, t.0 .0)
+        .create_in(f.jobs, stack_len / 4096, t.0 .0, uid)
         .map_err(|e| match e {
             kcore::aspace::VmoError::Quota => Status::Quota,
             _ => Status::NoMemory,
@@ -1009,9 +1030,9 @@ fn spawn_stale(pre: u128, space: &kcore::aspace::AddressSpace, region: u64, page
 fn stack_map_made<M: PhysMem>(
     ((job, t), space): ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     f: kcore::vmofam::Sec<'_, M>,
-    vmo: u64,
+    vmo: kcore::aspace::VmoRef,
     (region, stack_len, pre): (u64, u64, u128),
-) -> Result<u64, Status> {
+) -> Result<kcore::aspace::VmoRef, Status> {
     let perms = Perms {
         read: true,
         write: true,
@@ -1031,7 +1052,7 @@ fn stack_map_made<M: PhysMem>(
         _ => spawn_stale(pre, space, region, pages),
     };
     if stale {
-        let _ = f.vmos.release(f.mm, f.jobs, vmo);
+        let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
         return Err(Status::Retry);
     }
     let made = space.reserve_regions(f.jobs, 1).and_then(|()| {
@@ -1050,7 +1071,7 @@ fn stack_map_made<M: PhysMem>(
             })
     });
     if let Err(e) = made {
-        let _ = f.vmos.release(f.mm, f.jobs, vmo);
+        let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,

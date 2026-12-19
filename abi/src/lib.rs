@@ -433,6 +433,8 @@ pub mod rights {
                 | Self::SET_NAME.0
                 | TimerRights::MASK.bits(),
         );
+        /// A read request (AVR2, OD416): wait for it (WAIT), take its bytes and look at it (READ). **Neither DUPLICATE nor TRANSFER**: the one handle's close is the cancel.
+        pub const READ_REQUEST: Rights = Rights(Self::WAIT.0 | Self::READ.0);
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
@@ -665,8 +667,10 @@ pub mod info {
     pub const MACHINE: u64 = 7;
     /// A channel end (KLIM6, OD407 (6)): [`ChannelInfo`], the end's inbound queue. Needs INSPECT, which a channel's default rights include.
     pub const CHANNEL: u64 = 8;
+    /// A read request (AVR2, ABI 25.7): [`ReadRequestInfo`]. Needs INSPECT, which the request's handle carries.
+    pub const READ_REQUEST: u64 = 9;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 9;
+    pub const TOPICS: u64 = 10;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -687,6 +691,8 @@ pub mod info {
         pub const PRESSURE: u64 = 15;
         pub const SWAP: u64 = 16;
         pub const TIMER: u64 = 17;
+        /// A read request (AVR2, ABI 25.7).
+        pub const READ_REQUEST: u64 = 18;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -807,6 +813,9 @@ pub mod info {
             effective_priority,
             /// Its scheduling flags (`thread_set_sched`: bit 0 round robin; 0 once it has ended).
             sched_flags,
+            /// Its timer slack in nanoseconds, as set (`thread_set_sched`'s `SLACK`; a thread in the real-time band sleeps with 0 whatever this says); 0 once it has ended
+            /// (ABI 25.6).
+            timer_slack,
         }
     }
 
@@ -887,6 +896,32 @@ pub mod info {
             /// The queue's capacity in the same bytes (`channel_set_capacity`; the default is [`crate::limits::CHANNEL_CAPACITY_DEFAULT`]).
             capacity,
         }
+    }
+
+    record! {
+        /// READ_REQUEST (AVR2, OD416, ABI 25.7): a diagnostic look at a read request (a test reads it; nothing depends on it).
+        ReadRequestInfo {
+            /// The request's state: [`read_request::REGISTERED`], [`read_request::STEPPING`] or [`read_request::COMPLETE`].
+            state,
+            /// The VMO offset the read began at.
+            offset,
+            /// The bytes asked for.
+            length,
+            /// The bytes copied into the request's buffer so far (the cursor).
+            done,
+            /// The page of the VMO the request is registered for (the page the pager owes), meaningful only while REGISTERED.
+            page,
+        }
+    }
+
+    /// The states [`ReadRequestInfo::state`] names (a request's state word, INVARIANTS AR1; the closed mark is never seen: a closed request has no handle).
+    pub mod read_request {
+        /// Linked in a pager's index, waiting for a page (owned by that pager's lock).
+        pub const REGISTERED: u64 = 1;
+        /// A thread runs a step of it now.
+        pub const STEPPING: u64 = 2;
+        /// Finished: the outcome is stored and the bytes are readable.
+        pub const COMPLETE: u64 = 3;
     }
 
     record! {
@@ -1148,6 +1183,8 @@ pub mod deny {
     pub const PRESSURE: u64 = 1 << 11;
     /// `timer_create` (OF1).
     pub const TIMER: u64 = 1 << 12;
+    /// `vmo_read_async` (AVR2, ABI 25.7).
+    pub const READ_REQUEST: u64 = 1 << 13;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -1161,7 +1198,8 @@ pub mod deny {
         | INTERRUPT
         | DEVICE_DOMAIN
         | PRESSURE
-        | TIMER;
+        | TIMER
+        | READ_REQUEST;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -1393,6 +1431,11 @@ pub mod syscall {
         VMO_CREATE = 40,
         VMO_READ = 41,
         VMO_WRITE = 42,
+        /// `vmo_read_async(vmo, offset, length, job) -> request` (AVR2, OD416, ABI 25.7): a read request, a kernel object that reads `length` bytes of the VMO with no thread of the caller waiting
+        /// for it; it raises READABLE when complete. Closing its handle cancels it.
+        VMO_READ_ASYNC = 43,
+        /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2, OD416, ABI 25.7): copy a complete read request's bytes to the caller's buffer; SHOULD_WAIT before it is complete.
+        VMO_READ_RESULT = 45,
         VMO_CREATE_PHYSICAL = 44,
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.
@@ -1598,6 +1641,14 @@ pub mod user {
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
+}
+
+/// `thread_set_sched`'s flags (SYSCALLS.md).
+pub mod sched_flags {
+    /// Round robin within the priority level.
+    pub const ROUND_ROBIN: u64 = 1;
+    /// `a3` is the thread's new timer slack in nanoseconds (T363, ABI 25.6). Not `u64::MAX`; 0 sets the slack the thread was made with.
+    pub const SLACK: u64 = 2;
 }
 
 /// `thread_spawn` (SYSCALLS.md): the argument record and its limits.

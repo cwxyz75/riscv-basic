@@ -32,7 +32,7 @@ const LIMITS: Limits = Limits {
     max_nodes: 40,
     max_bytes: 64 * 1024,
     max_file: 24 * 1024,
-    max_meta: 6 * 1024,
+    max_meta: 24 * 1024,
 };
 const BLOCKS: u64 = 3000;
 
@@ -174,7 +174,12 @@ impl Pair {
         let c = self.d.counters();
         assert_eq!(c.nodes as usize, self.m.node_count(), "node count");
         assert_eq!(c.bytes as usize, self.m.bytes_used(), "bytes");
-        assert_eq!(c.meta as usize, self.m.meta_used(), "meta");
+        // (memfs also counts the memory of its own structures, the links of its owner lists and its index entries: a volume has them on the disk)
+        assert_eq!(
+            c.meta as usize,
+            self.m.meta_used() - self.m.structure_meta(),
+            "meta"
+        );
         for id in self.ids.clone() {
             self.compare_node(id);
             let did = self.did(id);
@@ -230,8 +235,14 @@ impl Pair {
                 hi: Some(enc(r, hint)),
             },
         };
-        let m = self.m.query(dir, index, &term, None, 1000);
-        let d = self.d.query(self.did(dir), index, &term, None, 1000);
+        self.compare_query(dir, index, &term, what);
+    }
+
+    /// One query through both. doofs's pages are followed to the end (a page's size depends on its work budget: `more` with a resume
+    /// cursor, not `max`, may end one) and compared with memfs's as sets.
+    fn compare_query(&mut self, dir: u32, index: &[u8], term: &Term, what: &str) {
+        let m = self.m.query(dir, index, term, None, 1000);
+        let d = self.d.query(self.did(dir), index, term, None, 1000);
         match (m, d) {
             (Ok(a), Ok(b)) => {
                 let key = |h: &(Vec<u8>, Vec<u8>)| h.clone();
@@ -269,7 +280,7 @@ impl Pair {
                         .query(
                             self.did(dir),
                             index,
-                            &term,
+                            term,
                             after.as_ref().map(|(k, i)| (k.as_slice(), *i)),
                             2,
                         )
@@ -278,11 +289,14 @@ impl Pair {
                     if !page.more {
                         break;
                     }
-                    let last = page.hits.last().unwrap();
-                    after = Some((last.key.clone(), last.id));
+                    // the cursor: the server's resume record when its budget stopped the page, else the last hit
+                    after = page
+                        .resume
+                        .clone()
+                        .or_else(|| page.hits.last().map(|h| (h.key.clone(), h.id)));
                 }
                 assert_eq!(got, b.hits, "{what}: pages rebuild the list");
-                let capped = self.d.query(self.did(dir), index, &term, None, 2).unwrap();
+                let capped = self.d.query(self.did(dir), index, term, None, 2).unwrap();
                 assert_eq!(capped.more, b.hits.len() > 2, "{what}: more at a cap of 2");
                 assert_eq!(capped.hits.len(), b.hits.len().min(2));
             }
@@ -358,9 +372,14 @@ fn attr_value(r: &mut Rng) -> (AttrType, Vec<u8>) {
         AttrType::U64,
         AttrType::I64,
     ][r.below(4)];
-    let v = match (ty, r.below(12)) {
+    let v = match (ty, r.below(14)) {
         (AttrType::Bytes | AttrType::Text, 0) => vec![b'z'; 300],
         (AttrType::Bytes | AttrType::Text, 1) => vec![b'q'; 1100],
+        // IOL2: values in parts (1024 is one record, 1025 two), up to 4096; 4097 is refused by both
+        (AttrType::Bytes | AttrType::Text, 12) => {
+            let n = [1024, 1025, 2048, 3000, 4096, 4097][r.below(6)];
+            (0..n).map(|i| b'a' + (i % 23) as u8).collect()
+        }
         (AttrType::Text, 2) => vec![0xff, 0xfe],
         (AttrType::Bytes, 3) => vec![0, 1, 0, 255],
         (AttrType::Bytes | AttrType::Text, _) => {
@@ -384,6 +403,22 @@ const TARGETS: &[&[u8]] = &[
     b"dir/a/../b",
     b"./a",
 ];
+
+/// IOL2: a valid link target of `n` bytes made of one-letter components (and one of two at the front for an even length).
+fn target_of(n: usize) -> Vec<u8> {
+    let mut t = if n.is_multiple_of(2) {
+        b"aa".to_vec()
+    } else {
+        b"a".to_vec()
+    };
+    while t.len() < n {
+        t.extend_from_slice(b"/a");
+    }
+    t
+}
+
+/// The lengths of the long targets the walk makes: either side of one part (1024 bytes), two parts and the longest (4095).
+const LONG_TARGETS: [usize; 6] = [1023, 1024, 1025, 2048, 4095, 4096];
 
 fn data(r: &mut Rng) -> Vec<u8> {
     let n = match r.below(4) {
@@ -418,9 +453,18 @@ fn run(seed: u64, steps: usize) {
             }
             5 => {
                 let (dir, root) = (p.pick(&mut r), p.pick(&mut r));
-                let t = TARGETS[r.below(TARGETS.len())];
+                let long;
+                let t = if r.below(4) == 0 {
+                    long = target_of(LONG_TARGETS[r.below(LONG_TARGETS.len())]);
+                    &long[..]
+                } else {
+                    TARGETS[r.below(TARGETS.len())]
+                };
                 let m = p.m.symlink(dir, name, t, root);
                 let d = p.d.symlink(p.did(dir), name, t, p.did(root));
+                if d.is_ok() && t.len() > 1024 {
+                    seen("long link target".into());
+                }
                 p.made(m, d, &what);
             }
             6..=7 => {
@@ -513,11 +557,15 @@ fn run(seed: u64, steps: usize) {
                 let id = p.pick(&mut r);
                 let name = ATTR_NAMES[r.below(ATTR_NAMES.len())];
                 let (ty, value) = attr_value(&mut r);
-                same(
+                let long = value.len() > 1024;
+                let done = same(
                     &what,
                     p.m.attr_set(id, name, ty, &value),
                     p.d.attr_set(p.did(id), name, ty, &value),
                 );
+                if long && done.is_some() {
+                    seen("long attribute".into());
+                }
             }
             27 => {
                 let id = p.pick(&mut r);
@@ -607,9 +655,97 @@ fn doofs_matches_memfs_over_random_operations() {
             "NotDirectory",
             "remount",
             "unlink-while-open",
+            "long link target",
+            "long attribute",
         ] {
             assert!(s.get(k).copied().unwrap_or(0) > 0, "never saw {k}: {s:?}");
         }
         eprintln!("{s:?}");
     });
+}
+
+/// IOL2: twenty user indexes (the 17th was `Quota` before), each over attributes on several nodes, each queried; memfs and doofs agree,
+/// before and after a remount, and fsck is clean. The index numbers come from the counter record.
+#[test]
+fn twenty_indexes_agree_and_survive_a_remount() {
+    let mut p = Pair::new();
+    let dirs: Vec<u32> = (0..3)
+        .map(|i| {
+            let name = format!("d{i}");
+            let (m, d) = (p.m.mkdir(0, name.as_bytes()), p.d.mkdir(0, name.as_bytes()));
+            p.made(m, d, "mkdir");
+            m.unwrap()
+        })
+        .collect();
+    let mut files = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        for j in 0..4 {
+            let name = format!("f{i}{j}");
+            let (m, d) = (
+                p.m.create_file(*dir, name.as_bytes()),
+                p.d.create_file(p.did(*dir), name.as_bytes()),
+            );
+            p.made(m, d, "create");
+            files.push(m.unwrap());
+        }
+    }
+    let names: Vec<Vec<u8>> = (0..20).map(|i| format!("idx{i:02}").into_bytes()).collect();
+    // some attributes before their index (the back-fill), some after
+    for (k, name) in names.iter().enumerate() {
+        for (j, f) in files.iter().enumerate() {
+            if (j + k) % 3 == 0 {
+                let v = format!("v{}", (j * k) % 5).into_bytes();
+                same(
+                    "set",
+                    p.m.attr_set(*f, name, AttrType::Text, &v),
+                    p.d.attr_set(p.did(*f), name, AttrType::Text, &v),
+                );
+            }
+        }
+        same(
+            "make_index",
+            p.m.make_index(name, AttrType::Text),
+            p.d.make_index(name, AttrType::Text),
+        );
+        for (j, f) in files.iter().enumerate() {
+            if (j + k) % 3 == 1 {
+                let v = format!("v{}", (j + k) % 5).into_bytes();
+                same(
+                    "set",
+                    p.m.attr_set(*f, name, AttrType::Text, &v),
+                    p.d.attr_set(p.did(*f), name, AttrType::Text, &v),
+                );
+            }
+        }
+    }
+    assert_eq!(p.d.indexes().unwrap().len(), 20);
+    let query_all = |p: &mut Pair| {
+        for name in &names {
+            for v in 0..5 {
+                for dir in [0, dirs[1]] {
+                    let term = Term::Eq(format!("v{v}").into_bytes());
+                    p.compare_query(dir, name, &term, "twenty indexes");
+                }
+            }
+            let range = Term::Range {
+                lo: Some(b"v1".to_vec()),
+                hi: Some(b"v4".to_vec()),
+            };
+            p.compare_query(0, name, &range, "twenty indexes, a range");
+        }
+    };
+    query_all(&mut p);
+    p.deep();
+    p.remount();
+    query_all(&mut p);
+    p.deep();
+    // a removed value leaves the index of its number alone
+    let name = &names[17];
+    same(
+        "remove",
+        p.m.attr_remove(files[0], name),
+        p.d.attr_remove(p.did(files[0]), name),
+    );
+    query_all(&mut p);
+    p.deep();
 }

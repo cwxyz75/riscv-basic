@@ -12,9 +12,9 @@ fn child(
     len: u64,
     mode: ChildMode,
 ) -> Result<u64, VmoError> {
-    let c = vmos.child_prepare(jobs, source, off, len, JobId::ROOT, mode)?;
-    vmos.child_attach(jobs, c, source, off, len, mode);
-    Ok(c)
+    let c = vmos.child_prepare(jobs, source, off, len, JobId::ROOT, mode, vmos.host_uids(2))?;
+    vmos.child_attach(jobs, c.id, source, off, len, mode);
+    Ok(c.id)
 }
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
@@ -36,8 +36,8 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace) {
 fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let mine = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let pv = vmos.create_pager_in(&mut jobs, 4, mine, (7, None), 0xabc);
-    assert_eq!(vmos.pager_of(pv), Some((7, 0xabc, None)));
+    let pv = vmos.create_pager_in(&mut jobs, 4, mine, (7, None), 0xabc, vmos.host_uids(1));
+    assert_eq!(vmos.pager_of(pv.id), Some((7, 0xabc, None)));
     a.map_region(&mut vmos, BASE, 4, pv, 0, Perms::RW).unwrap();
     // a fault, a kernel read and a kernel write all name the page
     let need = PagerNeed {
@@ -52,45 +52,50 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
     assert_eq!(vmos.take_need(), Some(need));
     let mut buf = [0u8; 8];
     assert_eq!(
-        vmos.read(&mut mm, pv, 2 * 4096, &mut buf),
+        vmos.read(&mut mm, pv.id, 2 * 4096, &mut buf),
         Err(VmoError::NeedPager)
     );
     assert_eq!(vmos.take_need(), Some(need));
     assert_eq!(
-        vmos.write(&mut mm, &mut jobs, pv, 2 * 4096, &buf),
+        vmos.write(&mut mm, &mut jobs, pv.id, 2 * 4096, &buf),
         Err(VmoError::NeedPager)
     );
     assert_eq!(
-        vmos.commit(&mut mm, &mut jobs, pv, 2, 1),
+        vmos.commit(&mut mm, &mut jobs, pv.id, 2, 1),
         Err(VmoError::NeedPager)
     );
     assert_eq!(
-        vmos.committed_pages(pv),
+        vmos.committed_pages(pv.id),
         Some(0),
         "nothing was committed by asking"
     );
 
     // the pager's source: two pages with a pattern, in a job of its own
     let other = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 2, other).unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 0, &[0x5a; 4096])
+    let src = vmos
+        .create_in(&mut jobs, 2, other, vmos.host_uids(1))
         .unwrap();
-    vmos.write(&mut mm, &mut jobs, src, 4096, &[0xa5; 4096])
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[0x5a; 4096])
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 4096, &[0xa5; 4096])
         .unwrap();
     let before = (
         jobs.usage(other).unwrap().get(Resource::Pages),
         jobs.usage(mine).unwrap().get(Resource::Pages),
     );
     let free = mm.db.free_count();
-    let pfn0 = vmos.frame(src, 0).unwrap();
-    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, 2, 2, src, 0), Ok(2));
+    let pfn0 = vmos.frame(src.id, 0).unwrap();
+    assert_eq!(
+        vmos.supply(&mut mm, &mut jobs, pv.id, 2, 2, src.id, 0),
+        Ok(2)
+    );
     assert_eq!(
         mm.db.free_count(),
         free,
         "frames moved, none copied or freed"
     );
-    assert_eq!(vmos.frame(pv, 2), Some(pfn0));
-    assert_eq!(vmos.committed_pages(src), Some(0));
+    assert_eq!(vmos.frame(pv.id, 2), Some(pfn0));
+    assert_eq!(vmos.committed_pages(src.id), Some(0));
     assert_eq!(
         jobs.usage(other).unwrap().get(Resource::Pages),
         before.0,
@@ -104,7 +109,7 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
     // and the access now goes through
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 3 * 4096, Access::Read)
         .unwrap();
-    vmos.read(&mut mm, pv, 2 * 4096 + 5, &mut buf).unwrap();
+    vmos.read(&mut mm, pv.id, 2 * 4096 + 5, &mut buf).unwrap();
     assert_eq!(buf, [0x5a; 8]);
     // page 0 and 1 are still asked for
     assert!(matches!(
@@ -116,51 +121,53 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
 #[test]
 fn a_supply_refuses_what_is_not_the_sources_to_give() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (1, None), 1);
-    let src = vmos.create(&mut jobs, 2);
+    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (1, None), 1, vmos.host_uids(1));
+    let src = vmos.create(&mut jobs, 2).id;
     // nothing committed in the source
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
+        vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, src, 0),
         Err((0, VmoError::NotSuppliable))
     );
     vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
+    let vr_4654 = vmos.vr(src);
     // a mapping still holds the frame
-    a.map_region(&mut vmos, BASE, 2, src, 0, Perms::RW).unwrap();
+    a.map_region(&mut vmos, BASE, 2, vr_4654, 0, Perms::RW)
+        .unwrap();
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
         .unwrap();
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
+        vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, src, 0),
         Err((0, VmoError::NotSuppliable))
     );
     a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
     // ranges, and a destination that is not a pager's
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv, 3, 2, src, 0),
+        vmos.supply(&mut mm, &mut jobs, pv.id, 3, 2, src, 0),
         Err((0, VmoError::OutOfRange))
     );
-    let plain = vmos.create(&mut jobs, 2);
+    let plain = vmos.create(&mut jobs, 2).id;
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, plain, 0, 1, src, 0),
         Err((0, VmoError::NotSuppliable))
     );
     // a source that is a pager's VMO, or has a child
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv, 0, 1, pv, 0),
+        vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, pv.id, 0),
         Err((0, VmoError::NotSuppliable))
     );
     let child = child(&mut vmos, &mut jobs, src, 0, 1, ChildMode::Private).unwrap();
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
+        vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, src, 0),
         Err((0, VmoError::NotSuppliable))
     );
     let _ = child;
     // and the right ones go through, a page already supplied is left alone
-    let src2 = vmos.create(&mut jobs, 1);
+    let src2 = vmos.create(&mut jobs, 1).id;
     vmos.commit(&mut mm, &mut jobs, src2, 0, 1).unwrap();
-    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, 1, 1, src2, 0), Ok(1));
-    let src3 = vmos.create(&mut jobs, 1);
+    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, 1, 1, src2, 0), Ok(1));
+    let src3 = vmos.create(&mut jobs, 1).id;
     vmos.commit(&mut mm, &mut jobs, src3, 0, 1).unwrap();
-    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, 1, 1, src3, 0), Ok(1));
+    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, 1, 1, src3, 0), Ok(1));
     assert_eq!(
         vmos.committed_pages(src3),
         Some(1),
@@ -171,13 +178,14 @@ fn a_supply_refuses_what_is_not_the_sources_to_give() {
 #[test]
 fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (9, None), 5);
+    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (9, None), 5, vmos.host_uids(1));
     assert!(matches!(
-        child(&mut vmos, &mut jobs, pv, 0, 4, ChildMode::Snapshot),
+        child(&mut vmos, &mut jobs, pv.id, 0, 4, ChildMode::Snapshot),
         Err(VmoError::NotCopyable)
     ));
-    let child = child(&mut vmos, &mut jobs, pv, 1, 2, ChildMode::Private).unwrap();
-    a.map_region(&mut vmos, BASE, 2, child, 0, Perms::RW)
+    let child = child(&mut vmos, &mut jobs, pv.id, 1, 2, ChildMode::Private).unwrap();
+    let vr_6790 = vmos.vr(child);
+    a.map_region(&mut vmos, BASE, 2, vr_6790, 0, Perms::RW)
         .unwrap();
     // child page 1 is the parent's page 2; a write needs the page too (it copies it)
     let need = PagerNeed {
@@ -190,10 +198,10 @@ fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
         Err(FaultError::NeedPager(need))
     );
     // once the parent has it, the child reads it, and a write copies it
-    let src = vmos.create(&mut jobs, 1);
+    let src = vmos.create(&mut jobs, 1).id;
     vmos.write(&mut mm, &mut jobs, src, 0, &[7u8; 4096])
         .unwrap();
-    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, 2, 1, src, 0), Ok(1));
+    assert_eq!(vmos.supply(&mut mm, &mut jobs, pv.id, 2, 1, src, 0), Ok(1));
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 4096, Access::Write)
         .unwrap();
     let mut b = [0u8; 4];
@@ -206,7 +214,7 @@ fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
 #[test]
 fn a_source_being_supplied_is_refused_to_commit_and_to_a_second_supply() {
     let (mut mm, mut vmos, mut jobs, _a) = world();
-    let src = vmos.create(&mut jobs, 4);
+    let src = vmos.create(&mut jobs, 4).id;
     vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
     vmos.supply_hold(src, 0, 2).unwrap();
     assert_eq!(
@@ -233,10 +241,17 @@ use kcore::pagemap::PageState;
 /// A pager's VMO of `pages` pages, mapped read-write at `BASE`, with nothing supplied.
 fn dirty_world(pages: u64) -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, u64) {
     let (mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, pages, JobId::ROOT, (7, None), 0x77);
+    let pv = vmos.create_pager_in(
+        &mut jobs,
+        pages,
+        JobId::ROOT,
+        (7, None),
+        0x77,
+        vmos.host_uids(1),
+    );
     a.map_region(&mut vmos, BASE, pages, pv, 0, Perms::RW)
         .unwrap();
-    (mm, vmos, jobs, a, pv)
+    (mm, vmos, jobs, a, pv.id)
 }
 
 /// Supply page `page` of `pv` from a source of one page of its own (filled with `fill`).
@@ -248,7 +263,7 @@ fn supply_one(
     page: u64,
     fill: u8,
 ) {
-    let src = vmos.create(jobs, 1);
+    let src = vmos.create(jobs, 1).id;
     vmos.write(mm, jobs, src, 0, &[fill; 4096]).unwrap();
     assert_eq!(vmos.supply(mm, jobs, pv, page, 1, src, 0), Ok(1));
 }
@@ -376,7 +391,7 @@ fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     }
     assert_eq!(writable(&a, &mm, 4), vec![0, 1, 2, 3]);
     assert_eq!(vmos.writeback_begin(pv, 0, 4), Ok(4));
-    assert_eq!(a.write_protect_vmo_range(&mut mm, pv, 0, 4), 4);
+    assert_eq!(a.write_protect_vmo_range(&mut mm, vmos.vr(pv), 0, 4), 4);
     assert!(
         writable(&a, &mm, 4).is_empty(),
         "no store gets through once the begin is over"
@@ -407,7 +422,7 @@ fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     assert_eq!(vmos.writeback_begin(pv, 0, 1), Ok(0));
     // out of range, and not a pager's VMO
     assert!(vmos.writeback_begin(pv, 3, 2).is_err());
-    let plain = vmos.create(&mut jobs, 1);
+    let plain = vmos.create(&mut jobs, 1).id;
     assert!(vmos.writeback_begin(plain, 0, 1).is_err());
 }
 
@@ -501,7 +516,7 @@ fn the_states_follow_a_reference_model_under_random_stores_writes_begins_and_don
                         Ok(moved),
                         "seed {seed} step {step}"
                     );
-                    a.write_protect_vmo_range(&mut mm, pv, lo, len);
+                    a.write_protect_vmo_range(&mut mm, vmos.vr(pv), lo, len);
                     let _ = a.take_batch();
                     for w in writable(&a, &mm, N) {
                         assert_ne!(
@@ -577,7 +592,9 @@ fn a_private_child_of_a_pager_vmo_still_copies_on_write() {
     supply_one(&mut mm, &mut vmos, &mut jobs, pv, 0, 0x33);
     let c = child(&mut vmos, &mut jobs, pv, 0, 2, ChildMode::Private).unwrap();
     let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    b.map_region(&mut vmos, BASE, 2, c, 0, Perms::RW).unwrap();
+    let vr_23687 = vmos.vr(c);
+    b.map_region(&mut vmos, BASE, 2, vr_23687, 0, Perms::RW)
+        .unwrap();
     b.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Write)
         .unwrap();
     // (COW1) the write went to the child's own copy: the parent's page is still clean and its contents unchanged

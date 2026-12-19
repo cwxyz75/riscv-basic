@@ -374,7 +374,7 @@ fn armed_cleanup(w: &mut World) {
     while let Some(o) = w.objs.cx().take_cleanup() {
         match o {
             kcore::ipc::KObj::Vmo(id) => {
-                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => {
                 assert!(
@@ -684,7 +684,12 @@ impl PW {
         .unwrap();
         let id = self
             .vmos
-            .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT)
+            .create_in(
+                &mut self.jobs,
+                pages,
+                kcore::job::JobId::ROOT,
+                self.vmos.host_uids(1),
+            )
             .unwrap();
         let vh = kcore::ipc::vmo_object_create_in(
             &mut self.objs.cx(),
@@ -716,7 +721,7 @@ impl PW {
                 any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
-                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
+                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
                         assert!(
@@ -1039,14 +1044,15 @@ fn uworld(created: bool) -> UW {
         (2, CODE + 0x10_000, Perms::RW.user()),
         (1, REC, Perms::RW.user()),
     ] {
-        let v = vmos.create(&mut jobs, 1);
+        let v = vmos.create(&mut jobs, 1).id;
+        let vr_v = vmos.vr(v);
         us.shared
             .procs
             .get(&pid)
             .unwrap()
             .aspace
             .held_mut()
-            .map_region(&mut vmos, at, 1, v, 0, perms)
+            .map_region(&mut vmos, at, 1, vr_v, 0, perms)
             .unwrap();
     }
     let p = us.shared.procs.get(&1).unwrap();
@@ -1087,10 +1093,15 @@ impl UW {
                 any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
-                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
+                        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
                         ksys::job_object_destroyed(&mut self.us, &mut self.jobs, &j)
+                    }
+                    // (AVR2: a read request's last handle went; its destruction is the close of AR1, which frees the record and credits the job)
+                    kcore::ipc::KObj::ReadRequest(r) => {
+                        let mut env = ksys::pager::HostEnv::new(&self.us, &self.jobs);
+                        ksys::aread::close(&mut env, r.addr);
                     }
                     _ => {}
                 }
@@ -1625,6 +1636,124 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::N,
             teardown: pager_teardown,
         },
+        // AVR2: `vmo_read_async` is reportable: the record, its buffer, the object, its handle and the first step's staging each may fail, and the call says NO_MEMORY with
+        // nothing charged and nothing made (the root job's usage is read back at the end); the request that the repeated call made goes with its handle at the end
+        UScenario {
+            name: "vmo_read_async",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                (
+                    |w, _| {
+                        let [_, _, sh, _] = PAGER.with(|p| p.get());
+                        let p = w.us.shared.procs.get(&1).unwrap();
+                        let made = {
+                            let mut mem =
+                                kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                            ksys::aread::create_in(
+                                &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                                (&p.handles, kcore::job::JobId::ROOT),
+                                &mut mem,
+                                (7, 3),
+                                &[sh, 0, 8, 0, 0, 0],
+                            )?
+                        };
+                        // (the first step's allocation, the staging, is the request's outcome and not the call's: the next scenario sweeps it)
+                        EXEMPT.fetch_add(1, Ordering::Relaxed);
+                        let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                        let mut mem =
+                            kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                        ksys::aread::first_step(&mut env, &mut mem, made.addr, true);
+                        PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                        EXEMPT.fetch_sub(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
+            teardown: pager_teardown,
+        },
+        // AVR2: the step allocates nothing (it copies through a chunk on the stack into the request's own buffer, an ender's step may not fail for want of memory): it completes
+        // with the page's bytes with every allocation failing (class N)
+        UScenario {
+            name: "vmo_read_async_step",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                let [_, _, sh, _] = PAGER.with(|p| p.get());
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let made = {
+                    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                    ksys::aread::create_in(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        (&p.handles, kcore::job::JobId::ROOT),
+                        &mut mem,
+                        (7, 3),
+                        &[sh, 0, 8, 0, 0, 0],
+                    )
+                    .unwrap()
+                };
+                (
+                    |w, addr| {
+                        let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                        let mut mem =
+                            kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                        ksys::aread::first_step(&mut env, &mut mem, addr as usize, true);
+                        PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                        match klock::waitlist::req_at(addr as usize).outcome() {
+                            Some(Ok(())) => Ok(()),
+                            other => panic!("the stepped request is not complete OK: {other:?}"),
+                        }
+                    },
+                    made.addr as u64,
+                )
+            },
+            class: Class::N,
+            teardown: pager_teardown,
+        },
+        // AVR2: `vmo_read_result`'s one allocation (the room for the bytes, made with no lock held) is reportable: NO_MEMORY, and the same call again succeeds
+        UScenario {
+            name: "vmo_read_result",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                let [_, _, sh, _] = PAGER.with(|p| p.get());
+                let p = w.us.shared.procs.get(&1).unwrap();
+                let made = {
+                    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                    ksys::aread::create_in(
+                        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+                        (&p.handles, kcore::job::JobId::ROOT),
+                        &mut mem,
+                        (7, 3),
+                        &[sh, 0, 8, 0, 0, 0],
+                    )
+                    .unwrap()
+                };
+                let mut env = PAGER_ENV.with(|v| v.borrow_mut().take()).unwrap();
+                let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+                ksys::aread::first_step(&mut env, &mut mem, made.addr, true);
+                PAGER_ENV.with(|v| *v.borrow_mut() = Some(env));
+                (
+                    |w, h| {
+                        let p = w.us.shared.procs.get(&1).unwrap();
+                        let out = ksys::aread::result_in(
+                            &w.us.shared.reg,
+                            &p.handles,
+                            abi::Handle(h),
+                            8,
+                        )?;
+                        assert_eq!((out.outcome, out.actual), (0, 8));
+                        assert!(out.bytes.iter().all(|&b| b == 0x42));
+                        Ok(())
+                    },
+                    made.handle.0,
+                )
+            },
+            class: Class::R,
+            teardown: pager_teardown,
+        },
         // OSP5 item 4 (KT9): the last handle to a pager went; its object's body brings the kernel's end of its request channel, so the cleanup
         // (`pager_destroyed`: every wait fails, the end is closed) looks nothing up and allocates nothing
         UScenario {
@@ -1808,7 +1937,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     while !aspace.destroy_tables_chunk(&mut w.mm, 64) {}
     aspace.finish_destroy_user(&mut w.mm);
     while let Some(id) = process.lock().vmos.pop() {
-        let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+        let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
     }
     // the credits, and the end
     let job = process.job;
@@ -1861,10 +1990,15 @@ fn pager_setup(w: &mut UW) {
         )
         .unwrap()
     };
-    let vmo = w
-        .vmos
-        .create_pager_in(&mut w.jobs, 8, JobId::ROOT, (id, Some(pobj)), 0x77);
-    let src = w.vmos.create(&mut w.jobs, 2);
+    let vmo = w.vmos.create_pager_in(
+        &mut w.jobs,
+        8,
+        JobId::ROOT,
+        (id, Some(pobj)),
+        0x77,
+        w.vmos.host_uids(1),
+    );
+    let src = w.vmos.create(&mut w.jobs, 2).id;
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
         .unwrap();
@@ -1881,7 +2015,7 @@ fn pager_setup(w: &mut UW) {
         .0
     };
     let vh = handle(w, vmo, Rights::PAGER_VMO);
-    let sh = handle(w, src, Rights::VMO);
+    let sh = handle(w, w.vmos.vr(src), Rights::VMO);
     let mut env = ksys::pager::HostEnv::new(&w.us, &w.jobs);
     for (tid, page) in [(10, 3), (11, 4)] {
         let node = Box::new(kcore::pager::WaitNode::new(tid, vmo, page));
@@ -1942,7 +2076,7 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
         match o {
             kcore::ipc::KObj::Pager(b) => body = Some(b),
             kcore::ipc::KObj::Vmo(id) => {
-                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j),
             _ => {}
@@ -2147,6 +2281,18 @@ fn iscenarios() -> Vec<IScenario> {
                 }
             },
         },
+        // (IOL6) a map whose range goes above the allocator's first chunk: the chunk is charged and made between two holds, and refused whole
+        IScenario {
+            name: "iodomain_map_above_the_made_chunks",
+            run: |h, go| {
+                const PAGES: u64 = 30_721; // from page 2048 of the window: one page into the second chunk
+                h.w.vmos.set_dma_total_cap(40_000);
+                let (_, d, v) = idomain(h, PAGES);
+                if let Ok((Some(io), _)) = go(h, nr::IODOMAIN_MAP, [d, v, 0, PAGES, 1, 0]) {
+                    let _ = go(h, nr::IODOMAIN_UNMAP, [d, io, PAGES, 0, 0, 0]);
+                }
+            },
+        },
         IScenario {
             name: "iodomain_destroy_with_mappings",
             run: |h, go| {
@@ -2238,10 +2384,16 @@ fn ichild(name: &str, n: usize, persist: bool) {
         .find(|s| s.name == name)
         .expect("scenario");
     let mem = IoMem::default();
-    let mut h = Host::new(&mem);
+    let mut h = if name == "iodomain_map_above_the_made_chunks" {
+        // (a DMA VMO of a chunk's worth of pages: more frames than the usual host has)
+        Host::with_world(&mem, common::world_with_frames(64, 40_000))
+    } else {
+        Host::new(&mem)
+    };
     h.w.poke(BASE, &[0; 64]); // (the scenarios' scratch page, committed before the free frames are counted)
     let free = h.w.mm.db.free_count();
     let free_ids = h.ids.free_total();
+    let kernel_bytes = h.kernel_bytes(kcore::job::JobId::ROOT);
     PERSIST.store(usize::from(persist), Ordering::Relaxed);
     let mut made = 0;
     start(n);
@@ -2330,6 +2482,12 @@ fn ichild(name: &str, n: usize, persist: bool) {
             "scenario {name}, failing allocation {n}: the root job still holds {used} of {r:?}"
         );
     }
+    // (IOL6: the chunks of a domain's I/O address allocator, charged to the job by the maps that made them, are credited with the domain)
+    assert_eq!(
+        h.kernel_bytes(kcore::job::JobId::ROOT),
+        kernel_bytes,
+        "scenario {name}, failing allocation {n}: kernel bytes still charged"
+    );
     assert_eq!(
         h.w.mm.db.free_count(),
         free,

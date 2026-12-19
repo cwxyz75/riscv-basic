@@ -1,4 +1,4 @@
-//! OMM1: `klock::waitlist`, the intrusive list of a pager's waiters (nodes on the waiters' own stacks, under the pager's lock), under loom and on the host
+//! OMM1, AVR1: `klock::waitlist`, the intrusive index of a pager's waiters (nodes on the waiters' own stacks, under the pager's lock), under loom and on the host
 //! under Miri.
 //!
 //! Checked:
@@ -10,8 +10,8 @@
 //!
 //!   RUSTFLAGS="--cfg loom" cargo test -p klock --release --test waitlist --target-dir target/loom
 //!   cargo +nightly miri test -p klock --test waitlist
-use kcore::pager::{self, WaitHead, WaitNode, Waiters, BATCH};
-use klock::waitlist::WaitList;
+use kcore::pager::{self, PagerIndex, WaitHead, WaitNode, BATCH};
+use klock::waitlist::{WaitIndex, WaitList};
 
 #[cfg(loom)]
 use loom::{
@@ -49,96 +49,83 @@ impl Park {
     }
 }
 
-/// The order of the linked nodes' threads.
-#[cfg(not(loom))]
-fn order(head: &mut WaitHead) -> Vec<u64> {
-    // SAFETY: the test owns the head and every node linked through it outlives this look.
-    let l = unsafe { WaitList::new(head) };
-    let mut out = Vec::new();
-    let mut cur = l.first();
-    while let Some(id) = cur {
-        out.push(l.node(id).0);
-        cur = l.next(id);
-    }
-    out
+fn vmo(u: u64) -> kcore::aspace::VmoRef {
+    kcore::aspace::VmoRef { id: u, uid: u }
 }
 
+/// Link, cancel and end over the real index (nodes on the test's heap, ids their addresses): the ring of a page in arrival order, a cancel of the middle, the
+/// first and the last, and `remove_own` of a node not in the index.
 #[cfg(not(loom))]
 #[test]
-fn the_list_is_a_fifo_and_unlinks_anywhere() {
-    let mut head = WaitHead::new();
+fn the_index_links_cancels_and_ends_anywhere() {
+    let mut head = PagerIndex::new();
     let nodes: Vec<Box<WaitNode>> = (1..=4)
-        .map(|t| Box::new(WaitNode::new(t, 7, t % 2)))
+        .map(|t| Box::new(WaitNode::new(t, vmo(7), t % 2)))
         .collect();
     {
-        // SAFETY: the nodes are boxed here and outlive the list's use; each is unlinked before it is dropped.
-        let mut l = unsafe { WaitList::new(&mut head) };
+        // SAFETY: the nodes are boxed here and outlive the index's use; each is taken out before it is dropped.
+        let mut l = unsafe { WaitIndex::new(&mut head) };
         for n in &nodes {
-            pager::link(&mut l, WaitList::id_of(n));
+            pager::link(&mut l, WaitIndex::id_of(n));
         }
+        assert_eq!(pager::count(&l), 4);
     }
-    assert_eq!(order(&mut head), vec![1, 2, 3, 4]);
     {
         // SAFETY: as above.
-        let mut l = unsafe { WaitList::new(&mut head) };
+        let mut l = unsafe { WaitIndex::new(&mut head) };
         assert!(l.remove_own(&nodes[1]), "a middle node");
-        assert!(!l.remove_own(&nodes[1]), "not on the list any more");
-    }
-    assert_eq!(order(&mut head), vec![1, 3, 4]);
-    {
-        // SAFETY: as above.
-        let mut l = unsafe { WaitList::new(&mut head) };
+        assert!(!l.remove_own(&nodes[1]), "not in the index any more");
         assert!(l.remove_own(&nodes[0]), "the first");
         assert!(l.remove_own(&nodes[3]), "the last");
-    }
-    assert_eq!(order(&mut head), vec![3]);
-    {
-        // SAFETY: as above.
-        let mut l = unsafe { WaitList::new(&mut head) };
-        let mut out = [0u64; BATCH];
-        assert_eq!(pager::end_where(&mut l, &|_, _| true, 1, &mut out), 1);
-        assert_eq!(out[0], 3);
+        assert_eq!(pager::count(&l), 1);
+        let mut out = [pager::Woken::default(); BATCH];
+        assert_eq!(pager::end_all(&mut l, 1, &mut out), 1);
+        assert_eq!(out[0].tid, 3);
     }
     assert!(head.is_empty());
     assert_eq!(nodes[2].result(), Some(Ok(())));
     assert!(nodes.iter().all(|n| !n.is_linked()));
 }
 
-/// The once-per-page rule on the real list: the first waiter of a page carries its request, a later one none; a cancel passes it on.
+/// The once-per-page rule on the real index: the first waiter of a page carries its request, a later one none; a cancel passes it on.
 #[cfg(not(loom))]
 #[test]
 fn the_first_waiter_of_a_page_carries_its_request() {
-    let mut head = WaitHead::new();
-    let a = Box::new(WaitNode::new(1, 7, 0));
-    let b = Box::new(WaitNode::new(2, 7, 0));
-    let c = Box::new(WaitNode::new(3, 7, 1));
-    // SAFETY: the nodes outlive the list's use and are unlinked before they are dropped.
-    let mut l = unsafe { WaitList::new(&mut head) };
-    assert!(pager::link(&mut l, WaitList::id_of(&a)));
-    assert!(!pager::link(&mut l, WaitList::id_of(&b)));
-    assert!(pager::link(&mut l, WaitList::id_of(&c)));
-    assert_eq!(pager::claim(&mut l), Some((7, 0)));
+    let mut head = PagerIndex::new();
+    let a = Box::new(WaitNode::new(1, vmo(7), 0));
+    let b = Box::new(WaitNode::new(2, vmo(7), 0));
+    let c = Box::new(WaitNode::new(3, vmo(7), 1));
+    // SAFETY: the nodes outlive the index's use and are taken out before they are dropped.
+    let mut l = unsafe { WaitIndex::new(&mut head) };
+    assert!(pager::link(&mut l, WaitIndex::id_of(&a)));
+    assert!(!pager::link(&mut l, WaitIndex::id_of(&b)));
+    assert!(pager::link(&mut l, WaitIndex::id_of(&c)));
+    assert_eq!(pager::claim(&mut l), Some((vmo(7), 0)));
     assert_eq!(pager::claim(&mut l), None, "one claim at a time");
     assert!(
         l.remove_own(&a),
         "the carrier leaves while its request is written"
     );
     assert_eq!(
-        b.req(),
-        pager::REQ_SENDING,
+        b.word(pager::Field::Req),
+        usize::from(pager::REQ_SENDING),
         "the next waiter of the page holds it"
     );
-    pager::claim_done(&mut l, (7, 0), false);
-    assert_eq!(b.req(), pager::REQ_UNSENT, "not written: unsent again");
+    pager::claim_done(&mut l, (vmo(7), 0), false);
+    assert_eq!(
+        b.word(pager::Field::Req),
+        usize::from(pager::REQ_UNSENT),
+        "not written: unsent again"
+    );
     assert_eq!(pager::pending_pages(&l), 2);
-    let mut out = [0u64; BATCH];
-    assert_eq!(pager::end_where(&mut l, &|_, _| true, 1, &mut out), 2);
+    let mut out = [pager::Woken::default(); BATCH];
+    assert_eq!(pager::end_all(&mut l, 1, &mut out), 2);
 }
 
 /// Waiters on threads link a node each (on the heap here, freed by their owner the moment its result is seen), an ender ends them all, and one waiter
 /// cancels its own if it is still linked. Every node ends once, nothing is left linked, and no node is touched after its owner freed it.
 fn model() {
-    let head = Arc::new(Mutex::new(WaitHead::new()));
+    let head = Arc::new(Mutex::new(PagerIndex::new()));
     let ended = Arc::new(Mutex::new(Vec::<u64>::new()));
     let parks = Arc::new([Park::new(), Park::new()]);
     // (each waiter says when it has linked: the main thread's last end comes after both links)
@@ -147,18 +134,22 @@ fn model() {
     for tid in 1..=2u64 {
         let (head, parks, linked) = (head.clone(), parks.clone(), linked.clone());
         ws.push(thread::spawn(move || {
-            let node = Box::new(WaitNode::new(tid, 7, 0));
+            let node = Box::new(WaitNode::new(
+                tid,
+                kcore::aspace::VmoRef { id: 7, uid: 7 },
+                0,
+            ));
             {
                 let mut h = head.lock().unwrap();
                 // SAFETY: the head is under its mutex; the node is freed only after its result is seen, or after it was taken off below.
-                let mut l = unsafe { WaitList::new(&mut h) };
-                pager::link(&mut l, WaitList::id_of(&node));
+                let mut l = unsafe { WaitIndex::new(&mut h) };
+                pager::link(&mut l, WaitIndex::id_of(&node));
             }
             if tid == 2 {
                 // (a cancel: its own node off the list if an ender did not take it first)
                 let mut h = head.lock().unwrap();
                 // SAFETY: as above.
-                let mut l = unsafe { WaitList::new(&mut h) };
+                let mut l = unsafe { WaitIndex::new(&mut h) };
                 if l.remove_own(&node) {
                     drop(h);
                     linked[1].wake();
@@ -187,15 +178,15 @@ fn model() {
         let (head, ended) = (head.clone(), ended.clone());
         thread::spawn(move || {
             for _ in 0..3 {
-                let mut out = [0u64; BATCH];
+                let mut out = [pager::Woken::default(); BATCH];
                 let n = {
                     let mut h = head.lock().unwrap();
                     // SAFETY: as above.
-                    let mut l = unsafe { WaitList::new(&mut h) };
-                    pager::end_where(&mut l, &|_, _| true, 1, &mut out)
+                    let mut l = unsafe { WaitIndex::new(&mut h) };
+                    pager::end_all(&mut l, 1, &mut out)
                 };
                 // (the wakes would be made here, after the lock: by id, never through the nodes)
-                ended.lock().unwrap().extend_from_slice(&out[..n]);
+                ended.lock().unwrap().extend(out[..n].iter().map(|w| w.tid));
                 thread::yield_now();
             }
         })
@@ -205,13 +196,13 @@ fn model() {
     linked[1].wait();
     // (a last end with the ender done and both waiters linked: a node linked after the ender's last look is ended now)
     {
-        let mut out = [0u64; BATCH];
+        let mut out = [pager::Woken::default(); BATCH];
         let mut h = head.lock().unwrap();
         // SAFETY: as above.
-        let mut l = unsafe { WaitList::new(&mut h) };
-        let n = pager::end_where(&mut l, &|_, _| true, 1, &mut out);
+        let mut l = unsafe { WaitIndex::new(&mut h) };
+        let n = pager::end_all(&mut l, 1, &mut out);
         drop(h);
-        ended.lock().unwrap().extend_from_slice(&out[..n]);
+        ended.lock().unwrap().extend(out[..n].iter().map(|w| w.tid));
     }
     assert!(
         head.lock().unwrap().is_empty(),
@@ -261,7 +252,12 @@ fn fence_sleepers_join_and_an_end_collects_its_vmos_only() {
     let mut head = WaitHead::new();
     let nodes: Vec<Box<FenceSleeper>> = [(1, 7), (2, 8), (3, 7), (4, 7)]
         .iter()
-        .map(|&(t, v)| Box::new(FenceSleeper::new(t, v)))
+        .map(|&(t, v)| {
+            Box::new(FenceSleeper::new(
+                t,
+                kcore::aspace::VmoRef { id: v, uid: v },
+            ))
+        })
         .collect();
     // SAFETY: the nodes outlive the list's use and are unlinked before they are dropped.
     let mut l: WaitList<'_, FenceSleeper> = unsafe { WaitList::new(&mut head) };
@@ -281,10 +277,16 @@ fn fence_sleepers_join_and_an_end_collects_its_vmos_only() {
     assert!(!nodes[2].is_linked() && !nodes[2].is_woken());
     // (linked at the front: the newest first)
     let mut out = [0u64; 1];
-    assert_eq!(fence::collect(&mut l, &[7], &mut out), 1);
+    assert_eq!(
+        fence::collect(&mut l, &[kcore::aspace::VmoRef { id: 7, uid: 7 }], &mut out),
+        1
+    );
     assert_eq!(out, [4]);
     let mut out = [0u64; fence::BATCH];
-    assert_eq!(fence::collect(&mut l, &[7], &mut out), 1);
+    assert_eq!(
+        fence::collect(&mut l, &[kcore::aspace::VmoRef { id: 7, uid: 7 }], &mut out),
+        1
+    );
     assert_eq!(out[0], 1);
     assert!(nodes[0].is_woken() && nodes[3].is_woken() && !nodes[1].is_woken());
     assert!(l.contains(&nodes[1]), "the other VMO's sleeper stays");

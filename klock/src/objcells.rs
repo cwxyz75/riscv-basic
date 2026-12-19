@@ -107,6 +107,15 @@ fn take<X, M: Machine>(lock: &Spin<X, M>) -> Guard<'_, X, M> {
     }
     // (the host's order oracle: no slot under a class after it, `kcore::order`)
     kcore::order::check_slot();
+    // (under shuttle the threads are real, interleaved at every atomic: a take that finds the lock held yields until its holder lets go, as a spin does on the machine)
+    #[cfg(shuttle)]
+    loop {
+        if let Some(g) = lock.try_lock() {
+            return g;
+        }
+        kcore::sync::spin_loop(); // (shuttle's: a yield)
+    }
+    #[cfg(not(shuttle))]
     match lock.try_lock() {
         Some(g) => g,
         #[allow(clippy::panic)]

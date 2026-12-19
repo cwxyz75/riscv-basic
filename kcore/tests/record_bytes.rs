@@ -138,23 +138,32 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         space.set_meter(JobId::ROOT);
         // (the space's map of regions, and the store's first chunk, before the count: a region made and unmapped leaves them in place)
-        let warm = vmos.create(&mut jobs, 1);
+        let warm = vmos.create(&mut jobs, 1).id;
         space.reserve_regions(&mut jobs, 1).unwrap();
+        let vr_6011 = vmos.vr(warm);
         space
-            .map_region(&mut vmos, 0x10_0000, 1, warm, 0, READ)
+            .map_region(&mut vmos, 0x10_0000, 1, vr_6011, 0, READ)
             .unwrap();
         let mut ids = Vec::with_capacity(n as usize);
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for i in 0..n {
             vmos.reserve_one().unwrap();
-            let id = vmos.create(&mut jobs, 1);
+            let id = vmos.create(&mut jobs, 1).id;
             vmos.set_name(id, a_name()).unwrap();
             vmos.commit(&mut mm, &mut jobs, id, 0, 1).unwrap();
             // (mapped twice: the second mapping's `reserve` makes the list's spare chunk, which every list with an entry keeps)
             for k in 0..2 {
                 space.reserve_regions(&mut jobs, 1).unwrap();
+                let vr_6714 = vmos.vr(id);
                 space
-                    .map_region(&mut vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, id, 0, READ)
+                    .map_region(
+                        &mut vmos,
+                        0x20_0000 + (2 * i + k) * 0x2000,
+                        1,
+                        vr_6714,
+                        0,
+                        READ,
+                    )
                     .unwrap();
             }
             ids.push(id);
@@ -177,10 +186,10 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
     let pages = 64 * 200;
     // (the store's first block, before the count: a VMO made earlier left it)
     vmos.reserve_one().unwrap();
-    let _warm = vmos.create(&mut jobs, 1);
+    let _warm = vmos.create(&mut jobs, 1).id;
     let (h0, k0) = (held(), kernel_bytes(&jobs));
     vmos.reserve_one().unwrap();
-    let id = vmos.create(&mut jobs, pages);
+    let id = vmos.create(&mut jobs, pages).id;
     vmos.set_name(id, a_name()).unwrap();
     for chunk in 0..200 {
         vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
@@ -192,6 +201,43 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
         heap <= paid,
         "200 leaves hold {heap} heap bytes, charged {paid} (LEAF_BYTES {LEAF_BYTES})"
     );
+}
+
+/// VID3: a parent's set of children (`kids::Kids`: two inline, then a map) and a hidden node's are paid for by the VMOs' records. Families of one parent with `c`
+/// PRIVATE children (c = 1, 2, 3, 10, 100), and of a source with `c` SNAPSHOTs (a hidden node for each), built and counted as the VMOs above: the heap they hold
+/// is at most what their records are charged, the parent and each child at `VMO_RECORD_BYTES`.
+#[test]
+fn a_set_of_children_pays_for_what_it_holds() {
+    use kcore::aspace::ChildMode;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in [ChildMode::Private, ChildMode::Snapshot] {
+        for c in [1u64, 2, 3, 10, 100] {
+            let mut jobs = Jobs::new();
+            let mut vmos = Vmos::new();
+            let warm = vmos.create(&mut jobs, 1).id;
+            let _ = warm;
+            let (h0, k0) = (held(), kernel_bytes(&jobs));
+            vmos.reserve_one().unwrap();
+            let src = vmos.create(&mut jobs, 4).id;
+            let mut made = 1u64;
+            for _ in 0..c {
+                vmos.reserve_n(2).unwrap();
+                let ch = vmos
+                    .child_prepare(&mut jobs, src, 0, 4, JobId::ROOT, mode, vmos.host_uids(2))
+                    .unwrap();
+                vmos.child_attach(&mut jobs, ch.id, src, 0, 4, mode);
+                // (a SNAPSHOT makes a hidden node as well: a record the child's charge pays for, which the count holds with the rest)
+                made += 1;
+            }
+            let heap = held() - h0;
+            let paid = kernel_bytes(&jobs) - k0 + (made * VMO_RECORD_BYTES) as i64;
+            println!("{mode:?} source with {c} children: heap {heap}, charged {paid}");
+            assert!(
+                heap <= paid,
+                "{mode:?} with {c} children hold {heap} heap bytes and are charged {paid} (VMO_RECORD_BYTES {VMO_RECORD_BYTES})"
+            );
+        }
+    }
 }
 
 /// T305 B: a VMO made is a family made (`vmo_create`'s `fresh`), so its record pays for the family too: its store's first chunk of slots and
@@ -213,10 +259,11 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let mut acc = fams.access(&mut mm, &mut jobs);
             let f = acc.fresh().unwrap();
             f.vmos.reserve_one().unwrap();
-            let warm = f.vmos.create(f.jobs, 1);
+            let warm = f.vmos.create(f.jobs, 1).id;
+            let vr_warm = f.vmos.vr(warm);
             space.reserve_regions(f.jobs, 1).unwrap();
             space
-                .map_region(f.vmos, 0x10_0000, 1, warm, 0, READ)
+                .map_region(f.vmos, 0x10_0000, 1, vr_warm, 0, READ)
                 .unwrap();
         }
         let (h0, k0) = (held(), kernel_bytes(&jobs));
@@ -224,13 +271,14 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let mut acc = fams.access(&mut mm, &mut jobs);
             let f = acc.fresh().unwrap();
             f.vmos.reserve_one().unwrap();
-            let id = f.vmos.create(f.jobs, 1);
+            let id = f.vmos.create(f.jobs, 1).id;
             f.vmos.set_name(id, a_name()).unwrap();
             f.vmos.commit(f.mm, f.jobs, id, 0, 1).unwrap();
+            let vr_id = f.vmos.vr(id);
             for k in 0..2 {
                 space.reserve_regions(f.jobs, 1).unwrap();
                 space
-                    .map_region(f.vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, id, 0, READ)
+                    .map_region(f.vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, vr_id, 0, READ)
                     .unwrap();
             }
         }
@@ -262,38 +310,49 @@ fn a_regions_record_pays_for_its_entries() {
         let mut vmos = Vmos::new();
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         space.set_meter(JobId::ROOT);
-        let one = vmos.create(&mut jobs, 1);
+        let one = vmos.create(&mut jobs, 1).id;
         let mut own = Vec::new();
         // (each VMO's first two mappings, in another space: a list's first chunk and its spare are its VMO's record, `a_vmos_record_and_leaves_pay_for_what_it_holds`)
         let mut first = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         first.set_meter(JobId::ROOT);
         for i in 0..n {
             vmos.reserve_one().unwrap();
-            let v = vmos.create(&mut jobs, 1);
+            let v = vmos.create(&mut jobs, 1).id;
             vmos.set_name(v, a_name()).unwrap();
             for k in 0..2 {
                 first.reserve_regions(&mut jobs, 1).unwrap();
+                let vr_12327 = vmos.vr(v);
                 first
-                    .map_region(&mut vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, v, 0, READ)
+                    .map_region(
+                        &mut vmos,
+                        0x20_0000 + (2 * i + k) * 0x2000,
+                        1,
+                        vr_12327,
+                        0,
+                        READ,
+                    )
                     .unwrap();
             }
             own.push(v);
         }
         first.reserve_regions(&mut jobs, 1).unwrap();
+        let vr_12545 = vmos.vr(one);
         first
-            .map_region(&mut vmos, 0x10_0000, 1, one, 0, READ)
+            .map_region(&mut vmos, 0x10_0000, 1, vr_12545, 0, READ)
             .unwrap();
         // (the space's first region: the map's first chunk is the process's record)
         space.reserve_regions(&mut jobs, 1).unwrap();
+        let vr_12793 = vmos.vr(one);
         space
-            .map_region(&mut vmos, 0x10_0000, 1, one, 0, READ)
+            .map_region(&mut vmos, 0x10_0000, 1, vr_12793, 0, READ)
             .unwrap();
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for i in 0..n {
             let v = if shared { one } else { own[i as usize] };
             space.reserve_regions(&mut jobs, 1).unwrap();
+            let vr_13123 = vmos.vr(v);
             space
-                .map_region(&mut vmos, 0x20_0000 + i * 0x2000, 1, v, 0, READ)
+                .map_region(&mut vmos, 0x20_0000 + i * 0x2000, 1, vr_13123, 0, READ)
                 .unwrap();
         }
         let heap = held() - h0;
@@ -322,20 +381,22 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         space.set_meter(JobId::ROOT);
         vmos.reserve_one().unwrap();
-        let id = vmos.create(&mut jobs, 1);
+        let id = vmos.create(&mut jobs, 1).id;
         vmos.set_name(id, a_name()).unwrap();
         // (the first two mappings before the count: the maps' first chunks and spares are the records')
         for k in 0..2 {
             space.reserve_regions(&mut jobs, 1).unwrap();
+            let vr_14798 = vmos.vr(id);
             space
-                .map_region(&mut vmos, 0x10_0000 + k * 0x2000, 1, id, 0, READ)
+                .map_region(&mut vmos, 0x10_0000 + k * 0x2000, 1, vr_14798, 0, READ)
                 .unwrap();
         }
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for i in 0..peak {
             space.reserve_regions(&mut jobs, 1).unwrap();
+            let vr_15081 = vmos.vr(id);
             space
-                .map_region(&mut vmos, 0x100_0000 + i * 0x2000, 1, id, 0, READ)
+                .map_region(&mut vmos, 0x100_0000 + i * 0x2000, 1, vr_15081, 0, READ)
                 .unwrap();
         }
         for i in 0..peak {
@@ -356,18 +417,19 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         let mut jobs = Jobs::new();
         let mut vmos = Vmos::new();
         vmos.reserve_one().unwrap();
-        let _warm = vmos.create(&mut jobs, 1);
+        let _warm = vmos.create(&mut jobs, 1).id;
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         vmos.reserve_one().unwrap();
         // (a RESERVE VMO: an ordinary one keeps its leaves' charge, `leaf_floor`, so its index shrinking would show nothing)
         let id = vmos
-            .create_with(&mut jobs, 64 * peak, JobId::ROOT, true)
+            .create_with(&mut jobs, 64 * peak, JobId::ROOT, true, vmos.host_uids(1))
             .unwrap();
         for chunk in 0..peak {
-            vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
+            vmos.commit(&mut mm, &mut jobs, id.id, chunk * 64, 1)
+                .unwrap();
         }
         assert_eq!(
-            vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, (peak - 2) * 64),
+            vmos.decommit(&mut mm, &mut jobs, id.id, 2 * 64, (peak - 2) * 64),
             Ok(peak - 2)
         );
         let heap = held() - h0;

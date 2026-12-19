@@ -73,11 +73,13 @@ fn check(leaves: u64, order: &[u64]) {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 64 * leaves, job).unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 64 * leaves, job, vmos.host_uids(1))
+        .unwrap();
     let promised = vmos.promised_bytes();
     TAKEN.with(|t| t.set(0));
     for (n, &leaf) in order.iter().enumerate() {
-        vmos.write(&mut mm, &mut jobs, id, leaf * 64 * FRAME, &[1])
+        vmos.write(&mut mm, &mut jobs, id.id, leaf * 64 * FRAME, &[1])
             .unwrap();
         let taken = TAKEN.with(Cell::get);
         let released = promised - vmos.promised_bytes();

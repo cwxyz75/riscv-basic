@@ -4,7 +4,7 @@
 //! a root of several contiguous ones, a free that the database refuses).
 use iommucore::TableFrames;
 use kcore::frame::FrameDb;
-use kcore::iodomain::{IoFrames, ROOT_FRAMES};
+use kcore::iodomain::{IoFrames, MSI_FRAMES, ROOT_FRAMES};
 use ksys::iodomain::{io_frames, DbFrames};
 
 mod common;
@@ -17,7 +17,7 @@ fn the_frames_the_iommu_holds_are_counted_exactly_as_they_are_taken_and_given_ba
     let total = db.free_count();
     assert_eq!(io_frames(), 0, "nothing is held at the start");
     let mut tables = Vec::new();
-    let root;
+    let (root, msi);
     {
         let mut f = DbFrames {
             db: &mut db,
@@ -31,10 +31,14 @@ fn the_frames_the_iommu_holds_are_counted_exactly_as_they_are_taken_and_given_ba
         // a root: several contiguous frames at once
         root = f.alloc_root().expect("a root");
         assert_eq!(io_frames(), 3 + ROOT_FRAMES);
+        // an MSI page table: eight contiguous frames, aligned to their 32 KiB (IOL5)
+        msi = f.alloc_msi().expect("an MSI table");
+        assert_eq!(msi % (MSI_FRAMES * 4096), 0, "aligned to its size");
+        assert_eq!(io_frames(), 3 + ROOT_FRAMES + MSI_FRAMES);
     }
     assert_eq!(
         total - db.free_count(),
-        (3 + ROOT_FRAMES) as usize,
+        (3 + ROOT_FRAMES + MSI_FRAMES) as usize,
         "the count is the frames taken from the database"
     );
     {
@@ -53,6 +57,8 @@ fn the_frames_the_iommu_holds_are_counted_exactly_as_they_are_taken_and_given_ba
         for pa in tables.drain(..) {
             f.free(pa);
         }
+        assert_eq!(io_frames(), ROOT_FRAMES + MSI_FRAMES);
+        f.free_msi(msi);
         assert_eq!(io_frames(), ROOT_FRAMES);
         f.free_root(root);
         assert_eq!(io_frames(), 0, "everything given back");
@@ -69,6 +75,10 @@ fn the_frames_the_iommu_holds_are_counted_exactly_as_they_are_taken_and_given_ba
         mem: &mem,
     };
     assert!(f.alloc_root().is_none(), "no contiguous room for a root");
+    assert!(
+        f.alloc_msi().is_none(),
+        "no contiguous room for an MSI table"
+    );
     assert_eq!(io_frames(), 0, "a refused root is not counted");
     let a = f.alloc().unwrap();
     let b = f.alloc().unwrap();

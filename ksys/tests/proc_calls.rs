@@ -40,10 +40,10 @@ struct Tlb {
     /// Take a SNAPSHOT's walk to run after the section, as the kernel does (T335 C): the tests that run each section as the kernel runs it.
     defer_snapshots: bool,
     /// The SNAPSHOT `(source, child)` whose walk a section left.
-    snapshot: Option<(u64, u64)>,
+    snapshot: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
 }
 impl Machine for Tlb {
-    fn defer_snapshot(&mut self, sc: (u64, u64)) -> bool {
+    fn defer_snapshot(&mut self, sc: (kcore::aspace::VmoRef, kcore::aspace::VmoRef)) -> bool {
         if self.defer_snapshots {
             self.snapshot = Some(sc);
         }
@@ -221,7 +221,10 @@ impl W {
         .0
     }
     fn vmo(&mut self, pages: u64, job: JobId) -> u64 {
-        let id = self.vmos.create_in(&mut self.jobs, pages, job).unwrap();
+        let id = self
+            .vmos
+            .create_in(&mut self.jobs, pages, job, self.vmos.host_uids(1))
+            .unwrap();
         let p = self.procs.get(&1).unwrap();
 
         ipc::vmo_object_create_in(
@@ -241,7 +244,7 @@ impl W {
     fn vmo_and_id_with(&mut self, pages: u64, job: JobId, reserve: bool) -> (u64, u64) {
         let id = self
             .vmos
-            .create_with(&mut self.jobs, pages, job, reserve)
+            .create_with(&mut self.jobs, pages, job, reserve, self.vmos.host_uids(1))
             .unwrap();
         let p = self.procs.get(&1).unwrap();
         let h = ipc::vmo_object_create_in(
@@ -252,7 +255,7 @@ impl W {
         )
         .unwrap()
         .0;
-        (h, id)
+        (h, id.id)
     }
     fn call(&mut self, n: usize, a: [u64; 6]) -> Reply {
         let mut c = PCtx {
@@ -1069,14 +1072,67 @@ fn thread_target_and_set_sched_rows() {
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 2)),
-        Err(Status::InvalidArgs)
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 4)),
+        Err(Status::InvalidArgs),
+        "a flag that is not defined"
     );
     assert_eq!(
         ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 1))
-            .map(|t| (t.tid, t.prio, t.flags)),
-        Ok((other, 5, 1))
+            .map(|t| (t.tid, t.prio, t.flags, t.slack)),
+        Ok((other, 5, 1, None))
     );
+    // T363, VID6: the SLACK flag (`a3` is the slack, nanoseconds; priority 0 keeps the priority and the round-robin bit; `u64::MAX` is refused)
+    let sl = |prio, flags, slack| [th.0, prio, flags, slack, 0, 0];
+    let tgt = |w: &mut W, args| {
+        ksys::thread_set_sched_target(&w.objs, &w.procs, &mut w.jobs, 1, &dir, me_tid, args)
+            .map(|t| (t.tid, t.prio, t.flags, t.slack))
+    };
+    assert_eq!(
+        tgt(&mut w, sl(0, 2, 2_000_000_000)),
+        Ok((other, 0, 0, Some(2_000_000_000))),
+        "slack alone: no priority, so the base priority and the round-robin bit are kept"
+    );
+    assert_eq!(tgt(&mut w, sl(7, 3, 5)), Ok((other, 7, 1, Some(5))), "both");
+    assert_eq!(
+        tgt(&mut w, sl(7, 2, 0)),
+        Ok((other, 7, 0, Some(0))),
+        "0: the slack it was made with"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 2, u64::MAX - 1)),
+        Ok((other, 0, 0, Some(u64::MAX - 1)))
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 2, u64::MAX)),
+        Err(Status::InvalidArgs),
+        "u64::MAX is not a slack"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(7, 2, u64::MAX)),
+        Err(Status::InvalidArgs),
+        "with a priority too"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 0, 5)),
+        Err(Status::InvalidArgs),
+        "priority 0 without SLACK"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 1, 5)),
+        Err(Status::InvalidArgs),
+        "priority 0 with ROUND_ROBIN alone"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(0, 3, 5)),
+        Err(Status::InvalidArgs),
+        "priority 0 with ROUND_ROBIN and SLACK"
+    );
+    assert_eq!(
+        tgt(&mut w, sl(7, 0, u64::MAX)),
+        Ok((other, 7, 0, None)),
+        "a3 is read only with SLACK"
+    );
+    assert_eq!(tgt(&mut w, sl(64, 2, 5)), Err(Status::InvalidArgs));
     let low = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.jobs
         .set_sched(
@@ -2617,7 +2673,7 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
                         let Some(t) = proc.aspace.held_ref().table().translate(&w.mm, va) else {
                             continue;
                         };
-                        match w.vmos.frame_info(r.vmo, r.vmo_page + pg) {
+                        match w.vmos.frame_info(r.vmo.id, r.vmo_page + pg) {
                             Some((pfn, own)) => {
                                 assert_eq!(t.pfn, pfn, "seed {seed} step {step}: process {pid} {va:#x} maps another frame than its VMO's");
                                 assert!(own || !t.perms.write, "seed {seed} step {step}: process {pid} {va:#x} is writable but not owned");
@@ -2676,7 +2732,7 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
     w.ok(nr::PROCESS_MAP, [ph, v, LO - pg, 0, pg, R]);
     w.ok(nr::PROCESS_MAP, [ph, v, HI, 0, pg, R]);
     // a stack the kernel put there (as `thread_spawn` does) cannot be unmapped, whole or by range, nor by a range that reaches into the arena
-    let stack = w.vmos.create(&mut w.jobs, 4);
+    let stack = w.vmos.create(&mut w.jobs, 4).id;
     let at = LO + 0x20_0000;
     w.procs
         .get(&2)
@@ -2685,6 +2741,7 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
         .held_mut()
         .reserve_regions(&mut w.jobs, 1)
         .unwrap();
+    let vr_stack = w.vmos.vr(stack);
     w.procs
         .get(&2)
         .unwrap()
@@ -2694,7 +2751,7 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
             &mut w.vmos,
             at,
             4,
-            stack,
+            vr_stack,
             0,
             kcore::pagetable::Perms::RW.user(),
         )
@@ -4507,7 +4564,7 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
     w.procs.get_mut(&2).unwrap().job = reader;
     let pv = w
         .vmos
-        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc);
+        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc, w.vmos.host_uids(1));
     let v = {
         let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -4529,15 +4586,18 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
     // the pager supplies two pages; the stranger reads one
     let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = w.vmos.create_in(&mut w.jobs, 2, other).unwrap();
-    w.vmos
-        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x5a; 4096])
+    let src = w
+        .vmos
+        .create_in(&mut w.jobs, 2, other, w.vmos.host_uids(1))
         .unwrap();
     w.vmos
-        .write(&mut w.mm, &mut w.jobs, src, 4096, &[0xa5; 4096])
+        .write(&mut w.mm, &mut w.jobs, src.id, 0, &[0x5a; 4096])
         .unwrap();
     w.vmos
-        .supply(&mut w.mm, &mut w.jobs, pv, 0, 2, src, 0)
+        .write(&mut w.mm, &mut w.jobs, src.id, 4096, &[0xa5; 4096])
+        .unwrap();
+    w.vmos
+        .supply(&mut w.mm, &mut w.jobs, pv.id, 0, 2, src.id, 0)
         .unwrap();
     assert_eq!(byte(&mut w, 2, VA), 0x5a);
     let used = |w: &W, j: JobId| w.jobs.usage(j).unwrap().get(Resource::Pages);
@@ -4941,7 +5001,7 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
     assert_eq!(byte(&mut w, 2, VA), 7);
     // growing: the source is larger, the child is as it was, and sees the source's pages as before
     w.ok(nr::VMO_SET_SIZE, [v, 8 * 4096, 0, 0, 0, 0]);
-    assert_eq!((w.vmos.pages(id), w.vmos.pages(cid)), (Some(8), Some(4)));
+    assert_eq!((w.vmos.pages(id), w.vmos.pages(cid.id)), (Some(8), Some(4)));
     put(&mut w, 1, VA, 9);
     assert_eq!(
         byte(&mut w, 2, VA),
@@ -4957,7 +5017,7 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
     put(&mut w, 1, VA + 0x10_0000 + 5 * 4096, 5);
     assert_eq!(byte(&mut w, 1, VA + 0x10_0000 + 5 * 4096), 5);
     assert_eq!(byte(&mut w, 1, VA + 0x10_0000 + 4 * 4096), 0);
-    assert_eq!(w.vmos.pages(cid), Some(4), "the child's window is fixed");
+    assert_eq!(w.vmos.pages(cid.id), Some(4), "the child's window is fixed");
     // a write by the child is its own and the source does not see it
     put(&mut w, 2, VA + 4096, 3);
     assert_eq!(byte(&mut w, 1, VA + 4096), 0);
@@ -4974,7 +5034,7 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
     w.ok(nr::VMO_SET_SIZE, [v, 16 * 4096, 0, 0, 0, 0]);
     w.ok(nr::VMO_SET_SIZE, [v, 16 * 4096, 0, 0, 0, 0]);
     assert_eq!(w.vmos.pages(id), Some(16));
-    assert_eq!(w.vmos.pages(cid), Some(4));
+    assert_eq!(w.vmos.pages(cid.id), Some(4));
     assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
 }
 
@@ -4989,8 +5049,8 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
     w.procs.get_mut(&2).unwrap().job = reader;
     let pv = w
         .vmos
-        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc);
-    w.vmos.set_resizable(pv);
+        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc, w.vmos.host_uids(1));
+    w.vmos.set_resizable(pv.id);
     let v = {
         let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -5003,17 +5063,20 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
         .0
     };
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
-    let src = w.vmos.create_in(&mut w.jobs, 4, owner).unwrap();
-    w.vmos
-        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x5a; 4 * 4096])
+    let src = w
+        .vmos
+        .create_in(&mut w.jobs, 4, owner, w.vmos.host_uids(1))
         .unwrap();
     w.vmos
-        .supply(&mut w.mm, &mut w.jobs, pv, 0, 4, src, 0)
+        .write(&mut w.mm, &mut w.jobs, src.id, 0, &[0x5a; 4 * 4096])
+        .unwrap();
+    w.vmos
+        .supply(&mut w.mm, &mut w.jobs, pv.id, 0, 4, src.id, 0)
         .unwrap();
     assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 0x5a);
     // the shrink to two pages is not refused for the stranger's mapping, and gives the job its pages back
     w.ok(nr::VMO_SET_SIZE, [v, 2 * 4096, 0, 0, 0, 0]);
-    assert_eq!(w.vmos.pages(pv), Some(2));
+    assert_eq!(w.vmos.pages(pv.id), Some(2));
     // (the source's 4 pages stay charged to it whole: OD192; the pager's VMO holds the two pages inside)
     assert_eq!(w.jobs.usage(owner).unwrap().get(Resource::Pages), 4 + 2);
     let t = w.procs.get(&2).unwrap();
@@ -5046,7 +5109,13 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
 fn large_vmo(w: &mut W, blocks: u64, job: JobId) -> (u64, u64) {
     let id = w
         .vmos
-        .create_large_in(&mut w.mm, &mut w.jobs, blocks * 512, job)
+        .create_large_in(
+            &mut w.mm,
+            &mut w.jobs,
+            blocks * 512,
+            job,
+            w.vmos.host_uids(1),
+        )
         .unwrap();
     let p = w.procs.get(&1).unwrap();
     let h = ipc::vmo_object_create_in(
@@ -5057,7 +5126,7 @@ fn large_vmo(w: &mut W, blocks: u64, job: JobId) -> (u64, u64) {
     )
     .unwrap()
     .0;
-    (h, id)
+    (h, id.id)
 }
 
 const BLOCK: u64 = 2 << 20;
@@ -5490,7 +5559,7 @@ impl W {
     /// The walk of the SNAPSHOT a section left (`ksys::walks::snapshot_walk`), run as the kernel runs it: begun with no space held, each next with no
     /// space held, each visit holding its owner's space alone, then the end with none. The owners visited, in order. Every section's held set is
     /// checked as it runs.
-    fn run_walk(&mut self, sc: (u64, u64)) -> Vec<u64> {
+    fn run_walk(&mut self, sc: (kcore::aspace::VmoRef, kcore::aspace::VmoRef)) -> Vec<u64> {
         let mut walk = ksys::VmoWalk::EMPTY;
         let (held, ()) = self.holding(ksys::SpaceNeed::None, |c| {
             ksys::walks::snapshot_walk_begin(c, sc, &mut walk)
@@ -5693,11 +5762,12 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
     // (page 1 is one nobody owns: a write to it would copy it, which the fence holds off; the buffer is process 1's page 0)
     let write = |w: &mut W| {
         let t = w.procs.get(&1).unwrap();
+        let vr_211834 = w.vmos.vr(id);
         ksys::vmo_rw_resolved(
             true,
             t.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            id,
+            vr_211834,
             [0, 4096, VA, 1, 0, 0],
         )
     };
@@ -5705,7 +5775,7 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
     // (the fence's need is posted, or the trap path would hand the RETRY to the user instead of sleeping: SYSCALLS "vmo_create_child")
     let need = w.vmos.take_need().expect("the refused write posted a need");
     assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
-    assert_eq!(need.vmo, id);
+    assert_eq!(need.vmo, w.vmos.vr(id));
     w.run_walk(walk);
     assert!(!w.vmos.is_snapshotting(id), "the fence is down");
     write(&mut w).expect("the write completes once the walk has ended");
@@ -5729,7 +5799,8 @@ fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
             // (the first SNAPSHOT makes the node the second reuses: the source has nothing of its own since)
             w.ok(nr::VMO_CREATE_CHILD, a);
         }
-        let mut rel = common::Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, id);
+        let vr_213646 = w.vmos.vr(id);
+        let mut rel = common::Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr_213646);
         // (the second end of a section: the first is `child_prepare`'s, which finds the source gone itself; the second is `child_object`'s, the window)
         rel.skip = 1;
         let mut c = PCtx {
@@ -5745,6 +5816,43 @@ fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
             r.expect_err("the source went").0,
             Status::BadHandle,
             "flags {flags}, second SNAPSHOT {twice}"
+        );
+    }
+}
+
+/// VID1 review: `vmo_create_child` whose child's object is refused (the caller's table is full) after the source went releases **the child**, not the
+/// source's place: a prepared child holds no reference on its source, so the family is found through the child (`child_object`). Opened through the
+/// source it was the void, the release found nothing, and the child stayed alive with no handle and no holder for good.
+#[test]
+fn a_child_whose_object_is_refused_after_its_source_went_is_released() {
+    for flags in [abi::child_flags::SNAPSHOT, abi::child_flags::PRIVATE] {
+        let (mut w, _) = world();
+        let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+        w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &[1]).unwrap();
+        let e = event(&mut w);
+        let a = [v, 0, 4 * 4096, 0, flags, 0];
+        let before = w.vmos.totals().live;
+        // (the table is full: the child's object has no room, whichever step looks first)
+        fill_slots(&mut w, e, 64);
+        let vr = w.vmos.vr(id);
+        let mut rel = common::Releasing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr);
+        rel.skip = 1;
+        let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            objs: w.objs.cx(),
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut rel,
+            machine: &mut w.tlb,
+        };
+        let r = proc_call(nr::VMO_CREATE_CHILD, a, &mut c).expect("handled");
+        assert!(r.is_err(), "flags {flags}: refused");
+        drop(rel);
+        // (the source went at the section's end, the child was released by the refusal: no VMO is left of the two)
+        assert_eq!(
+            w.vmos.totals().live,
+            before - 1,
+            "flags {flags}: the source went and the child with nothing holding it went too"
         );
     }
 }
@@ -6306,4 +6414,74 @@ fn a_free_in_the_gap_after_the_check_is_a_redo_not_a_retry_for_the_caller() {
         ksys::map_section(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
         ksys::MapRound::Made(Ok(_))
     ));
+}
+
+/// VID5 (review F3): the holds a shallow SNAPSHOT's fence adds are the fence's existing contract (T335 C): `vmo_read` of a page staged in the child, and `vmo_write` to
+/// any page of the source (its own pages are mapped read-only until the copy is made), answer RETRY with the fence's need posted and change nothing, so the trap path sleeps
+/// on the fence and makes the call again (`fence_restart`: the caller never sees RETRY). Once the walk has ended both complete, and the read finds the source's page as it
+/// was at the snapshot.
+#[test]
+fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_and_then_complete() {
+    let (mut w, _ph, _ph3) = world_of_four(800);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let (v2, id2) = w.vmo_and_id(1, JobId::ROOT);
+    let va2 = VA + 0x10_0000;
+    w.ok(nr::PROCESS_MAP, [ph1, v2, va2, 0, 4096, W | R]);
+    let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    // (the first SNAPSHOT makes the hidden node; the source then owns one page, written after it)
+    w.ok(nr::VMO_CREATE_CHILD, a);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 4096, &[7])
+        .unwrap();
+    w.tlb.defer_snapshots = true;
+    let (_, (r, walk)) = w.section((nr::VMO_CREATE_CHILD, &a), |c| {
+        let r = proc_call(nr::VMO_CREATE_CHILD, a, c).expect("handled");
+        (r, c.machine.snapshot.take())
+    });
+    r.unwrap();
+    let walk = walk.expect("the write-protect is left for a walk");
+    assert!(w.vmos.is_snapshotting(id));
+    assert_eq!(
+        w.vmos.committed_pages(walk.1.id),
+        Some(1),
+        "the child's copy of the source's page is staged"
+    );
+    let rw = |w: &mut W, writing: bool, vmo: kcore::aspace::VmoRef, offset: u64| {
+        let t = w.procs.get(&1).unwrap();
+        ksys::vmo_rw_resolved(
+            writing,
+            t.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            vmo,
+            [0, offset, va2, 1, 0, 0],
+        )
+    };
+    let child = walk.1;
+    for (writing, vmo, offset, what) in [
+        (false, child, 4096, "a read of a staged page of the child"),
+        (true, walk.0, 4096, "a write to the source's own page"),
+        (
+            true,
+            walk.0,
+            3 * 4096,
+            "a write to a page the source inherits",
+        ),
+    ] {
+        assert_eq!(
+            rw(&mut w, writing, vmo, offset).expect_err(what).0,
+            Status::Retry,
+            "{what}"
+        );
+        let need = w.vmos.take_need().expect("the refusal posted a need");
+        assert_eq!(need.pager, kcore::aspace::FENCE_PAGER, "{what}");
+        assert_eq!(need.vmo, vmo, "{what}");
+    }
+    w.run_walk(walk);
+    assert!(!w.vmos.is_snapshotting(id), "the fence is down");
+    rw(&mut w, false, child, 4096).expect("the read completes once the walk has ended");
+    let mut b = [0u8; 1];
+    w.vmos.read(&mut w.mm, id2, 0, &mut b).unwrap();
+    assert_eq!(b[0], 7, "the page the source held at the snapshot");
+    rw(&mut w, true, walk.0, 4096).expect("so does the write");
 }

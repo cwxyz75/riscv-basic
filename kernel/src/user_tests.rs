@@ -713,8 +713,9 @@ pub fn run_all() -> Report {
         },
     );
     // Bad programs are refused before anything is built.
-    // (a copy of one test's length, above the stated order: OD227 point 7)
-    let mut corrupt = crate::heap::transient(|| alloc::vec::Vec::from(user::SUITE_ELF));
+    // (the header and what follows it, 16 KiB of the suite's image: the first byte is the ELF magic, which the loader checks before it reads any more, so the rest
+    // of the copy proved nothing; the copy of the whole image was a 3 MB run, which the release content's boot, at the end of 700 tests, could not get and panicked)
+    let mut corrupt = alloc::vec::Vec::from(&user::SUITE_ELF[..16 * 1024]);
     corrupt[0] = 0;
     let frames = free_frames();
     push(

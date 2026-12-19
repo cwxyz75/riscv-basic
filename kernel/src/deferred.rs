@@ -66,7 +66,7 @@ fn finish(waiters: &Waiters) {
 
 /// The device worker: `iommu::device_unit`.
 pub static DEVICE: Worker = Worker::new("device_worker", KIND_DEVICE);
-/// The memory worker: the pagers' deaths (OMM1, `PAGER_DEATHS`), the drain of the dying VMOs and the pagers' dirty notices (OMM4, `DRAIN_WORK` and `NOTICE_WORK`).
+/// The memory worker: the drain of the dying VMOs and the pagers' dirty notices (OMM4, `DRAIN_WORK` and `NOTICE_WORK`).
 /// Helpable: a call refused for room while a drain is pending runs the drain's units itself (`vmofam::help_drain`).
 pub static MEMORY: Worker = Worker::new("memory_worker", KIND_MEMORY);
 /// The teardown worker (OLF3): the teardowns that are no thread's own last act (a process killed before it started, a start that lost to a kill),
@@ -83,28 +83,9 @@ pub fn any_pending() -> bool {
 /// The device worker's one item (a static: it is queued by anything that leaves device work, and runs [`crate::iommu::device_unit`]).
 static DEVICE_UNIT: Item = Item::new(run_device_unit);
 
-/// Is the running thread the memory worker?
-pub fn on_memory_worker() -> bool {
-    crate::thread::current() == MEMORY.tid.load(Ordering::Acquire)
-}
-
 /// The memory worker's census entries, for the suite (`debug_stat` 378: items run by the memory worker).
 pub fn memory_ran() -> u64 {
     MEMORY.ran.load(Ordering::Relaxed)
-}
-
-/// The memory worker's walk for the pagers whose request channel lost its reader (OMM1: `user::pagers::pager_deaths_unit`, queued by the payer of the dying list
-/// that destroyed the reader; a death during the run queues it again).
-static PAGER_DEATHS: Item = Item::new(run_pager_deaths);
-
-fn run_pager_deaths(_: *const Item) -> Unit {
-    let _ = crate::user::pagers::pager_deaths_unit();
-    Unit::Done
-}
-
-/// A watched pager's reader was destroyed (`StepOut::dead_peers`): queue the memory worker's walk. Legal in any context: no lock, no allocation.
-pub fn queue_pager_deaths() {
-    MEMORY.queue(&PAGER_DEATHS);
 }
 
 /// The drain of the dying VMOs (OMM4): queued by a section's end that put a family on the drain list or counted a dead family's place for the scrub
@@ -153,6 +134,40 @@ fn run_notices(_: *const Item) -> Unit {
 /// Leave the dirty notices to the memory worker. Legal in any context: no lock, no allocation.
 pub fn queue_notices() {
     MEMORY.queue(&NOTICE_WORK);
+}
+
+/// `SWAP_STARVED` (AVR6, OD417): a read of a page out on swap found no frame with no write in flight, in a flush that was no waiter's thread (a swap pager's answer, the
+/// pager's read of its channel). Its run is one swap-out pass and then the flush of every area marked starved (`user::pagers::starved_unit`): a write the pass queued is
+/// answered by the swap pager, whose answer flushes the areas; with none to queue, the reads that find no frame are ended NO_MEMORY. Once at a time like every item
+/// (a second queue while it is queued does nothing: its run looks at every mark). **Lifted** (CONCURRENCY rule 3: one known thread does the work, so it inherits the
+/// priority of whom it works for): a queue raises the memory worker's lift to the best starved waiter's priority, and the run lowers every raise it was queued
+/// for when it is over. Not helpable: nobody waits on its completion.
+static STARVED_WORK: Item = Item::new(run_starved);
+
+/// The raises of the memory worker's lift made by queues of [`STARVED_WORK`] that its run has not lowered yet.
+static STARVED_LIFTS: AtomicU64 = AtomicU64::new(0);
+
+fn run_starved(_: *const Item) -> Unit {
+    // (every raise counted before this run took the count is lowered after it; a raise made after the swap is for the queue that follows the run, which pushed the item
+    // again since `begin_run` put it back to idle before this ran)
+    let lifts = STARVED_LIFTS.swap(0, Ordering::SeqCst);
+    crate::user::pagers::starved_unit();
+    for _ in 0..lifts {
+        MEMORY.lift.lower();
+    }
+    if lifts != 0 {
+        MEMORY.apply_lift();
+    }
+    Unit::Done
+}
+
+/// Queue `SWAP_STARVED`, lifting the memory worker to priority `prio` (the best of the starved waiters') until the unit has run. Legal in any context with no lock
+/// held by the caller that wants the lift applied at once (the flush's callers hold none); allocates nothing.
+pub fn queue_starved(prio: u8) {
+    MEMORY.lift.raise(prio);
+    STARVED_LIFTS.fetch_add(1, Ordering::SeqCst);
+    MEMORY.apply_lift();
+    MEMORY.queue(&STARVED_WORK);
 }
 
 /// The unit made progress since the worker last ended a batch (a batch that did nothing is no completion: a waiter woken by it would only queue the unit again).

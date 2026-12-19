@@ -9,7 +9,7 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::job::JobId;
 
-/// `thread_set_sched(thread, priority, flags)` (P28): the maximum is read with the generation of the job's limits, the priority set, and the
+/// `thread_set_sched(thread, priority, flags, slack)` (P28, T363): the maximum is read with the generation of the job's limits, the priority set, and the
 /// generation read again: a `job_set_sched` that moved it meanwhile may have walked its subtree's threads before the priority was set, so it is capped
 /// here.
 #[inline(never)]
@@ -27,13 +27,19 @@ pub(super) fn thread_set_sched(cx: &mut CallCx, a: [u64; 6]) -> Reply {
             current,
             a,
         )?;
-        // (an atomic of the thread's own part: no lock)
-        shared.with_part(t.tid, |p| {
-            p.sched_flags
-                .store(t.flags, core::sync::atomic::Ordering::Relaxed)
-        });
-        thread::set_priority(t.tid, t.prio);
-        held_to_maximum(t);
+        if t.prio != 0 {
+            // (an atomic of the thread's own part: no lock)
+            shared.with_part(t.tid, |p| {
+                p.sched_flags
+                    .store(t.flags, core::sync::atomic::Ordering::Relaxed)
+            });
+            thread::set_priority(t.tid, t.prio);
+            held_to_maximum(t);
+        }
+        // (T363: the slack, on the thread's home hart's run-queue lock, as the priority took it; applied from its next sleep)
+        if let Some(slack) = t.slack {
+            thread::set_timer_slack(t.tid, slack);
+        }
         Ok(())
     })
     .map_err(|e| (e, None, None))?;

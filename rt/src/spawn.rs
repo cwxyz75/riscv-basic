@@ -1,40 +1,31 @@
 //! Building and starting a process from an ELF image in userland (S4-SPEC sections 5, 6, 10):
 //! the kernel never parses an executable for this. It is the core of the launcher service and
 //! of `init`, which has to start the first services without one.
+//!
+//! Two ways to read the image. The one-shot `spawn_*` functions read it synchronously (a [`Source`]; [`spawn_from_vmo_in`] and the others) and are for a **trusted**
+//! image: the boot image, init's and the tests' starts. [`Load`] is for a **client's** image: the same load as a state machine over read requests
+//! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
+//! `svc::aload`, tested on the host.
 
 extern crate alloc;
 
 use crate::sys;
-use abi::rights::{ProcessRights, Rights};
-use abi::user::STACK_TOP;
+use abi::rights::Rights;
 use alloc::vec::Vec;
 use kcore::elf::{self, Source};
+use svc::aload;
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
 /// what it can hold). The VMO handle is the caller's; it is only read.
-pub struct VmoSource<'a> {
+pub struct VmoSource {
     vmo: u64,
     base: u64,
     len: u64,
-    /// A server's request thread that may be cancelled (T377): each read looks at it right before it may wait for the VMO's pager, and a cancelled one fails.
-    cancel: Option<&'a crate::offload::Token>,
 }
 
-impl<'a> VmoSource<'a> {
-    /// [`VmoSource::new`] whose reads give up when `token` is cancelled (the image is a client's VMO, whose pager may never answer).
-    pub fn with_cancel(
-        vmo: u64,
-        offset: u64,
-        len: u64,
-        token: &'a crate::offload::Token,
-    ) -> Option<VmoSource<'a>> {
-        let mut s = VmoSource::new(vmo, offset, len)?;
-        s.cancel = Some(token);
-        Some(s)
-    }
-
+impl VmoSource {
     /// The `len` bytes of `vmo` from `offset`; `None` if they are not inside the VMO (or the VMO cannot be asked its size).
-    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource<'a>> {
+    pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource> {
         let size = sys::vmo_size(vmo);
         if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
             return None;
@@ -43,12 +34,11 @@ impl<'a> VmoSource<'a> {
             vmo,
             base: offset,
             len,
-            cancel: None,
         })
     }
 }
 
-impl Source for VmoSource<'_> {
+impl Source for VmoSource {
     fn len(&self) -> u64 {
         self.len
     }
@@ -62,42 +52,18 @@ impl Source for VmoSource<'_> {
         if buf.is_empty() {
             return true;
         }
-        match self.cancel {
-            Some(t) => t.read_all(self.vmo, self.base + offset, buf) == 0,
-            None => {
-                sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len())
-                    .status
-                    == 0
-            }
-        }
+        sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status
+            == 0
     }
 }
 
 /// The bytes a copy of an image's segment from its source to the segment's VMO moves at a time (KLIM4).
-const COPY_PIECE: usize = 32 * 1024;
+const COPY_PIECE: usize = svc::aload::COPY_PIECE;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpawnError {
-    /// Not a loadable static ELF (or over the limits).
-    BadElf,
-    TooBig,
-    /// The program carries no ABI note, a malformed one, or one for another ABI than the running kernel's (AC1b, `abi::version`): refused before any
-    /// process is made.
-    AbiMismatch,
-    /// A syscall failed (the kernel status).
-    Sys(i32),
-    /// The job holds as many processes as it may (`process_create_in` was refused `QUOTA`): a limit, the `EAGAIN` of `posix_spawn` and not an
-    /// `ENOMEM` (QDEF1 follow-up; a page or kernel-bytes limit is `Sys(QUOTA)`, which C reads as `ENOMEM`, OD188).
-    ProcessLimit,
-}
+pub use svc::aload::{caller_rights, SpawnError};
 
 const PF_R: u64 = 1;
 const PF_W: u64 = 2;
-const PF_X: u64 = 4;
-
-fn sys_err(status: i32) -> SpawnError {
-    SpawnError::Sys(status)
-}
 
 /// The ABI version of the running kernel (`sys_abi_version`, `a1` the major and `a2` the minor), or `None` if the call failed or the numbers are not `u32`.
 fn running_abi() -> Option<(u32, u32)> {
@@ -120,17 +86,6 @@ pub fn check_abi_src<S: Source + ?Sized>(image: &S) -> Result<(), SpawnError> {
         Some(running) if elf::abi_fits_source(image, running) => Ok(()),
         _ => Err(SpawnError::AbiMismatch),
     }
-}
-
-/// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
-/// MAP_INTO, THREADS, EXCEPTION or CLONE_FROM (the caller cannot map into the child, add threads to it or handle its faults).
-pub fn caller_rights() -> u32 {
-    Rights::WAIT.0
-        | Rights::INSPECT.0
-        | ProcessRights::KILL.bits()
-        | ProcessRights::SUSPEND.bits()
-        | Rights::DUPLICATE.0
-        | Rights::TRANSFER.0
 }
 
 /// Create a process from `image`, send `startup` with `handles` (they move into the child's
@@ -246,26 +201,7 @@ pub fn spawn_from_vmo_exact(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    spawn_from_vmo_exact_cancel(vmo, offset, len, startup, handles, job, None)
-}
-
-/// [`spawn_from_vmo_exact`] for a server's request thread (T377): the image is read from a client's VMO, and every read of it gives up when `token` is
-/// cancelled (the spawn then fails with `BadElf`, its handles closed and nothing left behind). Every read of the image is the token's; the label read of the
-/// strings VMO in `handles` is not, so that handle must be the caller's own memory (the launcher copies a client's before it spawns).
-pub fn spawn_from_vmo_exact_cancel(
-    vmo: u64,
-    offset: u64,
-    len: u64,
-    startup: &[u8],
-    handles: &[u64],
-    job: u64,
-    token: Option<&crate::offload::Token>,
-) -> Result<u64, SpawnError> {
-    let src = match token {
-        Some(t) => VmoSource::with_cancel(vmo, offset, len, t),
-        None => VmoSource::new(vmo, offset, len),
-    };
-    let Some(src) = src else {
+    let Some(src) = VmoSource::new(vmo, offset, len) else {
         for &h in handles {
             sys::handle_close(h);
         }
@@ -274,63 +210,15 @@ pub fn spawn_from_vmo_exact_cancel(
     spawn_src_exact(&src, startup, handles, job)
 }
 
-/// `spawn_in_exact` for an image a [`Source`] holds.
+/// `spawn_in_exact` for an image a [`Source`] holds: the one-shot loader (`svc::aload::spawn_sync`) over the system calls, which reads the image
+/// synchronously: for a **trusted** image (the boot image, init's and the tests' starts). A client's image is [`Load`]'s.
 fn spawn_src_exact<S: Source + ?Sized>(
     image: &S,
     startup: &[u8],
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let early = |handles: &[u64], e: SpawnError| {
-        for &h in handles {
-            sys::handle_close(h);
-        }
-        Err(e)
-    };
-    let Ok(parsed) = elf::parse_source(image) else {
-        return early(handles, SpawnError::BadElf);
-    };
-    // (AC1b: before any process, VMO or mapping is made, so a refusal leaves nothing behind)
-    if let Err(e) = check_abi_src(image) {
-        return early(handles, e);
-    }
-    let p = sys::process_create_in(job);
-    if p.status != 0 {
-        let e = if p.status == abi::status::Status::Quota.code() {
-            SpawnError::ProcessLimit
-        } else {
-            sys_err(p.status)
-        };
-        return early(handles, e);
-    }
-    let proc = p.a1 as u64;
-    label_process(proc, startup, handles);
-    let mut moved = false;
-    let result = build_and_start(proc, &parsed, image, startup, handles, job, &mut moved);
-    match result {
-        Ok(()) => {
-            // Narrow the handle we hand back: replace, then the narrowed handle is the only one.
-            let r = sys::handle_replace(proc, caller_rights());
-            if r.status != 0 {
-                // The child is already running: end it rather than leave it with no owner.
-                sys::process_kill(proc, -1);
-                sys::handle_close(proc);
-                return Err(sys_err(r.status));
-            }
-            Ok(r.a1 as u64)
-        }
-        Err(e) => {
-            // Closing the last handle to a process that never ran ends it, and frees it with everything
-            // mapped into it (later: the teardown is the kernel's teardown thread's).
-            sys::handle_close(proc);
-            if !moved {
-                for &h in handles {
-                    sys::handle_close(h);
-                }
-            }
-            Err(e)
-        }
-    }
+    aload::spawn_sync(&mut SysEnv, image, startup, handles, job)
 }
 
 /// Give the new process (the full handle, before it is narrowed) a display name from the program's name in the startup message: the last path component
@@ -392,118 +280,8 @@ pub fn map_image_src<S: Source + ?Sized>(
     image: &S,
     job: u64,
 ) -> Result<(u64, u64), SpawnError> {
-    use abi::user::{STACK_COMMIT_INITIAL, STACK_RESERVE_PAGES};
     check_abi_src(image)?;
-    // HD2: a static-PIE's base is where the kernel put a reservation of its span (made and given back at once: the child has not run, nothing else
-    // maps into it); its stack is placed the same way, a guard page below and above. An `ET_EXEC` image and stack are where they were linked.
-    let mut base = 0u64;
-    let mut stack_top = STACK_TOP;
-    if parsed.pie {
-        // (both reservations stay until both are made, so that the stack cannot be given the image's place; then both go)
-        let b = reserve(proc, parsed.span, job).map_err(sys_err)?;
-        let st = reserve(proc, (STACK_RESERVE_PAGES + 2) * 4096, job);
-        let given = sys::process_unmap_range(proc, b, parsed.span).status;
-        let st = st.map_err(sys_err)?;
-        if given != 0
-            || sys::process_unmap_range(proc, st, (STACK_RESERVE_PAGES + 2) * 4096).status != 0
-        {
-            return Err(SpawnError::TooBig);
-        }
-        base = b;
-        stack_top = st + 4096 + STACK_RESERVE_PAGES * 4096;
-    }
-    let mut piece: Vec<u8> = Vec::new();
-    if piece.try_reserve_exact(COPY_PIECE).is_err() {
-        return Err(SpawnError::TooBig);
-    }
-    piece.resize(COPY_PIECE, 0);
-    for seg in &parsed.segments {
-        let (first, end) = seg.pages();
-        let (first, end) = (first + base / 4096, end + base / 4096);
-        let pages = end - first;
-        let v = sys::vmo_create_in(pages, job);
-        if v.status != 0 {
-            return Err(sys_err(v.status));
-        }
-        let vmo = v.a1 as u64;
-        let lead = seg.vaddr % 4096;
-        if let Err(e) = copy_segment(image, seg, vmo, lead, &mut piece) {
-            sys::handle_close(vmo);
-            return Err(e);
-        }
-        if parsed.pie && parsed.relocs_in(seg) {
-            if let Err(e) = relocate_in_place(parsed, seg, vmo, (pages, lead), base) {
-                sys::handle_close(vmo);
-                return Err(e);
-            }
-        }
-        let mut flags = PF_R;
-        if seg.perms.write {
-            flags |= PF_W;
-        }
-        if seg.perms.exec {
-            flags |= PF_X;
-        }
-        let m = sys::process_map(proc, vmo, first * 4096, 0, pages * 4096, flags);
-        sys::handle_close(vmo); // the mapping keeps the memory alive
-        if m.status != 0 {
-            return Err(sys_err(m.status));
-        }
-    }
-    // (KLIM4, OD407 (4): the main stack is a RESERVE VMO of 8 MiB, its top 64 pages committed now and the rest by the faults that grow it down)
-    let s = sys::vmo_create_flags(STACK_RESERVE_PAGES, job, abi::vmo_flags::RESERVE);
-    if s.status != 0 {
-        return Err(sys_err(s.status));
-    }
-    let stack = s.a1 as u64;
-    let c = sys::vmo_commit(
-        stack,
-        (STACK_RESERVE_PAGES - STACK_COMMIT_INITIAL) * 4096,
-        STACK_COMMIT_INITIAL * 4096,
-    );
-    if c.status != 0 {
-        sys::handle_close(stack);
-        return Err(sys_err(c.status));
-    }
-    let m = sys::process_map(
-        proc,
-        stack,
-        stack_top - STACK_RESERVE_PAGES * 4096,
-        0,
-        STACK_RESERVE_PAGES * 4096,
-        PF_R | PF_W | abi::map_flags::GROWSDOWN,
-    );
-    sys::handle_close(stack);
-    if m.status != 0 {
-        return Err(sys_err(m.status));
-    }
-    Ok((base + parsed.entry, stack_top))
-}
-
-/// The `seg.filesz` file bytes of `seg` from the source into `vmo` at `lead`, through `piece`.
-fn copy_segment<S: Source + ?Sized>(
-    image: &S,
-    seg: &elf::Segment,
-    vmo: u64,
-    lead: u64,
-    piece: &mut [u8],
-) -> Result<(), SpawnError> {
-    let mut done = 0u64;
-    while done < seg.filesz {
-        let n = (seg.filesz - done).min(piece.len() as u64) as usize;
-        let Some(buf) = piece.get_mut(..n) else {
-            return Err(SpawnError::BadElf);
-        };
-        if !image.read(seg.offset + done, buf) {
-            return Err(SpawnError::BadElf);
-        }
-        let w = sys::vmo_write(vmo, lead + done, buf.as_ptr(), n);
-        if w.status != 0 {
-            return Err(sys_err(w.status));
-        }
-        done += n as u64;
-    }
-    Ok(())
+    aload::map_sync(&mut SysEnv, proc, parsed, image, job)
 }
 
 /// A static-PIE segment's relocations applied in place (KLIM4): `vmo` (`pages` pages, the segment's bytes at `lead`) is mapped read-write into the caller, the
@@ -514,16 +292,16 @@ fn relocate_in_place(
     vmo: u64,
     (pages, lead): (u64, u64),
     base: u64,
-) -> Result<(), SpawnError> {
+) -> Result<(), i32> {
     let me = sys::process_self();
     if me.status != 0 {
-        return Err(sys_err(me.status));
+        return Err(me.status);
     }
     let me = me.a1 as u64;
     let m = sys::process_map_anywhere(me, vmo, 0, pages * 4096, PF_R | PF_W);
     if m.status != 0 {
         sys::handle_close(me);
-        return Err(sys_err(m.status));
+        return Err(m.status);
     }
     let at = m.a1 as u64;
     // SAFETY: `[at, at + pages * 4096)` was just mapped read-write into this process from `vmo`, which holds the segment's `filesz` bytes from `lead`
@@ -534,47 +312,108 @@ fn relocate_in_place(
     let gone = sys::process_unmap_range(me, at, pages * 4096).status;
     sys::handle_close(me);
     if gone != 0 {
-        return Err(sys_err(gone));
+        return Err(gone);
     }
     Ok(())
 }
 
-fn build_and_start<S: Source + ?Sized>(
-    proc: u64,
-    parsed: &elf::Image,
-    image: &S,
-    startup: &[u8],
-    handles: &[u64],
-    job: u64,
-    moved: &mut bool,
-) -> Result<(), SpawnError> {
-    let (entry, stack_top) = map_image_src(proc, parsed, image, job)?;
-    let c = sys::channel_create();
-    if c.status != 0 {
-        return Err(sys_err(c.status));
+/// The loader's window on the kernel (`svc::aload::Env`): each call is the system call of its name.
+pub struct SysEnv;
+
+impl aload::Env for SysEnv {
+    fn running_abi(&mut self) -> Option<(u32, u32)> {
+        running_abi()
     }
-    let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
-    // The startup message goes in before the child runs; then our end is closed (the message
-    // stays readable, and the child cannot park budget on a channel we still hold).
-    let w = sys::channel_write(
-        mine,
-        startup.as_ptr(),
-        startup.len(),
-        handles.as_ptr(),
-        handles.len(),
-    );
-    sys::handle_close(mine);
-    *moved = w.status == 0;
-    if w.status != 0 {
-        sys::handle_close(theirs);
-        return Err(sys_err(w.status));
+    fn process_create(&mut self, job: u64) -> Result<u64, i32> {
+        let p = sys::process_create_in(job);
+        if p.status != 0 {
+            Err(p.status)
+        } else {
+            Ok(p.a1 as u64)
+        }
     }
-    let started = sys::process_start(proc, entry, stack_top, theirs, 0);
-    if started.status != 0 {
-        sys::handle_close(theirs);
-        return Err(sys_err(started.status));
+    fn label(&mut self, proc: u64, startup: &[u8], handles: &[u64]) {
+        label_process(proc, startup, handles);
     }
-    Ok(())
+    fn reserve(&mut self, proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
+        reserve(proc, bytes, job)
+    }
+    fn unmap_range(&mut self, proc: u64, addr: u64, bytes: u64) -> i32 {
+        sys::process_unmap_range(proc, addr, bytes).status
+    }
+    fn vmo_create(&mut self, pages: u64, job: u64) -> Result<u64, i32> {
+        let v = sys::vmo_create_in(pages, job);
+        if v.status != 0 {
+            Err(v.status)
+        } else {
+            Ok(v.a1 as u64)
+        }
+    }
+    fn vmo_create_reserve(&mut self, pages: u64, job: u64) -> Result<u64, i32> {
+        let v = sys::vmo_create_flags(pages, job, abi::vmo_flags::RESERVE);
+        if v.status != 0 {
+            Err(v.status)
+        } else {
+            Ok(v.a1 as u64)
+        }
+    }
+    fn vmo_commit(&mut self, vmo: u64, offset: u64, len: u64) -> i32 {
+        sys::vmo_commit(vmo, offset, len).status
+    }
+    fn vmo_write(&mut self, vmo: u64, at: u64, buf: &[u8]) -> i32 {
+        sys::vmo_write(vmo, at, buf.as_ptr(), buf.len()).status
+    }
+    fn relocate(
+        &mut self,
+        vmo: u64,
+        parsed: &elf::Image,
+        seg: &elf::Segment,
+        pages: u64,
+        lead: u64,
+        base: u64,
+    ) -> i32 {
+        relocate_in_place(parsed, seg, vmo, (pages, lead), base)
+            .err()
+            .unwrap_or(0)
+    }
+    fn map(&mut self, proc: u64, vmo: u64, addr: u64, len: u64, flags: u64) -> i32 {
+        sys::process_map(proc, vmo, addr, 0, len, flags).status
+    }
+    fn channel_create(&mut self) -> Result<(u64, u64), i32> {
+        let c = sys::channel_create();
+        if c.status != 0 {
+            Err(c.status)
+        } else {
+            Ok((c.a1 as u64, c.a2 as u64))
+        }
+    }
+    fn channel_write(&mut self, ch: u64, bytes: &[u8], handles: &[u64]) -> i32 {
+        sys::channel_write(
+            ch,
+            bytes.as_ptr(),
+            bytes.len(),
+            handles.as_ptr(),
+            handles.len(),
+        )
+        .status
+    }
+    fn process_start(&mut self, proc: u64, entry: u64, stack_top: u64, arg: u64) -> i32 {
+        sys::process_start(proc, entry, stack_top, arg, 0).status
+    }
+    fn handle_replace(&mut self, h: u64, rights: u32) -> Result<u64, i32> {
+        let r = sys::handle_replace(h, rights);
+        if r.status != 0 {
+            Err(r.status)
+        } else {
+            Ok(r.a1 as u64)
+        }
+    }
+    fn process_kill(&mut self, proc: u64) {
+        sys::process_kill(proc, -1);
+    }
+    fn close(&mut self, h: u64) {
+        sys::handle_close(h);
+    }
 }
 
 /// Where the kernel would put `bytes` of address space in `proc`: map a RESERVE VMO ANYWHERE and note the address; the caller unmaps it (the reservation
@@ -593,6 +432,160 @@ fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, i32> {
         return Err(m.status);
     }
     Ok(m.a1 as u64)
+}
+
+// ---- a load that can be resumed (AVR3) ----
+
+/// What [`Load::advance`] says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadStep {
+    /// The load goes on, waiting for the read request [`Load::handle`] names. `rebind`: that is a new request's handle (bind it under the same key); else the request is the same one and its binding is to be armed again (`Core::rearm_read`).
+    Waiting { rebind: bool },
+    /// The load is over: the started process's handle (narrowed to [`caller_rights`]), or the error. Everything the load made is released on an error.
+    Done(Result<u64, SpawnError>),
+}
+
+/// A spawn from a **client's** image that holds no thread while it waits for the image: `spawn_from_vmo_exact` as a state machine over read requests
+/// (`svc::aload::Machine` and [`crate::aread::Reader`]). The reads are the header and tables (a `Vec`), then each segment's bytes into the segment's VMO; between two
+/// of them the machine does what the one-shot loader does between two reads of its source (make the VMOs, relocate, map, build the stack), none of which waits for
+/// the image. The requests are charged to the `job` the program runs in.
+///
+/// The caller binds [`Load::handle`] under a key of its own (`Core::bind_load`), calls [`Load::advance`] when the key fires, and binds again when it says `rebind` (else arms the binding again).
+/// **Dropping a `Load` cancels it**: the pending request is closed and what the load made (the process, the VMOs) is released, its handles closed. The one-shot
+/// `spawn_*` functions, which read a trusted image, do not use it.
+pub struct Load {
+    machine: aload::Machine,
+    reader: Option<crate::aread::Reader>,
+    image: ImageRef,
+    job: u64,
+    /// The read in flight goes to a VMO (else a `Vec`).
+    to_vmo: bool,
+}
+
+impl Load {
+    /// Begin spawning the program in `image` (a VMO extent the caller keeps the handle to) with exactly `startup` and `handles` (no debug resource is added; the
+    /// handles are consumed in every case, as [`spawn_exact`]'s), charged to `job` (a job handle with MANAGE; 0: the caller's own). The first read is made.
+    pub fn start(
+        image: ImageRef,
+        startup: &[u8],
+        handles: &[u64],
+        job: u64,
+    ) -> Result<Load, SpawnError> {
+        let early = |e: SpawnError| {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            Err(e)
+        };
+        // (as `VmoSource::new`: the extent must be inside the VMO)
+        let size = sys::vmo_size(image.vmo);
+        if size.status != 0
+            || image
+                .offset
+                .checked_add(image.len)
+                .is_none_or(|e| e > size.a1 as u64)
+        {
+            return early(SpawnError::BadElf);
+        }
+        let (mut st, mut hs) = (Vec::new(), Vec::new());
+        if st.try_reserve_exact(startup.len()).is_err()
+            || hs.try_reserve_exact(handles.len()).is_err()
+        {
+            return early(SpawnError::TooBig);
+        }
+        st.extend_from_slice(startup);
+        hs.extend_from_slice(handles);
+        let mut load = Load {
+            machine: aload::Machine::new(image.len, job, st, hs),
+            reader: None,
+            image,
+            job,
+            to_vmo: false,
+        };
+        let first = load.machine.advance(&mut SysEnv, aload::Fed::Start);
+        match load.apply(first) {
+            None => Ok(load),
+            Some(r) => r.map(|_| load),
+        }
+    }
+
+    /// The handle of the read request the load waits for, to bind (READABLE, `ONESHOT`); `None` once the load is over.
+    pub fn handle(&self) -> Option<u64> {
+        self.reader.as_ref().and_then(crate::aread::Reader::handle)
+    }
+
+    /// Whether the load is waiting for a read.
+    pub fn is_waiting(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// Called when the key the request is bound under fires: takes the read's result, and goes on to the next step (which may be the next read).
+    pub fn advance(&mut self) -> LoadStep {
+        let Some(reader) = self.reader.as_mut() else {
+            return LoadStep::Done(Err(SpawnError::BadElf));
+        };
+        let a = reader.advance();
+        let fed = match a.poll {
+            core::task::Poll::Pending => return LoadStep::Waiting { rebind: a.rebind },
+            core::task::Poll::Ready(Ok(())) if self.to_vmo => aload::Fed::Vmo,
+            core::task::Poll::Ready(Ok(())) => aload::Fed::Vec(reader.take()),
+            core::task::Poll::Ready(Err(c)) if reader.sink_failed() => aload::Fed::Sink(c),
+            core::task::Poll::Ready(Err(c)) => aload::Fed::Failed(c),
+        };
+        self.reader = None;
+        let step = self.machine.advance(&mut SysEnv, fed);
+        match self.apply(step) {
+            None => LoadStep::Waiting { rebind: true },
+            Some(r) => LoadStep::Done(r),
+        }
+    }
+
+    /// Act on the machine's step: start the read it wants (`None`), or the load is over (`Some`).
+    fn apply(&mut self, step: aload::Step) -> Option<Result<u64, SpawnError>> {
+        match step {
+            aload::Step::Done(h) => Some(Ok(h)),
+            aload::Step::Failed(e) => Some(Err(e)),
+            aload::Step::Read(w) => {
+                self.to_vmo = matches!(w.sink, aload::Sink::Vmo { .. });
+                let sink = match w.sink {
+                    aload::Sink::Vec => crate::aread::Sink::to_vec(w.len),
+                    aload::Sink::Vmo { vmo, at } => Ok(crate::aread::Sink::ToVmo { vmo, at }),
+                };
+                let r = sink.and_then(|sink| {
+                    crate::aread::Reader::start(
+                        self.image.vmo,
+                        self.image.offset + w.offset,
+                        w.len,
+                        self.job,
+                        sink,
+                    )
+                });
+                match r {
+                    Ok(reader) => {
+                        self.reader = Some(reader);
+                        None
+                    }
+                    Err(c) => {
+                        // (a refusal of the request, or of the room for the bytes: the load ends, and releases what it made)
+                        self.machine.abort(&mut SysEnv);
+                        Some(Err(if c == abi::status::Status::NoMemory.code() {
+                            SpawnError::TooBig
+                        } else {
+                            SpawnError::Sys(c)
+                        }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        // (the pending request is closed first (the cancel), then what the load made: the process and its VMOs)
+        self.reader = None;
+        self.machine.abort(&mut SysEnv);
+    }
 }
 
 /// Where a program's image is: `len` bytes of `vmo` from `offset` (an entry of the boot image, say). Spawning from it streams the image from the VMO
@@ -623,25 +616,6 @@ impl ImageRef {
         job: u64,
     ) -> Result<u64, SpawnError> {
         spawn_from_vmo_exact(self.vmo, self.offset, self.len, startup, handles, job)
-    }
-
-    /// [`spawn_from_vmo_exact_cancel`] of this image.
-    pub fn spawn_exact_cancel(
-        &self,
-        startup: &[u8],
-        handles: &[u64],
-        job: u64,
-        token: &crate::offload::Token,
-    ) -> Result<u64, SpawnError> {
-        spawn_from_vmo_exact_cancel(
-            self.vmo,
-            self.offset,
-            self.len,
-            startup,
-            handles,
-            job,
-            Some(token),
-        )
     }
 
     /// The whole extent in memory: for a file of data (a table, a manifest) that a service must read whole, never for a program.

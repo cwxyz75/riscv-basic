@@ -14,16 +14,36 @@ fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
     let mut t = HandleTable::new(2);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
-    assert!(vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).is_ok());
+    assert!(vmo_object_create_with(
+        &mut reg,
+        &mut t,
+        kcore::aspace::VmoRef { id: 1, uid: 1 },
+        Rights::READ,
+        &mut q
+    )
+    .is_ok());
     assert_eq!(t.room(), 1);
     assert!(
-        vmo_object_create_with(&mut reg, &mut t, 2, Rights::READ, &mut q).is_ok(),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 2, uid: 2 },
+            Rights::READ,
+            &mut q
+        )
+        .is_ok(),
         "one free slot is enough"
     );
     assert_eq!(t.room(), 0);
     let live = reg.live();
     assert_eq!(
-        vmo_object_create_with(&mut reg, &mut t, 3, Rights::READ, &mut q),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 3, uid: 3 },
+            Rights::READ,
+            &mut q
+        ),
         Err(Status::Quota)
     );
     assert_eq!(reg.live(), live, "a refusal makes nothing");
@@ -56,14 +76,20 @@ fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     for i in 0..abi::limits::MAX_OBJECTS as u64 {
-        reg.create(KObj::Vmo(i));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
     }
     assert_eq!(reg.live(), abi::limits::MAX_OBJECTS);
     let mut t = HandleTable::new(8);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
     assert_eq!(
-        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 1, uid: 1 },
+            Rights::READ,
+            &mut q
+        ),
         Err(Status::NoMemory)
     );
     assert_eq!(
@@ -86,12 +112,25 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
     for i in 0..cap as u64 - 1 {
-        reg.create(KObj::Vmo(i));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
     }
-    assert!(vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).is_ok());
+    assert!(vmo_object_create_with(
+        &mut reg,
+        &mut t,
+        kcore::aspace::VmoRef { id: 1, uid: 1 },
+        Rights::READ,
+        &mut q
+    )
+    .is_ok());
     assert_eq!(reg.live(), cap);
     assert_eq!(
-        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 1, uid: 1 },
+            Rights::READ,
+            &mut q
+        ),
         Err(Status::NoMemory),
         "the set cap, not the old constant, refuses"
     );
@@ -113,7 +152,14 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     let kb = |jobs: &Jobs| jobs.usage(j).unwrap().get(Resource::KernelBytes);
     let h = {
         let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
-        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).unwrap()
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 1, uid: 1 },
+            Rights::READ,
+            &mut q,
+        )
+        .unwrap()
     };
     assert_eq!(kb(&jobs), OBJECT_BYTES + VMO_RECORD_BYTES);
     t.close(&mut reg, h).unwrap();
@@ -133,7 +179,13 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     const { assert!(OBJECT_BYTES <= 512 && OBJECT_BYTES + VMO_RECORD_BYTES > 512) };
     let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(small));
     assert_eq!(
-        vmo_object_create_with(&mut reg, &mut t, 2, Rights::READ, &mut q),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 2, uid: 2 },
+            Rights::READ,
+            &mut q
+        ),
         Err(Status::Quota)
     );
     assert_eq!(reg.live(), 0);
@@ -152,7 +204,7 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     for i in 0..4u64 {
-        reg.create(KObj::Vmo(i));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
     }
     reg.set_caps(6, abi::limits::MAX_IPC_BYTES);
     let mut t = HandleTable::new(8);
@@ -167,17 +219,30 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
         "four live and two promised: the cap"
     );
     assert_eq!(
-        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 1, uid: 1 },
+            Rights::READ,
+            &mut q
+        ),
         Err(Status::NoMemory),
         "a constructor may not take a promised room"
     );
-    let o = reg.create_promised(p1, KObj::Vmo(9), None);
+    let o = reg.create_promised(p1, KObj::Vmo(kcore::aspace::VmoRef { id: 9, uid: 9 }), None);
     assert!(reg.is_alive(o));
     assert_eq!((reg.live(), reg.promised()), (5, 1));
     reg.unpromise(p2);
     assert_eq!(reg.promised(), 0);
     assert!(
-        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).is_ok(),
+        vmo_object_create_with(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 1, uid: 1 },
+            Rights::READ,
+            &mut q
+        )
+        .is_ok(),
         "the room given back is a constructor's again"
     );
 }

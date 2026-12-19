@@ -174,12 +174,11 @@ impl Device {
             .map_err(|_| 24)?;
         dma_write(0, &[0u8; DATA]);
         self.t.negotiate(0).map_err(|_| 21)?;
-        if self.t.queue_max(0) < QUEUE_SIZE {
-            return Err(23);
-        }
-        self.q = virtio::SplitQueue::new(QUEUE_SIZE, self.queue_io, PAGE).map_err(|_| 23)?;
+        // the device's size when it is smaller than ours (IOL4); a request is one descriptor, so one entry is the least
+        let size = virtio::queue_size(QUEUE_SIZE, self.t.queue_max(0), 1).ok_or(23)?;
+        self.q = virtio::SplitQueue::new(size, self.queue_io, PAGE).map_err(|_| 23)?;
         self.t
-            .setup_queue(0, QUEUE_SIZE, self.q.addresses(), self.entry)
+            .setup_queue(0, size, self.q.addresses(), self.entry)
             .map_err(|_| 23)?;
         self.t.driver_ok();
         Ok(())
@@ -417,8 +416,8 @@ fn claim_device(devmgr_ch: u64) -> Option<Device> {
         );
         (r.status == 0).then_some((r.a1, r.a2))
     };
-    let mut b = [0u8; 256];
-    let mut hs = [0u64; 2 + devmgr::MAX_CLAIM_DMA + devmgr::MAX_CLAIM_IRQS];
+    let mut b = [0u8; devmgr::MAX_CLAIM_REPLY];
+    let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
     let (n, nh) = read(&mut b, &mut hs)?;
     let close = |hs: &[u64]| {
         for &h in hs {

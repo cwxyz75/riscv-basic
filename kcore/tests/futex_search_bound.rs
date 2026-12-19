@@ -108,7 +108,7 @@ fn keys_in_other_buckets(t: &FutexTable<Handle>, n: usize, avoid: &[usize]) -> V
     let mut used: Vec<usize> = avoid.to_vec();
     let mut off = 0x10_000u64;
     while out.len() < n {
-        let k = Key::shared(99, off);
+        let k = Key::shared(kcore::aspace::VmoRef { id: 99, uid: 99 }, off);
         off += 4;
         let b = t.bucket_of(k);
         if !used.contains(&b) {
@@ -124,7 +124,10 @@ fn keys_in_other_buckets(t: &FutexTable<Handle>, n: usize, avoid: &[usize]) -> V
 #[test]
 fn requeues_of_other_sleepers_do_not_lengthen_a_search() {
     let (_busy, t, other) = machine(1024, 40);
-    let (k1, k2) = (Key::shared(7, 0x40), Key::shared(7, 0x80));
+    let (k1, k2) = (
+        Key::shared(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0x40),
+        Key::shared(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0x80),
+    );
     let mark = t
         .enqueue_if(k1, (1, ALL_BITS), 1, || true)
         .unwrap()
@@ -161,7 +164,7 @@ fn requeues_of_other_processes_do_not_lengthen_the_end_of_a_process() {
     let keys = [
         Key::private(1, 0x1000),
         Key::private(1, 0x2000),
-        Key::shared(7, 0x80),
+        Key::shared(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0x80),
     ];
     for (w, k) in keys.iter().enumerate() {
         t.enqueue_indexed(*k, (1, ALL_BITS), w as u64 + 1, Some(&mine), || true)
@@ -194,7 +197,10 @@ fn requeues_of_other_processes_do_not_lengthen_the_end_of_a_process() {
 #[test]
 fn a_search_makes_its_sets_once() {
     let (busy, t, other) = machine(1024, 60);
-    let (k1, k2) = (Key::shared(7, 0x40), Key::shared(7, 0x80));
+    let (k1, k2) = (
+        Key::shared(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0x40),
+        Key::shared(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0x80),
+    );
     let mark = t
         .enqueue_if(k1, (1, ALL_BITS), 1, || true)
         .unwrap()

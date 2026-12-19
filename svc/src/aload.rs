@@ -1,0 +1,770 @@
+//! Building a process from an ELF image, as a state machine that can be **resumed** (AVR3, OD416, S4-SPEC amendment of 2026-12-16 item 4): the pure half of
+//! `rt::spawn`. `no_std` + `alloc`, `forbid(unsafe_code)`; everything the kernel is asked is asked through [`Env`], so that the host tests run it against a fake that
+//! counts what is made and what is given back.
+//!
+//! Two drivers share one set of steps (what the one-shot loader does between two reads of the image):
+//!
+//! * [`spawn_sync`] and [`map_sync`] read the image synchronously from a [`Source`]: for a **trusted** image (the boot image, init's and the tests' starts).
+//! * [`Machine`] never reads: after each step it says what it wants read (a [`Want`]: image offset, length, and a [`Sink`], a `Vec` or a VMO at an offset), and is
+//!   called again when the read is done. The image's bytes arrive as read requests (`rt::aread`) complete, so a server that loads a **client's** image holds no thread
+//!   for it: a read that waits for the client's pager is an event on the server's port. The reads, in order: the header and program headers (and, for a static-PIE,
+//!   its dynamic section and relocation table, and the ABI note), each into a `Vec`; then, for each segment, its file bytes into the segment's VMO.
+//!
+//! The header, the program headers, the relocations and the note are checked by `kcore::elf` itself, over a **resident** copy of the pieces of the image read so
+//! far ([`Resident`]): a read the parser makes of a piece not yet read is not an error but the next [`Want`], and the parse begins again when it arrives. So the
+//! machine and the one-shot loader accept and refuse the same images with the same error, by the same code. A piece is read a window at a time, the window doubling
+//! (16 KiB up to 1 MiB) as misses go on, so the parses a load makes are logarithmic in the image's tables, not one per window.
+
+extern crate alloc;
+
+use abi::rights::ProcessRights;
+use abi::user::STACK_TOP;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use kcore::elf::{self, Source};
+
+/// Why a spawn failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnError {
+    /// Not a loadable static ELF (or over the limits), or an image that could not be read.
+    BadElf,
+    TooBig,
+    /// The program carries no ABI note, a malformed one, or one for another ABI than the running kernel's (AC1b, `abi::version`): refused before any
+    /// process is made.
+    AbiMismatch,
+    /// A syscall failed (the kernel status).
+    Sys(i32),
+    /// The job holds as many processes as it may (`process_create_in` was refused `QUOTA`): a limit, the `EAGAIN` of `posix_spawn` and not an
+    /// `ENOMEM` (QDEF1 follow-up; a page or kernel-bytes limit is `Sys(QUOTA)`, which C reads as `ENOMEM`, OD188).
+    ProcessLimit,
+}
+
+const PF_R: u64 = 1;
+const PF_W: u64 = 2;
+const PF_X: u64 = 4;
+
+/// What the loader asks of the kernel. Every call is one system call of `rt::sys` in the real environment; an `Err` or a non-zero return is the kernel's status.
+pub trait Env {
+    /// The ABI version of the running kernel `(major, minor)`, or `None` if it could not be had.
+    fn running_abi(&mut self) -> Option<(u32, u32)>;
+    /// `process_create_in(job)`: a process handle.
+    fn process_create(&mut self, job: u64) -> Result<u64, i32>;
+    /// The display name of the new process, from the program's name in the startup message (a label only; errors are ignored).
+    fn label(&mut self, proc: u64, startup: &[u8], handles: &[u64]);
+    /// Where the kernel would put `bytes` of address space in `proc` (a reservation, made and kept until [`Env::unmap_range`]).
+    fn reserve(&mut self, proc: u64, bytes: u64, job: u64) -> Result<u64, i32>;
+    fn unmap_range(&mut self, proc: u64, addr: u64, bytes: u64) -> i32;
+    /// An ordinary VMO of `pages` pages charged to `job`.
+    fn vmo_create(&mut self, pages: u64, job: u64) -> Result<u64, i32>;
+    /// A RESERVE VMO of `pages` pages (charged nothing until committed).
+    fn vmo_create_reserve(&mut self, pages: u64, job: u64) -> Result<u64, i32>;
+    fn vmo_commit(&mut self, vmo: u64, offset: u64, len: u64) -> i32;
+    fn vmo_write(&mut self, vmo: u64, at: u64, buf: &[u8]) -> i32;
+    /// Apply the relocations of `seg` in place in `vmo` (`pages` pages, the segment's bytes at `lead`) for an image placed at `base`.
+    fn relocate(
+        &mut self,
+        vmo: u64,
+        parsed: &elf::Image,
+        seg: &elf::Segment,
+        pages: u64,
+        lead: u64,
+        base: u64,
+    ) -> i32;
+    /// `process_map` of `vmo` at `addr`, `len` bytes, with `flags` (`PF_*`, and `abi::map_flags` bits).
+    fn map(&mut self, proc: u64, vmo: u64, addr: u64, len: u64, flags: u64) -> i32;
+    fn channel_create(&mut self) -> Result<(u64, u64), i32>;
+    fn channel_write(&mut self, ch: u64, bytes: &[u8], handles: &[u64]) -> i32;
+    fn process_start(&mut self, proc: u64, entry: u64, stack_top: u64, arg: u64) -> i32;
+    /// `handle_replace` narrowing `proc` to [`caller_rights`].
+    fn handle_replace(&mut self, h: u64, rights: u32) -> Result<u64, i32>;
+    fn process_kill(&mut self, proc: u64);
+    fn close(&mut self, h: u64);
+}
+
+/// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
+/// MAP_INTO, THREADS, EXCEPTION or CLONE_FROM (the caller cannot map into the child, add threads to it or handle its faults).
+pub fn caller_rights() -> u32 {
+    abi::rights::Rights::WAIT.0
+        | abi::rights::Rights::INSPECT.0
+        | ProcessRights::KILL.bits()
+        | ProcessRights::SUSPEND.bits()
+        | abi::rights::Rights::DUPLICATE.0
+        | abi::rights::Rights::TRANSFER.0
+}
+
+fn sys_err(status: i32) -> SpawnError {
+    SpawnError::Sys(status)
+}
+
+fn close_all<E: Env>(env: &mut E, handles: &[u64]) {
+    for &h in handles {
+        env.close(h);
+    }
+}
+
+// ---- the steps both drivers share ----
+
+/// Where a placed image and its stack are (see [`place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// The base of a static-PIE (0 for `ET_EXEC`).
+    pub base: u64,
+    pub stack_top: u64,
+}
+
+/// HD2: a static-PIE's base is where the kernel put a reservation of its span (made and given back at once: the child has not run, nothing else maps into it); its
+/// stack is placed the same way, a guard page below and above. An `ET_EXEC` image and stack are where they were linked.
+pub fn place<E: Env>(
+    env: &mut E,
+    proc: u64,
+    parsed: &elf::Image,
+    job: u64,
+) -> Result<Placement, SpawnError> {
+    use abi::user::STACK_RESERVE_PAGES;
+    let mut at = Placement {
+        base: 0,
+        stack_top: STACK_TOP,
+    };
+    if parsed.pie {
+        // (both reservations stay until both are made, so that the stack cannot be given the image's place; then both go)
+        let b = env.reserve(proc, parsed.span, job).map_err(sys_err)?;
+        let st = env.reserve(proc, (STACK_RESERVE_PAGES + 2) * 4096, job);
+        let given = env.unmap_range(proc, b, parsed.span);
+        let st = st.map_err(sys_err)?;
+        if given != 0 || env.unmap_range(proc, st, (STACK_RESERVE_PAGES + 2) * 4096) != 0 {
+            return Err(SpawnError::TooBig);
+        }
+        at.base = b;
+        at.stack_top = st + 4096 + STACK_RESERVE_PAGES * 4096;
+    }
+    Ok(at)
+}
+
+/// The VMO for segment `seg` (its pages from `at`'s base): `(vmo, pages, lead)`.
+pub fn make_segment<E: Env>(
+    env: &mut E,
+    seg: &elf::Segment,
+    at: &Placement,
+    job: u64,
+) -> Result<(u64, u64, u64), SpawnError> {
+    let (first, end) = seg.pages();
+    let pages = (end + at.base / 4096) - (first + at.base / 4096);
+    let vmo = env.vmo_create(pages, job).map_err(sys_err)?;
+    Ok((vmo, pages, seg.vaddr % 4096))
+}
+
+/// The segment's VMO is full: apply a static-PIE's relocations in place, map it into `proc` with the segment's protection, and give up our handle (the mapping
+/// keeps the memory alive). **The VMO handle is closed whatever the outcome.**
+pub fn seal_segment<E: Env>(
+    env: &mut E,
+    proc: u64,
+    parsed: &elf::Image,
+    seg: &elf::Segment,
+    at: &Placement,
+    (vmo, pages, lead): (u64, u64, u64),
+) -> Result<(), SpawnError> {
+    if parsed.pie && parsed.relocs_in(seg) {
+        let r = env.relocate(vmo, parsed, seg, pages, lead, at.base);
+        if r != 0 {
+            env.close(vmo);
+            return Err(sys_err(r));
+        }
+    }
+    let mut flags = PF_R;
+    if seg.perms.write {
+        flags |= PF_W;
+    }
+    if seg.perms.exec {
+        flags |= PF_X;
+    }
+    let first = seg.pages().0 + at.base / 4096;
+    let m = env.map(proc, vmo, first * 4096, pages * 4096, flags);
+    env.close(vmo);
+    if m != 0 {
+        return Err(sys_err(m));
+    }
+    Ok(())
+}
+
+/// KLIM4, OD407 (4): the main stack is a RESERVE VMO of 8 MiB, its top 64 pages committed now and the rest by the faults that grow it down.
+pub fn make_stack<E: Env>(
+    env: &mut E,
+    proc: u64,
+    at: &Placement,
+    job: u64,
+) -> Result<(), SpawnError> {
+    use abi::user::{STACK_COMMIT_INITIAL, STACK_RESERVE_PAGES};
+    let stack = env
+        .vmo_create_reserve(STACK_RESERVE_PAGES, job)
+        .map_err(sys_err)?;
+    let c = env.vmo_commit(
+        stack,
+        (STACK_RESERVE_PAGES - STACK_COMMIT_INITIAL) * 4096,
+        STACK_COMMIT_INITIAL * 4096,
+    );
+    if c != 0 {
+        env.close(stack);
+        return Err(sys_err(c));
+    }
+    let m = env.map(
+        proc,
+        stack,
+        at.stack_top - STACK_RESERVE_PAGES * 4096,
+        STACK_RESERVE_PAGES * 4096,
+        PF_R | PF_W | abi::map_flags::GROWSDOWN,
+    );
+    env.close(stack);
+    if m != 0 {
+        return Err(sys_err(m));
+    }
+    Ok(())
+}
+
+/// The startup message goes in before the child runs, then our end is closed (the message stays readable, and the child cannot park budget on a channel we still
+/// hold); then the child starts. `moved` says whether the handles went into the message.
+pub fn start_process<E: Env>(
+    env: &mut E,
+    proc: u64,
+    (entry, stack_top): (u64, u64),
+    startup: &[u8],
+    handles: &[u64],
+    moved: &mut bool,
+) -> Result<(), SpawnError> {
+    let (mine, theirs) = env.channel_create().map_err(sys_err)?;
+    let w = env.channel_write(mine, startup, handles);
+    env.close(mine);
+    *moved = w == 0;
+    if w != 0 {
+        env.close(theirs);
+        return Err(sys_err(w));
+    }
+    let started = env.process_start(proc, entry, stack_top, theirs);
+    if started != 0 {
+        env.close(theirs);
+        return Err(sys_err(started));
+    }
+    Ok(())
+}
+
+/// The handle to give back: `proc` narrowed to [`caller_rights`]. If that fails the child is already running: it is ended rather than left with no owner.
+pub fn narrow<E: Env>(env: &mut E, proc: u64) -> Result<u64, SpawnError> {
+    match env.handle_replace(proc, caller_rights()) {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            env.process_kill(proc);
+            env.close(proc);
+            Err(sys_err(e))
+        }
+    }
+}
+
+fn create_process<E: Env>(
+    env: &mut E,
+    job: u64,
+    startup: &[u8],
+    handles: &[u64],
+) -> Result<u64, SpawnError> {
+    match env.process_create(job) {
+        Ok(p) => {
+            env.label(p, startup, handles);
+            Ok(p)
+        }
+        Err(s) if s == abi::status::Status::Quota.code() => Err(SpawnError::ProcessLimit),
+        Err(s) => Err(sys_err(s)),
+    }
+}
+
+/// Whether the ABI note `note` fits the running kernel `running`.
+fn abi_ok(note: Result<(u32, u32), elf::NoteError>, running: Option<(u32, u32)>) -> bool {
+    match (note, running) {
+        (Ok(built), Some(run)) => abi::version::compatible(built, run),
+        _ => false,
+    }
+}
+
+// ---- the one-shot driver, for a trusted image ----
+
+/// The bytes a copy of an image's segment from its source to the segment's VMO moves at a time (KLIM4).
+pub const COPY_PIECE: usize = 32 * 1024;
+
+/// The `seg.filesz` file bytes of `seg` from the source into `vmo` at `lead`, through `piece`.
+fn copy_segment<E: Env, S: Source + ?Sized>(
+    env: &mut E,
+    image: &S,
+    seg: &elf::Segment,
+    (vmo, lead): (u64, u64),
+    piece: &mut [u8],
+) -> Result<(), SpawnError> {
+    let mut done = 0u64;
+    while done < seg.filesz {
+        let n = (seg.filesz - done).min(piece.len() as u64) as usize;
+        let Some(buf) = piece.get_mut(..n) else {
+            return Err(SpawnError::BadElf);
+        };
+        if !image.read(seg.offset + done, buf) {
+            return Err(SpawnError::BadElf);
+        }
+        let w = env.vmo_write(vmo, lead + done, buf);
+        if w != 0 {
+            return Err(sys_err(w));
+        }
+        done += n as u64;
+    }
+    Ok(())
+}
+
+/// Map `parsed` (the ELF in `image`) and a stack into `proc`, which has not started, charged to `job`; returns the entry point and the initial stack pointer to start
+/// it with. Each segment's file bytes are copied from the source to the segment's VMO through one buffer of 32 KiB (KLIM4), so nothing the size of the image is held.
+pub fn map_sync<E: Env, S: Source + ?Sized>(
+    env: &mut E,
+    proc: u64,
+    parsed: &elf::Image,
+    image: &S,
+    job: u64,
+) -> Result<(u64, u64), SpawnError> {
+    let at = place(env, proc, parsed, job)?;
+    let mut piece: Vec<u8> = Vec::new();
+    if piece.try_reserve_exact(COPY_PIECE).is_err() {
+        return Err(SpawnError::TooBig);
+    }
+    piece.resize(COPY_PIECE, 0);
+    for seg in &parsed.segments {
+        let (vmo, pages, lead) = make_segment(env, seg, &at, job)?;
+        if let Err(e) = copy_segment(env, image, seg, (vmo, lead), &mut piece) {
+            env.close(vmo);
+            return Err(e);
+        }
+        seal_segment(env, proc, parsed, seg, &at, (vmo, pages, lead))?;
+    }
+    make_stack(env, proc, &at, job)?;
+    Ok((at.base + parsed.entry, at.stack_top))
+}
+
+/// Create a process from the ELF image `image` holds and start it with `startup` and `handles` (which move into the child's message): **the handles are consumed in
+/// every case**. On failure everything created here is released. Returns the process handle narrowed to [`caller_rights`].
+pub fn spawn_sync<E: Env, S: Source + ?Sized>(
+    env: &mut E,
+    image: &S,
+    startup: &[u8],
+    handles: &[u64],
+    job: u64,
+) -> Result<u64, SpawnError> {
+    let early = |env: &mut E, e: SpawnError| {
+        close_all(env, handles);
+        Err(e)
+    };
+    let Ok(parsed) = elf::parse_source(image) else {
+        return early(env, SpawnError::BadElf);
+    };
+    // (AC1b: before any process, VMO or mapping is made, so a refusal leaves nothing behind)
+    let running = env.running_abi();
+    if !abi_ok(elf::abi_note_source(image), running) {
+        return early(env, SpawnError::AbiMismatch);
+    }
+    let proc = match create_process(env, job, startup, handles) {
+        Ok(p) => p,
+        Err(e) => return early(env, e),
+    };
+    let mut moved = false;
+    let built = map_sync(env, proc, &parsed, image, job).and_then(|entry_stack| {
+        start_process(env, proc, entry_stack, startup, handles, &mut moved)
+    });
+    match built {
+        Ok(()) => narrow(env, proc),
+        Err(e) => {
+            // Closing the last handle to a process that never ran ends it, and frees it with everything mapped into it.
+            env.close(proc);
+            if !moved {
+                close_all(env, handles);
+            }
+            Err(e)
+        }
+    }
+}
+
+// ---- the resident pieces of an image ----
+
+/// The pieces of an image read so far, as a [`Source`] for the parser: a read of bytes that are not all resident is refused **and noted** ([`Resident::take_missing`]),
+/// so the caller knows the refusal was a piece it has yet to read, not a fault of the image.
+pub struct Resident {
+    len: u64,
+    /// `(start, bytes)`, sorted by start, disjoint.
+    chunks: Vec<(u64, Vec<u8>)>,
+    missing: Cell<Option<u64>>,
+}
+
+impl Resident {
+    pub fn new(len: u64) -> Resident {
+        Resident {
+            len,
+            chunks: Vec::new(),
+            missing: Cell::new(None),
+        }
+    }
+
+    /// Take (and clear) the first byte a read found missing since the last call.
+    pub fn take_missing(&self) -> Option<u64> {
+        self.missing.take()
+    }
+
+    /// Where the resident chunk after `at` starts (the image's end if none): a read from `at` must stop there, so that the chunks stay disjoint.
+    fn gap_end(&self, at: u64) -> u64 {
+        let i = self.chunks.partition_point(|(s, _)| *s <= at);
+        self.chunks.get(i).map_or(self.len, |(s, _)| *s)
+    }
+
+    /// Hold `bytes` read from `offset` (inside a gap: see [`Resident::gap_end`]). `false` if the room for it cannot be had.
+    fn insert(&mut self, offset: u64, bytes: Vec<u8>) -> bool {
+        if self.chunks.try_reserve(1).is_err() {
+            return false;
+        }
+        let i = self.chunks.partition_point(|(s, _)| *s < offset);
+        self.chunks.insert(i, (offset, bytes));
+        true
+    }
+}
+
+impl Source for Resident {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(buf.len() as u64) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        let mut at = offset;
+        while at < end {
+            // the chunk holding `at`: the last one that starts at or before it
+            let i = self.chunks.partition_point(|(s, _)| *s <= at);
+            let held = i
+                .checked_sub(1)
+                .and_then(|i| self.chunks.get(i))
+                .and_then(|(start, c)| {
+                    let skip = usize::try_from(at - start).ok()?;
+                    c.get(skip..).filter(|b| !b.is_empty())
+                });
+            let Some(bytes) = held else {
+                if self.missing.get().is_none() {
+                    self.missing.set(Some(at));
+                }
+                return false;
+            };
+            let n = bytes.len().min((end - at) as usize);
+            let to = (at - offset) as usize;
+            let (Some(dst), Some(src)) = (buf.get_mut(to..to + n), bytes.get(..n)) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            at += n as u64;
+        }
+        true
+    }
+}
+
+// ---- the resumable driver ----
+
+/// Where a read's bytes go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sink {
+    /// A `Vec`, handed back with [`Fed::Vec`].
+    Vec,
+    /// The VMO `vmo` (the segment's, made by the machine) at offset `at`; the driver writes it and says [`Fed::Vmo`].
+    Vmo { vmo: u64, at: u64 },
+}
+
+/// A read the machine asks for: `len` bytes of the image from `offset` (image coordinates: the driver adds where the image starts in its VMO).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Want {
+    pub offset: u64,
+    pub len: u64,
+    pub sink: Sink,
+}
+
+/// What the machine says after a step.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Do this read, then call [`Machine::advance`] with what came of it.
+    Read(Want),
+    /// The process is started: its handle, narrowed to [`caller_rights`].
+    Done(u64),
+    /// The load failed; everything it made is released and its handles are closed. No further call does anything.
+    Failed(SpawnError),
+}
+
+/// What came of the last [`Want`].
+#[derive(Debug)]
+pub enum Fed {
+    /// The first call.
+    Start,
+    /// The bytes of a [`Sink::Vec`] read.
+    Vec(Vec<u8>),
+    /// A [`Sink::Vmo`] read is in the VMO.
+    Vmo,
+    /// The read failed with this status (a pager that failed or died, a VMO that shrank, a refusal of room): the image could not be read, as a [`Source`]'s `false`.
+    Failed(i32),
+    /// The read was complete but the write of its bytes to the segment's VMO failed with this status.
+    Sink(i32),
+}
+
+/// The most bytes of an image the machine holds while it parses (the header, the tables, the notes read so far): a larger header region is `TooBig`. The one-shot
+/// loader holds a window of 4 KiB and walks any size, but each parse here begins again over what is held, and a hostile image (a note segment or a relocation table the
+/// size of the VMO) must not make the server hold and re-walk memory the size of the image. 8 MiB holds 350,000 relocations.
+pub const MAX_RESIDENT: u64 = 8 << 20;
+
+const WINDOW_FIRST: u64 = 16 * 1024;
+const WINDOW_SHIFT_MAX: u32 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Reading the pieces the parser asks for.
+    Parse,
+    /// A segment's bytes are being read into `cur`.
+    Segment,
+    Finished,
+}
+
+/// A spawn that waits for the image's bytes between steps.
+pub struct Machine {
+    phase: Phase,
+    job: u64,
+    startup: Vec<u8>,
+    /// The handles that move into the child's message (ours until `moved`).
+    handles: Vec<u64>,
+    moved: bool,
+    resident: Resident,
+    held: u64,
+    misses: u32,
+    /// Asked for last: the `Vec` read's offset and length.
+    asked: Option<(u64, u64)>,
+    parsed: Option<elf::Image>,
+    proc: u64,
+    at: Placement,
+    /// The next segment to make, and the one being filled: `(vmo, pages, lead)`.
+    next: usize,
+    cur: Option<(u64, u64, u64)>,
+}
+
+impl Machine {
+    /// A spawn of the `len`-byte image with `startup` and `handles` (owned: they are consumed in every case).
+    pub fn new(len: u64, job: u64, startup: Vec<u8>, handles: Vec<u64>) -> Machine {
+        Machine {
+            phase: Phase::Parse,
+            job,
+            startup,
+            handles,
+            moved: false,
+            resident: Resident::new(len),
+            held: 0,
+            misses: 0,
+            asked: None,
+            parsed: None,
+            proc: 0,
+            at: Placement {
+                base: 0,
+                stack_top: STACK_TOP,
+            },
+            next: 0,
+            cur: None,
+        }
+    }
+
+    /// Whether the load has ended (done, failed or aborted).
+    pub fn finished(&self) -> bool {
+        self.phase == Phase::Finished
+    }
+
+    /// End a load that is not done (the client went): what the machine made is released and the handles it owns are closed.
+    pub fn abort<E: Env>(&mut self, env: &mut E) {
+        if self.phase == Phase::Finished {
+            return;
+        }
+        self.phase = Phase::Finished;
+        if let Some((vmo, _, _)) = self.cur.take() {
+            env.close(vmo);
+        }
+        if self.proc != 0 {
+            env.close(core::mem::take(&mut self.proc));
+        }
+        if !self.moved {
+            let hs = core::mem::take(&mut self.handles);
+            close_all(env, &hs);
+        }
+        self.parsed = None;
+        self.resident = Resident::new(0);
+    }
+
+    fn fail<E: Env>(&mut self, env: &mut E, e: SpawnError) -> Step {
+        self.abort(env);
+        Step::Failed(e)
+    }
+
+    /// Go on: `fed` says what came of the read asked for last ([`Fed::Start`] the first time).
+    pub fn advance<E: Env>(&mut self, env: &mut E, fed: Fed) -> Step {
+        let phase = self.phase;
+        match (phase, fed) {
+            (Phase::Finished, _) => Step::Failed(SpawnError::BadElf),
+            (_, Fed::Failed(_)) => self.fail(env, SpawnError::BadElf),
+            (_, Fed::Sink(status)) => self.fail(env, sys_err(status)),
+            (Phase::Parse, Fed::Start) if self.asked.is_none() => self.parse(env),
+            (Phase::Parse, Fed::Vec(bytes)) => {
+                let Some((at, want)) = self.asked.take() else {
+                    return self.fail(env, SpawnError::BadElf);
+                };
+                // (a read that gave other than what was asked for would make no progress, or a hole)
+                if bytes.len() as u64 != want || bytes.is_empty() {
+                    return self.fail(env, SpawnError::BadElf);
+                }
+                let n = bytes.len() as u64;
+                if !self.resident.insert(at, bytes) {
+                    return self.fail(env, SpawnError::TooBig);
+                }
+                self.held += n;
+                self.parse(env)
+            }
+            (Phase::Segment, Fed::Vmo) => self.after_segment(env),
+            _ => self.fail(env, SpawnError::BadElf),
+        }
+    }
+
+    /// The window to read at the next miss: 16 KiB, doubling to 1 MiB.
+    fn window(&mut self) -> u64 {
+        let w = WINDOW_FIRST << self.misses.min(WINDOW_SHIFT_MAX);
+        self.misses = self.misses.saturating_add(1);
+        w
+    }
+
+    fn want_vec<E: Env>(&mut self, env: &mut E, at: u64) -> Step {
+        let len = self
+            .window()
+            .min(self.resident.gap_end(at).saturating_sub(at));
+        if self.held.saturating_add(len) > MAX_RESIDENT {
+            return self.fail(env, SpawnError::TooBig);
+        }
+        self.asked = Some((at, len));
+        Step::Read(Want {
+            offset: at,
+            len,
+            sink: Sink::Vec,
+        })
+    }
+
+    /// Parse and check what is resident; a piece missing is the next read.
+    fn parse<E: Env>(&mut self, env: &mut E) -> Step {
+        self.resident.take_missing();
+        let parsed = elf::parse_source(&self.resident);
+        if let Some(at) = self.resident.take_missing() {
+            return self.want_vec(env, at);
+        }
+        let Ok(parsed) = parsed else {
+            return self.fail(env, SpawnError::BadElf);
+        };
+        let note = elf::abi_note_source(&self.resident);
+        if let Some(at) = self.resident.take_missing() {
+            return self.want_vec(env, at);
+        }
+        let running = env.running_abi();
+        if !abi_ok(note, running) {
+            return self.fail(env, SpawnError::AbiMismatch);
+        }
+        // (the header, the tables and the note are checked: nothing of them is kept)
+        self.resident = Resident::new(0);
+        self.held = 0;
+        let proc = match create_process(env, self.job, &self.startup, &self.handles) {
+            Ok(p) => p,
+            Err(e) => return self.fail(env, e),
+        };
+        self.proc = proc;
+        match place(env, proc, &parsed, self.job) {
+            Ok(at) => self.at = at,
+            Err(e) => return self.fail(env, e),
+        }
+        self.parsed = Some(parsed);
+        self.segments(env)
+    }
+
+    /// Make the VMOs of the segments, up to the next that has bytes to read: its read is the step; every segment is made, the process is started.
+    fn segments<E: Env>(&mut self, env: &mut E) -> Step {
+        loop {
+            let seg = self
+                .parsed
+                .as_ref()
+                .and_then(|p| p.segments.get(self.next))
+                .copied();
+            let Some(seg) = seg else {
+                return self.finish(env);
+            };
+            let (vmo, pages, lead) = match make_segment(env, &seg, &self.at, self.job) {
+                Ok(m) => m,
+                Err(e) => return self.fail(env, e),
+            };
+            self.cur = Some((vmo, pages, lead));
+            if seg.filesz > 0 {
+                self.phase = Phase::Segment;
+                return Step::Read(Want {
+                    offset: seg.offset,
+                    len: seg.filesz,
+                    sink: Sink::Vmo { vmo, at: lead },
+                });
+            }
+            if let Err(e) = self.seal(env) {
+                return self.fail(env, e);
+            }
+        }
+    }
+
+    /// The current segment's VMO is full (or has nothing to be filled with): relocate, map, and count it done.
+    fn seal<E: Env>(&mut self, env: &mut E) -> Result<(), SpawnError> {
+        let (Some(cur), Some(parsed)) = (self.cur.take(), self.parsed.as_ref()) else {
+            return Err(SpawnError::BadElf);
+        };
+        let Some(seg) = parsed.segments.get(self.next).copied() else {
+            env.close(cur.0);
+            return Err(SpawnError::BadElf);
+        };
+        self.next += 1;
+        seal_segment(env, self.proc, parsed, &seg, &self.at, cur)
+    }
+
+    fn after_segment<E: Env>(&mut self, env: &mut E) -> Step {
+        self.phase = Phase::Parse;
+        if let Err(e) = self.seal(env) {
+            return self.fail(env, e);
+        }
+        self.segments(env)
+    }
+
+    /// Every segment is mapped: the stack, the startup message, the start.
+    fn finish<E: Env>(&mut self, env: &mut E) -> Step {
+        let Some(entry) = self.parsed.as_ref().map(|p| self.at.base + p.entry) else {
+            return self.fail(env, SpawnError::BadElf);
+        };
+        let proc = self.proc;
+        let r = make_stack(env, proc, &self.at, self.job).and_then(|()| {
+            let mut moved = false;
+            let r = start_process(
+                env,
+                proc,
+                (entry, self.at.stack_top),
+                &self.startup,
+                &self.handles,
+                &mut moved,
+            );
+            self.moved = moved;
+            r
+        });
+        if let Err(e) = r {
+            return self.fail(env, e);
+        }
+        // (the process is started: from here it is the child's, and a failure to narrow ends it)
+        self.proc = 0;
+        self.phase = Phase::Finished;
+        self.parsed = None;
+        match narrow(env, proc) {
+            Ok(h) => Step::Done(h),
+            Err(e) => Step::Failed(e),
+        }
+    }
+}

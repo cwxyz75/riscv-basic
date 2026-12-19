@@ -27,6 +27,7 @@
 #![cfg(shuttle)]
 
 use abi::Handle;
+use kcore::aspace::VmoRef;
 use kcore::handle::HandleTable;
 use kcore::ipc::hot::{self, CreateRoom};
 use kcore::ipc::{event_create, KObj, Kobjs};
@@ -459,7 +460,14 @@ fn full_creator(reg: Arc<kcore::ipc::KOwned>) -> FullMade {
             made.slots.push(t.first().unwrap().index());
             full_audit(r);
             thread::yield_now();
-            let o = r.create_charged(&mut t, KObj::Vmo(8 + round), None);
+            let o = r.create_charged(
+                &mut t,
+                KObj::Vmo(VmoRef {
+                    id: 8 + round,
+                    uid: 8 + round,
+                }),
+                None,
+            );
             assert!(t.is_empty(), "the ticket was used");
             made.koids.push(r.shared().koid_of(o).unwrap());
             made.objs.push(o);
@@ -473,7 +481,7 @@ fn full_creator(reg: Arc<kcore::ipc::KOwned>) -> FullMade {
     thread::yield_now();
     if let Some(p) = promised {
         made.slots.push(p.index());
-        let o = r.create_promised(p, KObj::Vmo(9), None);
+        let o = r.create_promised(p, KObj::Vmo(VmoRef { id: 9, uid: 9 }), None);
         made.koids.push(r.shared().koid_of(o).unwrap());
         made.objs.push(o);
         full_audit(r);

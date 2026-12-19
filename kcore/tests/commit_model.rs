@@ -173,16 +173,19 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                     let j = rng.below(2) as usize;
                     let pages = 1 + rng.below(60);
                     let reserve = op == 2;
-                    match w
-                        .vmos
-                        .create_with(&mut w.jobs, pages, w.job_ids[j], reserve)
-                    {
+                    match w.vmos.create_with(
+                        &mut w.jobs,
+                        pages,
+                        w.job_ids[j],
+                        reserve,
+                        w.vmos.host_uids(1),
+                    ) {
                         Ok(id) => {
                             if rng.chance(30) {
-                                w.vmos.set_resizable(id);
+                                w.vmos.set_resizable(id.id);
                             }
                             w.members.push(Member {
-                                id,
+                                id: id.id,
                                 job: j,
                                 tracked: reserve,
                             });
@@ -228,14 +231,19 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                         ChildMode::Private
                     };
                     w.vmos.reserve_n(2).unwrap();
-                    match w
-                        .vmos
-                        .child_prepare(&mut w.jobs, m.id, off, len, w.job_ids[m.job], mode)
-                    {
+                    match w.vmos.child_prepare(
+                        &mut w.jobs,
+                        m.id,
+                        off,
+                        len,
+                        w.job_ids[m.job],
+                        mode,
+                        w.vmos.host_uids(2),
+                    ) {
                         Ok(c) => {
-                            w.vmos.child_attach(&mut w.jobs, c, m.id, off, len, mode);
+                            w.vmos.child_attach(&mut w.jobs, c.id, m.id, off, len, mode);
                             w.members.push(Member {
-                                id: c,
+                                id: c.id,
                                 job: m.job,
                                 tracked: false,
                             });
@@ -244,12 +252,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                             // (the refusal is at the call, and changed nothing: checked by `check`)
                             w.refused[0] += 0;
                         }
-                        Err(
-                            VmoError::NotCopyable
-                            | VmoError::TooDeep
-                            | VmoError::Busy
-                            | VmoError::HasChildren,
-                        ) => {}
+                        Err(VmoError::NotCopyable | VmoError::Busy | VmoError::HasChildren) => {}
                         Err(e) => panic!("{ctx}: child_prepare: {e:?}"),
                     }
                 }
@@ -300,15 +303,23 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                     let sp = w.vmos.pages(src.id).unwrap();
                     let at = rng.below(sp);
                     let j = rng.below(2) as usize;
-                    let pv = w
-                        .vmos
-                        .create_pager_in(&mut w.jobs, 4, w.job_ids[j], (9, None), seed);
+                    let pv = w.vmos.create_pager_in(
+                        &mut w.jobs,
+                        4,
+                        w.job_ids[j],
+                        (9, None),
+                        seed,
+                        w.vmos.host_uids(1),
+                    );
                     w.members.push(Member {
-                        id: pv,
+                        id: pv.id,
                         job: j,
                         tracked: true,
                     });
-                    match w.vmos.supply(&mut w.mm, &mut w.jobs, pv, 0, 1, src.id, at) {
+                    match w
+                        .vmos
+                        .supply(&mut w.mm, &mut w.jobs, pv.id, 0, 1, src.id, at)
+                    {
                         Ok(_) => {}
                         Err((_, VmoError::Quota | VmoError::NoMemory)) => {}
                         Err((_, VmoError::NotSuppliable | VmoError::Busy)) => {}
@@ -379,20 +390,22 @@ fn memory_charged_to_a_job_cannot_be_used_up_by_another_job_and_a_refusal_is_at_
         .set_commit_limit(LIMIT + grant_for(150) + grant_for(110));
     let a = w
         .vmos
-        .create_with(&mut w.jobs, 150, w.job_ids[0], false)
+        .create_with(&mut w.jobs, 150, w.job_ids[0], false, w.vmos.host_uids(1))
         .unwrap();
     let b = w
         .vmos
-        .create_with(&mut w.jobs, 110, w.job_ids[1], false)
+        .create_with(&mut w.jobs, 110, w.job_ids[1], false, w.vmos.host_uids(1))
         .unwrap();
     assert_eq!(w.jobs.commit_room(), 0);
     assert_eq!(
-        w.vmos.create_with(&mut w.jobs, 1, w.job_ids[1], false),
+        w.vmos
+            .create_with(&mut w.jobs, 1, w.job_ids[1], false, w.vmos.host_uids(1)),
         Err(VmoError::NoMemory),
         "the machine is full: NO_MEMORY at the call"
     );
     assert_eq!(
-        w.vmos.create_with(&mut w.jobs, 1, w.job_ids[0], false),
+        w.vmos
+            .create_with(&mut w.jobs, 1, w.job_ids[0], false, w.vmos.host_uids(1)),
         Err(VmoError::Quota),
         "the job is at its limit too: QUOTA says it first"
     );
@@ -400,23 +413,23 @@ fn memory_charged_to_a_job_cannot_be_used_up_by_another_job_and_a_refusal_is_at_
     for (id, pages) in [(a, 150u64), (b, 110)] {
         for p in 0..pages {
             w.vmos
-                .write(&mut w.mm, &mut w.jobs, id, p * PAGE, &[3])
+                .write(&mut w.mm, &mut w.jobs, id.id, p * PAGE, &[3])
                 .unwrap();
         }
     }
     assert_eq!(w.vmos.frames_held(), 260);
     // and a RESERVE VMO commits nothing it cannot be given
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, b), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, b.id), Ok(()));
     w.vmos.drain_all(&mut w.mm, &mut w.jobs);
     let r = w
         .vmos
-        .create_with(&mut w.jobs, 200, w.job_ids[1], true)
+        .create_with(&mut w.jobs, 200, w.job_ids[1], true, w.vmos.host_uids(1))
         .unwrap();
     assert_eq!(
-        w.vmos.commit(&mut w.mm, &mut w.jobs, r, 0, 111),
+        w.vmos.commit(&mut w.mm, &mut w.jobs, r.id, 0, 111),
         Err(VmoError::NoMemory)
     );
-    w.vmos.commit(&mut w.mm, &mut w.jobs, r, 0, 110).unwrap();
+    w.vmos.commit(&mut w.mm, &mut w.jobs, r.id, 0, 110).unwrap();
     assert_eq!(w.jobs.commit_room(), 0);
 }
 
@@ -430,15 +443,16 @@ fn attached_swap_slots_are_commit_and_a_dead_area_takes_them_off_again() {
     w.jobs.set_commit_limit(base);
     let a = w
         .vmos
-        .create_with(&mut w.jobs, 150, w.job_ids[0], false)
+        .create_with(&mut w.jobs, 150, w.job_ids[0], false, w.vmos.host_uids(1))
         .unwrap();
     let b = w
         .vmos
-        .create_with(&mut w.jobs, 110, w.job_ids[1], false)
+        .create_with(&mut w.jobs, 110, w.job_ids[1], false, w.vmos.host_uids(1))
         .unwrap();
     assert_eq!(w.jobs.commit_room(), 0);
     assert_eq!(
-        w.vmos.create_with(&mut w.jobs, 40, w.job_ids[1], false),
+        w.vmos
+            .create_with(&mut w.jobs, 40, w.job_ids[1], false, w.vmos.host_uids(1)),
         Err(VmoError::NoMemory),
         "the full machine refuses at the call"
     );
@@ -446,16 +460,18 @@ fn attached_swap_slots_are_commit_and_a_dead_area_takes_them_off_again() {
     assert_eq!(w.jobs.commit_limit(), base + 60, "the slots are commit");
     let c = w
         .vmos
-        .create_with(&mut w.jobs, 40, w.job_ids[1], false)
+        .create_with(&mut w.jobs, 40, w.job_ids[1], false, w.vmos.host_uids(1))
         .expect("a commit the RAM could not back, the slots can");
     // (20 pages of room are left: 30 are too many, and the job has the quota for them)
     assert_eq!(
-        w.vmos.create_with(&mut w.jobs, 30, w.job_ids[1], false),
+        w.vmos
+            .create_with(&mut w.jobs, 30, w.job_ids[1], false, w.vmos.host_uids(1)),
         Err(VmoError::NoMemory),
         "not past the slots"
     );
     assert_eq!(
-        w.vmos.create_with(&mut w.jobs, 1, w.job_ids[0], false),
+        w.vmos
+            .create_with(&mut w.jobs, 1, w.job_ids[0], false, w.vmos.host_uids(1)),
         Err(VmoError::Quota),
         "a job's own limit says QUOTA first"
     );
@@ -471,19 +487,20 @@ fn attached_swap_slots_are_commit_and_a_dead_area_takes_them_off_again() {
     w.jobs.swap_kill(1);
     assert_eq!(w.jobs.commit_limit(), base + 30);
     assert_eq!(
-        w.vmos.create_with(&mut w.jobs, 1, w.job_ids[1], false),
+        w.vmos
+            .create_with(&mut w.jobs, 1, w.job_ids[1], false, w.vmos.host_uids(1)),
         Err(VmoError::NoMemory),
         "over the limit: later charges fail"
     );
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c.id), Ok(()));
     w.vmos.drain_all(&mut w.mm, &mut w.jobs);
     w.heap_safe_point();
     let d = w
         .vmos
-        .create_with(&mut w.jobs, 20, w.job_ids[1], false)
+        .create_with(&mut w.jobs, 20, w.job_ids[1], false, w.vmos.host_uids(1))
         .expect("back under the limit, with the second area's slots");
     for id in [a, b, d] {
-        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id.id), Ok(()));
     }
     w.vmos.drain_all(&mut w.mm, &mut w.jobs);
     w.heap_safe_point();
@@ -500,7 +517,7 @@ fn a_touch_of_an_uncommitted_reserve_page_is_a_fault_that_ends_the_process_and_a
     let mut w = World::new();
     let r = w
         .vmos
-        .create_with(&mut w.jobs, 8, w.job_ids[0], true)
+        .create_with(&mut w.jobs, 8, w.job_ids[0], true, w.vmos.host_uids(1))
         .unwrap();
     assert_eq!(
         w.usage(0),
@@ -520,11 +537,11 @@ fn a_touch_of_an_uncommitted_reserve_page_is_a_fault_that_ends_the_process_and_a
         );
     }
     assert_eq!(
-        (w.usage(0), w.vmos.committed_pages(r)),
+        (w.usage(0), w.vmos.committed_pages(r.id)),
         (0, Some(0)),
         "the refusal changed nothing"
     );
-    w.vmos.commit(&mut w.mm, &mut w.jobs, r, 2, 3).unwrap();
+    w.vmos.commit(&mut w.mm, &mut w.jobs, r.id, 2, 3).unwrap();
     assert_eq!(w.usage(0), 3);
     a.handle_fault(
         &mut w.mm,
@@ -538,22 +555,22 @@ fn a_touch_of_an_uncommitted_reserve_page_is_a_fault_that_ends_the_process_and_a
     // a decommit of a RESERVE VMO gives back the frames and the charge; of an ordinary one, only the frames
     a.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, va)
         .unwrap();
-    assert_eq!(w.vmos.decommit(&mut w.mm, &mut w.jobs, r, 2, 2), Ok(2));
-    assert_eq!((w.usage(0), w.vmos.committed_pages(r)), (1, Some(1)));
+    assert_eq!(w.vmos.decommit(&mut w.mm, &mut w.jobs, r.id, 2, 2), Ok(2));
+    assert_eq!((w.usage(0), w.vmos.committed_pages(r.id)), (1, Some(1)));
     let o = w
         .vmos
-        .create_with(&mut w.jobs, 4, w.job_ids[0], false)
+        .create_with(&mut w.jobs, 4, w.job_ids[0], false, w.vmos.host_uids(1))
         .unwrap();
     assert_eq!(w.usage(0), 5, "an ordinary VMO is charged whole");
-    w.vmos.commit(&mut w.mm, &mut w.jobs, o, 0, 4).unwrap();
-    assert_eq!(w.vmos.decommit(&mut w.mm, &mut w.jobs, o, 0, 4), Ok(4));
+    w.vmos.commit(&mut w.mm, &mut w.jobs, o.id, 0, 4).unwrap();
+    assert_eq!(w.vmos.decommit(&mut w.mm, &mut w.jobs, o.id, 0, 4), Ok(4));
     assert_eq!(
-        (w.usage(0), w.vmos.committed_pages(o)),
+        (w.usage(0), w.vmos.committed_pages(o.id)),
         (5, Some(0)),
         "the commit is kept"
     );
     // and it is touched again without a charge
-    w.vmos.write(&mut w.mm, &mut w.jobs, o, 0, &[1]).unwrap();
+    w.vmos.write(&mut w.mm, &mut w.jobs, o.id, 0, &[1]).unwrap();
     assert_eq!(w.usage(0), 5);
 }
 
@@ -564,22 +581,30 @@ fn a_reserve_vmo_shrunk_after_a_snapshot_gives_back_the_pages_it_lost() {
     let mut w = World::new();
     let r = w
         .vmos
-        .create_with(&mut w.jobs, 8, w.job_ids[0], true)
+        .create_with(&mut w.jobs, 8, w.job_ids[0], true, w.vmos.host_uids(1))
         .unwrap();
-    w.vmos.set_resizable(r);
-    w.vmos.commit(&mut w.mm, &mut w.jobs, r, 0, 8).unwrap();
+    w.vmos.set_resizable(r.id);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, r.id, 0, 8).unwrap();
     assert_eq!(w.usage(0), 8);
     w.vmos.reserve_n(2).unwrap();
     let c = w
         .vmos
-        .child_prepare(&mut w.jobs, r, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            r.id,
+            0,
+            8,
+            w.job_ids[0],
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
-        .child_attach(&mut w.jobs, c, r, 0, 8, ChildMode::Snapshot);
+        .child_attach(&mut w.jobs, c.id, r.id, 0, 8, ChildMode::Snapshot);
     let child_pays = w.usage(0) - 8;
-    w.vmos.set_size(&mut w.mm, &mut w.jobs, r, 1).unwrap();
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, r.id, 1).unwrap();
     assert_eq!(
-        w.vmos.charge_of(r),
+        w.vmos.charge_of(r.id),
         Some(1),
         "the seven pages it no longer shows are credited"
     );
@@ -596,16 +621,24 @@ fn a_hidden_nodes_frames_are_charged_exactly_when_the_source_changed_between_pre
         let mut w = World::new();
         let src = w
             .vmos
-            .create_in(&mut w.jobs, 8, w.job_ids[0])
+            .create_in(&mut w.jobs, 8, w.job_ids[0], w.vmos.host_uids(1))
             .expect("an ordinary VMO");
         w.vmos
-            .commit(&mut w.mm, &mut w.jobs, src, 0, committed)
+            .commit(&mut w.mm, &mut w.jobs, src.id, 0, committed)
             .unwrap();
         assert_eq!(w.usage(0), 8, "an ordinary VMO is charged whole");
         w.vmos.reserve_n(2).unwrap();
         let c = w
             .vmos
-            .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+            .child_prepare(
+                &mut w.jobs,
+                src.id,
+                0,
+                8,
+                w.job_ids[0],
+                ChildMode::Snapshot,
+                w.vmos.host_uids(2),
+            )
             .unwrap();
         let paid = w.usage(0) - 8;
         assert_eq!(
@@ -617,24 +650,24 @@ fn a_hidden_nodes_frames_are_charged_exactly_when_the_source_changed_between_pre
         if after < committed {
             assert_eq!(
                 w.vmos
-                    .decommit(&mut w.mm, &mut w.jobs, src, after, committed - after),
+                    .decommit(&mut w.mm, &mut w.jobs, src.id, after, committed - after),
                 Ok(committed - after)
             );
         } else if after > committed {
             w.vmos
-                .commit(&mut w.mm, &mut w.jobs, src, committed, after - committed)
+                .commit(&mut w.mm, &mut w.jobs, src.id, committed, after - committed)
                 .unwrap();
         }
-        let held = w.vmos.committed_pages(src).unwrap();
+        let held = w.vmos.committed_pages(src.id).unwrap();
         w.vmos
-            .child_attach(&mut w.jobs, c, src, 0, 8, ChildMode::Snapshot);
+            .child_attach(&mut w.jobs, c.id, src.id, 0, 8, ChildMode::Snapshot);
         assert_eq!(
             w.usage(0),
             8 + 8 + held,
             "the source, the child, and the node: exactly one page for each frame it holds ({committed} then {after})"
         );
-        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
-        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src), Ok(()));
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c.id), Ok(()));
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src.id), Ok(()));
         assert_eq!(
             w.usage(0),
             0,
@@ -655,23 +688,36 @@ fn a_hidden_nodes_frames_are_charged_exactly_when_the_source_changed_between_pre
 fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refused() {
     for room in [true, false] {
         let mut w = World::new();
-        let src = w.vmos.create_in(&mut w.jobs, 8, w.job_ids[0]).unwrap();
-        w.vmos.commit(&mut w.mm, &mut w.jobs, src, 0, 2).unwrap();
+        let src = w
+            .vmos
+            .create_in(&mut w.jobs, 8, w.job_ids[0], w.vmos.host_uids(1))
+            .unwrap();
+        w.vmos.commit(&mut w.mm, &mut w.jobs, src.id, 0, 2).unwrap();
         w.vmos.reserve_n(2).unwrap();
         let c = w
             .vmos
-            .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+            .child_prepare(
+                &mut w.jobs,
+                src.id,
+                0,
+                8,
+                w.job_ids[0],
+                ChildMode::Snapshot,
+                w.vmos.host_uids(2),
+            )
             .unwrap();
-        w.vmos.commit(&mut w.mm, &mut w.jobs, src, 2, 3).unwrap();
+        w.vmos.commit(&mut w.mm, &mut w.jobs, src.id, 2, 3).unwrap();
         let before = w.usage(0);
         if !room {
             // (a filler takes every page the job has left: the gain of three cannot be paid)
             let left = JOB_PAGES[0] - before;
-            w.vmos.create_in(&mut w.jobs, left, w.job_ids[0]).unwrap();
+            w.vmos
+                .create_in(&mut w.jobs, left, w.job_ids[0], w.vmos.host_uids(1))
+                .unwrap();
         }
         let r = w
             .vmos
-            .child_attach_paid(&mut w.jobs, c, src, 0, 8, ChildMode::Snapshot);
+            .child_attach_paid(&mut w.jobs, c.id, src.id, 0, 8, ChildMode::Snapshot);
         if room {
             assert_eq!(r, Ok(()));
             assert_eq!(
@@ -682,9 +728,9 @@ fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refu
         } else {
             assert_eq!(r, Err(kcore::aspace::VmoError::Quota));
             assert_eq!(w.usage(0), JOB_PAGES[0], "nothing more was charged");
-            assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
+            assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c.id), Ok(()));
             assert_eq!(
-                w.vmos.committed_pages(src),
+                w.vmos.committed_pages(src.id),
                 Some(5),
                 "the source keeps its frames"
             );
@@ -698,29 +744,50 @@ fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refu
 #[test]
 fn a_snapshot_whose_choice_of_node_changed_in_the_window_is_refused_and_leaves_nothing() {
     let mut w = World::new();
-    let src = w.vmos.create_in(&mut w.jobs, 8, w.job_ids[0]).unwrap();
-    w.vmos.commit(&mut w.mm, &mut w.jobs, src, 0, 2).unwrap();
+    let src = w
+        .vmos
+        .create_in(&mut w.jobs, 8, w.job_ids[0], w.vmos.host_uids(1))
+        .unwrap();
+    w.vmos.commit(&mut w.mm, &mut w.jobs, src.id, 0, 2).unwrap();
     w.vmos.reserve_n(2).unwrap();
     let first = w
         .vmos
-        .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            8,
+            w.job_ids[0],
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     w.vmos
-        .child_attach_paid(&mut w.jobs, first, src, 0, 8, ChildMode::Snapshot)
+        .child_attach_paid(&mut w.jobs, first.id, src.id, 0, 8, ChildMode::Snapshot)
         .unwrap();
     // (the source now hangs under the hidden node with no page of its own: a second SNAPSHOT reuses the node)
     w.vmos.reserve_n(2).unwrap();
     let second = w
         .vmos
-        .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .child_prepare(
+            &mut w.jobs,
+            src.id,
+            0,
+            8,
+            w.job_ids[0],
+            ChildMode::Snapshot,
+            w.vmos.host_uids(2),
+        )
         .unwrap();
     let before = w.usage(0);
     // (the window: the source gets a page of its own)
-    w.vmos.write(&mut w.mm, &mut w.jobs, src, 0, &[7]).unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src.id, 0, &[7])
+        .unwrap();
     let after_write = w.usage(0);
     assert_eq!(
         w.vmos
-            .child_attach_paid(&mut w.jobs, second, src, 0, 8, ChildMode::Snapshot),
+            .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot),
         Err(kcore::aspace::VmoError::Busy)
     );
     assert_eq!(
@@ -728,13 +795,13 @@ fn a_snapshot_whose_choice_of_node_changed_in_the_window_is_refused_and_leaves_n
         after_write,
         "nothing was charged by the refusal"
     );
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second.id), Ok(()));
     assert!(
         w.usage(0) < before.max(after_write),
         "the prepared child's charge came back"
     );
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, first), Ok(()));
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, first.id), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src.id), Ok(()));
     assert_eq!(w.usage(0), 0, "nothing is left charged");
     assert_eq!(
         w.mm.db.free_count(),

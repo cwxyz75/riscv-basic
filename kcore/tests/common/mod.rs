@@ -256,13 +256,13 @@ pub fn sync_every_copy<'a, F: kcore::pagetable::PageTableFormat + 'a, M: PhysMem
     for space in spaces {
         for &(node, first, count) in &log {
             let end = first.saturating_add(count);
-            vmos.for_each_below(node, 0, &mut |d, base| {
+            for (d, base) in vmos.subtree_nodes(node) {
                 let lo = first.saturating_sub(base);
                 if end > base {
                     let n = end.saturating_sub(base).saturating_sub(lo);
-                    cleared = cleared.saturating_add(space.unmap_vmo_pages(mm, d, lo, n));
+                    cleared = cleared.saturating_add(space.unmap_vmo_pages(mm, vmos.vr(d), lo, n));
                 }
-            });
+            }
         }
     }
     cleared

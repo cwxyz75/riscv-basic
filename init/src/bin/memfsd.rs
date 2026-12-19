@@ -174,12 +174,13 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::IsDirectory => status::IS_DIRECTORY,
         Error::NotDirectory => status::NOT_DIRECTORY,
         Error::Quota => status::QUOTA,
+        // the heap's (or the job's) refusal of memory, not a figure of `Limits` (OD409 (7)): the C library says `ENOMEM`
+        Error::NoMemory => Status::NoMemory.code(),
         Error::TooBig => Status::TooBig.code(),
         Error::ReadOnly => Status::AccessDenied.code(),
         Error::BadName if name_len > file::MAX_COMPONENT => status::NAME_TOO_LONG,
         Error::BadEncoding => status::BAD_NAME,
         Error::BadName | Error::BadRange | Error::Invalid => status::BAD_REQUEST,
-        // (attributes, indexes, queries and symlinks arrive with the server step; the statuses are defined, nothing sends them yet)
         Error::NoAttr => status::NO_ATTR,
         Error::NoIndex => status::NO_INDEX,
         Error::BadValue => status::BAD_VALUE,
@@ -658,6 +659,33 @@ impl Server {
             }
             // (a file of memfsd's is read and written by the protocol: a data handle would pin it, SIO4)
             op::DATA_VMO => self.send(key, txid, Status::NotSupported.code(), 0, &[], None),
+            op::SYMLINK => {
+                if !need(pr::CREATE) {
+                    return self.send(key, txid, denied, 0, &[], None);
+                }
+                // `a` bytes of path, then the target (as `fsd` takes it)
+                let split = usize::try_from(req.a)
+                    .ok()
+                    .filter(|n| *n <= req.payload.len());
+                let Some(n) = split else {
+                    return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                };
+                let (path, target) = req.payload.split_at(n);
+                let comps = match file::split_path(path) {
+                    Ok(c) => c,
+                    Err(e) => return self.send(key, txid, file::path_status(e), 0, &[], None),
+                };
+                let (last, parents) = comps.split_last().expect("a split path is never empty");
+                if self.link_on_path(node, parents, true) {
+                    return self.send_status(key, txid, status::SYMLINK);
+                }
+                let r = self
+                    .fs
+                    .walk(node, parents)
+                    .and_then(|parent| self.fs.symlink(parent, last, target, node));
+                let st = r.map_or_else(|e| err_status(e, last.len()), |_| 0);
+                self.send(key, txid, st, 0, &[], None);
+            }
             op::READLINK => {
                 if !need(pr::READ) {
                     return self.send(key, txid, denied, 0, &[], None);
@@ -1041,7 +1069,27 @@ pub fn app_main() -> i32 {
     let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
         return 5;
     };
-    let mut fs = Fs::with_store(Limits::default(), PagedStore::new(SysVmos));
+    // tmpfs's ceilings (OD410): half of the machine's RAM for data, and half of its pages for nodes (the heap and the server's job refuse
+    // first if the files have used the memory). The size of the machine is read once, here.
+    let Ok(machine) = sys::machine() else {
+        return 8;
+    };
+    let mut limits = Limits::for_ram(machine.ram_pages);
+    // (test settings, as fsd's `CACHE_PAGES`: the suite starts the server with the small figures its quota tests pin; a boot sets none)
+    let setting = |name: &[u8], to: &mut usize| {
+        if let Some(v) = env
+            .var(name)
+            .and_then(|v| core::str::from_utf8(v).ok())
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            *to = v;
+        }
+    };
+    setting(b"TMP_NODES", &mut limits.max_nodes);
+    setting(b"TMP_BYTES", &mut limits.max_bytes);
+    setting(b"TMP_FILE", &mut limits.max_file);
+    setting(b"TMP_META", &mut limits.max_meta);
+    let mut fs = Fs::with_store(limits, PagedStore::new(SysVmos));
     // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
     fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)

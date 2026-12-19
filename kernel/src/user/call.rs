@@ -232,6 +232,13 @@ fn settle(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) {
     }
     // the wakes: every woken thread is runnable before any of them runs (T62), then the reschedule they asked for is the caller's next preemption point
     wake_answer(reg, objs.answer());
+    // (AVR1: a read took a message from a pager's request channel that carried the flush mark: the requests the full channel refused are written now, after the
+    // call's locks, in this context, at most the room the read made: `capped(EXC_QUEUE_MSGS)`. Only here and in `hot::deliver`: `wake_answer` is also made
+    // mid-call (`wake_now`) and by a wait's registration, where no lock-taking work belongs)
+    let flush = objs.answer().take_flush();
+    if flush != 0 {
+        super::pagers::flush_marked(flush);
+    }
 }
 
 /// A section for work that cannot be refused (a thread's end, a teardown, a cleanup, a payment): the hart's spare, or a new one from the class-N
@@ -351,10 +358,12 @@ pub(super) fn wake_answer(
 
 /// One slice of `pay`: the units given back, and whether more is left in the list. A frame of its own (KT13: the object's body is large).
 #[inline(never)]
-fn pay_slice(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) -> (usize, bool) {
+fn pay_slice(
+    reg: &kcore::object::Registry<ipc::KObj>,
+    sec: &mut FBox<Section>,
+) -> (usize, bool, u8) {
     let mut obj: Option<ipc::KObj> = None;
     let out = ipc::Kobjs::new(reg, sec).dying_step(kcore::object::RELEASE_UNITS, &mut obj);
-    wake::note_dead_peers(out.dead_peers);
     if let Some(o) = obj {
         // (the cleanup's sections install the thread's list: it is the call's for as long as the cleanup runs)
         thread::dying_put(sec.take_dying());
@@ -362,7 +371,7 @@ fn pay_slice(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) 
         sec.put_dying(thread::dying_get());
         thread::dying_put(kcore::dying::Dying::new());
     }
-    (out.units, out.more)
+    (out.units, out.more, out.dead_peers)
 }
 
 /// Pay the call's list of destructions to the end, with no lock held (ORG1): each slice is up to `RELEASE_UNITS` references given back, the bodies finished or one
@@ -374,13 +383,7 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
     let Some(reg) = registry() else {
         return 0;
     };
-    // (OMM1: a watched peer destroyed with nothing left on the list (a channel end holds nothing and needs no cleanup) is reported by the mask alone: the
-    // pager's death is queued for the memory worker whether or not a slice is paid)
-    let mut d = sec.take_dying();
-    let dead = d.take_dead_peers();
-    sec.put_dying(d);
-    wake::note_dead_peers(dead);
-    if sec.dying().is_empty() && !force {
+    if sec.dying().is_quiet() && !force {
         return 0;
     }
     if !thread::paying_enter() {
@@ -390,15 +393,17 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
     }
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
     let mut slices = 0u64;
+    let mut dead = 0u8;
     loop {
-        let (units, more) = pay_slice(reg, sec);
+        let (units, more, d) = pay_slice(reg, sec);
+        dead |= d;
         // (what the slice's releases woke, and the references it could not give back, before the next slice)
         settle(reg, sec);
         if units > 0 {
             slices = slices.saturating_add(1);
             wake::publish_slice();
         }
-        if !more && sec.dying().is_empty() {
+        if !more && sec.dying().is_quiet() {
             break;
         }
         // (KW1: a preemption point between two slices; a switch point on a page fault's path, X7: a pager wait's tick that closed a dead pager's end)
@@ -406,6 +411,12 @@ pub(super) fn pay(sec: &mut FBox<Section>, force: bool) -> u64 {
     }
     thread::paying_leave();
     crate::census::set_path_off(was);
+    // (AVR1, OD417: the payer whose destructions took the last reader of a pager's request channel (and only that payer: its list's mask, `StepOut::dead_peers`)
+    // carries the pagers' deaths out here, **with no lock held**: their waiters are answered before the call returns. A payer that paid further up
+    // leaves its list, and so its mask, to that loop)
+    if dead & (1u8 << kcore::object::CLOSE_PAGER) != 0 {
+        super::pagers::pagers_reap();
+    }
     // (KLIM1: as `call_end`: a payment outside a call's end, `pay_dying`'s, wakes the collector for the unlinks it left)
     if super::collector::unlinks_pending() {
         super::collector::kick();

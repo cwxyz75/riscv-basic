@@ -19,6 +19,11 @@ use alloc::vec::Vec;
 /// Links followed in one resolution before giving up (`ELOOP`).
 pub const MAX_LINKS: usize = 40;
 
+/// Linux's `PATH_MAX`, NUL counted: a path of this many bytes or more is `ENAMETOOLONG` (IOL1). Equal to `proto::file::PATH_MAX` (a `libc`
+/// host test holds the two together; this crate has no dependencies). Only the path given is bounded here, as Linux does; an expansion by
+/// links is bounded by the wire (one request, 32 KiB).
+pub const PATH_MAX: usize = 4096;
+
 pub type Comps = Vec<Vec<u8>>;
 
 /// Split `path` into components, dropping empty ones and `.`; `..` is kept (it is [`clamp`]'s business).
@@ -177,6 +182,10 @@ pub enum Fail {
 
 /// Resolve and open `path`, following links. `open` is called with a handle and a relative path and either succeeds or says
 /// what stopped it. Returns what `open` returned, with the absolute components that were finally opened.
+///
+/// `PATH_MAX` bounds the path a program *gives* (the C library checks it at the call, `ENAMETOOLONG`), not the path this function is
+/// handed: the `*at` calls and `openat` join a directory's remembered path with a short name, and Linux resolves that against the
+/// descriptor without a length of its own. What the wire carries is bounded by the message (the server's `NAME_TOO_LONG`).
 pub fn open_following<T>(
     table: &Table,
     path: &[u8],
