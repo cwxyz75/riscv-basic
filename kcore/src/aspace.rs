@@ -6801,29 +6801,12 @@ impl Vmos {
             Err(VmoError::Busy) => return Err(self.held_refused(source)),
             r => r?,
         };
-        self.child_reserve(source, mode, reuse)?;
+        self.child_reserve(source, (offset, pages), mode, reuse)?;
         // The child is charged its whole size now, whatever it will write: each of its pages may need a private copy (OD192 point 4), with the index
         // leaves it can need. A SNAPSHOT that makes a hidden node pays that node's leaves too (the attach cannot fail), and a RESERVE source's index is
         // paid up to its whole size, since its pages move to the node and are copied back as the source writes.
-        let (hidden_floor, hidden_frames) = self.hidden_cost(source, mode, reuse);
-        let raise = self.raise_source_floor(source, mode);
-        // (a read-only child: no page of its own, ever; nothing for its size)
-        let (own_pages, child_floor) = if writable {
-            (pages, pages.div_ceil(crate::pagemap::CHUNK))
-        } else {
-            (0, 0)
-        };
-        Self::charge_whole(
-            jobs,
-            job,
-            own_pages.saturating_add(hidden_frames),
-            child_floor
-                .saturating_add(hidden_floor)
-                .saturating_add(raise),
-            u64::from(child_floor > 0)
-                .saturating_add(u64::from(hidden_floor > 0))
-                .saturating_add(u64::from(raise > 0)),
-        )?;
+        let hidden_paid =
+            self.charge_prepared(jobs, (source, job), (mode, reuse, writable), pages)?;
         // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
         // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
         if mode == ChildMode::Snapshot {
@@ -6835,7 +6818,7 @@ impl Vmos {
             }
         }
         jobs.ledger().retain(job);
-        let child = self.place_child(job, pages, (hidden_floor, hidden_frames), uid);
+        let child = self.place_child(job, pages, hidden_paid, uid);
         // (T384: a child shows the bytes its source was written with, so it is written as the source is: a job under the code-creation policy does not run them
         // through the child either)
         self.inherit_code_mark(source, child.id);
@@ -6847,6 +6830,101 @@ impl Vmos {
             }
         }
         Ok(child)
+    }
+
+    /// The charge of `child_prepare_as`: the child's pages and leaves, the hidden node's (its leaves and the frames it takes over) and a raised RESERVE source's, all or
+    /// nothing. NR4: a reuse is chosen now, and the attach may find the source with an entry of its own and need the new node: its floor is paid too, and given back at the
+    /// attach if the reuse stands; when the job cannot pay both, the choice made now is paid alone and the attach pays the rest in its hold. The hidden node's floor and frames paid.
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    fn charge_prepared(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (source, job): (u64, JobId),
+        (mode, reuse, writable): (ChildMode, bool, bool),
+        pages: u64,
+    ) -> Result<(u64, u64), VmoError> {
+        let (hidden_floor, hidden_frames) = self.hidden_cost(source, mode, reuse);
+        let raise = self.raise_source_floor(source, mode);
+        // (a read-only child: no page of its own, ever; nothing for its size)
+        let (own_pages, child_floor) = if writable {
+            (pages, pages.div_ceil(crate::pagemap::CHUNK))
+        } else {
+            (0, 0)
+        };
+        let both = match (mode, reuse) {
+            (ChildMode::Snapshot, true) => self
+                .vmo(source)
+                .map_or(0, |v| v.pages.div_ceil(crate::pagemap::CHUNK)),
+            _ => 0,
+        };
+        if both > 0
+            && Self::charge_snapshot(
+                jobs,
+                job,
+                (own_pages, hidden_frames),
+                (child_floor, both, raise),
+            )
+            .is_ok()
+        {
+            return Ok((both, hidden_frames));
+        }
+        Self::charge_snapshot(
+            jobs,
+            job,
+            (own_pages, hidden_frames),
+            (child_floor, hidden_floor, raise),
+        )?;
+        Ok((hidden_floor, hidden_frames))
+    }
+
+    /// The charge of a prepared SNAPSHOT child, all or nothing: its pages (own and the frames its hidden node takes over) and the leaves of its index, of the hidden node's
+    /// and of a raised RESERVE source's. A frame of its own (KT13).
+    #[inline(never)]
+    fn charge_snapshot(
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        (pages, frames): (u64, u64),
+        (child_floor, hidden_floor, raise): (u64, u64, u64),
+    ) -> Result<(), VmoError> {
+        Self::charge_whole(
+            jobs,
+            job,
+            pages.saturating_add(frames),
+            child_floor
+                .saturating_add(hidden_floor)
+                .saturating_add(raise),
+            u64::from(child_floor > 0)
+                .saturating_add(u64::from(hidden_floor > 0))
+                .saturating_add(u64::from(raise > 0)),
+        )
+    }
+
+    /// Does the shape a SNAPSHOT of `offset .. offset + pages` of `source` takes now hold what the prepare paid for `child`? (A reuse needs nothing more; a shallow plan
+    /// or a new node needs the node's floor paid or none to pay.) For a caller whose prepare and attach are one hold of the family (a clone's), where a change in
+    /// between is a bug: `debug_assert!`. A frame of its own (KT13).
+    #[inline(never)]
+    pub fn snapshot_shape_paid(
+        &mut self,
+        child: u64,
+        source: u64,
+        offset: u64,
+        pages: u64,
+    ) -> bool {
+        self.snapshot_reuse(source, offset, pages).is_some()
+            || self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0)
+            || self.shallow_plan(child, source, offset, pages).is_some()
+    }
+
+    /// What an unattached SNAPSHOT child paid ahead for a hidden node it does not make goes back to its job (NR4: the reuse, as the shallow plan's `snapshot_shallow`).
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    fn refund_node(&mut self, jobs: &mut dyn JobsAt, child: u64) {
+        let Some(job) = self.vmo(child).map(|c| c.job) else {
+            return;
+        };
+        let (floor, frames) = self.take_paid(child);
+        Self::credit_unattached(jobs, job, (floor, frames));
     }
 
     /// A new child of `source` is marked written (`Vmo::code_written`) if its source is (T384). A frame of its own (KT13).
@@ -6909,7 +6987,13 @@ impl Vmos {
 
     /// `child_prepare`'s reservations: room in the set of children the attach will insert into (a new hidden node's own two children are held inline, and the
     /// old parent's set has the source in it, which the hidden node replaces: no growth).
-    fn child_reserve(&mut self, source: u64, mode: ChildMode, reuse: bool) -> Result<(), VmoError> {
+    fn child_reserve(
+        &mut self,
+        source: u64,
+        (offset, pages): (u64, u64),
+        mode: ChildMode,
+        reuse: bool,
+    ) -> Result<(), VmoError> {
         let no_memory = |_| VmoError::NoMemory;
         match mode {
             ChildMode::Private => {
@@ -6924,9 +7008,28 @@ impl Vmos {
                 let mut hv = Self::vmo_in(&mut self.slots, h.id).ok_or(VmoError::Gone)?;
                 hv.children.reserve(1).map_err(no_memory)?;
             }
-            ChildMode::Snapshot => {}
+            ChildMode::Snapshot => {
+                // (NR4: a new node is chosen now, and the attach may find the source with no entry of its own and reuse its hidden parent: the slot that
+                // takes is reserved too, if it can be had; if it cannot, the attach tries again in its hold and the call answers NO_MEMORY then, which a
+                // call that had made the other choice from the start would have answered as well)
+                if let Some(h) = self.reusable_parent(source, offset, pages) {
+                    if let Some(mut hv) = Self::vmo_in(&mut self.slots, h) {
+                        let _ = hv.children.reserve(1);
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The hidden parent a SNAPSHOT of `offset .. offset + pages` of `source` could hang its child under if the source held no entry of its own (NR4: the
+    /// shape the attach may need when the prepare chose a new node). A frame of its own (KT13).
+    #[inline(never)]
+    fn reusable_parent(&self, source: u64, offset: u64, pages: u64) -> Option<u64> {
+        let v = self.vmo(source)?;
+        let l = v.parent?;
+        let end = offset.checked_add(pages)?;
+        (end <= v.inherit && self.vmo(l.id)?.hidden).then_some(l.id)
     }
 
     /// The child `child_prepare` makes, placed: not yet part of the family.
@@ -6982,8 +7085,9 @@ impl Vmos {
     /// the attach with the family's section ended (an object lock comes before `VMO` and the ledger's gate), and the source may gain frames meanwhile (a fault,
     /// `vmo_write`, `vmo_commit` on another hart, which take no object lock). The frames a SNAPSHOT's hidden node will take over beyond what the prepare
     /// paid are charged here, in the same hold of the family as the attach, before anything changes: QUOTA when the job's limit refuses them (nothing
-    /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below) or a walk over the source's mappings began in it (the
-    /// fence's need is posted: the call is made again after the walk's end; the child may hold staged frames, which its release gives back), GONE for a source that
+    /// changed; the caller lets the prepared child go), BUSY when a range call or a walk over the source's mappings (or over the hidden parent a reuse hangs under) began in it (the
+    /// holder's need is posted: the call is made again after its end; the child may hold staged frames, which its release gives back). A window that changed the prepare's
+    /// choice of node is met here: the prepare paid and reserved for both shapes (NR4), so the attach takes the one that applies and gives the other's payment back, GONE for a source that
     /// went. Then the attach cannot fail.
     #[allow(clippy::too_many_arguments)]
     pub fn child_attach_paid(
@@ -6995,10 +7099,10 @@ impl Vmos {
         pages: u64,
         mode: ChildMode,
     ) -> Result<(), VmoError> {
-        // (the prepare chose between reusing the source's hidden parent and making a new node, and paid and reserved for that choice alone: a new
-        // node's index floor (at least one leaf, the source having a page) and its list of two. A change of the source in the window can change the
-        // choice (a first entry of its own, or its last gone): then nothing is attached and the call is to be made again, BUSY (RETRY), the prepared
-        // child let go by the caller; OSP4 part 2 re-review)
+        // (NR4: the prepare chose between reusing the source's hidden parent and making a new node, and paid and reserved for both when the job and the heap
+        // allowed it: a change of the source in the window (a first entry of its own, or its last gone) is met here, in the hold that attaches, by taking the
+        // shape that applies and giving back the other's payment (`snapshot_link`), or by paying the shape that was left out (`settle_shape`). Nothing is
+        // refused for the change itself, and nothing is made again by the caller)
         // (a source that went in the window is GONE in either mode, before any choice is compared: the attach would link the child to an id no VMO has, and
         // a SNAPSHOT that would reuse the source's node would answer BUSY for a source no retry can find)
         if self.vmo(source).is_none() {
@@ -7011,11 +7115,7 @@ impl Vmos {
             return Err(self.held_refused(source));
         }
         if mode == ChildMode::Snapshot {
-            let prepared_new = self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0);
-            let new_now = self.snapshot_reuse(source, offset, pages).is_none();
-            if prepared_new != new_now {
-                return Err(VmoError::Busy);
-            }
+            self.settle_shape(jobs, child, source, (offset, pages))?;
         }
         // (a shallow SNAPSHOT makes no hidden node: it is charged nothing for one, and what the prepare paid for one is credited back at the attach, VID5)
         if mode == ChildMode::Snapshot
@@ -7040,6 +7140,43 @@ impl Vmos {
             }
         }
         self.child_attach(jobs, child, source, offset, pages, mode);
+        Ok(())
+    }
+
+    /// The shape the attach takes was not paid or reserved for by the prepare (NR4: it paid and reserved both, unless the job or the heap could not): the missing part
+    /// is paid or reserved now, in the attach's hold, before anything changes. A reuse needs a slot in the hidden parent's set of children (`NO_MEMORY` if it cannot be
+    /// had, which a call that chose the reuse from the start would have met in its own prepare); a new node needs its index floor (`QUOTA` or `NO_MEMORY` as the
+    /// ledger says, which the prepare of a call that chose it from the start would have answered). Nothing is changed on a refusal. A frame of its own (KT13).
+    #[inline(never)]
+    fn settle_shape(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        child: u64,
+        source: u64,
+        (offset, pages): (u64, u64),
+    ) -> Result<(), VmoError> {
+        if let Some(l) = self.snapshot_reuse(source, offset, pages) {
+            // (the hidden parent the child would hang under may be held by a range call or a walk that began in the window, the memory-pressure drop's: the call waits
+            // for its end like any other, the need posted, and nothing has changed, so the call made again is right)
+            if self.vmo(l.id).is_some_and(Self::held_off) {
+                return Err(self.held_refused(l.id));
+            }
+            let mut h = Self::vmo_in(&mut self.slots, l.id).ok_or(VmoError::Gone)?;
+            return h.children.reserve(1).map_err(|_| VmoError::NoMemory);
+        }
+        // (a shallow plan pays nothing for a node: `snapshot_shallow` gives back what was paid)
+        let unpaid = self.vmo(child).is_some_and(|c| c.hidden_floor_paid == 0);
+        if !unpaid || self.shallow_plan(child, source, offset, pages).is_some() {
+            return Ok(());
+        }
+        let (job, floor) = self
+            .vmo(source)
+            .map(|v| (v.job, v.pages.div_ceil(crate::pagemap::CHUNK)))
+            .ok_or(VmoError::Gone)?;
+        Self::charge_whole(jobs, job, 0, floor, 1)?;
+        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+            c.hidden_floor_paid = floor;
+        }
         Ok(())
     }
 
@@ -7104,6 +7241,8 @@ impl Vmos {
                 h.children.insert(place, child);
                 h.refs = h.refs.saturating_add(1);
             }
+            // (NR4: what the prepare paid ahead for the new node it might have needed goes back: the floor, and the frames if it had chosen the node)
+            self.refund_node(jobs, child);
             Some(l)
         } else if let Some(l) = self.shallow_plan(child, source, offset, pages) {
             // (VID5: copies of the few pages the source holds of its own, and no hidden node)

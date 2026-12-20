@@ -3629,7 +3629,7 @@ fn child_publish<M: PhysMem, X: Machine>(
 
 /// `child_publish`'s attach of the prepared child, in a hold of the family (a frame of its own: KT13). The section was ended for the object: the
 /// source may have gained frames since the prepare, and a SNAPSHOT's node pays for them here, before the attach; refused, the unpublished object goes,
-/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY when the window changed the prepare's choice of node or a walk over the source began in it (the fence's need is posted, so the trap path waits for the walk)). A SNAPSHOT's fence goes up in the hold that attached the child: no write
+/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY only when a range call or a walk over the source, or over the hidden parent a reuse hangs under, began in it: the holder's need is posted, so the kernel waits for its end and makes the call again. A window that changed the prepare's choice of node is no refusal: `child_attach_paid` takes the shape that applies, NR4). A SNAPSHOT's fence goes up in the hold that attached the child: no write
 /// anywhere copies a page of either until the walk has taken the write permission off every mapping of the source (T335 C).
 #[inline(never)]
 fn child_attach_in<M: PhysMem>(
@@ -4252,10 +4252,17 @@ pub fn attach_clone_child<M: PhysMem>(
         (ch.id, region.vmo.id),
         (region.vmo_page, region.pages),
     );
-    // (the prepare and this attach are one hold of the family's lock, so no walk began between them: `child_attach_paid`'s refusal of a walking source is not needed here)
+    // (NR4: no section of the family ends between `clone_source`'s prepare and this attach: `clone_map` takes the target's space and its tables and ends no section
+    // (`mem.end` is called only by the object-making calls and `uncommitted_gap`, before the prepare), and `fam(ch)` here is the hold `clone_source` opened. So the
+    // source cannot have changed in the way `vmo_create_child`'s gap lets it (a first entry of its own, a last one gone), no walk began, and the shape the prepare
+    // paid for is the shape that applies: `child_attach_paid`'s settling and holder check are not needed here, and a change would be a bug)
     debug_assert!(
         !vmos.is_busy(region.vmo.id),
         "a clone's source began a walk between its prepare and its attach"
+    );
+    debug_assert!(
+        vmos.snapshot_shape_paid(ch.id, region.vmo.id, region.vmo_page, region.pages),
+        "a clone's source changed the shape of its SNAPSHOT between the prepare and the attach"
     );
     vmos.child_attach(
         jobs,

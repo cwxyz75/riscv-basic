@@ -3361,15 +3361,10 @@ fn snapshot_faults_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
-/// A SNAPSHOT child of the first `pages` pages of `v` (asked again while it answers RETRY, bounded: a SNAPSHOT whose source changed between its prepare and its
-/// attach changes nothing).
+/// A SNAPSHOT child of the first `pages` pages of `v`. The kernel makes the call again itself when the source changes between its prepare and its attach (NR4), so it
+/// is asked once and never answers RETRY.
 fn snapshot_child(v: u64, pages: u64) -> Result<u64, Detail> {
-    let mut c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    let mut tries = 0;
-    while st(c) == Some(S::Retry) && tries < 1000 {
-        tries += 1;
-        c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    }
+    let c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
     Ok(ok(c, "the SNAPSHOT child")?.a1 as u64)
 }
 
@@ -14217,6 +14212,78 @@ extern "C" fn fence_reader(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+static SNAPCH_STOP: AtomicU32 = AtomicU32::new(0);
+static SNAPCH_V: AtomicU64 = AtomicU64::new(0);
+static SNAPCH_ROUNDS: AtomicU32 = AtomicU32::new(0);
+static SNAPCH_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// The changer of `a_snapshot_whose_source_changes_while_it_is_made_succeeds`: writes the source's first page (it gains an entry of its own) and decommits it (an
+/// entry of its own gone, or a hole), back and forth.
+extern "C" fn snapch_changer(_: usize) -> ! {
+    let v = SNAPCH_V.load(Ordering::SeqCst);
+    let b = [5u8; 64];
+    while SNAPCH_STOP.load(Ordering::SeqCst) == 0 {
+        let w = sys::vmo_write(v, 0, b.as_ptr(), b.len());
+        let d = sys::vmo_decommit(v, 0, 4096);
+        for r in [w, d] {
+            // (a write or a decommit that meets a SNAPSHOT's fence waits for its walk, and the kernel makes the call again: neither answers RETRY)
+            if r.status != 0 {
+                SNAPCH_BAD.store(r.status as i64 as u64, Ordering::SeqCst);
+            }
+        }
+        SNAPCH_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// NR4: one thread makes SNAPSHOT children of a VMO in a loop while another writes the VMO's first page and decommits it, back and forth, so that the source gains and loses
+/// an entry of its own between a SNAPSHOT's prepare and its attach (the kernel makes the child's object in between). Every SNAPSHOT succeeds (or answers QUOTA: never
+/// RETRY), and the changer's calls never answer RETRY either.
+fn a_snapshot_whose_source_changes_while_it_is_made_succeeds() -> Outcome {
+    let v = vmo(4)?;
+    SNAPCH_V.store(v, Ordering::SeqCst);
+    SNAPCH_STOP.store(0, Ordering::SeqCst);
+    SNAPCH_ROUNDS.store(0, Ordering::SeqCst);
+    SNAPCH_BAD.store(0, Ordering::SeqCst);
+    let changer = new_thread(snapch_changer, 0)?;
+    let mut made = 0u32;
+    let mut result = Ok(());
+    for _ in 0..200 {
+        let r = sys::vmo_create_child(v, 0, 4 * 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        match st(r) {
+            Some(S::Ok) => {
+                made += 1;
+                sys::handle_close(r.a1 as u64);
+            }
+            Some(S::Quota) => {}
+            _ => {
+                result = Err(detail(&format!(
+                    "a SNAPSHOT of a VMO that changes answered {} (RETRY is -16)",
+                    r.status
+                )));
+                break;
+            }
+        }
+    }
+    SNAPCH_STOP.store(1, Ordering::SeqCst);
+    ensure_eq!(
+        sys::object_wait(changer, sig::TERMINATED, sys::clock_get() + 10_000).status,
+        0,
+        "the changer ends by itself"
+    );
+    sys::handle_close(changer);
+    sys::handle_close(v);
+    result?;
+    ensure_eq!(
+        SNAPCH_BAD.load(Ordering::SeqCst),
+        0,
+        "a write or a decommit of the changing VMO answered an error"
+    );
+    ensure!(made > 0, "no SNAPSHOT was made");
+    ensure!(SNAPCH_ROUNDS.load(Ordering::SeqCst) > 0, "the changer ran");
+    Ok(())
+}
+
 /// T335 C (OD283): while SNAPSHOTs of a VMO walk its mappers, a thread keeps storing to it and another keeps copying into it with `vmo_read`. A store
 /// that would copy the page waits for the walk and goes on (the thread neither ends nor takes a fault exception), and a call whose copy meets the
 /// fence is made again by the kernel: `vmo_read` never answers RETRY. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
@@ -14237,15 +14304,10 @@ fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     let mut children = Vec::new();
     let mut result = Ok(());
     for _ in 0..50 {
-        // (a SNAPSHOT whose source changed between its prepare and its attach, here by the writer's or the reader's first copy into the
-        // page, answers RETRY and changes nothing: SYSCALLS.md `vmo_create_child`. The caller asks again; bounded, so a RETRY that never
-        // ends still fails the test.)
-        let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-        let mut retries = 0;
-        while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
-            retries += 1;
-            r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-        }
+        // (a SNAPSHOT whose source changed between its prepare and its attach, here by the writer's or the reader's first copy into the page, is built the way that
+        // applies at the attach (NR4); one that meets the fence waits for its walk, and the kernel makes the call again: it is asked once)
+        let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        let retries = 0;
         if r.status != 0 {
             result = Err(detail(&format!(
                 "a SNAPSHOT answered {} (after {retries} RETRY answers)",
@@ -14612,13 +14674,9 @@ extern "C" fn fw_walker(_: usize) -> ! {
     }
     let v = FW_VMO.load(Ordering::SeqCst);
     FW_BEGAN.store(sys::clock_get(), Ordering::SeqCst);
-    let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    // (a SNAPSHOT whose source changed between its prepare and its attach answers RETRY and changes nothing: asked again, bounded)
-    let mut retries = 0;
-    while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
-        retries += 1;
-        r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    }
+    // (a SNAPSHOT whose source changed between its prepare and its attach is built the way that applies, NR4: it is asked once)
+    let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    let retries = 0;
     FW_RETRIES.store(retries, Ordering::SeqCst);
     FW_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
     FW_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
@@ -65121,6 +65179,10 @@ pub fn app_main() -> i32 {
         (
             "a_store_and_a_copy_during_a_snapshot_walk_wait_for_it",
             a_store_and_a_copy_during_a_snapshot_walk_wait_for_it,
+        ),
+        (
+            "a_snapshot_whose_source_changes_while_it_is_made_succeeds",
+            a_snapshot_whose_source_changes_while_it_is_made_succeeds,
         ),
         (
             "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
