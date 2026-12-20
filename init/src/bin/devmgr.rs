@@ -1058,7 +1058,11 @@ impl DevMgr {
             Ok((i, (claim, handles))) => {
                 // (`claim_function` checked that the reply encodes)
                 let reply = devmgr::encode_claim_pci_reply(txid, &claim).unwrap_or_default();
-                if let rt::service::Sent::Sent = self.core.reply_handles(rq, reply, handles) {
+                let sent = self.core.reply_handles(rq, reply, handles);
+                if sent == rt::service::Sent::Refused {
+                    // (the claimant was told QUOTA or NO_MEMORY and holds nothing: its connection ends, and `closed` releases the claim)
+                    self.core.close_conn(rq.key);
+                } else if sent == rt::service::Sent::Sent {
                     // 6. bus mastering last, then the claimant is told the device may start
                     // (a notice after the reply, not a second reply: the call is answered, so this goes through the claimant's queue)
                     self.bus_master(i);
@@ -1068,7 +1072,7 @@ impl DevMgr {
                         None,
                     );
                 }
-                // (not sent: the connection is closed, and `closed` releases the claim)
+                // (not delivered: the connection is closed, and `closed` releases the claim)
             }
         }
     }
@@ -1505,6 +1509,7 @@ pub fn app_main() -> i32 {
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             HOLD_TIMEOUT,
+            rt::service::Frame::Devmgr,
         ),
         res,
         drivers,

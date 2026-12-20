@@ -1106,7 +1106,14 @@ pub fn app_main() -> i32 {
     }
     let mut server = Server {
         fs,
-        core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
+        core: Core::new(
+            p.a1 as u64,
+            POOL,
+            file::MAX_MESSAGE,
+            1,
+            HOLD_TIMEOUT,
+            rt::service::Frame::File,
+        ),
         image_vmo,
         file_vmos: Vec::new(),
         link_stop: None,

@@ -792,7 +792,14 @@ pub fn app_main() -> i32 {
     }
     let port = p.a1 as u64;
     let mut d = Procd {
-        core: Core::new(port, POOL, file::MAX_MESSAGE, 1, 30_000),
+        core: Core::new(
+            port,
+            POOL,
+            file::MAX_MESSAGE,
+            1,
+            30_000,
+            rt::service::Frame::File,
+        ),
         job: env.handle(Role::Job),
         memd: env
             .handle(Role::ServiceMemd)

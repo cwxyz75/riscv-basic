@@ -596,7 +596,14 @@ pub fn app_main() -> i32 {
         return 7;
     }
     let mut reg = Registry {
-        core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
+        core: Core::new(
+            p.a1 as u64,
+            POOL,
+            file::MAX_MESSAGE,
+            1,
+            HOLD_TIMEOUT,
+            rt::service::Frame::File,
+        ),
         dir: Directory::new(),
     };
     // the service channel is the full directory connection, with every right
