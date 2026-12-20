@@ -587,7 +587,7 @@ fn supply_begin_walk<M: PhysMem>(
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)`: move the pages of `source` (an anonymous VMO of the caller's, WRITE) to
 /// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. The one-go form (the host tests): the
-/// parts the kernel runs as sections of their own with a switch point between them (`pager_supply_begin`, the walk, `pager_supply_finish`, then the waits
+/// parts the kernel runs as sections of their own with a switch point between them (`pager_supply_begin`, the walk, `pager_supply_step`, `pager_supply_end`, then the waits
 /// ended with no section open), in a section that holds every space the walk visits.
 /// Returns the waits to end (`end_waits`, which the caller runs once it has let go of the spaces: `OBJ` comes before `AS`) and the answer.
 pub fn pager_supply<M: PhysMem>(
@@ -617,7 +617,7 @@ fn supply_finish_end<M: PhysMem>(
 }
 
 /// A `pager_supply` its first section began (T335 C): the pages to move, and the walk that takes the source's pages out of every space that maps
-/// them, a space at a time (`crate::walks`), before the last section moves them (`pager_supply_finish`).
+/// them, a space at a time (`crate::walks`), before the last section moves them (`pager_supply_step`).
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyCall {
     pager: ObjId,
@@ -651,7 +651,7 @@ impl SupplyCall {
 /// `pager_supply`'s first section (holding no `AS` lock): every argument checked, and refused for what is wrong with the VMOs before any mapping
 /// is touched; then the source is marked as supplying (`Vmos::supply_hold`: from here a fault on it is held off, and a call that would change it
 /// waits for the supply, lending, and is made again: OD284) and the walk over its mappings begins, in that same hold of its family's lock. The kernel then runs the walk and, **always**,
-/// `pager_supply_finish`, which takes the mark down.
+/// `pager_supply_end`, which takes the mark down.
 pub fn pager_supply_begin<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,

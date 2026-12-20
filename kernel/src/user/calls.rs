@@ -1742,6 +1742,12 @@ fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
     let mut prog = ksys::pager::SupplyProgress::default();
     let r = loop {
         let outcome = supply_steps(call, &mut prog);
+        // (the need the refusal posted is taken before the waits end: ending them may run other processes' steps on this thread)
+        let need = if outcome == ksys::pager::SupplyOutcome::Wait {
+            crate::vmofam::take_need()
+        } else {
+            None
+        };
         if let Some(ending) = ksys::pager::pager_supply_ending(call, &mut prog) {
             if let Some(mut env) = super::pagers::KernelEnv::new() {
                 ksys::pager::end_waits(&mut env, &ending);
@@ -1750,9 +1756,10 @@ fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
         match outcome {
             ksys::pager::SupplyOutcome::More => supply_pause_hook(&prog),
             ksys::pager::SupplyOutcome::Wait => {
-                // (no need: the holder ended between the refusal and here, and the step is made again at once)
-                if let Some(need) = crate::vmofam::take_need() {
-                    if !super::fence::wait(need) {
+                // (no need: the destination went, and the next step answers BAD_HANDLE. The wait does not stop for a suspension: this thread holds the source's
+                // mark, and is killed out of it)
+                if let Some(need) = need.filter(|n| n.kind() == kcore::aspace::NeedKind::Fence) {
+                    if !super::fence::wait_holding(need) {
                         // (killed: the pages moved stay moved, the rest stay with the source)
                         break Err(Status::Interrupted);
                     }
@@ -1799,6 +1806,7 @@ pub(super) fn supply_hook_stat(which: u64) -> u64 {
     {
         match which {
             423 => {
+                SUPPLY_GO.store(0, Ordering::SeqCst);
                 SUPPLY_PAUSE.store((thread::current() as u64).wrapping_add(1), Ordering::SeqCst);
                 0
             }
@@ -1835,7 +1843,7 @@ fn supply_pause_hook(prog: &ksys::pager::SupplyProgress) {
     if prog.cur.done > 0 && supply_hook_armed() {
         SUPPLY_PAUSE.store(0, Ordering::SeqCst);
         SUPPLY_PAUSED.fetch_add(1, Ordering::SeqCst);
-        while SUPPLY_GO.swap(0, Ordering::SeqCst) == 0 {
+        while SUPPLY_GO.swap(0, Ordering::SeqCst) == 0 && super::lifecycle::killed_now().is_none() {
             thread::yield_now();
         }
     }

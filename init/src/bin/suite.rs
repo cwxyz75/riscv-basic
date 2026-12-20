@@ -25798,8 +25798,10 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
             );
             inv_sleep(1);
         }
-        threads.push(new_thread(nr3_hammer, 0)?);
+        let hammer = new_thread(nr3_hammer, 0);
+        // (the supplier is released whatever came of the hammer: a paused supply cannot be killed out of the hook's loop on a failure here)
         sys::debug_stat(425);
+        threads.push(hammer?);
         while NR3_STATUS.load(Ordering::SeqCst) == u64::MAX {
             ensure!(
                 sys::clock_get() < deadline,
