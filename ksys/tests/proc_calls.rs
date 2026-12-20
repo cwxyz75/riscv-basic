@@ -45,8 +45,13 @@ struct Tlb {
     held_off: Vec<(u64, u32)>,
     /// The mark a large call's final section leaves when its prebuilt tables were found stale (NR9).
     stale: bool,
+    /// How often the call dropped the need its plan's checks left (NR9).
+    check_drops: u32,
 }
 impl Machine for Tlb {
+    fn drop_check_need(&mut self) {
+        self.check_drops += 1;
+    }
     fn tables_stale(&mut self) {
         self.stale = true;
     }
@@ -1656,6 +1661,31 @@ fn map_info_reports_the_koid_of_the_vmo_object_and_never_the_store_id() {
         ku,
         "a replacement is of the new object"
     );
+}
+
+/// NR9: the plan's checks of a clone or a map (`clone_plan` swallows a stranger look that ran out of budget, which posts its need) run in the same call as the mapping
+/// (`map_all`, the kernel's small path too); the call that is then made and answers OK must not leave that need behind, so `Machine::drop_check_need` is asked once
+/// after the plan, for a small call and a large one.
+#[test]
+fn a_map_or_clone_drops_the_need_its_checks_posted() {
+    let (mut w, ph) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(8, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 8 * 4096, R | W]);
+    let after_map = w.tlb.check_drops;
+    assert_eq!(after_map, 1, "a small map");
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert_eq!(w.tlb.check_drops, after_map + 1, "a small SNAPSHOT clone");
+    let big = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v2, _) = w.vmo_and_id(big, JobId::ROOT);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph1, v2, VA + 0x4000_0000, 0, big * 4096, R | W],
+    );
+    assert_eq!(w.tlb.check_drops, after_map + 2, "a large map");
 }
 
 #[test]
