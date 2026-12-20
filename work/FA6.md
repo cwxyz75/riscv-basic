@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: falloc
-blocked_by: [FA5]
+blocked_by: [FA5, SKT0]
 refs: [FA0, FA1, FA4, FA5, OD422, T379, D20]
 ---
 
@@ -89,3 +89,5 @@ set_size and list. It does **not** cover rename or attributes, which have unit t
 - **Suite:** `a_server_out_of_memory_refuses_and_lives` (memfsd) keeps passing. Add `memfsd_renames_under_memory_pressure_lose_nothing`:
   memfsd in a capped job, renames and creates until refused, every file still listed afterwards.
 - memfs and memfsd leave the not-yet list.
+
+**2026-12-20 (OD433).** Runs after `streams` and `sockets`. By then the request match is in `fileserver` (STR8), already on `falloc`; data goes through streams, so `Store` and the READ, WRITE and APPEND arms are gone; nodes have a socket kind (SKT6) and lock tables (STR13). What is left here is `memfs` itself: insert, rename, attributes, the release paths and the listings. Read "Today" again against the code before starting.

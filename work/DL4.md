@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: dynlink
-blocked_by: []
+blocked_by: [SGN0]
 refs: [DL0, DL2, DL3, OD423, OD242, D21, S4-SPEC, MM8, MM9]
 ---
 
@@ -56,7 +56,17 @@ Nothing is shared between two instances. This is D21.
 5. **Boot.** `rt::spawn::boot_entry` maps from the boot-image VMO, which now carries EXECUTE, by offset in the same way, so `init`'s early spawns share too.
 6. **Fallibility** (falloc): the spawner's staging is fixed-size, and every child, map and seal failure is NO_MEMORY with the half-made process torn down.
 
+7. **A running program's file is not written (OD426), as on Linux.** The kernel counts both sides per file, `exec_out` and `write_out` (STR7), and changes them in the close itself. The shared handler (`fileserver`, STR8) reads them. It keeps no count of its own: it hears of a closed connection later, and a stream can outlive one.
+   - Opening a file for writing, or cutting it, while `exec_out > 0` is refused with the new file status `TEXT_BUSY`: `ETXTBSY`.
+   - The exec form of `GetVmo` is refused with `TEXT_BUSY` while `write_out > 0`.
+   - Both checks are O(1) and made by the server's one thread, so the two cannot pass each other. The exec form answers a **view** with EXECUTE (STR7), which is counted from that moment, so there is no gap before the program is mapped.
+   - `rename` and `unlink` are not refused: an installer writes a new file and renames it over the old.
+   - Shared libraries are covered by the same rule, where Linux covers programs only: they are mapped the same way here.
+8. **Streams.** A file VMO is as long as the largest file (STR3): the loader takes its length from the content size, and refuses an image whose segments pass it.
+
 ## Acceptance
+
+- **Suite (OD426):** `a_running_programs_file_refuses_a_writer`, `a_file_open_for_writing_refuses_to_run`, `a_running_program_can_be_replaced_by_rename`, `the_file_can_be_written_when_the_last_instance_ends`, `a_program_written_closed_and_run_a_thousand_times_is_never_busy`.
 
 - **Suite:**
   - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check through `object_get_info` on each process's mappings that text and rodata map the **same VMO** (same koid), while RELRO and data are distinct private children. Also check that the job's charge for the second instance excludes the shared pages.
@@ -65,3 +75,5 @@ Nothing is shared between two instances. This is D21.
   - A rerun of D21's measurement (`spawnmany` on a 256 MiB boot) shows the per-instance cost falling to its private pages. Record the before and after in the PR.
 - **Host:** the segment-plan function (which segments share, which are private, which get sealed) is pure, and is tested on the ELF corpus with DL2's layout.
 - **Docs:** S4-SPEC's GetVmo once the amendment is approved; SYSCALLS for nothing new (DL3 owns `vmo_seal`); proto's file docs.
+
+**2026-12-20 (OD433).** Runs after `streams`: the file servers' request handling is in `fileserver`, and handles to clients are views (STR7). A program start now reads little by request, so measure D22 again when this lands.

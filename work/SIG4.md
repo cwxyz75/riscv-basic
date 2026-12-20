@@ -6,6 +6,7 @@ area: signals
 horizon: long
 complexity: H
 change_risk: H
+fixed_by: [SGN12]
 refs: [OD263, OD265, OF1, OF2, OF3, OD122, OD123, OD137, SIG2, SIG3, T137, T149, T152, T148, S11-PROCSRV, KERNEL-V1-SPEC]
 ---
 
@@ -25,3 +26,5 @@ Written 2026-12-03 and deferred by the owner; **un-deferred 2026-12-14 (OD391): 
 **Risk.** The riskiest userland slice so far: libc, the console server, the process server and the shell all change, and delivery into a running thread rewrites its registers. Checkpoints after part 2 with part 1, and after part 4.
 
 **Acceptance.** Every test of part 6 passes or is listed with its reason; `alarm` stops a CPU loop; a SIGSEGV handler that repairs the mapping and returns; Ctrl-C ends a three-process foreground pipeline and not the shell; Ctrl-Z stops it and `fg` resumes it; `kill(-pgrp, ...)` reaches every member.
+
+**2026-12-20 (OD433).** Cut into SGN1 to SGN12 (epic `signals`), with DL5. SGN12 closes it. Where they differ, the tickets win: a kernel change is needed after all (SGN1), and the CPU-timer limit that held back part 5 is gone.
