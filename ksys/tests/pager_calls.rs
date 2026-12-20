@@ -1398,3 +1398,180 @@ fn a_call_that_needs_a_run_asks_the_pager_for_the_run_in_one_request() {
         "the run in one request (clamped to the VMO's end), a waiter of a page inside it asked on its own, first come first"
     );
 }
+
+// ---- NR3: a supply whose destination is held off after some pages moved waits for the holder and goes on from where it stopped ----
+
+/// A supply of three batches (96 pages) begun and its walk run; the call's state and the endings its steps returned.
+struct SupplyRun {
+    call: SupplyCall,
+    prog: SupplyProgress,
+    endings: Vec<Ending>,
+}
+
+impl SupplyRun {
+    fn begin(w: &mut W, vh: u64, sh: u64, pages: u64) -> SupplyRun {
+        let mut call = SupplyCall::EMPTY;
+        pager_supply_begin(
+            ksys::pager::Caller::of(&w.us, 1).unwrap(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            [w.pager, vh, 0, pages * 4096, sh, 0],
+            &mut call,
+        )
+        .unwrap();
+        w.run_walk(call.walk);
+        SupplyRun {
+            call,
+            prog: SupplyProgress::default(),
+            endings: vec![],
+        }
+    }
+    /// One step, its ending kept (and its waits ended).
+    fn step(&mut self, w: &mut W) -> SupplyOutcome {
+        let o = pager_supply_step(
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            &self.call,
+            &mut self.prog,
+        );
+        if let Some(e) = pager_supply_ending(&self.call, &mut self.prog) {
+            end_waits(&mut w.env, &e);
+            self.endings.push(e);
+        }
+        o
+    }
+    fn end(&self, w: &mut W) {
+        pager_supply_end(
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            &self.call,
+        );
+    }
+}
+
+/// The pages the endings name, each once and from the first, as the batches moved them.
+fn assert_endings_tile(endings: &[Ending], upto: u64) {
+    let mut at = 0;
+    for e in endings {
+        assert_eq!(
+            e.first, at,
+            "an ending starts where the last one stopped: no page named twice"
+        );
+        assert!(e.end > e.first);
+        at = e.end;
+    }
+    assert_eq!(at, upto, "every page moved was named by an ending");
+}
+
+/// NR3 (host): the destination gets a holder after the first batch. The step reports `Wait` with the fence need posted, the pages moved stay supplied, the
+/// source's mark stays up and the waits of the first batch have ended already; once the holder ends the supply goes on from the pages moved and every page
+/// is supplied once.
+#[test]
+fn a_supply_held_off_part_way_waits_and_resumes_from_where_it_stopped() {
+    let mut w = world();
+    let (src, sh) = w.source(96, 7);
+    let (pv, vh) = w.pager_vmo(5, 96);
+    w.begin(10, pv, 0).unwrap(); // a thread waits for page 0 (the first batch's)
+    w.begin(11, pv, 80).unwrap(); // and one for page 80 (the last batch's)
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 96);
+    assert_eq!(
+        run.step(&mut w),
+        SupplyOutcome::More,
+        "the first batch moved"
+    );
+    assert_eq!(
+        w.woken(),
+        vec![10],
+        "the first batch's waiter is woken at once, not at the supply's end"
+    );
+    // the holder: a range call on the destination, put up between two batches
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, pv, 90, 96, None), Ok(true));
+    for _ in 0..3 {
+        assert_eq!(
+            run.step(&mut w),
+            SupplyOutcome::Wait,
+            "held off part-way: the call waits"
+        );
+        let need = w
+            .vmos
+            .take_need()
+            .expect("the refusal posted the fence's need");
+        assert_eq!(need.vmo, w.vmos.vr(pv));
+        assert_eq!(
+            run.prog.cur.done, 32,
+            "nothing of the held batch was applied, and no batch went back to 0"
+        );
+        assert_eq!(w.vmos.committed_pages(pv), Some(32));
+        assert_eq!(
+            w.vmos.committed_pages(src),
+            Some(64),
+            "the batch's frames went back to the source"
+        );
+        assert!(
+            w.vmos.is_walking(src),
+            "the supply is in progress: its mark stays up"
+        );
+    }
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, pv, true);
+    assert_eq!(run.step(&mut w), SupplyOutcome::More);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Ok(())));
+    run.end(&mut w);
+    assert!(!w.vmos.is_walking(src));
+    assert_eq!(
+        w.vmos.committed_pages(pv),
+        Some(96),
+        "every page supplied once"
+    );
+    assert_eq!(w.vmos.committed_pages(src), Some(0));
+    assert_endings_tile(&run.endings, 96);
+    assert_eq!(
+        w.woken(),
+        vec![11],
+        "the later page's waiter is woken by the batch that moved it, once"
+    );
+    let mut buf = vec![0u8; 96 * 4096];
+    w.vmos.read(&mut w.mm, pv, 0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 7), "every page reads back right");
+}
+
+/// NR3 (host): a destination that shrank below the range while the supply waited: the pages past the end are not supplied and the call answers what a fresh
+/// supply of them would (`InvalidArgs`, the range outside the VMO); the pages moved before stay supplied.
+#[test]
+fn a_supply_held_off_part_way_by_a_shrink_answers_what_a_fresh_supply_does() {
+    let mut w = world();
+    let (_, sh) = w.source(96, 7);
+    let (pv, vh) = w.pager_vmo(5, 96);
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 96);
+    assert_eq!(run.step(&mut w), SupplyOutcome::More);
+    w.vmos.set_resizable(pv);
+    assert_eq!(
+        w.vmos.range_begin(&mut w.jobs, pv, 40, 96, Some(40)),
+        Ok(true)
+    );
+    assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, pv, true);
+    assert_eq!(
+        run.step(&mut w),
+        SupplyOutcome::Done(Err(Status::InvalidArgs))
+    );
+    run.end(&mut w);
+    assert_eq!(
+        w.vmos.committed_pages(pv),
+        Some(32),
+        "the pages moved stay supplied"
+    );
+    assert_endings_tile(&run.endings, 32);
+}
+
+/// NR3 (host): a destination held off before any page moved is not a wait inside the call: the supply is refused with nothing changed, its need posted, and
+/// the call is made again once the holder ends (the kernel's remake).
+#[test]
+fn a_supply_held_off_at_its_first_batch_is_made_again_not_waited_for() {
+    let mut w = world();
+    let (src, sh) = w.source(96, 7);
+    let (pv, vh) = w.pager_vmo(5, 96);
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 96);
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, pv, 90, 96, None), Ok(true));
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Err(Status::Retry)));
+    run.end(&mut w);
+    assert!(w.vmos.take_need().is_some());
+    assert_eq!(w.vmos.committed_pages(src), Some(96), "nothing moved");
+    assert!(run.endings.is_empty());
+}
