@@ -2907,8 +2907,15 @@ pub fn random_service_gives_seeded_distinct_bytes() -> Outcome {
         let mut r = rt::random::Random::connect(&mut v).map_err(|_| msg_at(line!()))?;
         let mut a = [0u8; 4096];
         let mut b = [0u8; 4096];
+        // (NR13: a read that does not wait answers at once, bytes or `Seeding`, and never `NotSeeded` while the device is there; the read that waits for the seed has no
+        // deadline of its own to pass: it is answered when the seed comes, or `NotSeeded` when it never can)
+        match r.fill_nowait(&mut a[..16], t(8000)) {
+            Ok(()) | Err(rt::random::RandomError::Seeding) => {}
+            Err(rt::random::RandomError::NotSeeded) => {}
+            Err(_) => return Err(msg_at(line!())),
+        }
         // (the first call: the registry holds the open until the service has published, so this deadline covers that wait)
-        match r.fill(&mut a, t(8000)) {
+        match r.fill(&mut a, u64::MAX) {
             Ok(()) => {}
             Err(rt::random::RandomError::NotSeeded) => {
                 sys::debug_write(
@@ -3050,7 +3057,13 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
             .map_err(|e| msg_e(e, line!()))?;
         let mut rs = rt::random::Random::connect(&mut v).map_err(|_| msg_at(line!()))?;
         let mut a = [0u8; 256];
-        match rs.fill(&mut a, t(8000)) {
+        // (a read that does not wait: bytes if the seed has come, `Seeding` if not yet, never `NotSeeded` with the device claimed)
+        match rs.fill_nowait(&mut a[..16], t(8000)) {
+            Ok(()) | Err(rt::random::RandomError::Seeding) => {}
+            Err(_) => return Err(msg_at(line!())),
+        }
+        // (and one that waits for the seed, which comes as an event of the service's port: no deadline of its own)
+        match rs.fill(&mut a, u64::MAX) {
             Ok(()) => {}
             Err(rt::random::RandomError::NotSeeded) => {
                 return Err(msg_at(line!()));

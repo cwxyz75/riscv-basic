@@ -59152,6 +59152,77 @@ fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
     Ok(())
 }
 
+/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `kill` of a pid that is no child goes to the shell, which here answers
+/// after 31 s (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and `kill` then succeeds.
+fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (shell, theirs) = channel()?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), b"shellwait".to_vec()],
+        roles: vec![(Role::ServiceSpawn, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    let r = (|| -> Outcome {
+        let w = sys::object_wait(
+            shell,
+            signals::READABLE | signals::PEER_CLOSED,
+            sys::clock_get() + 60_000,
+        );
+        ensure_eq!(w.status, 0, "the program's request");
+        let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
+        let rd = sys::channel_read(shell, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(rd.status, 0, "the request is read");
+        let Ok(proto::spawn::Message::Signal { txid, .. }) =
+            proto::spawn::decode_message(&buf[..rd.a1])
+        else {
+            return Err(msg_at(line!()));
+        };
+        // (past the 30 s the library used to wait: the program is still there, waiting)
+        nap(31_000)?;
+        let alive = sys::object_signals(p).a1 as u32 & signals::TERMINATED == 0;
+        ensure!(
+            alive,
+            "the program gave up its call before the shell answered"
+        );
+        let m = proto::spawn::encode_reply(txid, 0, 0);
+        ensure_eq!(
+            rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
+            0,
+            "the reply"
+        );
+        wait_ended(p, 20_000)?;
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            0,
+            "kill succeeded: the call was answered"
+        );
+        Ok(())
+    })();
+    if r.is_err() {
+        sys::job_kill(j, -1);
+    }
+    sys::handle_close(p);
+    sys::handle_close(shell);
+    let _ = job_settled_within(j, R::Processes, 0, 30_000);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r
+}
+
 /// NR13 (2): two processes that open one new named semaphore at once both find it initialised: it is published whole (made under a name of its own and renamed
 /// onto the name without replacing), so no opener waits for a creator.
 fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome {
@@ -66638,6 +66709,10 @@ pub fn app_main() -> i32 {
         (
             "sigwait_waits_for_the_raise_with_no_tick",
             sigwait_waits_for_the_raise_with_no_tick,
+        ),
+        (
+            "a_shell_call_waits_past_30_seconds_for_its_reply",
+            a_shell_call_waits_past_30_seconds_for_its_reply,
         ),
         (
             "a_fork_after_threads_end_succeeds_first_time",

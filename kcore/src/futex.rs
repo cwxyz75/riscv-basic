@@ -470,7 +470,7 @@ impl Drop for FutexNode {
 }
 
 /// How the table reaches a node by its name. The kernel's is the thread record's (an address turned back into the reference: the node is alive while it is
-/// linked, `FutexNode`'s contract), the host tests' an arena of leaked nodes ([`Arena`]).
+/// linked, `FutexNode`'s contract), the host tests' an arena of leaked nodes (`Arena`, in the tests).
 pub trait Nodes {
     /// The node named `id`, which is linked (or is the one being linked or just unlinked in this hold of its bucket's lock).
     fn node(&self, id: NodeId) -> &FutexNode;

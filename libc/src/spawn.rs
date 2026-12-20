@@ -22,8 +22,6 @@ use rt::sys;
 use waitcore::stops::{Report, Stops};
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
-/// Requests and replies on the spawn channel are one exchange at a time.
-static EXCHANGE: Mutex<()> = Mutex::new(());
 /// Transaction numbers for requests, and pids for the children that ended before they began (a failed `exec` in a `vfork`
 /// child); a started program's pid is the shell's.
 static NEXT_TX: AtomicU32 = AtomicU32::new(1);
@@ -393,27 +391,22 @@ fn shell_result(
 }
 
 /// One request to the shell and the reply to it: a `channel_call`, made **once** (OD421): the kernel gives the reply to this call by the reply id it
-/// issued, so after a `fork` the parent and the child, which both hold this channel, each get their own, and nothing is sent again. A timeout means the
-/// outcome is unknown, and a program that needs to know asks the shell about the state. The reply's bytes (at most 16) and its handle; on an error, see
-/// [`ShellError`].
-pub fn shell_call(
-    ch: u64,
-    req: &[u8],
-    hs: &[u64],
-    total_ms: u64,
-) -> Result<(Vec<u8>, Option<u64>), ShellError> {
+/// issued, so after a `fork` the parent and the child, which both hold this channel, each get their own, and nothing is sent again. **There is no deadline**
+/// (NR13): the shell is a local service, and the call ends with its reply or with the channel's PEER_CLOSED (a shell that ended): a program that waits a long
+/// time for a command that runs long is waiting, not failing. The reply's bytes (at most 16) and its handle; on an error, see [`ShellError`].
+pub fn shell_call(ch: u64, req: &[u8], hs: &[u64]) -> Result<(Vec<u8>, Option<u64>), ShellError> {
     let mut buf = [0u8; 16];
     let mut got = [0u64; 1];
-    let r = rt::rpc::call(ch, req, hs, &mut buf, &mut got, sys::clock_get() + total_ms);
+    let r = rt::rpc::call(ch, req, hs, &mut buf, &mut got, u64::MAX);
     shell_result(r, &buf, &got)
 }
 
 /// Wait again for the reply of the call `id` that a [`ShellError`] kept (`channel_call_resume`): it sends nothing.
 #[allow(dead_code)] // (nothing interrupts these calls until SIG4, which resumes them with this)
-pub fn shell_resume(ch: u64, id: u64, total_ms: u64) -> Result<(Vec<u8>, Option<u64>), ShellError> {
+pub fn shell_resume(ch: u64, id: u64) -> Result<(Vec<u8>, Option<u64>), ShellError> {
     let mut buf = [0u8; 16];
     let mut got = [0u64; 1];
-    let r = rt::rpc::resume(ch, id, &mut buf, &mut got, sys::clock_get() + total_ms);
+    let r = rt::rpc::resume(ch, id, &mut buf, &mut got, u64::MAX);
     shell_result(r, &buf, &got)
 }
 
@@ -475,7 +468,6 @@ fn start(
     {
         return Err(7);
     }
-    let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     // the standard streams: the environment says which are the terminal and which are files (the shell passes it on), whatever the
     // caller's own environment said about its own
@@ -545,7 +537,7 @@ fn start(
             }
         },
     };
-    match shell_call(ch, &req, &hs, 120_000) {
+    match shell_call(ch, &req, &hs) {
         Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {
             Some((_, 0, pid)) if h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
             Some((_, st, _)) => {
@@ -580,10 +572,9 @@ fn signal_via_shell(pid: c_int, sig: c_int) -> Result<(), c_int> {
     if ch == 0 {
         return Err(3);
     }
-    let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_signal(txid, pid as u32, sig as u32);
-    match shell_call(ch, &req, &[], 30_000) {
+    match shell_call(ch, &req, &[]) {
         Ok((reply, h)) => {
             if let Some(x) = h {
                 sys::handle_close(x);
@@ -681,10 +672,9 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
     if ch == 0 {
         return Err(25);
     }
-    let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_term(txid, what, value);
-    match shell_call(ch, &req, &[], 30_000) {
+    match shell_call(ch, &req, &[]) {
         Ok((reply, h)) => {
             if let Some(x) = h {
                 sys::handle_close(x);

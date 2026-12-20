@@ -332,3 +332,13 @@ fn a_listener_with_no_accept_posted_is_readable() {
         POLLIN
     );
 }
+
+/// NR13 (6): the stack's own TIMED_OUT (a TCP connect it gave up on) is ETIMEDOUT, and no status the stack answers is EAGAIN: only a timeout the program set
+/// (SO_RCVTIMEO, SO_SNDTIMEO), which the library meets as its own deadline, gives EAGAIN (S9-SPEC as amended).
+#[test]
+fn only_the_programs_own_timeout_gives_eagain() {
+    assert_eq!(errno_of_status(11), ETIMEDOUT);
+    for s in -200..=64 {
+        assert_ne!(errno_of_status(s), EAGAIN, "stack status {s}");
+    }
+}

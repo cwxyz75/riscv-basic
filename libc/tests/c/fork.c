@@ -489,6 +489,12 @@ static int sigwaitevent(void) {
     return used < 60 ? 0 : 3;
 }
 
+/* NR13 (8): a call to the shell has no deadline. The suite answers a signal request after 31 s, past the 30 s the library used to give up at (ETIMEDOUT): the
+ * call waits for its reply and succeeds. (`kill` of a pid that is no child of this program goes to the shell.) */
+static int shellwait(void) {
+    return kill(12345, SIGUSR1) == 0 ? 0 : 1;
+}
+
 int fork_test(const char *which) {
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
@@ -503,6 +509,7 @@ int fork_test(const char *which) {
     if (!strcmp(which, "forkrace")) return forkrace();
     if (!strcmp(which, "semrace")) return semrace();
     if (!strcmp(which, "contwait")) return contwait();
+    if (!strcmp(which, "shellwait")) return shellwait();
     if (!strcmp(which, "sigwaitevent")) return sigwaitevent();
     if (!strcmp(which, "pipequota")) return pipequota();
     return 90;
