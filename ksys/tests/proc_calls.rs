@@ -6965,6 +6965,143 @@ fn a_writable_mapping_older_than_the_policy_marks_its_vmo_when_it_goes() {
     w.ok(nr::PROCESS_MAP, [ph, fresh_x, va3, 0, len, X | R]);
 }
 
+fn close_handle(w: &mut W, h: u64) {
+    w.procs
+        .get(&1)
+        .unwrap()
+        .handles
+        .held_mut()
+        .close(&mut w.objs.cx(), abi::Handle(h))
+        .unwrap();
+}
+
+/// A child of the executable read-only handle `h` (made in the root job, so it keeps EXECUTE), PRIVATE or SNAPSHOT: its handle.
+fn child_of(w: &mut W, h: u64, len: u64, flags: u64) -> u64 {
+    let h = exec_read_only(w, h);
+    let r = w.call(nr::VMO_CREATE_CHILD, [h, 0, len, 0, flags, 0]);
+    let c = r
+        .unwrap_or_else(|e| panic!("child flags {flags}: {e:?}"))
+        .0
+        .unwrap();
+    assert!(has_exec(w, c), "a child of an executable handle");
+    close_handle(w, h);
+    c
+}
+
+/// T384 (review of F1 and F4): the ancestors are all of them, in both directions; a writable mapping older than the bit and still live counts as a mark; an executable
+/// mapping older than the bit closes the ancestors to the job's writes; and the walk is bounded by `mapwalk::WALK_BUDGET` links.
+#[test]
+fn the_policy_looks_at_every_ancestor_and_at_mappings_older_than_the_bit() {
+    let len = 4096;
+    let flags = (abi::child_flags::PRIVATE, abi::child_flags::SNAPSHOT);
+    let va = |i: u64| VA + 0x10_0000 * i;
+    // a grandchild is executable first: the grandparent is closed to writes
+    {
+        let (mut w, ph) = world();
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        buffer_in_p1(&mut w);
+        let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+        let c = child_of(&mut w, v, len, flags.0);
+        let g = child_of(&mut w, c, len, flags.0);
+        w.ok(nr::PROCESS_MAP, [ph, g, va(0), 0, len, X | R]);
+        assert_eq!(
+            write_by(&mut w, id, sub).expect_err("refused").0,
+            Status::AccessDenied,
+            "the grandparent shows through two links"
+        );
+    }
+    // the grandparent is written first: a grandchild made before is not executable, one behind a SNAPSHOT's hidden node neither
+    for mode in [flags.0, flags.1] {
+        let (mut w, ph) = world();
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        buffer_in_p1(&mut w);
+        let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+        let c = child_of(&mut w, v, len, flags.0);
+        let g = child_of(&mut w, c, len, mode);
+        write_by(&mut w, id, sub).expect("nothing executes it");
+        assert_eq!(
+            w.err(nr::PROCESS_MAP, [ph, g, va(0), 0, len, X | R]),
+            Status::AccessDenied,
+            "mode {mode}"
+        );
+    }
+    // a writable mapping older than the bit, still live: a PRIVATE child, a SNAPSHOT child and a raise of another mapping of the VMO are not executable
+    {
+        let (mut w, ph) = world();
+        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+        let ro = exec_read_only(&mut w, v);
+        w.ok(nr::PROCESS_MAP, [ph, v, va(0), 0, len, W | R]);
+        w.ok(nr::PROCESS_MAP, [ph, ro, va(1), 0, len, R]);
+        // (the children are made while the job is the source's: a mapping of a stranger's VMO is not copied from, V1)
+        let kids = [flags.0, flags.1].map(|mode| child_of(&mut w, v, len, mode));
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        w.procs[&2].aspace.held_mut().set_meter(sub);
+        for (c, mode) in kids.into_iter().zip([flags.0, flags.1]) {
+            assert_eq!(
+                w.err(nr::PROCESS_MAP, [ph, c, va(2), 0, len, X | R]),
+                Status::AccessDenied,
+                "a child (mode {mode}) of what a mapping still writes"
+            );
+        }
+        assert_eq!(
+            w.err(nr::PROCESS_PROTECT, [ph, va(1), len, X | R, 0, 0]),
+            Status::AccessDenied,
+            "a raise to execute of one mapping of a VMO another still writes"
+        );
+    }
+    // an executable mapping of a child older than the bit closes the source to the job's writes
+    {
+        let (mut w, ph) = world();
+        let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+        let c = child_of(&mut w, v, len, flags.0);
+        w.ok(nr::PROCESS_MAP, [ph, c, va(0), 0, len, X | R]);
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        w.procs[&2].aspace.held_mut().set_meter(sub);
+        buffer_in_p1(&mut w);
+        assert_eq!(
+            write_by(&mut w, id, sub).expect_err("refused").0,
+            Status::AccessDenied,
+            "the executable mapping is older than the bit"
+        );
+    }
+    // the bound: a chain of 128 links is walked, one of 129 is refused
+    {
+        let (mut w, ph) = world();
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+        let mut h = v;
+        let mut ok_at = 0;
+        for links in 1..=130u64 {
+            let prev = h;
+            h = child_of(&mut w, h, len, flags.0);
+            if prev != v {
+                close_handle(&mut w, prev);
+            }
+            let r = w.call(nr::PROCESS_MAP, [ph, h, va(1), 0, len, X | R]);
+            match r {
+                Ok(_) => {
+                    ok_at = links;
+                    w.ok(nr::PROCESS_UNMAP, [ph, va(1), len, 0, 0, 0]);
+                }
+                Err(e) => {
+                    assert_eq!(e.0, Status::AccessDenied);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            ok_at,
+            kcore::mapwalk::WALK_BUDGET,
+            "128 links are walked, 129 are refused"
+        );
+    }
+}
+
 #[test]
 fn a_mapping_made_before_the_policy_and_able_to_write_is_not_raised_to_execute_after_it() {
     let (mut w, ph) = world();

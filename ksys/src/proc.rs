@@ -2359,6 +2359,9 @@ fn replace_policy<M: PhysMem>(
     (vid, perms): (kcore::aspace::VmoRef, Perms),
 ) -> bool {
     if mem.ledger().at(|j| j.may_make_exec(job)) {
+        if perms.exec {
+            mem.fam(vid).vmos.note_exec_view(vid.id);
+        }
         return true;
     }
     let vmos = &mut *mem.fam(vid).vmos;
@@ -3074,7 +3077,7 @@ fn map_where<M: PhysMem, X: Machine>(
 ///   executable one for a W request): a constant-time look at the VMO's counts of writable and executable mappings;
 /// * **and the VMO's own mark** (T384): an X request is ACCESS_DENIED for a VMO a job under the policy ever wrote (`Vmos::code_written`: a `vmo_write` by one, or a mapping
 ///   of it made or raised to writable in one), and a W request marks it (`Vmos::claim_code_write`), so the unmapping of the writable mapping before the executable one is
-///   made does not matter. Constant time.
+///   made does not matter. Constant time, but the walk of the chain for an X request (at most `WALK_BUDGET` links, `Vmos::claim_code_exec`).
 ///
 /// A frame of its own (KT13).
 #[inline(never)]
@@ -3094,6 +3097,10 @@ fn map_policy<M: PhysMem, X: Machine>(
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
     // (the check is on the VMO, not on the handle: a W+X handle narrowed twice, one copy without EXECUTE and one without WRITE, is the same VMO)
     if c.mem.ledger().at(|j| j.may_make_exec(tjob)) {
+        // (T384: not covered, but an executable mapping shows its ancestors' pages: they are marked as seen executing, for a job under the policy that shares them)
+        if perms.exec {
+            c.mem.fam(vid).vmos.note_exec_view(vid.id);
+        }
         return Ok(max);
     }
     let f = c.mem.fam(vid);
@@ -4533,6 +4540,9 @@ fn clone_policy<M: PhysMem>(
         return (max, true);
     }
     if mem.ledger().at(|j| j.may_make_exec(job)) {
+        if region.perms.exec {
+            mem.fam(map_vmo).vmos.note_exec_view(map_vmo.id);
+        }
         return (max, false);
     }
     let max = if max.write && max.exec {

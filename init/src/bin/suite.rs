@@ -10096,6 +10096,23 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
         sys::process_map_anywhere(p, fresh, 0, 0x4000, PF_R | PF_X),
         "map X of a VMO nobody under the policy wrote",
     )?;
+    // a seal reaches the job's space through the ledger's policy (T384): a PRIVATE child mapped writable in the job, then sealed
+    let sc_src = vmo(4)?;
+    let sc = ok(
+        sys::vmo_create_child(sc_src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ok(
+        sys::process_map_anywhere(p, sc, 0, 0x4000, PF_R | PF_W),
+        "map it writable in the job",
+    )?;
+    ok(
+        sys::vmo_seal(sc),
+        "vmo_seal with a mapping in a space under the policy",
+    )?;
+    sys::handle_close(sc);
+    sys::handle_close(sc_src);
     end_policy_child(p)?;
     for h in [v, w, fresh, old, src, src_ro, kid, mine, p, j] {
         sys::handle_close(h);
