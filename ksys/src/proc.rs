@@ -119,6 +119,12 @@ pub trait Machine {
     }
     /// The checks before a large call's final section (`tables_current`) may post a look that ran out of budget: the look is kept in the family and goes on in the call itself, so the need is no one's to wait for. Dropped here, so a need left at the end of the call is the call's own (NR9).
     fn drop_check_need(&mut self) {}
+    /// Does a call that finds, in its own section, that its mapping needs tables built in slices build them there (the host tests)? The kernel's does not: its slices are
+    /// sections of their own with a switch point between two (KW1), so a small call that plans after all leaves the mark `tables_stale` and answers nothing, and the kernel
+    /// plans it again as a large one (NR9).
+    fn plans_in_call(&self) -> bool {
+        true
+    }
     /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
     /// know it (it has ended) or there is no scheduler.
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
@@ -1746,7 +1752,7 @@ fn clone_plan<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     snapshot: bool,
 ) -> Option<TablePlan> {
-    match clone_check(c, a, snapshot) {
+    match clone_shape(c, a, snapshot) {
         Ok(cl) if cl.region.pages > TABLE_CHUNK_PAGES => Some(TablePlan {
             tpid: cl.tpid,
             job: cl.target_job,
@@ -2028,7 +2034,7 @@ fn clone_still_planned<M: PhysMem, X: Machine>(
 ) -> PlanCheck {
     let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
     // (an Err is the call's to report; the region read now is the one `clone_do` maps)
-    if let Ok(cl) = clone_check(c, a, snapshot) {
+    if let Ok(cl) = clone_shape(c, a, snapshot) {
         // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
         let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
         let same = cl.region.pages == plan.pages
@@ -2101,6 +2107,12 @@ fn map_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, n: usize, a: [u64;
     match planned {
         Err(x) => Err(e(x)),
         Ok(None) => mem_call_in(n, &a, c, None).unwrap_or(Err(e(Status::BadSyscall))),
+        // (the kernel's small path found the call large after all: a VMO that grew, or a region that changed, since `map_plan` decided: no slices without a switch point
+        // between them, KW1; the mark tells the kernel to plan the call again)
+        Ok(Some(_)) if !c.machine.plans_in_call() => {
+            c.machine.tables_stale();
+            Err(e(Status::BadState))
+        }
         Ok(Some(plan)) => map_planned(c, n, &a, plan),
     }
 }
@@ -3128,6 +3140,9 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     let max = map_policy(c, (tpid, at.0), (how.1, how.2))?;
     let how = (how.0, how.1, max);
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
+    if plan_it_first(&mut *c.machine, prebuilt, how.0[4] / 4096) {
+        return Err(Status::BadState);
+    }
     // (the tables built before this section are the ones it needs only if no free of tables touched the range since: the spaces were let go between the
     // check (`tables_current`) and here, T372; nothing is changed, and the caller builds what went and asks again)
     if tables_gone(
@@ -3152,6 +3167,19 @@ fn map_commit_target<M: PhysMem, X: Machine>(
         post_held(&mut *c.machine, c.spaces.get_mut(tpid), tpid);
     }
     r
+}
+
+/// A call that would build more than `TABLE_CHUNK_PAGES` pages of tables in its own section (`prebuilt` none) where the machine builds them in slices of sections of their
+/// own (`Machine::plans_in_call` false, the kernel's): the call is large after all (a VMO grown, a region changed since the plan decided it was small, or a look in the plan
+/// that said nothing). Nothing is built here: the mark `tables_stale` tells the kernel to plan the call again, and the answer is nothing a caller sees (NR9).
+#[inline(never)]
+fn plan_it_first<X: Machine>(machine: &mut X, prebuilt: Option<u32>, pages: u64) -> bool {
+    if prebuilt.is_none() && pages > TABLE_CHUNK_PAGES && !machine.plans_in_call() {
+        machine.tables_stale();
+        true
+    } else {
+        false
+    }
 }
 
 /// A mapping or a clone refused for a range a REPLACE reserves (NR6, `RegionError::Held`): the need to wait for the REPLACE's end is posted, as an unmap's is (NR5).
@@ -4019,6 +4047,9 @@ fn clone_do<M: PhysMem, X: Machine>(
     cl: &CloneCall,
     prebuilt: Option<u32>,
 ) -> Result<(), Status> {
+    if plan_it_first(&mut *c.machine, prebuilt, cl.region.pages) {
+        return Err(Status::BadState);
+    }
     // (the tables built before this section are the ones it needs only if no free of tables touched the range since: T372, as `map_commit_target`)
     if tables_gone(
         c.spaces.get(cl.tpid),
@@ -4277,7 +4308,27 @@ fn clone_check<M: PhysMem, X: Machine>(
         (c.procs, c.spaces),
         &mut *c.mem,
         a,
-        snapshot,
+        (snapshot, true),
+    )
+}
+
+/// `clone_check` without the V1 checks of the region's VMO (the stranger look and the busy check): what the plan and the check before the final section need is the
+/// region's shape and the target's room, and the call itself says whether the VMO may be cloned. A look is a budgeted walk kept in the family only while it is `More`: a
+/// plan that asked it too would finish it, restart it in the next step and never leave the budget to the call that has to answer it (NR9). `vmo_job` is the target's,
+/// which the plan's users do not read. A frame of its own (KT13).
+#[inline(never)]
+fn clone_shape<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    a: &[u64; 6],
+    snapshot: bool,
+) -> Result<CloneCall, Status> {
+    clone_check_in(
+        &c.objs,
+        (c.handles, c.job),
+        (c.procs, c.spaces),
+        &mut *c.mem,
+        a,
+        (snapshot, false),
     )
 }
 
@@ -4290,10 +4341,10 @@ fn clone_check_in<M: PhysMem>(
     (procs, spaces): (&dyn crate::Procs, &crate::Spaces),
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
-    snapshot: bool,
+    (snapshot, v1): (bool, bool),
 ) -> Result<CloneCall, Status> {
     let procs_of = clone_procs(objs, caller, a)?;
-    clone_check_rest((procs, spaces), mem, procs_of, (a[2], snapshot))
+    clone_check_rest((procs, spaces), mem, procs_of, (a[2], snapshot, v1))
 }
 
 /// `clone_check_in` once the handles are resolved: the spaces held, the region, the jobs (a frame of its own: KT13).
@@ -4302,7 +4353,7 @@ fn clone_check_rest<M: PhysMem>(
     (procs, spaces): (&dyn crate::Procs, &crate::Spaces),
     mem: &mut dyn MemAccess<M>,
     (spid, tpid, caller_job): (u64, u64, JobId),
-    (vaddr, snapshot): (u64, bool),
+    (vaddr, snapshot, v1): (u64, bool, bool),
 ) -> Result<CloneCall, Status> {
     // (both spaces held before their processes are asked after: P13)
     let region = clone_region_held(procs, spaces, mem, (spid, tpid), vaddr)?;
@@ -4312,7 +4363,7 @@ fn clone_check_rest<M: PhysMem>(
         mem,
         (tpid, vaddr),
         &region,
-        (caller_job, snapshot),
+        (caller_job, snapshot, v1),
     )?;
     Ok(CloneCall {
         tpid,
@@ -4332,10 +4383,14 @@ fn clone_jobs<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (tpid, vaddr): (u64, u64),
     region: &kcore::aspace::RegionInfo,
-    (caller_job, snapshot): (JobId, bool),
+    (caller_job, snapshot, v1): (JobId, bool, bool),
 ) -> Result<(JobId, JobId), Status> {
     let target_job = clone_room(procs, spaces, mem.ledger(), tpid, (vaddr, region.pages))?;
-    let vmo_job = clone_v1(procs, mem, region, (caller_job, target_job), snapshot)?;
+    let vmo_job = if v1 {
+        clone_v1(procs, mem, region, (caller_job, target_job), snapshot)?
+    } else {
+        target_job
+    };
     Ok((target_job, vmo_job))
 }
 

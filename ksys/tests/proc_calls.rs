@@ -47,10 +47,15 @@ struct Tlb {
     stale: bool,
     /// How often the call dropped the need its plan's checks left (NR9).
     check_drops: u32,
+    /// The kernel's rule: no slices of tables in the call's own section (`Machine::plans_in_call`, NR9).
+    no_plans: bool,
 }
 impl Machine for Tlb {
     fn drop_check_need(&mut self) {
         self.check_drops += 1;
+    }
+    fn plans_in_call(&self) -> bool {
+        !self.no_plans
     }
     fn tables_stale(&mut self) {
         self.stale = true;
@@ -1686,6 +1691,31 @@ fn a_map_or_clone_drops_the_need_its_checks_posted() {
         [ph1, v2, VA + 0x4000_0000, 0, big * 4096, R | W],
     );
     assert_eq!(w.tlb.check_drops, after_map + 2, "a large map");
+}
+
+/// NR9: the kernel's small path (`mem_table_call`) runs `mem_call` for a call `map_plan` found small; if the call needs tables built in slices after all (a VMO that grew, a
+/// region that changed since), it must not build them in its own section with no switch point between the slices (KW1), nor leave the mark nothing takes: it changes nothing,
+/// leaves the mark `tables_stale` and answers nothing, and the kernel plans it again. With the rule off (the host tests' default) the call plans and maps as before.
+#[test]
+fn a_small_call_that_plans_after_all_is_made_again_by_the_kernel_not_built_in_its_section() {
+    let (mut w, _ph) = world_with(4000);
+    let ph1 = w.handle_to(1);
+    let big = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v, _) = w.vmo_and_id(big, JobId::ROOT);
+    let before = w.held(JobId::ROOT);
+    w.tlb.no_plans = true;
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph1, v, VA, 0, big * 4096, R | W]),
+        Status::BadState
+    );
+    assert!(
+        std::mem::take(&mut w.tlb.stale),
+        "the mark says: plan this call"
+    );
+    assert_eq!(w.held(JobId::ROOT), before, "nothing was built or charged");
+    w.tlb.no_plans = false;
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, big * 4096, R | W]);
+    assert!(!w.tlb.stale, "the host's rule plans in the call");
 }
 
 #[test]
