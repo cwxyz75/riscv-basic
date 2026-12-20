@@ -18982,6 +18982,21 @@ fn swap_slots_left() -> u64 {
     }
 }
 
+/// J6's swap identity (`debug_stat` 299: the slots in use less the pages on swap and the writes in flight), waiting up to 20 s for it to be 0. It is exact only when no page is
+/// moving, and it is read in three parts with no lock over them: pages still in motion when they are read (the pass that goes on after the last read, on a machine this full) give a
+/// difference that is not a leak (8 in the gate's ktest release job, runs 50658946698 and 50668387636; no epic commit makes it deterministic: the test passed at each commit
+/// bisected). A leak does not settle: the answer after 20 s is the failure's.
+fn swap_balance_at_rest() -> u64 {
+    let until = sys::clock_get() + 20_000;
+    loop {
+        let off = sys::debug_stat(299);
+        if off == 0 || sys::clock_get() >= until {
+            return off;
+        }
+        rt::io::nap(2);
+    }
+}
+
 /// T324 (OD254): memory committed beyond RAM survives on swap. With a fake backend (a process in a NONPAGED job, keeping a page as one byte) the area's slots count
 /// in the commit limit: a VMO of `ceiling + slots / 2` pages, more than the hog's job could commit without the area, is made, filled with a byte a page (the
 /// kernel writes pages out as the machine fills, and the writer's calls wait for the room), and read back whole. Pages were written out and read back, the slots in
@@ -19009,11 +19024,15 @@ fn committed_memory_beyond_ram_survives_on_swap() -> Outcome {
         ensure!(sys::debug_stat(293) > 0, "pages were read back");
         // (at rest the books balance: writes done, none in flight)
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(299), 0, "slots == pages on swap, at rest");
+        ensure_eq!(swap_balance_at_rest(), 0, "slots == pages on swap, at rest");
         sys::handle_close(v);
         ensure_eq!(swap_slots_left(), 0, "no slot is left in use");
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(299), 0, "the books balance with it closed");
+        ensure_eq!(
+            swap_balance_at_rest(),
+            0,
+            "the books balance with it closed"
+        );
         Ok(())
     })
 }
@@ -19109,7 +19128,7 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
         }
         ensure_eq!(swap_slots_left(), 0, "no slot is left in use");
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(299), 0, "the books balance");
+        ensure_eq!(swap_balance_at_rest(), 0, "the books balance");
         Ok(())
     })
 }
@@ -26380,8 +26399,8 @@ extern "C" fn nr3_hammer(priority: usize) -> ! {
         }
         sys::thread_exit(0)
     }
-    if NR3_KIND.load(Ordering::SeqCst) == 3 {
-        // (the kill test's holder: the first writeback's walk stops at the kernel's hook with the VMO's mark up, until the test lets it go (`debug_stat` 435 to 437))
+    if matches!(NR3_KIND.load(Ordering::SeqCst), 0 | 3) {
+        // (the kill test's holder, and the writeback kind's: the first writeback's walk stops at the kernel's hook with the VMO's mark up, until the test lets it go (`debug_stat` 435 to 437))
         sys::debug_stat(435);
     }
     while NR3_STOP.load(Ordering::SeqCst) == 0 {
@@ -26433,6 +26452,7 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
         a.store(x, Ordering::SeqCst);
     }
     let (joins, paused) = (sys::debug_stat(374), sys::debug_stat(424));
+    let (walks, waits) = (sys::debug_stat(436), sys::debug_stat(426));
     let mut threads = Vec::new();
     let run = (|| -> Outcome {
         threads.push(new_thread(nr3_supplier, 0)?);
@@ -26445,9 +26465,29 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
             inv_sleep(1);
         }
         let hammer = new_thread(nr3_hammer, 0);
+        // (the writeback kind: the holder's first walk stops at the kernel's hook with the VMO's mark up, so the supply that goes on is certain to meet it; no timing)
+        let held = if kind == 0 && hammer.is_ok() {
+            nr3_wait_stat(
+                436,
+                walks,
+                "the holder's writeback never reached the kernel's pause (debug_stat 436)",
+            )
+        } else {
+            Ok(())
+        };
         // (the supplier is released whatever came of the hammer: a paused supply cannot be killed out of the hook's loop on a failure here)
         sys::debug_stat(425);
         threads.push(hammer?);
+        held?;
+        if kind == 0 {
+            nr3_wait_stat(
+                426,
+                waits,
+                "the supply never waited for the holder (debug_stat 426 did not rise)",
+            )?;
+            // (the wait is certain to be one: the holder goes on only now)
+            sys::debug_stat(437);
+        }
         while NR3_STATUS.load(Ordering::SeqCst) == u64::MAX {
             ensure!(
                 sys::clock_get() < deadline,
@@ -26460,6 +26500,7 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
         Ok(())
     })();
     NR3_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat(437);
     for t in threads {
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
         sys::handle_close(t);
@@ -26508,6 +26549,14 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
 /// Runs of `nr3_run` until one held the supply off after its first batch (the positive control, `debug_stat` 374 rose; with one hart nothing runs beside the supply, and
 /// the first run's answer stands).
 fn nr3_test(kind: u64, checked: u64) -> Outcome {
+    if kind == 0 {
+        // (certain, at any hart count: the holder is stopped in its walk until the supply has waited for it)
+        ensure!(
+            nr3_run(kind, checked)?,
+            "the supply held off by a writeback was not held off (debug_stat 374 did not rise)"
+        );
+        return Ok(());
+    }
     let harts = job_use(root_job()?, R::Processors)?.0;
     for _ in 0..9 {
         if nr3_run(kind, checked)? || harts == 1 {
@@ -45054,6 +45103,27 @@ fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
             "{READS} reads made {rose:?} vmo_read and channel_call entries"
         );
     }
+    if entries(vmo_read) != u64::MAX {
+        // (no cap: the run is a call's longest, so a read of resident pages that spans pages, or the whole file, is one call too)
+        let before = entries(vmo_read);
+        let mut big = alloc::vec![0u8; data.len()];
+        ensure_eq!(
+            read(&direct, 0, &mut big)?,
+            data.len(),
+            "the whole file in one call"
+        );
+        ensure!(big == data, "the file's bytes, read whole");
+        ensure_eq!(
+            read(&direct, 100, &mut page)?,
+            4096,
+            "across a page boundary"
+        );
+        let rose = entries(vmo_read) - before;
+        ensure!(
+            (2..2 + 8).contains(&rose),
+            "two reads that span pages made {rose} vmo_read entries"
+        );
+    }
     // a write inside the size, and one that is not
     ensure_eq!(direct.write(5000, &[0xab; 300]).ok(), Some(300), "inside");
     data[5000..5300].fill(0xab);
@@ -59093,8 +59163,8 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
 }
 
 /// NR12 (OD420): through `rt::direct`, a read of a file of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 48 pages, asked for in one `read` loop) makes progress and returns
-/// the file's bytes, with no retry to help it: a call covers one page (a call over 16 pages needs all 16 resident at once, and supplying the last of them drops the first, so
-/// it would be made again for ever: the hang of the epic gate's `a_direct_read_...`). The whole read runs in a thread with a deadline of its own: a read that never ends is
+/// the file's bytes, with no retry to help it: a call covers the run of pages `fsd` says in the state page (`proto::file::RUN_PAGES_AT`: half the cap, 4 pages here; a call over 16 pages
+/// needs all 16 resident at once, and supplying the last of them drops the first, so it would be made again for ever: the hang of the epic gate's `a_direct_read_...`). The whole read runs in a thread with a deadline of its own: a read that never ends is
 /// this test's failure (the thread is interrupted), not a stall of the boot. And an interrupt of the thread that waits for a page the pager does not supply (`fsd` stopped) is
 /// the caller's: `Direct::read` returns INTERRUPTED, where it once swallowed it.
 fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -> Outcome {
