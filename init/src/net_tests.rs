@@ -4276,7 +4276,7 @@ fn fnv1a(data: impl Iterator<Item = u8>) -> u32 {
 /// bytes unread (SHOULD_WAIT, NR14), it waits on the socket's WRITABLE, and the client's reads bring the rest, every byte in order (the hash). The
 /// stack's `client_write_wait` counter rose, and no write was refused with nothing unread (`client_quota_wait`, which resets the stream).
 pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outcome {
-    use proto::net::netd_stat::{CLIENT_QUOTA_REFUSED, CLIENT_WRITE_WAIT};
+    use proto::net::netd_stat::{CLIENT_QUOTA_WAIT, CLIENT_WRITE_WAIT};
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -4296,7 +4296,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
         let (wait0, refused0) = (
             netd_counter(&mut cfg, CLIENT_WRITE_WAIT)?,
-            netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)?,
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)?,
         );
         const TOTAL: usize = 1 << 20;
         let data: Vec<u8> = (0..TOTAL).map(|i| pattern(7, i)).collect();
@@ -4318,6 +4318,14 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         ensure!(
             waited >= 1,
             "the stack's write into the client's socket was refused for room and it waited ({waited})"
+        );
+        // (the stack waits for the client's read on the socket's WRITABLE: across a second of the stall no timer wakes it)
+        let timers0 = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)?;
+        nap(1000)?;
+        let timers = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)? - timers0;
+        ensure!(
+            timers <= 4,
+            "{timers} timer wakes in a second of a stalled client"
         );
         // the client reads: the stack's wait ends on the socket's WRITABLE, and the rest comes
         let (mut got, mut hash) = (0usize, 0u32);
@@ -4345,7 +4353,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
             "in order, none lost or repeated"
         );
         ensure_eq!(
-            netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)? - refused0,
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0,
             0,
             "no write was refused with nothing unread: the stream was never reset"
         );
@@ -4364,7 +4372,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
 /// of the same job) is reset, reason 3 (aborted locally), and not retried on a timer: its endpoint channel says `Reset` with detail 3, its socket
 /// reads as closed, the peer sees the reset, and `client_quota_wait` counts one. Another client's stream is unaffected.
 pub fn net_a_client_with_no_quota_left_is_reset_not_retried() -> Outcome {
-    use proto::net::{self as pn, netd_stat::CLIENT_QUOTA_REFUSED, EpEvent};
+    use proto::net::{self as pn, netd_stat::CLIENT_QUOTA_WAIT, EpEvent};
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -4396,7 +4404,7 @@ pub fn net_a_client_with_no_quota_left_is_reset_not_retried() -> Outcome {
         let hand = stream_proto::Hand::start(poor)?;
         let ch = hand_connect(&net, &hand, 8220)?;
         let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
-        let refused0 = netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)?;
+        let refused0 = netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)?;
         s.write_all(&[0x5au8; 8192], t(5000))
             .map_err(|_| msg_at(line!()))?;
         // the endpoint channel: the connect, then the reset with reason 3
@@ -4432,7 +4440,7 @@ pub fn net_a_client_with_no_quota_left_is_reset_not_retried() -> Outcome {
             "the peer is reset"
         );
         ensure_eq!(
-            netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)? - refused0,
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0,
             1,
             "one write was refused with nothing unread"
         );

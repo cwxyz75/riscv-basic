@@ -20730,6 +20730,85 @@ fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
     Ok(())
 }
 
+/// NR15 (S4-SPEC: "dropped and counted"): output the serial line's socket refuses for a spent quota with **nothing unread in that socket** (no read can make room, and
+/// no event would say so; with bytes unread it would be SHOULD_WAIT) is dropped and counted, not retried on a timer: the server stays idle, and when the quota is back
+/// the next output is followed by `\r\n[console: N bytes dropped]\r\n`. The serial pair is made by a hand of a job whose quota a second hand spent in a private socket.
+fn consoled_drops_and_counts_what_a_spent_quota_refuses() -> Outcome {
+    let root = root_job()?;
+    let poor = stream_proto::ipc_job(root, 16 * 1024)?;
+    let hand = stream_proto::Hand::start(poor)?;
+    let serial_theirs = hand
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let filler = stream_proto::Hand::start(poor)?;
+    let private = filler
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let block = [9u8; 1024];
+    while sys::socket_write(private, block.as_ptr(), block.len()).status == 0 {}
+    let (tty_ours, tty_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let consoled = spawn_boot_program(
+        b"consoled",
+        vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
+        &[serial_theirs, tty_theirs, ctl_theirs],
+    )?;
+    let mut procs = KillProcsOnDrop(vec![consoled]);
+    // five bytes of output while the quota is spent: refused, dropped
+    ensure_eq!(
+        sys::socket_write(tty_ours, b"hello".as_ptr(), 5).status,
+        0,
+        "output"
+    );
+    nap(300)?;
+    let q = hand.cmd(b'Q', 0, None)?;
+    ensure_eq!((q.a, q.status), (0, 0), "nothing reached the serial socket");
+    // the quota comes back (the second hand ends); more output; the notice follows it
+    filler.finish();
+    ensure_eq!(
+        sys::socket_write(tty_ours, b"ok".as_ptr(), 2).status,
+        0,
+        "more output"
+    );
+    let want = b"ok\r\n[console: 5 bytes dropped]\r\n";
+    let (mut got, mut hash) = (0usize, 0u32);
+    let until = sys::clock_get() + 10_000;
+    while got < want.len() {
+        ensure!(
+            sys::clock_get() < until,
+            "{got} of {} bytes arrived",
+            want.len()
+        );
+        let q = hand.cmd(b'Q', 0, None)?;
+        (got, hash) = (got + q.a as usize, q.c);
+        if q.a == 0 {
+            nap(20)?;
+        }
+    }
+    ensure_eq!(got, want.len(), "the output and the notice, and no more");
+    let mut h = 2_166_136_261u32;
+    for &b in want {
+        h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
+    }
+    ensure_eq!(
+        hash,
+        h,
+        "the notice counts the five bytes that were refused"
+    );
+    procs.done(consoled);
+    sys::process_kill(consoled, -1);
+    sys::handle_close(consoled);
+    for h in [tty_ours, ctl, private] {
+        sys::handle_close(h);
+    }
+    hand.finish();
+    sys::handle_close(poor);
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// NR15 (OD420): after a hangup the console server ends when the foreground processes have ended, on that event, and not after a grace of 500 ms: its
 /// owner is told (`Hangup`), the two spinning foreground processes are still there 800 ms later (the grace would have killed them at 500), the first one's
 /// end leaves the server running, the second one's ends it (exit 0) at once. A second server, hung up with a process that ignores the hangup, ends when its
@@ -20741,6 +20820,7 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
     let start = |procs: &mut KillProcsOnDrop,
                  n: usize|
      -> Result<(u64, u64, u64, Vec<u64>), Detail> {
+        // (our ends stay open for the test's life: closing the terminal's would end the session)
         let (_serial_ours, serial_theirs) = socket()?;
         let (_tty_ours, tty_theirs) = socket()?;
         let (ctl, ctl_theirs) = channel()?;
@@ -67678,6 +67758,10 @@ pub fn app_main() -> i32 {
         (
             "consoled_holds_a_stalled_clients_lines_until_it_reads",
             consoled_holds_a_stalled_clients_lines_until_it_reads,
+        ),
+        (
+            "consoled_drops_and_counts_what_a_spent_quota_refuses",
+            consoled_drops_and_counts_what_a_spent_quota_refuses,
         ),
         (
             "a_hangup_ends_the_console_when_the_foreground_has_ended",

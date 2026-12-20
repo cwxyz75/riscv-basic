@@ -487,6 +487,9 @@ impl Console {
                 // have ended (each one's TERMINATED is an event of this loop), or when the owner lets go of the control channel (then
                 // nothing is waiting for them and what is left is killed). No timer ends the wait: a program that ignores the hangup
                 // is the owner's to end, and its end is the event.
+                if self.hanging {
+                    return true; // (a second hangup: the wait is already under way)
+                }
                 self.hanging = true;
                 self.fg_left = 0;
                 for (i, &h) in self.jobs.iter().enumerate() {
@@ -515,6 +518,9 @@ impl Console {
     }
 
     fn drop_ctl(&mut self) {
+        if self.hanging {
+            self.kill_jobs();
+        }
         if let Some(ch) = self.ctl_ch.take() {
             self.unbind(K_CTL);
             sys::handle_close(ch);
@@ -615,11 +621,7 @@ pub fn app_main() -> i32 {
                             c.on_ctl();
                             true
                         } else {
-                            // (after a hangup the owner's letting go is the end of the wait for the programs)
-                            if c.hanging {
-                                c.kill_jobs();
-                            }
-                            c.drop_ctl();
+                            c.drop_ctl(); // (after a hangup the owner's letting go is the end of the wait for the programs: it kills what is left)
                             true
                         }
                     }
@@ -651,6 +653,9 @@ pub fn app_main() -> i32 {
             c.kill_jobs();
         }
         if !alive || hung_up {
+            if c.hanging {
+                c.kill_jobs();
+            }
             c.flush_at_end();
             c.clear_jobs();
             return 0;
@@ -658,6 +663,9 @@ pub fn app_main() -> i32 {
         let tty_ok = c.pump_tty();
         let serial_ok = c.pump_serial();
         if !serial_ok || !tty_ok {
+            if c.hanging {
+                c.kill_jobs();
+            }
             c.flush_at_end();
             c.clear_jobs();
             return 0;

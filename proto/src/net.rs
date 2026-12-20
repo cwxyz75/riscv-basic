@@ -374,7 +374,7 @@ pub mod netd_stat {
     /// Writes into a client's socket that were refused with SHOULD_WAIT (the stream waits for the client's read: S9-SPEC 5.15 `client_write_wait`),
     /// and writes refused for quota or memory with nothing unread at the client, which reset the stream (reason 3; `client_quota_wait`).
     pub const CLIENT_WRITE_WAIT: u16 = 1009;
-    pub const CLIENT_QUOTA_REFUSED: u16 = 1010;
+    pub const CLIENT_QUOTA_WAIT: u16 = 1010;
 }
 
 pub const REQUEST_HEADER: usize = 8;

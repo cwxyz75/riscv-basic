@@ -351,7 +351,7 @@ struct Netd {
     /// Writes into a client's socket refused with SHOULD_WAIT (`client_write_wait`), and refused for quota or memory with nothing unread
     /// there (`client_quota_wait`: the stream is reset).
     client_write_wait: u64,
-    client_quota_refused: u64,
+    client_quota_wait: u64,
     conn_work: u64,
     blob: Option<netblob::Blob>,
     /// Negative controls (`FAULT=` in the environment): never signal the driver; crash on a marked datagram.
@@ -950,10 +950,7 @@ impl Netd {
                     (pn::netd_stat::WAKES, self.wakes),
                     (pn::netd_stat::TIMER_WAKES, self.timer_wakes),
                     (pn::netd_stat::CLIENT_WRITE_WAIT, self.client_write_wait),
-                    (
-                        pn::netd_stat::CLIENT_QUOTA_REFUSED,
-                        self.client_quota_refused,
-                    ),
+                    (pn::netd_stat::CLIENT_QUOTA_WAIT, self.client_quota_wait),
                     (
                         pn::netd_stat::CONN_WORK,
                         self.conn_work + self.net.tcp_visits(),
@@ -2354,10 +2351,11 @@ impl Netd {
                         }
                         break;
                     }
-                    // the client's quota is spent and nothing is unread in this socket: no read of it will make room, no event will
-                    // come (a timer would only stand in for one). The stream is reset, reason 3 (aborted locally), NET15
+                    // no read of this socket will make room: the client's quota is spent and nothing is unread in it (NR14: with bytes unread this is
+                    // SHOULD_WAIT), or the kernel's heap or the system's budget refused it. No event of this stream will come (a timer would only
+                    // stand in for one): the stream is reset, reason 3 (aborted locally), NET15; the bytes in R, acknowledged or not, go with it (NET18)
                     Some(Sys::NoMemory | Sys::Quota) => {
-                        self.client_quota_refused += 1;
+                        self.client_quota_wait += 1;
                         self.net.tcp_abort(id);
                         moved = true;
                         break;
@@ -2700,7 +2698,7 @@ pub fn app_main() -> i32 {
         wakes: 0,
         timer_wakes: 0,
         client_write_wait: 0,
-        client_quota_refused: 0,
+        client_quota_wait: 0,
         conn_work: 0,
         blob: None,
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),
