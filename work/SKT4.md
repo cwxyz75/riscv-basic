@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: sockets
 blocked_by: [SKT1]
-refs: [SKT0, OD411, OD429, Q-PIPEWRITE, T100, IPK2, IPK3]
+refs: [SKT0, OD411, OD429, OD442, Q-PIPEWRITE, T100, IPK2, IPK3]
 ---
 
 ## Today
@@ -21,7 +21,7 @@ refs: [SKT0, OD411, OD429, Q-PIPEWRITE, T100, IPK2, IPK3]
 1. `readv`, `writev`, `sendmsg`, `recvmsg` (no ancillary data until SKT8), `recvmmsg` and `sendmmsg` as loops over them. Streams use `socket_readv` and `socket_writev`; files use the stream's (STR1); datagrams gather into one message. `IOV_MAX` is 1,024.
 2. **`MSG_PEEK`**, `MSG_WAITALL`, `MSG_TRUNC`, `FIONREAD` (the SOCKET topic, or a channel peek for a datagram's size) and `SIOCOUTQ`.
 3. **Pipes:** a write of at most `PIPE_BUF` passes `ATOMIC`. `F_SETPIPE_SZ` and `F_GETPIPE_SZ` use `socket_set_capacity`: libc rounds up to a power of two and keeps Linux's limit of 1 MiB. The kernel has no such figure.
-4. **Network sockets:** `SO_RCVBUF` and `SO_SNDBUF` set `netd`'s buffer as today, clamped and doubled as Linux reports, and the kernel socket's capacity to the same figure, so a large window is not throttled by 64 KiB. `netd` sets the capacity as its autotuning grows.
+4. **Network sockets:** `SO_RCVBUF` and `SO_SNDBUF` set `netd`'s buffer as today, clamped and doubled as Linux reports, and libc sets its own end's capacity (`socket_set_capacity`) to the same figure, so a large window is not throttled by 64 KiB. **The stack never grows a client's end (OD442 (2)).** `netd` may grow its own receive buffer by autotuning, and the window it advertises counts its own buffer's free room plus the client end's free room, read from the SOCKET topic on its end. Record it in S9-SPEC's differences from Linux (done in the amendment): a program that wants a larger window than the default sets `SO_RCVBUF`.
 5. **`SHUT_RD` on a `socketpair`:** the peer's `send` fails with EPIPE: set a user bit on the peer (IPK1), which libc's write path reads after SHOULD_WAIT and `poll` maps. This ends OD401 (2)'s recorded gap.
 6. A refused write is never QUOTA now; delete what handled it in `rt::io`, `rt::net` and libc.
 

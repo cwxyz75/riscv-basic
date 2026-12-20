@@ -422,3 +422,54 @@ do not need it.
 **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-17:** the owner answered "Approve as written" to the drafts in `docs/records/dynlink-spec-drafts-2026-12-17.md`, whose content they had agreed the same day (OD423). An agent may not amend a spec without such approval.
 
 **`dlopen`.** "No `dlopen`" (sections 1 and 7) is replaced: ports may use `dlopen` through `libos.so`. Lua's C modules and SQLite's extensions are enabled.
+
+## Amendment 2026-12-20: a C program's first three descriptors and the terminal mark come from its bundle (OD428) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `descriptors` epic needs amendments to KERNEL-V1-SPEC (seals), S4-SPEC (the spawn request's bundle and the `Descriptors` startup role) and USER-VIEW-SPEC (what a started program inherits), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S7-SPEC and S9-SPEC and settles the details in OD439, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 3 and 5.
+
+1. **Section 5, "fds 0-2 from the startup roles (S7a)"**, becomes: "descriptors 0 to 2 from the bundle when it has records for them, and from the startup roles otherwise (S7a; S4-SPEC, the amendment of 2026-12-20 (second))". Every other inherited descriptor comes from the bundle, at its own number.
+
+2. **Section 3, "`isatty(fd)` is therefore `STDIO=tty && fd < 3`"**, becomes: "`isatty(fd)` is true when `fd`'s description is the terminal: a standard stream the shell marked with `STDIN=tty` or `STDOUT=tty`, or an inherited description whose record says it is the terminal, at any number". A `dup` of the terminal is the terminal.
+
+3. **The environment carries no description.** The `tty` marks the shell sets stay, for the programs the shell starts. No other environment variable says what a descriptor is: what a C program passes to a program it starts travels in the bundle.
+
+## Amendment 2026-12-20 (second): one thread block, ELF TLS, a thread's signal state, and the wall clock (OD391, OD423, OD432) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 1 and 5.
+
+1. **ELF TLS (section 1).** "no `__thread` / `PT_TLS`" in the non-goals is replaced: C's `_Thread_local` and `__thread`, and Rust's `#[thread_local]`, are supported, in RISC-V's TLS variant I. errno and the other fields of the thread block keep their accessor functions (`__errno_location`), so the C ABI stays the boundary.
+
+2. **One block per thread.** Each thread has one allocation laid out as `[thread block][static TLS block]`. `tp` points at the start of the static TLS block, and the thread block lies below it, at negative offsets.
+   - The thread block is one structure, owned by `libos.so`. The runtime and the C library do not each have their own.
+   - Its first field is the pointer to the thread's DTV, at a fixed offset that the loader and `__tls_get_addr` agree on. Its magic check moves with it.
+   - It holds errno, the key values, the join state, and the thread's signal state (item 5).
+
+3. **Static TLS.** Before `main`, the startup lays out the static TLS block: for a static program from its own PT_TLS, and for a dynamic one from the PT_TLS of the executable and its initial `DT_NEEDED` set, as the loader places them.
+   - Each module has a fixed offset in the block. Its `.tdata` image is copied and its `.tbss` zeroed.
+   - This serves the local-exec and initial-exec models.
+   - The block's size is fixed when the process starts. A thread's block is made from that size when the thread is made. A refused allocation fails the thread's creation with NO_MEMORY, which `pthread_create` returns as EAGAIN.
+
+4. **Dynamic TLS.** Each thread has a DTV: a generation and a pointer for each module. `__tls_get_addr(module, offset)` serves the general-dynamic and local-dynamic models.
+   - TLS is never made lazily, as in musl (OD441). When `dlopen` loads a module with TLS, it makes the module's block, and room in the DTV, for every thread the process has. A thread made later gets blocks for every module loaded at that moment.
+   - `__tls_get_addr` never allocates, so it cannot fail.
+   - A refused allocation fails the call that asked for it, and ends no thread or process. `dlopen` returns NULL, `dlerror` says the memory ran out, and the module is not loaded. `pthread_create` fails with EAGAIN.
+   - Making blocks for every thread at `dlopen` is a walk over the caller's own threads. Its cost is bounded by the threads the caller made, and it is done in the process, outside any kernel lock.
+   - Daemons may `dlopen` modules with TLS like any program.
+
+5. **A thread's signal state lives in its block.** The block has named room for: the signal mask; the pending set, an atomic word; the alternate signal stack; the library's depth; the restart mark (a handler without `SA_RESTART` ran); the ids of the calls it has parked, four at most; the count of its live signal frames; and the word its signal return sleeps on.
+   - `pthread_sigmask` sets the caller's mask. A new thread starts with its creator's.
+   - The process keeps the table of actions and a pending set of its own.
+
+6. **`fork`.** The child's thread keeps the parent's thread's layout. Only the calling thread survives, as POSIX says.
+
+7. **Sentences replaced (section 5).**
+   - S7c-3b: "A thread's state (its `errno`, key values, join state) is a thread control block that `tp` points to: `run_main` sets it for the main thread, the thread trampoline for the others (the kernel starts threads with `tp` = 0 and keeps a thread's `tp` across traps)" is replaced by item 2. A thread's `tp` is the one its maker passes to `thread_spawn` (SCHED-SMP-SPEC 5.4, as amended today).
+   - The same paragraph's "thread-specific keys (no destructors run)": key destructors run when a thread exits.
+   - The list of the C library: "Thread state (errno, the key table) is a block addressed by `tp`: the kernel saves and restores a user `tp` per trap and zeroes it at thread start, so `_start` and the thread trampoline set it" is replaced by item 2.
+   - The same list's "`signal.h` (`signal` records and returns `SIG_DFL`, `raise` aborts)": `signal.h` is the POSIX interface of USER-VIEW-SPEC section 4, as amended today. `setjmp.h` also has `sigsetjmp` and `siglongjmp`, which save and restore the mask.
+
+8. **The wall clock (section 5).** "wall time is `clock_get` plus an offset of 0 (no RTC yet, documented)" and "`CLOCK_REALTIME`, which is time since boot" are replaced. `CLOCK_REALTIME` is the wall clock, read from `clockd`'s page with no system call (FS-SPEC 7, as amended today). A timed wait against it turns the absolute time into a monotonic one, and turns it again when the clock steps.

@@ -26,7 +26,7 @@ refs: [IPK0, OD388, OD406, OD425, OD429, T364, Q-PIPEWRITE, KERNEL-V1-SPEC, INVA
    1. before locks: small writes stage on the stack or in a slab buffer; larger ones into pages, charging each page as it is taken and stopping at the first refusal;
    2. under the pair: fill the tail page, then link staged pages (at most 17 moves). With no charged page, an empty end uses its reserve;
    3. after: give back unused pages and their charge.
-   - If staging gets nothing, copy up to 256 bytes through the stack into the reserve. So an ordinary write to an empty socket succeeds even when the heap is out.
+   - If staging gets nothing and the end's reserve is free, the writer claims the reserve under the pair (one bit, O(1)), copies up to 4,096 bytes into it with no lock held, and links it under the pair. A reader sees none of those bytes until then; a second writer finds the reserve claimed and stages or waits as usual; a writer that dies holding the claim gives it back in its unwind. So a write of up to `PIPE_BUF` bytes to an empty socket, ATOMIC or not, succeeds even when the heap is out (OD440).
 4. **Refusals.** With unread bytes: SHOULD_WAIT. With none, the reserve takes it. So QUOTA is no longer an answer of `socket_write`.
 5. **A read** claims pages, copies with no lock held, and commits by unlinking at most 17 pages, freed after the locks.
 6. **WRITABLE** becomes "`room >= need`":
@@ -34,7 +34,7 @@ refs: [IPK0, OD388, OD406, OD425, OD429, T364, Q-PIPEWRITE, KERNEL-V1-SPEC, INVA
    - a write refused for a charge or for the heap sets `charge_refused`; a read that gives back a page clears it. Without this flag a job at its limit with a half-full buffer would see WRITABLE up and SHOULD_WAIT in turn, and spin;
    - `need: u32` is 1, or the size of an all-or-nothing write that was refused; it returns to 1 **once `room` reaches it**, not on any read.
    The two replace `room_refused`.
-7. **All or nothing:** `socket_write` gains flags; `ATOMIC` with at most 4,096 bytes queues all or answers SHOULD_WAIT and queues nothing. `PIPE_BUF` is 4,096. The one failure left is NO_MEMORY when the machine's heap has no page to stage in, as Linux's pipe write fails with ENOMEM.
+7. **All or nothing:** `socket_write` gains flags; `ATOMIC` with at most 4,096 bytes queues all or answers SHOULD_WAIT and queues nothing; with more it is INVALID_ARGS. `PIPE_BUF` is 4,096. The one failure left is NO_MEMORY for a write that needs more than the reserve and the pages already held, when the machine's heap has no page to stage in, as Linux's pipe write fails with ENOMEM. Capacity rounds **up** to a whole page.
 8. **`socket_set_capacity(handle, bytes)`**, for the end's own inbound data, READ on the end: at least 4,096, rounded to a page, no maximum. Below what is queued is allowed, as for channels: nothing is lost and WRITABLE stays low until it drains. `SOCKET_BUFFER` splits into `SOCKET_CAPACITY_DEFAULT` and `SOCKET_IO_MAX`, both 64 KiB.
 9. **Destruction** frees pages in slices: `shell_units` and `shed` for sockets, as channels have (:1347-1370).
 

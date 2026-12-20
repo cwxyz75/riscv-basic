@@ -64,6 +64,7 @@ dated; a later record may correct an earlier one, which stays as written.
 | `records/S9-STEP1-RESULT.md` | The S9 data-path prototype's result. |
 | `records/ipc-libc-rationalization-2026-12-14.md` | The IPC and libc rationalization: the proposal and the owner's answers (OD387 to OD399), the basis of the plan that follows. |
 | `records/epic-sequence-2026-12-20.md` | The order of the epics from `falloc-core` to the freeze, and why (OD433). |
+| `records/spec-drafts-2026-12-20.md` | Draft spec amendments for the `descriptors`, `ipc-kernel`, `sockets` and `signals` epics and the running-program rule, for the owner's review (OD439 to OD442). |
 | `records/lock-wait-2026-12-14.md` | The first longest-lock-wait figures per class (LOCKWAIT). |
 | `records/S8-FOLLOWUP-SPEC.md`, `records/S9-STEP0-SPEC.md` | Briefs for single slices, as given. |
 | `records/SHELL-CORPUS.md` | The design probe that shaped the shell's syntax. |

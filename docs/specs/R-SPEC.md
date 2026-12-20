@@ -151,3 +151,15 @@ Section 3, the paragraph "Proposed wire change". The sentence "Rights are unchan
 - **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).
 
 `rt::service`'s typed client and server follow: the client calls `channel_call` and does not choose an id the kernel looks at. The server replies through the reply id its read returned.
+
+## Amendment 2026-12-20: a call that times out says whether the server had the request (OD431) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-17 (OD421). The kernel's rule is KERNEL-V1-SPEC's, as amended the same day.
+
+1. "What stays is the warning: **a call that ends with TIMED_OUT has an unknown outcome**, since the server may have acted." is replaced by this:
+   - **A call that ends with TIMED_OUT says whether the server had the request.** Its second result is 1 when the server had not read it: the kernel took it back, the server never sees it, and its handles are back in the caller's table. Nothing happened.
+   - Its second result is 0 when the server had read it. Then the outcome is unknown, since the server may have acted.
+   - "A program that needs to know asks the server about the state. It does not resend the request." stands, for the second case.
+2. "withdraws a request the server has not read when the call is abandoned" also holds for a call whose deadline passes and for a caller that is killed.

@@ -832,3 +832,29 @@ The split is accepted structurally, not by a measured trigger (OD275). Section 5
 **Sections 9 and 14 (the launcher and the runtime layers).**
 - The launcher maps static programs and starts dynamic ones through their interpreter `libos.so`, handing it the program's image and a loader-service channel.
 - The two runtime layers of section 14 become one shared object for programs (`libos.so`) and the static server runtime for the system set (`rt::service`, `svc`, `proto`).
+
+## Amendment 2026-12-20: a call that times out says whether the server had the request, in every protocol (OD431) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-17 (OD421). The kernel's rule is KERNEL-V1-SPEC's, as amended the same day.
+
+1. "What stays is the warning: **a call that ends with TIMED_OUT has an unknown outcome**, since the server may have acted." is replaced by this:
+   - **A call that ends with TIMED_OUT says whether the server had the request.** Its second result is 1 when the server had not read it: the kernel took it back, the server never sees it, and its handles are back in the caller's table. Nothing happened.
+   - Its second result is 0 when the server had read it. Then the outcome is unknown, since the server may have acted.
+   - "A program that needs to know asks the server about the state. It does not resend the request." stands, for the second case.
+2. "withdraws a request the server has not read when the call is abandoned" also holds for a call whose deadline passes and for a caller that is killed.
+
+## Amendment 2026-12-20 (second): the process server is one daemon for the machine, `exec` keeps the PID, and the console sends signals (OD392, OD432, OD435) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 9 and 14.
+
+1. **The process server (section 9).** "PIDs, `wait` and signals live in a userspace **process server** mapping PIDs to handles" stands, made precise: the process server is `pidd`, one daemon for the machine. PIDs are global, and a program sees the PIDs of its own scope and of the scopes nested inside it (OD435, OD441). A program's scope is its session's, or a new one nested in its starter's when it was started with a new scope by a sandboxing command; the default confined namespace makes no new scope. Scopes nest as Linux's PID namespaces do: a starter sees into the scope it made, and the program inside cannot see out. The root scope, of `init`, contains every scope. If `pidd` dies, the sessions end. USER-VIEW-SPEC (as amended today) describes it.
+
+2. **`exec` (section 9).** `exec` stays spawn-and-replace, with no kernel operation (OD134). The new program is a new process that takes the caller's PID, parent and process group, and the caller ends, so a PID names one process before and after.
+
+3. **Signals (section 9).** The row of the amendment of 2026-11-18, "The kernel provides exception channels, thread suspend and thread state; signals are composed from them in user space", stands. The suspend it names includes the suspend that stops a thread only at its return to user code (KERNEL-V1-SPEC 3.6, as amended today; OD432).
+
+4. **The console server (section 14).** "Ctrl-C simply terminates the foreground job; real signal semantics later." is replaced: Ctrl-C, Ctrl-\\ and Ctrl-Z send SIGINT, SIGQUIT and SIGTSTP to the terminal's foreground process group, and Ctrl-] always ends it (OD436).

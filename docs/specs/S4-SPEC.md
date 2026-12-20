@@ -569,3 +569,140 @@ It changes section 7.
    - Locks bind only those who ask for them. They are never needed to read or write.
 
 7. **Statuses.** The new ones, a deadlock among them, are listed in FILE-STATUS (the amendment of 2026-11-30).
+
+## Amendment 2026-12-20 (second): a started program's descriptors travel as one bundle, and the `Descriptors` role (OD389, OD399, OD428) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `descriptors` epic needs amendments to KERNEL-V1-SPEC (seals), S4-SPEC (the spawn request's bundle and the `Descriptors` startup role) and USER-VIEW-SPEC (what a started program inherits), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S7-SPEC and S9-SPEC and settles the details in OD439, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 4, 5 and 6, and adds to the spawn grant's request (OD118).
+
+1. **The bundle (OD428).** A C program that starts another passes its descriptors as **one handle**: a channel end, the **bundle**. Only the program that writes it and the program that reads it look inside. The shell and the launcher pass it on unread, so they need no new trust and no larger limits.
+   - The bundle holds a header (a version and a count), then **one record per open description**, not per descriptor: its kind, its status flags, the descriptor numbers that share it, a body the kind needs, and the count of its handles.
+   - Every kind of descriptor has a record. Those of the C library's own kinds:
+
+     | Kind | Handles | Body |
+     |---|---|---|
+     | File | its connection, its stream | path, mode |
+     | Pipe end, standard stream, `socketpair` end | the socket end | which way, whether it is the terminal |
+     | eventfd | the event, the counter VMO | semaphore mode |
+     | timerfd | the timer | the clock |
+     | signalfd | none | the mask (the receiver hears its own signals) |
+     | epoll | none | each registration: descriptor, events, data |
+     | pidfd | the process handle | none |
+     | memfd | the VMO, its stream | none |
+     | Working directory | its connection | the path |
+
+   - A description whose status flags are shared across processes also carries its description event (USER-VIEW-SPEC, the amendment of 2026-12-20).
+   - The handles are duplicates with the rights the description has. A program gives away only handles it holds.
+
+2. **Writing a bundle.** The sender makes a channel pair and sets the capacity of the end it will pass to what the records need (`channel_set_capacity`). It writes every record, in messages of at most 253 handles, closes its own end, and only then sends the start request.
+   - So the bundle is whole before the new program runs, and no one waits for the new program to read it.
+   - A bundle has no count of its own. It is as many messages as its records need.
+   - The sender makes the bundle and pays for it.
+
+3. **The spawn grant's request (OD118) carries it.** A flag bit of the request says that it carries a bundle, as another says that it carries a strings VMO. The bundle's place among the request's handles is `proto::spawn`'s golden. The request still carries the three standard-stream handles.
+   - The shell neither reads nor opens the bundle. It passes it to the launcher as the role `Descriptors`.
+   - The stages the shell starts for itself (section 8) carry no bundle.
+
+4. **Section 5: the role `Descriptors`.** The startup message gains the role `Descriptors`, the bundle. Its number is `proto::startup`'s. Like every role it appears at most once.
+   - The roles `STDIN`, `STDOUT` and `Stderr` stay, for programs without the C library.
+   - The C library reads the bundle before `main`, to the end of the channel: the last message and then the closed end, which the sender left before the program began. It then closes the bundle.
+   - **The reader trusts nothing.** An unknown kind, a number given twice, or handles missing refuse that record: its handles are closed and the program starts without it. A refused record never refuses the program.
+   - A record for descriptor 0, 1 or 2 wins over the stream roles.
+   - Epoll records are rebuilt last. A registration whose descriptor did not come is dropped, as a close would drop it.
+   - A program that ends before it reads its bundle leaks nothing: the bundle closes with it, and the handles queued in it close with the channel.
+
+5. **Section 6: the launcher forwards a bundle unread.** The launcher forwards the `Descriptors` handle as it forwards a strings VMO and every other handle: it never maps, opens or reads it.
+
+6. **Section 4, the authority table.** The launcher's row, "(per request) the image VMO, STDIN/STDOUT sockets, directory connections", becomes "(per request) the image VMO, STDIN/STDOUT sockets, directory connections, a descriptor bundle". A bundle adds no authority to the table: what it holds is what the program that wrote it held, and USER-VIEW-SPEC (the amendment of 2026-12-20) says how this meets the shell's policy.
+
+## Amendment 2026-12-20 (third): a call that times out says whether the server had the request; no system-wide IPC budget (OD430, OD431) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-17 (OD421) and section 11. The kernel's rule is KERNEL-V1-SPEC's, as amended the same day.
+
+1. "What stays is the warning: **a call that ends with TIMED_OUT has an unknown outcome**, since the server may have acted." is replaced by this:
+   - **A call that ends with TIMED_OUT says whether the server had the request.** Its second result is 1 when the server had not read it: the kernel took it back, the server never sees it, and its handles are back in the caller's table. Nothing happened.
+   - Its second result is 0 when the server had read it. Then the outcome is unknown, since the server may have acted.
+   - "A program that needs to know asks the server about the state. It does not resend the request." stands, for the second case.
+2. "withdraws a request the server has not read when the call is abandoned" also holds for a call whose deadline passes and for a caller that is killed.
+3. **Section 11, the "Known limit"** (OD430). "the kernel's global IPC budget (2 MiB) is shared and ambient: a confined program can fill it with sockets and make writes fail system-wide until Q9; services treat `NO_MEMORY` as in sections 7 and 9" is replaced by: there is no system-wide budget of queued bytes. Queued data is charged to the job that pays for it, at its true size, and a socket's pages to the job that made it, so what a confined program queues refuses nobody else's writes. Services treat `NO_MEMORY` (the machine's memory is out) as in sections 7 and 9.
+
+## Amendment 2026-12-20 (fourth): a bound local socket is a node, and two operations make and reach it (OD398, OD434) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `sockets` epic needs amendments to S9-SPEC sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, NET-SPEC 5.5 and 7.5, USER-VIEW-SPEC sections 8 and 15 and S4-SPEC section 7, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes NET-DESIGN and further sections of S9-SPEC, NET-SPEC and USER-VIEW-SPEC and settles the details in OD442, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 7.
+
+1. **A node may be a socket.** A socket node has a name, a mode, an owner and times, as every node has, and holds one handle: the write end of the bound socket's channel. The server keeps that handle and never reads or writes through it. The account that made the node pays for it, the handle included, as for any node.
+
+2. **`MkSock(name, mode, type, flags)`**, an operation of a directory connection, carries exactly one handle: the write end of the socket's channel.
+   - It needs CREATE on the connection. A name that is taken is `EXISTS`.
+   - `type` is stream, datagram or sequenced packet.
+   - With the flag `WITH_OWNER`, the server binds the handle for PEER_CLOSED and removes the node when the socket's owner closes its end or dies. Without it, the node stays when the owner goes.
+
+3. **`ConnSock(path)`**, an operation of a directory connection, reaches a socket node.
+   - It needs WRITE on the connection, as an `Open` for writing does.
+   - It answers the node's type and a duplicate of the node's handle with WRITE, WAIT, INSPECT, SIGNAL_PEER, TRANSFER and DUPLICATE.
+   - **It never waits for the socket's owner.** An owner that is gone shows as the channel's peer closed, which the C library reports as `ECONNREFUSED`.
+
+4. **The other operations on a socket node.** `Stat` and each `ReadDir` entry give the node's kind as a socket (`S_IFSOCK`). `Open` of a socket node is refused with a new status, `IS_SOCKET`, which the C library maps to `ENXIO`, as Linux answers an `open` of a socket. `Unlink`, `Rename` and the mode are as for any node. Removing a socket node closes its handle.
+
+5. **`/run`.** The session's memfsd has a directory `/run`, made when the session starts and writable by the session's programs, beside `/tmp`. A program started with a new process scope (USER-VIEW-SPEC, as amended today) gets a `/run` of its own; every other program uses its session's. "`/tmp` is the only writable subtree" reads "`/tmp` and `/run` are the writable subtrees".
+
+6. **A server that cannot hold a channel** answers `MkSock` with NOT_SUPPORTED (`EOPNOTSUPP`). The disk file system does: a disk cannot hold a channel.
+
+7. The operations' numbers and the number of `IS_SOCKET` are `proto::file`'s, golden-tested. `IS_SOCKET` is listed in FILE-STATUS (the amendment of 2026-11-30), mapped to `ENXIO`.
+
+## Amendment 2026-12-20 (fifth): the `Process` and clock roles, the launcher binds a PID, the console signals process groups, and `init` starts `pidd` (OD263, OD392, OD432, OD435, OD436) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 4, 5, 6, 8, 10 and 11. The process server `pidd` and what it keeps are in USER-VIEW-SPEC (as amended today).
+
+1. **The `Process` role (section 5).** A program's startup carries the role `Process`: its own connection to `pidd`.
+   - The connection comes from `RESERVE`, which the starter sends on its own connection. For an exec's new image it comes from `EXEC_PREPARE` (item 3).
+   - `pidd` knows the program by this connection and by nothing it says. No message carries a PID as proof.
+   - `rt::startup` sends `HELLO` on it before `main`, in Rust programs too. The answer gives the PID, the parent's PID and the process group, which the C library keeps.
+
+2. **The launcher binds the PID before the program runs (section 6).** `RESERVE` also gives the starter a **bind token**: a channel end that can be used once.
+   - The launch request carries the token beside the descriptor bundle.
+   - The launcher sends `BIND(process handle)` on the token **before `process_start`**. A launcher that cannot bind starts nothing and answers with the failure.
+   - `pidd` refuses a bind of a process that already has an entry.
+   - A reservation whose token closes unused is dropped. An asker that dies after the launcher has its request leaves a program with a PID, an orphan like any other.
+   - The launcher tags the `/proc` connection it forwards with the program's PID, so that `/proc/self` names the program.
+
+3. **Exec through the launcher (section 6).** An exec's new image is started by the launcher in the caller's job, not in a job of its own. Its request carries the connection `EXEC_PREPARE` gave and the caller's bundle. A refusal is answered before anything changes, with the status the C library turns into ENOENT, EACCES, ENOEXEC, E2BIG or ENOMEM.
+
+4. **The clock roles (section 5).** The launcher gives every program two more roles: `Clock`, a read-only view of `clockd`'s page, and `ClockStep`, the event `clockd` raises at each step of the clock, with WAIT only (FS-SPEC 7, as amended today).
+
+5. **The console holds no process handle (sections 4, 8 and 11).**
+   - `consoled` keeps, for each terminal, its session and its foreground process group. It signals through a connection to `pidd` that may signal only that terminal's session.
+   - INTR, QUIT and SUSP send SIGINT, SIGQUIT and SIGTSTP to the foreground group, every member of it (OD263).
+   - **Ctrl-]** (0x1D) sends SIGKILL to the foreground group (OD436). `consoled` takes it before any mode of the terminal, so no program sees it or can turn it off. At the shell's own prompt it does nothing. The profile may name another control key, or none, and `sessiond` gives it to `consoled` with the terminal.
+   - The shell gives the terminal to a pipeline's group with `tcsetpgrp`, through `pidd`, which checks that the group is in the terminal's session and tells `consoled`.
+   - `consoled` publishes the foreground group in a read-only page that each of the terminal's clients maps.
+
+6. **Sentences replaced by item 5.**
+   - Section 4, the row of `consoled`: "`KILL|WAIT|TRANSFER`-only duplicates of foreground job handles" becomes "a connection to `pidd` that may signal only its terminal's session".
+   - Section 8, Ctrl-C: "consoled (1) calls `process_kill(h, -130)` on every handle of the foreground set (no IPC needed, so it works when the IPC budget is exhausted; `BAD_STATE` from an already-dead job is fine)" becomes "consoled (1) sends SIGINT to the foreground group". Steps (2) to (4) stand.
+   - Section 8: "The foreground set is registered by the shell on the control channel (`SetForeground(n <= 16 handles)`, `ClearForeground`; handles carry only `KILL|WAIT|TRANSFER`); a Ctrl-C between spawn and `SetForeground` is lost (documented race: the shell registers before releasing the children, see below)." is replaced by item 5's `tcsetpgrp`. Item 2 of the amendment of 2026-12-15 (programs, sessions and services have no job limits of their own), on `SetForeground` and `AddForeground`, goes with it.
+   - Section 8, spawning: "Before releasing any stage the shell registers every stage's process handle with `consoled`" becomes "Before releasing any stage the shell puts every stage in the pipeline's process group and gives that group the terminal".
+   - Section 8, pipelines: "After Ctrl-C a killed stage prints `[exit -130]`" becomes "A stage that SIGINT's default action ended prints `[exit -2002]`", the code of a program ended by a signal's default action, `-2000 - signal` (OD122).
+   - Section 11: "consoled can only `KILL`" becomes "consoled holds no process handle, and may signal only its terminal's session".
+
+7. **`init` starts `pidd` (section 10).** `pidd` is one daemon for the machine. `init` starts it before any session. If `pidd` dies, its state cannot be rebuilt: `init` ends every session, starts `pidd` again, and starts the sessions anew, as a Unix machine does when PID 1 dies.
+
+## Amendment 2026-12-20 (sixth): a running program's file is not written (OD426) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `dynlink` epic's rule that a running program's file is not written (OD426) is in no spec yet, the owner answered "i am OK with all the spec changes and your recommendations", and approved the drafted text in `docs/records/spec-drafts-2026-12-20.md` with "Approve all drafts". The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It adds to section 7 and to the amendment of 2026-12-17 (second), executing a file.
+
+1. **A file that is executing is not opened for writing, as on Linux.** While anything holds a file with EXECUTE (a view made by the exec form of `GetVmo`, or a region mapped from one), an `Open` of it with WRITE, and a `SetSize` of it, are refused with the status `TEXT_BUSY`. The C library answers `ETXTBSY`.
+2. **A file that is open for writing is not executed.** While anything holds the file with WRITE (a stream, a view or a region), the exec form of `GetVmo` is refused with `TEXT_BUSY`.
+3. **The server goes by the kernel's counts.** The kernel reports, for a file's VMO, how many holders can execute and how many can write, exactly as of the close that ended the last one (KERNEL-V1-SPEC, the amendment of 2026-12-20, item 7). The server keeps no count of its own, since it hears of a closed connection later and a stream may outlive its connection. The view the exec form answers is counted from the moment it is made, so a writer cannot slip in before the program is mapped.
+4. **Renaming and removing are not refused.** An installer writes a new file and renames it over the old; programs that are running keep the file they started from.
+5. **Shared libraries follow the same rule,** since they are mapped the same way.
+6. **Statuses.** `TEXT_BUSY` is listed in FILE-STATUS (the amendment of 2026-11-30).

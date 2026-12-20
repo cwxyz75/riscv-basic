@@ -21,9 +21,9 @@ The VMO already counts its writable mappings in O(1) (`write_maps`, T384).
 1. `vmo_seal(vmo, seals)`: today's call is `SEAL_PRIVATE`, kept with its meaning and its charge conversion. New bits, for an ordinary VMO that is not a pager's, device's or DMA's:
    `SHRINK`, `GROW`, `WRITE`, `SEAL`. They add up and never come off. A bit past those known is INVALID_ARGS. With `SEAL` set, any further call is ACCESS_DENIED.
 2. A new right is not needed: sealing needs WRITE, as on Linux.
-3. `WRITE` is refused with BAD_STATE while `write_maps > 0`, or while a write, a range call or a supply holds the VMO (all O(1)), as Linux's EBUSY.
+3. `WRITE` is refused with BAD_STATE while `write_maps > 0` (O(1)), as Linux's EBUSY. A write, a range call or a supply that holds the VMO when the seal is asked for is not a refusal (that would be a "call again"): the seal waits for that hold to end, as `vmo_seal` already waits for a walk, lending the caller's priority, and a hold that starts later sees the seal (OD439).
    **Use a word of its own, not `read_only`:** that flag means "a child charged only for its frames", stops swap-out and changes how faults find pages. Check the seal at each way in, and test each:
-   - `write_range`, `vmo_commit`, `range_check` (decommit, resize), the stream's write;
+   - `write_range`, `vmo_commit`, `range_check` for a decommit (a resize is `SHRINK`'s and `GROW`'s, as on Linux, where `F_SEAL_WRITE` does not stop `ftruncate`), the stream's write;
    - **`supply_hold`**: a VMO used as the *source* of a `pager_supply` has its pages taken, which turns sealed bytes into zeros (`aspace.rs:6229-6262` checks nothing today);
    - `map_policy` and `process_clone_region` for a new writable mapping, and **`process_protect`**: a read-only mapping made before the seal may have a ceiling that allows W, and must not be raised.
    A writable PRIVATE child is still allowed: it changes nothing the receiver sees.

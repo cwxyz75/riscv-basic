@@ -8,7 +8,7 @@ complexity: H
 change_risk: M
 epic: sockets
 blocked_by: [IPK0]
-refs: [SKT0, OD207, OD376, OD420, T100, S9-SPEC]
+refs: [SKT0, OD207, OD376, OD420, OD442, T100, S9-SPEC]
 ---
 
 ## Today
@@ -25,11 +25,11 @@ refs: [SKT0, OD207, OD376, OD420, T100, S9-SPEC]
 2. **`CONNECT` is a call** that carries the socket end and answers at once: started, or refused with a status. The outcome is a bit.
 3. **`QUERY`** on any endpoint channel: state, local and remote address, buffer sizes, options, and the pending error, which is **taken once, in `netd`**, so `SO_ERROR` is shared by all holders. `netd` already keeps the record in `Phase::Over` until the channel closes.
    libc may cache the two addresses of a connected socket: they cannot change.
-4. **`SET_OPTION`**: `TCP_NODELAY`, buffer sizes, `LINGER_ABORT`. `stream_closed` (:1598) aborts instead of draining when that is set, at the last holder's close. libc's abort on drop goes. A positive linger time: `close` first sends `WATCH_DRAIN`; `netd` raises USER_4 when every byte the socket holds has been acknowledged, **with nothing shut down**, and libc waits for it up to the program's own time, then closes. Another holder of the socket goes on undisturbed; Linux would not wait at all in that case, so record the difference.
+4. **`SET_OPTION`**: `TCP_NODELAY`, buffer sizes, `LINGER_ABORT`. `stream_closed` (:1598) aborts instead of draining when that is set, at the last holder's close. libc's abort on drop goes. A positive linger time: `close` first sends `WATCH_DRAIN`; `netd` raises USER_4 when every byte the socket holds has been acknowledged, **with nothing shut down**, and libc waits for it up to the program's own time, then closes. Another holder of the socket goes on undisturbed; Linux would not wait at all in that case, so record the difference (kept by OD442 (6): a positive linger makes this close wait even if another process holds the socket).
 5. **One place to block.** `rt::net` offers calls that try once and the object and signals to wait for. libc waits through `sig::wait_any` (`sig.rs:527`) with the program's `SO_RCVTIMEO` or `SO_SNDTIMEO` as the only deadline: EINTR on a handler, EAGAIN only on that deadline.
    Rust programs use a thin waiting wrapper in `rt::net`, over `object_wait`.
 6. **poll and epoll:** `sockshim::signals_to_watch` maps the bits; `connect_watch` and the event go.
-7. Delete `Notes`, `wait_known`, `CONNECT_KNOWN`, `END_KNOWN`, the four notice codes and the PEER_FIN wait in `end_of_stream`.
+7. Delete `Notes`, `wait_known`, `CONNECT_KNOWN`, `END_KNOWN`, the four notice codes and the PEER_FIN wait in `end_of_stream`. Notice codes 16 to 21 and op `0x84` are **retired, never reused** (OD442 (4)): leave them as reserved constants in `proto::net` with a comment, and a golden test that no op or code takes their numbers.
 
 ## Acceptance
 

@@ -42,7 +42,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   machine alone shows in QEMU. Run no smoke, no soak and no full gate: CI does. A change that touches kernel locking runs the one
   lock-census boot `TESTING.md` rule 4 asks for.
 - **Reviews.** Kernel and security tickets get a Fable review and their own PR; the rest get the default review.
-- **Specs.** Only the amendments this umbrella lists, and only once the owner has approved this epic's plan (OD387). `SYSCALLS.md`,
+- **Specs.** Only the amendments of 2026-12-20 that the owner approved for this epic (OD443). `SYSCALLS.md`,
   `INVARIANTS.md` and the ABI version change in the same PR as the code.
 
 **`netd` never holds a call open** for something that may take long. A long wait is a signal bit the client waits on.
@@ -64,6 +64,6 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `ipc-kernel`, before `falloc`, so FA10 to FA13 convert the network code in its final shape.
 
-**Spec amendments this epic needs:** S9-SPEC 4.4, 6, 8.2 to 8.5, 9.2 to 9.4; NET-SPEC 5.5 (the doorbell, and T357's correction) and 7.5; USER-VIEW-SPEC 8 and 15 (`/run`); S4-SPEC 7 (socket nodes).
+**Spec amendments this epic needs:** S9-SPEC 4.4, 6, 8.2 to 8.5, 9.2 to 9.4; NET-SPEC 5.5 (the doorbell, and T357's correction) and 7.5; USER-VIEW-SPEC 8 and 15 (`/run`); S4-SPEC 7 (socket nodes). The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say.
 
 **Done when** a pre-forked server's workers all accept from one listener, a child can finish its parent's connection, and no notice code for a stream's state is left.

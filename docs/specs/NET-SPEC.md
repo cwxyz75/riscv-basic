@@ -887,3 +887,50 @@ Section 7.5 changes in two places:
    - Every call still takes a deadline, and the network's timeouts are real outcomes that callers handle.
    - The deadline may be "none" (`u64::MAX`). Then the call waits for the stack's answer, which carries the network's own timeouts (a TCP connect's, a retransmission's).
    - There is no default deadline that `rt` or libc supply on the program's behalf.
+
+## Amendment 2026-12-20: `event_signal` is `object_signal` (OD397) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes the table of section 3.3.
+
+1. **The row "Events (8 user bits, `event_signal`), ports with one-shot bindings and `port_rearm`"** names `object_signal` for `event_signal`. The call is the same for an event: it changes the event's user bits and needs SIGNAL. It also changes the user bits of the caller's own channel end or socket end.
+2. The doorbells of section 5.5 are unchanged: they are events.
+
+## Amendment 2026-12-20 (second): a ring's doorbell is its channel's own signal bit, rung whenever the consumer waits; connected UDP in the stack (OD378, OD380, OD397) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `sockets` epic needs amendments to S9-SPEC sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, NET-SPEC 5.5 and 7.5, USER-VIEW-SPEC sections 8 and 15 and S4-SPEC section 7, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes NET-DESIGN and further sections of S9-SPEC, NET-SPEC and USER-VIEW-SPEC and settles the details in OD442, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 5.5 and 7.5. Items 4 to 7 change sections 4.1, 4.2, 6.5, 6.6, 7.1, 7.2, 8.1 and 10, which the same change touches. The signal bits are the kernel's (KERNEL-V1-SPEC, as amended on 2026-12-20: `object_signal_peer` sets user bits on the other end of a channel).
+
+1. **Section 5.5, the doorbell (OD397).** "Two **events** created by `netsup`: `drv_to_net` and `net_to_drv`" and the sentence on the rights each side holds on them are replaced.
+   - The doorbell is **a user bit of the driver control channel**, the channel `netd` and `netdrv` already share. To ring, a side calls `object_signal_peer` on its own end, which sets the bit on the other's end. Bit 0 is "a ring I consume became non-empty", bit 1 "state, generation or link changed", as before.
+   - Each side holds WAIT and SIGNAL_PEER on its own end. Neither clears bits: each sleeps on an edge.
+   - **One binding hears the doorbell and the peer's death.** The sleeper binds its own end for bits 0 and 1 and PEER_CLOSED, with EDGE. Every ring is an edge, even when the bit was already up.
+
+2. **Section 5.5, the consumer's protocol.** Step 4, "sleep on the port (bound to my event, one-shot, re-armed by `port_rearm`)", reads: sleep on the port, where my channel end is bound with EDGE. The binding is made before the flag of step 2 is raised, and the ring is re-checked after it (step 3), so a ring between the two is an edge the sleep sees. Step 5, "on waking, clear the flag, clear the event bits I will service, go to 1", reads: on waking, clear the flag and go to 1. There are no bits to clear.
+
+3. **Section 5.5, the producer (the correction).** "Producer: after publishing entries (release), if the consumer's flag reads 1 **and** the ring was empty before this publish, signal bit 0; otherwise count `doorbells_suppressed`" is replaced by: **after publishing entries (release), if the consumer's flag reads 1, signal bit 0; otherwise count `doorbells_suppressed`.** The second condition lost a wake-up: a ring that already held an entry the consumer had not seen, published before it raised its flag, stayed unannounced (the S8 review of 2026-11-15, finding 4). The safety poll's paragraph, as amended on 2026-12-14, is unchanged: `netdrv`'s 10 ms safety poll stays (OD386).
+
+4. **Sections 4.1, 4.2 and 8.1: no doorbell events.** In the table of 4.1, "the doorbell events" goes from the rows of `netdrv` and `netd`. In 4.2, "the two doorbell events" goes from what `netsup` holds. In 8.1, "the `drv_to_net` event and the driver control channel" reads "the driver control channel, which also carries the doorbell".
+
+5. **Section 6.5, ICMP.**
+   - "Destination unreachable received: counted only (S8 has no connected UDP)" reads: a port unreachable for a **connected** UDP endpoint (6.6) sets that endpoint's error bit and its pending error, `ConnRefused` (7.2). Any other destination unreachable is counted only.
+   - "We send **destination unreachable (port unreachable)** for a UDP datagram to a port with no endpoint, at most 10 per second in all" reads: for a UDP datagram to a closed port, loopback included, rate-limited per peer as Linux does (`icmp_ratelimit`): one a second to each peer after a burst of six. "never for broadcast destinations" stands. In section 10, the row "Echo replies sent, port unreachables sent | 100 per second, 10 per second" reads "100 per second; one a second per peer after a burst of six".
+
+6. **Section 6.6, endpoints.** An endpoint may be **connected** to one remote address and port (`ConnectUdp`, 7.2).
+   - A connected endpoint drops other senders' datagrams before they are queued or charged, and counts them. Datagrams already queued when it connects stay, as on Linux.
+   - A `ConnectUdp` to `AF_UNSPEC` disconnects it.
+   - The lookup of a datagram's endpoint is: exact (local, remote), then the wildcard, both by map. Its cost does not grow with the number of endpoints.
+
+7. **Sections 7.1 and 7.2, the endpoint channel.**
+   - **`ConnectUdp`** is a call on a UDP endpoint's channel: connect to `(addr, port)`, or disconnect. It is answered at once.
+   - **`Query`** is a call on every endpoint channel (S9-SPEC 8.2, as amended on 2026-12-20). For a UDP endpoint it answers the binding, the connected peer if there is one, and the pending error, which it takes once.
+   - **The error bit.** The stack sets a user bit on a connected UDP endpoint's channel with `object_signal_peer` when a port unreachable arrives for it, and lowers it when `Query` takes the error, as Linux clears `POLLERR` once `SO_ERROR` is read. `poll` gives it as `POLLERR`, and the next call on the socket answers `ECONNREFUSED`.
+   - A received datagram is read straight into the caller's buffer: the header apart, the payload in place, with no copy in between. `MSG_PEEK` peeks the front message, and `MSG_TRUNC` gives its real length.
+   - In 7.1, the reservation "notice codes 16 to 21" is retired with the notices of S9-SPEC 8.2 and 8.4: the codes are never reused.
+   - The ops' numbers are `proto::net`'s, golden-tested.
+
+8. **Section 7.5, the client library (`rt::net`).** The amendment of 2026-12-17 (second) stands: every call takes a deadline, which may be "none", and there is no default.
+   - **A call that would wait tries once.** It answers at once, or says which object and which signals to wait on. A program that blocks waits on those signals itself, so it waits where its other waits are. `rt::net` gives Rust programs a thin waiting wrapper over `object_wait`, under the caller's deadline.
+   - The API sketch gains `udp.connect(addr, port)`, `udp.disconnect()` and `query()` on every endpoint, and `udp.recv` reads into a buffer the caller gives.
