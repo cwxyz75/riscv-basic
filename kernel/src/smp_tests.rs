@@ -927,6 +927,10 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
 static CPU_SEEN: [core::sync::atomic::AtomicU64; 8] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 static CPU_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The longest time (ns) between two looks at the clock that each spinner made while the window was watched, by slot (T385): a spinner that was not run, or that the host
+/// did not run, has a gap; the process round's failure line gives them, so that a stop of every hart (equal gaps, all at once) is told from one hart's late interrupt (one gap).
+static CPU_GAP: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 /// The kernel timer objects' expiries run so far, over every hart, when the spinners started to watch.
 /// Set once the base is stored and until the timer is armed, so that a spinner does not take an earlier expiry for the timer's.
 static CPU_WATCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -942,7 +946,15 @@ fn fired_total(n: usize) -> u64 {
 /// last interval charged) in `CPU_SEEN` at its slot `arg`. It polls an atomic only: no lock, so it adds no delay of its own to what it measures.
 fn cpu_spinner(arg: usize) {
     let n = smp::started();
+    let mut last = thread::now_ns();
     while !CPU_STOP.load(Ordering::Relaxed) {
+        let now = thread::now_ns(); // (a read of the clock: no lock)
+        if CPU_WATCH.load(Ordering::Relaxed)
+            && now.saturating_sub(last) > CPU_GAP[arg].load(Ordering::Relaxed)
+        {
+            CPU_GAP[arg].store(now.saturating_sub(last), Ordering::Relaxed);
+        }
+        last = now;
         if CPU_WATCH.load(Ordering::Relaxed)
             && CPU_SEEN[arg].load(Ordering::Relaxed) == 0
             && fired_total(n) > CPU_FIRED_BASE.load(Ordering::Relaxed)
@@ -1072,7 +1084,7 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
         loop {
             let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
             CPU_WATCH.store(false, Ordering::SeqCst);
-            for slot in CPU_SEEN.iter() {
+            for slot in CPU_SEEN.iter().chain(CPU_GAP.iter()) {
                 slot.store(0, Ordering::SeqCst);
             }
             thread::sleep_ns(2 * MS);
@@ -1131,14 +1143,20 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
             if bad {
                 return Err(format!(
                     "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {bound} ns late, after {} us of host pause); \
-                     windows taken again for a host pause: {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
+                     windows taken again for a host pause: {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us; \
+                     (T385) each thread's CPU time at its look (ns): {:?}; its longest gap between two looks at the clock (us): {:?}; timer interrupts taken by each hart so far: {:?}; \
+                     paused in the window, by hart (us): {:?}",
                     total.abs_diff(deadline),
                     if total < deadline { "early" } else { "late" },
                     paused_ns / 1000,
                     rs.retaken,
                     crate::pause::armed_report(),
                     crate::pause::overdue_now(),
-                    n1.saturating_sub(n0) / 1000
+                    n1.saturating_sub(n0) / 1000,
+                    (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| CPU_GAP[h].load(Ordering::SeqCst) / 1000).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| percpu::hart(h).timer_ticks.load(Ordering::Relaxed)).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| crate::pause::paused_on(h, n0, n1)).collect::<alloc::vec::Vec<_>>()
                 ));
             }
             return Ok(());
