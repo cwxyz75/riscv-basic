@@ -955,6 +955,10 @@ impl Server {
             base: r.a1 as u64,
         };
         s.set(FileState::new(0, len));
+        // (what a client's call may cover: it keeps its calls within what the cache can hold at once)
+        // SAFETY: `base` is this process's writable mapping of the one page of `vmo`; the second word is inside it and aligned.
+        unsafe { &*((s.base + file::RUN_PAGES_AT) as *const AtomicU64) }
+            .store(file::run_pages_for(self.cache.cap()), Ordering::Release);
         self.shared.insert(node, s);
         Ok(vmo)
     }

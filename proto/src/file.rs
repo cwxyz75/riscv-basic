@@ -206,6 +206,25 @@ impl FileState {
     }
 }
 
+/// The second word of a file's state page (at byte 8; the server alone writes it, once, when it makes the page): the most pages one `vmo_read` or `vmo_write` of the
+/// file's data may cover, which the server sets from its cache (no cap: [`MAX_RUN_PAGES`], a call's longest; a cap `n` (a test setting): `n / 2`, at least 1). A
+/// call needs all of its pages resident at once (the kernel copies what is there and, at the first page a pager owes, waits and makes the call again from its start),
+/// so a call over more pages than the cache can hold would be made again for ever; a client keeps its calls within this word. 0 (a page that was never
+/// written, or a server that says nothing) is one page.
+pub const RUN_PAGES_AT: u64 = 8;
+/// The most pages a call can cover (`MAX_MSG_BYTES` / the page).
+pub const MAX_RUN_PAGES: u64 = 16;
+
+/// The run word a server with a cache of at most `cap` pages (`None`: no cap) says (see [`RUN_PAGES_AT`]).
+pub fn run_pages_for(cap: Option<usize>) -> u64 {
+    cap.map_or(MAX_RUN_PAGES, |n| (n as u64 / 2).clamp(1, MAX_RUN_PAGES))
+}
+
+/// The most pages a call covers, from the run word of the state page.
+pub fn run_pages(word: u64) -> u64 {
+    word.clamp(1, MAX_RUN_PAGES)
+}
+
 /// The `c` of an `Account` request (OD197): its payload is empty (0, no file-bytes limit of its own) or eight little-endian bytes; anything
 /// else is `None`, and the request is `BAD_REQUEST`.
 pub fn account_file_bytes(payload: &[u8]) -> Option<u64> {

@@ -6,10 +6,11 @@
 //! again (NR1): nothing here loops on it, and a call that comes back is the answer. An `INTERRUPTED` (a `thread_interrupt` of this thread) is the caller's:
 //! it is returned as `Err`, not made again.
 //!
-//! **One page a call.** A call of `n` pages needs all `n` resident at once (the kernel copies what is there, and at the first page a pager owes it waits for
-//! the pager and makes the call again from its start), and a server's cache may hold fewer (`fsd`'s `CACHE_PAGES`, or a job's page limit): supplying the
-//! last pages of a run drops the first, and a call over more pages than the cache holds would be made again for ever. So no call here covers more than the
-//! rest of one page, which needs one page and always completes; a caller asks again for the rest of what it wants (`read` may return fewer bytes than asked).
+//! **A run a call.** A call of `n` pages needs all `n` resident at once (the kernel copies what is there, and at the first page a pager owes it waits for
+//! the pager and makes the call again from its start), and a server's cache may hold fewer (`fsd`'s `CACHE_PAGES`, a test setting): supplying the last pages
+//! of a run drops the first, and a call over more pages than the cache holds would be made again for ever. The server says in the state page how many pages a
+//! call may cover ([`proto::file::RUN_PAGES_AT`]: a call's longest with no cap, so a read of resident pages is one call), and no call here covers more; a caller
+//! asks again for the rest of what it wants (`read` may return fewer bytes than asked).
 
 use crate::fs::Fs;
 use crate::sys;
@@ -62,6 +63,14 @@ impl Direct {
         self.data
     }
 
+    /// The most bytes a call may cover from `off`: the server's run of pages, from the page `off` is in.
+    fn reach(&self, off: u64) -> u64 {
+        // SAFETY: as `state`: the second word of the same page, aligned, written by the server alone, atomically.
+        let word = unsafe { &*((self.state + proto::file::RUN_PAGES_AT) as *const AtomicU64) }
+            .load(Ordering::Acquire);
+        proto::file::run_pages(word) * PAGE - off % PAGE
+    }
+
     /// What the server says of the file now.
     pub fn state(&self) -> FileState {
         // SAFETY: `state` is the base of a mapping of one readable page, made by `attach` and removed only by `drop`; the word at its start is
@@ -79,7 +88,7 @@ impl Direct {
         }
         let n = (out.len() as u64)
             .min(before.size() - off)
-            .min(PAGE - off % PAGE);
+            .min(self.reach(off));
         let r = sys::vmo_read(self.data, off, out.as_mut_ptr(), n as usize);
         if r.status == 0 {
             // (an optimistic read: a cut of the file while it ran may have shown zeros, and the protocol says what the file holds)
@@ -104,7 +113,7 @@ impl Direct {
         let mut done = 0;
         while done < data.len() {
             let at = off + done as u64;
-            let n = ((data.len() - done) as u64).min(PAGE - at % PAGE);
+            let n = ((data.len() - done) as u64).min(self.reach(at));
             let r = sys::vmo_write(self.data, at, data[done..].as_ptr(), n as usize);
             if r.status == 0 {
                 done += n as usize;
