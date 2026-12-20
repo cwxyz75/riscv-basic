@@ -125,8 +125,9 @@ pub fn map_section<M: PhysMem, X: Machine>(
 /// section is ended first, so a look still in the open family moves to the thread's record, where it is dropped. A frame of its own (KT13).
 #[inline(never)]
 fn drop_checks_need<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>) {
-    c.call().end();
-    c.call().machine.drop_check_need();
+    let c = &mut c.call();
+    c.end();
+    c.machine.drop_check_need();
 }
 
 /// [`map_section`] with `between` run after the plan was found whole and before the call is made: the gap in which the spaces are let go and a sibling's free

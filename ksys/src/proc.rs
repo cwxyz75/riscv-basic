@@ -2091,7 +2091,14 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn map_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, n: usize, a: [u64; 6]) -> Reply {
     let mut a = a;
-    match tables_prepare(c, n, &mut a) {
+    let planned = tables_prepare(c, n, &mut a);
+    // (NR9: the plan's checks (`clone_plan` swallows a stranger look that ran out of budget: the look is kept in the family and goes on in the call itself) may have
+    // posted its need; the call's answer must not leave it behind. A refusal's own need, `map_plan_held`'s, is kept)
+    if planned.is_ok() {
+        c.end();
+        c.machine.drop_check_need();
+    }
+    match planned {
         Err(x) => Err(e(x)),
         Ok(None) => mem_call_in(n, &a, c, None).unwrap_or(Err(e(Status::BadSyscall))),
         Ok(Some(plan)) => map_planned(c, n, &a, plan),
