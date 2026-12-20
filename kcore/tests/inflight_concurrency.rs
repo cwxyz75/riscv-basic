@@ -280,6 +280,16 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 16862335659055208490,
             ],
         );
+        // (the no-retry epic moved the schedules once more: 3,200,000 single random schedules, one for each of the seeds 1..400,000 from eight starting points, showed
+        // `fault-takeout-no-shade` in none, where one in 28,000 had before. A PCT run of known seed and depth 6 does, on every one of the first seeds: seeds 1 to 4 here, each 2000 schedules)
+        for seed in 1..=4u64 {
+            let h = f.clone();
+            shuttle::Runner::new(
+                shuttle::scheduler::PctScheduler::new_from_seed(seed, 6, 2000),
+                Default::default(),
+            )
+            .run(move || h());
+        }
         shuttle::check_random(move || f(), 1000);
         shuttle::check_pct(move || g(), 2000, 3);
     }

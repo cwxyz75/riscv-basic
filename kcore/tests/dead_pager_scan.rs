@@ -180,8 +180,9 @@ fn every_dead_pager_is_found_once() {
     // (T346, OD160: PCT runs of known seeds, so that `fault-pager-dead-store` is caught on every run, not on most. A seed names a run of 300 PCT schedules of this
     // model over this code, and about one seed in eleven shows the fault: when a change moves the schedules and the control is no longer caught
     // (`scripts/neg_control.sh` says so), run seeds `0..` of `PctScheduler::new_from_seed(seed, 3, 300)` with the fault and put the ones that fail here. The io-vmo-async
-    // epic moved them: the one seed 0 that was here caught nothing any more, and a random search missed it in a million schedules.)
-    for seed in [3, 13, 17, 35, 67] {
+    // epic moved them: the one seed 0 that was here caught nothing any more, and a random search missed it in a million schedules. The no-retry epic moved them again, and the five here are the first
+    // that show the fault, found by running seeds 0..300.)
+    for seed in [14, 27, 44, 48, 63] {
         let h = h.clone();
         shuttle::Runner::new(
             shuttle::scheduler::PctScheduler::new_from_seed(seed, 3, 300),

@@ -47,8 +47,9 @@ pub const THREAD_RECORD_BYTES: u64 = 6720;
 pub const KERNEL_THREAD_BYTES: u64 = 1600;
 /// The same for one process record (the record, its handle table, its address space and the first chunk and spare of its map of regions),
 /// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it). 2048 to 2560 (VID1: a
-/// region holds a `VmoRef`, so the first chunk of the map of regions is bigger: the host test measured 3680 bytes held against 3224 charged).
-pub const PROCESS_RECORD_BYTES: u64 = 2560;
+/// region holds a `VmoRef`, so the first chunk of the map of regions is bigger: the host test measured 3680 bytes held against 3224 charged), to 2688 (NR5, NR6: the
+/// space holds its calls in flight and the ranges a REPLACE reserves, and the token of the last refusal: 3808 held against 3736 charged).
+pub const PROCESS_RECORD_BYTES: u64 = 2688;
 /// The same for one VMO record (its slot in the store, and what its page index and its list of mappings hold with their first entries: the
 /// first chunk and spare of each), charged with the VMO object; each leaf of its index is `pagemap::LEAF_BYTES` more. Since T305 B a VMO made
 /// is a family made, so it pays for the family's own heap too (its chunk of slots and the kernel's cell, `vmofam::FAMILY_CELL_BYTES`; a child

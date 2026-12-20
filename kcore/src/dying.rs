@@ -176,12 +176,12 @@ impl Dying {
         match first {
             None => {}
             Some(First::Dropped) => env.shared.note_drop(),
-            Some(First::Taken(t)) => self.begin(env, id, t),
+            Some(First::Taken(t)) => self.begin(env, id, &mut Some(t)),
             Some(First::Peer(p)) => match take_with_peer(env, id, p) {
                 None => {}
                 Some(PeerTake::Dropped) => env.shared.note_drop(),
                 Some(PeerTake::Taken(t, watch)) => {
-                    self.begin(env, id, t);
+                    self.begin(env, id, &mut Some(t));
                     self.peer_told(env, watch);
                 }
             },
@@ -240,35 +240,31 @@ impl Dying {
         &mut self,
         env: &mut DyEnv<'_, T>,
         id: ObjId,
-        (obj, job, retire, gen): Taken<T>,
+        taken: &mut Option<Taken<T>>,
     ) {
+        // (the body is read where it lies and moved out of the caller's option once, at the end: a by-value argument is a copy of it in this frame, and
+        // another into the slot's closure, KT13)
+        let Some(t) = taken.as_ref() else {
+            return;
+        };
+        let obj = &t.0;
+        let (job, retire, gen) = (t.1, t.2, t.3);
         let shared = env.shared;
         let cells = shared.cells();
-        cells.publish(id.index(), gen, false);
-        let port = obj.is_port();
-        let mut q = T::Q::default();
-        if port {
-            // (the stamp is cleared in the take that empties it: no later user of the second lock reaches a destroyed port's state)
-            cells.with_qcell(id.index(), &mut |c| q = c.close());
-        }
-        env.view().destroyed(id, Some(&mut q));
-        T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
-        if port {
-            shared.obs_counters().port_gone();
-        }
+        // (the port's queue, with the bytes it is charged and metered, is let go in the frame that took it: it is not kept across the rest)
+        let (q_charged, q_meter) = begin_unpublish(env, id, obj, gen);
         // (KLIM11: the object leaves its job's lists **before** the credit, which gives back the use that keeps the job's record: a record freed with a list
         // still naming this object would meet a late removal on a free slot)
-        env.untrack(&obj, id, job);
+        env.untrack(obj, id, job);
         if let Some(job) = job {
             (env.credit)(
                 job,
-                obj.charged_bytes().saturating_add(T::q_charged(&q)),
+                obj.charged_bytes().saturating_add(q_charged),
                 obj.record_bytes(),
             );
         }
-        shared.meter_sub(obj.meter().saturating_add(T::q_meter(&q)));
+        shared.meter_sub(obj.meter().saturating_add(q_meter));
         obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
-        drop(q);
         let holds = obj.held_count() > 0 || obj.shell_units() > 0;
         if !holds && !obj.needs_cleanup() {
             shared.release_slot(id.index(), retire);
@@ -277,7 +273,7 @@ impl Dying {
         // (the body stays: the slot is the call's until it is paid, and no id names it; the object is gone for the count)
         shared.live_dec();
         shared.note_shell_begun(obj.held_count());
-        at_in(cells, id.index(), move |s| s.obj = Some(obj));
+        park_body(cells, id.index(), taken);
         if holds {
             self.push_head(shared, id.index());
         } else {
@@ -404,6 +400,43 @@ impl Dying {
             dead_peers: self.take_dead_peers(),
         }
     }
+}
+
+/// The first half of [`Dying::begin`]: the slot published not live, a port's queue taken out and its observers and bindings told, and the queue's charge and
+/// meter (what `begin` gives back). A frame of its own (KT13).
+#[inline(never)]
+fn begin_unpublish<T: Object>(
+    env: &mut DyEnv<'_, T>,
+    id: ObjId,
+    obj: &T,
+    gen: u64,
+) -> (usize, usize) {
+    let shared = env.shared;
+    let cells = shared.cells();
+    cells.publish(id.index(), gen, false);
+    let port = obj.is_port();
+    let mut q = T::Q::default();
+    if port {
+        // (the stamp is cleared in the take that empties it: no later user of the second lock reaches a destroyed port's state)
+        cells.with_qcell(id.index(), &mut |c| q = c.close());
+    }
+    env.view().destroyed(id, Some(&mut q));
+    T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
+    if port {
+        shared.obs_counters().port_gone();
+    }
+    (T::q_charged(&q), T::q_meter(&q))
+}
+
+/// The body of a destruction that keeps its slot moved into it, out of the caller's option (a frame of its own: the temporaries of the move are not part of
+/// `Dying::begin`'s, KT13).
+#[inline(never)]
+fn park_body<T: Object>(
+    cells: &dyn crate::object::SlotCells<T>,
+    index: u32,
+    taken: &mut Option<Taken<T>>,
+) {
+    at_in(cells, index, |s| s.obj = taken.take().map(|t| t.0));
 }
 
 /// The pair's take of a release (a frame of its own: KT13): the count looked at again, and the end taken out with the survivor told and settled in the same

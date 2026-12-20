@@ -46024,7 +46024,7 @@ fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
         // (one waiting open and one call: the call is answered when the volume server is up, under rt's reply bound)
         let r = view
             .open_waiting(name, pfl::DIRECTORY, rights)
-            .and_then(|mut f| match f.fstat() {
+            .and_then(|mut f| match f.stat(b"") {
                 Ok(_) => Ok(f),
                 Err(e) => {
                     f.close();
@@ -46772,6 +46772,26 @@ fn urandom_asked(random: u64) -> Result<(u32, usize), Detail> {
     proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))
 }
 
+/// The fake `random` service answers devd's first call (a read of one byte, made with `channel_call` under a deadline of devd's own): it is answered by the
+/// call's reply id, as a registry's open is.
+fn urandom_probe_answered(random: u64) -> Result<(), Detail> {
+    wait_signal(
+        random,
+        signals::READABLE,
+        5000,
+        "devd asks the random service",
+    )?;
+    let mut b = [0u8; 16];
+    let r = sys::channel_read(random, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "the first call");
+    let (id, len) = proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(len, 1, "devd's first call asks for one byte");
+    let m = proto::random::encode_reply(id, proto::random::status::OK, &[0]);
+    let w = rt::service::answer(random, r.a3 as u64, &m, &[]);
+    ensure_eq!(w.status, 0, "the answer to the first call");
+    Ok(())
+}
+
 fn urandom_answer(random: u64, asked: (u32, usize), byte: u8) -> Result<(), Detail> {
     let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1]);
     let w = sys::channel_write(random, m.as_ptr(), m.len(), core::ptr::null(), 0);
@@ -46856,6 +46876,8 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         ensure_eq!(w.status, 0, "the registry's answer");
         h[0]
     };
+    // (devd's one first call to the service, a read of a byte, with a deadline of its own: it serves its connections when that is answered)
+    urandom_probe_answered(random)?;
     let mut root = Fs::new(mine);
     let mut open = |name: &[u8]| root.open(name, 0, prt::READ).map_err(|e| msg_e(e, line!()));
     let (a, b) = (open(b"urandom")?, open(b"urandom")?);
@@ -46966,6 +46988,8 @@ fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
         ensure_eq!(w.status, 0, "the registry's answer");
         h[0]
     };
+    // (devd's one first call to the service, a read of a byte, with a deadline of its own: it serves its connections when that is answered)
+    urandom_probe_answered(random)?;
     let mut root = Fs::new(mine);
     let round = |acct: &mut Fs, closing: usize| -> Result<Vec<(u64, i32)>, Detail> {
         let total = BACKEND + WAITING;
