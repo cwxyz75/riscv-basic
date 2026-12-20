@@ -11048,13 +11048,18 @@ impl SpaceOps {
 
     /// The token of the REPLACE whose reserved range overlaps `[start, end)`, if there is one: nothing when no REPLACE is live.
     fn reservation(&self, start: u64, end: u64) -> Option<u32> {
+        self.reservation_of(start, end).map(|(_, t)| t)
+    }
+
+    /// The end and the token of the reserved range that overlaps `[start, end)` (`reservation`, and where a placement can go on from).
+    fn reservation_of(&self, start: u64, end: u64) -> Option<(u64, u32)> {
         if self.reserved.is_empty() {
             return None;
         }
         // (sorted and disjoint: the last range that starts below `end` is the only one that can reach `start`)
         let i = self.reserved.partition_point(|e| e.0 < end);
         let (_, e, t) = *self.reserved.get(i.checked_sub(1)?)?;
-        (e > start).then_some(t)
+        (e > start).then_some((e, t))
     }
 }
 
@@ -11267,16 +11272,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .try_reserve(1)
             .map_err(|_| RegionError::TooMany)?;
         if kind == OpKind::Replace {
-            // (NR6: the room for the range it reserves, for every operation there may be at once, so the begin's insert cannot fail)
-            let want = self
-                .ops
-                .ops
-                .len()
-                .saturating_add(1)
-                .saturating_sub(self.ops.reserved.len());
+            // (NR6: the room for the range it reserves, made here because the begin inserts it in the same hold, so that insert cannot fail)
             self.ops
                 .reserved
-                .try_reserve(want)
+                .try_reserve(1)
                 .map_err(|_| RegionError::TooMany)?;
         }
         self.ops.ops.insert(
@@ -11340,7 +11339,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
     #[inline(never)]
     fn reserved_by(&mut self, start: u64, end: u64) -> Option<u32> {
         let t = self.ops.reservation(start, end)?;
-        // (a reservation outlives its REPLACE's swap or abort by no hold, but one whose operation is not live holds nothing off)
+        // (a reservation outlives its REPLACE's swap or abort by no hold: its operation is live)
+        debug_assert!(
+            self.live_token(t).is_some(),
+            "a range reserved by an operation that is not live"
+        );
         let t = self.live_token(t)?;
         self.refused_by = t;
         Some(t)
@@ -11363,8 +11366,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// The reservation that starts at `start` goes (the REPLACE's swap or its abort). A frame of its own (KT13).
     #[inline(never)]
-    fn unreserve(&mut self, start: u64) {
-        if let Ok(i) = self.ops.reserved.binary_search_by_key(&start, |e| e.0) {
+    fn unreserve(&mut self, start: u64, token: u32) {
+        let found = self
+            .ops
+            .reserved
+            .binary_search_by_key(&start, |e| e.0)
+            .ok()
+            .filter(|&i| self.ops.reserved.get(i).is_some_and(|e| e.2 == token));
+        debug_assert!(
+            found.is_some(),
+            "a REPLACE took out a reservation it has not"
+        );
+        if let Some(i) = found {
             self.ops.reserved.remove(i);
         }
     }
@@ -11616,6 +11629,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// judged against what it leaves: `Held`), the region limit, and the region's record paid for. A frame of its own (KT13).
     #[inline(never)]
     fn map_gate(&mut self, start: u64, end: u64) -> Result<(), RegionError> {
+        self.refused_by = 0;
         if self.reserved_by(start, end).is_some() {
             return Err(RegionError::Held);
         }
@@ -11690,20 +11704,31 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return None;
         }
         let mut at = from.max(lo).next_multiple_of(PAGE_SIZE);
-        // a region that starts before `at` may reach past it
-        if let Some((&s, r)) = self.regions.range(..=at).next_back() {
-            at = at.max(s + r.pages * PAGE_SIZE);
-        }
-        if at >= hi {
-            return None;
-        }
-        for (&s, r) in self.regions.range(at..hi) {
-            if s >= at.checked_add(bytes)? {
-                break;
+        loop {
+            // a region that starts before `at` may reach past it
+            if let Some((&s, r)) = self.regions.range(..=at).next_back() {
+                at = at.max(s + r.pages * PAGE_SIZE);
             }
-            at = at.max(s + r.pages * PAGE_SIZE);
+            if at >= hi {
+                return None;
+            }
+            for (&s, r) in self.regions.range(at..hi) {
+                if s >= at.checked_add(bytes)? {
+                    break;
+                }
+                at = at.max(s + r.pages * PAGE_SIZE);
+            }
+            let end = at.checked_add(bytes)?;
+            if end > hi {
+                return None;
+            }
+            // (NR6: a range a live REPLACE reserves, holes included, is not placed into: the search goes on past it, so a stack or an ANYWHERE mapping never waits for a
+            // REPLACE for a place it did not need)
+            match self.ops.reservation_of(at, end) {
+                Some((reserved_end, _)) => at = reserved_end,
+                None => return Some(at),
+            }
         }
-        (at.checked_add(bytes)? <= hi).then_some(at)
     }
 
     /// The VMO the region that contains `va` maps, and its family's key (`Vmos::family_key`): what a fault there needs to take its family's lock
@@ -13649,11 +13674,16 @@ impl<F: PageTableFormat> AddressSpace<F> {
     fn replace_drop_old_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
-        (start, end): (u64, u64),
+        (start, end, token): (u64, u64, u32),
         last: VmoRef,
     ) {
+        // (the swap finds no translation in the range: the REPLACE reserved it, and nothing was mapped into it since the clearing pass)
+        debug_assert!(
+            self.table.next_mapped(mem.mm(), start, end).is_none(),
+            "a replacement swaps regions whose translations are not all gone"
+        );
         // (the new region is the range's from here: a map meets it as an overlap, and a fault finds it, no longer replacing)
-        self.unreserve(start);
+        self.unreserve(start, token);
         for pass in [false, true] {
             let mut from = start;
             while let Some(s) = self
@@ -13687,16 +13717,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn replace_swap_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
-        (start, end): (u64, u64),
+        (start, end, token): (u64, u64, u32),
         (vmo, koid, vmo_page, fam): (VmoRef, u64, u64, u64),
         (perms, max_perms): (Perms, Perms),
     ) {
-        debug_assert!(
-            self.table.next_mapped(mem.mm(), start, end).is_none(),
-            "a replacement swaps regions whose translations are not all gone"
-        );
         let pages = (end - start) / PAGE_SIZE;
-        self.replace_drop_old_in(mem, (start, end), vmo);
+        self.replace_drop_old_in(mem, (start, end, token), vmo);
         let large = mem.fam_keyed(vmo, fam).vmos.is_large(vmo.id);
         self.regions.insert_reserved(
             start,
@@ -13735,7 +13761,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         token: u32,
     ) {
         // (the old regions are the range's again from here)
-        self.unreserve(start);
+        self.unreserve(start, token);
         let mut from = start;
         while let Some(s) = self
             .regions
@@ -13871,7 +13897,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             Lookup::Mapped(m) => return Ok(Round::Mapped(m)),
             Lookup::Plan(plan) => plan,
             Lookup::Held(token) => {
-                // (the need is the replacement's end: the thread waits for it with no lock held, lending it its priority, and the access is made again)
+                // (the need is the replacement's end: the thread waits for it with no lock held, lending it its priority, and the access is made again. `owner` is the pid
+                // because the kernel makes every process's space with `new_owned_in(table, pid, ..)`)
                 vmos.post_space_op(self.owner, token);
                 return Err(FaultError::Fenced);
             }
@@ -14246,14 +14273,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
         va: u64,
         access: Access,
     ) -> Result<Lookup, FaultError> {
-        let (start, page, region) = self.fault_region(va, access)?;
-        // (NR6: a replacement clears the range with nothing mapped into it meanwhile, so a fault on a page of a region it holds waits for its end and looks again, and
-        // sees the new mapping: Linux's order, where `mmap_lock` has the fault wait. The replacer itself makes no fault on its range inside its call)
-        if region.is_replacing() {
-            if let Some(t) = self.live_token(region.held) {
-                return Ok(Lookup::Held(t));
-            }
+        // (NR6: a replacement clears the range with nothing mapped into it meanwhile, so a fault on a page of the range it reserves, a hole or a region it holds,
+        // waits for its end and looks again, judged against what it left (an access the old mapping denied may be allowed by the new one, and a hole may be
+        // mapped): Linux's order, where `mmap_lock` has the fault wait. The replacer itself makes no fault on its range inside its call)
+        if let Some(t) = self.ops.reservation(va, va.saturating_add(1)) {
+            debug_assert!(
+                self.live_token(t).is_some(),
+                "a range reserved by an operation that is not live"
+            );
+            return Ok(Lookup::Held(t));
         }
+        let (start, page, region) = self.fault_region(va, access)?;
         let page_va = start + page * PAGE_SIZE;
         // Already mapped: a spurious fault if the mapping allows the access (for example another hart mapped it first). If it does not,
         // retrying would fault forever: the region allows the access but the translation does not, a page shared copy-on-write under a

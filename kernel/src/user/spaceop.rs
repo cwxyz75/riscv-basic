@@ -1,4 +1,4 @@
-//! Threads a call in flight on an address space's ranges holds off (NR5, OD419): an unmap, a protect or a REPLACE refused for a range an unmap or a REPLACE holds
+//! Threads a call in flight on an address space's ranges holds off (NR5, NR6, OD419): an unmap, a protect, a map, a clone or a REPLACE refused for a range an unmap or a REPLACE holds or reserves, a page fault on such a range, and a copy of the kernel that meets one
 //! (`kcore::aspace::AddressSpace::op_begin`, the region's `held` token) sleeps **until that call ends, lending its effective priority to the thread that runs it**,
 //! and the kernel makes the call again (`trap::need_restart`), so the caller never sees the refusal. The model is the walk's fence (`super::fence`): the wait is bounded by
 //! the holder's call (KW1), and it ends with the holder's end, the holder's kill (the killed unmapper ends its operation first), the target's teardown, a kill or an
@@ -47,10 +47,14 @@ pub(super) fn wait(pid: u64, token: u32, interruptible: bool) -> Waited {
     };
     let own = own_pid().and_then(proc_space);
     let node = FenceSleeper::new(thread::current(), kcore::aspace::VmoRef::NONE);
-    match join(&cell, &node, token) {
+    let Some(entered) = join(&cell, &node, token) else {
+        return Waited::Own;
+    };
+    match entered {
         ksys::spaceop::Entered::Ended | ksys::spaceop::Entered::NoWalk => {
             // (an operation that has ended but is not released yet, which an unmap out of memory may name: a preemption point, so its ender runs)
-            crate::irq::window();
+            // (`slice_point`: on a page fault's path that is a switch point, never a window, X7)
+            super::calls::slice_point();
             return Waited::Remake;
         }
         ksys::spaceop::Entered::Lent => {}
@@ -80,16 +84,16 @@ fn join(
     cell: &alloc::sync::Arc<klock::aslock::AsCell>,
     node: &FenceSleeper,
     token: u32,
-) -> ksys::spaceop::Entered {
+) -> Option<ksys::spaceop::Entered> {
     let mut space = cell.lock();
     let holder = space.op_holder(token);
-    // (a thread waits for a call that another thread runs: a REPLACE's holder makes no fault of its own on the range it holds, NR6)
-    debug_assert!(
-        holder != Some(node.tid()),
-        "a thread waits for its own call"
-    );
+    // (a thread waits for a call that another thread runs: a REPLACE's runner makes no access of its own to the range it holds, NR6; `None`: it would sleep for itself)
+    if holder == Some(node.tid()) {
+        debug_assert!(false, "a thread waits for its own call");
+        return None;
+    }
     let Some(head) = space.op_sleepers(token) else {
-        return ksys::spaceop::Entered::NoWalk;
+        return Some(ksys::spaceop::Entered::NoWalk);
     };
     // SAFETY: the target's `AS` lock is held (`space`) for the length of the list, and every node linked through the head is a sleeper's on its own stack, which stays
     // until its owner unlinks it under this lock or sees it woken (`leave`; the module's contract, `klock::waitlist`).
@@ -106,7 +110,7 @@ fn join(
         // (counted in the hold that linked it: the end's count down is in a later hold)
         count_join();
     }
-    entered
+    Some(entered)
 }
 
 /// The sleeper leaves its wait: a node an end took off is its own already, and only its lend is taken back (no lock but the graph's); one still linked (a kill or
@@ -260,6 +264,10 @@ pub(super) fn count_adopted(_n: u32) {
 pub(super) fn count_replace(_passes: u32) {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
+        // (a call that took no step, its target ended first, made no pass and is not counted: 426 and 427 differ only if a pass was started again)
+        if _passes == 0 {
+            return;
+        }
         REPLACE_CALLS.fetch_add(1, Ordering::Relaxed);
         REPLACE_PASSES.fetch_add(u64::from(_passes), Ordering::Relaxed);
     }

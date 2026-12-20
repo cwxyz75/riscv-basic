@@ -3890,6 +3890,90 @@ fn a_map_into_a_hole_of_a_range_being_replaced_waits_and_is_judged_against_the_r
         .expect("the hole is free after the abort");
 }
 
+/// NR6: a large mapping whose tables were built in slices meets a range a replacement reserves in its hole: RETRY with the need that names the replacement,
+/// nothing mapped, and the kernel makes the call again once the replacement has ended.
+#[test]
+fn a_large_map_into_a_range_being_replaced_waits_for_the_replacement() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 100;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let small = w.vmo(2, JobId::ROOT);
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("a large mapping is planned");
+    while !ksys::tables_step(&mut pctx!(w), &mut plan).unwrap() {}
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    // a replacement over a hole in the middle of the range the large mapping wants
+    let call = ksys::process_replace_begin(
+        &mut c,
+        [ph, small, VA + 0x20_0000, 0, 2 * 4096, R | REPLACE],
+    )
+    .expect("begins over a hole");
+    c.machine.held_off.clear();
+    let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut c).expect("handled");
+    assert_eq!(r.unwrap_err().0, Status::Retry);
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    assert!(
+        c.procs[&2].aspace.held_ref().regions_info().is_empty(),
+        "nothing was mapped"
+    );
+}
+
+/// NR6: a clone into a range of the target that a replacement reserves (a hole of it) waits for the replacement: RETRY with the need that names it, the child
+/// VMO of a SNAPSHOT undone, and after the replacement's abort the same clone is made.
+#[test]
+fn a_clone_into_a_range_being_replaced_waits_for_the_replacement() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let v = w.vmo(2, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 2 * 4096, R | W]);
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    // the target has nothing at VA: the replacement reserves a hole
+    let call = ksys::process_replace_begin(&mut c, [ph, n, VA, 0, 2 * 4096, R | REPLACE])
+        .expect("begins over a hole");
+    c.machine.held_off.clear();
+    for mode in [abi::clone_mode::SHARE, abi::clone_mode::SNAPSHOT] {
+        assert_eq!(
+            proc_call(nr::PROCESS_CLONE_REGION, [ph1, ph, VA, mode, 0, 0], &mut c)
+                .expect("handled")
+                .unwrap_err()
+                .0,
+            Status::Retry,
+            "mode {mode}"
+        );
+        assert_eq!(c.machine.held_off, vec![(2, call.token)], "mode {mode}");
+        c.machine.held_off.clear();
+    }
+    ksys::process_replace_abort(&mut c, &call);
+    proc_call(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+        &mut c,
+    )
+    .expect("handled")
+    .expect("the clone is made once the replacement is given up");
+}
+
 #[test]
 fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_pages() {
     // (T306 item 3, the C library's partial munmap of a mapping a forked child shares: the pages moved to the hidden node stay, and stay

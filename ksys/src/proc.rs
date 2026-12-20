@@ -2144,8 +2144,8 @@ pub struct ReplaceCall {
     /// How many dying regions of a killed unmapper it adopted (NR5): the kernel counts them for the suite's positive control.
     pub adopted: u32,
     cursor: u64,
-    /// The clearing passes the call has begun (NR6: the range is reserved, so nothing maps into it while the pass runs and it is made once: 1 at the end; the suite
-    /// reads it back through `debug_stat`).
+    /// The clearing passes the call has begun, counted where one starts (NR6: the range is reserved, so nothing maps into it while the pass runs and it is made
+    /// once: 1 at the end; the suite reads it back through `debug_stat`).
     passes: u32,
 }
 
@@ -2284,8 +2284,9 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     } = c;
     target_live(*procs, spaces, &mut **mem, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
-    if call.passes == 0 {
-        call.passes = 1;
+    // (a pass begins where the range begins: one that started again would count a second, and `debug_stat` 427 and the tests would see it)
+    if call.cursor == call.start {
+        call.passes = call.passes.saturating_add(1);
     }
     let cleared = space.replace_clear_step(
         mem.mm(),
@@ -2410,7 +2411,7 @@ fn replace_swap_in<M: PhysMem>(
     // (the swap cannot fail; it merges with a neighbour that agrees, at the edges)
     space.replace_swap_in(
         &mut *mem,
-        (call.start, call.end),
+        (call.start, call.end, call.token),
         (vid, koid, vmo_page, fam),
         (perms, max_perms),
     );
@@ -3114,7 +3115,6 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     ) {
         return Err(Status::Retry);
     }
-    c.spaces.get_mut(tpid).take_refused_by();
     let r = map_commit(
         (tjob, c.spaces.get_mut(tpid)),
         &mut *c.mem,
@@ -3123,18 +3123,18 @@ fn map_commit_target<M: PhysMem, X: Machine>(
         (how.0, how.1, how.2, prebuilt.is_some()),
     );
     if r == Err(Status::Retry) {
-        post_reserved(c, tpid);
+        post_held(&mut *c.machine, c.spaces.get_mut(tpid), tpid);
     }
     r
 }
 
 /// A mapping or a clone refused for a range a REPLACE reserves (NR6, `RegionError::Held`): the need to wait for the REPLACE's end is posted, as an unmap's is (NR5).
-/// Nothing is posted for another RETRY (`refused_by` was cleared before the call). A frame of its own (KT13).
+/// Nothing is posted for another RETRY (`AddressSpace::map_gate` clears the refusal at its head, so one left by an earlier map is never read). A frame of its own (KT13).
 #[inline(never)]
-fn post_reserved<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, tpid: u64) {
-    let t = c.spaces.get_mut(tpid).take_refused_by();
+fn post_held<X: Machine>(machine: &mut X, space: &mut kcore::aspace::AddressSpace, tpid: u64) {
+    let t = space.take_refused_by();
     if t != 0 {
-        c.machine.held_off(tpid, t);
+        machine.held_off(tpid, t);
     }
 }
 
@@ -4631,7 +4631,6 @@ fn clone_map<M: PhysMem, X: Machine>(
     let tjob = procs.job_of(tpid).ok_or(Status::BadState)?;
     let target = spaces.get_mut(tpid);
     target.set_region_limit(mem.ledger().at(|j| j.region_limit(tjob)));
-    target.take_refused_by();
     let undo = |mem: &mut dyn MemAccess<M>| {
         if let Some(c) = child {
             let f = mem.fam(c);
@@ -4656,10 +4655,7 @@ fn clone_map<M: PhysMem, X: Machine>(
         undo(&mut **mem);
         if x == Status::Retry {
             // (NR6: the range is one a REPLACE reserves: the kernel waits for its end and makes the call again)
-            let t = target.take_refused_by();
-            if t != 0 {
-                machine.held_off(tpid, t);
-            }
+            post_held(&mut **machine, &mut *target, tpid);
         }
         return Err(x);
     }
@@ -4802,8 +4798,14 @@ pub fn map_info_finish<M: PhysMem, X: Machine>(
     if !spaces.holds(*pid) {
         return Err(Status::BadState);
     }
-    kcore::usercopy::copy_to_user_in(&mut spaces.of(*pid), mem, call.buf, out)
-        .map_err(|_| Status::InvalidArgs)?;
+    // (a RETRY is the copy's need, which the kernel waits for and then makes the call again: the call has changed nothing)
+    kcore::usercopy::copy_to_user_in(&mut spaces.of(*pid), mem, call.buf, out).map_err(|e| {
+        if e == Status::Retry {
+            e
+        } else {
+            Status::InvalidArgs
+        }
+    })?;
     Ok((Some(call.next), Some(n as u64)))
 }
 

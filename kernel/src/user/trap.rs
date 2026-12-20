@@ -601,7 +601,10 @@ fn read_result_in(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, usi
     }
     let (bytes, n) = read_result_pieces(cx, obj, len)?;
     let out = bytes.get(..n).ok_or(Status::BadState)?;
-    read_result_copy(cx.aspace(), a[1], out)?;
+    let (r, pager) = read_result_copy(cx.aspace(), a[1], out);
+    // (a copy that met a page a pager has not supplied or a range a REPLACE holds leaves its need, which `need_restart` waits for; the result is read again)
+    put_need_back(pager);
+    r?;
     Ok((outcome, n))
 }
 
@@ -666,10 +669,11 @@ fn read_result_copy(
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     buf: u64,
     bytes: &[u8],
-) -> Result<(), Status> {
+) -> (Result<(), Status>, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
     let mut mem = crate::vmofam::Session::local();
-    ksys::aread::copy_out((aspace.held_mut(), &mut mem), buf, bytes)
+    let r = ksys::aread::copy_out((aspace.held_mut(), &mut mem), buf, bytes);
+    (r, mem.take_need())
 }
 
 /// The copy of `vmo_rw_call`, under the caller's address-space lock and the memory locks: its reply, and the pager need it met (the slot itself is left
@@ -1905,11 +1909,14 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     let (mut resolved, pager_need, miss) =
         resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
     if miss == Miss::Fenced {
-        // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
+        // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source), or a REPLACE holds the range (NR6): nothing
         // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
         super::calls::cow_sync_fault();
         if let Some(need) = pager_need {
-            fenced_wait(need);
+            if !fenced_wait(need) {
+                // (a REPLACE held by this very thread: never reached, and no sleep could end; the access fails as one on no mapping does)
+                fault_or_exit(fault);
+            }
         }
         return;
     }
@@ -1956,15 +1963,17 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
 
 /// The wait of a fault that was held off (`FaultError::Fenced`): for a walk's hold on the page's VMO (the fence), or for the REPLACE that holds the range the page is
 /// in (NR6: `SpaceOp`). Either way the thread sleeps until the hold ends, lending it its priority, and the instruction is tried again. A kill ends the wait (the
-/// thread is on its way out); an interrupt does not stop a fault. A frame of its own (KT13).
+/// thread is on its way out); an interrupt does not stop a fault. `false`: the hold is this thread's own (never reached), and the access cannot be tried again. A
+/// frame of its own (KT13).
 #[inline(never)]
-fn fenced_wait(need: kcore::aspace::PagerNeed) {
+fn fenced_wait(need: kcore::aspace::PagerNeed) -> bool {
     match need.kind() {
         kcore::aspace::NeedKind::SpaceOp { pid, token } => {
-            let _ = super::spaceop::wait(pid, token, false);
+            super::spaceop::wait(pid, token, false) != super::spaceop::Waited::Own
         }
         _ => {
             super::fence::wait(need);
+            true
         }
     }
 }
@@ -2057,8 +2066,8 @@ enum Miss {
     /// The VMO's job is at a limit (QUOTA, OD188): with a drain pending, the fault helps it and is tried again once (OMM4).
     Quota,
     /// A walk over the page's VMO's mappings holds it off (`FaultError::Fenced`, T335 C): the thread sleeps until a walk has ended since the value of
-    /// the VMO's end counter here (read under the family's lock when the fault was refused), then the instruction is tried again.
-    /// (The fence's need is the try's need.)
+    /// the VMO's end counter here (read under the family's lock when the fault was refused), then the instruction is tried again. Or a REPLACE holds the
+    /// range of the page (NR6): the thread sleeps until that REPLACE ends. (The need, a fence's or a space operation's, is the try's need.)
     Fenced,
     /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
     /// with `arch::fault::STACK_OVERFLOW`, and nothing is retried.
@@ -2455,6 +2464,10 @@ fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
                     false
                 }
                 super::spaceop::Waited::Killed => false,
+                super::spaceop::Waited::Own => {
+                    status_ret(frame, Status::BadState);
+                    false
+                }
             }
         }
         kcore::aspace::NeedKind::Fence => super::fence::wait(need),

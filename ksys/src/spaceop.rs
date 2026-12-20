@@ -64,6 +64,9 @@ pub enum Waited {
     Interrupted,
     /// The thread was killed: it gives up, and the kill ends it on its way out.
     Killed,
+    /// The holder is the waiting thread itself (NR6): a REPLACE's runner makes no access of its own to the range it holds, so this is never reached; if it were, a
+    /// sleep for its own end would never end, so the access fails instead (a fault is the program's, a call answers BAD_STATE).
+    Own,
 }
 
 /// What a sleeper does when it leaves its wait: a kill gives up; an end that woke it (`woken`) makes the call again whether or not an interrupt is also pending (the

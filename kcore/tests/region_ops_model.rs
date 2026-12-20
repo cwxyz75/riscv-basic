@@ -134,7 +134,12 @@ fn finish(
         .vmos
         .vr(vid);
     let fam = a.replace_prepare_in(mem, (start, len, token), (vref, vp), perms)?;
-    a.replace_swap_in(mem, (start, start + len), (vref, 0, vp, fam), (perms, max));
+    a.replace_swap_in(
+        mem,
+        (start, start + len, token),
+        (vref, 0, vp, fam),
+        (perms, max),
+    );
     Ok(())
 }
 
@@ -987,7 +992,7 @@ fn a_replacement_never_leaves_the_vmos_list_without_the_owners_mapping_between_s
         .unwrap();
     a.replace_swap_in(
         &mut probe,
-        (BASE, BASE + 2 * PAGE),
+        (BASE, BASE + 2 * PAGE, token),
         (va, 0, 0, fam),
         (rw, rw),
     );
@@ -1098,4 +1103,76 @@ fn a_fault_on_an_adopted_orphan_waits_and_it_is_an_orphan_again_after_an_abort()
     vmos.release(&mut mm, &mut jobs, id).ok();
     a.destroy(&mut mm, &mut vmos, &mut jobs);
     assert_eq!(mm.db.free_count(), total, "every frame is back");
+}
+/// T306 (review, X4): a replacement takes at most `REPLACE_MAX_OLD` regions in its one swapping section; over more it is TOO_BIG before anything
+/// changes.
+#[test]
+fn a_replacement_over_too_many_regions_is_refused() {
+    use kcore::aspace::REPLACE_MAX_OLD;
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 4).id;
+    let rw = pm(true, true, false);
+    let n = REPLACE_MAX_OLD as u64 + 1;
+    for i in 0..n {
+        let vr_31104 = vmos.vr(id);
+        a.map_region(&mut vmos, BASE + i * 2 * PAGE, 1, vr_31104, 0, rw)
+            .unwrap();
+    }
+    let before = a.regions_info();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(
+        a.replace_begin_in(&mut mem, BASE, n * 2 * PAGE),
+        Err(RegionError::Wide)
+    );
+    assert_eq!(a.regions_info(), before, "nothing changed");
+    let t = a
+        .replace_begin_in(&mut mem, BASE, (n - 1) * 2 * PAGE)
+        .unwrap();
+    a.replace_abort_in(&mut mem, (BASE, BASE + (n - 1) * 2 * PAGE), t);
+    assert_eq!(a.regions_info(), before, "the abort put everything back");
+}
+
+/// NR6: a placement (`find_gap`: a stack, an ANYWHERE mapping) never lands in a range a replacement reserves, a hole of it included: the search goes on past it, so
+/// the map that follows never waits for a replacement for a place it did not need.
+#[test]
+fn a_placement_goes_past_a_range_a_replacement_reserves() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let hi = BASE + 64 * PAGE;
+    assert_eq!(
+        a.find_gap(BASE, hi, 2 * PAGE, BASE + 3 * PAGE),
+        Some(BASE + 3 * PAGE)
+    );
+    // (nothing is mapped: the replacement reserves a hole)
+    let t = a
+        .replace_begin_in(&mut mem, BASE + 4 * PAGE, 4 * PAGE)
+        .unwrap();
+    assert_eq!(
+        a.find_gap(BASE, hi, 2 * PAGE, BASE + 3 * PAGE),
+        Some(BASE + 8 * PAGE),
+        "the gap before the reserved range is too small, and the range is not placed into"
+    );
+    assert_eq!(
+        a.find_gap(BASE, hi, 2 * PAGE, BASE),
+        Some(BASE),
+        "a gap below the range is still found"
+    );
+    a.replace_abort_in(&mut mem, (BASE + 4 * PAGE, BASE + 8 * PAGE), t);
+    assert_eq!(
+        a.find_gap(BASE, hi, 2 * PAGE, BASE + 3 * PAGE),
+        Some(BASE + 3 * PAGE),
+        "the abort frees the range"
+    );
 }

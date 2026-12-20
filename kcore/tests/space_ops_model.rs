@@ -87,6 +87,7 @@ struct World {
     /// Maps that succeeded and faults that were held off by a REPLACE (the positive controls).
     maps: u32,
     faults_held: u32,
+    maps_held: u32,
 }
 
 fn rw() -> Perms {
@@ -140,6 +141,7 @@ fn world(seed: u64, mutation: Mutation, rng: &mut Rng) -> World {
         wakes: 0,
         maps: 0,
         faults_held: 0,
+        maps_held: 0,
     }
 }
 
@@ -260,6 +262,7 @@ impl World {
                                 "a map was held off by a range no live REPLACE reserves".into()
                             );
                         }
+                        self.maps_held += 1;
                         self.sleep_on(i, t);
                     }
                     // (an overlap with a region, or a window past the VMO: judged against the state the REPLACE left)
@@ -429,7 +432,7 @@ impl World {
                     match swapped {
                         Some(fam) => self.a.replace_swap_in(
                             &mut mem,
-                            (start, end),
+                            (start, end, tok),
                             (v, 0, 0, fam),
                             (rw(), rw()),
                         ),
@@ -502,7 +505,7 @@ impl World {
 }
 
 /// One run: `Ok` when every invariant held and every actor finished.
-fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32, u32, u32), String> {
+fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32, u32, u32, u32), String> {
     let mut rng = Rng::new(seed);
     let mut w = world(seed, mutation, &mut rng);
     for i in 0..w.actors.len() {
@@ -571,22 +574,27 @@ fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32, u32, u32), String> {
             return Err(format!("seed {seed}: an unmap left regions or marks"));
         }
     }
-    Ok((w.refusals, w.wakes, w.maps, w.faults_held))
+    Ok((w.refusals, w.wakes, w.maps, w.faults_held, w.maps_held))
 }
 
 #[test]
 fn held_off_calls_wait_for_exactly_the_call_that_holds_them() {
-    let (mut refusals, mut wakes, mut maps, mut faults) = (0, 0, 0, 0);
+    let (mut refusals, mut wakes, mut maps, mut faults, mut maps_held) = (0, 0, 0, 0, 0);
     for seed in 1..=200u64 {
-        let (r, k, m, f) = run(seed, Mutation::None).unwrap_or_else(|e| panic!("{e}"));
+        let (r, k, m, f, h) = run(seed, Mutation::None).unwrap_or_else(|e| panic!("{e}"));
         refusals += r;
         wakes += k;
         maps += m;
         faults += f;
+        maps_held += h;
     }
     // (NR6's positive controls: maps were made, and faults were held off by a REPLACE's reservation)
     assert!(maps > 50, "only {maps} maps succeeded in 200 runs");
     assert!(faults > 5, "only {faults} faults met a REPLACE in 200 runs");
+    assert!(
+        maps_held > 5,
+        "only {maps_held} maps were held off by a REPLACE's range in 200 runs"
+    );
     // (the positive control: the runs did make calls wait, and each was woken by its holder's end)
     assert!(
         refusals > 100,
