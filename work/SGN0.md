@@ -54,11 +54,11 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | SGN3 | The signal thread, the frame, `sigaltstack`, and fault signals | SGN1, SGN2 |
 | SGN4 | Asynchronous signals, `pthread_kill`, `sigsuspend`, `pthread_cancel` | SGN3 |
 | SGN5 | Timers and the wall clock | SGN4 |
-| SGN6 | The process server: PIDs and who each process is | Q-PIDSCOPE |
+| SGN6 | The process server: PIDs and who each process is | — |
 | SGN7 | `kill`, groups, sessions, child events, reparenting | SGN4, SGN6 |
 | SGN8 | `sigqueue` and real-time signals | SGN7 |
 | SGN9 | A true `exec`: the same PID, one process | SGN7 |
-| SGN10 | The terminal: foreground group, keys, hang-up, the escape key | SGN7, Q-ESCKEY |
+| SGN10 | The terminal: foreground group, keys, hang-up, the escape key | SGN7 |
 | SGN11 | The shell's jobs by events; background reads and writes of the terminal | SGN10 |
 | SGN12 | The Open POSIX signal and timer groups, and the old items closed | SGN5, SGN8, SGN9, SGN11 |
 

@@ -26,4 +26,4 @@ abort when memory runs out, except in the code the new epics write.
 **Spec permission** is per epic (OD387): each umbrella lists the sections it amends, and the owner's approval of that umbrella is the
 permission for those.
 
-**Open questions for the owner**, each with a recommendation: Q-SOCKNODE (before SKT6), Q-PIDSCOPE (before SGN6), Q-ESCKEY (before SGN10).
+**The three questions** this planning raised were answered by the owner the same day: OD434 (local sockets), OD435 (what a program may see and signal), OD436 (the escape key).

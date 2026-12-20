@@ -57,7 +57,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | SKT3 | TCP and UDP sockets cross `fork`, `exec` and `posix_spawn` | SKT2 |
 | SKT4 | Buffer sizes, `sendmsg` and `recvmsg`, peek, `FIONREAD`, `F_SETPIPE_SZ`, atomic pipe writes | SKT1 |
 | SKT5 | Connected UDP filtered in the stack; one copy less per datagram | SKT1 |
-| SKT6 | A name for a local socket: socket nodes | Q-SOCKNODE |
+| SKT6 | A name for a local socket: a node in the file tree (OD434) | — |
 | SKT7 | AF_UNIX stream, datagram and sequenced-packet sockets | SKT4, SKT6 |
 | SKT8 | `SCM_RIGHTS` and `SO_PEERCRED` | SKT3, SKT7 |
 | SKT9 | Ring doorbells on the channel's own bit | — |

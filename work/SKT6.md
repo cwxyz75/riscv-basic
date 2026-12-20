@@ -7,11 +7,11 @@ horizon: long
 complexity: M
 change_risk: M
 epic: sockets
-blocked_by: [Q-SOCKNODE, IPK0]
-refs: [SKT0, OD398, STR8, S4-SPEC, USER-VIEW-SPEC]
+blocked_by: [IPK0]
+refs: [SKT0, OD398, OD434, STR8, S4-SPEC, USER-VIEW-SPEC]
 ---
 
-This ticket is written for Q-SOCKNODE's option (a). If the owner chooses (b), rewrite it before the epic starts.
+**The owner's decision (OD434, 2026-12-20):** a bound local socket is a node in the file tree, as on Unix, and not an entry in the registry. Programs bind under `/tmp` and in directories of their own, and `unlink`, `chmod` and `stat` the path; the registry has none of that and keeps to system services.
 
 ## The change
 
