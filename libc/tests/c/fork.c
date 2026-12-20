@@ -196,7 +196,7 @@ static int threaded(void) {
     return 0;
 }
 
-/* At the job's page limit a fork is ENOMEM with nothing left behind, and works again once the memory is given back. The suite runs it in a job of the
+/* At the job's page limit a fork fails with nothing left behind (NR13: the job's QUOTA is EAGAIN, as POSIX says of a resource limit; NO_MEMORY is ENOMEM), and works again once the memory is given back. The suite runs it in a job of the
  * program's own pages and 2048 more. */
 static int limit(void) {
     enum { PAGES = 1300 };
@@ -207,7 +207,7 @@ static int limit(void) {
         errno = 0;
         pid_t p = fork();
         if (p == 0) _exit(0);
-        if (p != -1 || errno != ENOMEM) return 2;
+        if (p != -1 || (errno != EAGAIN && errno != ENOMEM)) return 2;
     }
     for (int i = 0; i < PAGES; i++)
         if (m[i * 4096] != (char)(i + 1)) return 3;
@@ -347,7 +347,9 @@ static int calls(void) {
 
 /* NR13 (1): a fork made as soon as a thread has ended works at the first call. A detached thread (or one detached after it was made) is not joined, so
  * nothing but `fork` itself says when the kernel has finished with it: a process that counts a second thread is ENOSYS, and once none is counted the
- * regions of the process must not name that thread's stack. (The loop on ENOSYS is the test's wait for the thread count: it is bounded.) */
+ * regions of the process must not name that thread's stack. (The loop on ENOSYS is the test's wait for the thread count: it is bounded.)
+ * The window between the count reaching 0 and the kernel freeing the stack is a few instructions wide: a mutation check (fork without waiting for the ended
+ * threads' handles) did not fail this test in one boot, so it is a regression smoke for the path, not proof of the ordering. */
 static volatile int quick_done;
 static void *quick(void *a) { quick_done = 1; return a; }
 static int forkrace(void) {
