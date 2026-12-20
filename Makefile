@@ -276,6 +276,7 @@ os-models-port-waits:
 	# OMM2's negative controls: the fence sleeper's join that looks in one hold and links in another, and the walk's end that collects before its bump
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-chain-supplier-end-skips-collect was not caught by fence_chain (shuttle)' cargo test -p kcore --release --features fault-chain-supplier-end-skips-collect --test fence_chain --target-dir target/neg-shuttle
 	# (from `os-models-loom-observers`, 2026-12-13: that job ran 533 s; TESTING.md, Budgets)
 	# IPF2: a port's block hook racing an arrival, two blocks under one mark, a filing racing a priority change and a refile racing a leave; its
 	# controls (loom): the hook's fence left out and the count lowered after the look (the other fences' controls are in `os-models-shuttle-runs-hot`,
@@ -381,6 +382,9 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-loom
+	# NR3: the chain a supply held off part-way makes (the source's sleepers, the supplier, the destination's holder)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_chain --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-chain-supplier-end-skips-collect was not caught by fence_chain (loom)' cargo test -p kcore --release --features fault-chain-supplier-end-skips-collect --test fence_chain --target-dir target/neg-loom
 	# (from `os-models-shuttle-runs` on 2026-12-12, and from `os-models-loom-observers` on 2026-12-13: that job was cancelled at its 10 minutes; TESTING.md, Budgets)
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
@@ -700,7 +704,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test fence_model --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle

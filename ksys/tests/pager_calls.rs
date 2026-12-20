@@ -1575,3 +1575,32 @@ fn a_supply_held_off_at_its_first_batch_is_made_again_not_waited_for() {
     assert_eq!(w.vmos.committed_pages(src), Some(96), "nothing moved");
     assert!(run.endings.is_empty());
 }
+
+/// NR3 (host): the destination is destroyed while the supply waits for its holder: the next step answers what a fresh supply to a VMO that is gone would
+/// (`BadHandle`), the pages moved before stay moved (they went with the VMO, which took its frames back), the source's mark is taken down by the call's end, and no
+/// frame is lost.
+#[test]
+fn a_supply_whose_destination_is_destroyed_while_it_waits_answers_bad_handle() {
+    let mut w = world();
+    let (src, sh) = w.source(96, 7);
+    let (pv, vh) = w.pager_vmo(5, 96);
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 96);
+    assert_eq!(run.step(&mut w), SupplyOutcome::More);
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, pv, 90, 96, None), Ok(true));
+    assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, pv, true);
+    let _ = w.vmos.release(&mut w.mm, &mut w.jobs, pv);
+    assert_eq!(
+        run.step(&mut w),
+        SupplyOutcome::Done(Err(Status::BadHandle)),
+        "the destination is gone"
+    );
+    run.end(&mut w);
+    assert!(!w.vmos.is_walking(src), "the source's mark is down");
+    assert_eq!(
+        w.vmos.committed_pages(src),
+        Some(64),
+        "what did not move stays with the source"
+    );
+    assert_endings_tile(&run.endings, 32);
+}
