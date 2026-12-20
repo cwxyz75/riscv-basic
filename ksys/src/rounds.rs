@@ -121,6 +121,14 @@ pub fn map_section<M: PhysMem, X: Machine>(
     map_section_with(c, n, a, plan, |_| {})
 }
 
+/// The need the checks before the final section left is no one's to wait for (a look that ran out of budget is kept in the family and goes on in the call): the checks'
+/// section is ended first, so a look still in the open family moves to the thread's record, where it is dropped. A frame of its own (KT13).
+#[inline(never)]
+fn drop_checks_need<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>) {
+    c.call().end();
+    c.call().machine.drop_check_need();
+}
+
 /// [`map_section`] with `between` run after the plan was found whole and before the call is made: the gap in which the spaces are let go and a sibling's free
 /// of a table can land (the host test of the recheck; the kernel passes nothing).
 pub fn map_section_with<M: PhysMem, X: Machine, C: AsCall<M, X>>(
@@ -138,7 +146,7 @@ pub fn map_section_with<M: PhysMem, X: Machine, C: AsCall<M, X>>(
     if let Some(r) = step(&mut || crate::tables_current(c, n, a, plan)) {
         return r;
     }
-    c.call().machine.drop_check_need();
+    drop_checks_need(c);
     between(c);
     let r = crate::proc_call_prebuilt(n, *a, plan.gen, c).unwrap_or(Err((
         Status::BadSyscall,

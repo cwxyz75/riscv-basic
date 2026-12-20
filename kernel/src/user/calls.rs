@@ -1222,7 +1222,10 @@ fn map_attempt(
 ) -> Attempt {
     let planned = map_plan(cx, n, a);
     // (NR9: the plan's checks may have posted a look that ran out of budget; it goes on in the call itself, so its need is dropped and what is left at the end is the call's own)
-    let _ = crate::vmofam::take_need();
+    // (a plan that ended with the refusal carrier keeps its need: `map_plan_held`'s wait for a range call that holds the VMO, NR2)
+    if !matches!(&planned, Err(e) if *e == ksys::refuse()) {
+        let _ = crate::vmofam::take_need();
+    }
     match planned {
         Ok(Some((mut plan, a2))) => map_planned(cx, n, (&mut plan, taken), a2),
         Ok(None) => Attempt::Small,

@@ -55258,7 +55258,7 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
 /// bit, so each try of the clearing compare-and-swap fails about half the time: each call answers OK (it freed the word, which the rewriter's next store gives
 /// back) or ACCESS_DENIED (the word is not the caller's meanwhile), never SHOULD_WAIT. **Once the stores stop** the word is free, the lock takes it and the
 /// unlock frees it. The loop's own bound (the 16 tries, the preemption point, the kill, the interrupt and the deadline) is decided by the kcore model and the
-/// kernel's code; this test is the machine's view: nothing a caller can see is a refusal.
+/// kernel's code; this test is the machine's view: nothing a caller can see is a refusal. A lock whose deadline is far off is interrupted (`thread_interrupt`) and answers INTERRUPTED; the unlock's INTERRUPTED is the same arm of the remake loop (`ksys::settle_step`, host-tested), not interrupted here.
 fn pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock(
 ) -> Outcome {
     let harts = job_use(root_job()?, R::Processors)?.0;
