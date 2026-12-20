@@ -1784,6 +1784,7 @@ pub fn tables_prepare<M: PhysMem, X: Machine>(
     if n != nr::PROCESS_MAP {
         return Ok(None);
     }
+    map_plan_held(c, a)?;
     map_plan(c, a)
 }
 
@@ -1848,6 +1849,33 @@ fn map_plan_check<M: PhysMem, X: Machine>(
     let vmos = c.mem.fam(vid).vmos;
     let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
     Some((tpid, anywhere, vmos.is_large(vid.id)))
+}
+
+/// **A stranger's mapping of a VMO a range call holds waits for the call before any table is built** (NR2), as `map_admit` would after: for a mapping that is planned
+/// (more than `TABLE_CHUNK_PAGES`), the need is posted and the kernel makes the call again once the hold has ended. The late check stays: a hold that began in a later
+/// section is met there, the tables undone and built again. A frame of its own (KT13).
+#[inline(never)]
+fn map_plan_held<M: PhysMem, X: Machine>(
+    c: &mut CallCtx<'_, M, X>,
+    a: &[u64; 6],
+) -> Result<(), Status> {
+    if a[4] / 4096 <= TABLE_CHUNK_PAGES {
+        return Ok(());
+    }
+    let Ok((tpid, vid, _, _, _)) = map_handles(&c.objs, (c.handles, c.job), a) else {
+        return Ok(());
+    };
+    let Some(tjob) = c.procs.job_of(tpid) else {
+        return Ok(());
+    };
+    let vmos = c.mem.fam(vid).vmos;
+    let held = vmos.job_of(vid.id) != Some(tjob) && vmos.busy_for_call(vid.id);
+    // (the section is let go before the plan's own look takes the handle table again: `OBJ` comes before `VMO`)
+    c.end();
+    if held {
+        return Err(Status::Retry);
+    }
+    Ok(())
 }
 
 /// Build the next slice of `plan`'s page tables (charged to its job as they are built): whether all are built. `Err`: the job's limit (QUOTA), the machine's

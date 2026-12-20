@@ -1,13 +1,16 @@
-//! OMM2 (P8): a walk's fence sleepers in the fenced VMO's family, under loom and shuttle. The rules are `kcore::fence`'s, over its `Vec` model of the
-//! list (`VecSleepers`; `klock/tests/waitlist.rs` runs the real list). A mutex stands for the family's `VMO` lock (the fence's mark, the walker, the
-//! list), an atomic for `WALKS_ENDED`, and a second mutex for the donation graph (each sleeper's one edge).
+//! OMM2 (P8), NR2: the sleepers a hold on a VMO keeps off, in the held VMO's family, under loom and shuttle. A hold is a walk over the VMO's mappings or a range
+//! call (a decommit, a shrink, a memory-pressure drop). The rules are `kcore::fence`'s, over its `Vec` model of the
+//! list (`VecSleepers`; `klock/tests/waitlist.rs` runs the real list). A mutex stands for the family's `VMO` lock (the VMO's one holder and its end counter, the
+//! list), and a second mutex for the donation graph (each sleeper's one edge). The family has a second VMO with a sleeper of its own that no end here
+//! may wake.
 //!
-//! * **A walker** has its fence up (the mark and itself as the VMO's walker, one hold). Its last section takes the mark down and bumps `WALKS_ENDED` in
-//!   one hold; its end then collects the VMO's sleepers (a later hold), takes their lends back with the family's lock let go, and clears the walker
+//! * **A holder** has its hold up (the mark and itself as the VMO's holder, one hold). Its last section takes the mark down and bumps the VMO's end counter in
+//!   one hold; its end then collects the VMO's sleepers (a later hold), takes their lends back with the family's lock let go, and clears the holder
 //!   where it is still itself.
-//! * **A second walker** puts its fence up once the first's mark is down (a takeover: it becomes the VMO's walker), then ends as the first.
-//! * **A sleeper**: its access is refused while a mark is up (`seen` = `WALKS_ENDED` read in that hold); then, in one hold, it looks at the counter and the
-//!   walker and links, lending to the walker. A killed sleeper leaves at once: unlinked if no end took it, its lend taken back.
+//! * **A second holder** puts its hold up once the first's mark is down (a takeover: it becomes the VMO's holder), then ends as the first. It is a walk or a
+//!   range call (`second_range_holder`: the same, or run by the idle hart's pass, which names no thread to lend to).
+//! * **A sleeper**: its call is refused while a mark is up (`seen` = the VMO's end counter read in that hold); then, in one hold, it looks at the counter and the
+//!   holder and links, lending to the holder's thread if there is one. A killed sleeper leaves at once: unlinked if no end took it, its lend taken back.
 //!
 //! Checked after every run (every walk ended): no sleeper is left linked (a lost wake); each was woken at most once, by an end after its join; a
 //! sleeper woken by the end of the walker it lent to has had that lend taken back by the end (before any leave); every lend made was revoked exactly
@@ -25,19 +28,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(loom)]
-use loom::{
-    sync::atomic::{AtomicU64, Ordering},
-    sync::Mutex,
-    thread,
-};
+use loom::{sync::Mutex, thread};
 #[cfg(shuttle)]
-use shuttle::{
-    sync::atomic::{AtomicU64, Ordering},
-    sync::Mutex,
-    thread,
-};
+use shuttle::{sync::Mutex, thread};
 
 const VMO: VmoRef = VmoRef { id: 10, uid: 10 };
+const VMO2: VmoRef = VmoRef { id: 11, uid: 11 };
 const W1: u64 = 100;
 const W2: u64 = 200;
 
@@ -47,6 +43,8 @@ struct Fam {
     /// The fence's mark on the VMO, and its walker.
     mark: bool,
     walker: Option<u64>,
+    /// How many holds of the VMO have ended (`Vmo::ended`).
+    ended: u64,
     /// A step counter, and for each record the step of its join and of each wake.
     step: u64,
     joined: Vec<u64>,
@@ -67,7 +65,6 @@ struct Graph {
 
 struct World {
     fam: Mutex<Fam>,
-    ended: AtomicU64,
     graph: Mutex<Graph>,
 }
 
@@ -76,18 +73,21 @@ fn world(sleepers: usize) -> Arc<World> {
     for i in 0..sleepers {
         s.make(i as u64 + 1, VMO);
     }
+    // (a sleeper of the family's other VMO, linked from the start: no end of VMO's is its end)
+    let other = s.make(99, VMO2);
+    s.link(other);
     Arc::new(World {
         fam: Mutex::new(Fam {
             s,
             // (the first walk's fence is up: its first section ran before anyone looked)
             mark: true,
             walker: Some(W1),
+            ended: 0,
             step: 0,
             joined: vec![0; sleepers],
             wakes: vec![Vec::new(); sleepers],
             lent_to: vec![None; sleepers],
         }),
-        ended: AtomicU64::new(0),
         graph: Mutex::new(Graph {
             edge: HashMap::new(),
             made: vec![0; sleepers],
@@ -140,7 +140,7 @@ fn sleeper(w: &World, i: usize) -> bool {
             if !f.mark {
                 return false;
             }
-            w.ended.load(Ordering::SeqCst)
+            f.ended
         };
         thread::yield_now();
         if join(w, i, seen) {
@@ -153,21 +153,21 @@ fn sleeper(w: &World, i: usize) -> bool {
 /// The join: the look and the link in one hold (the control: two holds).
 fn join(w: &World, i: usize, seen: u64) -> bool {
     let mut f = w.fam.lock().unwrap();
-    let now = w.ended.load(Ordering::SeqCst);
-    let walker = f.walker;
+    let now = f.ended;
+    // (a hold is up while the mark is: its thread, or none to lend to)
+    let holder = f.mark.then_some(f.walker);
     if cfg!(feature = "fault-fence-join-split") {
-        if now != seen || walker.is_none() {
+        if now != seen || holder.is_none() {
             return false;
         }
         drop(f);
         thread::yield_now();
         f = w.fam.lock().unwrap();
         f.s.link(i);
-        let wk = walker.unwrap_or(0);
-        linked(w, &mut f, i, wk);
+        linked(w, &mut f, i, holder.flatten());
         return true;
     }
-    match fence::join(&mut f.s, i, walker, (now, seen)) {
+    match fence::join(&mut f.s, i, Some((now, holder)), seen) {
         fence::Join::Joined(wk) => {
             linked(w, &mut f, i, wk);
             true
@@ -177,14 +177,14 @@ fn join(w: &World, i: usize, seen: u64) -> bool {
 }
 
 /// After a link, in its hold: the step noted and the lend made.
-fn linked(w: &World, f: &mut Fam, i: usize, walker: u64) {
+fn linked(w: &World, f: &mut Fam, i: usize, walker: Option<u64>) {
     f.step += 1;
     f.joined[i] = f.step;
     // (a record makes a fresh node at each join: its mark cleared)
     f.s.reset(i);
-    let lent = lend(w, i, walker);
+    let lent = walker.is_some_and(|wk| lend(w, i, wk));
     f.s.set_lent(i, lent);
-    f.lent_to[i] = lent.then_some(walker);
+    f.lent_to[i] = walker.filter(|_| lent);
 }
 
 /// A killed sleeper's leave: off the list if no end took it, its lend taken back.
@@ -205,7 +205,7 @@ fn end_walk(w: &World, me: u64) {
     let last = |w: &World| {
         let mut f = w.fam.lock().unwrap();
         f.mark = false;
-        w.ended.fetch_add(1, Ordering::SeqCst);
+        f.ended += 1;
     };
     if cfg!(feature = "fault-fence-collect-before-bump") {
         collect_all(w, me);
@@ -217,7 +217,7 @@ fn end_walk(w: &World, me: u64) {
         collect_all(w, me);
     }
     let mut f = w.fam.lock().unwrap();
-    if f.walker == Some(me) {
+    if f.walker == Some(me) && !f.mark {
         f.walker = None;
     }
 }
@@ -248,18 +248,24 @@ fn collect_all(w: &World, me: u64) {
     }
 }
 
-/// A second walk of the VMO: its fence goes up if the first's mark is down (else it is refused, as a `Busy` call), then it ends.
-fn second_walker(w: &World) {
+/// A second hold of the VMO, a walk or a range call (`tid`: its thread; none for the idle hart's reclaim pass): it goes up if the first's mark is down (else it is
+/// refused, as a `Busy` call), then it ends.
+fn second_holder(w: &World, tid: Option<u64>) {
     {
         let mut f = w.fam.lock().unwrap();
         if f.mark {
             return;
         }
         f.mark = true;
-        f.walker = Some(W2);
+        f.walker = tid;
     }
     thread::yield_now();
-    end_walk(w, W2);
+    end_walk(w, tid.unwrap_or(0));
+}
+
+/// A second walk of the VMO.
+fn second_walker(w: &World) {
+    second_holder(w, Some(W2));
 }
 
 /// After every thread: no record linked, each woken at most once and after its join, and every lend revoked once (the woken sleepers leave first).
@@ -267,6 +273,12 @@ fn check(w: &World) {
     let n = {
         let f = w.fam.lock().unwrap();
         let n = f.joined.len();
+        // (the other VMO's sleeper is the one after the others: nothing here ended its VMO)
+        let other = f.joined.len();
+        assert!(
+            f.s.linked(other) && !f.s.woken(other),
+            "the sleeper of another VMO of the family was woken by an end that was not its VMO's"
+        );
         for i in 0..n {
             assert!(
                 !f.s.linked(i),
@@ -376,6 +388,29 @@ fn a_second_walker_takes_the_vmo_over() {
         a.join().unwrap();
         b.join().unwrap();
         check(&w);
+    });
+}
+
+/// NR2: the first hold is a range call run by the idle hart's reclaim pass: the VMO is held with no thread to lend to. A sleeper joins it, lends nothing and is
+/// woken by its end all the same (no lend made, none left), beside a second range holder that takes the VMO over.
+#[test]
+fn a_range_holder_naming_no_thread_wakes_its_sleepers_and_lends_nothing() {
+    explore(|| {
+        let w = world(1);
+        w.fam.lock().unwrap().walker = None;
+        let w1 = w.clone();
+        let a = thread::spawn(move || end_walk(&w1, 0));
+        let w2 = w.clone();
+        let b = thread::spawn(move || second_holder(&w2, None));
+        sleeper(&w, 0);
+        a.join().unwrap();
+        b.join().unwrap();
+        check(&w);
+        let g = w.graph.lock().unwrap();
+        assert_eq!(
+            g.made[0], 0,
+            "a lend was made to a hold that names no thread"
+        );
     });
 }
 

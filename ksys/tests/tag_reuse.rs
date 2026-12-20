@@ -348,9 +348,9 @@ fn the_fence_collection_by_an_old_tag_wakes_only_the_old_refs_sleepers() {
     assert!(s.woken(a) && !s.woken(b) && s.linked(b));
 }
 
-/// The fence's join (`kcore::fence::join`, run under the pin `FamPin::of` takes by the tag) reads the walker by `VmoRef`: after the wrap, the family the tag finds
-/// may be a later one, and a walk of its VMO (the same id, another uid) is not the stale ref's: the join answers `NoWalk` and links nothing, so the sleeper
-/// returns and retries (`user::fence::wait`).
+/// The fence's join (`kcore::fence::join`, run under the pin `FamPin::of` takes by the tag) reads the holder by `VmoRef`: after the wrap, the family the tag finds
+/// may be a later one, and a hold of its VMO (the same id, another uid) is not the stale ref's: the join answers `Ended` (the stale ref's VMO is gone) and links
+/// nothing, so the sleeper returns and retries (`user::fence::wait`).
 #[test]
 fn a_fence_join_by_an_old_ref_after_the_wrap_links_nothing() {
     use kcore::fence::{join, Join};
@@ -362,18 +362,27 @@ fn a_fence_join_by_an_old_ref_after_the_wrap_links_nothing() {
     let later = until_tag(&mut acc, tag(old));
     assert_eq!(later.id, old.id);
     let f = acc.family_of(old); // (the pin finds the later family by the tag)
+    f.vmos
+        .protect_begin(later.id)
+        .expect("a hold of the later VMO");
     f.vmos.set_walker(later.id, 77);
     let mut s = VecSleepers::default();
     let (stale, mine) = (s.make(8, old), s.make(9, later));
     assert_eq!(
-        join(&mut s, stale, f.vmos.walker(old), (3, 3)),
-        Join::NoWalk,
-        "the stale ref has no walker in the later family"
+        f.vmos.holder_view(old),
+        None,
+        "the stale ref has no hold in the later family"
+    );
+    assert_eq!(
+        join(&mut s, stale, f.vmos.holder_view(old), 3),
+        Join::Ended,
+        "the stale ref's VMO is gone"
     );
     assert!(!s.linked(stale), "nothing was linked");
+    let (now, _) = f.vmos.holder_view(later).expect("the later VMO");
     assert_eq!(
-        join(&mut s, mine, f.vmos.walker(later), (3, 3)),
-        Join::Joined(77),
+        join(&mut s, mine, f.vmos.holder_view(later), now),
+        Join::Joined(Some(77)),
         "the later ref's own join does link"
     );
 }

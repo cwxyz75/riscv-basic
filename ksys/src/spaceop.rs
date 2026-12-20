@@ -30,7 +30,7 @@ pub fn op_join<S: Sleepers + ?Sized, G: Graph>(
     holder: Option<Tid>,
     sink: &mut dyn FnMut(kcore::donate::Change),
 ) -> Entered {
-    crate::fence::fence_join(s, d, (id, me), holder, (0, 0), sink)
+    crate::fence::fence_join(s, d, (id, me), Some((0, holder.map(Some))), 0, sink)
 }
 
 /// The sleepers of an operation that has ended: up to `out.len()` leave the list, each marked woken last, and their threads are written to `out`. How many; the

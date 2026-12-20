@@ -1,13 +1,14 @@
-//! The threads a walk over a VMO's mappings holds off (T335 slice C, OD283, OD284; OMM2): their records and the rules of their list. Pure: the kernel
+//! The threads a hold on a VMO holds off (T335 slice C, OD283, OD284; OMM2; NR2): their records and the rules of their list. A hold is a walk over the
+//! VMO's mappings or a chunked range call (a decommit, a shrink, a memory-pressure drop). Pure: the kernel
 //! keeps the list (`klock::waitlist::WaitList<FenceSleeper>`, an intrusive list of nodes on the sleepers' own stacks) in the fenced VMO's **family**,
-//! under that family's `VMO` lock, beside the fence's mark (`Vmos::snapshot_fence`, `supply_hold`, `protect_begin`), the walker (`Vmos::set_walker`) and
-//! the bump of `WALKS_ENDED` a walk's last section makes (`kcore::aspace::WALKS_ENDED`). It lends, sleeps and wakes; this decides who joins and who an
+//! under that family's `VMO` lock, beside the VMO's one holder (`Vmos::snapshot_fence`, `supply_hold`, `protect_begin`, `range_begin`; `Vmos::holder_view`)
+//! and the VMO's own end counter (`Vmo::ended`) that a hold's last section bumps. It lends, sleeps and wakes; this decides who joins and who an
 //! end collects.
 //!
-//! * **Join** ([`join`]), in one hold of the family's lock: a thread whose access was refused when `WALKS_ENDED` was `seen` links its node only if the
-//!   counter has not moved since (no walk ended: the one that refused it is still up, since its end bumps the counter in a hold of this same lock) and
-//!   the VMO has a walker. So a sleeper either joins before the bump's hold, and the end's collection (a later hold) finds it, or it looks after the
-//!   bump and sees the counter moved (P8).
+//! * **Join** ([`join`]), in one hold of the family's lock: a thread whose access or call was refused when the VMO's end counter was `seen` links its
+//!   node only if the counter has not moved since (no hold ended: the one that refused it is still up, since its end bumps the counter in a hold of
+//!   this same lock) and the VMO has a holder. So a sleeper either joins before the bump's hold, and the end's collection (a later hold) finds it, or it
+//!   looks after the bump and sees the counter moved (P8).
 //! * **End** ([`collect`]): after the walk's last section, up to `out.len()` linked nodes of the walk's VMOs leave, each marked woken **last**
 //!   (`Release`): the sleeper may free its node as soon as it sees the mark. Their threads are copied out for the ender to wake with the lock let go.
 //! * **Leave** ([`leave`]): the sleeper, after its sleep, under the family's lock: its node leaves if no end took it (a kill woke it).
@@ -141,33 +142,38 @@ pub trait Sleepers {
 /// How a join went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Join {
-    /// `WALKS_ENDED` moved since the access was refused: a walk ended (perhaps another family's: a spurious retry, harmless). Not linked.
+    /// The VMO's end counter moved since the call was refused (a hold of it ended), or the VMO went. Not linked.
     Ended,
-    /// The VMO has no walker (none fences it, or it went). Not linked.
+    /// Nothing holds the VMO (the hold that refused the call ended, or none did). Not linked.
     NoWalk,
-    /// Linked, asleep on the walk of this walker (to lend to, in the same hold).
-    Joined(Tid),
+    /// Linked, asleep on the hold of this thread (to lend to, in the same hold); `None`: held by a thread that cannot be lent to (the idle hart's reclaim
+    /// pass, which cannot be switched out and ends within its bound): the sleeper lends nothing and is woken at the end all the same.
+    Joined(Option<Tid>),
 }
 
-/// Thread of record `id` joins the walk that refused its access when `WALKS_ENDED` was `seen`, the counter being `now` (read in this hold of the
-/// family's lock) and the VMO's walker `walker` (read in it too).
+/// Thread of record `id` joins the hold that refused its call when the VMO's end counter was `seen`, the VMO's counter being `now` and its holder `holder` (both read in
+/// this hold of the family's lock: `Vmos::holder_view`; `None`: the VMO is gone, which is an end). `holder` is `None` when nothing holds the VMO, `Some(None)`
+/// when something does that there is no thread to lend to.
 pub fn join<S: Sleepers + ?Sized>(
     s: &mut S,
     id: S::Id,
-    walker: Option<Tid>,
-    (now, seen): (u64, u64),
+    view: Option<(u64, Option<Option<Tid>>)>,
+    seen: u64,
 ) -> Join {
+    let Some((now, holder)) = view else {
+        return Join::Ended;
+    };
     if now != seen {
         return Join::Ended;
     }
-    let Some(w) = walker else {
+    let Some(w) = holder else {
         return Join::NoWalk;
     };
     s.link(id);
     Join::Joined(w)
 }
 
-/// The walk over `vmos` has ended (its last section bumped `WALKS_ENDED` in an earlier hold of this lock): up to `out.len()` linked records whose VMO is
+/// The hold over `vmos` has ended (its last section bumped the VMOs' end counters in an earlier hold of this lock): up to `out.len()` linked records whose VMO is
 /// one of `vmos` leave the list, each marked woken last, and their threads are written to `out`. How many; the caller wakes them and calls again until a
 /// call fills less than `out`.
 pub fn collect<S: Sleepers + ?Sized>(
