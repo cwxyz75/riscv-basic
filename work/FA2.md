@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: falloc-core
-blocked_by: [FA1, DL2]
+blocked_by: [FA1]
 refs: [FA0, FA1, OD422, LOCK-ALLOW]
 ---
 
