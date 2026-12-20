@@ -57,7 +57,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `streams` (a file's record is its stream), before `sockets`, which adds its own kinds to the bundle.
 
-**Spec amendments this epic needs:** S4-SPEC (the spawn request's bundle and the `Descriptors` startup role), USER-VIEW-SPEC (what a started program inherits),
+**Spec amendments this epic needs:** S4-SPEC (the spawn request's bundle and the `Descriptors` startup role), USER-VIEW-SPEC (what a started program inherits), The drafted text, including sentences in specs this list does not name, is in `docs/records/spec-drafts-2026-12-20.md`; tickets build what it says once the owner has approved it and it is in the specs.
 KERNEL-V1-SPEC (seals).
 
 **Done when** a program started with ten open descriptors of every kind uses them all, and one marked close-on-exec is gone.

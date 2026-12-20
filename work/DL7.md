@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: dynlink
 blocked_by: [DL1]
-refs: [DL0, DL1, DL5, OD423, USER-VIEW-SPEC, S7-SPEC, T147]
+refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147]
 ---
 
 **The owner's rulings (2026-12-17, OD423):** `dlopen` is built now, and **`dlclose` never unloads** (musl's rule).
@@ -35,7 +35,7 @@ refs: [DL0, DL1, DL5, OD423, USER-VIEW-SPEC, S7-SPEC, T147]
    - Keep the modules sorted by base in an `FMap` (falloc), so the lookup is O(log modules), not a scan.
 4. **`dlclose(handle)`** decrements a count and returns 0. **The module stays mapped** for the life of the process, its `fini_array` running at exit like any other module's. Document this in `dlfcn.h`.
 5. **`dlerror()`.** Per-thread, in the TCB (DL5).
-6. **Dynamic TLS** for a module loaded after start: a new DTV entry, with blocks made lazily by `__tls_get_addr` (DL5). The generation counter is bumped under the loader's lock.
+6. **Dynamic TLS** for a module loaded after start (DL5 (3), OD441, musl's design): a new DTV entry, with the module's block made for every existing thread by `dlopen` itself, in one fallible allocation, before the module is published. `__tls_get_addr` never allocates. A refusal fails the `dlopen` (NULL, `dlerror` says out of memory) and leaves the module unloaded; no thread ends. The generation counter is bumped under the loader's lock. The walk over the threads is the caller's own cost, in user space, outside any kernel lock.
 7. **The oracles:**
    - Lua with `LUA_USE_DLOPEN` and a small C module in the boot image (`lib/lua/hello.so`);
    - SQLite with load-extension enabled and a small extension (a SQL function).
@@ -48,5 +48,6 @@ refs: [DL0, DL1, DL5, OD423, USER-VIEW-SPEC, S7-SPEC, T147]
   - `lua_requires_a_c_module`;
   - `sqlite_loads_an_extension`;
   - `a_module_with_a_missing_dependency_fails_dlopen_with_dlerror`;
+  - `dlopen_of_a_tls_module_gives_every_existing_thread_its_block` (threads made before and after the `dlopen` each read their own initial value);
   - `dlclose_keeps_the_module_mapped`.
 - **Host:** the scope rules (GLOBAL, LOCAL, NEXT) on the resolver from DL1.

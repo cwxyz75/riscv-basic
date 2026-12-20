@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: signals
 blocked_by: [FA0]
-refs: [DL0, DL2, OD423, USER-VIEW-SPEC]
+refs: [DL0, DL2, OD423, OD441, USER-VIEW-SPEC]
 ---
 
 ## Today (research of 2026-12-17)
@@ -35,21 +35,24 @@ refs: [DL0, DL2, OD423, USER-VIEW-SPEC]
    - Each module gets a fixed offset in the block, and its `.tdata` image is copied with `.tbss` zeroed.
    - This serves the local-exec and initial-exec models.
    - The block's size is fixed when the process starts. A thread's block is made at `pthread_create` and `thread_spawn` from that size, failing with NO_MEMORY (falloc).
-3. **Dynamic TLS.** A DTV per thread (generation plus per-module pointers) and `__tls_get_addr(module, offset)` for the general-dynamic and local-dynamic models. Modules loaded by `dlopen` (DL7) get their blocks **lazily** at first access in each thread:
-   - allocated fallibly;
-   - on refusal, `__tls_get_addr` cannot return an error, so the thread is ended with a named fault (`##ABORT tls`), the C behaviour.
-   - Check that this is acceptable for daemons under falloc. If it isn't, daemons don't `dlopen` modules with TLS, which is a rule DL8's check can enforce.
+3. **Dynamic TLS, musl's design (OD441).** A DTV per thread (generation plus per-module pointers) and `__tls_get_addr(module, offset)` for the general-dynamic and local-dynamic models. Nothing is made lazily:
+   - **At `dlopen`** (DL7) of a module with TLS, the loader makes, in one fallible allocation, the module's block and a DTV big enough for the new module count for every thread the process has, then installs them in each thread under the loader's lock and the thread list's lock. A refusal fails the `dlopen` before anything is installed: NULL, `dlerror` says out of memory, and the module is not loaded.
+   - **At `pthread_create` and `thread_spawn`**, the new thread's allocation holds its static block and a block and DTV entry for every module loaded at that moment (taken under the same locks, so a `dlopen` racing a thread start covers it once). A refusal fails the creation: `pthread_create` returns EAGAIN.
+   - **`__tls_get_addr` never allocates**, so it cannot fail and needs no fault path. No thread or process ends for TLS.
+   - The walk at `dlopen` is over the process's own threads: the caller's own cost, bounded by the threads it made, done in user space outside any kernel lock. Keep the threads on an intrusive list in `libos`, so the walk needs no lookup.
+   - Daemons under falloc may `dlopen` like any program: a refusal is an ordinary failing call (OD422).
 4. **Rust.** The pinned nightly has `#[thread_local]` and `has-thread-local` (DL2's target). Rust code may use it for per-thread state. errno and the TCB fields keep their accessor functions (`__errno_location`), so the C ABI is the boundary.
 5. **`fork`.** The child keeps the parent's thread's layout. Only the calling thread survives (POSIX).
 
 ## Acceptance
 
-- **Host:** the layout calculator (module offsets, alignment, the DTV generation rules) is pure: tested against hand-computed layouts, including alignment greater than 16 and an empty `.tdata` with a `.tbss`.
+- **Host:** the layout calculator (module offsets, alignment, the DTV generation rules, the size of the one allocation `dlopen` makes for N threads) is pure: tested against hand-computed layouts, including alignment greater than 16 and an empty `.tdata` with a `.tbss`.
 - **Suite:**
   - a C program with `_Thread_local` variables in several threads, each seeing its own value;
   - a Rust program with `#[thread_local]`;
   - errno per thread with 8 threads.
   - DL7 adds the `dlopen` case.
+  - `dlopen_with_tls_under_a_refused_allocation_fails_and_loads_nothing` and `pthread_create_under_a_refused_tls_allocation_fails_with_eagain` (failalloc): every thread lives on, and the module is absent from `dladdr`.
 - **Docs:** the TCB layout in SYSCALLS.md's thread section, or the libos ABI document DL6 writes.
 
 **2026-12-20 (OD433).** Moved to the `signals` epic, as its first user-space ticket: the per-thread mask, pending set, depth, alternate stack and restart mark (SGN2) live in the thread control block this ticket lays out. Leave named room for them, and let SGN2 fill it, so the block is laid out once. It still needs only DL2, which is done.

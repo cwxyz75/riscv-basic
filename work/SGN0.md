@@ -66,6 +66,6 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `falloc`, so the process server is built on fallible types; before `dynlink`, whose `libos.so` fixes a versioned surface over libc, the thread block and the signal frame.
 
-**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block).
+**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The drafted text, including sentences in specs this list does not name, is in `docs/records/spec-drafts-2026-12-20.md`; tickets build what it says once the owner has approved it and it is in the specs.
 
 **Done when** SIG4's acceptance holds: `alarm` stops a loop; a SIGSEGV handler repairs a mapping and returns; Ctrl-C ends a three-process pipeline and not the shell; Ctrl-Z stops it and `fg` resumes it; `kill(-pgrp)` reaches every member.

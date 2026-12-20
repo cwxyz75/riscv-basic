@@ -24,7 +24,7 @@ Paths: full, `call_reply` (`ksys/src/wait.rs:1542`, `kernel/src/user/waits.rs:13
 3. **A reply that arrived in between** (`Interrupt::Take`): take it once more and succeed. This is bounded: the reply is there, or the peer is gone.
 4. **Telling the caller.** The status stays TIMED_OUT. `a1` is 1 when the request was withdrawn and its handles are back in their slots, else 0. Set it on **every** TIMED_OUT, the hot path's and `channel_call_resume`'s included. NOT_DELIVERED is not used here: callers read it as an interrupt.
 5. `rt::rpc`: `CallError::TimedOut { delivered: bool }`, and `sent()` uses it, or callers would treat returned handles as gone.
-6. **A deadline of 0** never waits, so the request would always come back: refuse it with INVALID_ARGS. Fix the one test that sends it (`suite.rs:11694`) and check for other callers.
+6. **A deadline of 0** never waits, so the request would always come back: refuse it with INVALID_ARGS, for `channel_call` and `channel_call_resume` both (OD440). A request that came back unread was never seen, so a client may send it again as a new call. Fix the one test that sends it (`suite.rs:11694`) and check for other callers.
 7. A killed caller's handles go with its table, as now.
 
 ## Acceptance

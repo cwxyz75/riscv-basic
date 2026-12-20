@@ -64,6 +64,6 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `ipc-kernel`, before `falloc`, so FA10 to FA13 convert the network code in its final shape.
 
-**Spec amendments this epic needs:** S9-SPEC 4.4, 6, 8.2 to 8.5, 9.2 to 9.4; NET-SPEC 5.5 (the doorbell, and T357's correction) and 7.5; USER-VIEW-SPEC 8 and 15 (`/run`); S4-SPEC 7 (socket nodes).
+**Spec amendments this epic needs:** S9-SPEC 4.4, 6, 8.2 to 8.5, 9.2 to 9.4; NET-SPEC 5.5 (the doorbell, and T357's correction) and 7.5; USER-VIEW-SPEC 8 and 15 (`/run`); S4-SPEC 7 (socket nodes). The drafted text, including sentences in specs this list does not name, is in `docs/records/spec-drafts-2026-12-20.md`; tickets build what it says once the owner has approved it and it is in the specs.
 
 **Done when** a pre-forked server's workers all accept from one listener, a child can finish its parent's connection, and no notice code for a stream's state is left.

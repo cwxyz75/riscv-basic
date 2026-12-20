@@ -37,7 +37,7 @@ refs: [DSC0, OD118, OD389, OD408, T136, DL1, S4-SPEC]
    Agree the role's number with DL1's `ProgramImage` and `LoaderService` in `proto::startup`.
 4. **The receiver** (`libc/src/start.rs`) reads to the end of the channel before `main`. A record for 0 to 2 wins over the stream roles, which stay for Rust programs. Epoll records are rebuilt last, by descriptor number; a registration whose descriptor did not come is dropped, as a close would do.
 5. **`posix_spawn`:** run the file actions on a copy of the table made by `for_exec`, then bundle the copy: `addopen`, `addclose`, `adddup2` on any number, `addchdir_np`, and `POSIX_SPAWN_CLOEXEC_DEFAULT`'s absence documented. A failing action fails the call with its errno before anything starts.
-6. **Working directory:** send it as a handle in the bundle, so a `chdir` is followed. T136 (2)'s first half is struck.
+6. **Working directory:** send it in the bundle as its handle and its root-relative path (USER-VIEW-SPEC 5: the cwd is a path plus its handle; `getcwd` reads the path), so a `chdir` is followed. This replaces OD118's "Its working directory is the asker's starting one" for programs started from C (OD439). T136 (2)'s first half is struck.
 7. The `file:` forms of the environment variables, which libc writes for its children, go. **`tty` stays:** the shell is a Rust program, sends no bundle, and sets it for what it starts (`sh.rs:1977-1980`; read by `basic.rs:175` and `libc/src/start.rs:60`). Network sockets are added by SKT3; until then they are left out of the bundle.
 
 **What this does to authority.** The program gives away only handles it holds. An already open file passes whatever the shell's mounts say, as on Unix. Write this in USER-VIEW-SPEC's amendment.

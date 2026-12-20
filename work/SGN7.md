@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: signals
 blocked_by: [SGN4, SGN6]
-refs: [SGN0, OD377, OD399, SIG2, T137, T149]
+refs: [SGN0, OD377, OD399, OD441, SIG2, T137, T149]
 ---
 
 ## Today
@@ -17,7 +17,7 @@ refs: [SGN0, OD377, OD399, SIG2, T137, T149]
 
 ## The change
 
-1. **`KILL(target, signal)`**: target is a PID, a group, the caller's group or everyone in scope. Walk the target's own list, at most 256 members a turn, and go on from a cursor after serving others.
+1. **`KILL(target, signal)`**: target is a PID, a group, the caller's group or everyone in view: the caller's scope and the scopes nested inside it (OD441; walked from the scope's own member list and its list of nested scopes, SGN6 (4)). Walk the target's own list, at most 256 members a turn, and go on from a cursor after serving others.
    For each: SIGKILL, SIGSTOP, SIGCONT and default actions are applied with the process handle the server holds; a caught one is added to the entry's pending set and **pushed** on its connection. The set is the truth, and a signal leaves it **when libc acknowledges the push**, not when it is sent. If the connection is full, push when it is WRITABLE again. Nothing is dropped.
 2. **What libc tells the server:** caught, ignored and blocked-by-all sets, in a call that ends before `sigaction` returns. So a default SIGTERM ends a program that never made a signal thread.
 3. `setpgid`, `getpgid`, `setsid`, `getsid` with POSIX's checks, from the entry and its lists.
@@ -26,7 +26,7 @@ refs: [SGN0, OD377, OD399, SIG2, T137, T149]
 5. **Orphans** go to the session's leader's starter (sessiond), by splicing the child list, and it reaps on their event. `getppid` changes by the event.
 6. `CHILDREN`'s lock: a map under a lock held for a lookup only, with each waiter on its own futex, so `waitpid(-1)` in two threads wakes one.
 7. Delete the shell's broker signal path, the signal byte channel and its role, `FORWARD_TO`, and `reactor.rs`'s leader and follower code. A `fork` child now hears signals.
-8. `SO_PEERCRED` and `SCM_CREDENTIALS` (SKT8 item 7) by `TICKET` and `WHO`; `pidfd_open` of others in scope, and `waitid` and `waitpid` with a group (DSC5).
+8. `SO_PEERCRED` and `SCM_CREDENTIALS` (SKT8 item 7) by `TICKET` and `WHO`; `pidfd_open` of others in view (the caller's scope or one nested inside it, OD441), and `waitid` and `waitpid` with a group (DSC5).
 
 ## Acceptance
 

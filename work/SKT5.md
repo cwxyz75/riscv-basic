@@ -8,7 +8,7 @@ complexity: M
 change_risk: L
 epic: sockets
 blocked_by: [SKT1]
-refs: [SKT0, T100, S9-SPEC]
+refs: [SKT0, OD442, T100, S9-SPEC]
 ---
 
 ## Today
@@ -19,7 +19,7 @@ refs: [SKT0, T100, S9-SPEC]
 
 1. **`CONNECT_UDP`**, a call: `netcore` keeps the peer in the endpoint and drops others' datagrams before they are queued, counting them. Connecting to `AF_UNSPEC` clears it. Datagrams already queued stay, as on Linux, and libc's own check goes.
 2. The endpoint table's lookup becomes: exact (local, remote), then wildcard, both by map.
-3. **Errors:** a "port unreachable" for a connected endpoint sets a user bit on its channel and the pending error, taken by `QUERY` (SKT1). `netcore` sends that ICMP message for its own closed ports, loopback included, rate-limited as Linux does (one a second per peer after a burst of six).
+3. **Errors:** a "port unreachable" for a connected endpoint sets a user bit on its channel and the pending error, taken by `QUERY` (SKT1). `netd` lowers the bit when `QUERY` takes the error, as Linux clears `POLLERR` once `SO_ERROR` is read (OD442 (3)). `netcore` sends that ICMP message for its own closed ports, loopback included, rate-limited as Linux does (one a second per peer after a burst of six).
 4. **Receive:** read the channel straight into the caller's buffer with a vector: the 16-byte header apart, the payload in place. `MSG_PEEK` uses the channel peek (IPK3). `MSG_TRUNC` returns the real length.
 
 ## Acceptance

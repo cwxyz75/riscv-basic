@@ -57,7 +57,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `descriptors`, right before `sockets`.
 
-**Spec amendments this epic needs:** KERNEL-V1-SPEC 2.5 (the queued-bytes row goes) and 4.7 (what a socket charges), its call section (timeouts), and the list of calls.
+**Spec amendments this epic needs:** KERNEL-V1-SPEC 2.5 (the queued-bytes row goes) and 4.7 (what a socket charges), its call section (timeouts), and the list of calls. The drafted text, including sentences in specs this list does not name, is in `docs/records/spec-drafts-2026-12-20.md`; tickets build what it says once the owner has approved it and it is in the specs.
 **ABI:** a major version, since WRITABLE's meaning, a timeout's effect and default rights change.
 
 **Done when** no kernel path reads or writes a system-wide count of queued bytes, and a socket write is never refused for a quota while the socket is empty.

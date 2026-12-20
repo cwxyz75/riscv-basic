@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: sockets
 blocked_by: [IPK0]
-refs: [SKT0, OD378, OD380, OD397, T357, IPK1, NET-SPEC]
+refs: [SKT0, OD378, OD380, OD386, OD397, OD442, T357, IPK1, NET-SPEC]
 ---
 
 ## Today
@@ -19,7 +19,7 @@ A ring between processes is a VMO, a channel and a separate event for each side,
 
 1. **`ChannelBell`** in `rt::ring`: ring is `object_signal_peer(channel, 0, bit)`; the sleeper binds its own end for `bit | PEER_CLOSED` with EDGE, so it need not clear the bit and each ring is an edge (IPK1). The flag protocol of `kcore::ring` is unchanged.
 2. Move `netd` and `netdrv`, then blkd and its clients. Their setup passes one handle less a side. Delete `EventBell`.
-3. `netdrv`'s 10 ms safety poll (OD386 kept it): with the edge bound before the flag is raised and the ring rechecked after, name the case it still covers. If there is none, delete it and say so to the owner in the PR; if there is one, fix that case with its event.
+3. **`netdrv`'s 10 ms safety poll stays** (the owner's, OD386; OD442 (7)). Do not delete or change it: moving the bell leaves it as it is, and NET-SPEC's amendment of 2026-12-14 on it stands.
 4. NET-SPEC 5.5's amendment: the producer rings whenever the consumer's flag reads 1. Close T357.
 
 ## Acceptance
