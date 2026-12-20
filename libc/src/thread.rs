@@ -33,7 +33,13 @@ static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
 /// The handles of threads that have called `exit_thread` and were not yet seen ended (TERMINATED: the kernel frees a thread's stack as it ends, after
 /// the library stopped counting it). `fork` waits for each, so that the regions it lists are the ones that will be there when it clones them.
 /// Room for every push is made by `pthread_create` (capacity at least the entries plus the threads that will still push), so an ending thread
-/// allocates nothing. An ending thread also closes the entries it finds ended already, so the list holds only threads in their last instants.
+/// allocates nothing. An ending thread also closes the entries it finds ended already, so the list holds only threads in their last instants (the last
+/// thread to end keeps its entry until the next ending or a `fork`: at most one more handle).
+///
+/// **Lock order (CONCURRENCY.md rules 5 to 7): a leaf.** Taken only by `pthread_create` (to reserve room), by an ending thread (to reap and push) and by
+/// `fork` (to drain, while the process has one thread and no one else to take it); nothing else is taken while it is held but the kernel's non-blocking
+/// `object_signals` and `handle_close`, and it is not taken from a signal handler. It is per process and per thread create and end, a path that already
+/// makes a kernel call each, so its cost is a few instructions beside them.
 static EXITING: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
 
 /// Whether the process has only its main thread (the `fork` shim's test).
@@ -299,7 +305,12 @@ pub unsafe extern "C" fn pthread_create(
             (*t).state.store(DETACHED, Ordering::SeqCst);
             (*t).fork_handle = handle;
             *out = 0;
-            let _ = rt::sys::thread_resume(handle);
+            if rt::sys::thread_resume(handle).status != 0 {
+                // (it ended without running a line: its process is being killed; nothing else holds `t`)
+                OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
+                rt::sys::handle_close(handle);
+                drop(Box::from_raw(t));
+            }
             return EAGAIN;
         }
         (*t).fork_handle = dup.a1 as u64;

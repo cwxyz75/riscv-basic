@@ -63,6 +63,8 @@ pub enum NetError {
     Sys(i32),
     Stack(i32),
     TimedOut,
+    /// The wait was interrupted (a signal): the call did not finish (NR13: the C library's `EINTR`, never `EAGAIN`).
+    Interrupted,
     Closed,
     Garbled,
 }
@@ -132,7 +134,9 @@ impl Net {
                     sys::handle_close(h);
                 }
                 let s = e.status();
-                if s == Status::TimedOut.code() || s == Status::Interrupted.code() {
+                if s == Status::Interrupted.code() {
+                    Err(NetError::Interrupted)
+                } else if s == Status::TimedOut.code() {
                     Err(NetError::TimedOut)
                 } else if s == Status::PeerClosed.code()
                     || (s == Status::BadHandle.code() && self.is_gone())

@@ -16,6 +16,8 @@ pub enum RandomError {
     NotSeeded,
     /// A read that does not wait (`fill_nowait`) found the generator not seeded yet: ask again later (the C library's `EAGAIN`).
     Seeding,
+    /// The wait was interrupted (a signal): the C library's `EINTR`.
+    Interrupted,
     TimedOut,
     Closed,
     Garbled,
@@ -73,13 +75,16 @@ impl Random {
                     RandomError::Sys(w.status)
                 });
             }
+            let mut buf: Vec<u8> = alloc::vec![0u8; 8 + pr::MAX_READ];
             loop {
                 let wait =
                     sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
+                if wait.status == Status::Interrupted.code() {
+                    return Err(RandomError::Interrupted);
+                }
                 if wait.status != 0 {
                     return Err(RandomError::TimedOut);
                 }
-                let mut buf: Vec<u8> = alloc::vec![0u8; 8 + pr::MAX_READ];
                 let rd = sys::channel_read(
                     self.ch,
                     buf.as_mut_ptr(),

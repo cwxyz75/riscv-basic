@@ -71,6 +71,10 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: u32) -> 
             errno::set(11); // EAGAIN: not seeded yet
             (-1, true)
         }
+        Err(RandomError::Interrupted) => {
+            errno::set(4); // EINTR (the request is still the service's: its late answer is dropped by the next call's txid check)
+            (-1, true)
+        }
         Err(RandomError::NotSeeded) => {
             errno::set(5); // EIO: it cannot be
             (-1, true)

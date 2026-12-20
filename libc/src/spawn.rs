@@ -179,11 +179,11 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         g.over(serial);
         return true;
     }
-    let up = sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0;
-    // a stopped child that is not stopped now has gone on: its RESUMED signal rose (NR13), which is what this packet is, so nobody asks the stopped
-    // children whether they went on
-    if !up && c.stops.stopped() {
-        c.stops.look(false);
+    let word = sys::object_signals(c.h).a1 as u32;
+    let up = word & signals::STOPPED != 0;
+    // a stopped child whose RESUMED signal is up and STOPPED is not has gone on (NR13), which is what this packet is, so nobody asks the stopped children
+    // whether they went on. (A child that was killed while stopped shows TERMINATED only: that is no going on.)
+    if !up && word & signals::RESUMED != 0 && c.stops.heard_resume() {
         let from = child_sender(c, CLD_CONTINUED, SIGCONT);
         g.hold(serial);
         crate::sig::child_stopped_or_continued(from);

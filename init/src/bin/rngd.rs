@@ -247,8 +247,12 @@ enum Finish {
 enum Conn {
     /// The published name's listener: forwarded opens arrive here.
     Listener,
-    Client,
+    /// A client, by a number of its own (a connection's key may be used again after it ends: a held read names the client it came from, not only the key).
+    Client(u64),
 }
+
+/// The reads one client may have held for the seed.
+const MAX_HELD: usize = 8;
 
 /// The port key of the device's interrupt (the top bit set, as keys of a server's own are).
 const KEY_IRQ: u64 = 1 << 63;
@@ -264,11 +268,17 @@ struct Rngd {
     gate: Gate,
     /// Reads that came before the seed and wait for it (`OP_READ`).
     waiting: Vec<Waiting>,
+    /// Clients so far (the number of the next).
+    clients: u64,
+    /// The first seed was asked for again after a failure.
+    retried: bool,
 }
 
 /// A read that waits for the seed.
 struct Waiting {
     rq: Req,
+    /// The client that asked.
+    client: u64,
     txid: u32,
     n: usize,
 }
@@ -333,18 +343,36 @@ impl Rngd {
         }
         let waiting = core::mem::take(&mut self.waiting);
         for w in waiting {
-            self.serve(w.rq, w.txid, w.n);
+            // (a client that ended while it waited has nothing to be told; one whose key is another's now is not told either)
+            if matches!(self.core.conn(w.rq.key), Some(Conn::Client(c)) if *c == w.client) {
+                self.serve(w.rq, w.txid, w.n);
+            }
         }
     }
 
     /// A read of the device failed. Before the first seed that is the end of hope for it: the reads that waited, and every later one, get `NOT_SEEDED`. After it,
     /// the generator goes on with what it has.
     fn pull_failed(&mut self) {
+        if self.gate.admit(true) == Admit::Serve {
+            return;
+        }
+        // one more ask, after the device is reset, before giving up for the boot (a device slow at boot): an event of the port again, not a poll
+        if !self.retried {
+            self.retried = true;
+            if let Some(dev) = self.dev.as_mut() {
+                dev.broken = true;
+            }
+            if self.begin_pull() {
+                return;
+            }
+        }
         if !self.gate.failed() {
             return;
         }
         for w in core::mem::take(&mut self.waiting) {
-            self.reply_status(w.rq, w.txid, pr::status::NOT_SEEDED);
+            if matches!(self.core.conn(w.rq.key), Some(Conn::Client(c)) if *c == w.client) {
+                self.reply_status(w.rq, w.txid, pr::status::NOT_SEEDED);
+            }
         }
     }
 
@@ -409,7 +437,12 @@ impl Service for Rngd {
                 sys::handle_close(hs[0]);
                 return;
             };
-            if self.core.add_conn(hs[0], account, Conn::Client).is_none() {
+            self.clients += 1;
+            if self
+                .core
+                .add_conn(hs[0], account, Conn::Client(self.clients))
+                .is_none()
+            {
                 sys::handle_close(hs[0]);
                 let _ = self.core.accounts().close(account);
             }
@@ -441,6 +474,10 @@ impl Service for Rngd {
             self.served = 0;
             self.begin_pull();
         }
+        let client = match self.core.conn(key) {
+            Some(Conn::Client(c)) => *c,
+            _ => return,
+        };
         match self.gate.admit(pr::is_nowait(msg)) {
             Admit::Serve => self.serve(rq, txid, n),
             Admit::Cannot => self.reply_status(rq, txid, pr::status::NOT_SEEDED),
@@ -448,7 +485,18 @@ impl Service for Rngd {
             Admit::Hold if self.waiting.try_reserve(1).is_err() => {
                 self.reply_status(rq, txid, pr::status::NO_MEMORY)
             }
-            Admit::Hold => self.waiting.push(Waiting { rq, txid, n }),
+            // (a client that holds `MAX_HELD` reads already is not served more: no one's reads fill the heap while the seed is on its way)
+            Admit::Hold
+                if self.waiting.iter().filter(|w| w.client == client).count() >= MAX_HELD =>
+            {
+                self.reply_status(rq, txid, pr::status::NO_MEMORY)
+            }
+            Admit::Hold => self.waiting.push(Waiting {
+                rq,
+                client,
+                txid,
+                n,
+            }),
         }
     }
 
@@ -513,6 +561,8 @@ pub fn app_main() -> i32 {
         inflight: None,
         gate: Gate::new(false),
         waiting: Vec::new(),
+        clients: 0,
+        retried: false,
     };
     // the device's interrupt is an event of the port, and the first read is asked for now; the service publishes at once and answers when the seed comes
     if let Some(dev) = d.dev.as_ref() {

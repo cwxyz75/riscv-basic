@@ -459,7 +459,6 @@ static int pipequota(void) {
         ssize_t n = write(fds[1], buf, sizeof buf);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         if (n > 0) { total += n; continue; }
-        if (total == 0 && i == 0 && errno != ENOBUFS) return 2;
         if (errno != ENOBUFS) return 3;
         long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
         return ms < 500 ? 0 : 4;
@@ -475,6 +474,18 @@ static void *raiser(void *a) {
     raise(SIGUSR1);
     return a;
 }
+/* NR13: a blocked SIGALRM from `alarm` is what `sigwait` waits for, with nothing else to wake it; and a raise before the program's first wait is not lost. */
+static int alarmwait(void) {
+    sigset_t set;
+    int sig = 0;
+    sigemptyset(&set);
+    sigaddset(&set, SIGALRM);
+    if (sigprocmask(SIG_BLOCK, &set, NULL)) return 1;
+    alarm(1);
+    if (sigwait(&set, &sig) != 0 || sig != SIGALRM) return 2;
+    return 0;
+}
+
 static int sigwaitevent(void) {
     sigset_t set;
     sigemptyset(&set);
@@ -513,6 +524,7 @@ int fork_test(const char *which) {
     if (!strcmp(which, "contwait")) return contwait();
     if (!strcmp(which, "shellwait")) return shellwait();
     if (!strcmp(which, "sigwaitevent")) return sigwaitevent();
+    if (!strcmp(which, "alarmwait")) return alarmwait();
     if (!strcmp(which, "pipequota")) return pipequota();
     return 90;
 }

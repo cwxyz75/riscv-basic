@@ -50,10 +50,20 @@ impl Stops {
         if core::mem::take(&mut self.ahead) && (self.stopped || !up) {
             return false;
         }
-        if up {
-            self.record();
+        if !up {
+            // (the stop is over, and its going on is `heard_resume`'s: this packet is for nothing left to tell)
+            return false;
         }
+        self.record();
         true
+    }
+
+    /// A packet came and the child's RESUMED signal is up while STOPPED is not: true if that is the going on of the stop recorded (`SIGCHLD`). It is the
+    /// one way a going on is heard (NR13), by whichever port gets there first, and it settles the stop: a packet of the same stop that comes later, from
+    /// the other port, tells of nothing (`ahead` is cleared).
+    pub fn heard_resume(&mut self) -> bool {
+        self.ahead = false;
+        self.look(false)
     }
 
     /// A set's port gave a stop's packet, and `up` is the child's STOPPED signal now: true if that records a stop.

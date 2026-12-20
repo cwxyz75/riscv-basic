@@ -142,22 +142,13 @@ fn errno_of_net(e: NetError) -> c_int {
         // (the caller's own deadline passed: an SO_RCVTIMEO or SO_SNDTIMEO that expired, or a timed call. The library makes none of its own, so this
         // is the only way to EAGAIN here (NR13, S9-SPEC); the stack's own TIMED_OUT, a connect it gave up on, is `Stack(11)`: ETIMEDOUT)
         NetError::TimedOut => EAGAIN,
+        NetError::Interrupted => EINTR,
         NetError::Closed => ENETDOWN,
         NetError::Garbled => EINVAL,
     }
 }
 
 // ---------------------------------------------------------------------------------------------------- the descriptor
-
-/// `bind`, `listen` and the opening of a datagram socket's endpoint never answer `EAGAIN` (POSIX gives them none, and the library sets no deadline): the one
-/// way a request to the stack ends with a deadline's expiry is the call being interrupted, which is `EINTR`.
-fn not_again(e: c_int) -> c_int {
-    if e == EAGAIN {
-        EINTR
-    } else {
-        e
-    }
-}
 
 /// `errno_of_net` for a call on a stream (a connect under way, a read, a write): the stack that is gone ends the connection, which is reset.
 fn errno_of_stream(e: NetError) -> c_int {
@@ -406,7 +397,7 @@ pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int
                 sock.publish(Some(Arc::new(Ep::Udp(ep))));
                 0
             }
-            Err(e) => fail(not_again(e)),
+            Err(e) => fail(e),
         }
     } else {
         sock.shared.lock().bound = Some((a, port));
@@ -421,7 +412,7 @@ fn ensure_udp(sock: &SockObj) -> Result<(), c_int> {
     }
     let _ctl = sock.ctl.lock();
     if sock.endpoint().is_none() {
-        let ep = with_net(|n| n.open_udp(0, 0, NEVER)).map_err(not_again)?;
+        let ep = with_net(|n| n.open_udp(0, 0, NEVER))?;
         sock.shared.lock().bound = Some(([0; 4], ep.port));
         sock.publish(Some(Arc::new(Ep::Udp(ep))));
     }
@@ -542,7 +533,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
             sock.publish(Some(Arc::new(Ep::Listener(l))));
             0
         }
-        Err(e) => fail(not_again(e)),
+        Err(e) => fail(e),
     }
 }
 
@@ -711,6 +702,7 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
                             return failn(match e {
                                 // (the send timeout the program set ran out: POSIX's EAGAIN)
                                 NetError::TimedOut => EAGAIN,
+                                NetError::Interrupted => EINTR,
                                 NetError::Closed => ECONNRESET,
                                 _ if st.was_reset() && e == NetError::Stack(12) => ECONNRESET,
                                 _ => EPIPE,

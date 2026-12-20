@@ -260,9 +260,14 @@ pub fn ring() {
 }
 
 /// Tell the waiters of a change that did not come through the port.
+///
+/// With no port yet there is no one parked on it, but a thread that is about to open it has read the count: the count is bumped all the same, so that its
+/// wait sees the change and does not park on it (a `raise` before the first wait of a program must not be lost, NR13).
 pub fn changed() {
     if let Some(env) = made() {
         waitcore::changed(&env);
+    } else {
+        CHANGES.fetch_add(1, Ordering::SeqCst);
     }
 }
 

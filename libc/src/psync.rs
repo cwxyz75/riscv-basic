@@ -554,12 +554,7 @@ static NAMED: Mutex<Vec<Named>> = Mutex::new(Vec::new());
 
 /// `/tmp/sem.NAME` for a semaphore `name` (`/NAME`, one slash, first, then at least one character), NUL terminated; the errno if the name is no good.
 fn named_path(name: *const c_char) -> Result<(Vec<u8>, Vec<u8>), c_int> {
-    let r = named_path_in(name, b"/tmp/sem.")?;
-    // (room for the creator's temporary name: `sem.NAME.<pid>.<n>`, at most 22 bytes more)
-    if r.1.len() - 1 + 4 + 22 > NAME_MAX {
-        return Err(ENAMETOOLONG);
-    }
-    Ok(r)
+    named_path_in(name, b"/tmp/sem.")
 }
 
 /// `prefix` and the name's part after its slash, NUL terminated (`named_path`'s rule, for another family of names).
@@ -628,16 +623,16 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
 /// taken meanwhile (EXISTS: the temporary file is gone and the winner's file is the one to open); the errno otherwise, with nothing left behind.
 unsafe fn publish(path: &[u8], value: c_uint) -> Result<Option<*mut c_void>, c_int> {
     static MADE: AtomicU64 = AtomicU64::new(0);
-    // path is `/tmp/sem.NAME\0`: the temporary is `/tmp/sem.NAME.<pid>.<n>` (a name `sem_open` bounds so that it fits: `named_path`)
+    // the temporary is `/tmp/.semnew.<pid>.<n>`: a name no `sem_open` name maps to (those are `/tmp/sem.NAME`), so no opener meets a half-made one, and its
+    // length does not depend on the semaphore's name. (A creator that dies between the create and the rename leaves its temporary in `/tmp`, which is memory.)
     let mut tmp = Vec::new();
-    if tmp.try_reserve(path.len() + 24).is_err() {
+    if tmp.try_reserve(48).is_err() {
         return Err(ENOMEM);
     }
-    tmp.extend_from_slice(&path[..path.len() - 1]);
     let n = MADE.fetch_add(1, Ordering::Relaxed);
     let _ = core::fmt::Write::write_fmt(
         &mut ByteSink(&mut tmp),
-        format_args!(".{}.{}", crate::sig::getpid(), n),
+        format_args!("/tmp/.semnew.{}.{}", crate::sig::getpid(), n),
     );
     let whole = tmp.clone();
     tmp.push(0);
@@ -729,7 +724,7 @@ pub unsafe extern "C" fn sem_open(
         n.refs += 1;
         return n.sem as *mut Sem;
     }
-    // A semaphore is published whole (NR13): the creator makes `/tmp/sem.NAME.<pid>.<n>`, sizes it, maps it and initialises the semaphore (the mark last), and then
+    // A semaphore is published whole (NR13): the creator makes `/tmp/.semnew.<pid>.<n>`, sizes it, maps it and initialises the semaphore (the mark last), and then
     // renames it onto `/tmp/sem.NAME` without replacing, so a file under the name is always complete and an opener never waits for one. Each round of the loop
     // follows another process's progress (a create that won, an unlink): there is no yield, no clock and no count.
     let mut made = false;

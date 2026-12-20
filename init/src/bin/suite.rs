@@ -59149,6 +59149,13 @@ fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
         0,
         "ctest fork sigwaitevent exits 0 (1: the thread, 2: sigwait did not return the raised signal, 3: the wait made 60 system calls or more)"
     );
+    // (a blocked alarm is an event too: nothing but the timer's expiry wakes this wait)
+    let code = ctest_fork_case(b"alarmwait", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork alarmwait exits 0 (1: block, 2: sigwait did not return SIGALRM)"
+    );
     Ok(())
 }
 

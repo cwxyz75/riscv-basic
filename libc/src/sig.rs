@@ -227,7 +227,8 @@ pub fn post(sig: c_int) {
     post_from(sig, Sender::default());
 }
 
-/// [`post`], with who sent it.
+/// [`post`], with who sent it. (It rings no bell: the reactor posts from under its lock, where the waiters are told by its own bookkeeping; any other poster
+/// must call `reactor::changed()` after it, as `raise` and `check_alarm` do, for a `sigwait` to hear.)
 pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
         let mut t = TABLE.lock();
@@ -339,6 +340,8 @@ fn check_alarm() {
     let every = ALARM_EVERY.load(Ordering::Relaxed);
     ALARM_AT.store(if every == 0 { 0 } else { at + every }, Ordering::Relaxed);
     post(SIGALRM);
+    // (a blocked SIGALRM runs nothing, but a `sigwait` for it is waiting for exactly this: tell the waiters; callers hold no reactor lock)
+    crate::reactor::changed();
 }
 
 /// When the alarm that is set expires, in milliseconds of `clock_get` (0: none).
