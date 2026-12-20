@@ -129,15 +129,13 @@ impl Rig {
         }
     }
 
-    /// `futex_unlock_pi` of `t`: the waiters whose priorities moved are filed again first (they were marked, and run before the owner's call, or the owner's call
-    /// finds them filed where they were).
+    /// `futex_unlock_pi` of `t`: the waiters that are marked and have not filed themselves again are filed by the unlock itself (`PiFutexes::unlock`).
     pub fn unlock<W: Word>(
         &mut self,
         w: &W,
         key: impl Into<Key>,
         t: u64,
     ) -> Result<Unlock, PiError> {
-        self.refile_marked();
         self.unlock_as_is(w, key, t)
     }
 

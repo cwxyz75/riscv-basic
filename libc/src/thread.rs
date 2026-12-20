@@ -281,7 +281,9 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
         if s & EXITED != 0 {
             break;
         }
-        expect_wait(rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX));
+        if let Err(e) = wait_result(rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX)) {
+            return e;
+        }
     }
     // it announced its exit; wait until the thread object is really finished (its stack is freed by the kernel then)
     let handle = handle_of(t);
@@ -492,6 +494,16 @@ static SHARED_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// (`wake_on`) then name both keys.
 pub(crate) fn wait_on(w: &AtomicU32, expected: u32, deadline: u64, flags: u64) -> rt::Ret {
     wait_flags(w, expected, deadline, flags, 0)
+}
+
+/// `expect_wait` for a caller that can say the call failed: a word whose page the kernel could not make (NO_MEMORY, or QUOTA of the job: the one refusal a futex call
+/// has left, which it makes before it queues anything) is the call's error, `ENOMEM` or `EAGAIN`, and nothing else is looked at again.
+pub(crate) fn wait_result(r: rt::Ret) -> Result<Status, c_int> {
+    match r.status() {
+        Some(Status::NoMemory) => Err(12),
+        Some(Status::Quota) => Err(11),
+        _ => Ok(expect_wait(r)),
+    }
 }
 
 /// The status of a futex wait that a caller may look again on: woken, the word differed, interrupted, a pager's page arrived, or the deadline passed. Any other answer is a
@@ -718,22 +730,23 @@ pub extern "C" fn pthread_mutex_destroy(_m: *mut Mutex_) -> c_int {
 
 /// The slow part of a lock on the 0/1/2 word: announce a sleeper (2), sleep while it says 2; if the lock just became free we own it (as contended).
 /// `false` only on a timeout.
-fn lock_slow(w: &AtomicU32, deadline: u64, flags: u64) -> bool {
+/// `Err`: the kernel could not make the word's page (`wait_result`), and the lock is not taken.
+fn lock_slow(w: &AtomicU32, deadline: u64, flags: u64) -> Result<bool, c_int> {
     loop {
         if w.swap(2, Ordering::Acquire) == 0 {
-            return true;
+            return Ok(true);
         }
-        if expect_wait(wait_on(w, 2, deadline, flags)) == Status::TimedOut {
-            return false;
+        if wait_result(wait_on(w, 2, deadline, flags))? == Status::TimedOut {
+            return Ok(false);
         }
     }
 }
 
-fn lock_word(w: &AtomicU32, deadline: u64, flags: u64) -> bool {
+fn lock_word(w: &AtomicU32, deadline: u64, flags: u64) -> Result<bool, c_int> {
     if w.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
     {
-        return true;
+        return Ok(true);
     }
     lock_slow(w, deadline, flags)
 }
@@ -816,6 +829,9 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
             Some(Status::Interrupted) | Some(Status::Retry) => {
                 rt::sys::thread_yield();
             }
+            // (the kernel could not make the word's page: the call fails, and nothing was queued)
+            Some(Status::NoMemory) => return 12,
+            Some(Status::Quota) => return 11,
             _ => return EINVAL,
         }
     }
@@ -873,13 +889,17 @@ unsafe fn mutex_lock(m: *mut Mutex_, wait: Wait, contended: bool) -> c_int {
     }
     let flags = futex_flags_of(kind);
     let got = match wait {
-        Wait::Never => plain(m)
+        Wait::Never => Ok(plain(m)
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok(),
+            .is_ok()),
         Wait::Forever if contended => lock_slow(plain(m), u64::MAX, flags),
         Wait::Forever => lock_word(plain(m), u64::MAX, flags),
         Wait::Until(ms) if contended => lock_slow(plain(m), ms, flags),
         Wait::Until(ms) => lock_word(plain(m), ms, flags),
+    };
+    let got = match got {
+        Ok(g) => g,
+        Err(e) => return e,
     };
     if !got {
         return if wait == Wait::Never {
@@ -989,7 +1009,9 @@ pub unsafe extern "C" fn pthread_cond_destroy(c: *mut Cond) -> c_int {
         if s < C_WAITER {
             return 0;
         }
-        expect_wait(wait_on(&(*c).state, s, u64::MAX, flags));
+        if let Err(e) = wait_result(wait_on(&(*c).state, s, u64::MAX, flags)) {
+            return e;
+        }
     }
 }
 #[no_mangle]
@@ -1253,7 +1275,9 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
             }
             Err(2) => return 0,
             Err(_) => {
-                expect_wait(rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX));
+                if let Err(e) = wait_result(rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX)) {
+                    return e;
+                }
             }
         }
     }

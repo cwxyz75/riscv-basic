@@ -209,7 +209,9 @@ pub unsafe extern "C" fn pthread_barrier_destroy(b: *mut Barrier) -> c_int {
         if v & !DESTROYING == 0 {
             return 0;
         }
-        crate::thread::expect_wait(wait_on(&(*b).in_use, v, u64::MAX, flags));
+        if let Err(e) = crate::thread::wait_result(wait_on(&(*b).in_use, v, u64::MAX, flags)) {
+            return e;
+        }
     }
 }
 

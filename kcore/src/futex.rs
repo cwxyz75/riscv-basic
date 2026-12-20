@@ -477,12 +477,14 @@ pub trait Nodes {
 }
 
 /// A set of host nodes, by their names and by the thread each is for. The nodes are leaked (the host tests' own; the kernel never makes one).
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 #[derive(Default)]
 pub struct Arena {
     by_id: alloc::collections::BTreeMap<NodeId, &'static FutexNode>,
     by_tid: alloc::collections::BTreeMap<Waiter, &'static FutexNode>,
 }
 
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl Arena {
     pub fn new() -> Arena {
         Arena::default()
@@ -524,12 +526,14 @@ impl Arena {
     }
 }
 
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl Nodes for Arena {
     fn node(&self, id: NodeId) -> &FutexNode {
         self.named(id)
     }
 }
 
+#[cfg(not(target_os = "none"))]
 #[cold]
 #[allow(clippy::panic)] // INVARIANT: host tests only (the arena); a name that no node of the arena has is a bug of the test
 fn unreachable_node() -> &'static FutexNode {
@@ -1261,11 +1265,13 @@ pub enum Left {
 }
 
 /// Buckets for a single thread of control (the host tests): plain cells, no locks, and nodes made on demand for the threads the test names.
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 pub struct LocalBuckets(
     Vec<core::cell::RefCell<Futexes>>,
     core::cell::RefCell<Arena>,
 );
 
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl LocalBuckets {
     /// The least a table has: `MIN_BUCKETS`.
     pub fn new() -> Self {
@@ -1289,18 +1295,21 @@ impl LocalBuckets {
     }
 }
 
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl Default for LocalBuckets {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl Nodes for LocalBuckets {
     fn node(&self, id: NodeId) -> &FutexNode {
         self.1.borrow().named(id)
     }
 }
 
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl Buckets for LocalBuckets {
     type N = LocalBuckets;
 
@@ -1319,6 +1328,7 @@ impl Buckets for LocalBuckets {
 }
 
 /// The plain table of the host tests, by thread id (the nodes are made as threads are named).
+#[cfg(not(target_os = "none"))] // (host tests only: the kernel makes no node but its threads')
 impl FutexTable<LocalBuckets> {
     /// Queue thread `who` on `key` for every bit if `check` says yes.
     pub fn wait_if(&self, key: impl Into<Key>, who: Waiter, check: impl FnOnce() -> bool) -> bool {

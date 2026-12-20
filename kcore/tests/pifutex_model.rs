@@ -70,6 +70,23 @@ impl Reference {
             }
         }
     }
+    /// What an unlock of `k` does first (`PiFutexes::refile_stale`): the waiters of `k` whose priority is not the one they are filed at are filed again, the first
+    /// of the ring each time (the ring is in order of filed priority, highest first, and filing among equals), until none is.
+    fn refile_key(&mut self, k: u64) {
+        loop {
+            let eff = self.effs();
+            let Some(q) = self.queue.get(&k) else { return };
+            let first = q
+                .iter()
+                .copied()
+                .filter(|w| self.filed[w] != eff[w])
+                .min_by_key(|w| (std::cmp::Reverse(self.filed[w]), self.seq[w]));
+            match first {
+                Some(w) => self.file(w, eff[&w]),
+                None => return,
+            }
+        }
+    }
     /// The waiter of `k` the unlock hands the lock to: the best effective priority, the earliest filing among equals.
     fn pick(&self, k: u64) -> u64 {
         let eff = self.effs();
@@ -245,8 +262,8 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                 }
                 // the owner unlocks
                 2 | 3 if r.word_owner(k) == Some(t) && !blocked => {
-                    // (the waiters whose priorities moved file themselves again before the owner's call, and the reference with them)
-                    r.refile_all();
+                    // (the unlock files the waiters of its key whose priorities moved and that have not run since, and the reference with it)
+                    r.refile_key(k);
                     let res = rig.unlock(&words[k as usize], key, t);
                     let mut ended: Vec<u64> = Vec::new();
                     if r.stale.remove(&k).is_some() {
@@ -298,8 +315,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                 2 if r.word_owner(k) != Some(t) && !blocked => {
                     let res = rig.unlock(&words[k as usize], key, t);
                     assert_eq!(res, Err(PiError::NotOwner), "{ctx}");
-                    // (it filed the marked waiters again before it found it was not the owner)
-                    r.refile_all();
+                    // (it found it was not the owner before it filed anything)
                 }
                 // a waiter gives up
                 4 if blocked => {
@@ -702,11 +718,12 @@ fn filing_and_leaving_and_the_pick_cost_nothing_in_the_number_of_waiters() {
         );
     }
     for &(n, all) in &handoff {
-        // (one look for each waiter that is retargeted, and the same few besides, whatever the number)
+        // (one look for each waiter that is retargeted, one for each in the look for a waiter that has not filed itself again, and the same few besides,
+        // whatever the number)
         assert_eq!(
-            all - n as usize,
-            h0.1 - h0.0 as usize,
-            "{n} waiters: the hand-off took {all} looks: more than one for each waiter and a constant"
+            all - 2 * n as usize,
+            h0.1 - 2 * h0.0 as usize,
+            "{n} waiters: the unlock took {all} looks: more than two for each waiter and a constant"
         );
     }
 }

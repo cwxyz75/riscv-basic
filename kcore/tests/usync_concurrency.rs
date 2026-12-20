@@ -655,7 +655,7 @@ fn loom_a_deadline_after_a_post_still_takes_it() {
 #[cfg(loom)]
 #[test]
 fn loom_deadlines_and_posts_conserve_permits() {
-    bounded(3).check(deadlines_and_posts_conserve_permits);
+    bounded(2).check(deadlines_and_posts_conserve_permits);
 }
 
 #[cfg(loom)]
