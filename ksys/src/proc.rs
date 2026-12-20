@@ -2769,6 +2769,13 @@ fn arena_stretches(own: Option<(u64, u64)>) -> [(u64, u64); 3] {
     out
 }
 
+/// No region and no range a live REPLACE reserves (NR6) in `[at, at + bytes)`. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller's `at + bytes` is inside the arena
+#[inline(never)]
+fn place_is_free(aspace: &kcore::aspace::AddressSpace, at: u64, bytes: u64) -> bool {
+    !aspace.has_region_in(at, at + bytes) && !aspace.reserved_in(at, at + bytes)
+}
+
 /// Where an ANYWHERE mapping of `bytes` goes (MM7): the mapping arena `[MAP_ARENA_BASE, the stack arena)`, at a random page-aligned place that keeps
 /// `ANYWHERE_STACK_GAP_PAGES` pages (T208, OD266 D2) from the main stack on both sides: the stack below `STACK_TOP` where a fixed-address program's is (the loader's
 /// and `rt::spawn`'s), the base of the stack arena, and the main stack a started process has (`AddressSpace::main_stack`, where its spawner put it). Eight random positions are tried, then the first gap that
@@ -2811,7 +2818,7 @@ pub fn place_anywhere(
     // eight random positions first; then the first gap that fits from a random start, wrapping once
     for _ in 0..8 {
         let at = fit(LO + random_below(slots) * 4096);
-        if !aspace.has_region_in(at, at + bytes)
+        if place_is_free(aspace, at, bytes)
             && !(at < ZONE_HI && at + bytes > ZONE_LO)
             && !near_stack(at, bytes)
         {
@@ -3115,6 +3122,8 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     ) {
         return Err(Status::Retry);
     }
+    // (a refusal left by an earlier call is not this one's: `map_admit` can answer RETRY before the gate that clears it)
+    c.spaces.get_mut(tpid).take_refused_by();
     let r = map_commit(
         (tjob, c.spaces.get_mut(tpid)),
         &mut *c.mem,

@@ -248,3 +248,29 @@ fn anywhere_keeps_its_gap_from_a_main_stack_the_spawner_put_in_the_arena() {
     }
     assert!(below > 100 && above > 100, "{below} {above}");
 }
+
+/// NR6: a draw that lands in a hole of a range a live REPLACE reserves is not taken: the mapping that follows would wait for the REPLACE for a place it did not need.
+#[test]
+fn anywhere_placement_avoids_a_range_a_replacement_reserves() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 300),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = kcore::job::Jobs::new();
+    let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let reserved = 16 * 4096;
+    {
+        let mut mem = kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs);
+        space
+            .replace_begin_in(&mut mem, MAP_ARENA_BASE, reserved)
+            .expect("a REPLACE over a hole begins");
+    }
+    // (a draw of 0 is the first page of the arena: the hole the REPLACE reserves)
+    let got = place_anywhere(&mut |_| 0, &space, 4096, None).expect("room");
+    assert!(inside_the_arena(got, 4096), "{got:#x}");
+    assert!(
+        !space.reserved_in(got, got + 4096),
+        "{got:#x} is in the reserved range"
+    );
+}

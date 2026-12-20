@@ -832,11 +832,13 @@ impl Session {
     /// a family. A frame of its own (KT13).
     #[inline(never)]
     fn end_no_family(&mut self, mut open: Open) {
+        // (the need first: a store holding one is not empty)
+        let need = open.guard.as_mut().and_then(|v| v.take_need());
         debug_assert!(
             open.guard.as_ref().is_none_or(|v| v.is_empty()),
             "nothing is made in the store of no family"
         );
-        if let Some(need) = open.guard.as_mut().and_then(|v| v.take_need()) {
+        if let Some(need) = need {
             if self.call {
                 put_need(need);
             } else {

@@ -11830,6 +11830,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.regions.get(&start).is_some_and(|r| r.shape.large())
     }
 
+    /// Does a live REPLACE reserve any of `[lo, hi)` (NR6: a hole of its range included)? A placement avoids it, so the map that follows does not wait for it.
+    pub fn reserved_in(&self, lo: u64, hi: u64) -> bool {
+        self.ops.reservation(lo, hi).is_some()
+    }
+
     /// Does any region overlap `[lo, hi)`?
     pub fn has_region_in(&self, lo: u64, hi: u64) -> bool {
         Self::regions_in(&self.regions, lo, hi)

@@ -15022,6 +15022,9 @@ const SO_MAPHOLE: u64 = 5;
 /// shows the new contents. Status 0: every read showed the old contents or the new, and the last the new; 1: a read showed something else; 2: no read showed the
 /// new contents in 20,000.
 const SO_READ: u64 = 6;
+/// NR6: `process_map_info` of the range with its answer buffer in the hole, which only the REPLACE's new mapping fills: a copy of the kernel in a hole of the range a
+/// REPLACE reserves waits for it (no RETRY, no INVALID_ARGS). A call that came before the REPLACE began finds the hole and answers INVALID_ARGS.
+const SO_INFOHOLE: u64 = 7;
 
 fn so_call(kind: u64) -> u64 {
     let (p, at, v) = (
@@ -15048,6 +15051,7 @@ fn so_call(kind: u64) -> u64 {
             PF_R | PF_W,
         ),
         SO_READ => return so_read(at),
+        SO_INFOHOLE => sys::process_map_info_raw(p, at, (at + SO_HOLE) as usize, 64),
         SO_REPLACE => sys::process_map(
             p,
             v,
@@ -15132,7 +15136,7 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
         Some(S::Ok),
         "make the mapping whole"
     );
-    if waiter == SO_MAPHOLE {
+    if waiter == SO_MAPHOLE || waiter == SO_INFOHOLE {
         // (NR6: a hole in the middle of the range, which the REPLACE over it reserves with the rest)
         ensure_eq!(
             st(sys::process_unmap_range(p, at + SO_HOLE, 4096)),
@@ -15235,9 +15239,15 @@ fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
         for delay in [1u64, 2, 4, 0, 8, 3, 16, 6, 32] {
             let (w, h, joins) = so_run(holder, waiter, if hogs { 0 } else { delay }, hogs)?;
             ensure_eq!(h, 0, "the holder's call was refused (RETRY is -16)");
+            // (what a call that came before the holder began answers: 0, but for the copy into a hole, which was not there yet)
+            let first = if waiter == SO_INFOHOLE {
+                S::InvalidArgs as i32 as u64
+            } else {
+                0
+            };
             ensure!(
-                w == 0 || w == want,
-                "the waiter's call answered {w}, not 0 or {want} (RETRY is -16)"
+                w == first || w == want,
+                "the waiter's call answered {w}, not {first} or {want} (RETRY is -16)"
             );
             if joins > 0 {
                 ensure_eq!(
@@ -15302,6 +15312,12 @@ fn a_replace_held_off_by_an_unmap_waits_and_succeeds() -> Outcome {
 /// range is one region, so INVALID_ARGS; the REPLACE succeeds.
 fn a_map_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
     so_test_judged(SO_REPLACE2, SO_MAPHOLE, false, S::InvalidArgs as i32 as u64)
+}
+
+/// NR6: a copy of the kernel into a hole of the range a REPLACE reserves (`process_map_info`'s answer buffer) waits for the REPLACE, lending it its priority, and
+/// is made again: it answers 0 (the copy lands in the new mapping), never RETRY.
+fn a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
+    so_test_judged(SO_REPLACE2, SO_INFOHOLE, false, 0)
 }
 
 /// NR6: a thread that reads a page of a range being replaced by a VMO of another content waits in the fault for the REPLACE's end, and every read shows the old
@@ -65799,6 +65815,10 @@ pub fn app_main() -> i32 {
         (
             "killed_fence_sleeper_leaves_the_family_list",
             killed_fence_sleeper_leaves_the_family_list,
+        ),
+        (
+            "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
+            a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace,
         ),
         (
             "an_unmap_held_off_by_a_replace_waits_and_succeeds",
