@@ -224,6 +224,20 @@ fn refuses_room(e: impl Into<i32>) -> bool {
         || e == Status::TimedOut.code()
 }
 
+/// Open the volume `name` in the registry. A name the registry lists is one a volume manager published for a configured volume: if its server is
+/// restarting (the entry is stale) the open waits in the registry until it is back (OD420), and the first call is answered then. A name the registry
+/// does not list is not known to be configured (a disk that is not there, a mistyped `/mnt/` name): the open fails at once.
+fn open_volume_name(reg: &mut Fs, name: &[u8], fl: u16, want: u32) -> Result<Fs, rt::fs::FsError> {
+    let listed = reg
+        .read_dir()
+        .is_ok_and(|es| es.iter().any(|e| e.name == name));
+    if listed {
+        reg.open_waiting(name, fl, want)
+    } else {
+        reg.open(name, fl, want)
+    }
+}
+
 /// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
 /// then the account gets what the connection has). With `wait`, a refusal for want of room is given a little time to clear: what a
 /// program that has just ended held on the server is given back as the server takes the closes (and the kernel its credit), a
@@ -1795,7 +1809,6 @@ impl Os {
         name: &[u8],
         sub: &[u8],
         want: u32,
-        wait: u64,
     ) -> Result<Fs, i32> {
         let l = accts.limits;
         if accts.on && !accts.vols.iter().any(|(n, _)| n == name) {
@@ -1808,12 +1821,11 @@ impl Os {
                     .map(|(_, p)| mint_account(p, &l, false)),
                 None => match self.registry.as_mut() {
                     Some(r) => {
-                        // a volume that cannot be opened is not made to wait a second time below
-                        let mut c = r.open_retry(
+                        let mut c = open_volume_name(
+                            r,
                             name,
                             flags::DIRECTORY,
                             rights::ALL & !rights::PUBLISH,
-                            sys::clock_get() + wait,
                         )?;
                         let a = mint_account(&mut c, &l, true);
                         c.close();
@@ -1850,7 +1862,7 @@ impl Os {
             .registry
             .as_mut()
             .ok_or(proto::file::status::NOT_FOUND)?;
-        let mut v = reg.open_retry(name, flags::DIRECTORY, want, sys::clock_get() + wait)?;
+        let mut v = open_volume_name(reg, name, flags::DIRECTORY, want)?;
         if sub.is_empty() {
             return Ok(v);
         }
@@ -2193,17 +2205,16 @@ impl Os {
                 } else {
                     rights::ALL & !rights::PUBLISH
                 };
-                let opened =
-                    match self.vol_conn(accts, parent.as_deref_mut(), &name, b"", want, 4000) {
-                        Ok(f) => Some(f),
-                        // a volume server with no room for the program's account is a refusal to start it, not a missing mount
-                        Err(e) if shell_core::account_refusal_ends_start(e) => {
-                            sys::handle_close(vmo);
-                            close_all(&forward);
-                            return Err(refused("an account on a volume", e));
-                        }
-                        Err(_) => None,
-                    };
+                let opened = match self.vol_conn(accts, parent.as_deref_mut(), &name, b"", want) {
+                    Ok(f) => Some(f),
+                    // a volume server with no room for the program's account is a refusal to start it, not a missing mount
+                    Err(e) if shell_core::account_refusal_ends_start(e) => {
+                        sys::handle_close(vmo);
+                        close_all(&forward);
+                        return Err(refused("an account on a volume", e));
+                    }
+                    Err(_) => None,
+                };
                 // a volume that is not there (no disk, or its server is down for good) is not a reason to refuse to run `ls`:
                 // the program starts without that mount point and its own errors say what is missing
                 if let Some(f) = opened {
@@ -3082,9 +3093,7 @@ impl Os {
                 None => (rest, &b""[..]),
             };
             let name = [&b"vol-"[..], vol].concat();
-            return self
-                .vol_conn(accts, parent, &name, sub, want, 2000)
-                .map_err(map);
+            return self.vol_conn(accts, parent, &name, sub, want).map_err(map);
         }
         self.mem_conn(accts, rel, want).map_err(map)
     }

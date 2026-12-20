@@ -101,7 +101,7 @@ pub fn app_main() -> i32 {
         return 9;
     };
     let mut fs = Fs::new(svc);
-    let net = match Net::connect(&mut fs, b"net", sys::clock_get() + 10_000) {
+    let net = match Net::connect(&mut fs, b"net") {
         Ok(n) => n,
         Err(_) => {
             let _ = p.complain(b"", "cannot reach the network service");

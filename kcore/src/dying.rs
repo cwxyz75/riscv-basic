@@ -192,10 +192,10 @@ impl Dying {
     pub(crate) fn tell_peer<T: Object>(&mut self, env: &mut DyEnv<'_, T>, peer: ObjId) {
         let watch = env
             .view()
-            .with_pair_settled(peer, None, |_, s, _| match s.obj.as_mut() {
+            .with_pair_settled(peer, None, |cx, s, _| match s.obj.as_mut() {
                 Some(p) => {
                     let watch = p.close_watch();
-                    p.peer_destroyed();
+                    p.peer_destroyed(cx.shared.lent_wanted(peer));
                     Settled {
                         out: Some(watch),
                         changed: true,
@@ -420,14 +420,14 @@ fn take_with_peer<T: Object>(
         asserted: 0,
         arrived: None,
     };
-    env.view().with_pair_settled(id, Some(peer), |_, a, b| {
+    env.view().with_pair_settled(id, Some(peer), |cx, a, b| {
         if a.refs > 1 {
             a.refs = a.refs.saturating_sub(1);
             return no(PeerTake::Dropped);
         }
         let watch = b.and_then(|b| b.obj.as_mut()).and_then(|o| {
             let w = o.close_watch();
-            o.peer_destroyed();
+            o.peer_destroyed(cx.shared.lent_wanted(peer));
             w
         });
         Settled {

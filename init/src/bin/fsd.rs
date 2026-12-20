@@ -2000,7 +2000,7 @@ pub fn app_main() -> i32 {
     // a view of the registry that allows `clock` (the volume manager gives one): the wall clock for file times
     let clock = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::clock::Clock::connect(&mut v, sys::clock_get() + 400)
+        rt::clock::Clock::connect(&mut v)
             .ok()
             .map(|c| Backend::new(c.into_channel(), 1, proto::clock::REPLY_LEN))
     });
@@ -2099,8 +2099,10 @@ pub fn app_main() -> i32 {
     // events of the loop.
     let sent = sys::clock_get();
     server.next_wall_sync = sent + WALL_RESYNC;
+    // (the clock is optional for a volume: this first call has a deadline of fsd's own, 400 ms, and a service that is not there by then leaves
+    // the times since boot until the first resync, which the registry's held open answers when the service is up; nothing here retries)
     let first = server.clock.as_mut().and_then(|c| {
-        c.call(proto::clock::encode_now)
+        c.call_until(proto::clock::encode_now, sent + 400)
             .ok()
             .and_then(service::try_copy)
     });

@@ -34,7 +34,7 @@ pub fn app_main() -> i32 {
     };
     let mut fs = Fs::new(svc);
     let name: &[u8] = if port < 1024 { b"net-priv" } else { b"net" };
-    let net = match Net::connect(&mut fs, name, sys::clock_get() + 10_000) {
+    let net = match Net::connect(&mut fs, name) {
         Ok(n) => n,
         Err(e) => {
             let _ = p.complain(b"", &format!("cannot reach the network service: {e:?}"));

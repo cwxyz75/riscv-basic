@@ -25,7 +25,7 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, _flags: u32) ->
             return -1;
         }
         let mut svc = rt::fs::Fs::new(h);
-        match Random::connect(&mut svc, rt::sys::clock_get() + 2000) {
+        match Random::connect(&mut svc) {
             Ok(r) => *g = Some(r),
             Err(_) => {
                 errno::set(13); // EACCES: no such name in this program's view

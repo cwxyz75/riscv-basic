@@ -378,6 +378,21 @@ impl Accounts {
         Ok(())
     }
 
+    /// Close `a` if it has nothing left (no connections, children, held bytes or requests), and its parents that become idle too: an account is only "the
+    /// connections descended from one root", and with none left it is gone.
+    pub fn reap(&mut self, mut a: AccountId) {
+        while a != ROOT {
+            let parent = self.parent(a);
+            if self.close(a).is_err() {
+                break;
+            }
+            match parent {
+                Some(p) => a = p,
+                None => break,
+            }
+        }
+    }
+
     /// The account an account was opened under (`None` for the root).
     pub fn parent(&self, id: AccountId) -> Option<AccountId> {
         self.rec(id).ok().and_then(|a| a.parent)

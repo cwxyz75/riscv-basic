@@ -514,12 +514,24 @@ pub fn app_main() -> i32 {
     let Some(root_ch) = env.handle(Role::ServiceFs) else {
         return 3;
     };
-    // `urandom` exists only if the random service answers
+    // `urandom` exists only if the view has the random service and it answers. The open returns at once and the registry holds it until `rngd`
+    // publishes (OD420); the one first call below, which asks for a byte, has a deadline of devd's own, 300 ms (the service is optional here: devd
+    // does not wait for it, and a generator that is not up by then leaves no `urandom`). Any answer, a refusal for want of a seed included, shows it is there.
     let random = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::random::Random::connect(&mut v, sys::clock_get() + 300)
-            .ok()
-            .map(|r| Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ))
+        let r = rt::random::Random::connect(&mut v).ok()?;
+        let mut b: Backend<Fill> =
+            Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ);
+        match b.call_until(
+            |id| proto::random::encode_read(id, 1),
+            sys::clock_get() + 300,
+        ) {
+            Ok(_) => Some(b),
+            Err(_) => {
+                sys::handle_close(b.channel());
+                None
+            }
+        }
     });
     let p = sys::port_create();
     if p.status != 0 {

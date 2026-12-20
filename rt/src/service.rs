@@ -654,17 +654,8 @@ impl<C> Core<C> {
 
     /// Close an account that has no connections and no sub-accounts left, and its parents that become
     /// idle too (an account is only "the connections descended from one root"; with none left it is gone).
-    pub fn reap_account(&mut self, mut a: AccountId) {
-        while a != svc::ROOT {
-            let parent = self.accounts.parent(a);
-            if self.accounts.close(a).is_err() {
-                break;
-            }
-            match parent {
-                Some(p) => a = p,
-                None => break,
-            }
-        }
+    pub fn reap_account(&mut self, a: AccountId) {
+        self.accounts.reap(a);
     }
 
     /// A protocol violation: counted against the connection's account, the connection ends, the service

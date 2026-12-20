@@ -23395,6 +23395,168 @@ fn killing_a_reader_waiting_for_a_pager_leaks_nothing() -> Outcome {
     Ok(())
 }
 
+/// Where `a_put_back_message_wakes_a_second_reader_to_take_it` maps its pager's VMO (the first reader's buffer), the end the readers share, and what they saw.
+const NR8_MAP: u64 = 0x7c0_0000;
+static NR8_END: AtomicU64 = AtomicU64::new(0);
+/// The first reader's answer: `u64::MAX` until it has one, then the status.
+static NR8_A_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The second reader's wakeups, and how each ended: a message, SHOULD_WAIT, anything else; and the length of the message it took.
+static NR8_B_WOKEN: AtomicU32 = AtomicU32::new(0);
+static NR8_B_GOT: AtomicU32 = AtomicU32::new(0);
+static NR8_B_SHOULD_WAIT: AtomicU32 = AtomicU32::new(0);
+static NR8_B_OTHER: AtomicU32 = AtomicU32::new(0);
+static NR8_B_LEN: AtomicU64 = AtomicU64::new(0);
+static mut NR8_B_BUF: [u8; MAX_MSG_BYTES] = [0; MAX_MSG_BYTES];
+
+/// The first reader: a read of the end into a buffer in a pager's VMO whose pages the pager has not supplied. Its copy meets the absent page, so the call stops with the
+/// message put back and the kernel waits for the page after the call; the call is then made again.
+extern "C" fn nr8_reader_a(_arg: usize) -> ! {
+    // (the call that waited for a page answers RETRY, "the page is there now" (AC6): NR1 and NR9 move that into the kernel; until then it is made again here)
+    let r = retrying(|| {
+        sys::channel_read(
+            NR8_END.load(Ordering::SeqCst),
+            NR8_MAP as *mut u8,
+            MAX_MSG_BYTES,
+            core::ptr::null_mut(),
+            0,
+        )
+    });
+    NR8_A_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The second reader: waits for READABLE or PEER_CLOSED, reads (no wait) when woken, and counts how the wakeup ended.
+extern "C" fn nr8_reader_b(_arg: usize) -> ! {
+    let end = NR8_END.load(Ordering::SeqCst);
+    let buf = core::ptr::addr_of_mut!(NR8_B_BUF);
+    let w = sys::object_wait(
+        end,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    if w.status == 0 {
+        NR8_B_WOKEN.fetch_add(1, Ordering::SeqCst);
+        let r = sys::channel_read(end, buf.cast(), MAX_MSG_BYTES, core::ptr::null_mut(), 0);
+        match st(r) {
+            Some(S::Ok) => {
+                NR8_B_LEN.store(r.a1 as u64, Ordering::SeqCst);
+                NR8_B_GOT.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(S::ShouldWait) => {
+                NR8_B_SHOULD_WAIT.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {
+                NR8_B_OTHER.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// NR8 (OD419, the SHOULD_WAIT audit of 2026-12-17): READABLE of a channel end counts only what a read can take, so a reader woken by it is never answered
+/// SHOULD_WAIT. The ticket's scenario (a read whose copy waits for a slow pager while it holds the only message) does not arise on this kernel: a copy that meets an absent
+/// page of a pager's VMO stops the call with the message put back and the kernel waits for the page after the call (`pager_after_call`), and a message is 64 KiB
+/// (`MAX_MSG_BYTES`), a copy of a few microseconds, so no read holds a message across a wait. What the machine shows is the put-back: A's read of a 64 KiB message into
+/// absent pager pages stops and waits for its page with the message put back (the hold, settled when it was made, and the put-back are the hot path's own); the end is
+/// READABLE again, B (a second reader, which waits on READABLE | PEER_CLOSED) is woken and takes the message, no wakeup of B ends in SHOULD_WAIT, and A's read, made again
+/// when the pager supplies its page, finds the end empty and says SHOULD_WAIT. The held window itself, with a second reader and a closed peer, is the host's
+/// (`kcore/tests/channel_readable.rs`: after every step the stored word agrees with what a read answers).
+fn a_put_back_message_wakes_a_second_reader_to_take_it() -> Outcome {
+    let me = me()?;
+    let pages = (MAX_MSG_BYTES / 4096) as u64;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR8_MAP,
+            0,
+            pages * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    NR8_END.store(end, Ordering::SeqCst);
+    for a in [&NR8_B_WOKEN, &NR8_B_GOT, &NR8_B_SHOULD_WAIT, &NR8_B_OTHER] {
+        a.store(0, Ordering::SeqCst);
+    }
+    NR8_A_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let msg = vec![0x5au8; MAX_MSG_BYTES];
+    ensure_eq!(
+        st(sys::channel_write(
+            w,
+            msg.as_ptr(),
+            msg.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the message"
+    );
+    let a = new_thread(nr8_reader_a, 0)?;
+    // (A's copy has met the absent page: the call stopped, and the pager is asked for it)
+    let asked = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(asked.status, 0, "A's copy asks the pager for a page");
+    ensure_eq!(
+        NR8_A_STATUS.load(Ordering::SeqCst),
+        u64::MAX,
+        "A's call waits for the page"
+    );
+    let b = new_thread(nr8_reader_b, 0)?;
+    sys::object_wait(b, sig::TERMINATED, sys::clock_get() + 5000);
+    ensure_eq!(
+        (
+            NR8_B_WOKEN.load(Ordering::SeqCst),
+            NR8_B_GOT.load(Ordering::SeqCst),
+            NR8_B_LEN.load(Ordering::SeqCst),
+        ),
+        (1, 1, MAX_MSG_BYTES as u64),
+        "B is woken once and takes the message A's read put back"
+    );
+    ensure_eq!(
+        NR8_B_SHOULD_WAIT.load(Ordering::SeqCst),
+        0,
+        "a wakeup of B ended in SHOULD_WAIT"
+    );
+    ensure_eq!(
+        NR8_B_OTHER.load(Ordering::SeqCst),
+        0,
+        "B met no other answer"
+    );
+    // the pager supplies every page: A's call is made again and finds the end empty
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    sys::object_wait(a, sig::TERMINATED, sys::clock_get() + 60_000);
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
+    ensure_eq!(
+        NR8_A_STATUS.load(Ordering::SeqCst),
+        u64::from(S::ShouldWait.code() as u32),
+        "A's read, made again, finds the end empty"
+    );
+    for h in [a, b, server] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR8_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: a pager that goes away fails the reader waiting for it with a PAGER fault.
 fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
@@ -33595,6 +33757,365 @@ fn registry_publish_open_unavailable_and_views() -> Outcome {
     Ok(())
 }
 
+/// NR11 (OD420, SD-SPEC amendment 2026-12-17): a toy clock service for the registry's waiting opens. It takes the open the registry forwards to its
+/// listener `arg`, then answers each request on that connection with the time 42 and counts it in `TOY_REQS`, until the client closes its end or it
+/// has answered `TOY_ANSWER` requests, when it closes everything: the service dies.
+static TOY_REQS: AtomicU32 = AtomicU32::new(0);
+static TOY_ANSWER: AtomicU32 = AtomicU32::new(0);
+/// What `worker_publish_later` publishes: the registry connection and the listener.
+static LATE_REGISTRY: AtomicU64 = AtomicU64::new(0);
+static LATE_LISTENER: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn worker_toy_clock(arg: usize) -> ! {
+    let listener = arg as u64;
+    let w = sys::object_wait(listener, sig::READABLE, sys::clock_get() + 10_000);
+    if w.status != 0 {
+        sys::thread_exit(1);
+    }
+    let mut buf = [0u8; 64];
+    let mut hs = [0u64; 2];
+    let r = sys::channel_read(listener, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 2);
+    if r.status != 0 || r.a2 != 1 {
+        sys::thread_exit(2);
+    }
+    let ep = hs[0];
+    let mut answered = 0;
+    while answered < TOY_ANSWER.load(Ordering::SeqCst) {
+        let w = sys::object_wait(
+            ep,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 10_000,
+        );
+        if w.status != 0 {
+            break;
+        }
+        let r = sys::channel_read(ep, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            break;
+        }
+        TOY_REQS.fetch_add(1, Ordering::SeqCst);
+        let Ok(txid) = proto::clock::decode_request(&buf[..r.a1]) else {
+            break;
+        };
+        let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED);
+        sys::channel_write(ep, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+        answered += 1;
+    }
+    // (the listener first: the registry learns the service is gone before any client sees its connection close)
+    sys::handle_close(listener);
+    sys::handle_close(ep);
+    sys::thread_exit(0)
+}
+
+extern "C" fn worker_publish_later(_arg: usize) -> ! {
+    sleep_in_thread(150);
+    let mut reg = Fs::new(LATE_REGISTRY.load(Ordering::SeqCst));
+    let r = reg.publish(b"clock", LATE_LISTENER.load(Ordering::SeqCst));
+    sys::thread_exit(i32::from(r.is_err()))
+}
+
+/// OD420: an open of a system service made before the service publishes returns at once; the first call on it is answered when the service is
+/// there, and the client sent one request (nothing was sent again).
+fn an_open_of_a_service_not_started_waits_for_it() -> Outcome {
+    use rt::clock::Clock;
+    let (_p, mut root) = start_registry()?;
+    let mut view = root
+        .view(&[b"clock"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let publisher = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
+    let (svc_end, listener) = channel()?;
+    TOY_REQS.store(0, Ordering::SeqCst);
+    TOY_ANSWER.store(1, Ordering::SeqCst);
+    LATE_REGISTRY.store(publisher.ch, Ordering::SeqCst);
+    LATE_LISTENER.store(listener, Ordering::SeqCst);
+    let t0 = sys::clock_get();
+    let mut c = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    ensure!(
+        sys::clock_get() - t0 < 100,
+        "the open of an unpublished system service returns at once ({} ms)",
+        sys::clock_get() - t0
+    );
+    new_thread(worker_toy_clock, svc_end as usize)?;
+    new_thread(worker_publish_later, 0)?;
+    let n = c
+        .now(sys::clock_get() + 8000)
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(n.nanos, 42, "the service answered the first call");
+    ensure!(
+        sys::clock_get() - t0 >= 100,
+        "the call waited for the publish ({} ms)",
+        sys::clock_get() - t0
+    );
+    ensure_eq!(
+        TOY_REQS.load(Ordering::SeqCst),
+        1,
+        "the client sent one request, and nothing was sent again"
+    );
+    for h in [view.ch, publisher.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OD420: a client whose service died sees its channel close, a new connect returns at once (no back-off, no retry), and its first call is answered
+/// when the service is back.
+fn a_client_reconnects_across_a_restart_with_no_retry() -> Outcome {
+    use rt::clock::Clock;
+    let (_p, mut root) = start_registry()?;
+    let mut view = root
+        .view(&[b"clock"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    // the first instance answers one request and dies
+    let (svc_end, listener) = channel()?;
+    root.publish(b"clock", listener)
+        .map_err(|e| msg_e(e, line!()))?;
+    TOY_REQS.store(0, Ordering::SeqCst);
+    TOY_ANSWER.store(1, Ordering::SeqCst);
+    new_thread(worker_toy_clock, svc_end as usize)?;
+    let mut c1 = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        c1.now(sys::clock_get() + 8000)
+            .map_err(|_| msg_at(line!()))?
+            .nanos,
+        42,
+        "the first instance answers"
+    );
+    let w = sys::object_wait(c1.channel(), sig::PEER_CLOSED, sys::clock_get() + 8000);
+    ensure_eq!(st(w), Some(S::Ok), "the client's channel is peer-closed");
+    // a new connect returns at once, whether or not the registry has seen the listener close, and holds the open
+    let t0 = sys::clock_get();
+    let mut c2 = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    ensure!(
+        sys::clock_get() - t0 < 100,
+        "connect returns at once ({} ms)",
+        sys::clock_get() - t0
+    );
+    // the service comes back: the registry forwards the held open, and the first call is answered
+    let (svc2, listener2) = channel()?;
+    TOY_REQS.store(0, Ordering::SeqCst);
+    new_thread(worker_toy_clock, svc2 as usize)?;
+    // (the toy closed its listener before its connection, so the registry's event for the dead listener was ready before this connect's request,
+    // and a port reports in the order things became ready: the name is stale by now, and a publish takes its place)
+    root.publish(b"clock", listener2)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        c2.now(sys::clock_get() + 8000)
+            .map_err(|_| msg_at(line!()))?
+            .nanos,
+        42,
+        "the held open reached the new instance and its first call was answered"
+    );
+    ensure_eq!(
+        TOY_REQS.load(Ordering::SeqCst),
+        1,
+        "the second client sent one request"
+    );
+    for h in [view.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OD420: a name the view hides is NOT_FOUND at once, with the wait option or without it, and a system name through a view that lacks it too.
+fn an_open_of_a_hidden_name_is_not_found_at_once() -> Outcome {
+    use proto::file::status as fst;
+    let (_p, mut root) = start_registry()?;
+    let mut view = root
+        .view(&[b"clock"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    for (name, waiting) in [(&b"random"[..], true), (b"net", false), (b"nothing", true)] {
+        let t0 = sys::clock_get();
+        let r = if waiting {
+            view.open_waiting(name, 0, prt::READ)
+        } else {
+            view.open(name, 0, prt::READ)
+        };
+        ensure_eq!(
+            code(r),
+            Some(fst::NOT_FOUND),
+            "a hidden name is not found, whatever the open asks"
+        );
+        ensure!(sys::clock_get() - t0 < 100, "and at once");
+    }
+    // the same names on the full connection: a plain open of an unpublished name is NOT_FOUND at once, a waiting one is held
+    ensure_eq!(
+        code(root.open(b"nothing", 0, prt::READ)),
+        Some(fst::NOT_FOUND),
+        "an open that does not wait fails at once"
+    );
+    let held = root
+        .open_waiting(b"nothing", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        sys::object_signals(held.ch).a1 as u32 & sig::PEER_CLOSED == 0,
+        "a waiting open of a name nobody published is held, not refused"
+    );
+    for h in [held.ch, view.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OD420 (SD-SPEC amendment, item 4): a listener that does not read is full, not dead: opens past its queue are held and every one is delivered once
+/// it reads, none UNAVAILABLE.
+fn a_full_listener_holds_the_open() -> Outcome {
+    let (_p, mut root) = start_registry()?;
+    let (svc_end, listener) = channel()?;
+    // (the smallest queue the ABI allows, so that 300 opens and more fill it)
+    // (`CHANNEL_CAPACITY_MIN`: 72,256 today, one maximum message with its handles; the record says what was set)
+    ensure_eq!(
+        st(sys::channel_set_capacity(svc_end, 72_256)),
+        Some(S::Ok),
+        "set the listener's capacity"
+    );
+    root.publish(b"toy", listener)
+        .map_err(|e| msg_e(e, line!()))?;
+    let one = {
+        let c = root
+            .open(b"toy", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+        sys::handle_close(c.ch);
+        (rec.capacity, rec.queued_cost.max(1))
+    };
+    let n = (one.0 / one.1 + 100).max(300) as usize;
+    let mut clients = Vec::new();
+    // fill the listener's queue exactly (the opens so far were forwarded), then one open that is held and closes its end while the queue is the
+    // only one it was in: the listener is still full, and the next open must be held, not refused (the registry's watch for WRITABLE outlived the queue)
+    loop {
+        let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+        if rec.queued_cost + one.1 > rec.capacity {
+            break;
+        }
+        clients.push(
+            root.open(b"toy", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    let lone = root
+        .open(b"toy", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(lone.ch);
+    let after = root
+        .open(b"toy", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    clients.push(after);
+    let n = n - clients.len().min(n);
+    for i in 0..n {
+        // (a plain open and a waiting one alike: neither is answered UNAVAILABLE)
+        let r = if i % 2 == 0 {
+            root.open(b"toy", 0, prt::READ)
+        } else {
+            root.open_waiting(b"toy", 0, prt::READ)
+        };
+        match r {
+            Ok(c) => clients.push(c),
+            Err(e) => {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!("open {i} of {n} was refused: {e:?}"),
+                );
+                return Err(d);
+            }
+        }
+    }
+    // the queue is full: the opens past it could not be forwarded, and are held
+    let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+    ensure!(
+        rec.queued_cost + one.1 > rec.capacity,
+        "the listener's queue is full ({} of {})",
+        rec.queued_cost,
+        rec.capacity
+    );
+    // now it reads: every open comes, in the order the opens were made (one more than the clients: the probe above went first)
+    let mut buf = [0u8; 64];
+    let got = 1 + clients.len();
+    let mut eps = Vec::new();
+    let until = sys::clock_get() + 15_000;
+    while eps.len() < got {
+        let mut hs = [0u64; 2];
+        let r = sys::channel_read(svc_end, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 2);
+        match st(r) {
+            Some(S::Ok) => {
+                ensure_eq!(r.a2, 1, "each forwarded open carries one endpoint");
+                eps.push(hs[0]);
+            }
+            Some(S::ShouldWait) => {
+                ensure!(
+                    sys::clock_get() < until,
+                    "only {} of {got} opens came",
+                    eps.len()
+                );
+                sys::object_wait(svc_end, sig::READABLE, until);
+            }
+            other => {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("read: {other:?}"));
+                return Err(d);
+            }
+        }
+    }
+    for (i, c) in clients.iter().enumerate() {
+        ensure!(
+            sys::object_signals(c.ch).a1 as u32 & sig::PEER_CLOSED == 0,
+            "client {i}'s channel is still open: its open was delivered, not refused"
+        );
+    }
+    for h in eps {
+        sys::handle_close(h);
+    }
+    for c in clients {
+        sys::handle_close(c.ch);
+    }
+    sys::handle_close(svc_end);
+    sys::handle_close(root.ch);
+    Ok(())
+}
+
+/// OD420: `Unpublish` of a name closes the endpoints of the opens held for it, and their clients see PEER_CLOSED.
+fn unpublish_closes_waiting_opens() -> Outcome {
+    let (_p, mut root) = start_registry()?;
+    let (svc_end, listener) = channel()?;
+    root.publish(b"toy", listener)
+        .map_err(|e| msg_e(e, line!()))?;
+    // the service dies: the name goes stale, and a waiting open is held for its return
+    sys::handle_close(svc_end);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(
+            root.open_waiting(b"toy", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    for c in &held {
+        ensure!(
+            sys::object_signals(c.ch).a1 as u32 & sig::PEER_CLOSED == 0,
+            "a held open is not closed"
+        );
+    }
+    ensure_eq!(root.unpublish(b"toy"), Ok(()), "unpublish");
+    for c in &held {
+        let w = sys::object_wait(c.ch, sig::PEER_CLOSED, sys::clock_get() + 5000);
+        ensure_eq!(
+            st(w),
+            Some(S::Ok),
+            "the held open's client sees PEER_CLOSED"
+        );
+    }
+    // a client that closes its end is dropped without a word: the registry stays well
+    let gone = root
+        .open_waiting(b"later", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(gone.ch);
+    ensure!(root.read_dir().is_ok(), "the registry still answers");
+    for c in held {
+        sys::handle_close(c.ch);
+    }
+    sys::handle_close(root.ch);
+    Ok(())
+}
+
 fn memfsd_accounts_confine_a_client() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let all = prt::READ | prt::ENUMERATE;
@@ -43453,8 +43974,8 @@ fn clock_service_reports_the_rtc() -> Outcome {
     let mgr = spawn_devmgr(res, bi, dm_theirs, mj, mj)?;
     let (mut view, mut procs) = start_clockd(bi, mj, dm_mine)?;
     procs.push(mgr);
-    let mut c = Clock::connect(&mut view, t(8000)).map_err(|_| msg_at(line!()))?;
-    let a = c.now(t(3000)).map_err(|_| msg_at(line!()))?;
+    let mut c = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    let a = c.now(t(8000)).map_err(|_| msg_at(line!()))?;
     ensure_eq!(a.quality, quality::FROM_RTC, "the time comes from the RTC");
     ensure!(
         // (the RTC follows the virtual clock from the base the harness set; the bound only tells a real RTC reading from a made-up
@@ -43505,8 +44026,8 @@ fn clock_service_reports_the_rtc() -> Outcome {
     let (dead, _gone) = channel()?; // the other end is closed at once: the claim finds nobody
     sys::handle_close(_gone);
     let (mut view, procs) = start_clockd(bi, mj, dead)?;
-    let mut c = Clock::connect(&mut view, t(8000)).map_err(|_| msg_at(line!()))?;
-    let u = c.now(t(3000)).map_err(|_| msg_at(line!()))?;
+    let mut c = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    let u = c.now(t(8000)).map_err(|_| msg_at(line!()))?;
     ensure_eq!(u.quality, quality::UNSET, "no RTC: Unset");
     ensure!(
         u.nanos < 3_600 * 1_000_000_000,
@@ -43653,18 +44174,27 @@ fn volume_publish_bound() -> Result<u64, Detail> {
     Ok(u64::from(pci_disk_count()?.max(1)) * (2 * DEVICE_BOUND_MS + READY_MS))
 }
 
-/// Open the published volume `name` (retrying while the volume manager has not published it yet, up to `volume_publish_bound`);
-/// a failure says what the registry lists.
+/// Open the published volume `name`: a waiting open (the registry holds it until the volume manager publishes the name), and a first call on it,
+/// which is answered when the volume server is up (under rt's reply bound); a failure says what the registry lists.
 fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
     let mut view = root
         .view(&[name], prt::ALL)
         .map_err(|e| msg_e(e, line!()))?;
     let t0 = sys::clock_get();
-    let until = t0 + volume_publish_bound()?;
-    loop {
-        match view.open_retry(name, pfl::DIRECTORY, rights, until) {
-            Ok(f) => return Ok(f),
-            Err(_) if sys::clock_get() < until => nap_ticks(100),
+    let _ = volume_publish_bound()?;
+    {
+        // (one waiting open and one call: the call is answered when the volume server is up, under rt's reply bound)
+        let r = view
+            .open_waiting(name, pfl::DIRECTORY, rights)
+            .and_then(|mut f| match f.fstat() {
+                Ok(_) => Ok(f),
+                Err(e) => {
+                    f.close();
+                    Err(e)
+                }
+            });
+        match r {
+            Ok(f) => Ok(f),
             Err(e) => {
                 let listed: Vec<alloc::string::String> = root
                     .read_dir()
@@ -43683,7 +44213,7 @@ fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
                         sys::clock_get() - t0
                     ),
                 );
-                return Err(d);
+                Err(d)
             }
         }
     }
@@ -62651,6 +63181,10 @@ pub fn app_main() -> i32 {
             a_big_message_is_copied_outside_the_lock,
         ),
         (
+            "a_put_back_message_wakes_a_second_reader_to_take_it",
+            a_put_back_message_wakes_a_second_reader_to_take_it,
+        ),
+        (
             "programs_are_placed_at_random",
             programs_are_placed_at_random,
         ),
@@ -63333,6 +63867,26 @@ pub fn app_main() -> i32 {
         (
             "registry_publish_open_unavailable_and_views",
             registry_publish_open_unavailable_and_views,
+        ),
+        (
+            "an_open_of_a_service_not_started_waits_for_it",
+            an_open_of_a_service_not_started_waits_for_it,
+        ),
+        (
+            "a_client_reconnects_across_a_restart_with_no_retry",
+            a_client_reconnects_across_a_restart_with_no_retry,
+        ),
+        (
+            "an_open_of_a_hidden_name_is_not_found_at_once",
+            an_open_of_a_hidden_name_is_not_found_at_once,
+        ),
+        (
+            "a_full_listener_holds_the_open",
+            a_full_listener_holds_the_open,
+        ),
+        (
+            "unpublish_closes_waiting_opens",
+            unpublish_closes_waiting_opens,
         ),
         (
             "memfsd_accounts_confine_a_client",

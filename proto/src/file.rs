@@ -65,6 +65,16 @@ pub mod flags {
     pub const ALL: u16 = 31;
 }
 
+/// The registry's `OPEN` (slice SD, SD-SPEC.md, OD420). `OPEN`'s `a` word is the registry's own: a file server ignores it.
+pub mod registry {
+    /// `a & OPEN_WAIT`: the open asks to wait. For a name the connection's view allows that nobody has published, or whose service is gone, the
+    /// registry answers OK at once (`a` = 1) and keeps the client's endpoint, forwarding it to the service, in the order the opens came, when the
+    /// service publishes. The client's first call on its channel waits for the service's reply. A name the view hides is NOT_FOUND at once, as
+    /// without the option; without it, a name nobody published is NOT_FOUND and a service that is gone is UNAVAILABLE, at once. A full service
+    /// queue holds a forward for either kind of open (never UNAVAILABLE), and `UNPUBLISH` of a name closes its held endpoints.
+    pub const OPEN_WAIT: u64 = 1;
+}
+
 /// Operations.
 pub mod op {
     pub const OPEN: u16 = 1;

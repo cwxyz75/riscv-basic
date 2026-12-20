@@ -103,6 +103,16 @@ impl<T> Backend<T> {
     /// priority (DC1). It ends with the reply or the back end's death, not by a deadline. It is not counted against the limit, and
     /// the replies of outstanding requests stay queued. A reply with handles is refused. `Err` is the status.
     pub fn call(&mut self, encode: impl FnOnce(u32) -> Vec<u8>) -> Result<&[u8], i32> {
+        self.call_until(encode, u64::MAX)
+    }
+
+    /// [`Backend::call`] under a deadline of the caller's own (an absolute tick): `Err(TIMED_OUT)` when the service has not answered by then. The
+    /// back end stays usable; nothing is sent again.
+    pub fn call_until(
+        &mut self,
+        encode: impl FnOnce(u32) -> Vec<u8>,
+        deadline: u64,
+    ) -> Result<&[u8], i32> {
         let id = self.pipe.call_id().map_err(|_| Status::PeerClosed.code())?;
         let req = encode(id);
         let (len, _) = rpc::call(
@@ -111,7 +121,7 @@ impl<T> Backend<T> {
             &[],
             &mut self.link.rx,
             &mut [],
-            u64::MAX,
+            deadline,
         )
         .map_err(|e| e.status())?;
         Ok(&self.link.rx[..len])
