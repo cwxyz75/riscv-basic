@@ -10,9 +10,6 @@ use alloc::vec::Vec;
 use proto::launch;
 use proto::startup::Startup;
 
-/// How long to wait for the launcher's answer (ticks).
-const ANSWER_TIMEOUT: u64 = 30_000;
-
 /// What a start gives its asker (AVR4): the program's process and its job.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Launched {
@@ -63,17 +60,10 @@ pub fn spawn_via(
     let mut hs: Vec<u64> = Vec::with_capacity(1 + fwd.len());
     hs.push(d.a1 as u64);
     hs.extend_from_slice(&fwd);
-    // One call, once (OD421): a launcher that does not answer in time leaves the outcome unknown, and the caller asks the launcher about the program it meant to start.
+    // One call, once (OD421), with no deadline (OD420): the launcher is a service on this machine, so the call waits for its answer or for PEER_CLOSED.
     let mut buf = [0u8; 16];
     let mut h = [0u64; launch::REPLY_HANDLES];
-    let (len, nhandles) = match rpc::call(
-        ch,
-        &req,
-        &hs,
-        &mut buf,
-        &mut h,
-        sys::clock_get() + ANSWER_TIMEOUT,
-    ) {
+    let (len, nhandles) = match rpc::call(ch, &req, &hs, &mut buf, &mut h, u64::MAX) {
         Ok(x) => x,
         Err(e) => {
             sys::handle_close(d.a1 as u64);

@@ -1,6 +1,6 @@
 //! The client of the network stack (S8, NET-SPEC 7.5): a typed request/reply connection over a registry-opened channel
 //! (`/svc/net`, `/svc/net-priv`, `/svc/net-config`), and UDP and ICMP-echo endpoints on channels of their own. Every call
-//! takes a **deadline** (no forever form). `Net::connect` is one open that returns at once: the registry holds it until the stack publishes the
+//! takes a **deadline**, and `u64::MAX` is none: the call waits for the stack's answer, which carries the network's own timeouts (NET-SPEC 7.5). rt supplies no default deadline. `Net::connect` is one open that returns at once: the registry holds it until the stack publishes the
 //! name (OD420), so nothing here retries or backs off.
 //!
 //! The threads of a process share these objects: the calls take `&self`. A request is one `channel_call`, so requests of several
@@ -979,7 +979,8 @@ impl Stream {
         Err(NetError::Stack(pn::status::CONN_RESET))
     }
 
-    /// Write some of `data`, waiting until `deadline` for room. `Err(Stack(CONN_RESET))` if the stack closed its end.
+    /// Write some of `data`, waiting until `deadline` for room (`u64::MAX`: no deadline). A write the kernel refuses for quota or memory fails at once as
+    /// `Err(Sys(status))`. `Err(Stack(CONN_RESET))` if the stack closed its end.
     pub fn write(&self, data: &[u8], deadline: u64) -> Result<usize, NetError> {
         if data.is_empty() {
             return Ok(0);
@@ -1002,13 +1003,7 @@ impl Stream {
                         return Err(NetError::TimedOut);
                     }
                 }
-                // our own job's quota is spent: wait a little for the stack to drain what is queued
-                Some(Status::NoMemory) | Some(Status::Quota) => {
-                    if sys::clock_get() >= deadline {
-                        return Err(NetError::TimedOut);
-                    }
-                    crate::io::nap(2);
-                }
+                // (a write refused for quota or memory fails at once with the kernel's status, below: no event says that room is back, OD420)
                 Some(Status::PeerClosed) => {
                     drop(self.read_notices());
                     return Err(NetError::Stack(pn::status::CONN_RESET));

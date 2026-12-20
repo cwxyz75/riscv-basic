@@ -138,3 +138,170 @@ fn no_symbol_of_the_previous_release_is_missing() {
     }
     std::fs::remove_dir_all(dir).ok();
 }
+
+// ---- NR12: the shims are pinned. Every `sys_<name>` is `li a7, N; ecall; ret`, in the source and in the object.
+
+/// The instruction `ecall`.
+const ECALL: [u8; 4] = [0x73, 0, 0, 0];
+
+/// How many `ecall`s `code` holds (a window at every 2-byte step: an instruction starts at one).
+fn ecalls(code: &[u8]) -> usize {
+    code.windows(4).step_by(2).filter(|w| **w == ECALL).count()
+}
+
+/// Whether `code` ends in a `ret` (`c.ret`, or `jalr x0, 0(ra)`).
+fn ends_in_ret(code: &[u8]) -> bool {
+    code.ends_with(&[0x82, 0x80]) || code.ends_with(&[0x67, 0x80, 0x00, 0x00])
+}
+
+/// Whether the instruction stream of `code` has a backward branch or jump (a loop): a B-type, `jal`, `c.j`, `c.beqz` or `c.bnez` whose offset is negative.
+/// (`jalr` and `c.jr` are indirect: the shims have none but the final `ret`.)
+fn has_backward_branch(code: &[u8]) -> bool {
+    let mut at = 0;
+    while at + 2 <= code.len() {
+        let lo = u16::from_le_bytes([code[at], code[at + 1]]);
+        if lo & 3 == 3 {
+            let w = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+            let op = w & 0x7f;
+            if (op == 0x63 || op == 0x6f) && w >> 31 == 1 {
+                return true;
+            }
+            at += 4;
+        } else {
+            // (compressed: quadrant 01, funct3 101 `c.j`, 110 `c.beqz`, 111 `c.bnez`; the offset's sign is bit 12)
+            if lo & 3 == 1 && (lo >> 13) >= 5 && lo >> 12 & 1 == 1 {
+                return true;
+            }
+            at += 2;
+        }
+    }
+    false
+}
+
+/// The assembly of `sym` in `src`: from its label to its `.size`.
+fn block<'a>(src: &'a str, sym: &str) -> &'a str {
+    let from = src
+        .find(&format!("{sym}:\n"))
+        .unwrap_or_else(|| panic!("{sym} has no label"))
+        + sym.len()
+        + 2;
+    let rest = &src[from..];
+    &rest[..rest.find("    .size").unwrap()]
+}
+
+/// The checks of NR12 on a library's source and object: `Err` names the first shim that is not `li a7, N; ecall; ret`.
+fn check_shims(src: &str, bytes: &[u8]) -> Result<(), String> {
+    let len = libsys::image::image_len(bytes).ok_or("not an image")?;
+    let img = Image::new(&bytes[..len]).map_err(|e| format!("{e:?}"))?;
+    let code = |name: &str| -> Vec<u8> {
+        let s = img.lookup(name).unwrap();
+        bytes[s.value as usize..(s.value + s.size) as usize].to_vec()
+    };
+    let one_ecall = |name: &str, c: &[u8]| {
+        if ecalls(c) != 1 {
+            return Err(format!("{name} holds {} ecalls", ecalls(c)));
+        }
+        if !ends_in_ret(c) {
+            return Err(format!("{name} does not end in ret"));
+        }
+        if c.len() > 12 {
+            return Err(format!("{name} is {} bytes", c.len()));
+        }
+        Ok(())
+    };
+    for &(name, n) in abi::syscall::TABLE {
+        let sym = libsys::symbol_name(name);
+        let want = format!("    li a7, {n}\n    ecall\n    ret\n");
+        if block(src, &sym) != want {
+            return Err(format!("{sym}'s source is not `li a7, {n}; ecall; ret`"));
+        }
+        one_ecall(&sym, &code(&sym))?;
+    }
+    if block(src, "sys_raw") != "    mv a7, a6\n    ecall\n    ret\n" {
+        return Err("sys_raw's source is not `mv a7, a6; ecall; ret`".into());
+    }
+    one_ecall("sys_raw", &code("sys_raw"))?;
+    // the three functions of the library's own have no loop
+    for f in ["sys_clock_get", "sys_abi_version", "sys_port_wait"] {
+        if has_backward_branch(&code(f)) {
+            return Err(format!("{f} has a backward branch"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_shim_is_li_ecall_ret_and_the_library_functions_have_no_loop() {
+    let dir = std::env::temp_dir().join(format!("libsys-test-shims-{}", std::process::id()));
+    let good = build::build(&dir).unwrap();
+    let src = build::source();
+    assert_eq!(check_shims(&src, &good), Ok(()));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Mutation check: a planted second `ecall` in one wrapper, in the object or in the source, a wrapper with more in it, and a loop in a library function each fail it.
+#[test]
+fn a_planted_second_ecall_a_longer_wrapper_or_a_loop_fails_the_shim_check() {
+    let dir = std::env::temp_dir().join(format!("libsys-test-shims-neg-{}", std::process::id()));
+    let good = build::build(&dir).unwrap();
+    let src = build::source();
+    let len = libsys::image::image_len(&good).unwrap();
+    let img = Image::new(&good[..len]).unwrap();
+    // (in the object: over the 4-byte `li` of the first wrapper that has one)
+    let wide = abi::syscall::TABLE
+        .iter()
+        .map(|&(name, _)| img.lookup(&libsys::symbol_name(name)).unwrap())
+        .find(|s| s.size == 10)
+        .expect("a wrapper with a 4-byte li");
+    let mut bad = good.clone();
+    bad[wide.value as usize..wide.value as usize + 4].copy_from_slice(&ECALL);
+    let e = check_shims(&src, &bad).unwrap_err();
+    assert!(e.contains("2 ecalls"), "{e}");
+    // (in the source: a second ecall, a different number)
+    let (name, n) = abi::syscall::TABLE[3];
+    let sym = libsys::symbol_name(name);
+    let two = src.replacen(
+        &format!("{sym}:\n    li a7, {n}\n    ecall\n"),
+        &format!("{sym}:\n    li a7, {n}\n    ecall\n    ecall\n"),
+        1,
+    );
+    assert!(check_shims(&two, &good).unwrap_err().contains(&sym));
+    let other = src.replacen(
+        &format!("{sym}:\n    li a7, {n}\n"),
+        &format!("{sym}:\n    li a7, {}\n", n + 1),
+        1,
+    );
+    assert!(check_shims(&other, &good).unwrap_err().contains(&sym));
+    // (a loop: the forward branch of `sys_port_wait` made a branch back, by the sign bit of its offset)
+    let pw = img.lookup("sys_port_wait").unwrap();
+    let body = &good[pw.value as usize..(pw.value + pw.size) as usize];
+    assert!(!has_backward_branch(body));
+    let mut at = 0;
+    let mut planted = None;
+    while at + 2 <= body.len() {
+        let lo = u16::from_le_bytes([body[at], body[at + 1]]);
+        if lo & 3 == 3 {
+            let w = u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+            if w & 0x7f == 0x63 {
+                planted = Some((at, (w | 1 << 31).to_le_bytes().to_vec()));
+                break;
+            }
+            at += 4;
+        } else {
+            // (`c.beqz` and `c.bnez`)
+            if lo & 3 == 1 && lo >> 13 >= 6 {
+                planted = Some((at, (lo | 1 << 12).to_le_bytes().to_vec()));
+                break;
+            }
+            at += 2;
+        }
+    }
+    let (off, bytes) = planted.expect("a branch in sys_port_wait");
+    let mut looped = good.clone();
+    let abs = pw.value as usize + off;
+    looped[abs..abs + bytes.len()].copy_from_slice(&bytes);
+    assert!(check_shims(&src, &looped)
+        .unwrap_err()
+        .contains("sys_port_wait has a backward branch"));
+    std::fs::remove_dir_all(dir).ok();
+}

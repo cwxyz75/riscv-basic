@@ -411,7 +411,7 @@ socket_write	BAD_STATE	a_blocked_writer_wakes_when_space_appears
 socket_write	INVALID_ARGS	socket_syscalls
 socket_write	NO_MEMORY	socket_memory_is_bounded
 socket_write	PEER_CLOSED	socket_end_of_stream
-socket_write	QUOTA	UNTESTED
+socket_write	QUOTA	a_write_all_refused_for_quota_fails_at_once_with_one_call
 socket_write	SHOULD_WAIT	socket_half_close
 socket_write	TOO_BIG	socket_syscalls
 socket_write	WRONG_TYPE	socket_half_close

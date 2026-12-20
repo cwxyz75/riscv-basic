@@ -1,6 +1,7 @@
 //! OF3 (T28, WR1): no service polls on a timer for its clients' WRITABLE. The services (memfsd, launcher, devmgr, blkd, and the rest on `rt::service`) hold a
-//! reply a client has no room for and wait on the client's WRITABLE, which means room for a maximum-size message; the only timer in the runtime is the
-//! retry of a reply the kernel refused for quota or memory (no signal says those have room) and the hold timeout. A grep-style check of the sources.
+//! reply a client has no room for and wait on the client's WRITABLE, which means room for a maximum-size message; the only timer in the runtime is the hold
+//! timeout. A reply the kernel refuses for quota or memory is not held and not retried: the request is answered with that status (NR12, OD420). A grep-style
+//! check of the sources.
 
 const RUNTIME: &str = include_str!("../../rt/src/service.rs");
 const SERVICES: &[(&str, &str)] = &[
@@ -19,7 +20,16 @@ const SERVICES: &[(&str, &str)] = &[
 ];
 
 /// What the polling runtime was made of: a constant for a poll period, and the calls that retried every held reply and said whether to wake on a timer.
-const POLL_NAMES: &[&str] = &["HOLD_POLL_TICKS", "poll_held", "any_held"];
+const POLL_NAMES: &[&str] = &[
+    "HOLD_POLL_TICKS",
+    "poll_held",
+    "any_held",
+    // (NR12: the retry of a reply refused for quota or memory, on a timer)
+    "REFUSED_RETRY_TICKS",
+    "retry_refused",
+    "refused_head",
+    "next_retry",
+];
 
 #[test]
 fn the_runtime_waits_on_writable_for_a_held_reply() {
@@ -38,16 +48,15 @@ fn the_runtime_waits_on_writable_for_a_held_reply() {
         RUNTIME.contains("observed & signals::WRITABLE"),
         "the loop does not act on WRITABLE"
     );
-    // the retry timer exists only for quota and memory refusals
-    assert!(RUNTIME.contains("REFUSED_RETRY_TICKS"));
-    let retry = RUNTIME
+    // the loop's only deadline for held replies is the hold timeout
+    let deadline = RUNTIME
         .split("pub fn next_hold_deadline")
         .nth(1)
         .and_then(|t| t.split("\n    }\n").next())
         .expect("next_hold_deadline");
     assert!(
-        retry.contains("self.refused_head.is_none()"),
-        "the retry timer must run only while a reply refused for quota or memory is waiting"
+        deadline.contains("next_expiry(self.hold_timeout)") && !deadline.contains("retry"),
+        "the loop wakes for a held reply only at its timeout"
     );
 }
 

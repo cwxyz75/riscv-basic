@@ -206,6 +206,7 @@ pub fn app_main() -> i32 {
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             30_000,
+            rt::service::Frame::Clock,
         ),
         model: ClockModel::unset(mono_ns()),
         rtc,

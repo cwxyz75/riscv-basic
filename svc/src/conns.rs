@@ -1,7 +1,7 @@
 //! The connection table and held replies: one backpressure policy for every service (R-SPEC.md section 2).
 //!
 //! A reply the client's queue cannot take is **held**: the connection is not read again until the hold
-//! drains (the runtime waits on the client's WRITABLE, which means room for a maximum-size message, OF3; only a reply refused for quota or memory is tried on a timer); the held bytes are charged to the
+//! drains (the runtime waits on the client's WRITABLE, which means room for a maximum-size message, OF3; a reply refused for quota or memory is not held: the runtime answers the request with that status); the held bytes are charged to the
 //! connection's account; and a hold older than the timeout ends the connection.
 
 use crate::cookies::{CookieBegin, CookieTable};

@@ -100,6 +100,9 @@ impl Clock {
             }
             return if st == pc::status::OK {
                 Ok(Now { nanos, quality })
+            } else if st < 0 {
+                // (a refusal of the runtime for quota or memory: the kernel's status, in a header-only reply)
+                Err(ClockError::Sys(st))
             } else {
                 Err(ClockError::Garbled)
             };
