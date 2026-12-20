@@ -23311,10 +23311,15 @@ extern "C" fn pg_server(_arg: usize) -> ! {
 
 /// A pager, the channel its requests arrive on, and a VMO of `PG_PAGES` pages of it.
 fn pager_vmo() -> Result<(u64, u64, u64), Detail> {
+    pager_vmo_of(PG_PAGES)
+}
+
+/// [`pager_vmo`] of `pages` pages.
+fn pager_vmo_of(pages: u64) -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
         "pager_create_vmo",
     )?
     .a1 as u64;
@@ -25692,6 +25697,195 @@ fn a_memory_pressure_drop_holds_off_the_calls_that_would_race_it() -> Outcome {
         );
         Ok(())
     })
+}
+
+// ---- NR3: a supply held off part-way waits for the holder of its destination and goes on ----
+
+/// The pages of the NR3 supply (4 MiB: thirty-two batches), its mapping in the test's space, and the pager objects the threads share.
+const NR3_PAGES: u64 = 1024;
+const NR3_MAP: u64 = 0x900_0000;
+static NR3_PAGER: AtomicU64 = AtomicU64::new(0);
+static NR3_V: AtomicU64 = AtomicU64::new(0);
+static NR3_SRC: AtomicU64 = AtomicU64::new(0);
+/// The supply's answer (`u64::MAX` until it returns), the hammer's stop, the kind of hold it puts up (0: a writeback of a dirty page, 1: a decommit of the
+/// destination's tail), the calls of the hammer that answered RETRY, and the calls it made.
+static NR3_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static NR3_STOP: AtomicU64 = AtomicU64::new(0);
+static NR3_KIND: AtomicU64 = AtomicU64::new(0);
+static NR3_RETRY: AtomicU64 = AtomicU64::new(0);
+static NR3_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The supplier: it asks the kernel to pause its next supply after the first batch (`debug_stat` 423, a test kernel's hook) and supplies the whole VMO.
+extern "C" fn nr3_supplier(_: usize) -> ! {
+    sys::debug_stat(423);
+    let r = sys::pager_supply(
+        NR3_PAGER.load(Ordering::SeqCst),
+        NR3_V.load(Ordering::SeqCst),
+        0,
+        NR3_PAGES * 4096,
+        NR3_SRC.load(Ordering::SeqCst),
+        0,
+    );
+    NR3_STATUS.store(r.status as u64, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The holder: puts up a hold on the destination again and again (a writeback begin of a page it dirtied, which walks the mapping; or a decommit of the tail), and
+/// counts any call of its own that answered RETRY.
+extern "C" fn nr3_hammer(_: usize) -> ! {
+    let (p, v) = (
+        NR3_PAGER.load(Ordering::SeqCst),
+        NR3_V.load(Ordering::SeqCst),
+    );
+    let b = [0xeeu8];
+    while NR3_STOP.load(Ordering::SeqCst) == 0 {
+        let mut rs = [0i32; 3];
+        if NR3_KIND.load(Ordering::SeqCst) == 0 {
+            rs[0] = sys::vmo_write(v, 64, b.as_ptr(), 1).status;
+            rs[1] = sys::pager_writeback_begin(p, v, 0, 4096).status;
+            rs[2] = sys::pager_writeback_done(p, v, 0, 4096).status;
+        } else {
+            rs[0] = sys::vmo_decommit(v, 512 * 4096, 512 * 4096).status;
+        }
+        if rs.contains(&-16) {
+            NR3_RETRY.fetch_add(1, Ordering::SeqCst);
+        }
+        NR3_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// One run: a supply of 4 MiB paused by the hook after its first batch, the hammer started, the supply released. Whether the supply was held off (`debug_stat` 374
+/// rose): the supply answered OK, no call answered RETRY, no sleeper is left linked, and the pages read back right (`checked` of them: the decommit kind keeps
+/// dropping the tail).
+fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo_of(NR3_PAGES)?;
+    let src = pager_source(0, NR3_PAGES * 4096);
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR3_MAP,
+            0,
+            NR3_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    for (a, x) in [(&NR3_PAGER, pager), (&NR3_V, v), (&NR3_SRC, src)] {
+        a.store(x, Ordering::SeqCst);
+    }
+    for (a, x) in [
+        (&NR3_STATUS, u64::MAX),
+        (&NR3_STOP, 0),
+        (&NR3_KIND, kind),
+        (&NR3_RETRY, 0),
+        (&NR3_CALLS, 0),
+    ] {
+        a.store(x, Ordering::SeqCst);
+    }
+    let (joins, paused) = (sys::debug_stat(374), sys::debug_stat(424));
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(nr3_supplier, 0)?);
+        let deadline = sys::clock_get() + 20_000;
+        while sys::debug_stat(424) == paused {
+            ensure!(
+                sys::clock_get() < deadline,
+                "the supply never reached the hook after its first batch"
+            );
+            inv_sleep(1);
+        }
+        let hammer = new_thread(nr3_hammer, 0);
+        // (the supplier is released whatever came of the hammer: a paused supply cannot be killed out of the hook's loop on a failure here)
+        sys::debug_stat(425);
+        threads.push(hammer?);
+        while NR3_STATUS.load(Ordering::SeqCst) == u64::MAX {
+            ensure!(
+                sys::clock_get() < deadline,
+                "the supply never returned in 20 s (its wait for the holder was lost): fence sleepers linked {}, joins this run {}",
+                sys::debug_stat(373),
+                sys::debug_stat(374) - joins
+            );
+            inv_sleep(1);
+        }
+        Ok(())
+    })();
+    NR3_STOP.store(1, Ordering::SeqCst);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    let held = sys::debug_stat(374) > joins;
+    let checks = (|| -> Outcome {
+        run?;
+        ensure_eq!(
+            NR3_STATUS.load(Ordering::SeqCst),
+            0,
+            "the supply held off part-way answers OK (RETRY is -16)"
+        );
+        ensure_eq!(
+            NR3_RETRY.load(Ordering::SeqCst),
+            0,
+            "a call of the holder answered RETRY"
+        );
+        ensure_eq!(
+            sys::debug_stat(373),
+            0,
+            "fence sleepers left linked after the supply"
+        );
+        for p in 0..checked {
+            let mut b = [0u8; 1];
+            ensure_eq!(
+                st(sys::vmo_read(v, p * 4096, b.as_mut_ptr(), 1)),
+                Some(S::Ok),
+                "read page {p}"
+            );
+            ensure_eq!(
+                b[0],
+                (p + 1) as u8,
+                "page {p} was supplied once, from its own source page"
+            );
+        }
+        Ok(())
+    })();
+    let _ = sys::process_unmap(me, NR3_MAP);
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    checks?;
+    Ok(held)
+}
+
+/// Runs of `nr3_run` until one held the supply off after its first batch (the positive control, `debug_stat` 374 rose; with one hart nothing runs beside the supply, and
+/// the first run's answer stands).
+fn nr3_test(kind: u64, checked: u64) -> Outcome {
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    for _ in 0..9 {
+        if nr3_run(kind, checked)? || harts == 1 {
+            return Ok(());
+        }
+    }
+    ensure!(
+        false,
+        "in nine runs the supply was never held off part-way (debug_stat 374 did not rise)"
+    );
+    Ok(())
+}
+
+/// NR3 (OD419): a `pager_supply` of 4 MiB whose destination gets a holder after the first batch (a writeback of a page dirtied meanwhile, walking the mapping,
+/// over and over; the kernel's hook pauses the supply after its first batch, so the order is certain) waits for the holder inside the call, lending it its
+/// priority, goes on from the pages it moved and answers OK, never RETRY; every page reads back from its own source page.
+fn a_supply_held_off_part_way_waits_and_finishes() -> Outcome {
+    nr3_test(0, NR3_PAGES)
+}
+
+/// NR3, the other holder: a `vmo_decommit` of the destination's tail (a chunked range call, put up over and over) holds the supply off after its first batch; it
+/// waits and answers OK (the pages below the tail read back right: the decommit keeps dropping what is supplied in its range).
+fn a_supply_held_off_by_a_decommit_waits_and_finishes() -> Outcome {
+    nr3_test(1, 512)
 }
 
 /// T321 (PG1, PG2): reclaim takes clean pages and never a dirty one. Of a pager's 4096 pages all are supplied and the upper half is written (dirty, the
@@ -65563,6 +65757,14 @@ pub fn app_main() -> i32 {
         (
             "a_memory_pressure_drop_holds_off_the_calls_that_would_race_it",
             a_memory_pressure_drop_holds_off_the_calls_that_would_race_it,
+        ),
+        (
+            "a_supply_held_off_part_way_waits_and_finishes",
+            a_supply_held_off_part_way_waits_and_finishes,
+        ),
+        (
+            "a_supply_held_off_by_a_decommit_waits_and_finishes",
+            a_supply_held_off_by_a_decommit_waits_and_finishes,
         ),
         (
             "a_dirty_mapped_page_is_never_dropped",

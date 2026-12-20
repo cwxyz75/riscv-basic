@@ -6,7 +6,7 @@
 //! holder** (the thread that runs the hold, kept in the held VMO's record by the section that put the hold up, `Vmos::holder_view`; none for the idle hart's
 //! reclaim pass, which cannot be switched out) through the donation graph, as a PI futex's waiter lends to the owner (`ksys::fence`): a holder of low priority
 //! that a busier thread would keep off its hart runs at the priority of the best thread it holds off, so the wait is bounded by the hold (KW1), not by the busy
-//! thread. The kernel then makes the call again (`trap::fence_restart`), so the caller never sees the refusal.
+//! thread. (A hold's own length is the work it does, and for a supply waiting for its destination's holder, the holders' calls in turn: each round is a whole bounded call, NR3.) The kernel then makes the call again (`trap::fence_restart`), so the caller never sees the refusal.
 //!
 //! **Everything is in the fenced VMO's family, under its `VMO` lock** (no new lock): the walker, and the list of sleepers (`kcore::fence`, nodes on the
 //! sleepers' own stacks, `klock::waitlist::WaitList<FenceSleeper>`, headed in the family's cell: `vmofam::Session::fence_sleepers`), beside the holder and the VMO's own end
@@ -34,6 +34,14 @@ pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
     wait_for(need, true)
 }
 
+/// [`wait`] for a thread that is itself a holder (a `pager_supply` waiting for the holder of its destination, NR3, with its source's mark up): **a kill ends it, a
+/// suspension does not stop it here** (the stop would keep the source's mark up, and everything fenced on the source off, for as long as the suspension lasts; it
+/// takes effect when the thread returns to user mode, as for any walker). Whether the hold ended (false: killed).
+#[inline(never)]
+pub(super) fn wait_holding(need: kcore::aspace::PagerNeed) -> bool {
+    wait_for_as(need, true, false)
+}
+
 /// [`wait`] for a read request's step (AVR2): **a kill does not end it** (KERNEL-V1-SPEC's second amendment, item 8: a request is never ended by an interruption; the request is
 /// another process's, and its step is run by whichever thread ended the wait). The walk is bounded (KW1), so the wait is; the thread, killed or not, leaves it when the walk has ended.
 #[inline(never)]
@@ -44,6 +52,12 @@ pub(super) fn wait_for_the_walk(need: kcore::aspace::PagerNeed) {
 /// The wait of [`wait`]; `killable`: a kill of the thread ends it (false returned).
 #[inline(never)]
 fn wait_for(need: kcore::aspace::PagerNeed, killable: bool) -> bool {
+    wait_for_as(need, killable, killable)
+}
+
+/// [`wait_for`]; `stops`: a suspension of the thread stops it in the wait.
+#[inline(never)]
+fn wait_for_as(need: kcore::aspace::PagerNeed, killable: bool, stops: bool) -> bool {
     let me = thread::current();
     let (vmo, seen) = (need.vmo, need.page);
     let aspace = own_pid().and_then(proc_space);
@@ -67,7 +81,7 @@ fn wait_for(need: kcore::aspace::PagerNeed, killable: bool) -> bool {
         let ready = || {
             node.is_woken() || (killable && aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0))
         };
-        if killable {
+        if stops {
             thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
         } else {
             // (a request's step stops for nothing: a `thread_suspend` of the stepper would hold another process's request)

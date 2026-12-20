@@ -587,7 +587,7 @@ fn supply_begin_walk<M: PhysMem>(
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)`: move the pages of `source` (an anonymous VMO of the caller's, WRITE) to
 /// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. The one-go form (the host tests): the
-/// parts the kernel runs as sections of their own with a switch point between them (`pager_supply_begin`, the walk, `pager_supply_finish`, then the waits
+/// parts the kernel runs as sections of their own with a switch point between them (`pager_supply_begin`, the walk, `pager_supply_step`, `pager_supply_end`, then the waits
 /// ended with no section open), in a section that holds every space the walk visits.
 /// Returns the waits to end (`end_waits`, which the caller runs once it has let go of the spaces: `OBJ` comes before `AS`) and the answer.
 pub fn pager_supply<M: PhysMem>(
@@ -617,7 +617,7 @@ fn supply_finish_end<M: PhysMem>(
 }
 
 /// A `pager_supply` its first section began (T335 C): the pages to move, and the walk that takes the source's pages out of every space that maps
-/// them, a space at a time (`crate::walks`), before the last section moves them (`pager_supply_finish`).
+/// them, a space at a time (`crate::walks`), before the last section moves them (`pager_supply_step`).
 #[derive(Clone, Copy, Debug)]
 pub struct SupplyCall {
     pager: ObjId,
@@ -651,7 +651,7 @@ impl SupplyCall {
 /// `pager_supply`'s first section (holding no `AS` lock): every argument checked, and refused for what is wrong with the VMOs before any mapping
 /// is touched; then the source is marked as supplying (`Vmos::supply_hold`: from here a fault on it is held off, and a call that would change it
 /// waits for the supply, lending, and is made again: OD284) and the walk over its mappings begins, in that same hold of its family's lock. The kernel then runs the walk and, **always**,
-/// `pager_supply_finish`, which takes the mark down.
+/// `pager_supply_end`, which takes the mark down.
 pub fn pager_supply_begin<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
@@ -669,43 +669,109 @@ pub fn pager_supply_begin<M: PhysMem>(
     Ok(())
 }
 
-/// `pager_supply`'s last section (holding no `AS` lock), once the walk has taken the source's pages out of every space: the frames move (two phases,
-/// T305 B: out of the source under its family, into the pager's VMO under the other) and the source's mark goes. Returns the waits to end (those of the
-/// pages that moved, whatever the call answers), which the caller ends **after** this section (`end_waits`, P7), and the call's answer.
-pub fn pager_supply_finish<M: PhysMem>(
+/// Where a `pager_supply`'s last part is (NR3): the frames' cursor (`kcore::vmofam::SupplyCursor`) and how many of the pages moved have had their waits ended.
+/// Kept on the call's own frame; a supply held off part-way by a holder of its destination waits and goes on from it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SupplyProgress {
+    /// The frames' cursor.
+    pub cur: kcore::vmofam::SupplyCursor,
+    /// The pages (from the first) whose waits `Ending`s already named.
+    pub ended: u64,
+}
+
+/// What a [`pager_supply_step`] came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SupplyOutcome {
+    /// A batch moved, more are to come.
+    More,
+    /// The destination is held by another call after pages moved (NR3): its fence need is posted; the caller ends the section, waits for that holder with no lock
+    /// held (`user::fence::wait`) and steps again, which resumes from the pages moved (the source's mark stays up: the supply is still in progress).
+    Wait,
+    /// The supply is over, with the call's answer. The source's mark is still up: the caller ends it (`pager_supply_end`) after the last `Ending`.
+    Done(Result<(), Status>),
+}
+
+/// `pager_supply`'s last part (holding no `AS` lock), once the walk has taken the source's pages out of every space: **one batch** of the frames' move (three
+/// phases, T305 B: out of the source under its family, into the pager's VMO under the other, back). What the step came to; the waits of the pages moved are
+/// `pager_supply_ending`'s, which the caller ends **after** the section (`end_waits`, P7), whatever the call answers. A destination held off before any page moved is `Done(Err(RETRY))` with its fence need posted: nothing changed, and the kernel makes the
+/// call again once the holder ends (`walk_refused`); held off after pages moved it is [`SupplyOutcome::Wait`] (NR3): the pages moved stay supplied, and the
+/// supply goes on from where it stopped. A frame of its own (KT13).
+#[inline(never)]
+pub fn pager_supply_step<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     call: &SupplyCall,
-) -> (Ending, Result<(), Status>) {
-    let (moved, err) = match kcore::vmofam::supply_held(
+    prog: &mut SupplyProgress,
+) -> SupplyOutcome {
+    let step = kcore::vmofam::supply_step(
         mem,
         (call.vmo, call.first),
         call.count,
         (call.src, call.sfirst),
-    ) {
-        Ok(n) => (n, None),
-        Err((n, e)) => {
-            // (refused before any page moved, by a writeback walk over the destination: nothing changed, so the call waits for that walk,
-            // lending, and is made again, `walk_refused`; once pages have moved, RETRY as before)
+        &mut prog.cur,
+    );
+    match step {
+        kcore::vmofam::SupplyStep::More => SupplyOutcome::More,
+        kcore::vmofam::SupplyStep::Held => {
+            // (the refusal was judged in an earlier hold of the destination's family than this one: a holder that ended between is seen by the join, and the
+            // step is made again at once. It came only from a hold, so this cannot spin)
+            mem.fam(call.vmo).vmos.post_for_call(call.vmo.id);
+            SupplyOutcome::Wait
+        }
+        kcore::vmofam::SupplyStep::Done(Ok(())) => SupplyOutcome::Done(Ok(())),
+        kcore::vmofam::SupplyStep::Done(Err((n, e))) => {
+            // (refused before any page moved, by a holder of the destination: nothing changed, so the call waits for it, lending, and is made again,
+            // `walk_refused`)
             if n == 0 && e == kcore::aspace::VmoError::Busy {
                 mem.fam(call.vmo).vmos.post_for_call(call.vmo.id);
             }
-            (n, Some(e))
+            SupplyOutcome::Done(Err(map_vmo_error(e)))
+        }
+    }
+}
+
+/// The waits of the pages `prog` has moved since the last call (adjacent to the pages before them: the first call's start at the call's first page): `None`
+/// when no page moved. The caller ends them (`end_waits`) after the section of the step, before it waits for a holder or answers (P7).
+pub fn pager_supply_ending(call: &SupplyCall, prog: &mut SupplyProgress) -> Option<Ending> {
+    let moved = prog.cur.done;
+    let ending = (moved > prog.ended).then(|| Ending {
+        obj: call.pager,
+        vmo: call.vmo,
+        first: call.first.saturating_add(prog.ended),
+        end: call.first.saturating_add(moved),
+        result: kcore::pager::encode(Ok(())),
+    });
+    prog.ended = moved;
+    ending
+}
+
+/// The source's mark goes (a supply's last section: the threads it held off are woken by the caller, `fence::ended`).
+pub fn pager_supply_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, call: &SupplyCall) {
+    kcore::vmofam::supply_finish_source(mem, call.src);
+}
+
+/// The one-go form of `pager_supply`'s last part (the host tests, where nothing holds the destination between two batches): the steps to the end, then the
+/// source's mark goes. A destination held off part-way is an error here (`Busy`), as it was before NR3: the kernel's path waits (`pager_supply_step`).
+pub fn pager_supply_finish<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    call: &SupplyCall,
+) -> (Ending, Result<(), Status>) {
+    let mut prog = SupplyProgress::default();
+    let r = loop {
+        match pager_supply_step(mem, call, &mut prog) {
+            SupplyOutcome::More => {}
+            SupplyOutcome::Wait => break Err(map_vmo_error(kcore::aspace::VmoError::Busy)),
+            SupplyOutcome::Done(r) => break r,
         }
     };
+    pager_supply_end(mem, call);
     let ending = Ending {
         obj: call.pager,
         vmo: call.vmo,
         first: call.first,
-        end: call.first.saturating_add(moved),
+        end: call.first.saturating_add(prog.cur.done),
         result: kcore::pager::encode(Ok(())),
     };
-    (
-        ending,
-        match err {
-            Some(e) => Err(map_vmo_error(e)),
-            None => Ok(()),
-        },
-    )
+    (ending, r)
 }
 
 /// An id that names no live object (a supply that was never begun ends nothing).

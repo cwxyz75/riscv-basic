@@ -1081,53 +1081,108 @@ pub fn supply<M: PhysMem>(
 
 /// The last part of a supply whose source `Vmos::supply_hold` marked (T335 C: the source's mappings were taken out between the two, a space at a time):
 /// the source's pages are checked to be held by nothing but the source now, then they move as [`supply`] moves them, and the source's mark goes
-/// whatever happens. The pages supplied, or how many moved before the error.
+/// whatever happens. The pages supplied, or how many moved before the error. **The one-go form** (the host tests, which never meet a holder on the
+/// destination between two batches): a destination held off part-way answers `Busy` with the pages moved; the kernel's path waits for the holder and
+/// goes on ([`supply_step`], NR3).
 pub fn supply_held<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (dst, dpage): (VmoRef, u64),
     count: u64,
     (src, spage): (VmoRef, u64),
 ) -> Result<u64, (u64, VmoError)> {
-    let ready = {
-        let s = mem.fam(src);
-        s.vmos.supply_held_ready(s.mm, src.id, spage, count)
+    let mut cur = SupplyCursor::default();
+    let r = loop {
+        match supply_step(mem, (dst, dpage), count, (src, spage), &mut cur) {
+            SupplyStep::More => {}
+            SupplyStep::Held => break Err((cur.done, VmoError::Busy)),
+            SupplyStep::Done(r) => break r.map(|()| cur.done),
+        }
     };
-    let r = match ready {
-        Ok(()) => supply_batches(mem, (dst, dpage), count, (src, spage)),
-        Err(e) => Err((0, e)),
-    };
+    supply_finish_source(mem, src);
+    r
+}
+
+/// The source's mark goes (`Vmos::supply_end`), whatever a supply came to: the last thing a supply does to the source's family.
+pub fn supply_finish_source<M: PhysMem>(mem: &mut dyn MemAccess<M>, src: VmoRef) {
     let s = mem.fam(src);
     s.vmos.supply_end(src.id);
-    r
 }
 
 /// Pages in one batch of [`supply`]: half a `RANGE_STEP`, so the batch's frames fit the stack budget of the frame that holds them (KT13).
 pub const SUPPLY_STEP: usize = RANGE_STEP / 2;
 
-/// [`supply`]'s batches, once the source is ready: the frames of a batch in this frame, each batch's phases in its own (KT13).
+/// Where a supply is (NR3): the pages moved so far, and whether the source has been checked ready. Kept by the call on its own frame; a supply held off
+/// part-way by a holder of its destination resumes from `done`, never from 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SupplyCursor {
+    /// Pages moved from the first (the next batch starts there).
+    pub done: u64,
+    /// `supply_held_ready` has passed.
+    pub ready: bool,
+}
+
+/// What one [`supply_step`] came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SupplyStep {
+    /// A batch moved and more are to come.
+    More,
+    /// The destination is held by another call after `cursor.done` pages moved (nothing of this batch applied: its frames went back to the source). The caller
+    /// ends the section, waits for the destination's holder (`Vmos::post_for_call`, the fence), and steps again.
+    Held,
+    /// The supply is over: `Ok`, or the error that stopped it (`cursor.done` pages moved).
+    Done(Result<(), (u64, VmoError)>),
+}
+
+/// One step of a supply whose source is marked: the readiness check (the first time), then **one batch**, its three phases each in its own frame (KT13).
+/// A destination held off at the first batch is `Done(Err((0, Busy)))` (nothing moved: the call is made again once the holder ends); held off after pages
+/// moved it is [`SupplyStep::Held`], and the supply goes on from `cur.done` once the holder has ended (NR3).
 #[inline(never)]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count; the page numbers were checked against the sizes by supply_check
-fn supply_batches<M: PhysMem>(
+pub fn supply_step<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (dst, dpage): (VmoRef, u64),
     count: u64,
     (src, spage): (VmoRef, u64),
-) -> Result<u64, (u64, VmoError)> {
-    let mut done = 0u64;
-    let mut frames = [0 as Pfn; SUPPLY_STEP];
-    while done < count {
-        let n = (count - done).min(SUPPLY_STEP as u64) as usize;
-        let batch = frames.get_mut(..n).unwrap_or(&mut []);
-        let (got, err) = match supply_batch(mem, (dst, dpage + done), (src, spage + done), batch) {
-            Ok(r) => r,
-            Err(e) => return Err((done, e)),
+    cur: &mut SupplyCursor,
+) -> SupplyStep {
+    if !cur.ready {
+        let ready = {
+            let s = mem.fam(src);
+            s.vmos.supply_held_ready(s.mm, src.id, spage, count)
         };
-        done += got;
-        if let Some(e) = err {
-            return Err((done, e));
+        if let Err(e) = ready {
+            return SupplyStep::Done(Err((0, e)));
         }
+        cur.ready = true;
     }
-    Ok(done)
+    if cur.done >= count {
+        return SupplyStep::Done(Ok(()));
+    }
+    let n = (count - cur.done).min(SUPPLY_STEP as u64) as usize;
+    let (got, err) = match supply_next(mem, (dst, dpage + cur.done), (src, spage + cur.done), n) {
+        Ok(r) => r,
+        Err(e) => return SupplyStep::Done(Err((cur.done, e))),
+    };
+    cur.done += got;
+    match err {
+        Some(VmoError::Busy) if cur.done > 0 => SupplyStep::Held,
+        Some(e) => SupplyStep::Done(Err((cur.done, e))),
+        None if cur.done >= count => SupplyStep::Done(Ok(())),
+        None => SupplyStep::More,
+    }
+}
+
+/// The batch of [`supply_step`]: the frames of its `n` pages in this frame, its phases each in its own (KT13).
+#[inline(never)]
+fn supply_next<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (VmoRef, u64),
+    (src, spage): (VmoRef, u64),
+    n: usize,
+) -> Result<(u64, Option<VmoError>), VmoError> {
+    let mut frames = [0 as Pfn; SUPPLY_STEP];
+    let batch = frames.get_mut(..n).unwrap_or(&mut []);
+    supply_batch(mem, (dst, dpage), (src, spage), batch)
 }
 
 /// One batch of [`supply`] (the frames of `batch.len()` pages), its three phases: `Ok((got, err))` with the pages supplied and the error that
