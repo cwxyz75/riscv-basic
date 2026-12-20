@@ -6,7 +6,15 @@
 //! which does the rest here under the key's bucket lock. Every thread id fits (the counter refuses at `sched::MAX_TID`, 2^62 - 1: CNT1).
 //!
 //! A waiter is queued in effective-priority order (FIFO among equals) and **donates** to the owner; the unlock hands the lock to the head, revokes
-//! its donation and retargets the others to it, so the highest-priority waiter always gets the lock (PF2). While a thread is queued the word names
+//! its donation and retargets the others to it, so the highest-priority waiter always gets the lock (PF2).
+//!
+//! **No allocation (NR10).** A waiter's place is its thread's own [`FutexNode`] (`kcore::futex`), linked into its key's ring in a **two-level priority list**
+//! (Linux's `plist`): the ring is in priority order, best first and first come first among equals, and one node of each priority (the first of its
+//! level) is linked into a list of levels. The **head** of the ring (the best waiter, and so the unlock's pick, in O(1)) carries the lock's record, its
+//! owner, and hands it to the next waiter when it leaves, in O(1). Filing a waiter costs the number of distinct priorities among the lock's waiters (at
+//! most `PRIO_MAX + 1`); leaving costs nothing in the number of waiters. A waiter whose effective priority moves while it waits is marked
+//! ([`FutexNode::mark_stale`], from the donation graph's change) and files itself again when its thread runs ([`PiFutexes::refile`]): no lock but its
+//! own bucket's is taken for it, so no change of priority takes a second bucket lock. Nothing here can be refused for want of memory. While a thread is queued the word names
 //! a live thread and the graph holds the waiter's edge to it (PF1). A waiter that times out, is killed or interrupted leaves the queue
 //! (`cancel`) and is revoked; the last one to leave a futex clears the word's `WAITERS` bit (one compare-and-swap, under the bucket lock that every
 //! enqueue also takes, so a waiter that arrives later sets it again: PF1), so the owner's next user-mode unlock succeeds with no call.
@@ -18,14 +26,17 @@
 //! answer [`PiError::Unsettled`] before they have changed anything: that is no answer of a system call (NR7): the kernel lets every lock go, passes a
 //! preemption point and makes the step again, and each round follows sixteen swaps lost to other threads' stores. `poison` gives up after as many.
 
-use crate::chunkvec::ChunkVec;
 use crate::donate::{self, Change, Graph, Kind};
-use crate::fmap::FMap;
+use crate::futex::{FutexNode, KeyList, NodeId, Nodes};
 use crate::sched::Tid;
 
 /// Where the priority changes of an operation go as it makes them (the kernel applies each to the run queues once the changed thread's lock is let go): nothing
 /// is collected.
 pub type Sink<'a> = &'a mut dyn FnMut(Change);
+
+/// What an operation tells as it goes: the priority changes (the sink), and the waiters it ended, to be woken (called with the bucket's lock held, one wake or a few
+/// at a time, as a plain futex's are).
+pub type Outs<'a, 'b> = (Sink<'a>, &'b mut dyn FnMut(&[Tid]));
 
 /// The owner's thread id (bits 0 to 61).
 pub const OWNER_MASK: u64 = (1 << 62) - 1;
@@ -55,9 +66,6 @@ pub enum PiError {
     BadState,
     /// `unlock` by a thread that is not the owner: ACCESS_DENIED.
     NotOwner,
-    /// `lock` could not reserve the room it needs to queue the caller: NO_MEMORY, nothing changed (the word included). Everything after a
-    /// successful reservation (hand-over, cancel, death) allocates nothing (T248).
-    NoMemory,
     /// The word changed under the call `SETTLE_TRIES` times in a row (another hart kept storing to it). Nothing was queued or handed over, so there is
     /// nothing to undo: the caller lets its locks go, passes a preemption point and makes the step again (NR7). Never the answer of a system call.
     Unsettled,
@@ -113,115 +121,170 @@ pub enum Outcome {
     Died,
 }
 
-#[derive(Debug)]
-struct Rec {
-    owner: Tid,
-    /// The queued waiters, best first.
-    /// (in blocks of the stated order: a futex every thread waits on is a long queue, OD227 point 7)
-    waiters: ChunkVec<Tid>,
-}
-
-/// A thread that queued: where, and how its wait ended if the owner ended it (a hand-over or a death: left for the woken thread to take, so
-/// that it never reads the word again). The entry stays until the thread takes the outcome or cancels, so the one reservation `lock` made for it
-/// pays for everything after.
-#[derive(Debug)]
-struct Waiting {
-    key: Key,
-    outcome: Option<Outcome>,
-}
-
-/// The PI futexes of one bucket (the kernel keeps one per futex bucket, under the bucket's lock).
-///
-/// Allocation (T248): only `lock` allocates, in one reservation at the point where it decides to queue (`NoMemory`, nothing changed). A queued
-/// thread has one `Waiting`, is in one record's queue, and a record exists only while somebody is queued, so every table is bounded by the
-/// number of waiters and the reservation made for the newest waiter covers hand-over, cancel, the owner's death and the end of the process.
+/// The PI futexes of one bucket (the kernel keeps one per futex bucket, under the bucket's lock): a list of the heads of the keys that have waiters. A key's
+/// head is its best waiter's node and carries the record (the owner); the other waiters are in its ring, in priority order (the module's doc).
 #[derive(Debug, Default)]
 pub struct PiFutexes {
-    recs: FMap<Key, Rec>,
-    waiting: FMap<Tid, Waiting>,
-    /// Waiters a call ended without being asked to (a record the user's own stores made stale): the caller wakes them (`drain_wake`). Its
-    /// capacity is at least the number of entries in `waiting`, kept by `lock`.
-    to_wake: ChunkVec<Tid>,
+    list: KeyList,
+    bucket: u32,
 }
 
 impl PiFutexes {
-    pub const fn new() -> PiFutexes {
+    pub const fn new(bucket: u32) -> PiFutexes {
         PiFutexes {
-            recs: FMap::new(),
-            waiting: FMap::new(),
-            to_wake: ChunkVec::new(),
+            list: KeyList::new(),
+            bucket,
         }
     }
 
-    /// The waiters that a call ended on its own, handed to `f` (nothing allocated; the room stays).
-    pub fn drain_wake_into(&mut self, mut f: impl FnMut(&[Tid])) {
-        if !self.to_wake.is_empty() {
-            for part in self.to_wake.slices() {
-                f(part);
-            }
-            self.to_wake.clear();
-        }
+    /// The longest walk of the heads since the last call.
+    pub fn take_walk(&mut self) -> u32 {
+        self.list.take_walk()
     }
 
-    /// Make room for one more queued thread (the reservation `lock` takes at the point of no return): the tables, the record's queue (a spare
-    /// queue for a record that is to be made, which `lock` takes if it needs it), the wake list. Nothing is changed by a failure.
-    fn reserve_waiter(&mut self, key: Key, owner: Tid) -> Result<ChunkVec<Tid>, PiError> {
-        self.recs.reserve(1).map_err(|_| PiError::NoMemory)?;
-        self.waiting.reserve(1).map_err(|_| PiError::NoMemory)?;
-        let want = self.waiting.len().saturating_add(1);
-        if self.to_wake.capacity() < want {
-            self.to_wake
-                .try_reserve(want.saturating_sub(self.to_wake.len()))
-                .map_err(|_| PiError::NoMemory)?;
-        }
-        let mut spare = ChunkVec::new();
-        match self.recs.get_mut(&key) {
-            Some(rec) if rec.owner == owner => {
-                rec.waiters.try_reserve(1).map_err(|_| PiError::NoMemory)?;
-            }
-            // (no record, or a stale one that `lock` dissolves first: a new one is made)
-            _ => spare.try_reserve(1).map_err(|_| PiError::NoMemory)?,
-        }
-        Ok(spare)
+    /// The head of `key`'s waiters, or 0.
+    fn head_of<N: Nodes>(&mut self, n: &N, key: Key) -> NodeId {
+        self.list.find(n, &key.words())
     }
 
-    /// The record of `key` no longer matches the word (user code stored to it outside the protocol: a plain store, a fast-path lock after an
-    /// unlock that was not ours): its waiters are ended with `Died`, their donations revoked, and the record dissolved. Nothing is allocated: the
-    /// waiters stay in `waiting` with their outcome, and `to_wake` has room for all of them.
-    fn dissolve<G: Graph>(&mut self, g: &G, key: Key, sink: Sink<'_>) {
-        let Some(rec) = self.recs.remove(&key) else {
+    /// File `x` (not linked, its priority set) into the ring headed by `h` (the key's head, there is one) in priority order, first come first among equals.
+    /// The cost is the walk of the levels, at most one for each priority.
+    fn file<N: Nodes>(&mut self, n: &N, h: NodeId, x: NodeId) {
+        let (hn, xn) = (n.node(h), n.node(x));
+        let p = xn.filed_prio();
+        // (the negative control `fault-pi-no-levels`: a waiter goes to the end of the ring whatever its priority)
+        if cfg!(feature = "fault-pi-no-levels") {
+            crate::futex::ring_before(n, h, x);
+            xn.set_head(false);
+            xn.set_lvl(false);
             return;
-        };
-        let mut waiters = rec.waiters;
-        for t in waiters.drain_all() {
-            if let Some(w) = self.waiting.get_mut(&t) {
-                w.outcome = Some(Outcome::Died);
+        }
+        if p > hn.filed_prio() {
+            // (a new top level: `x` becomes the head, and takes the place of `h` in the bucket's list)
+            crate::futex::ring_before(n, h, x);
+            xn.set_owner(hn.owner());
+            xn.set_head(true);
+            hn.set_head(false);
+            self.list.replace_head(n, h, x);
+            xn.set_lvl(true);
+            xn.set_lvl_prev(0);
+            xn.set_lvl_next(h);
+            hn.set_lvl_prev(x);
+            return;
+        }
+        let mut level = h;
+        loop {
+            let l = n.node(level);
+            let next = l.lvl_next();
+            // (the end of this level: before the next level's first node, or at the end of the ring, which is just before the head)
+            let before = if next == 0 { h } else { next };
+            if l.filed_prio() == p {
+                crate::futex::ring_before(n, before, x);
+                xn.set_head(false);
+                xn.set_lvl(false);
+                return;
             }
-            self.to_wake.push(t);
-            donate::revoke(g, t, sink);
+            if next == 0 || n.node(next).filed_prio() < p {
+                crate::futex::ring_before(n, before, x);
+                xn.set_head(false);
+                xn.set_lvl(true);
+                xn.set_lvl_prev(level);
+                xn.set_lvl_next(next);
+                l.set_lvl_next(x);
+                if next != 0 {
+                    n.node(next).set_lvl_prev(x);
+                }
+                return;
+            }
+            level = next;
         }
     }
 
-    /// `futex_lock_pi` for thread `me` on `key`. `live(t)` says whether `t` is a live thread of the caller's process. Needs `me` registered in
-    /// `d`. With `wait` false a lock that is held is not waited for (`WouldBlock`, nothing queued). On `Blocked` the caller sleeps and then asks
-    /// `still_waiting`/`cancel`; the priority changes of a `Blocked` and of a stale record's dissolution go to `sink` (and `drain_wake` names the
-    /// waiters that were ended). `NoMemory` is reported before the word or anything else is changed.
-    #[allow(clippy::too_many_arguments)] // the word, the graph, the key, the caller, its process's threads, whether to wait, and where the changes go
-    pub fn lock<W: Word, L, G: Graph>(
+    /// Take `id` out of its key's ring and out of its level (the next waiter of its level, if there is one, becomes the level's first). When it was the head
+    /// and others wait, the next one in the ring is the new head and carries the owner. Returns the new head or 0.
+    fn unlink<N: Nodes>(&mut self, n: &N, id: NodeId) -> NodeId {
+        let node = n.node(id);
+        if node.is_lvl() {
+            let succ_id = node.key_next();
+            let succ = n.node(succ_id);
+            let (lp, ln) = (node.lvl_prev(), node.lvl_next());
+            if succ_id != id && !succ.is_lvl() {
+                // (the level goes on with its next waiter)
+                succ.set_lvl(true);
+                succ.set_lvl_prev(lp);
+                succ.set_lvl_next(ln);
+                if lp != 0 {
+                    n.node(lp).set_lvl_next(succ_id);
+                }
+                if ln != 0 {
+                    n.node(ln).set_lvl_prev(succ_id);
+                }
+            } else {
+                // (the level goes: the levels round it are joined)
+                if lp != 0 {
+                    n.node(lp).set_lvl_next(ln);
+                }
+                if ln != 0 {
+                    n.node(ln).set_lvl_prev(lp);
+                }
+            }
+        }
+        self.list.remove(n, id)
+    }
+
+    /// The waiters of the key headed by `h` all end with `outcome`: unlinked, their donations revoked, woken (`then`, one at a time, under the lock as a plain
+    /// wake's are). The record goes with its last waiter. Nothing is allocated.
+    fn end_all<N: Nodes, G: Graph>(
         &mut self,
-        d: &G,
+        (n, d): (&N, &G),
+        h: NodeId,
+        end: u8,
+        (sink, then): Outs<'_, '_>,
+    ) {
+        let last = n.node(h).key_prev();
+        let mut cur = h;
+        loop {
+            let c = n.node(cur);
+            let (next, at_end, tid) = (c.key_next(), cur == last, c.tid());
+            self.unlink(n, cur);
+            donate::revoke(d, tid, sink);
+            // (the node's last touch, before the wake: the woken thread finds its outcome)
+            c.end_with(end);
+            then(&[tid]);
+            if at_end {
+                break;
+            }
+            cur = next;
+        }
+    }
+
+    /// The record of `key` (headed by `h`) no longer matches the word (user code stored to it outside the protocol: a plain store, a fast-path lock after an
+    /// unlock that was not ours): its waiters are ended with `Died`, their donations revoked, and the record dissolved.
+    fn dissolve<N: Nodes, G: Graph>(&mut self, nd: (&N, &G), h: NodeId, out: Outs<'_, '_>) {
+        self.end_all(nd, h, crate::futex::DIED, out);
+    }
+
+    /// `futex_lock_pi` for thread `me` (its node, armed) on `key`. `live(t)` says whether `t` is a live thread of the caller's process. Needs `me` registered
+    /// in `d`. With `wait` false a lock that is held is not waited for (`WouldBlock`, nothing queued). On `Blocked` the caller sleeps and then asks
+    /// `still_waiting`/`cancel`; the priority changes of a `Blocked` and of a stale record's dissolution go to `sink`, and the waiters that dissolution ended are
+    /// woken through `then`. Allocates nothing, so nothing is refused for want of memory.
+    #[allow(clippy::too_many_arguments)] // the nodes and the graph, the word, the key, the caller, its process's threads, whether to wait, and where the changes and the wakes go
+    pub fn lock<W: Word, L, G: Graph, N: Nodes>(
+        &mut self,
+        nd: (&N, &G),
         w: &W,
         key: impl Into<Key>,
-        me: Tid,
+        me: &FutexNode,
         live: impl Fn(Tid) -> L,
         wait: bool,
-        sink: Sink<'_>,
+        out: Outs<'_, '_>,
     ) -> Result<Lock, PiError>
     where
         L: Into<Owner>,
     {
         let key = key.into();
-        debug_assert!(me != 0 && me <= MAX_TID, "a thread id fits the lock word");
+        let tid = me.tid();
+        debug_assert!(tid != 0 && tid <= MAX_TID, "a thread id fits the lock word");
         let mut tries = 0usize;
         loop {
             // (the bound is checked here, before anything is changed: a pass that went round has queued and handed over nothing)
@@ -231,7 +294,7 @@ impl PiFutexes {
             tries = tries.saturating_add(1);
             let v = w.load();
             if v == 0 {
-                if w.cas(0, me).is_ok() {
+                if w.cas(0, tid).is_ok() {
                     return Ok(Lock::Acquired);
                 }
                 continue;
@@ -240,7 +303,7 @@ impl PiFutexes {
                 return Err(PiError::BadState);
             }
             let owner = v & OWNER_MASK;
-            if owner == me {
+            if owner == tid {
                 return Err(PiError::BadState); // a relock would wait for itself
             }
             match live(owner).into() {
@@ -254,15 +317,19 @@ impl PiFutexes {
             if !wait {
                 return Ok(Lock::WouldBlock);
             }
-            // the room the queueing needs, before the word or anything is changed (the one reportable step: after it nothing here allocates)
-            let spare = self.reserve_waiter(key, owner)?;
             if v & WAITERS == 0 && w.cas(v, v | WAITERS).is_err() {
                 continue; // the word changed: look again
             }
             // (the word names another owner than the record does: user code stored to it outside the protocol; the old waiters are ended)
-            let r = self.block_on(d, key, me, owner, spare, sink);
+            let r = self.block_on(nd, key, me, owner, out);
             if r.is_err() {
-                self.refused(w, key, owner, matches!(live(owner).into(), Owner::Gone));
+                self.refused(
+                    nd.0,
+                    w,
+                    key,
+                    owner,
+                    matches!(live(owner).into(), Owner::Gone),
+                );
             }
             return r;
         }
@@ -271,8 +338,8 @@ impl PiFutexes {
     /// A refused edge, after `WAITERS` was set: nobody is queued for it. An owner that is `gone` by now ended between the look and the edge (on
     /// another hart, with no lock between them): the word is poisoned, as the look would have done. A frame of its own (KT13).
     #[inline(never)]
-    fn refused<W: Word>(&self, w: &W, key: Key, owner: Tid, gone: bool) {
-        self.clear_waiters(w, key);
+    fn refused<W: Word, N: Nodes>(&mut self, n: &N, w: &W, key: Key, owner: Tid, gone: bool) {
+        self.clear_waiters(n, w, key);
         if gone {
             let v = w.load();
             if v & OWNER_MASK == owner && v & OWNER_DIED == 0 {
@@ -283,8 +350,8 @@ impl PiFutexes {
 
     /// The word of `key` loses its `WAITERS` bit when no waiter is queued for it (one compare-and-swap: a failure means somebody else moved the word, and
     /// a poisoned word keeps the state it has). The caller holds the key's bucket lock, which every enqueue takes too.
-    fn clear_waiters<W: Word>(&self, w: &W, key: Key) {
-        if self.recs.get(&key).is_some() {
+    fn clear_waiters<W: Word, N: Nodes>(&mut self, n: &N, w: &W, key: Key) {
+        if self.head_of(n, key) != 0 {
             return;
         }
         let v = w.load();
@@ -293,70 +360,71 @@ impl PiFutexes {
         }
     }
 
-    /// `lock`'s wait: `me` joins the queue of `key` (owned by `owner`; `spare` is the queue made for it if it is the first) and lends its
-    /// priority to the owner (a frame of its own: KT13).
-    fn block_on<G: Graph>(
+    /// `lock`'s wait: `me` joins the queue of `key` (owned by `owner`) and lends its priority to the owner (a frame of its own: KT13).
+    fn block_on<N: Nodes, G: Graph>(
         &mut self,
-        d: &G,
+        nd: (&N, &G),
         key: Key,
-        me: Tid,
+        me: &FutexNode,
         owner: Tid,
-        spare: ChunkVec<Tid>,
-        sink: Sink<'_>,
+        (sink, then): Outs<'_, '_>,
     ) -> Result<Lock, PiError> {
-        self.enqueue_waiter(d, key, me, owner, spare, sink);
-        match donate::donate(d, (me, owner), Kind::Pi(key), sink) {
+        let (n, d) = nd;
+        self.enqueue_waiter(nd, key, me, owner, (&mut *sink, then));
+        match donate::donate(d, (me.tid(), owner), Kind::Pi(key), sink) {
             Ok(()) => Ok(Lock::Blocked),
             // (a cycle or a chain too long, a thread the graph does not know or that is leaving, or one already lending: the waiter leaves the queue)
             Err(_) => {
-                self.leave_queue(me);
+                self.leave_queue(n, me);
                 Err(PiError::BadState)
             }
         }
     }
 
     /// `block_on`'s queueing of `me` on `key`.
-    fn enqueue_waiter<G: Graph>(
+    fn enqueue_waiter<N: Nodes, G: Graph>(
         &mut self,
-        d: &G,
+        (n, d): (&N, &G),
         key: Key,
-        me: Tid,
+        me: &FutexNode,
         owner: Tid,
-        mut spare: ChunkVec<Tid>,
-        sink: Sink<'_>,
+        out: Outs<'_, '_>,
     ) {
-        if self.recs.get(&key).is_some_and(|r| r.owner != owner) {
-            self.dissolve(d, key, sink);
+        let mut h = self.head_of(n, key);
+        if h != 0 && n.node(h).owner() != owner {
+            self.dissolve((n, d), h, out);
+            h = 0;
         }
-        // queued in arrival order: the unlock picks the best effective priority at that time, first come among equals
-        match self.recs.get_mut(&key) {
-            Some(rec) => rec.waiters.push(me),
-            None => {
-                spare.push(me);
-                self.recs.insert_reserved(
-                    key,
-                    Rec {
-                        owner,
-                        waiters: spare,
-                    },
-                );
-            }
+        // (filed at the effective priority the graph has now; a change after this marks the node, and its thread files it again)
+        let prio = donate::eff(d, me.tid()).unwrap_or(0);
+        me.begin(&key.words(), 0, self.bucket, true);
+        me.set_prio(prio);
+        let id = me.id();
+        if h == 0 {
+            self.list.push_back(n, id, 0);
+            me.set_lvl(true);
+            me.set_lvl_prev(0);
+            me.set_lvl_next(0);
+            me.set_owner(owner);
+        } else {
+            self.file(n, h, id);
         }
-        self.waiting
-            .insert_reserved(me, Waiting { key, outcome: None });
+        me.end_with(crate::futex::QUEUED);
     }
 
     /// `futex_unlock_pi` by `me`: the lock goes to the head of the queue, or the word becomes 0. Allocates nothing; the changes go to `sink`.
-    pub fn unlock<W: Word, G: Graph>(
+    pub fn unlock<W: Word, G: Graph, N: Nodes>(
         &mut self,
-        d: &G,
+        nd: (&N, &G),
         w: &W,
         key: impl Into<Key>,
         me: Tid,
-        sink: Sink<'_>,
+        out: Outs<'_, '_>,
     ) -> Result<Unlock, PiError> {
         let key = key.into();
+        let (n, d) = nd;
         debug_assert!(me != 0 && me <= MAX_TID, "a thread id fits the lock word");
+        let (sink, then) = out;
         let mut tries = 0usize;
         loop {
             if tries >= SETTLE_TRIES {
@@ -367,89 +435,99 @@ impl PiFutexes {
             if v & OWNER_DIED != 0 || v & OWNER_MASK != me {
                 return Err(PiError::NotOwner);
             }
+            let mut h = self.head_of(n, key);
             // (a record of another owner than the word's: user stores made it stale; its waiters are ended, and this unlock frees the word)
-            if self.recs.get(&key).is_some_and(|r| r.owner != me) {
-                self.dissolve(d, key, sink);
+            if h != 0 && n.node(h).owner() != me {
+                self.dissolve((n, d), h, (&mut *sink, &mut *then));
+                h = 0;
             }
-            let Some(rec) = self.recs.get_mut(&key).filter(|r| !r.waiters.is_empty()) else {
+            if h == 0 {
                 // nobody queued (a `WAITERS` bit left by a waiter that gave up): free
                 if w.cas(v, 0).is_err() {
                     continue;
                 }
-                self.recs.remove(&key);
                 return Ok(Unlock::Free);
-            };
-            let Some((at, first)) = best_waiter(d, &rec.waiters) else {
-                continue; // (filtered above: the queue is not empty)
-            };
-            let more = rec.waiters.len() > 1;
-            let new = first | if more { WAITERS } else { 0 };
+            }
+            let first = n.node(h);
+            let more = first.key_next() != h;
+            let to = first.tid();
+            let new = to | if more { WAITERS } else { 0 };
             if w.cas(v, new).is_err() {
                 continue; // a waiter set `WAITERS` meanwhile: again
             }
-            self.hand_off(d, key, (me, at, first), more, sink);
-            return Ok(Unlock::Handed { to: first });
+            self.hand_off((n, d), (me, h), more, (&mut *sink, &mut *then));
+            return Ok(Unlock::Handed { to });
         }
     }
 
-    /// `unlock`'s hand-off of `key` by `old` to `first` (at `at` in its queue; `more`: others still wait): it is granted, its donation goes, and every
-    /// other waiter's donation moves to it, in one step (each waiter's edge ends and is made again: linear in the waiters; a frame of its own: KT13).
-    fn hand_off<G: Graph>(
+    /// `unlock`'s hand-off by `old` to `first` (the head of its key's ring; `more`: others still wait): it is granted, its donation goes, and every other
+    /// waiter's donation moves to it, in one step (each waiter's edge ends and is made again: linear in the waiters, as it always was; a frame of its own:
+    /// KT13). The hand-over itself, the pick of the best waiter and the head's leaving, are O(1) and cost nothing in the number of waiters.
+    fn hand_off<N: Nodes, G: Graph>(
         &mut self,
-        d: &G,
-        key: Key,
-        (old, at, first): (Tid, usize, Tid),
+        (n, d): (&N, &G),
+        (old, first_id): (Tid, NodeId),
         more: bool,
-        sink: Sink<'_>,
+        (sink, then): Outs<'_, '_>,
     ) {
-        let Some(rec) = self.recs.get_mut(&key) else {
-            return;
-        };
-        rec.waiters.remove(at);
-        if let Some(wt) = self.waiting.get_mut(&first) {
-            wt.outcome = Some(Outcome::Granted);
+        let first = n.node(first_id);
+        let to = first.tid();
+        let last = first.key_prev();
+        let rest = self.unlink(n, first_id);
+        if rest != 0 {
+            n.node(rest).set_owner(to);
         }
-        donate::revoke(d, first, sink);
+        donate::revoke(d, to, sink);
         // (each waiter's lend moves from the old owner to the new one: its edge ends and is made again, the key with it; a waiter that does not lend to the old
         // owner is left as it is. The new owner lends to nobody, but the new edge can still be refused: between the end of the old edge and the making of the new
         // one a maker below the waiter may have made a chain that is now too long, or the waiter is leaving. Such a waiter has no donation to the owner, which PF1
         // does not allow of a queued waiter, so it leaves the queue and is woken with `Died` (BAD_STATE), as a waiter whose edge is refused at its lock is)
-        let mut i = 0;
-        while let Some(t) = rec.waiters.get(i).copied() {
-            if t == first {
-                i = i.saturating_add(1);
-                continue;
-            }
-            let ended =
-                donate::revoke_edge(d, t, |o| o.to == old && matches!(o.kind, Kind::Pi(_)), sink);
-            if let Some(out) = ended {
-                if donate::donate(d, (t, first), out.kind, sink).is_err() {
-                    rec.waiters.remove(i);
-                    if let Some(w) = self.waiting.get_mut(&t) {
-                        w.outcome = Some(Outcome::Died);
-                    }
-                    self.to_wake.push(t);
-                    continue;
-                }
-            }
-            i = i.saturating_add(1);
-        }
         if more {
-            rec.owner = first;
-        } else {
-            self.recs.remove(&key);
+            let mut cur = rest;
+            loop {
+                let c = n.node(cur);
+                let (next, at_end, t) = (c.key_next(), cur == last, c.tid());
+                let ended = donate::revoke_edge(
+                    d,
+                    t,
+                    |o| o.to == old && matches!(o.kind, Kind::Pi(_)),
+                    sink,
+                );
+                if let Some(out) = ended {
+                    if donate::donate(d, (t, to), out.kind, sink).is_err() {
+                        self.unlink(n, cur);
+                        c.end_with(crate::futex::DIED);
+                        then(&[t]);
+                    }
+                }
+                if at_end {
+                    break;
+                }
+                cur = next;
+            }
+        }
+        // (the last touch: the thread may free its node once it sees it)
+        first.end_with(crate::futex::GRANTED);
+    }
+
+    /// How the wait of `who` ended, if the owner ended it (and forget that): the node is the thread's own again.
+    pub fn take_outcome(who: &FutexNode) -> Option<Outcome> {
+        match who.state() {
+            crate::futex::GRANTED => {
+                who.end_with(crate::futex::FREE);
+                Some(Outcome::Granted)
+            }
+            crate::futex::DIED => {
+                who.end_with(crate::futex::FREE);
+                Some(Outcome::Died)
+            }
+            _ => None,
         }
     }
 
-    /// How the wait of `who` ended, if the owner ended it (and forget that).
-    pub fn take_outcome(&mut self, who: Tid) -> Option<Outcome> {
-        self.waiting.get(&who)?.outcome?;
-        self.waiting.remove(&who)?.outcome
-    }
-
-    /// Is `who` still queued (not handed the lock, not woken by its owner's death)?
-    pub fn still_waiting(&self, who: Tid) -> bool {
-        self.waiting.get(&who).is_some_and(|w| w.outcome.is_none())
+    /// Is `who` still queued (not handed the lock, not woken by its owner's death)? No lock: its state, which an ender writes last.
+    pub fn still_waiting(who: &FutexNode) -> bool {
+        who.is_queued()
     }
 
     /// `who`, queued, gives up (a timeout, a kill, an interrupt): it leaves the queue and its donation is revoked (the priorities that moved go to
@@ -457,77 +535,104 @@ impl PiFutexes {
     /// bit with one compare-and-swap (T216 (1)): `word` is the word the caller found for the key, translated only (nothing committed), under the
     /// caller's address-space lock; `None` when it could not (the process is gone, the page is not there): the bit stays and the owner's next unlock
     /// falls to the kernel once, which finds no queue and writes 0.
-    pub fn cancel<W: Word, G: Graph>(&mut self, d: &G, who: Tid, word: Option<&W>, sink: Sink<'_>) {
-        if !self.still_waiting(who) {
+    pub fn cancel<W: Word, G: Graph, N: Nodes>(
+        &mut self,
+        (n, d): (&N, &G),
+        who: &FutexNode,
+        word: Option<&W>,
+        sink: Sink<'_>,
+    ) {
+        if !who.is_queued() {
             return;
         }
-        let Some(key) = self.waiting.get(&who).map(|w| w.key) else {
-            return;
-        };
-        if self.leave_queue(who) {
-            donate::revoke(d, who, sink);
-            if let Some(w) = word {
-                self.clear_waiters(w, key);
-            }
+        let key = who.key();
+        self.unlink(n, who.id());
+        donate::revoke(d, who.tid(), sink);
+        who.end_with(crate::futex::FREE);
+        if let Some(w) = word {
+            self.clear_waiters(n, w, key);
         }
     }
 
-    /// The key `who` is queued on, if it is queued and has not been given an outcome (the give-up path finds its word by it).
-    pub fn queued_key(&self, who: Tid) -> Option<Key> {
-        self.waiting
-            .get(&who)
-            .filter(|w| w.outcome.is_none())
-            .map(|w| w.key)
+    /// The thread of `who` has its place in the queue filed again at its effective priority now: the thread was marked (`FutexNode::mark_stale`) when a
+    /// change of priority reached it, and it calls this, under its bucket's lock, when it runs. The mark is taken **first**, so a change that comes while this
+    /// reads the priority marks it again. A waiter alone in its key's queue has only to be told its new level.
+    pub fn refile<G: Graph, N: Nodes>(&mut self, (n, d): (&N, &G), who: &FutexNode) {
+        who.take_stale();
+        if !who.is_queued() {
+            return;
+        }
+        let e = donate::eff(d, who.tid()).unwrap_or(0);
+        if e == who.filed_prio() {
+            return;
+        }
+        let id = who.id();
+        if who.key_next() == id {
+            who.set_prio(e);
+            return;
+        }
+        let owner = who.owner();
+        let was_head = who.is_head();
+        let new_head = self.unlink(n, id);
+        // (the owner of a record went with its head: the new head has it already; a node that was not the head has none of its own to give)
+        let _ = (owner, was_head);
+        let h = if new_head != 0 {
+            new_head
+        } else {
+            self.head_of(n, who.key())
+        };
+        who.set_prio(e);
+        self.file(n, h, id);
+    }
+
+    /// The key `who` is queued on, if it is queued (the give-up path finds its word by it).
+    pub fn queued_key(who: &FutexNode) -> Option<Key> {
+        who.is_queued().then(|| who.key())
     }
 
     /// Thread `dead` has gone: the record of `key` (which it owns) ends. `donor` is the waiter of it that named the key (`donate::first_donor`). `word` is
-    /// the word's value now (`None` if its page is gone). The waiters end with `Died`, their donations are revoked (to `sink`) and they are in
-    /// `drain_wake`. Returns whether the word is to be poisoned (`OWNER_DIED`: the word still names the dead thread or is gone); a word that names
+    /// the word's value now (`None` if its page is gone). The waiters end with `Died`, their donations are revoked (to `sink`) and they are woken (`then`).
+    /// Returns whether the word is to be poisoned (`OWNER_DIED`: the word still names the dead thread or is gone); a word that names
     /// someone else is left alone (the record is dissolved). A `donor` still lending to `dead` afterwards (it left the queue meanwhile, or the record
     /// was not the dead thread's: PF1 says neither happens with the donor's edge in place) is revoked, so the loop that asks for the next donor ends.
     /// Allocates nothing.
-    pub fn owner_died_one<G: Graph>(
+    pub fn owner_died_one<G: Graph, N: Nodes>(
         &mut self,
-        d: &G,
+        nd: (&N, &G),
         (dead, donor): (Tid, Tid),
         key: impl Into<Key>,
         word: Option<u64>,
-        sink: Sink<'_>,
+        out: Outs<'_, '_>,
     ) -> bool {
         let key = key.into();
-        let poison = self.end_record_of(d, dead, key, word, sink);
+        let (n, d) = nd;
+        let (sink, then) = out;
+        let poison = self.end_record_of(nd, dead, key, word, (&mut *sink, then));
         // (a donor whose edge does not name this key is left to its own record: it is not this futex's waiter)
         donate::revoke_edge(d, donor, |o| o.to == dead && o.kind == Kind::Pi(key), sink);
+        let _ = n;
         poison
     }
 
     /// `owner_died_one`'s end of the record.
-    fn end_record_of<G: Graph>(
+    fn end_record_of<N: Nodes, G: Graph>(
         &mut self,
-        d: &G,
+        nd: (&N, &G),
         dead: Tid,
         key: Key,
         word: Option<u64>,
-        sink: Sink<'_>,
+        out: Outs<'_, '_>,
     ) -> bool {
-        if self.recs.get(&key).is_none_or(|r| r.owner != dead) {
+        let n = nd.0;
+        let h = self.head_of(n, key);
+        if h == 0 || n.node(h).owner() != dead {
             return false;
         }
         if word.is_some_and(|v| v & OWNER_MASK != dead) {
-            self.dissolve(d, key, sink);
+            self.dissolve(nd, h, out);
             return false;
         }
-        let Some(rec) = self.recs.remove(&key) else {
-            return false;
-        };
-        let mut waiters = rec.waiters;
-        for t in waiters.drain_all() {
-            if let Some(w) = self.waiting.get_mut(&t) {
-                w.outcome = Some(Outcome::Died);
-            }
-            self.to_wake.push(t);
-            donate::revoke(d, t, sink);
-        }
+        self.end_all(nd, h, crate::futex::DIED, out);
         true
     }
 
@@ -548,79 +653,88 @@ impl PiFutexes {
         }
     }
 
+    /// Take `who` out of its queue. True if it was queued.
+    fn leave_queue<N: Nodes>(&mut self, n: &N, who: &FutexNode) -> bool {
+        if !who.is_queued() {
+            return false;
+        }
+        self.unlink(n, who.id());
+        who.end_with(crate::futex::FREE);
+        true
+    }
+
     /// How many threads are queued (a leak counter for tests).
-    pub fn len(&self) -> usize {
-        self.waiting
-            .values()
-            .filter(|w| w.outcome.is_none())
-            .count()
+    pub fn len<N: Nodes>(&self, n: &N) -> usize {
+        let mut count = 0usize;
+        self.list
+            .for_each(n, |_, _| count = count.saturating_add(1));
+        count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.waiting.is_empty() && self.recs.is_empty()
+        self.list.is_empty()
     }
 
-    /// The structure's own consistency (PF1 and the indexes), for the model tests: every queued thread is in `waiting` and in one record, no
-    /// record is empty, every waiting entry without an outcome is in its record's queue, and the room `lock` keeps is there.
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
-    pub fn audit<G: Graph>(&self, d: &G) -> Result<(), alloc::string::String> {
+    /// The structure's own consistency (PF1, the rings and the levels), for the model tests: the rings are whole, every record has an owner and its waiters
+    /// donate to it, the ring is in priority order with first come first among equals, and the levels name the first node of each priority, in order.
+    #[allow(clippy::large_stack_frames, clippy::arithmetic_side_effects)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests); INVARIANT: the sums are of counts of a bucket's own nodes
+    pub fn audit<N: Nodes, G: Graph>(&self, n: &N, d: &G) -> Result<(), alloc::string::String> {
         use alloc::format;
-        let mut seen: usize = 0;
-        for (key, rec) in self.recs.iter() {
-            if rec.waiters.is_empty() {
-                return Err(format!("record {key:?} has no waiters"));
-            }
-            for &t in &rec.waiters {
-                seen = seen.saturating_add(1);
-                match self.waiting.get(&t) {
-                    Some(w) if w.key == *key && w.outcome.is_none() => {}
-                    _ => return Err(format!("waiter {t} of {key:?} not in the index")),
-                }
-                if donate::target(d, t) != Some(rec.owner) {
+        crate::futex::audit_list(&self.list, n, self.bucket, true)?;
+        let mut h = self.list.first();
+        while h != 0 {
+            let hn = n.node(h);
+            let owner = hn.owner();
+            let mut cur = h;
+            let mut last_prio = u8::MAX;
+            let mut levels = alloc::vec::Vec::new();
+            loop {
+                let c = n.node(cur);
+                if donate::target(d, c.tid()) != Some(owner) {
                     return Err(format!(
-                        "PF1: waiter {t} of {key:?} does not donate to owner {}",
-                        rec.owner
+                        "PF1: waiter {} of {:?} does not donate to owner {owner}",
+                        c.tid(),
+                        c.key()
+                    ));
+                }
+                if c.filed_prio() > last_prio {
+                    return Err(format!("waiter {} is out of priority order", c.tid()));
+                }
+                let first_of_level =
+                    cur == h || c.filed_prio() != n.node(c.key_prev()).filed_prio();
+                if first_of_level != c.is_lvl() {
+                    return Err(format!(
+                        "waiter {} is wrong about starting a level",
+                        c.tid()
+                    ));
+                }
+                if c.is_lvl() {
+                    levels.push(cur);
+                }
+                last_prio = c.filed_prio();
+                cur = c.key_next();
+                if cur == h {
+                    break;
+                }
+            }
+            // (the levels' own links)
+            for (i, &l) in levels.iter().enumerate() {
+                let ln = n.node(l);
+                let want_next = levels.get(i + 1).copied().unwrap_or(0);
+                let want_prev = if i == 0 {
+                    0
+                } else {
+                    levels.get(i - 1).copied().unwrap_or(0)
+                };
+                if ln.lvl_next() != want_next || ln.lvl_prev() != want_prev {
+                    return Err(format!(
+                        "the levels of {:?} are not linked in order",
+                        hn.key()
                     ));
                 }
             }
-        }
-        if seen != self.len() {
-            return Err(format!("{} queued, {} indexed", seen, self.len()));
-        }
-        if self.to_wake.capacity() < self.waiting.len() {
-            return Err(format!(
-                "the wake list has room for {}, {} are queued",
-                self.to_wake.capacity(),
-                self.waiting.len()
-            ));
+            h = hn.next();
         }
         Ok(())
     }
-
-    /// Take `who` out of its queue and forget it. True if it was queued.
-    fn leave_queue(&mut self, who: Tid) -> bool {
-        let Some(w) = self.waiting.remove(&who) else {
-            return false;
-        };
-        if let Some(rec) = self.recs.get_mut(&w.key) {
-            rec.waiters.retain(|&t| t != who);
-            if rec.waiters.is_empty() {
-                self.recs.remove(&w.key);
-            }
-        }
-        true
-    }
-}
-
-/// The waiter with the best effective priority now (donations that reached a waiter while it was queued count), first come among equals,
-/// and its place in the queue (a frame of its own, KT13: the queue's iterator, held by value, counted against `unlock`'s bound).
-fn best_waiter<G: Graph>(d: &G, waiters: &ChunkVec<Tid>) -> Option<(usize, Tid)> {
-    let mut best: Option<(usize, Tid, u8)> = None;
-    for (i, &t) in waiters.iter().enumerate() {
-        let e = donate::eff(d, t).unwrap_or(0);
-        if best.is_none_or(|(_, _, be)| e > be) {
-            best = Some((i, t, e));
-        }
-    }
-    best.map(|(i, t, _)| (i, t))
 }

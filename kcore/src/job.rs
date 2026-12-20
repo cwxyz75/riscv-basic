@@ -36,15 +36,15 @@ pub const JOB_SLOTS_MAX: u32 = crate::ledger::JOB_SLOTS_MAX;
 pub const UNLIMITED: u64 = u64::MAX;
 
 /// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, start
-/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`, which holds the thread's slot in the donation graph, TTB2, and the section a call of the thread sleeps in, ORG4: `kcore::observe::Section`, the one the thread holds while it waits, with its room for wakes given back, `Section::idle`), charged to the thread's job as `KernelBytes` for
+/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`, which holds the thread's slot in the donation graph, TTB2, its futex node (NR10: the sleeper's place in the futex table, so that no futex call allocates), and the section a call of the thread sleeps in, ORG4: `kcore::observe::Section`, the one the thread holds while it waits, with its room for wakes given back, `Section::idle`), charged to the thread's job as `KernelBytes` for
 /// as long as the thread lives (T294). The heap is counted as the allocator charges it (`charged_bytes`), amortised over the tables' growth.
 /// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5852 each since TTB2) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
-pub const THREAD_RECORD_BYTES: u64 = 6400;
+pub const THREAD_RECORD_BYTES: u64 = 6720;
 /// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
 /// (its record in the thread table, the thread's slot in the donation graph (TTB2) and its boxed context). `kernel/src/thread.rs` asserts at compile time that the
 /// parts fit (`klock::ttab::node_bytes`, `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
-pub const KERNEL_THREAD_BYTES: u64 = 1280;
+pub const KERNEL_THREAD_BYTES: u64 = 1600;
 /// The same for one process record (the record, its handle table, its address space and the first chunk and spare of its map of regions),
 /// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it). 2048 to 2560 (VID1: a
 /// region holds a `VmoRef`, so the first chunk of the map of regions is bigger: the host test measured 3680 bytes held against 3224 charged).

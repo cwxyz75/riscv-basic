@@ -180,7 +180,7 @@ pub unsafe extern "C" fn pthread_barrier_wait(b: *mut Barrier) -> c_int {
         let g = (*b).gen.load(Ordering::SeqCst);
         unlock(&(*b).lock, flags);
         while (*b).gen.load(Ordering::SeqCst) == g {
-            wait_on(&(*b).gen, g, u64::MAX, flags);
+            crate::thread::expect_wait(wait_on(&(*b).gen, g, u64::MAX, flags));
         }
         0
     };
@@ -209,7 +209,7 @@ pub unsafe extern "C" fn pthread_barrier_destroy(b: *mut Barrier) -> c_int {
         if v & !DESTROYING == 0 {
             return 0;
         }
-        wait_on(&(*b).in_use, v, u64::MAX, flags);
+        crate::thread::expect_wait(wait_on(&(*b).in_use, v, u64::MAX, flags));
     }
 }
 
@@ -221,7 +221,7 @@ fn lock(w: &AtomicU32, flags: u64) {
         return;
     }
     while w.swap(2, Ordering::Acquire) != 0 {
-        wait_on(w, 2, u64::MAX, flags);
+        crate::thread::expect_wait(wait_on(w, 2, u64::MAX, flags));
     }
 }
 
@@ -258,9 +258,9 @@ impl usync::RwFutex for RwFutex {
     fn rw_wait(&self, word: &AtomicU64, expected: u32, deadline: u64, bits: u32) -> usync::Wait {
         // SAFETY: the low half of an 8-byte aligned word, on a little-endian machine.
         let low = unsafe { &*(word.as_ptr() as *const AtomicU32) };
-        match wait_bits(low, expected, deadline, self.0, bits).status() {
-            Some(Status::TimedOut) => usync::Wait::TimedOut,
-            // (woken, the word differed, or a refusal: the protocol looks at the word again)
+        // (woken, the word differed, interrupted or a pager's page came: the protocol looks at the word again; any other answer is a bug)
+        match crate::thread::expect_wait(wait_bits(low, expected, deadline, self.0, bits)) {
+            Status::TimedOut => usync::Wait::TimedOut,
             _ => usync::Wait::Woken,
         }
     }

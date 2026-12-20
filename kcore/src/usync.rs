@@ -24,9 +24,9 @@ pub enum Wait {
     Differed,
     /// The deadline passed while it was still in the table (TIMED_OUT): it consumed no wake.
     TimedOut,
-    /// The call was refused for a reason that says nothing about the word. A semaphore gives up, as after a timeout (rather than
-    /// spin); a mutex looks again.
-    Failed,
+    /// The call was refused for a reason that says nothing about the word (the status's number is kept). A semaphore gives up, as after a
+    /// timeout (rather than spin); a mutex has no such answer to look again on: it is a bug, and the process ends naming the status ([`Futex::abort`], NR10).
+    Failed(i64),
 }
 
 /// The futex a protocol sleeps on: the kernel's for `rt`, a model's on the host.
@@ -37,6 +37,12 @@ pub trait Futex {
     fn wake(&self, word: &AtomicU32, count: u32) -> usize;
     /// Whether `deadline` has passed (`u64::MAX` never does).
     fn expired(&self, deadline: u64) -> bool;
+    /// A wait answered a status no protocol expects (NR10: the futex calls refuse nothing for memory, so there is none to look again on): end the process, naming the
+    /// status. The default is a panic, for the host's models.
+    #[allow(clippy::panic)] // INVARIANT: only the host's models use the default; `rt` and the C library end the process their own way
+    fn abort(&self, status: i64) -> ! {
+        panic!("a futex wait answered the unexpected status {status}");
+    }
 }
 
 /// How [`wait_until`] took its permit.
@@ -83,7 +89,9 @@ pub fn wait_until<F: Futex>(count: &AtomicU32, deadline: u64, futex: &F) -> Opti
             return Some(how);
         }
         match futex.wait(count, 0, deadline) {
-            Wait::TimedOut | Wait::Failed => return try_wait(count).then_some(Took::AfterTimeout),
+            Wait::TimedOut | Wait::Failed(_) => {
+                return try_wait(count).then_some(Took::AfterTimeout)
+            }
             Wait::Woken => how = Took::AfterWake,
             Wait::Differed => how = Took::AfterDiffered,
         }
@@ -118,8 +126,18 @@ pub fn lock_contended<F: Futex>(state: &AtomicU32, deadline: u64, futex: &F) -> 
         }
         // Give up only on TIMED_OUT: the kernel reports that only for a sleeper that was still in its table, which therefore
         // consumed no wake. A woken one must retry the swap even past the deadline, or a wake meant for the next owner is lost.
-        if futex.wait(state, 2, deadline) == Wait::TimedOut {
-            return false;
+        match futex.wait(state, 2, deadline) {
+            Wait::TimedOut => return false,
+            // (woken, or the word differed: look again)
+            Wait::Woken | Wait::Differed => {}
+            // (no status says "look again" any more: a refusal is a bug, loud in a debug build and an abort naming the status in a release build, never a spin)
+            Wait::Failed(status) => {
+                debug_assert!(
+                    false,
+                    "a mutex wait answered the unexpected status {status}"
+                );
+                futex.abort(status);
+            }
         }
     }
 }
@@ -151,8 +169,8 @@ const MIXED: usize = 1;
 /// The futex a condition variable sleeps on.
 pub trait RequeueFutex: Futex {
     /// `futex_requeue`: if `from` still holds `expected`, wake one of its sleepers and move the others to the word at address `to`,
-    /// in one step. How many it woke and moved together, or `None` if it was refused. A kernel short of memory moves fewer than
-    /// there are (none, or the first few) and still succeeds, so the count is the only sign.
+    /// in one step. How many it woke and moved together, or `None` if it was refused. The kernel moves every sleeper it is asked to (NR10: a
+    /// requeue allocates nothing), so the count is the number woken and moved.
     fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> Option<usize>;
 }
 

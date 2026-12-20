@@ -11,7 +11,7 @@
 #![cfg(loom)]
 
 use kcore::aspace::VmoRef;
-use kcore::futex::{Futexes, Key};
+use kcore::futex::{Arena, Futexes, Key, ALL_BITS};
 use kcore::sync::{AtomicU32, Ordering};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
@@ -26,6 +26,8 @@ struct World {
     has_child: Mutex<bool>,
     frames: [AtomicU32; 2],
     bucket: Mutex<Futexes>,
+    /// The waiter's node (NR10: a sleeper is its thread's own node, made before the model's threads run).
+    nodes: Arena,
 }
 
 /// `futex_wait(word, 0, SHARED)`: true if the thread went to sleep. `as_held`: the `AS` lock is kept from the resolution to the enqueue (the kernel).
@@ -39,7 +41,8 @@ fn wait(w: &World, key: Key, as_held: bool) -> bool {
     let mut bucket = w.bucket.lock().unwrap();
     let sleeps = w.frames[frame].load(Ordering::SeqCst) == 0;
     if sleeps {
-        bucket.wait(key, WAITER).unwrap();
+        let node = w.nodes.get(WAITER).unwrap();
+        bucket.enqueue(&w.nodes, key, ALL_BITS, node);
     }
     drop(bucket);
     drop(held);
@@ -52,7 +55,7 @@ fn write_and_wake(w: &World, key: Key) -> usize {
     *w.has_child.lock().unwrap() = true;
     drop(w.space.lock().unwrap()); // the walk's write protect: no store can pass the fence before it
     w.frames[1].store(1, Ordering::SeqCst); // the new frame: a copy of the old one, then the user's store
-    let woken = w.bucket.lock().unwrap().wake(key, 1).unwrap();
+    let woken = w.bucket.lock().unwrap().wake(&w.nodes, key, 1);
     *w.space.lock().unwrap() = 1;
     woken.len()
 }
@@ -64,6 +67,7 @@ fn run(as_held: bool) {
             has_child: Mutex::new(false),
             frames: [AtomicU32::new(0), AtomicU32::new(0)],
             bucket: Mutex::new(Futexes::new()),
+            nodes: Arena::of([WAITER]),
         });
         let key = Key::shared(VMO, 0x40);
         let other = w.clone();

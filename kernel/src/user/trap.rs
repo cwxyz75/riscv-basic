@@ -870,7 +870,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         // (TTB3) the futex waits that slept on the quiet path since boot, over every hart (every build)
         358 => QUIET_FUTEX_SLEEPS.load(Ordering::Relaxed),
         // (IPF3) the `SHARED` futex waits that slept on the quiet path and the `SHARED` quiet wakes that woke someone, since boot, over every hart (every build)
-        381 | 382 => quiet_shared(which == 382),
+        381 | 382 | 411 | 412 => futex_stat(which),
         // (T349) the frames the ledger's audits have found held by dying mappings alone since boot (every build)
         383 => crate::ledger::held_seen(),
         // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set
@@ -885,6 +885,32 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         369 => crate::thread::set_watchdog_tick_off(a2 != 0),
         _ => return None,
     })
+}
+
+/// `debug_stat` 381 and 382 (`quiet_shared`), 411 (the largest of the harts' longest walks of a futex bucket's list of key heads) and 412 (the threads asleep in the futex table now,
+/// test kernels and the release-suite kernel only; NR10). A frame of its own (KT13).
+#[inline(never)]
+fn futex_stat(which: u64) -> u64 {
+    if which == 381 || which == 382 {
+        return quiet_shared(which == 382);
+    }
+    if which == 412 {
+        return if cfg!(any(not(feature = "release"), feature = "release-suite")) {
+            super::futex_sleepers() as u64
+        } else {
+            0
+        };
+    }
+    (0..crate::percpu::count())
+        .map(|i| {
+            u64::from(
+                crate::percpu::hart(i)
+                    .futex_walk_max
+                    .load(Ordering::Relaxed),
+            )
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// `debug_stat` 381 (`wakes` false) and 382 (IPF3). A frame of its own (KT13).
@@ -1530,20 +1556,25 @@ enum QuietEnter {
     Fallback,
     /// The call is complete (a poll, or the word differs): the status to report.
     Done(abi::status::Status),
-    /// The thread is queued: sleep (the futex, the mark a requeue is found by, and the deadline).
-    Sleep(Key, u64, u64),
+    /// The thread is queued: sleep (the futex it queued on and the deadline).
+    Sleep(Key, u64),
 }
 
 /// The first half of `futex_wait_quiet`, in a frame of its own (the memory-lock guards would push the caller over the stack budget): translate, compare
 /// and queue under the process's `AS` lock.
 #[inline(never)]
-fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u64) -> QuietEnter {
+fn futex_wait_enter(
+    cell: &klock::aslock::AsCell,
+    a: [u64; 6],
+    pid: u64,
+    node: &kcore::futex::FutexNode,
+) -> QuietEnter {
     let _as = cell.lock();
     let space = cell.held_mut();
     let r = {
         // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
         let mut mem = crate::vmofam::Session::local();
-        ksys::futex_wait_resolve_in(space, &mut mem, pid, (a, futex_table().bucket_count()))
+        ksys::futex_wait_resolve_in(space, &mut mem, pid, a)
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
@@ -1561,9 +1592,9 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
         return QuietEnter::Fallback;
     }
     // (the enqueue under the held `AS`, the memory locks let go: `FUTEX` is before them)
-    match ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, pid, who, &w) {
+    match ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, node, &w) {
         ksys::FutexCheck::Done(status) => QuietEnter::Done(status),
-        ksys::FutexCheck::Sleep { key, mark } => QuietEnter::Sleep(key, mark, w.deadline),
+        ksys::FutexCheck::Sleep { key } => QuietEnter::Sleep(key, w.deadline),
     }
 }
 
@@ -1574,10 +1605,10 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
 /// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
 #[inline(never)]
 fn quiet_sleep(
-    (key, mark, deadline): (Key, u64, u64),
+    (key, deadline): (Key, u64),
     word: &kcore::attention::Word,
     seen: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
 ) -> Option<Status> {
     thread::wait_deadline_futex_quiet(
         || {
@@ -1585,11 +1616,11 @@ fn quiet_sleep(
                 || thread::interrupt_pending_own()
                 // (OLF4: a suspended thread stops at its full path's wait, `suspend_blocks`)
                 || thread::stop_owed_own()
-                || !futex_table().still_queued(key, mark, who)
+                || !node.is_queued()
         },
         deadline,
     );
-    match futex_table().leave_at(key, mark, who) {
+    match futex_table().leave_at(key, node) {
         kcore::futex::Left::Home => None,
         kcore::futex::Left::Gone => Some(Status::Ok),
         kcore::futex::Left::Moved => {
@@ -1650,7 +1681,10 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     // thread keeps running on whichever hart after a sleep, but the reference is also read after a sleep, on whichever hart (the word, in `quiet_sleep`'s `ready` and `cell.attention()`): the cell lives while this thread does.
     let cell = unsafe { &*cell };
     let who = thread::current() as u64;
-    let entered = futex_wait_enter(cell, a, pid, who);
+    let Some(node) = super::waits::own_futex_node(who) else {
+        return false;
+    };
+    let entered = futex_wait_enter(cell, a, pid, node);
     // (OMM4: a memory section of the key's resolution ended under the `AS` lock may have queued the memory worker's item with its wake owed: made here, no lock held)
     crate::deferred::kick_owed();
     let w = match entered {
@@ -1659,13 +1693,13 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             reply(frame, fail(status));
             return true;
         }
-        QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
+        QuietEnter::Sleep(key, deadline) => (key, deadline),
     };
     QUIET_FUTEX_SLEEPS.fetch_add(1, Ordering::Relaxed);
     if a[3] & abi::futex_flags::SHARED != 0 {
         me.quiet_shared_sleeps.fetch_add(1, Ordering::Relaxed);
     }
-    let Some(status) = quiet_sleep(w, cell.attention(), seen, who) else {
+    let Some(status) = quiet_sleep(w, cell.attention(), seen, node) else {
         return false;
     };
     reply(

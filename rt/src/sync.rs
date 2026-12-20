@@ -152,6 +152,19 @@ impl Default for Condvar {
     }
 }
 
+/// A wait that no protocol expects an answer like: a bug, loud in a debug build and an abort naming the status in a release build, never a spin (NR10).
+fn once_unexpected(status: Status) -> ! {
+    debug_assert!(
+        false,
+        "a futex wait answered the unexpected status {status:?}"
+    );
+    crate::println!(
+        "##ABORT a futex wait answered the unexpected status {:?}",
+        status
+    );
+    sys::exit(134)
+}
+
 /// Run something once: 0 new, 1 running, 2 done.
 pub struct Once {
     state: AtomicU32,
@@ -178,9 +191,11 @@ impl Once {
                     return;
                 }
                 Err(2) => return,
-                Err(_) => {
-                    wait(&self.state, 1, FOREVER);
-                }
+                Err(_) => match wait(&self.state, 1, FOREVER) {
+                    // (woken, or the word changed: look again)
+                    Status::Ok | Status::ShouldWait | Status::Interrupted | Status::Retry => {}
+                    other => once_unexpected(other),
+                },
             }
         }
     }
@@ -212,10 +227,17 @@ impl kcore::usync::Futex for KernelFutex {
             Status::ShouldWait | Status::Retry => kcore::usync::Wait::Differed,
             // (OK: woken; INTERRUPTED: `thread_interrupt` ended the wait, look again)
             Status::Ok | Status::Interrupted => kcore::usync::Wait::Woken,
-            // (any other status says nothing about the word: a semaphore gives up rather than spin, a mutex looks again)
+            // (any other status says nothing about the word: a semaphore gives up rather than spin, a mutex aborts naming it: no futex call refuses for memory, NR10)
             Status::TimedOut => kcore::usync::Wait::TimedOut,
-            _ => kcore::usync::Wait::Failed,
+            other => kcore::usync::Wait::Failed(other as i64),
         }
+    }
+    fn abort(&self, status: i64) -> ! {
+        crate::println!(
+            "##ABORT a futex wait answered the unexpected status {}",
+            status
+        );
+        sys::exit(134)
     }
     fn wake(&self, word: &AtomicU32, count: u32) -> usize {
         wake(word, count)

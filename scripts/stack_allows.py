@@ -117,6 +117,8 @@ BOOT = {
     ("kcore/src/object.rs", "with_cells"),  # (OSP4: `new` over a given store of slots)
     ("kcore/src/aspace.rs", "audit_maps"),
     ("kcore/src/buddy.rs", "audit"),
+    ("kcore/src/futex.rs", "audit"),
+    ("kcore/src/futex.rs", "audit_list"),
     ("kcore/src/ipc.rs", "port_audit"),
     ("kcore/src/ipc.rs", "audit_bound_index"),
     ("kcore/src/ipc.rs", "timers_audit"),

@@ -281,7 +281,7 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
         if s & EXITED != 0 {
             break;
         }
-        rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX);
+        expect_wait(rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX));
     }
     // it announced its exit; wait until the thread object is really finished (its stack is freed by the kernel then)
     let handle = handle_of(t);
@@ -494,6 +494,32 @@ pub(crate) fn wait_on(w: &AtomicU32, expected: u32, deadline: u64, flags: u64) -
     wait_flags(w, expected, deadline, flags, 0)
 }
 
+/// The status of a futex wait that a caller may look again on: woken, the word differed, interrupted, a pager's page arrived, or the deadline passed. Any other answer is a
+/// bug (NR10: no futex call is refused for memory, so there is no "try again" status left): loud in a debug build, an abort naming the status in a release build, never a spin.
+pub(crate) fn expect_wait(r: rt::Ret) -> Status {
+    match r.status() {
+        Some(
+            s @ (Status::Ok
+            | Status::ShouldWait
+            | Status::Interrupted
+            | Status::Retry
+            | Status::TimedOut),
+        ) => s,
+        other => {
+            debug_assert!(
+                false,
+                "a futex wait answered the unexpected status {other:?}"
+            );
+            rt::println!(
+                "##ABORT a futex wait answered the unexpected status {:?} (raw {})",
+                other,
+                r.status
+            );
+            rt::sys::exit(134)
+        }
+    }
+}
+
 /// `wait_on` with a bitset (`bits` 0: none).
 pub(crate) fn wait_flags(
     w: &AtomicU32,
@@ -697,8 +723,7 @@ fn lock_slow(w: &AtomicU32, deadline: u64, flags: u64) -> bool {
         if w.swap(2, Ordering::Acquire) == 0 {
             return true;
         }
-        let r = wait_on(w, 2, deadline, flags);
-        if r.status() == Some(Status::TimedOut) {
+        if expect_wait(wait_on(w, 2, deadline, flags)) == Status::TimedOut {
             return false;
         }
     }
@@ -787,9 +812,8 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                 }
                 return EINVAL;
             }
-            // (woken to look again, or the kernel had no room for a queue: nothing changed; RETRY: a page of a pager's VMO the kernel waited for, which NR1 moves into
-            // the kernel's own remake and NR9 takes out of here)
-            Some(Status::Interrupted) | Some(Status::NoMemory) | Some(Status::Retry) => {
+            // (woken to look again; RETRY: a page of a pager's VMO the kernel waited for, which NR1 moves into the kernel's own remake and NR9 takes out of here)
+            Some(Status::Interrupted) | Some(Status::Retry) => {
                 rt::sys::thread_yield();
             }
             _ => return EINVAL,
@@ -965,7 +989,7 @@ pub unsafe extern "C" fn pthread_cond_destroy(c: *mut Cond) -> c_int {
         if s < C_WAITER {
             return 0;
         }
-        wait_on(&(*c).state, s, u64::MAX, flags);
+        expect_wait(wait_on(&(*c).state, s, u64::MAX, flags));
     }
 }
 #[no_mangle]
@@ -1229,7 +1253,7 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
             }
             Err(2) => return 0,
             Err(_) => {
-                rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX);
+                expect_wait(rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX));
             }
         }
     }

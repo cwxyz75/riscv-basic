@@ -613,15 +613,15 @@ fn wait_in(w: &mut W, pid: u64, who: u64, a: [u64; 6]) -> Result<FutexCheck, Sta
         &w.futexes,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         pid,
-        who,
+        w.futexes.node_of(who),
         a,
     )
 }
 
-/// The key and the mark of a wait that went to sleep.
-fn slept(c: Result<FutexCheck, Status>) -> (Key, u64) {
+/// The key of a wait that went to sleep.
+fn slept(c: Result<FutexCheck, Status>) -> Key {
     match c.unwrap() {
-        FutexCheck::Sleep { key, mark } => (key, mark),
+        FutexCheck::Sleep { key } => key,
         other => panic!("not asleep: {other:?}"),
     }
 }
@@ -660,27 +660,27 @@ fn futex_wait_compares_polls_and_enqueues() {
         "a poll"
     );
     let key = Key::private(1, MEM);
-    assert!(!w.futexes.contains(key, who), "neither refusal enqueued");
-    let (k, mark) = slept(check(&mut w, MEM, 5, 9));
+    assert!(!w.futexes.contains(who), "neither refusal enqueued");
+    let k = slept(check(&mut w, MEM, 5, 9));
     assert_eq!(k, key);
-    assert!(w.futexes.contains(key, who));
+    assert!(w.futexes.contains(who));
     // woken by futex_wake: removed from the table, so the report is a plain success
     let ids = wake(&w, 1, [MEM, 1, 0, 0, 0, 0]).unwrap();
     assert_eq!(ids, vec![who]);
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, who, || true),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(who), || true),
         Ok((None, None))
     );
     // a sleeper whose deadline passed is still in the table: the report removes it
-    let (_, mark) = slept(check(&mut w, MEM, 5, 9));
+    slept(check(&mut w, MEM, 5, 9));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, who, || false),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(who), || false),
         Err((Status::TimedOut, None, None))
     );
-    assert!(!w.futexes.contains(key, who));
-    let (_, mark) = slept(check(&mut w, MEM, 5, 9));
+    assert!(!w.futexes.contains(who));
+    slept(check(&mut w, MEM, 5, 9));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, who, || true),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(who), || true),
         Err((Status::Interrupted, None, None))
     );
 }
@@ -732,7 +732,7 @@ fn a_shared_futex_is_the_vmo_and_the_offset() {
     // process 2 maps the VMO's pages 1.. at OTHER: its word at OTHER is the byte 0x1000 of the VMO, which process 1 has at MEM + 0x1000
     share(&mut w, 2, OTHER, 1, Perms::RW);
     w.poke(MEM + 0x1000, &7u32.to_le_bytes());
-    let (k, _) = slept(wait_in(&mut w, 2, 20, [OTHER, 7, 9, SHARED, 0, 0]));
+    let k = slept(wait_in(&mut w, 2, 20, [OTHER, 7, 9, SHARED, 0, 0]));
     assert_eq!(k, Key::shared(w.vmos.vr(w.vmo), 0x1000));
     // a private sleeper on the same word does not meet it, and one on another word of the VMO neither
     slept(wait_in(&mut w, 1, 10, [MEM + 0x1000, 7, 9, 0, 0, 0]));
@@ -960,23 +960,28 @@ fn requeue_moves_waiters_and_checks_in_order() {
         requeue(&mut w, 1, [a1, a2, 1, 2, 5, 0]),
         Ok((1, 2, vec![1]))
     );
-    assert!(
-        w.futexes.contains(Key::private(1, a2), 2) && w.futexes.contains(Key::private(1, a2), 3)
+    assert!(w.futexes.contains(2) && w.futexes.contains(3) && w.futexes.contains(4));
+    assert_eq!(
+        w.futexes.node_of(2).bucket(),
+        w.futexes.bucket_of(Key::private(1, a2))
     );
-    assert!(w.futexes.contains(Key::private(1, a1), 4));
+    assert_eq!(
+        w.futexes.node_of(4).bucket(),
+        w.futexes.bucket_of(Key::private(1, a1))
+    );
     // the moved sleepers answer to a wake of the new word and report by the mark they hold
     assert_eq!(wake(&w, 1, [a2, 9, 0, 0, 0, 0]).unwrap(), vec![2, 3]);
-    let (key, mark) = keys[3];
+    let key = keys[3];
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, 4, || false),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(4), || false),
         Err((Status::TimedOut, None, None))
     );
     assert!(w.futexes.is_empty());
     // a sleeper that was moved and then times out is found where it went
-    let (k, mark) = slept(wait_in(&mut w, 1, 7, [a1, 5, 9, 0, 0, 0]));
+    let k = slept(wait_in(&mut w, 1, 7, [a1, 5, 9, 0, 0, 0]));
     assert_eq!(requeue(&mut w, 1, [a1, a2, 0, 9, 5, 0]), Ok((0, 1, vec![])));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, k, mark, 7, || false),
+        ksys::futex_wait_report(&w.futexes, k, w.futexes.node_of(7), || false),
         Err((Status::TimedOut, None, None))
     );
     assert!(w.futexes.is_empty());
@@ -1674,43 +1679,21 @@ fn a_pi_call_whose_word_keeps_changing_makes_its_step_again_until_it_settles_a_s
     assert_eq!(r, Err(Status::BadState));
 }
 
-/// KSC3: a process's first `futex_wait` makes its index of buckets (the room the enqueue needs, so the enqueue allocates nothing for it); each sleeper's
-/// bucket is in it while it sleeps there, and `forget_process_quiet` by the index takes the sleepers out and empties it.
+/// NR10: a wait makes nothing for its process (no index of buckets, no room to make): the sleepers of one process in two futexes queue, and a wake takes
+/// the ones of its word.
 #[test]
-fn futex_wait_makes_the_process_index_and_the_end_of_the_process_uses_it() {
+fn futex_wait_makes_nothing_for_its_process() {
     let mut w = world();
     w.poke(MEM, &5u32.to_le_bytes());
     w.poke(MEM + 0x40, &5u32.to_le_bytes());
-    {
-        let p = w.us.shared.procs.get(&1).unwrap();
-        assert!(p.aspace.held_ref().futex_index_if_any().is_none());
-    }
     slept(wait_in(&mut w, 1, 40, [MEM, 5, 9, 0, 0, 0]));
     slept(wait_in(&mut w, 1, 41, [MEM, 5, 9, 0, 0, 0]));
     slept(wait_in(&mut w, 1, 42, [MEM + 0x40, 5, 9, 0, 0, 0]));
-    let index =
-        w.us.shared
-            .procs
-            .get(&1)
-            .unwrap()
-            .aspace
-            .held_ref()
-            .futex_index_if_any()
-            .cloned()
-            .expect("the first wait made the process's index");
-    let mut buckets = vec![
-        w.futexes.bucket_of(Key::private(1, MEM)),
-        w.futexes.bucket_of(Key::private(1, MEM + 0x40)),
-    ];
-    buckets.sort();
-    buckets.dedup();
-    assert_eq!(index.count(), buckets.len());
     assert_eq!(w.futexes.len(), 3);
-    // a wake of one word takes both sleepers there: its bucket leaves the index unless the other word is in it too
     assert_eq!(wake(&w, 1, [MEM, 9, 0, 0, 0, 0]).unwrap().len(), 2);
-    assert_eq!(index.count(), 1.max(buckets.len() - 1));
-    w.futexes.forget_process_quiet(1, &index);
-    assert!(w.futexes.is_empty() && index.is_empty());
+    assert_eq!(w.futexes.len(), 1);
+    assert_eq!(wake(&w, 1, [MEM + 0x40, 9, 0, 0, 0, 0]).unwrap(), vec![42]);
+    assert!(w.futexes.is_empty());
 }
 
 /// KSC3 (T216 (1)): the lookup the give-up of a PI waiter makes finds the lock word of the futex only when it is translated now and the address still names

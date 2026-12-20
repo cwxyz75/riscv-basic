@@ -356,8 +356,6 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
         }
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.shared.procs.remove(&pid);
-        // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
-        let mut futex_index = None;
         if let Some(p) = process.as_ref() {
             // (the record has left the table: its unit of the process backstop goes back)
             s.shared.release_process();
@@ -370,7 +368,6 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
             let (charge, regions) = {
                 let held = klock::aslock::AsCell::hold(&p.aspace);
                 let a = held.get();
-                futex_index = a.futex_index_if_any().cloned();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(p.aspace.index(), pid, p.aspace.root(), (charge, regions));
@@ -379,11 +376,8 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
             }
             end_threads(s, p);
         }
-        // nobody of this process sleeps on a futex any more (a killed sleeper has normally left
-        // already; this is the backstop)
-        if let Some(index) = futex_index {
-            futex_table().forget_process_quiet(pid, &index);
-        }
+        // (nobody of this process sleeps on a futex now or later: each thread unlinks its own node on its way out of its call, killed or not, and a record is never
+        // freed while its node is linked; NR10 has no process-wide sweep and no index of the buckets a process sleeps in)
         process
     })
 }
