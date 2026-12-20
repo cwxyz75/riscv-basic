@@ -365,18 +365,23 @@ fn program_account_follows_the_memory_quota() {
     );
     let q = program_account(Some(&quota(Some(4), None)));
     assert_eq!(shell_core::program_limits(q, None), q);
+    // 4 MiB: 512 KiB held and 4 MiB of file bytes, both under the session's programs' pool
+    assert_eq!((q.held_bytes, q.file_bytes), (512 * 1024, 4 << 20));
+    // a quota above the pool asks for no more than the pool: the account the programs are made under refuses a looser one
     let want = svc::Limits {
-        held_bytes: 4 << 20,
-        file_bytes: 32 << 20,
+        held_bytes: PROGRAMS_POOL.held_bytes,
+        file_bytes: PROGRAMS_POOL.file_bytes,
         ..none
     };
     assert_eq!(program_account(Some(&quota(Some(32), None))), want);
     assert_eq!(program_account(Some(&quota(Some(32), Some(8)))), want);
-    let huge = program_account(Some(&quota(Some(1 << 20), None)));
-    assert_eq!(
-        (huge.held_bytes, huge.file_bytes),
-        (u32::MAX - 1, u32::MAX - 1)
-    );
+    assert_eq!(program_account(Some(&quota(Some(1 << 20), None))), want);
+    for m in [1, 4, 8, 32, 1 << 20] {
+        let a = program_account(Some(&quota(Some(m), None)));
+        assert!(
+            a.held_bytes <= PROGRAMS_POOL.held_bytes && a.file_bytes <= PROGRAMS_POOL.file_bytes
+        );
+    }
 }
 
 #[test]
