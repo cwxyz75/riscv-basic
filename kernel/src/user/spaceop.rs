@@ -49,6 +49,7 @@ pub(super) struct PauseHook {
 /// A range call's pause (`debug_stat` 431 to 434): an unmap's after its begin (the regions marked dying, no step made), a REPLACE's after its first clearing step (the range
 /// reserved and its first page cleared).
 pub(super) static OPS_PAUSE: PauseHook = PauseHook::new();
+/// (A pause is a 1 ms poll, which CONCURRENCY rule 2 forbids in the system: this is compiled out of the production kernel, as the supply hook is.)
 /// A walk's pause (`debug_stat` 435 to 437): the start of a walk the thread runs with the VMO's mark up (a writeback's), so that the thread is the holder of the VMO until released.
 pub(super) static WALK_PAUSE: PauseHook = PauseHook::new();
 
@@ -71,6 +72,13 @@ impl PauseHook {
             (thread::current() as u64).wrapping_add(1)
         };
         self.who.store(who, Ordering::SeqCst);
+    }
+
+    /// Let the paused thread go, and take down an arming that no thread has reached (the next call is not stopped by it).
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    fn release(&self) {
+        self.who.store(0, Ordering::SeqCst);
+        self.go.store(1, Ordering::SeqCst);
     }
 
     /// The hook's point: a thread it is armed for stops here until released or killed.
@@ -113,10 +121,10 @@ pub(super) fn pause_stat(which: u64) -> u64 {
             431 => OPS_PAUSE.arm(false),
             432 => OPS_PAUSE.arm(true),
             433 => return OPS_PAUSE.paused.load(Ordering::SeqCst),
-            434 => OPS_PAUSE.go.store(1, Ordering::SeqCst),
+            434 => OPS_PAUSE.release(),
             435 => WALK_PAUSE.arm(false),
             436 => return WALK_PAUSE.paused.load(Ordering::SeqCst),
-            _ => WALK_PAUSE.go.store(1, Ordering::SeqCst),
+            _ => WALK_PAUSE.release(),
         }
         0
     }
