@@ -2947,6 +2947,35 @@ macro_rules! pctx {
     };
 }
 
+/// NR2: a stranger's large mapping of a VMO a decommit holds waits before any table is built: the plan's look posts the fence's need for the VMO (the kernel sleeps the
+/// caller on the decommit and makes the call again) and builds nothing; the same mapping of a VMO of the target's own job is planned all the same.
+#[test]
+fn a_strangers_large_mapping_of_a_vmo_a_decommit_holds_waits_before_any_table_is_built() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3 + 100;
+    // process 2 (the target) lives in another job than the VMO's
+    let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = other;
+    let (v, id) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, id, 0, 4, None), Ok(true));
+    let t0 = w.procs[&2].aspace.held_ref().table_pages();
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let r = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a);
+    assert_eq!(r.err(), Some(Status::Retry));
+    let need = w.vmos.take_need().expect("the plan's look posted a need");
+    assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
+    assert_eq!(need.vmo, w.vmos.vr(id));
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().table_pages(),
+        t0,
+        "no table was built"
+    );
+    // (the decommit ends, and the call made again is planned)
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, id, true);
+    let plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a).unwrap();
+    assert!(plan.is_some(), "planned once the decommit has ended");
+}
+
 #[test]
 fn a_large_mapping_builds_its_tables_in_bounded_slices_and_is_charged_exactly() {
     let (mut w, ph) = world_with(4000);

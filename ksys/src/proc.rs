@@ -1869,7 +1869,10 @@ fn map_plan_held<M: PhysMem, X: Machine>(
         return Ok(());
     };
     let vmos = c.mem.fam(vid).vmos;
-    if vmos.job_of(vid.id) != Some(tjob) && vmos.busy_for_call(vid.id) {
+    let held = vmos.job_of(vid.id) != Some(tjob) && vmos.busy_for_call(vid.id);
+    // (the section is let go before the plan's own look takes the handle table again: `OBJ` comes before `VMO`)
+    c.end();
+    if held {
         return Err(Status::Retry);
     }
     Ok(())
