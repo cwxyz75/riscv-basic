@@ -2006,7 +2006,7 @@ enum Miss {
     /// The VMO's job is at a limit (QUOTA, OD188): with a drain pending, the fault helps it and is tried again once (OMM4).
     Quota,
     /// A walk over the page's VMO's mappings holds it off (`FaultError::Fenced`, T335 C): the thread sleeps until a walk has ended since the value of
-    /// `WALKS_ENDED` here (read under the family's lock when the fault was refused), then the instruction is tried again.
+    /// the VMO's end counter here (read under the family's lock when the fault was refused), then the instruction is tried again.
     /// (The fence's need is the try's need.)
     Fenced,
     /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
@@ -2015,7 +2015,7 @@ enum Miss {
 }
 
 /// The fault at `va` in `aspace` (its lock held by the caller), under a local memory session: the answer, and the fence's need when a walk held it off
-/// (the value of `WALKS_ENDED` it saw). A frame of its own (KT13: the session's).
+/// (the value of the VMO's end counter it saw). A frame of its own (KT13: the session's).
 #[inline(never)]
 fn fault_in_space(
     aspace: &klock::aslock::AsCell,
@@ -2075,7 +2075,7 @@ fn resolve_user_fault_once(
                 pager_need = Some(*n);
             }
             if let Err(kcore::aspace::FaultError::Fenced) = &r {
-                // (the fence's need: the fenced VMO and the value of `WALKS_ENDED` it saw, OD284)
+                // (the fence's need: the held VMO and the value of its end counter it saw, OD284, NR2)
                 pager_need = fence;
             }
             if cfg!(feature = "fault-log") {

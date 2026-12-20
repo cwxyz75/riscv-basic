@@ -19,8 +19,6 @@ DOC = os.path.join(ROOT, "docs/reference/SYSCALLS.md")
 TSV = os.path.join(ROOT, "docs/reference/syscall-tests.tsv")
 SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs"]
 HOST_COVERS = {
-    # DL3: a chunked decommit under way on another thread cannot be held still from the machine without a second thread; the host makes the state directly
-    ("vmo_seal", "RETRY"): "host:ksys/tests/proc_calls.rs::vmo_seal_waits_for_a_decommit_under_way_with_retry",
     # AVR2: the machine cannot make the kernel run out of room for an object or for the room of a result; the host's tests make exactly that (the registry's cap, a failing allocation in turn)
     ("vmo_read_async", "NO_MEMORY"): "host:ksys/tests/aread_calls.rs::vmo_read_async_errors_in_order_and_makes_nothing",
     ("vmo_read_result", "ACCESS_DENIED"): "host:ksys/tests/aread_calls.rs::a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_read",

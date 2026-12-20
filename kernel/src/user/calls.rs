@@ -635,6 +635,8 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
         };
         (kept, ending)
     });
+    // (NR2: the calls the VMO's hold kept off are woken, with no lock held, and lend nothing more to this thread: they make theirs again)
+    super::fence::ended_range(&[call.id]);
     // (OMM1: the waits for the pages the shrink took end after the family's section, under the pager's `OBJ` alone)
     if let (Some(e), Some(mut env)) = (ending, super::pagers::KernelEnv::new()) {
         ksys::pager::end_waits(&mut env, &e);
@@ -747,7 +749,9 @@ fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
         let was = irq::save_and_disable();
         crate::percpu::no_switch_enter();
         let over = ksys::reclaim::reclaim_drop_hold(
-            &mut DropStretch,
+            &mut DropStretch {
+                idle: between == Between::Nothing,
+            },
             step,
             &mut run,
             &mut batch,
@@ -760,14 +764,30 @@ fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
         }
         between.point();
     }
+    reclaim_drop_ended(&run);
     run.dropped
+}
+
+/// The drop is over: the VMO it held is free, and the calls it kept off are woken, with no lock held, to make theirs again (NR2). A frame of its own (KT13).
+#[inline(never)]
+fn reclaim_drop_ended(run: &ksys::reclaim::DropRun) {
+    if let Some(vmo) = run.held_vmo() {
+        super::fence::ended_range(&[vmo]);
+    }
 }
 
 /// The kernel's sections of a drop (`ksys::reclaim::DropSections`), inside `reclaim_drop`'s stretch with interrupts off: each part a memory-only section
 /// (`pass_section`), each visit a `visit_section` (the owner's `AS` alone, then the family's). No lock is held between two.
-struct DropStretch;
+struct DropStretch {
+    /// The idle hart's pass (`Between::Nothing`): its holds name no thread to lend to (`ksys::reclaim::reclaim_begin`).
+    idle: bool,
+}
 
 impl ksys::reclaim::DropSections<kmem::DirectMap> for DropStretch {
+    fn idle(&self) -> bool {
+        self.idle
+    }
+
     fn section<R>(&mut self, f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R) -> R {
         pass_section(f)
     }

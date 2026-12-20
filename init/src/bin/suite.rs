@@ -15916,105 +15916,257 @@ fn a_close_that_frees_a_chain_takes_interrupts_between_its_slices() -> Outcome {
     Ok(())
 }
 
-/// T207: while a chunked decommit is under way, a second decommit, a `vmo_set_size` and a `vmo_create_child` on the VMO are refused with RETRY
-/// (seen from a thread on another hart; with one hart nothing runs beside the call and the test passes without looking).
-fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
-    // T207 (3a, 3d): a chunked decommit holds its VMO to the end, and the calls that would race its cursor are refused with RETRY.
-    static RANGE_V: AtomicU64 = AtomicU64::new(0);
-    static RANGE_MODE: AtomicU32 = AtomicU32::new(0);
-    static RANGE_SEEN: AtomicU32 = AtomicU32::new(0);
-    static RANGE_READY: AtomicU32 = AtomicU32::new(0);
-    static RANGE_DONE: AtomicU32 = AtomicU32::new(0);
+// ---- NR2: a call a chunked decommit of its VMO holds off waits for the decommit and succeeds (OD419) ----
 
-    /// The other hart's side: until the decommit is over, try the call of the round and record that it was refused.
-    extern "C" fn range_prober(_arg: usize) -> ! {
-        let v = RANGE_V.load(Ordering::SeqCst);
-        let mode = RANGE_MODE.load(Ordering::SeqCst);
-        RANGE_READY.store(1, Ordering::SeqCst);
-        while RANGE_DONE.load(Ordering::SeqCst) == 0 {
-            let r = match mode {
-                // (the size it already has: nothing changes when the VMO is free)
-                0 => sys::vmo_decommit(v, 0, 4096),
-                1 => sys::vmo_set_size(v, 16384 * 4096),
-                _ => sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
-            };
-            match st(r) {
-                Some(S::Retry) => {
-                    RANGE_SEEN.store(1, Ordering::SeqCst);
-                }
-                Some(S::Ok) if mode == 2 => {
-                    sys::handle_close(r.a1 as u64);
-                }
-                _ => {}
+/// The VMO of the NR2 tests, and its size in pages: 64 MiB, resizable, committed whole before each run.
+static RV_V: AtomicU64 = AtomicU64::new(0);
+const RV_PAGES: u64 = 16384;
+const RV_ALL: u64 = 0;
+const RV_DECOMMIT: u64 = 1;
+const RV_SET_SIZE: u64 = 2;
+const RV_CHILD: u64 = 3;
+
+/// The call of a run: `RV_ALL` is the holder's (the whole VMO decommitted, 256 batches); the others the waiter's, each of which a decommit under way holds off.
+fn rv_call(kind: u64) -> u64 {
+    let v = RV_V.load(Ordering::SeqCst);
+    let r = match kind {
+        RV_ALL => sys::vmo_decommit(v, 0, RV_PAGES * 4096),
+        RV_DECOMMIT => sys::vmo_decommit(v, 0, 4096),
+        // (the size it already has: nothing changes when the VMO is free)
+        RV_SET_SIZE => sys::vmo_set_size(v, RV_PAGES * 4096),
+        _ => {
+            let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE);
+            if r.status == 0 {
+                sys::handle_close(r.a1 as u64);
             }
+            r
         }
-        sys::thread_exit(0)
-    }
+    };
+    r.status as u64
+}
 
-    let harts = job_use(root_job()?, R::Processors)?.0;
-    if harts < 2 {
-        return Ok(()); // (nothing runs beside the call on one hart: the refusal cannot be seen)
+extern "C" fn rv_holder(_: usize) -> ! {
+    inv_set_sched(5);
+    while SO_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
     }
+    SO_BEGUN.store(1, Ordering::SeqCst);
+    SO_HOLD_ST.store(rv_call(RV_ALL), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+extern "C" fn rv_waiter(kind: usize) -> ! {
+    inv_set_sched(20);
+    // (asleep between looks: on one hart a spinning waiter at 20 would keep the holder at 5 from ever beginning)
+    while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+        inv_sleep(1);
+    }
+    let d = SO_DELAY.load(Ordering::SeqCst);
+    if d != 0 {
+        inv_sleep(d);
+    }
+    SO_WAIT_ST.store(rv_call(kind as u64), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The VMO committed whole, as a run needs it.
+fn rv_commit_all() -> Outcome {
+    let v = RV_V.load(Ordering::SeqCst);
+    for k in 0..16u64 {
+        ensure_eq!(
+            st(sys::vmo_commit(v, k * 1024 * 4096, 1024 * 4096)),
+            Some(S::Ok),
+            "commit the VMO"
+        );
+    }
+    Ok(())
+}
+
+/// One run: the holder's decommit of the whole VMO and the waiter's `waiter` call, `(waiter's status, holder's status, joins of the fence this run made)`. With `hogs`,
+/// one more busy thread at 20 than harts starts after the holder has begun (the waiter, at 20 like them, is the only thing that can get the holder at 5 onto a hart:
+/// its lend).
+fn rv_run(waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64, u64), Detail> {
+    rv_commit_all()?;
+    for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+        a.store(0, Ordering::SeqCst);
+    }
+    SO_DELAY.store(delay, Ordering::SeqCst);
+    SO_HOLD_ST.store(99, Ordering::SeqCst);
+    SO_WAIT_ST.store(99, Ordering::SeqCst);
+    let joins = sys::debug_stat(374);
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(rv_holder, 0)?);
+        if !hogs {
+            threads.push(new_thread(rv_waiter, waiter as usize)?);
+        }
+        SO_GO.store(1, Ordering::SeqCst);
+        if hogs {
+            while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+                inv_sleep(1);
+            }
+            let harts = job_use(root_job()?, R::Processors)?.0;
+            for _ in 0..harts + 1 {
+                threads.push(new_thread(so_hog, 0)?);
+            }
+            threads.push(new_thread(rv_waiter, waiter as usize)?);
+        }
+        let deadline = sys::clock_get() + 20_000;
+        while SO_WAIT_ST.load(Ordering::SeqCst) == 99 && sys::clock_get() < deadline {
+            inv_sleep(1);
+        }
+        SO_STOP.store(1, Ordering::SeqCst);
+        ensure!(
+            SO_WAIT_ST.load(Ordering::SeqCst) != 99,
+            "the waiter's call never returned in 20 s (its holder starved, or the wake was lost): holder's status {}, fence sleepers linked {}, joins this run {}",
+            SO_HOLD_ST.load(Ordering::SeqCst),
+            sys::debug_stat(373),
+            sys::debug_stat(374) - joins
+        );
+        Ok(())
+    })();
+    SO_STOP.store(1, Ordering::SeqCst);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    run?;
+    Ok((
+        SO_WAIT_ST.load(Ordering::SeqCst),
+        SO_HOLD_ST.load(Ordering::SeqCst),
+        sys::debug_stat(374) - joins,
+    ))
+}
+
+/// Runs of the holder's decommit against `waiter` until one held the waiter off (`debug_stat` 374 rose), every call OK (never RETRY) and no sleeper left linked (373).
+fn rv_test(waiter: u64) -> Outcome {
     let v = ok(
-        sys::vmo_create_flags(16384, 0, rt::abi::vmo_flags::RESIZABLE),
+        sys::vmo_create_flags(RV_PAGES, 0, rt::abi::vmo_flags::RESIZABLE),
         "a 64 MiB resizable VMO",
     )?
     .a1 as u64;
-    RANGE_V.store(v, Ordering::SeqCst);
-    // mode 0: a second `vmo_decommit`; 1: `vmo_set_size`; 2: `vmo_create_child`
-    for mode in 0..3u32 {
-        RANGE_MODE.store(mode, Ordering::SeqCst);
-        RANGE_SEEN.store(0, Ordering::SeqCst);
-        RANGE_READY.store(0, Ordering::SeqCst);
-        RANGE_DONE.store(0, Ordering::SeqCst);
-        let t = new_thread(range_prober, 0)?;
-        while RANGE_READY.load(Ordering::SeqCst) == 0 {
-            sys::thread_yield();
-        }
-        // (the call takes a while: 256 batches of 64 pages; a few tries make the overlap certain)
-        for _ in 0..8 {
-            if RANGE_SEEN.load(Ordering::SeqCst) != 0 {
+    RV_V.store(v, Ordering::SeqCst);
+    // (main above the waiter's 20, as the walk tests': its looks each millisecond are not kept off a hart that the busy threads fill)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let run = (|| -> Outcome {
+        let mut met = false;
+        for delay in [1u64, 2, 4, 0, 8, 3, 16, 6, 32] {
+            let (w, h, joins) = rv_run(waiter, delay, false)?;
+            ensure_eq!(h, 0, "the decommit was refused (RETRY is -16)");
+            ensure_eq!(
+                w,
+                0,
+                "the call the decommit held off was refused (RETRY is -16)"
+            );
+            ensure_eq!(
+                sys::debug_stat(373),
+                0,
+                "fence sleepers left linked after the decommit"
+            );
+            if joins > 0 {
+                met = true;
                 break;
             }
-            // (the prober's own calls make the VMO busy for a moment, so the main side is refused now and then too: it asks again)
-            let again = |f: &dyn Fn() -> Option<S>| {
-                for _ in 0..100_000 {
-                    match f() {
-                        Some(S::Retry) => sys::thread_yield(),
-                        other => return other,
-                    };
-                }
-                Some(S::Retry)
-            };
-            for k in 0..16u64 {
-                ensure_eq!(
-                    again(&|| st(sys::vmo_commit(v, k * 1024 * 4096, 1024 * 4096))),
-                    Some(S::Ok),
-                    "commit the VMO"
-                );
-            }
-            ensure_eq!(
-                again(&|| st(sys::vmo_decommit(v, 0, 16384 * 4096))),
-                Some(S::Ok),
-                "decommit all of it"
-            );
         }
-        RANGE_DONE.store(1, Ordering::SeqCst);
-        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
-        sys::handle_close(t);
-        ensure_eq!(
-            RANGE_SEEN.load(Ordering::SeqCst),
-            1,
-            "round {mode}: a call made during the decommit was refused with RETRY"
+        ensure!(
+            met,
+            "in nine runs the call was never held off by the decommit (debug_stat 374 did not rise)"
         );
-    }
-    ensure_eq!(
-        sys::vmo_size(v).a1 as u64,
-        16384 * 4096,
-        "the size is untouched"
-    );
+        ensure_eq!(
+            sys::vmo_size(v).a1 as u64,
+            RV_PAGES * 4096,
+            "the size is untouched"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
     sys::handle_close(v);
-    Ok(())
+    run
+}
+
+/// NR2: a second `vmo_decommit` of a VMO a decommit holds waits for it, lending it its priority, and succeeds: no RETRY.
+fn a_decommit_under_way_holds_off_a_second_decommit() -> Outcome {
+    rv_test(RV_DECOMMIT)
+}
+
+/// NR2: a `vmo_set_size` of a VMO a decommit holds waits for it and succeeds.
+fn a_decommit_under_way_holds_off_a_set_size() -> Outcome {
+    rv_test(RV_SET_SIZE)
+}
+
+/// NR2: a `vmo_create_child` of a VMO a decommit holds waits for it and succeeds.
+fn a_decommit_under_way_holds_off_a_child() -> Outcome {
+    rv_test(RV_CHILD)
+}
+
+/// The priority test's negative control: the holder at 5 with the busy threads at 20 (one more than harts) and **no waiter** does not get on a hart: its decommit is
+/// still under way after 1.5 s. So the lend of `a_decommit_runs_at_the_priority_of_the_call_it_holds_off` is what lets it finish, not the scheduler's goodwill. A run in
+/// which the holder had finished before the busy threads were made proves nothing and is made again (five times at most).
+fn rv_holder_alone_is_starved_by_the_busy_threads() -> Outcome {
+    for _ in 0..5 {
+        rv_commit_all()?;
+        for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+            a.store(0, Ordering::SeqCst);
+        }
+        SO_HOLD_ST.store(99, Ordering::SeqCst);
+        let mut threads = vec![new_thread(rv_holder, 0)?];
+        SO_GO.store(1, Ordering::SeqCst);
+        while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+            inv_sleep(1);
+        }
+        let harts = job_use(root_job()?, R::Processors)?.0;
+        for _ in 0..harts + 1 {
+            threads.push(new_thread(so_hog, 0)?);
+        }
+        let unfinished = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        inv_sleep(1_500);
+        let still = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        SO_STOP.store(1, Ordering::SeqCst);
+        for t in threads {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+            sys::handle_close(t);
+        }
+        if unfinished {
+            ensure!(
+                still,
+                "the decommit at 5 finished in 1.5 s with the busy threads at 20 on every hart and no waiter lending to it"
+            );
+            return Ok(());
+        }
+    }
+    Err(detail(
+        "in five runs the decommit had finished before the busy threads were made",
+    ))
+}
+
+/// NR2, the lend: a decommit at 5 that busy threads at 20 (one more than harts) keep off every hart still finishes, because the call it holds off, at 20, lends it its
+/// priority; and that call then succeeds.
+fn a_decommit_runs_at_the_priority_of_the_call_it_holds_off() -> Outcome {
+    let v = ok(
+        sys::vmo_create_flags(RV_PAGES, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a 64 MiB resizable VMO",
+    )?
+    .a1 as u64;
+    RV_V.store(v, Ordering::SeqCst);
+    let _ = sys::thread_set_sched(0, 31, 0);
+    let control = rv_holder_alone_is_starved_by_the_busy_threads();
+    let run = control.and_then(|()| {
+        let (w, h, joins) = rv_run(RV_SET_SIZE, 0, true)?;
+        ensure_eq!(h, 0, "the decommit");
+        ensure_eq!(w, 0, "the call the decommit held off");
+        ensure!(
+            joins > 0,
+            "the waiter was not held off by the decommit (debug_stat 374 did not rise)"
+        );
+        ensure_eq!(sys::debug_stat(373), 0, "fence sleepers left linked");
+        Ok(())
+    });
+    let _ = sys::thread_set_sched(0, 10, 0);
+    sys::handle_close(v);
+    run
 }
 
 /// T207, T297: a decommit inside the window a child inherits makes holes, and a hole needs a leaf of the child's index. The leaves were paid for when the
@@ -64754,8 +64906,20 @@ pub fn app_main() -> i32 {
             job_set_sched_caps_the_subtree_and_no_other_thread,
         ),
         (
-            "a_decommit_under_way_refuses_the_calls_that_would_race_it",
-            a_decommit_under_way_refuses_the_calls_that_would_race_it,
+            "a_decommit_under_way_holds_off_a_second_decommit",
+            a_decommit_under_way_holds_off_a_second_decommit,
+        ),
+        (
+            "a_decommit_under_way_holds_off_a_set_size",
+            a_decommit_under_way_holds_off_a_set_size,
+        ),
+        (
+            "a_decommit_under_way_holds_off_a_child",
+            a_decommit_under_way_holds_off_a_child,
+        ),
+        (
+            "a_decommit_runs_at_the_priority_of_the_call_it_holds_off",
+            a_decommit_runs_at_the_priority_of_the_call_it_holds_off,
         ),
         (
             "a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing",

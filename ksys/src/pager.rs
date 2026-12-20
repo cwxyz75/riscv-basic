@@ -687,7 +687,7 @@ pub fn pager_supply_finish<M: PhysMem>(
             // (refused before any page moved, by a writeback walk over the destination: nothing changed, so the call waits for that walk,
             // lending, and is made again, `walk_refused`; once pages have moved, RETRY as before)
             if n == 0 && e == kcore::aspace::VmoError::Busy {
-                let _ = mem.fam(call.vmo).vmos.busy_for_call(call.vmo.id);
+                mem.fam(call.vmo).vmos.post_for_call(call.vmo.id);
             }
             (n, Some(e))
         }
@@ -755,7 +755,18 @@ fn supply_sides<M: PhysMem>(
     let src_job = f.vmos.job_of(src.id).ok_or(Status::BadHandle)?;
     // (the stranger check, a bounded look: RETRY when its budget ends, nothing changed, KW1)
     crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
-    kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)?;
+    if let Err(e) = kcore::aspace::supply_judge(d, first, s, sfirst, count) {
+        // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again, never RETRY; the
+        // destination's side first, as the judge reads them. The posting is a hold of the family of its own, and posts even if the hold ended between: the join then answers at once and the call is made again, `post_for_call`)
+        if e == VmoError::Busy {
+            if d.is_some_and(|d| d.held) {
+                mem.fam(vmo).vmos.post_for_call(vmo.id);
+            } else {
+                mem.fam(src).vmos.post_for_call(src.id);
+            }
+        }
+        return Err(map_vmo_error(e));
+    }
     supply_code_mark(mem, vmo, (src, src_job))
 }
 
