@@ -58219,7 +58219,10 @@ fn a_write_the_server_answers_with_no_progress_is_an_io_error() -> Outcome {
             let Ok(req) = proto::file::decode_request(&buf[..r.a1]) else {
                 break;
             };
-            ASKED.fetch_add(1, Ordering::SeqCst);
+            if ASKED.fetch_add(1, Ordering::SeqCst) >= 3 {
+                // (a client that asks again and again: the test fails by the count, not by a wait for ever)
+                break;
+            }
             let a = if MORE.load(Ordering::SeqCst) != 0 {
                 req.payload.len() as u64 + 1
             } else {
@@ -58239,23 +58242,28 @@ fn a_write_the_server_answers_with_no_progress_is_an_io_error() -> Outcome {
         sys::handle_close(ch);
         sys::thread_exit(0)
     }
+    ASKED.store(0, Ordering::SeqCst);
+    MORE.store(0, Ordering::SeqCst);
     let (client, server) = channel()?;
     CH.store(server, Ordering::SeqCst);
     let t = new_thread(serve, 0)?;
     let mut fs = rt::fs::Fs::new(client);
     let io = rt::fs::FsError::Status(proto::file::status::IO_ERROR);
-    ensure_eq!(fs.write_all(0, b"hello"), Err(io), "0 bytes with OK");
-    ensure_eq!(ASKED.load(Ordering::SeqCst), 1, "asked once");
-    MORE.store(1, Ordering::SeqCst);
-    ensure_eq!(
-        fs.write_all(0, b"hello"),
-        Err(io),
-        "more bytes than were given, with OK"
-    );
+    let r = (|| -> Outcome {
+        ensure_eq!(fs.write_all(0, b"hello"), Err(io), "0 bytes with OK");
+        ensure_eq!(ASKED.load(Ordering::SeqCst), 1, "asked once");
+        MORE.store(1, Ordering::SeqCst);
+        ensure_eq!(
+            fs.write_all(0, b"hello"),
+            Err(io),
+            "more bytes than were given, with OK"
+        );
+        Ok(())
+    })();
     sys::handle_close(client);
     sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
     sys::handle_close(t);
-    Ok(())
+    r
 }
 
 /// NR12 (OD420, CONCURRENCY rule 4): `rt::io::write_all` on a socket whose job is at its queued-data limit returns QUOTA at the first refusal: one `socket_write`, no
