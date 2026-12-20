@@ -508,3 +508,137 @@ Section 15, item 10 and the sentence of section 8 (Adapters) that leaves "passin
 - **Server protocols are private**: only the system set (the daemons, the shell, the launcher and the supervisors, version-locked with the servers) speaks them directly. Every other program reaches services through `libos.so`, so a program keeps working across a change of a protocol it does not know about.
 - A program finds libraries through the **loader service** its spawner hands it. A program can load only what its launcher allows.
 - `dlopen` is supported. `dlclose` never unloads a library.
+
+## Amendment 2026-12-20: what a started program inherits: descriptors, close-on-exec, shared flags, pidfd and memfd (OD389, OD399, OD428) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `descriptors` epic needs amendments to KERNEL-V1-SPEC (seals), S4-SPEC (the spawn request's bundle and the `Descriptors` startup role) and USER-VIEW-SPEC (what a started program inherits), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S7-SPEC and S9-SPEC and settles the details in OD439, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It adds to section 4 and changes section 5.
+
+1. **Every descriptor is inherited (section 4; OD389).** A descriptor not marked close-on-exec crosses `fork`, `exec` and `posix_spawn`, whatever its kind, sockets included. A started program receives its descriptors at the same numbers, in one bundle (S4-SPEC, the amendment of 2026-12-20 (second)).
+
+2. **Close-on-exec (OD399 (4)).** Close-on-exec is a mark of the descriptor, not of the open description, so two descriptors of one description may differ.
+   - It is set from the flags of every call that makes a descriptor: `open`, `openat`, `pipe2`, `dup3`, `accept4`, `socket`, `socketpair`, `eventfd`, `timerfd_create`, `signalfd`, `epoll_create1`, `mkostemp`, `fopen`'s `e` mode, and `popen`'s own end.
+   - `dup`, `dup2` and `F_DUPFD` clear it. `dup3` and `F_DUPFD_CLOEXEC` set it from their argument. `F_GETFD` and `F_SETFD` read and write it.
+   - A descriptor marked close-on-exec is not passed, a standard stream included.
+
+3. **`exec` lets go.** Once the new program has started, the process that called `exec` holds none of its descriptors, its network connection, its epoll sets or its buffers. It keeps only what it needs to wait and to pass on signals. A failed `exec` changes nothing. A `vfork` child is its parent's process, and its `exec` lets go of nothing.
+
+4. **An open description is shared, as on Linux (OD428).** Every process that holds an open description shares its state:
+   - A file's offset and append flag are in its stream, which every holder shares.
+   - `O_NONBLOCK` and the read half's shut state (`SHUT_RD`) are bits of one kernel event, made when the description first crosses to another process. A change made by one holder is seen by all.
+   - A `SHUT_RD` in one process ends a blocking read in another. An `O_NONBLOCK` set by another process does not end a wait already under way, as on Linux.
+   - A description that never left its process keeps these flags in its own memory, and a read that finds data makes one system call in either case.
+
+5. **`posix_spawn`.** The file actions run in order on a copy of the caller's table, and the result is what the program inherits: `addopen`, `addclose`, `adddup2` on any descriptor number, and `addchdir_np`. A failing action fails the call with its errno before anything starts. `POSIX_SPAWN_CLOEXEC_DEFAULT` is not provided.
+
+6. **The working directory (section 5).** "inherited through the startup message" in the sentence "**The cwd is a root-relative path string plus its handle**, inherited through the startup message" becomes: "inherited: a program started by a C program gets its starter's current directory, after any `chdir`, in the bundle; any other program gets the startup message's `.`".
+
+7. **What this does to authority.** A program gives away only handles it holds. The shell's policy for a program (OD118: the shell's own policy intersected with what the asking program holds) bounds what the program's namespace can open. It does not bound what it inherits: an open description passes as it is, whatever the shell's mounts say, as an open file crosses `exec` on Unix.
+
+8. **New descriptor kinds.**
+   - **pidfd.** `pidfd_open` gives a descriptor that holds a process handle. `poll` and epoll report it readable when the process has ended. `pidfd_send_signal` sends as `kill` does. `waitid` takes `P_PID`, `P_ALL` and `P_PIDFD`, with `WNOWAIT`.
+   - **memfd.** `memfd_create` gives a descriptor over a resizable VMO and its stream. `ftruncate` sets its size and `mmap(MAP_SHARED)` maps it. `F_ADD_SEALS` and `F_GET_SEALS` use Linux's four seals, which the kernel holds (KERNEL-V1-SPEC, the amendment of 2026-12-20 (second)): a receiver can trust them whatever the sender holds. Without `MFD_ALLOW_SEALING` the memfd starts sealed against further seals. The VMO is charged to the job of the program that made it.
+   - Both are inherited like every other descriptor.
+
+## Amendment 2026-12-20 (second): a bound local socket is a node in the file tree, and `/run` is a directory of the session (OD398, OD434) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `sockets` epic needs amendments to S9-SPEC sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, NET-SPEC 5.5 and 7.5, USER-VIEW-SPEC sections 8 and 15 and S4-SPEC section 7, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes NET-DESIGN and further sections of S9-SPEC, NET-SPEC and USER-VIEW-SPEC and settles the details in OD442, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 8 and 15. Item 5 changes the row of section 7's layout that names `/run`, which the same change makes wrong.
+
+1. **Section 8, "`/run` and Unix sockets", is replaced (OD434).** The paragraph from "the registry already has `Publish`" to "Open Q6 asks whether to build it now or wait for a port that needs it" no longer holds. It reads so:
+   - **A bound local socket is a node in the file tree**, as on Unix. The node holds the socket's channel. It has a name, a mode, an owner and times, like any node (S4-SPEC section 7, as amended on 2026-12-20).
+   - `bind` makes the node in the directory of its path, which needs the right to create there. `connect` asks the node's server once for the channel, which needs the right to write, as an open for writing does. The data then goes between the two programs, with no server in between.
+   - So directories decide who may bind and who may connect, and `stat`, `chmod`, `rename` and `unlink` work on a socket's path as on any file. `ls -l` shows `s`, and `find -type s` finds it.
+   - **The node outlives its owner**, as on Unix. A `connect` to it then fails with `ECONNREFUSED`, and a `bind` to the same name with `EADDRINUSE` until someone unlinks it.
+   - Programs bind under `/tmp`, under `/run`, and in directories of their own. A file system that cannot hold a channel refuses a bind with `EOPNOTSUPP`: the disk file system does.
+   - **An abstract name** (its first byte NUL) is a node in a hidden directory of the session's `/run`, named by the name's bytes in hex, since they may hold `/` and NUL. That node goes when its owner does.
+   - **The registry stays for system services.** It has no directories, modes or owners of names, and local sockets do not use it.
+   - **Passing descriptors.** `SCM_RIGHTS` passes any descriptor, as one descriptor bundle (S9-SPEC 9.4, as amended on 2026-12-20). `SO_PEERCRED` names the peer as the process server knows it. The uid and gid it gives are the session's and are not authority.
+
+2. **Section 8: `/run`.** `/run` is a directory of the session's memfsd, made when the session starts and writable by the session's programs. A program started with a new process scope (`NEW_SCOPE`, a sandboxing command's) gets a `/run` of its own, and does not see the session's. Every other program, a program in the default confined namespace of section 15 Q12 included, uses its session's `/run`.
+
+3. **Section 8, "`/svc` versus `/dev`": a socket without a network name.** A program that receives a network socket, inherited or passed, can use it even when its view has no network name. Without one it cannot make a new socket: `socket()` then fails with `EACCES` at the first call that needs the stack, as before.
+
+4. **Section 15, Q6 is answered.** "**Q6: `/run` and `AF_UNIX`**: build with the registry now, or wait for a port that needs it" is answered: built now (OD398), and not with the registry. A bound socket is a node in the file tree (OD434), and `/run` is the session's directory of item 2.
+
+5. **Section 7, the layout.** The row "run  a WRITABLE registry area: bind() and connect() for AF_UNIX (section 8)" reads "run  the session's memfs directory for local sockets, writable by its programs (section 8)".
+
+## Amendment 2026-12-20 (third): POSIX signals, one process server with PIDs scoped to the session, a true `exec`, and the terminal's process groups (OD263, OD391, OD392, OD432, OD435, OD436) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 4, 8, 9, 10, 14, 15 and 16.
+
+1. **Signals are POSIX's (section 4; OD391).** A signal can interrupt a thread at any moment, a loop that never waits included.
+   - **Delivery is in user space.** A signal thread in the process stops the target at its return to user code (KERNEL-V1-SPEC 3.6, as amended today), writes a signal frame, points the thread at the handler and resumes it. The frame is Linux riscv64's `rt_sigframe`, written below `sp` or on the alternate stack with `SA_ONSTACK`. A handler's return goes back through the signal thread, and changes the handler made to its `ucontext` count.
+   - **A program pays only if it catches.** The signal thread starts at the first caught handler, `sigwait`, `sigaltstack` or timer. A program that catches nothing has none. Default and ignored signals are applied by the process server (item 2), which the C library tells of its caught, ignored and blocked signals before `sigaction` returns.
+   - **Faults.** SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGTRAP arrive on the process's exception channel, installed at the first handler for one of them. The handler runs on the faulting thread, and may repair the cause and return. A blocked or default fault ends the process as before, with its status. A frame that cannot be written ends the process with SIGSEGV. A fault in the signal thread ends the process with a named line.
+   - **Which thread.** A signal to the process goes to a thread whose mask allows it, the first thread if it can, found with no walk over the threads. If none can take it, it stays pending for the process, and the call that unblocks it takes it.
+   - **The library is never interrupted halfway.** While a thread is inside a C library entry that takes a lock or allocates, a signal for it is marked pending, and the thread delivers it on its way out. A signal that comes between a check and a sleep is not lost. `sigsuspend`, `pselect`, `ppoll` and `epoll_pwait` change the mask and sleep in one step.
+   - **EINTR.** A handler ends a blocking call with EINTR only when the call was waiting, or when its server had not read the request. A request the server holds is always followed to its end, so its outcome is known. With `SA_RESTART`, a wait goes on to the same absolute deadline and an unread request is sent again. A mutex wait goes on after the handler, a condition wait may return, and `sem_wait` fails with EINTR. A handler left by `siglongjmp` never resumes the call it interrupted.
+   - **Per thread.** Masks, pending sets and alternate stacks are per thread (S7-SPEC, as amended today). `pthread_kill`, `raise`, `tgkill`, `sigwait`, `sigwaitinfo`, `sigtimedwait` and `signalfd` are provided.
+   - **Real-time signals** (34 to 64) queue for each target, in order of number and then of arrival, each with its value and its sender's PID. A queued signal is charged to the sender, as memory; at the sender's limit `sigqueue` fails with EAGAIN, and there is no fixed count (`_SC_SIGQUEUE_MAX` is -1). The lowest number is delivered first. A standard signal keeps one bit and the first `siginfo`.
+   - **Timers.** `alarm`, `setitimer` and `timer_create` timers are kernel timers. `timer_getoverrun` is the expiry count less one. `SIGEV_SIGNAL`, `SIGEV_THREAD`, `SIGEV_THREAD_ID` and `SIGEV_NONE` work. `ITIMER_PROF`, `ITIMER_VIRTUAL`, the CPU-time clocks and SIGXCPU use the kernel's CPU clocks. `fork` copies no timer. `exec` keeps the time left on `alarm`.
+   - **`pthread_cancel`** is built: deferred, acted on at the blocking calls, or asynchronous. Key destructors run when a thread exits.
+   - **`fork`** works with a signal thread, and a `fork` inside a handler returns in both processes.
+   - Replaced: the row "Signals | a subset in the libc over protocol events (interrupt, hangup, resize, child exit, pipe broken); no async signal-safe guarantees beyond what the corpus needs; masks and `pthread_cancel` stay unimplemented (OD73)". In the row "Threads", "ELF TLS (`__thread`) added before tier D, and pthreads wants it too (OD67 excluded it from S7)" becomes "ELF TLS is supported". In the amendment of 2026-11-18, "Section 4's "Signals" row stands as the policy for the C library" is replaced by this item; the rest of that sentence stands.
+
+2. **One process server, `pidd` (sections 8 and 10; OD392, OD432).** `pidd` is one daemon for the machine, started by `init` before any session. It owns PIDs, parents, process groups, sessions and the controlling terminal. `procd` draws `/proc` from it.
+   - **PIDs are global.** Every process started by `fork`, `posix_spawn` or the shell has one PID, the same to its parent, to itself, to the shell and in `/proc`. Numbers rise to 2^22 and then wrap, past the live ones.
+   - **A caller is known by its connection** (S4-SPEC, as amended today), never by a number in a message.
+   - **Registering** has two steps, reserve and bind, the same for `fork`, `posix_spawn` and the shell (S4-SPEC). Signals sent between the two are kept. A `fork` child starts with its parent's caught, ignored and blocked signals. A started program starts with its parent's ignored and blocked signals, and the caught ones back to the default.
+   - **`kill`** takes a PID, a group, the caller's group, or everyone in the caller's scope and the scopes nested inside it. SIGKILL, SIGSTOP, SIGCONT and default actions are applied by `pidd`. A caught signal is added to the target's pending set and pushed on its connection. It leaves the set when the C library acknowledges it, and a push that does not fit is made when the connection has room. Nothing is dropped. A large group is sent to in turns, with other requests served between.
+   - **Groups and sessions.** `setpgid`, `getpgid`, `setsid` and `getsid` make POSIX's checks. `getpid`, `getppid` and `getpgrp` are answered at start and kept by the C library. `getppid` changes when the process is adopted.
+   - **Children.** `pidd` pushes each child's end, stop and continue to its parent. `waitpid` waits on the parent's own port for these events and then tells `pidd` the child is reaped; `waitpid` is never a call held open, so an interrupted one loses no status. An entry stays until it is reaped, or goes at once if the parent ignores SIGCHLD. Two threads in `waitpid(-1)` get one child each. `waitid` and `waitpid` take a group.
+   - **Orphans** are adopted by the starter of their session's leader, `sessiond`, which reaps them. When an exit orphans a process group that has a stopped member, `pidd` sends SIGHUP and then SIGCONT to every member, as POSIX says.
+   - `SO_PEERCRED` and `SCM_CREDENTIALS` give the peer's PID. `pidfd_open` takes any PID the caller's scope sees (item 3).
+   - **If `pidd` dies**, its state cannot be rebuilt, and the sessions end (S4-SPEC, as amended today).
+   - No request of `pidd` walks all processes: a parent's children, a group's members, a session's groups, a scope's members and the scopes nested in a scope are each a list.
+
+3. **Scope (OD435, OD441).** A program sees, waits for and signals only the processes of its scope and of the scopes nested inside it.
+   - A process's scope is recorded when it is registered: its parent's. A session's first programs are in the session's scope.
+   - A program started with a new scope (`NEW_SCOPE`, as a sandboxing command asks) gets a scope of its own, nested in its starter's, and what it starts is in that scope. The default confined namespace of section 15 Q12 makes no new scope: the shell sees, waits for and signals its jobs.
+   - Scopes nest as Linux's PID namespaces do. A lookup succeeds when the target's scope is the caller's or is nested inside it, never upward. So the starter of a new scope can see and signal into it, and the program inside cannot see out.
+   - Each scope records its depth and a fixed array of its ancestors, so the check is one comparison: the target scope's ancestor at the caller scope's depth is the caller's scope. It looks at no job and climbs no chain. Depth is at most 32, Linux's limit for nested PID namespaces, and a `NEW_SCOPE` beyond it is refused.
+   - A request about a process out of the caller's view fails with ESRCH.
+   - The root scope, of `init` and what it starts outside sessions, contains every scope, so it sees every process. There is no other system-wide view.
+   - A session is one scope, and one account. Seeing a process by scope therefore matches Linux's rule that a user sees their own processes.
+   - This replaces OD392's "job subtree": the launcher puts each program in a job beside its starter's, so a subtree would leave out what a program started.
+
+4. **A true `exec` (section 4).** `exec` keeps the PID, the parent and the process group, and leaves one process.
+   - The new program gets the caller's descriptors, signal mask, ignored signals, time left on `alarm`, working directory and `fcntl` lock owners. Caught signals go back to the default. The caller's other threads end with it, and it runs no exit handlers.
+   - A failed `exec` leaves the caller as it was, with ENOENT, EACCES, ENOEXEC, E2BIG or ENOMEM.
+   - A signal sent during an `exec` is delivered once: to the caller if the `exec` fails, to the new program if it succeeds. The parent sees one end, the new program's.
+   - The `exec` of a `vfork` child starts a process with a PID of its own and returns to the parent, which runs on.
+   - `/proc/<pid>/cmdline` changes when the new program takes over.
+   - The row "Process creation"'s "no kernel `fork` or `exec`" stands: the new program is a new process that takes the old one's PID. In the amendment of 2026-12-20 (what a started program inherits), "It keeps only what it needs to wait and to pass on signals" is replaced: the calling process ends when the new program takes its PID.
+
+5. **`/proc` (section 8).**
+   - "**`/proc`** is a synthesized server in front of the process server, scoped by the process handles the holder has" becomes "scoped by the reader's scope (item 3)".
+   - "`self`, plus an entry per process the holder has a handle to (children, descendants, and the members of a job it holds); the system-wide view is what a handle to the **root job** shows, so there is no special-case privilege" becomes "`self`, plus an entry for each process in the reader's scope or a scope nested inside it, `fork` children included".
+   - "Per process, with the rights on the handle deciding what appears" becomes "Per process, for any reader whose scope sees the process (item 3)"; "`environ` (only with the right)" becomes "`environ`"; and "`maps` (`self` only)" becomes "`maps`". The entries that show a process's command line, environment and memory are shown to any reader whose scope sees the process. No handle rights are involved: a scope is one session, which is one account, so this matches Linux's same-user rule.
+   - The system-wide view is the root scope's (item 3): it contains every scope, so it sees every process. There is no separate view.
+   - "**PIDs: local to a job or global** is Open Q5" is answered by items 2 and 3.
+
+6. **The terminal (section 9; OD263, OD436).**
+   - In the opening paragraph, "and on ^C kills the foreground job (it was given the `KILL` right, OD51) and tells the shell" is replaced: `consoled` holds no process handle.
+   - Item 3, "**Control events are protocol events, not signals**: interrupt, suspend, hangup, resize, delivered to the terminal's **foreground job**. Native programs receive messages; the libc maps them to `SIGINT`, `SIGTSTP`, `SIGHUP`, `SIGWINCH` for ported software.", is replaced for interrupt, suspend and hang-up: INTR, QUIT and SUSP send SIGINT, SIGQUIT and SIGTSTP to every process of the terminal's foreground process group. They are catchable and ignorable, with POSIX's default actions. Resize stays as item 3 says.
+   - Item 4, "**The foreground job is a handle** the shell gives the terminal (a job handle with `KILL`, later a suspend right). Job control then needs no process groups or sessions in the kernel; the libc **emulates** them for ported shells.", is replaced: a terminal has a session, set by `TIOCSCTTY`, and a foreground process group, set by `tcsetpgrp` and read by `tcgetpgrp`. `pidd` checks that the group is in the terminal's session. Process groups and sessions are `pidd`'s; the kernel has none.
+   - **Hang-up** sends SIGHUP to the session's leader and its foreground group, and then SIGCONT to their stopped members.
+   - **The escape key (OD436).** Ctrl-] (0x1D) always ends the foreground job: `consoled` takes it before any program or mode of the terminal sees it and sends SIGKILL to the foreground group. At the shell's own prompt it does nothing. The profile may name another control key (`"escape_key"`), or none. A program cannot change it.
+   - **Background jobs and the terminal.** `consoled` publishes the terminal's foreground group in a read-only page each client maps. Before a terminal read, and a write under `TOSTOP`, the C library compares its own group and sends itself SIGTTIN or SIGTTOU. An ignored or blocked SIGTTIN, or an orphaned group, gets EIO. A reader already asleep when its group loses the terminal is woken and looks again. **This is an agreement, as job control is, not a lock:** the terminal is one stream, and a program that skips the check can read it.
+   - A SIGTSTP handler runs before the stop. The status of a stop names the signal that stopped it.
+
+7. **Sessions (section 10).** A session's programs are one POSIX session in `pidd`, and `sessiond`'s connection to `pidd` makes the session's scope. A profile may name the terminal's escape key (item 6), which `sessiond` gives `consoled` with the terminal.
+
+8. **Section 14.** In OD-UV7's draft text, "control events are protocol events delivered to a foreground-job handle" becomes "INTR, QUIT, SUSP and a hang-up are signals to the terminal's foreground process group".
+
+9. **Section 15.** Q5, "**Q5: PIDs**: local to a job, or global numbers from the process server", is answered: global numbers from `pidd` (OD392), seen within the caller's scope and the scopes nested inside it (OD435, OD441). The parenthesis of the amendment of 2026-12-03, "(Q-SIGINT's answer, OD263, goes into this specification with the userland signals, SIG4.)", is done by item 6.
+
+10. **Section 16.**
+    - UVI3, "`/proc` shows only processes the holder has handles to", becomes "`/proc` shows only the processes of the reader's scope and of the scopes nested inside it". The rest of UVI3, as amended on 2026-12-15, stands.
+    - UVI4, "A terminal's foreground job is a handle the shell gave it, and an event reaches only that job", becomes: "A terminal's foreground is a process group of its session, set through `pidd`, and a key's signal reaches only that group. The escape key cannot be turned off by a program."
+    - New, **UVI9**: a signal is delivered once or stays pending; none is dropped, by a full connection or by a race with a sleep.
+    - New, **UVI10**: no program can name a process outside its scope and the scopes nested inside it; a program in a new scope cannot name its starter or anything else outside.

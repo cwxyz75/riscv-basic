@@ -538,3 +538,21 @@ status 148 and is not a failure) and puts it in the job table; `jobs` returns th
 `fg [n]` brings a job to the foreground and waits for it as for any pipeline; `bg [n]` lets it run on. The `spawn` jobs of
 section 5.2 (J1 to J10) are unchanged: they are values a script holds, not entries of this table.
 
+## Amendment 2026-12-20: job control by process groups and signals (OD124, OD263, OD436) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 9 (its paragraph "Terminal") and the amendment of 2026-11-18 (job control).
+
+1. **The foreground is a process group.** "Control events (interrupt, suspend, hangup, resize) are protocol events the terminal delivers to its **foreground job**, which the shell sets by handing over a job handle with `KILL` (and later suspend). The libc maps events to signals for ported software." is replaced:
+   - The shell puts each pipeline in a process group of its own and gives it the terminal with `tcsetpgrp`. It takes the terminal back when the group stops or ends.
+   - Interrupt, quit, suspend and hang-up are signals to the terminal's foreground group, every member of it (USER-VIEW-SPEC 9, as amended today). Resize stays a protocol event.
+   - The escape key, Ctrl-] unless the profile names another, ends the foreground group with SIGKILL. At the shell's own prompt it does nothing, since the shell's group is never its target.
+
+2. **Ctrl-Z is SIGTSTP.** In the amendment of 2026-11-18, "Ctrl-Z stops the foreground job (the command ends with status 148 and is not a failure)" now means: Ctrl-Z sends SIGTSTP to the foreground group. A program's SIGTSTP handler runs, so an editor can restore the screen before it stops. A command that a stop ends has the status 128 plus the signal that stopped it, 148 for SIGTSTP, and is not a failure.
+
+3. **The builtins work on groups.** `jobs`, `fg`, `bg`, `wait` and `disown` act on a job's process group. `fg` gives the group the terminal and sends SIGCONT; `bg` sends SIGCONT and keeps the terminal.
+
+4. **The shell follows its jobs by events.** A job's end, stop and continue come to the shell as the process server's child events. A background job that finished is told once, at the next prompt.
+
+5. **A background job that touches the terminal stops.** A read from the terminal by a background job, and a write under `TOSTOP`, stops the job with SIGTTIN or SIGTTOU (USER-VIEW-SPEC 9, as amended today). `jobs` shows it as stopped.

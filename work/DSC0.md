@@ -42,7 +42,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   machine alone shows in QEMU. Run no smoke, no soak and no full gate: CI does. A change that touches kernel locking runs the one
   lock-census boot `TESTING.md` rule 4 asks for.
 - **Reviews.** Kernel and security tickets get a Fable review and their own PR; the rest get the default review.
-- **Specs.** Only the amendments this umbrella lists, and only once the owner has approved this epic's plan (OD387). `SYSCALLS.md`,
+- **Specs.** Only the amendments of 2026-12-20 that the owner approved for this epic (OD443). `SYSCALLS.md`,
   `INVARIANTS.md` and the ABI version change in the same PR as the code.
 
 ## Tickets
@@ -57,7 +57,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `streams` (a file's record is its stream), before `sockets`, which adds its own kinds to the bundle.
 
-**Spec amendments this epic needs:** S4-SPEC (the spawn request's bundle and the `Descriptors` startup role), USER-VIEW-SPEC (what a started program inherits), The drafted text, including sentences in specs this list does not name, is in `docs/records/spec-drafts-2026-12-20.md`; tickets build what it says once the owner has approved it and it is in the specs.
+**Spec amendments this epic needs:** S4-SPEC (the spawn request's bundle and the `Descriptors` startup role), USER-VIEW-SPEC (what a started program inherits), The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say.
 KERNEL-V1-SPEC (seals).
 
 **Done when** a program started with ten open descriptors of every kind uses them all, and one marked close-on-exec is gone.

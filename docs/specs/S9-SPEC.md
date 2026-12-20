@@ -1495,3 +1495,191 @@ The rule "a write refused for the client's quota is retried on a timer" is gone 
 7. **Section 5.15, counters**: `client_write_wait` counts writes into a client's socket refused with SHOULD_WAIT; `client_quota_wait` counts writes refused for quota or memory with nothing unread (each resets its stream).
 
 Tests: `net_a_stream_at_its_clients_quota_resumes_when_the_client_reads` and `net_a_client_with_no_quota_left_is_reset_not_retried` (the suite, over loopback), `a_client_at_quota_stalls_only_itself` (P2).
+
+## Amendment 2026-12-20 (second): a socket's close-on-exec mark, and its nonblocking and read-shut flags belong to the open description (OD389, OD399, OD428) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `descriptors` epic needs amendments to KERNEL-V1-SPEC (seals), S4-SPEC (the spawn request's bundle and the `Descriptors` startup role) and USER-VIEW-SPEC (what a started program inherits), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S7-SPEC and S9-SPEC and settles the details in OD439, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 9.2.
+
+1. **The `socket` row**, "with `SOCK_NONBLOCK`/`SOCK_CLOEXEC` accepted", becomes "with `SOCK_NONBLOCK` and `SOCK_CLOEXEC` honoured": `SOCK_CLOEXEC` marks the descriptor close-on-exec, as `accept4`'s flag does (USER-VIEW-SPEC, the amendment of 2026-12-20).
+
+2. **The `shutdown` row**, "`SHUT_RD` only marks the descriptor", becomes "`SHUT_RD` marks the open description, for every descriptor and every process that holds it; a blocking read in any of them ends".
+
+3. **The `fcntl` row**, "a flag on the descriptor", becomes "a flag of the open description, shared by every process that holds it; set by another process, it does not end a wait already under way".
+
+4. Both flags are bits of the description's event once the description has crossed to another process (OD428). A description that never left its process keeps them in its own memory.
+
+## Amendment 2026-12-20 (third): an empty client socket always takes the stack's write, so no stream is reset for the client's quota (OD429, OD430) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-20 (OD425, the timer rule) and section 3.3. The kernel's socket rules are KERNEL-V1-SPEC's, as amended the same day (OD429): a socket's pages are charged to the job that made it, one page per end is made and paid for with the socket, and an end with nothing unread always takes a write.
+
+1. **The opening paragraph of the amendment of 2026-12-20.** "with nothing unread at the reader no read can help, and the write answers QUOTA or NO_MEMORY with WRITABLE as it was" is replaced by: with nothing unread at the reader, the write is taken, at least in part, so QUOTA is never an answer of `socket_write`. "the writing end's WRITABLE goes low until the reader's next read that takes bytes" now reads: until a read gives a page back, so that the room reaches what the writer needs.
+2. **Item 2 of that amendment.** SHOULD_WAIT keeps its meaning: keep the bytes in R and wait for WRITABLE. The case "QUOTA or NO_MEMORY means no read of this socket can make room" cannot arise for the stack's ordinary write, since the client's socket takes a write whenever it holds nothing unread. A status other than OK and SHOULD_WAIT from a data write is still an end of the stream: the stack resets it with reason 3, and the peer is sent an RST.
+3. **Item 3 of that amendment.** "a client at quota with nothing unread is reset (item 2)" is replaced by: a client at quota with nothing unread takes the write.
+4. **Item 4 of that amendment.** "(with nothing unread at the client it would return QUOTA, which is NR14's second test)" is replaced by: with nothing unread at the client, the write is taken.
+5. **Item 6 of that amendment, Q27 (c).** "with nothing unread and the quota spent elsewhere, the stream is reset (reason 3) and `client_quota_wait` counts" is replaced by: with nothing unread and the quota spent elsewhere, the write is still taken and the transfer completes.
+6. **Item 7 of that amendment.** `client_quota_wait` counts data writes refused with a status other than SHOULD_WAIT, each of which resets its stream. With the kernel's rule it stays at 0 for ordinary writes.
+7. **The tests of that amendment.** `net_a_client_with_no_quota_left_is_reset_not_retried` checks instead that a client whose quota is spent elsewhere, with nothing unread, still receives the stream.
+8. **Section 3.3, the rows on the kernel socket.** "A kernel socket end has a 64 KiB inbound buffer" now reads: a socket end's capacity is 64 KiB unless its reader sets another with `socket_set_capacity`. "both ends are charged to the job that created the pair" stands: the pages are charged to the maker as they hold data, and one page per end from the start. "No call returns a socket's fill level" is replaced by: the SOCKET topic of `object_get_info` reports the bytes queued, the capacity, the peer's free room, and the bytes ever queued and taken at each end. The 2 MiB system budget of the same table (the `MAX_IPC_BYTES` row), of section 4.6's last bullet and of risk 2 in section 16 is gone: there is no system-wide count of queued bytes (OD430).
+
+## Amendment 2026-12-20 (fourth): a connection's state is signal bits and a record in `netd`; `accept` is a call; sockets are inherited; AF_UNIX (OD389, OD390, OD398, OD427, OD429, OD434) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `sockets` epic needs amendments to S9-SPEC sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, NET-SPEC 5.5 and 7.5, USER-VIEW-SPEC sections 8 and 15 and S4-SPEC section 7, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes NET-DESIGN and further sections of S9-SPEC, NET-SPEC and USER-VIEW-SPEC and settles the details in OD442, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, and the amendment of 2026-11-30 on cookies (item 15). Items 16 and 17 list sentences elsewhere in this document that the change makes stale. The signal bits are the kernel's (KERNEL-V1-SPEC, as amended on 2026-12-20: `object_signal_peer` sets user bits on the other end of a channel or socket, and a bit set before a shutdown or a close is seen no later than it).
+
+**The rule behind every item.** What a connection has been through is kept where every holder of its socket sees it: in signal bits on the client's objects, which `netd` sets, and in a record in `netd`, which any holder may query. Nothing is told once, to whichever process reads first. `netd` never holds a call open for something that may take long: such a wait is a signal bit the client waits on.
+
+1. **Section 4.4, the stream (OD429).** "A stream is the endpoint channel (control) plus a kernel socket pair the client creates" stands.
+   - The kernel socket's room is no longer a fixed 64 KiB. Each end's capacity (`socket_set_capacity`) is set by the holder of that end. A client's end has the capacity `SO_RCVBUF` and `SO_SNDBUF` give it: the C library sets the stack's buffer and its own end of the kernel socket to the same figure. The stack never sets the capacity of a client's end.
+   - **Receive autotuning does not grow a client's end.** The stack may grow its own receive buffer. The window it advertises counts its own buffer's free room plus the free room of the client's end, which it reads from the SOCKET topic. So a large `SO_RCVBUF` opens a large window, and the kernel socket does not throttle it. **A difference from Linux**, whose autotuning grows the receive buffer the program reads from: here a program that wants a larger window than the default sets `SO_RCVBUF`.
+   - Capacity is a ceiling, not a charge. The client's job pays for one page per end when it makes the pair, and for more pages as data queues.
+   - In "Options 1 and 3 differ only in who calls `socket_create` and in how accepts are posted", read "and in how a connection is accepted" (item 7).
+
+2. **Section 6, memory (OD427, OD429).**
+   - The table's row "A posted accept" goes. There are no posted accepts. A connection that waits in a listener's accept queue, with what it has received, is charged to the listener's account.
+   - An accepted connection's socket is made, and charged to the caller of `accept`, when that `Accept` is matched with a queued connection (item 7). The listener's charge for it ends then.
+   - In the row "A and B", "up to 64 KiB each" reads: one page per end from the start, then pages as data queues, up to the capacity of item 1. The job that made the pair pays: the connecting program for a connection it made, the accepting program for one it accepted.
+   - In section 6.2, "on `Connect`, or when a SYN takes a posted accept" reads "on `Connect`, or when a connection is established on a listener". "a dropped SYN and an `AcceptStarved` notice to the listener (at most one a second)" reads "a dropped SYN, counted (`tcp_listen_overflow`)". There is no notice.
+
+3. **Section 8.2, the stream endpoint channel: the requests.**
+   - **`Connect` is a call.** It carries one handle, the client's end of the socket pair, and is answered at once: started, or refused with a status (for example `BadHandle`, `NoRoute`, `NotConfigured` or `AlreadyConnected`). The outcome of a started connect is a signal bit (item 6). It has no cookie.
+   - **`Query`** is a call on every endpoint channel: stream, listener and UDP. It answers the state, the local and remote address, the buffer sizes, the options, and the pending error. **The pending error is taken once, in `netd`**, so `SO_ERROR` gives it to one holder and then reads 0 for all. The stack keeps a connection's record, after the connection has ended too, until its endpoint channel closes.
+   - **`SetOption`** sets `NODELAY`, the send and receive buffer sizes, and `LINGER_ABORT`. With `LINGER_ABORT` set, the close of the endpoint channel by its last holder aborts the connection (an RST) instead of draining it.
+   - **`WatchDrain`** asks the stack to raise user bit 4 on the client's socket once the peer has acknowledged every byte written so far. Nothing is shut down by it.
+   - `Abort` stays as it is.
+   - The ops' numbers are `proto::net`'s, golden-tested.
+
+4. **Section 8.2: the notices go.** The table of codes 16 to 19 (`Connected`, `ConnectFailed`, `PeerFin`, `Reset`), the revision that sends `Connected` and `Accepted` as `CONN_INFO` (op `0x84`), and "A refused `Connect` or `Accept` ... is answered with a `CONNECT_FAILED` notice" are replaced by item 6 and by the answers of item 3. Notice codes 16 to 21 and op `0x84` are retired: they are never reused. The reason of a reset (the peer, a retransmission that gave up, a local abort, the link going away) is the pending error that `Query` gives.
+
+5. **Section 8.3, a passed socket.** The stack also checks that the socket end it is given has SIGNAL_PEER, since it sets the client's bits through it. The same checks apply to the channel and socket an `Accept` carries (item 7). Failure is `BadHandle`, and the handles are closed.
+
+6. **Section 8.5, end-of-file and reset: the rule.** The section is replaced.
+   - The stack sets user bits on the **client's socket end** with `object_signal_peer`:
+
+     | Bit | Meaning |
+     |---|---|
+     | 0 | connected |
+     | 1 | the connect failed; `Query` gives the reason |
+     | 2 | clean end: the peer's FIN, after every byte before it was written into the socket |
+     | 3 | reset; `Query` gives the reason |
+     | 4 | drained (`WatchDrain`, item 3) |
+
+   - Bits 0 to 3 are levels. They are never cleared, and every holder of the socket sees them.
+   - **The stack sets the bit first, then shuts or closes its socket end.** The kernel's order rule means a holder that sees the shutdown or the close also sees the bit.
+   - So end-of-stream on the data socket is a clean end-of-file if bit 2 is up. With bit 3 up, or the socket peer-closed with neither bit 2 nor bit 3, it is `ECONNRESET`.
+   - A stack that dies closes its socket ends without setting either bit, so every connection it held reads as reset (N18).
+
+7. **Section 8.4, the listener: `accept` is a call (OD390, OD427).** The section is replaced. The listener's `Open` still carries its backlog (the amendment of 2026-12-15, item 14).
+   - **`Accept`** is a call on the listener's channel. It carries two handles, the stack's halves of a fresh channel pair and a fresh socket pair that the accepting program made. So the accepting program pays for them.
+   - It takes the oldest established connection of the listener's accept queue and answers with its local and remote address. The connection is then served on the channel and socket it carried, as any stream.
+   - With no connection waiting, it answers the new status `NoneWaiting` and closes both handles.
+   - **The charge is made at the match.** When an `Accept` is matched with the connection at the head of the queue, the connection's socket is made and charged to the caller of `Accept`. If the charge is refused, the `Accept` answers `NoBuffers` (`ENOBUFS`, as Linux with no memory for a socket). The connection stays at the head of the queue, and the bit below stays up.
+   - **A caller that has gone loses nothing.** An `Accept` that comes back unread, because its caller went before the stack read it, leaves the queue as it was. If the stack had matched it and its reply comes back `CALLER_GONE` (OD421), the stack closes the halves that call carried and puts the connection back at the head of the queue, with the bit up. The stack moves no data into the carried socket before its reply is delivered, so nothing is lost. The connection waits for the next `Accept`.
+   - **User bit 0 on the listener's channel means a connection waits.** The stack sets it at every arrival, also when it is already up, so an edge-triggered binding (EPOLLET, EDGE) hears each arrival. It clears the bit **before** it answers the `Accept` that empties the queue.
+   - A client looks at the bit first and makes the two pairs only when it is up. On `NoneWaiting`, another holder took the connection, and the client waits for the bit. That is a wait for an event: the bit was cleared before the answer was sent.
+   - **A recorded exception to "wake only those who can proceed".** One arrival raises a level that every process blocked on this listener sees. Each looks; the first to call takes the connection, and a later one may be told `NoneWaiting`. The cost is bounded by the processes blocked on one listener. A pool that wants one wake per connection waits with one port for all its threads.
+   - `Accepted` (code 20), `AcceptStarved` (code 21), posted accepts and their limit are gone. A SYN the listener cannot take is dropped and counted (`tcp_listen_overflow`).
+
+8. **Section 9.2, the stream rows.**
+   - `connect` (TCP): `Open{TcpStream}`, `socket_create`, then the `Connect` call with one end. A refusal is its errno. Then the client waits for bit 0 or bit 1 on its socket.
+   - `connect` (UDP): the `ConnectUdp` call (NET-SPEC 7.2, as amended on 2026-12-20). The stack keeps the peer and drops other senders' datagrams. A `connect` to `AF_UNSPEC` clears it. libc filters nothing.
+   - `listen`: `Open{TcpListener}` with the backlog. Nothing is posted.
+   - `accept`, `accept4`: item 7. An accepted socket is a new descriptor.
+   - `read`, `recv` on a stream: at end-of-stream, item 6's rule.
+   - `sendmsg`, `recvmsg`, `readv`, `writev`: a vector of up to `IOV_MAX` (1,024) segments. A stream moves it with one `socket_writev` or `socket_readv`. A datagram gathers it into one message. `recvmmsg` and `sendmmsg` are loops over them.
+   - `close`: closes the channel and the socket. With `SO_LINGER {1, 0}` the descriptor has set `LINGER_ABORT` beforehand, and the stack aborts at the last holder's close. libc sends no `Abort` at a close.
+   - `close` with a positive linger time: libc sends `WatchDrain` and waits for bit 4, up to that time, then closes. Another holder of the socket goes on undisturbed. **A difference from Linux**, which does not wait at all when the closed descriptor was not the last: here the closer waits whether or not it was the last.
+   - `getsockname`, `getpeername`, `getsockopt`: `Query`. libc may keep the two addresses of a connected socket, which cannot change.
+   - `setsockopt`: `SetOption` for what the stack keeps; the time-outs and `SO_REUSEADDR` are libc's.
+
+9. **Section 9.2: sockets cross `fork`, `exec` and `posix_spawn` (OD389).** TCP, listening and UDP sockets are inherited like every other descriptor (USER-VIEW-SPEC, the amendment of 2026-12-20).
+   - A `fork` child uses its copies of the handles. It also keeps the `/svc/net` connection, which two processes may share, since each call gets its own reply.
+   - A descriptor bundle's record of a socket holds its type, its channel, its socket end, its time-outs, `SO_REUSEADDR` as set, and its description event. Everything else comes from `Query` when first needed.
+   - **A difference from Linux:** the time-outs are copied, not shared. A change in one process does not reach the other.
+   - Two processes may wait in `recvfrom` on one UDP socket. READABLE counts only what can be taken, so neither spins.
+   - An epoll set is not shared across `fork`: each side has its own (OD400 (7)), and an edge is told to both.
+   - A process that receives a socket and has no network name in its view can use that socket, and cannot make a new one.
+
+10. **Section 9.2: AF_UNIX (OD398, OD434).** These rows are added. A bound socket is **one channel**: its read end is in the owner's descriptor, and its write end is kept by the file-tree node of its name (S4-SPEC section 7, as amended on 2026-12-20). No server is in the data path.
+
+    | C call | Native |
+    |---|---|
+    | `socket(AF_UNIX, type, 0)`, the type `SOCK_STREAM`, `SOCK_DGRAM` or `SOCK_SEQPACKET` | a descriptor; nothing made yet |
+    | `bind` to a path | makes the channel, and the node with `MkSock`, which programs may `chmod` next. A name in use is `EADDRINUSE` |
+    | `bind` to an abstract name (its first byte NUL) | the same, in a hidden directory of the session's `/run`, the name's bytes in hex, made so that the node goes when its owner does |
+    | `listen` | raises the "listening" user bit for those who hold the write end, and keeps the backlog in the node |
+    | `connect`, stream | `ConnSock` for the name's channel; then a socket pair and a side-channel pair, and one message `{hello, address}` with the listener's halves of both. The connector pays for both pairs |
+    | `connect`, seqpacket | the same, with a channel pair in place of the socket pair |
+    | `connect`, datagram | keeps the peer's channel |
+    | `accept` | one `channel_read` of the listener's channel. READABLE means exactly "a connection waits", and any process that holds the listener can take it |
+    | `sendto`, datagram | one message `{sender's name, bytes}` written to the name's channel |
+    | `socketpair`, stream | a socket pair and a side-channel pair |
+    | `socketpair`, datagram or seqpacket | a channel pair; one message is one record |
+    | `getsockname`, `getpeername`, `SO_TYPE`, `SO_ACCEPTCONN` | from the descriptor and the hello |
+    | `shutdown` | `socket_shutdown` for a stream; for a message socket, a zero-length end marker and a user bit |
+
+    - `connect` checks the node's type (`EPROTOTYPE` for another type) and the "listening" bit (`ECONNREFUSED` without it, or with the listener's end closed). The node outlives its owner (S4-SPEC), so a `connect` to a dead owner's name is `ECONNREFUSED`.
+    - **A full listener.** A channel holds far more than a backlog, so its room is not the backlog. `connect` reads the queue's length (the CHANNEL topic) and compares it with the backlog the node gave. Full: `EAGAIN` if nonblocking. Otherwise it waits for the "room" user bit on its handle, which **each `accept` sets** with `object_signal_peer`. Two connects at once may pass the check together: the backlog is exact to within the number of processes connecting at that moment.
+    - **Datagrams.** A full receiver makes the sender wait for WRITABLE. A short read truncates and sets `MSG_TRUNC`. The largest message is the channel's largest less the header; past it is `EMSGSIZE`.
+    - A process blocked on a listener wakes with every other process blocked on it, as item 7 records. Here a loser costs one `channel_read`.
+    - `SHUT_RD` on a `socketpair` stream: the peer's `send` fails with `EPIPE`. libc sets a user bit on the peer end, which the peer's write path and `poll` read.
+    - A `fork` needs nothing more: the bundle has a record for each kind.
+
+11. **Section 9.2 and 9.4: `SCM_RIGHTS` (OD428).** `sendmsg` with `SCM_RIGHTS` passes any descriptor over an AF_UNIX socket.
+    - **What is sent** is one descriptor bundle: one channel that holds a record and the handles of each descriptor. So up to Linux's `SCM_MAX_FD`, 253, ride as one handle. More is `EINVAL`.
+    - **Message sockets:** the bundle's handle rides in the record's own message.
+    - **Streams: the bytes sent with the rights travel with them, in the side channel.** A side message is `{offset, bytes (at most 32 KiB), bundle}`. `offset` is the peer's bytes ever written (the SOCKET topic), read under the description's send lock. Bytes past 32 KiB go to the socket after it, as a short or continued write.
+    - So one `channel_write` sends both or neither. A full side channel is `EAGAIN`, or a wait for WRITABLE, with **nothing sent**; a program that tries again does not send the rights twice. `sendmsg` with rights and no byte of data is refused, as on Linux.
+    - **The receiver**, for each read: reads its end's bytes ever written and read (the SOCKET topic); then peeks the side channel, which leaves the message queued so every holder sees it. A message whose offset is at or before what has been read is due: the reader takes it and gives its bytes, and its descriptors if the call has room for them; otherwise it closes them and sets `MSG_CTRUNC`. Else the reader reads at most up to the offset from the socket. Reading the counts before peeking means a message queued in between is never read past.
+    - Two processes reading one stream may split bytes, as on Linux, and each side message goes to one of them. One that took bytes and lost the race for the message looks again.
+    - Two processes writing one stream at once: another's bytes may come between reading `offset` and sending, so the rights may arrive a little late. **Never early, lost or doubled.**
+    - `poll` watches READABLE of both channels. `FIONREAD` counts both. `MSG_PEEK` peeks both. `MSG_CMSG_CLOEXEC` marks the new descriptors close-on-exec.
+    - **An epoll descriptor is refused** (`EINVAL`): a set cannot be rebuilt in a process whose numbers differ. A difference from Linux.
+    - Handles never received are closed with their channel. A socket queued in its own channel is found by the collector (INVARIANTS IF1).
+    - On a socket other than AF_UNIX, ancillary data stays `EOPNOTSUPP`.
+
+12. **Section 9.3, blocking (OD420).**
+    - "blocking is done in the library ... by waiting on the object's signals" stands. **libc blocks in one place**: the wait every blocking call uses, which hears signals. A handler that runs ends the call with `EINTR`. The program's `SO_RCVTIMEO` or `SO_SNDTIMEO` is the only deadline, and `EAGAIN` is the answer only when it passes. `rt::net` offers calls that try once and say what to wait for; Rust programs wait through its thin wrapper over `object_wait`.
+    - "a blocking `connect` or `accept` for READABLE on the control channel" reads: a blocking `connect` waits for bit 0 or bit 1 on the data socket; a blocking `accept` waits for bit 0 on the listener's channel (an AF_UNIX listener: READABLE).
+    - "A blocked call cannot be interrupted until `thread_interrupt` exists (task 26); `EINTR` is defined and never returned" is replaced by the first bullet.
+    - The `poll` table changes so:
+
+      | Descriptor | `POLLIN` | `POLLOUT` | `POLLHUP` / `POLLERR` |
+      |---|---|---|---|
+      | stream | data socket READABLE, PEER_CLOSED or WRITE_CLOSED | data socket WRITABLE | bit 3, or the data socket peer-closed with neither bit 2 nor bit 3 |
+      | connecting stream | never | bit 0 or bit 1 on the data socket | bit 1 sets `POLLERR` too |
+      | listener | bit 0 on the listener's channel | never | channel closed |
+      | UDP | endpoint channel READABLE | always | the endpoint channel's error bit (NET-SPEC 7.2); channel closed |
+      | AF_UNIX stream | as a stream, with the side channel's READABLE too | socket WRITABLE | socket peer-closed |
+      | AF_UNIX listener, datagram, seqpacket | channel READABLE | channel WRITABLE (never for a listener) | channel peer-closed |
+
+13. **Section 9.4, what is refused.**
+    - `AF_UNIX` leaves the `EAFNOSUPPORT` row, and `SOCK_SEQPACKET` the `EPROTONOSUPPORT` row for AF_UNIX (it stays refused for `AF_INET`).
+    - The `MSG_PEEK` row goes: `MSG_PEEK` peeks the socket, or a datagram channel's front message. `MSG_WAITALL` and `MSG_TRUNC` (the real length) are accepted, and `FIONREAD` and `SIOCOUTQ` answer from the SOCKET topic, or the front message's size for a datagram.
+    - The ancillary-data row reads as item 11.
+    - The `SO_LINGER` row goes: every `SO_LINGER` value is accepted (item 8).
+    - `socketpair` leaves the "not provided" row (item 10).
+    - The row "sockets across `fork` | there is no `fork` until S11 ..." goes (item 9).
+    - `SO_RCVBUF` and `SO_SNDBUF` also set the kernel socket's capacity to the same figure (item 1).
+    - **`SO_PEERCRED`** names the peer. The kernel does not vouch for a sender, and a handle proves nothing, so the process server does: `connect` and `socketpair` carry a one-use ticket that the caller got from its own process-server connection (`TICKET`), and the receiver asks `WHO(ticket)` at its first `SO_PEERCRED`. `SCM_CREDENTIALS` is checked the same way. The uid and gid are the session's, and the manual page says they are not authority.
+
+14. **Section 9.5, the errno table** (one line per new outcome). `NoneWaiting` is never an errno: a blocking `accept` waits for the bit, and a nonblocking one answers `EAGAIN`. `NoBuffers` from `Accept` is `ENOBUFS`. "`EPIPE` (`ECONNRESET` if a `Reset` notice arrived)" reads "`EPIPE` (`ECONNRESET` if bit 3 is up)". A connect's or reset's reason is the pending error from `Query`, mapped as the table maps the status. `EPROTOTYPE` (91) is added for AF_UNIX.
+
+15. **The amendment of 2026-11-30, "`Connect` and `Accept` are idempotent by their cookie" (OD207), is replaced.** `Connect` and `Accept` are calls, answered by reply id (OD421), and the stack remembers no cookies. A second `Connect` on a stream is `AlreadyConnected`. `Abort` and `SetOption` stay idempotent.
+
+16. **Other sentences of this document that this makes stale** (beyond the sections named in the approval):
+    - **4.5:** "Accepts must be posted ahead (8.4), so a listener's backlog is real memory accounting rather than a number, and the C library hides it" goes. "An honest gap: the stack cannot bound what the kernel socket holds below 64 KiB per direction ..." goes: the capacity is the connection's buffer size (item 1).
+    - **5.8:** "the stack sends the notice `PeerFin` on the endpoint channel and **then** shuts down its socket end" reads "the stack sets bit 2 on the client's socket and **then** shuts down its socket end". "**Abort** (the `Abort` request, used for `SO_LINGER` with zero time)" reads "**Abort** (the `Abort` request, or the last holder's close with `LINGER_ABORT`)".
+    - **5.9, as amended on 2026-12-15 (item 8):** "the connection has no buffers until the handshake completes, and the buffers are charged then (a refusal ignores the completing ACK, as Linux with `tcp_abort_on_overflow` off, and the half-open connection is dropped at 7 s unless the peer's retransmission finds room)" reads "until it is accepted, the connection and what it receives are charged to the listener's account; its socket is made, and charged to the caller of `accept`, when an `Accept` is matched with it, and a refused charge leaves it at the head of the queue (8.4)". "An established connection takes the oldest posted accept at once; with none it waits in the listener's accept queue" reads "An established connection waits in the listener's accept queue until an `Accept` takes it (8.4)". "A posted accept is one `accept` call: it takes the oldest queued connection at once, or the next to be established" goes. "(`tcp_listen_overflow`, `AcceptStarved` at most once a second)" reads "(`tcp_listen_overflow`)".
+    - **5.11:** "a client sees its control channel peer-closed **without** a `PeerFin` or `Reset` notice having arrived" reads "a client sees its data socket peer-closed **without** bit 2 or bit 3".
+    - **7.1:** in the core's sketch, `tcp_post_accept` becomes an accept that takes the oldest established connection, and the event `AcceptStarved` goes.
+    - **7.3, as amended on 2026-12-15 (item 13):** "every endpoint, stream, listener and posted accept" reads "every endpoint, stream and listener".
+    - **7.6:** "**task 26** would let a blocking C-library call be interrupted (until then `SO_RCVTIMEO` and `poll` timeouts are the only way out of a wait, 9.3)" goes: a handler interrupts a blocking socket call (item 12).
+    - **8.6:** `listener.accept(deadline)` makes the pairs and calls `Accept` when the bit is up; `stream.read/write` apply item 6's rule. A call that would wait tries once and says what to wait for.
+    - **12:** the row "Posted accepts per listener" reads "Accept queue per listener: the backlog, at most `SOMAXCONN` 4096".
+
+17. **Sections 13 to 16.** Where they speak of posted accepts, `PeerFin`, `Reset` or `AcceptStarved` notices, read the accept queue, bit 2, bit 3 and the counter `tcp_listen_overflow`. Risk 7 ("Pre-posted accepts are unusual") and the two risk rows on posted accepts no longer apply. N18 is unchanged and now rests on item 6.

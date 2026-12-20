@@ -673,3 +673,33 @@ For the second change the owner answered "Yes, amend it" to amending the backpre
 - **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).
 
 Where this document says "`channel_call` request/reply with transaction ids", read "with reply ids". Network protocols over channels keep their header fields; the kernel does not read them.
+
+## Amendment 2026-12-20: what a socket and a channel end give since the `ipc-kernel` epic: a settable capacity paid for by the maker, a fill level, an exact WRITABLE, user bits, and a timeout that says whether the server had the request (OD397, OD429, OD430, OD431) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 1. The kernel's rules are KERNEL-V1-SPEC's, as amended the same day.
+
+1. **Section 1, the Socket bullet.** "a byte stream, 64 KiB inbound buffer per end, copies through the kernel. **No call reads a socket's fill level, and user signal bits exist only on events** (D4). Both ends are charged to the job that created the pair." now reads:
+   - A socket is a byte stream that copies through the kernel. Each end's capacity is 64 KiB unless its reader sets another (`socket_set_capacity`); it is a ceiling, not a reservation.
+   - Its data is held in pages charged to the job that created the pair, one page per end from the start. An end with nothing unread always takes a write.
+   - The SOCKET topic of `object_get_info` reports the fill level, the capacity, the peer's free room, and the bytes ever queued and taken at each end.
+   - Vectored reads and writes, a peek, and an all-or-nothing write of up to 4,096 bytes exist.
+2. **Section 1, the Event bullet.** "This is our only cross-process *doorbell*" is replaced by: an event is one cross-process doorbell. A channel end and a socket end carry the same eight user bits, which the other end sets with `object_signal_peer` and the owner clears with `object_signal` (OD397). A bit set before a close is seen no later than the close.
+3. **Section 1, "Things that do not exist".** Two bullets go:
+   - "A way for a server to learn that a peer has read from a socket (no fill level; only `WRITABLE`)": the SOCKET topic counts the bytes the peer has taken.
+   - "`WRITABLE` precise for a given size (T28)": a socket's WRITABLE is up exactly while a write of one byte, or of the size of the last all-or-nothing write that was refused, would be taken whole.
+4. **Section 1, the Jobs bullet.** "Jobs charge objects and queued IPC bytes to the creator (OD59)" stands, at the true size of what is queued. There is no system-wide budget of queued bytes (OD430).
+5. **The amendment of 2026-12-17 (second), the bullet "An interrupted call".** It stands, and a call that times out or whose caller is killed also takes back a request the server has not read, with its handles. TIMED_OUT then says, in a second result, whether the server had it (OD431).
+
+## Amendment 2026-12-20 (second): a ring's doorbell is its channel's own signal bit, rung whenever the consumer waits (OD397) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `sockets` epic needs amendments to S9-SPEC sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, NET-SPEC 5.5 and 7.5, USER-VIEW-SPEC sections 8 and 15 and S4-SPEC section 7, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes NET-DESIGN and further sections of S9-SPEC, NET-SPEC and USER-VIEW-SPEC and settles the details in OD442, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 5.3, which states the same doorbell rule as NET-SPEC 5.5.
+
+1. **"Two events, one per direction (decided by the owner, 2026-11-14: events, not channels ...)" is replaced (OD397, which amends OD380).** A ring's doorbell is a user bit of the channel the two sides already share, set on the other side's end with `object_signal_peer`. The sleeper binds its own end for the bit and PEER_CLOSED with EDGE, so one binding hears both the doorbell and the peer's death, and no bit is cleared. A ring needs no event.
+
+2. **"a producer signals only when the ring went from empty to non-empty and the consumer has set its `waiting` flag" is replaced.** A producer signals **whenever the consumer's `waiting` flag reads 1** after it published. The condition "went from empty to non-empty" loses a wake-up when the ring already held an entry the consumer had not seen (the S8 review of 2026-11-15, finding 4). The consumer's side stands: set the flag, re-check the ring, then sleep, with its binding made before the flag is set.
+
+3. Where sections 1, 12, 13 and 15 say that doorbells are events (in section 1, "This is our only cross-process *doorbell*"), read: a doorbell is the ring channel's own signal bit.

@@ -318,3 +318,24 @@ anyway; the exact `INDEX` right name and where it is granted; whether step 0 sho
    - A clean page whose charge `fsd`'s job has no room to take back is dropped from the cache.
 2. **F5, who pays for disk space** is unchanged: the quota domains on directory subtrees.
 3. **What stays `fsd`'s:** the block cache, its records of open files, and the page index of a file's VMO.
+
+## Amendment 2026-12-20 (second): the wall clock is a page every program reads, and an event at each step (OD265, OD432) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 7.
+
+1. **The clock's page.** `clockd` keeps one page: `{ generation, offset, frequency correction }`. It writes the page under a sequence count, so a reader never mixes two generations. The wall time is the monotonic clock, corrected by the frequency, plus the offset.
+
+2. **The step event.** `clockd` raises an event at each step of the clock, a `Set` among them. Between steps the time moves only by the frequency correction.
+
+3. **Every program holds both.** A program gets a read-only view of the page and the step event with its startup, from the launcher, like the other system services (S4-SPEC, as amended today).
+   - The C library's `clock_gettime(CLOCK_REALTIME)` reads the page and makes no call.
+   - `clock_settime` goes to `clockd`'s `Set`, for a session that may set the clock.
+   - A timer or a timed wait on `CLOCK_REALTIME` turns the absolute time into a monotonic one and binds the step event to turn it again. `TFD_TIMER_CANCEL_ON_SET` is that event.
+
+4. **Sentences replaced.**
+   - "**Protocol.** `Now` returns UTC nanoseconds and a **quality** (`Synced`, `FromRtc`, `Unset`)" stands. "A program holds only the connection its namespace grants" now covers `Now` and `Set` only: the page and the step event are every program's.
+   - "re-reading never moves the answer backwards for a client that already saw a later time (it slews ...)" is replaced by item 2: the time goes backwards only at a step, and every step raises the event. The `clockmodel` crate's properties hold between steps.
+
+5. **Checked by:** the page under the schedule explorers (a reader never mixes two generations); the turning of an absolute time over a step, as a pure function with tests on the host.

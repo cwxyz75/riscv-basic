@@ -915,3 +915,7 @@ It changes sections 4, 8, 9, 10, 14, 15 and 16.
     - UVI4, "A terminal's foreground job is a handle the shell gave it, and an event reaches only that job", becomes: "A terminal's foreground is a process group of its session, set through `pidd`, and a key's signal reaches only that group. The escape key cannot be turned off by a program."
     - New, **UVI9**: a signal is delivered once or stays pending; none is dropped, by a full connection or by a race with a sleep.
     - New, **UVI10**: no program can name a process outside its scope and the scopes nested inside it; a program in a new scope cannot name its starter or anything else outside.
+
+## Outcome
+
+Approved by the owner on 2026-12-20 ("Approve all drafts") and appended to the specs, each with its approval paragraph (OD443).

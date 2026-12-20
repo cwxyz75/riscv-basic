@@ -1138,3 +1138,132 @@ It adds to sections 3.5, 4.3, 4.4 and 4.7, and replaces the sentences it names.
 8. **Invariants.** Content never passes the limit. No page of a trapped VMO is dirty without a grant that was spent on it. A job's charge for file pages equals the pages it is the payer of. No wait above holds a lock, and each is ended by a named event.
 
 9. **Checked by** (section 8): reference models of the stream, the cut, the grants and the payer of each page under random operations; the append order, the grant and writeback races and the move of a charge under the schedule explorers; counts of the work per call at two sizes of file and two numbers of files.
+
+## Amendment 2026-12-20 (second): a VMO's four seals, so a receiver can trust shared memory (OD428) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `descriptors` epic needs amendments to KERNEL-V1-SPEC (seals), S4-SPEC (the spawn request's bundle and the `Descriptors` startup role) and USER-VIEW-SPEC (what a started program inherits), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S7-SPEC and S9-SPEC and settles the details in OD439, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.5 and 4.3, and replaces the sentence of the amendment of 2026-12-17 (third) that it names.
+
+1. **`vmo_seal` takes the seals to add (3.5).** The call is `vmo_seal(vmo, seals)`. It needs WRITE, as on Linux; no new right is made.
+   - "`vmo_seal` makes a PRIVATE child read-only for the rest of its life: every write, commit, decommit and resize is refused, and its writable mappings become read-only." in the amendment of 2026-12-17 (third) becomes: "`vmo_seal` with `SEAL_PRIVATE` makes a PRIVATE child read-only for the rest of its life: every write, commit, decommit and resize is refused, and its writable mappings become read-only." Its charge, its exemption from V1 and its errors are unchanged.
+   - Four more seals, Linux's: `SHRINK`, `GROW`, `WRITE` and `SEAL`. They may be set on any ordinary VMO. A pager's, a device's or a DMA VMO is refused, NOT_SUPPORTED.
+   - Seals add up and never come off. A bit past those known is INVALID_ARGS. Once `SEAL` is set, every further `vmo_seal` of the VMO is ACCESS_DENIED.
+   - A seal is a state of the VMO, not of a handle. It binds every holder, the one that set it included.
+
+2. **What each seal refuses.**
+   - `SHRINK`: a `vmo_set_size` or `vmo_set_content_size` that makes the VMO smaller.
+   - `GROW`: a `vmo_set_size` or `vmo_set_content_size` that makes it larger, and a stream write that would grow it.
+   - `WRITE`: every change to its bytes, whatever handle asks: `vmo_write`, `vmo_commit`, `vmo_decommit` (which counts as a write), a stream write, a new writable mapping (`process_map`, `process_clone_region` with SHARE), and a `process_protect` that raises a mapping to writable. A mapping made read-only before the seal cannot be raised, whatever its `max_perms` allow.
+   - `WRITE` also refuses the VMO as the source of a `pager_supply`, since a supply takes the source's pages and would leave zeros where the sealed bytes were.
+   - A writable PRIVATE child of a VMO sealed against writes is still allowed: its writes are its own and change nothing another holder sees.
+
+3. **When `WRITE` can be set.** `WRITE` is refused with BAD_STATE while the VMO has a writable mapping anywhere, as Linux answers EBUSY; this is known in constant time, since the VMO counts its writable mappings, and nothing changes on a refusal. A write, a range call or a supply that holds the VMO when the seal is asked for is not a refusal: the seal waits for it to end, lending it the caller's priority, and no later one starts first.
+
+4. **A seal against writes is not read-only (4.3).** A VMO sealed with `SHRINK`, `GROW` or `WRITE` is charged, swapped, faulted and exempted exactly as before. Only `SEAL_PRIVATE` makes a child read-only in the sense of the amendment of 2026-12-17 (third).
+
+5. **Reading the seals.** `object_get_info`'s VMO topic reports the VMO's seals.
+
+6. **Invariant.** After `WRITE` is set, no byte of the VMO seen through any handle or mapping changes, and its size moves only as the seals allow.
+
+7. **Checked by** (section 8): a reference model of the VMO's operations with random seals; a seal racing a writable mapping under the schedule explorer, which ends either refused or sealed with no writable mapping; a suite test for each way in listed in item 2.
+
+## Amendment 2026-12-20 (third): signals to the peer, sockets in pages their maker pays for, no system-wide cap on queued bytes, and a call that times out takes back its unread request (OD397, OD429, OD430, OD431) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes sections 2.5, 3.6 and 4.7. It replaces the sentences it names in the amendments of 2026-12-05 (second), 2026-12-15 and 2026-12-17 (second). OD429 replaces OD388.
+
+1. **No system-wide cap on queued bytes (2.5, OD430).** The table row "Queued IPC bytes, whole system | RAM / 32" goes.
+   - No kernel path reads or writes a count of queued bytes for the whole system.
+   - Queued data is charged to the job that pays for it, at its true size: what the kernel's allocator gives out for it, not an estimate. The job's limit and the machine's memory are the only bounds. When the machine's memory is out, the call answers NO_MEMORY.
+   - In the amendment of 2026-12-05 (second), "a channel's queue meter" (item 1) and "a `channel_write` against the queue meter" (item 2) now mean a channel end's capacity and the paying job's quota. There is no meter for the whole system.
+
+2. **Fixed figures (2.5, as amended 2026-12-15).** The list of "What may stay fixed" gains four bounds on the work of one call (OD406 (3)):
+   - 64 KiB moved by one socket call, whatever the socket's capacity (`SOCKET_IO_MAX`);
+   - `PIPE_BUF`, 4,096 bytes: the largest write that can be all or nothing (Linux's figure);
+   - 1,024 segments in one vector (Linux's `UIO_MAXIOV`);
+   - 65,536 bindings on one object, and 65,536 bindings on one port (item 6).
+
+3. **A socket's data lives in pages its maker pays for (2.5, 4.7, OD429).** The bullet "**A socket's buffer** is its capacity, charged when the socket is made (OD388)." in the amendment of 2026-12-15 is replaced by this:
+   - The data queued for a socket end is held in pages of 4,096 bytes.
+   - Each page is charged to the job that made the socket (the job `socket_create` names) as kernel bytes, 4,096 a page, while it holds data. It is not charged to the reader's job, and it is not charged as IPC bytes.
+   - **The reserve.** `socket_create` makes one page for each end, with the object, and charges both to the maker. A pair whose maker is at its limit is refused at creation with QUOTA, and nothing is made. The reserve is the last page an end gives back, and it is credited when the socket is destroyed.
+   - **Capacity is a ceiling, not a reservation.** An end's capacity bounds the pages it holds for its inbound data. The default is 64 KiB (`SOCKET_CAPACITY_DEFAULT`). `socket_set_capacity(handle, bytes)` sets it for the end the handle names and needs READ on it. It is at least 4,096 bytes, is a whole number of pages, and has no maximum. A capacity below what is queued is allowed: nothing is lost, and WRITABLE stays low until the end drains below it.
+   - The charge is for real pages. A run of small writes mixed with page-sized ones can hold up to about twice its bytes in pages.
+   - The work a read or a write does under the pair's locks does not grow with the capacity. A socket's pages are freed in slices when it is destroyed.
+
+4. **What a socket write answers (OD429; replaces OD425's rule).**
+   - **An end with nothing unread always takes a write.** At least part of an ordinary write is queued, even when the maker is at its limit or the machine's heap is out. So QUOTA is never an answer of a socket write.
+   - **With bytes unread, a refusal means "wait for the reader".** A write takes what fits. If nothing fits, whether for the capacity, for the maker's charge or for the heap, it answers SHOULD_WAIT and queues nothing. A read ends that wait.
+   - **WRITABLE is exact.** It is up exactly while a write of `need` bytes would be taken whole. `need` is 1, or the size of the last all-or-nothing write that was refused; it returns to 1 once the room reaches it. The room is the free bytes of the last page, the reserve if it is free, and the pages still allowed by the capacity. After a write is refused for a charge or for the heap, the room counts no further pages until a read gives a page back.
+   - **All or nothing.** A write with the flag ATOMIC of at most `PIPE_BUF` bytes queues all its bytes or answers SHOULD_WAIT and queues nothing, so it never interleaves with another writer's. ATOMIC with more than `PIPE_BUF` bytes is INVALID_ARGS.
+   - **An empty end always takes up to `PIPE_BUF` bytes.** A writer that finds the end's reserve free may claim it, copy into it with no lock held, and then queue it; no reader sees those bytes before that, and no other writer can claim it meanwhile. So such a write never needs the heap. A write that needs more than the reserve and the pages already held may fail with NO_MEMORY when the machine's heap has no page to stage it in, as Linux's pipe write fails with ENOMEM.
+   - The reads and writes of a socket stay the exception, with streams, to the rule that a call does all it says or nothing.
+
+5. **Vectors, peeking, and what a socket reports.**
+   - `socket_readv` and `socket_writev(socket, args, size)` take a versioned record: a pointer to the segments, their count, and flags. A vector has at most 1,024 segments; more is INVALID_ARGS before anything moves. One call moves at most 64 KiB in all. `socket_read` and `socket_write` are the one-segment form, and `socket_write` gains the flags.
+   - **PEEK** on `socket_readv` copies bytes without taking them. A peek does not make a concurrent read start again.
+   - **PEEK** on `channel_read` returns the front message's bytes, its size and its handle count. No handle moves and nothing is held. While another reader holds the front message, a peek answers as a read would.
+   - The **SOCKET** topic of `object_get_info` reports, as of one moment: the bytes queued for this end, its capacity, the peer's free room, the shut-down state of both ways, and four 64-bit counts. These are the bytes ever queued to this end and ever taken from it, and the same two for the peer's end. A socket's default rights gain INSPECT.
+
+6. **Bounds that the cap used to give (KW1, OD430).**
+   - **One wake** tells every interested binding of an object in one hold, so the bindings on one object are bounded: at most 65,536. `port_bind` past that is QUOTA. A port's own bindings have the same bound.
+   - **A port's destruction**, and the removal of a port's stale entries, free a bounded number of entries a step, with a preemption point between steps.
+   - **The collector** reads a channel's queue in slices of at most 256 messages, and reads only the messages that carry handles. A message sent after a pass began, or taken out between two slices, is shaded by the send or by the read, so a queue that changes between slices loses nothing.
+
+7. **Signals to the peer (3.6, OD397).** Eight user bits (24 to 31) are part of the signal word of every channel end and socket end, as they are of an event.
+   - `object_signal_peer(handle, clear, set)` clears and sets user bits of the **other end** of a channel or socket. It needs the new right SIGNAL_PEER (bit 11), which is in the default rights of both kinds.
+   - A bit outside the user bits is INVALID_ARGS. With no peer it is PEER_CLOSED. If the other end is the kernel's own (a pager's request channel or an exception channel), it is NOT_SUPPORTED.
+   - **A set is an edge even when the bit is already up.** An EDGE binding reports each set.
+   - The peer's bits stay after the end that set them is closed.
+   - `event_signal` becomes `object_signal(handle, clear, set)`. It changes the user bits of the object the handle names: an event, or the caller's own channel end or socket end. It needs SIGNAL, which a socket's default rights gain. A reader clears its own bit with it.
+   - **Order.** A bit set before a `socket_shutdown` or a close of the same end is seen no later than the WRITE_CLOSED or PEER_CLOSED that follows: a waiter never sees the close without the bit.
+   - Both calls allocate nothing and take no lock beyond the pair's.
+
+8. **A call that times out, or whose caller is killed, takes back an unread request (OD431).** This completes the bullet "**An interrupted call.**" in the amendment of 2026-12-17 (second), which stands.
+   - When a `channel_call`'s deadline passes, or its thread is killed, and the server has not read the request, the kernel withdraws it: the request leaves the server's queue, and its handles go back to the caller's table in the slots they left.
+   - A call that no longer holds a slot for each of its handles (one that was kept after an interrupt and resumed) is not withdrawn. It ends as a call the server has, and the handles go with the request.
+   - If the server has read the request, the call ends. It is not kept. A reply that comes later is answered CALLER_GONE, as before.
+   - If the reply arrived before the call ended, the call takes it and succeeds.
+   - **The caller is told.** The status stays TIMED_OUT. Its second result is 1 when the request was withdrawn and its handles are back, and 0 when the server had it. Every TIMED_OUT of `channel_call` and of `channel_call_resume` carries it.
+   - A killed caller's withdrawn handles go with its handle table, as every handle of a dying process does.
+   - **A deadline of 0 is INVALID_ARGS** for `channel_call` and `channel_call_resume`: the call would never wait, so its request would always come back.
+   - A request that came back unread was never seen by the server. Sending it again is a new call, with nothing to undo.
+   - "If the call has already ended (it timed out, was abandoned, or its thread died), the reply is not kept" stands, for a call whose request the server read.
+
+9. **In the syscall table:** `object_signal_peer`, `socket_set_capacity`, `socket_readv` and `socket_writev` are added. `event_signal` is renamed `object_signal` and accepts channel ends and socket ends. `socket_write` gains flags (ATOMIC). `channel_read` gains the flag PEEK. The SOCKET topic of `object_get_info` gains its fields. `channel_call` and `channel_call_resume` return the second result on TIMED_OUT. The defaults change: channels and sockets gain SIGNAL_PEER, and sockets gain SIGNAL and INSPECT. The ABI major is bumped, since WRITABLE's meaning, a timeout's effect and the default rights change.
+
+10. **Invariants.** A socket end with nothing unread takes a write. A job's charge for a socket is its pages. WRITABLE is up exactly when a write of `need` bytes would be taken whole. A user bit set before a close is seen no later than the close. A request ends exactly once: withdrawn, read, or answered. No call waits for anything but a named event.
+
+11. **Checked by** (section 8): a reference model of a socket's bytes, pages, charges and WRITABLE under random operations, including a refusal of each allocation in turn; counts of the work under the locks per call at capacities of 64 KiB and 16 MiB; counts of the work of a wake, a port's destruction and a collector pass at two sizes; reference models of user bits for level, ONESHOT and EDGE bindings; the schedule explorers over a set against a close, an ATOMIC refusal against a read, a peek against a read, and a deadline against the server's read and reply.
+
+## Amendment 2026-12-20 (fourth): a thread can be stopped only at its return to user code, and a thread can name itself (OD432) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 3.6. OD432 corrects OD391: signals need this one kernel change.
+
+1. **Two kinds of suspend.** `thread_suspend(thread, flags)` and `thread_resume(thread, flags)` need MANAGE. With `flags = 0` they are the suspend this section had. With the flag **AT_USER** the thread stops only at its return to user code.
+   - A thread has two suspend counts: the plain count and the AT_USER count. Each call raises or lowers the count its flag names. `thread_resume` of a count that is 0 is BAD_STATE.
+   - A thread blocked in a call stops inside it only while the plain count is above 0. With only the AT_USER count above 0 it goes on waiting as if it were not suspended, and it uses no CPU time.
+   - `thread_interrupt` ends an interruptible wait as before: INTERRUPTED, or NOT_DELIVERED for a call its server never read. The thread then runs to its return and stops there.
+   - A thread in a page fault finishes the fault, its wait for a pager included, and then stops at its return.
+   - A thread never runs user code while either count is above 0.
+   - A thread stopped inside a call by the plain count is released when that count reaches 0, whatever the AT_USER count. It then runs on to its return, and stops there if the AT_USER count is above 0. So a job-control stop and a stop for a signal never undo each other.
+   - `process_suspend` stops threads as the plain count does.
+
+2. **Two signals.** SUSPENDED keeps its meaning: the thread has stopped, wherever it is. A new level signal, **STOPPED_AT_USER**, is raised when the thread stops at its return to user code, whichever count stopped it, and falls when it leaves that stop. A holder binds STOPPED_AT_USER to a port, and the packet alone says that the thread's state can be written.
+
+3. **Which stop allows writing state.** `thread_write_state` (GENERAL, FP and VECTOR) works on a thread stopped at its return to user code, never started, or in an exception, as before. A stop inside a call is not one of these.
+
+4. **`thread_self() -> handle`** returns a handle to the calling thread with MANAGE, WAIT, INSPECT, DUPLICATE and TRANSFER. It is charged as any handle. A process can then name its first thread and its detached threads, which no handle named before.
+
+5. **Sentences replaced.**
+   - The table row "`thread_suspend(thread)`, `thread_resume(thread)` | MANAGE. A suspend count. A suspended thread stops at its next return to user mode; a thread blocked in a call counts as stopped where it is. The thread object raises the signal SUSPENDED when it has stopped" is replaced by items 1 and 2.
+   - In the row of `thread_read_state`, "Writing is refused while the thread is inside a blocking call" stands, and item 3 says which stops allow it.
+   - In the paragraph after the table, "that, with suspend and state access, is everything a C library needs for asynchronous signals and fault handlers" now means the AT_USER suspend of item 1. "The kernel has no notion of signals" stands.
+
+6. **Invariants.** No thread runs user code while either count is above 0. A thread with only the AT_USER count above 0 is never parked inside a call. STOPPED_AT_USER is raised only while the thread is stopped at its return. No wait here has a deadline: a stop ends by `thread_resume`, an interrupt, the end of a fault, or the thread's end.
+
+7. **Checked by** (section 8): a reference model of the two counts under random suspends, resumes, interrupts, waits and wakes; the schedule explorers on a suspend, an interrupt and a wake that race at the head of a wait.

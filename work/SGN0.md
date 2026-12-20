@@ -41,7 +41,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   machine alone shows in QEMU. Run no smoke, no soak and no full gate: CI does. A change that touches kernel locking runs the one
   lock-census boot `TESTING.md` rule 4 asks for.
 - **Reviews.** Kernel and security tickets get a Fable review and their own PR; the rest get the default review.
-- **Specs.** Only the amendments this umbrella lists, and only once the owner has approved this epic's plan (OD387). `SYSCALLS.md`,
+- **Specs.** Only the amendments of 2026-12-20 that the owner approved for this epic (OD443). `SYSCALLS.md`,
   `INVARIANTS.md` and the ABI version change in the same PR as the code.
 
 ## Tickets
@@ -66,6 +66,6 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 **Place in the sequence:** after `falloc`, so the process server is built on fallible types; before `dynlink`, whose `libos.so` fixes a versioned surface over libc, the thread block and the signal frame.
 
-**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The drafted text, including sentences in specs this list does not name, is in `docs/records/spec-drafts-2026-12-20.md`; tickets build what it says once the owner has approved it and it is in the specs.
+**Spec amendments this epic needs:** KERNEL-V1-SPEC 3.6 (SGN1), USER-VIEW-SPEC (terminal, sessions, `/proc`, section 15), S4-SPEC (the startup role and the launcher), S7-SPEC (the thread block). The owner approved them, with the sentences they change in specs this list does not name, and they are in the specs as amendments dated 2026-12-20 (OD443; the drafts are `docs/records/spec-drafts-2026-12-20.md`). Tickets build what they say.
 
 **Done when** SIG4's acceptance holds: `alarm` stops a loop; a SIGSEGV handler repairs a mapping and returns; Ctrl-C ends a three-process pipeline and not the shell; Ctrl-Z stops it and `fg` resumes it; `kill(-pgrp)` reaches every member.

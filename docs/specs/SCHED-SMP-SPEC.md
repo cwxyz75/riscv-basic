@@ -1894,3 +1894,26 @@ Section 3.8's `Call{txid}` registration becomes a registration on the call's rec
 - **The kernel never reads a message's bytes to match a call.** There is no transaction id the kernel interprets and no reserved bit. A plain `channel_write` is never a reply. Protocols may keep an id field in their headers for their own use, for example plain-write pipelining (SIO2), and the kernel ignores it. `channel_read_txid` is removed.
 - **An interrupted call.** If the server has not read the request, the kernel withdraws it: the request leaves the server's queue, its handles go back to the caller, and the call answers NOT_DELIVERED. If the server has read it, the call answers INTERRUPTED and is kept, together with its reply when one comes. A thread keeps at most four such calls, and a fifth abandons the oldest. The thread resumes one with `channel_call_resume`, which does not send again. Thread exit, or closing the handle the call was made through, abandons them.
 - **Two new statuses:** CALLER_GONE (-17) and NOT_DELIVERED (-18). -16 stays retired (OD419).
+
+## Amendment 2026-12-20: a call that times out, or whose caller is killed, takes back an unread request (OD431) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `ipc-kernel` epic needs amendments to KERNEL-V1-SPEC (section 2.5, where the queued-bytes row goes; section 4.7, what a socket charges; the call, for timeouts; and the list of calls), the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes S9-SPEC, NET-DESIGN, NET-SPEC, OS-ARCHITECTURE, S4-SPEC, R-SPEC, SD-SPEC and SCHED-SMP-SPEC and settles the details in OD440, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 5.6 and the `thread_interrupt` entry. The kernel's rule is KERNEL-V1-SPEC's, as amended the same day. The amendment of 2026-12-17 (second) already gives an interrupted call its own rule, which stands.
+
+1. **Section 5.6**, "`channel_call` interrupted after its request was sent behaves like its timeout: the request is not withdrawn; the reply can still be read by transaction id." is replaced by: a `channel_call` interrupted, timed out or killed after its request was sent takes the request back with its handles if the server has not read it. An interrupted call whose request was read is kept, to be resumed. A timed-out one whose request was read ends, and its TIMED_OUT says, in a second result, whether the server had the request.
+2. **The `thread_interrupt` entry**, "a `channel_call` interrupted after its request was sent leaves the request in flight, as a timeout does." is replaced by: a `channel_call` interrupted after its request was sent answers NOT_DELIVERED if the server had not read the request, which comes back with its handles, and INTERRUPTED if it had, and the call is kept.
+3. **Section 4.8's donation** is unchanged: a call that ends for any reason, a timeout or a kill among them, ends its edge, as the amendment of 2026-12-17 (second) says.
+
+## Amendment 2026-12-20 (second): the `tp` convention is RISC-V's TLS variant I (OD423, OD432) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `signals` epic needs amendments to KERNEL-V1-SPEC 3.6, USER-VIEW-SPEC, S4-SPEC and S7-SPEC, the owner answered "i am OK with all the spec changes and your recommendations". The drafted text, which also changes SCHED-SMP-SPEC, FS-SPEC, SHELL-SPEC and OS-ARCHITECTURE and settles the details in OD441, is in `docs/records/spec-drafts-2026-12-20.md`; the owner answered "Approve all drafts". The approval covers these amendments and no other. An agent may not amend a spec without it.
+
+It changes section 5.4.
+
+1. **The runtime's convention.** "The runtime convention: `tp` points at a thread control block that `rt` allocates at the top of the stack it asked for; the C library's TCB (errno, keys) is the same block. Compiler-generated TLS (`__thread`, `#[thread_local]`) stays unsupported (OD67) until a program needs it; the convention above is what it would build on." is replaced:
+   - The convention is RISC-V's TLS variant I. `tp` points at the start of the thread's static TLS block, and the thread block lies just below it.
+   - The two are one allocation, made when the thread is made. S7-SPEC (as amended today) gives the layout.
+   - Compiler-generated TLS (`__thread`, `_Thread_local`, `#[thread_local]`) is supported.
+
+2. **The kernel's part is unchanged.** A thread starts with the `tp` its maker gives `thread_spawn`. The kernel never reads or writes the user's `tp` afterwards except to save and restore it.
