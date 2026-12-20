@@ -506,16 +506,30 @@ pub fn apps_limits(q: Option<&Quota>) -> [u64; 8] {
     ]
 }
 
+/// The account every program of a session is made under at its memory file server (`sessiond` makes it, the shell mints each program's account
+/// from it): no count of connections or requests (QDEF2, OD409: it was 150 connections, and a program of the session stopped at 146 clones of
+/// its working directory), 1 MiB of held replies, and 6 MiB of file bytes (of the server's 8 MiB pool, OD197): all the programs together can
+/// never take the room the shell needs for its own files. A server refuses an account looser than the one it is made under (`BAD_REQUEST`),
+/// so [`program_account`] never asks for more.
+pub const PROGRAMS_POOL: svc::Limits = svc::Limits {
+    conns: u32::MAX,
+    held_bytes: 1024 * 1024,
+    inflight: u32::MAX,
+    stream_bytes: 0,
+    file_bytes: 6 * 1024 * 1024,
+};
+
 /// What each program's account on a file server may use (QDEF1; QDEF2 reads it when the launcher and the shell mint accounts): no limit of its own
 /// without a memory quota, and with one `memory_mib` MiB of file bytes and an eighth of it in held bytes (replies and queued data a server keeps for
-/// the account). Every other field is none. A quota of processes only sets none.
+/// the account), neither above what the session's programs share ([`PROGRAMS_POOL`]: a limit looser than the account a program's is made under
+/// could never bind, and the server refuses it). Every other field is none. A quota of processes only sets none.
 pub fn program_account(q: Option<&Quota>) -> svc::Limits {
     let mut l = svc::Limits::NONE;
     if let Some(m) = q.and_then(|q| q.memory_mib) {
         let bytes = m.saturating_mul(1 << 20);
         let cap = u64::from(u32::MAX - 1);
-        l.held_bytes = (bytes / 8).min(cap) as u32;
-        l.file_bytes = bytes.min(cap) as u32;
+        l.held_bytes = ((bytes / 8).min(cap) as u32).min(PROGRAMS_POOL.held_bytes);
+        l.file_bytes = (bytes.min(cap) as u32).min(PROGRAMS_POOL.file_bytes);
     }
     l
 }

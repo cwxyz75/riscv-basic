@@ -91,16 +91,8 @@ const SHELL_ACCOUNT: svc::Limits = svc::Limits {
     file_bytes: u32::MAX,
 };
 
-/// The account all the programs' accounts are made under: no count of connections or requests (QDEF2, OD409: it was 150 connections,
-/// and a program of the session stopped at 146 clones of its working directory), 1 MiB of held replies, and 6 MiB of file bytes (of the
-/// server's 8 MiB pool, OD197): all the programs together can never take the room the shell needs for its own files.
-const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
-    conns: u32::MAX,
-    held_bytes: 1024 * 1024,
-    inflight: u32::MAX,
-    stream_bytes: 0,
-    file_bytes: 6 * 1024 * 1024,
-};
+/// The account all the programs' accounts are made under: `profile::PROGRAMS_POOL`, which `profile::program_account` never asks more than.
+const PROGRAMS_ACCOUNT: svc::Limits = profile::PROGRAMS_POOL;
 
 /// The handles the session holds for its shell until the shell is started: an error that ends the start closes what is left in
 /// it (a connection to memfsd or a channel left open would keep the server and the account behind it alive).
