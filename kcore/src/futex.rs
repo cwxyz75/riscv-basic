@@ -5,7 +5,7 @@
 //! never lost); wakes dequeue in FIFO order under the same lock; a sleeper leaves the table when it is woken, times out, is killed or is interrupted. A
 //! thread waits on at most one address at a time.
 //!
-//! **A sleeper needs no memory (NR10).** Every thread has one [`FutexNode`] (in the kernel, in its thread record: `ksys::UserPart`), and a wait links that node
+//! **A sleeper needs no memory (NR10).** Every thread has one [`FutexNode`] (in the kernel, in its thread record: `ThreadRec::futex`), and a wait links that node
 //! into the table: nothing is allocated, so `futex_wait`, `futex_requeue`, `futex_lock_pi` and `futex_unlock_pi` are never refused for memory.
 //!
 //! * **A bucket** ([`Futexes`]) holds an intrusive list of **key heads**. A key head is the node of the oldest waiter on a key (for a PI futex, the best:
@@ -180,7 +180,7 @@ type Words = [u64; 4];
 /// A thread is in at most one futex wait, so one node is enough. The links (`prev`, `next` among a bucket's key heads; `key_prev`, `key_next` round a key's
 /// waiters; `lvl_prev`, `lvl_next` among a PI key's priority levels) and everything about the wait are written only under the lock of the bucket the node is
 /// linked in, or by the node's owner while it is not linked; they are atomics read `Relaxed` so that the record is `Sync`. `state` is the one word the owner
-/// reads without the lock (`Acquire`, after the ender's `Release`): **the ender writes it last, and the owner may free the node as soon as it reads it**.
+/// reads without the lock (`SeqCst`, after the ender's `SeqCst` store): **the ender writes it last, and the owner may free the node as soon as it reads it**.
 pub struct FutexNode {
     tid: AtomicU64,
     state: AtomicU8,
@@ -321,7 +321,8 @@ impl FutexNode {
     /// A PI waiter's effective priority moved after the node was filed: its thread is to file it again. True if the mark was new and the node is a queued PI
     /// waiter (the caller wakes the thread, which looks at [`FutexNode::take_stale`]). Callable with no lock, on a node of a record the caller has pinned.
     pub fn mark_stale(&self) -> bool {
-        if !self.pi.load(Ordering::Acquire) || !self.is_queued() {
+        // (the state first: a node that is not queued yet is filed by its own thread's look at the priority after the store, `PiFutexes::enqueue_waiter`)
+        if !self.is_queued() || !self.pi.load(Ordering::SeqCst) {
             return false;
         }
         !self.stale.swap(true, Ordering::AcqRel)
@@ -880,6 +881,9 @@ impl Futexes {
         then: &mut dyn FnMut(&[Waiter]),
     ) -> (usize, usize) {
         let woken = src.wake_into(n, k1, wake, ALL_BITS, then);
+        if k1 == k2 {
+            return (woken, 0); // (one futex: nothing to move; the syscall layer refuses it, and this does not rest on that)
+        }
         let (w1, w2) = (k1.words(), k2.words());
         let mut head = src.plain.find(n, &w1);
         let (mut moved, mut hint) = (0u64, 0);
@@ -1547,6 +1551,20 @@ mod tests {
     }
 
     /// A requeue moves nodes with no allocation, in order, to the end of the other key's queue, and the node says its new bucket.
+    #[test]
+    fn a_requeue_onto_the_same_futex_moves_nothing() {
+        let t = FutexTable::new(LocalBuckets::with_buckets(64));
+        let a = Key::private(1, 0x1000);
+        for w in 1..=3 {
+            t.wait(a, w);
+        }
+        assert_eq!(
+            t.requeue((a, a), (1, u64::MAX), || true, |_| {}),
+            Some((1, 0))
+        );
+        assert_eq!(t.len(), 2);
+    }
+
     #[test]
     fn a_requeue_moves_the_oldest_in_order_and_the_node_knows_its_bucket() {
         let t = FutexTable::new(LocalBuckets::with_buckets(256));

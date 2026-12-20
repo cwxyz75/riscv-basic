@@ -410,6 +410,9 @@ impl PiFutexes {
             self.file(n, h, id);
         }
         me.end_with(crate::futex::QUEUED);
+        // (a change of priority between the read above and the store just made found the node not queued and marked nothing: look again now that it is, with the bucket
+        // lock and the graph still ours; a change after this look finds it queued and marks it)
+        self.refile((n, d), me);
     }
 
     /// `futex_unlock_pi` by `me`: the lock goes to the head of the queue, or the word becomes 0. Allocates nothing; the changes go to `sink`.
