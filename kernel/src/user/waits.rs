@@ -229,11 +229,25 @@ fn wait_report(seen: Result<u32, Status>, w: &ksys::ObjectWait) -> Reply {
 
 /// The futex buckets (L14): `max(64, next_pow2(16 * harts))` locks of class `Futex` (OD298), made once at boot (`init_futex_buckets`, after the harts are
 /// counted), a key to its bucket by hash. A bucket's lock is taken alone, except by `futex_requeue` (OF4), which holds two, the lower index first (the
-/// lock's instance is the bucket's index, and the checker admits two of the class only in ascending order). The count of requeues that moved a sleeper
-/// is beside them: a sleeper that looks for itself after one reads it (`kcore::futex`).
+/// lock's instance is the bucket's index, and the checker admits two of the class only in ascending order). A sleeper's place is a node in its thread's
+/// record (the thread record's `futex` node), so queueing one allocates nothing (NR10).
 pub(super) struct KBuckets {
     locks: &'static [klock::Spin<kcore::futex::Futexes, crate::lockcheck::Machine>],
-    epoch: kcore::sync::AtomicU64,
+}
+
+/// The futex nodes, reached by their names (`kcore::futex::Nodes`): an address turned back into the node it was made from.
+pub(super) struct KNodes;
+
+static NODES: KNodes = KNodes;
+
+impl kcore::futex::Nodes for KNodes {
+    fn node(&self, id: kcore::futex::NodeId) -> &kcore::futex::FutexNode {
+        // SAFETY: `id` names a node that is linked in a bucket whose lock the caller holds (or the one being linked or just unlinked in that hold): `FutexNode::id_of` exposed
+        // the address of a node in a thread's record (a heap box, `ThreadRec::futex`) that stays where it is for as long as the thread's record lives. A thread's `futex_wait` and
+        // `futex_lock_pi` do not return while their node is linked (the sleep ends only with the node unlinked, by a waker whose last touch is the node's state, or by the
+        // thread's own leave under the bucket's lock), and the node's `Drop` stops a record that is freed while linked. So the node is alive for every look the table makes.
+        unsafe { &*core::ptr::with_exposed_provenance::<kcore::futex::FutexNode>(id) }
+    }
 }
 
 /// The table, once `init_futex_buckets` has made it (a leaked allocation: it lives as long as the kernel).
@@ -258,24 +272,32 @@ pub(super) fn init_futex_buckets(harts: usize) {
     }
     let table = alloc::boxed::Box::leak(alloc::boxed::Box::new(KBuckets {
         locks: alloc::vec::Vec::leak(locks),
-        epoch: kcore::sync::AtomicU64::new(0),
     }));
     let was = FUTEX.swap(table, Ordering::AcqRel);
     assert!(was.is_null(), "the futex buckets are made once");
 }
 
 impl kcore::futex::Buckets for &'static KBuckets {
+    type N = KNodes;
+
+    fn nodes(&self) -> &KNodes {
+        &NODES
+    }
+
     fn count(&self) -> usize {
         self.locks.len()
+    }
+
+    /// The longest walk of a bucket's list of key heads this hart has made (`debug_stat` 411): one atomic of the hart's own record, written only by it.
+    fn walked(&self, steps: u32) {
+        crate::percpu::this()
+            .futex_walk_max
+            .fetch_max(steps, Ordering::Relaxed);
     }
 
     #[allow(clippy::indexing_slicing)] // INVARIANT: the table asks for b < count(), the slice's length
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut kcore::futex::Futexes) -> R) -> R {
         f(&mut self.locks[b].lock())
-    }
-
-    fn requeue_epoch(&self) -> &kcore::sync::AtomicU64 {
-        &self.epoch
     }
 }
 
@@ -309,29 +331,36 @@ fn futex_region<R>(f: impl FnOnce() -> R) -> R {
 /// `futex_wait(addr, expected, deadline, flags, bitset)` (S7b, SYSCALLS.md): sleep on the 32-bit word at `addr`
 /// if it still equals `expected`. The word is translated under the caller's `AS` lock and the thread queued (L14); the sleep holds nothing. The
 /// word is read again under the key's bucket lock, with no memory lock held, and the thread is queued in the same step, so a wake that
-/// follows a user-mode store (it takes the same bucket lock) is never lost. A requeue may move the sleeper to another futex: it keeps the
-/// `mark` the queueing returned, by which the table finds it again (`FutexTable::still_queued`).
+/// follows a user-mode store (it takes the same bucket lock) is never lost. The thread's place in the table is its own node (the thread record's `futex` node), so queueing
+/// allocates nothing and the call is never refused for memory (NR10); a requeue may move the node to another futex, and the node says where it is (`FutexTable::leave_at`).
 pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
     let who = thread::current() as u64;
     let deadline = a[2];
-    let (key, mark) = match futex_region(|| futex_wait_queue(a, who)) {
-        Ok(ksys::FutexCheck::Sleep { key, mark }) => (key, mark),
+    let Some(node) = own_futex_node(who) else {
+        return fail(Status::BadState); // (a kernel thread makes no futex call)
+    };
+    let key = match futex_region(|| futex_wait_queue(a, node)) {
+        Ok(ksys::FutexCheck::Sleep { key }) => key,
         Ok(ksys::FutexCheck::Done(status)) => return fail(status),
         Err(e) => return fail(e),
     };
     // sleep until woken (removed from the table), killed, or the deadline: not on the global queue,
     // only `futex_wake` and a kill wake this thread (by id)
     thread::wait_prepared(
-        || {
-            killed_now().is_some()
-                || interrupted_now()
-                || !futex_table().still_queued(key, mark, who)
-        },
+        || killed_now().is_some() || interrupted_now() || !node.is_queued(),
         || thread::Registered::Yes,
         deadline,
     );
     // still in the table: the deadline (or a kill) ended the wait: leave it
-    irq::off(|| ksys::futex_wait_report(&futex_table(), key, mark, who, take_interrupt))
+    irq::off(|| ksys::futex_wait_report(&futex_table(), key, node, take_interrupt))
+}
+
+/// The calling thread's futex node, armed for a wait (its record's, `None` for a kernel thread). The node is linked only while the thread is in a futex call, so
+/// it is free here.
+pub(super) fn own_futex_node(who: u64) -> Option<&'static kcore::futex::FutexNode> {
+    let node = thread::own_futex()?;
+    node.arm(who);
+    Some(node)
 }
 
 /// `futex_wait`'s translation under the memory locks (a session of its own, let go on return). A frame of its own (KT13).
@@ -343,12 +372,15 @@ fn futex_wait_resolved(
     a: [u64; 6],
 ) -> Result<ksys::FutexWord, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::futex_wait_resolve(s, own, &mut mem, me, (a, futex_table().bucket_count()))
+    ksys::futex_wait_resolve(s, own, &mut mem, me, a)
 }
 
 /// `futex_wait`'s translation and queueing (a frame of its own: KT13).
 #[inline(never)]
-fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
+fn futex_wait_queue(
+    a: [u64; 6],
+    node: &kcore::futex::FutexNode,
+) -> Result<ksys::FutexCheck, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
@@ -356,8 +388,7 @@ fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
     Ok(ksys::futex_wait_enqueue(
         &futex_table(),
         &kmem::DirectMap,
-        me,
-        who,
+        node,
         &w,
     ))
 }
@@ -366,7 +397,6 @@ fn pi_status(e: kcore::pifutex::PiError) -> Status {
     match e {
         kcore::pifutex::PiError::BadState => Status::BadState,
         kcore::pifutex::PiError::NotOwner => Status::AccessDenied,
-        kcore::pifutex::PiError::NoMemory => Status::NoMemory,
         // (a word that kept changing under the call is no answer: the step is made again, `futex_lock_pi`'s and `futex_unlock_pi`'s loops, NR7)
         kcore::pifutex::PiError::Unsettled => {
             debug_assert!(false, "an unsettled word is made again, never answered");
@@ -438,6 +468,9 @@ fn pi_lock_step(
     who: Tid,
     deadline: u64,
 ) -> Result<PiStep, Status> {
+    let Some(node) = own_futex_node(who) else {
+        return Err(Status::BadState);
+    };
     let word = kmem::PhysWord(w.pa);
     let key = w.key;
     // (the answer for the owner the word names is asked once a step, not once a try: the step may go round its tries sixteen times against a word that keeps
@@ -451,19 +484,21 @@ fn pi_lock_step(
             o
         }
     };
-    let r = futex_table().with_key(key, |f| {
-        let r = thread::pi_op(|d, sink| {
-            match f.pi.lock(d, &word, key, who, live, deadline != 0, sink) {
+    // (waiters the call ends because the word and the record have come apart are woken as it goes, with the bucket lock held)
+    let r = futex_table().with_key(key, |f, n| {
+        thread::pi_op(|d, sink| {
+            let out = (sink, &mut thread::wake_many_quiet as &mut dyn FnMut(&[Tid]));
+            match f
+                .pi
+                .lock((n, d), &word, key, node, live, deadline != 0, out)
+            {
                 Ok(kcore::pifutex::Lock::Acquired) => Ok(PiStep::Done(Some(true))),
                 Ok(kcore::pifutex::Lock::WouldBlock) => Ok(PiStep::Done(None)),
                 Ok(kcore::pifutex::Lock::Blocked) => Ok(PiStep::Done(Some(false))),
                 Err(kcore::pifutex::PiError::Unsettled) => Ok(PiStep::Unsettled),
                 Err(e) => Err(e),
             }
-        });
-        // (waiters the call ended because the word and the record had come apart: woken with the bucket lock held)
-        f.pi.drain_wake_into(thread::wake_many_quiet);
-        r
+        })
     });
     r.map_err(pi_status)
 }
@@ -473,19 +508,20 @@ fn pi_lock_step(
 fn pi_unlock_step(w: &ksys::PiWord, who: Tid) -> Result<bool, Status> {
     let word = kmem::PhysWord(w.pa);
     let key = w.key;
-    let r = futex_table().with_key(key, |f| {
-        let r = thread::pi_op(|d, sink| match f.pi.unlock(d, &word, key, who, sink) {
-            Ok(kcore::pifutex::Unlock::Handed { to }) => {
-                // (the wake is issued with the bucket lock held, as `futex_wake` does)
-                thread::wake_many_quiet(&[to]);
-                Ok(true)
+    let r = futex_table().with_key(key, |f, n| {
+        thread::pi_op(|d, sink| {
+            let out = (sink, &mut thread::wake_many_quiet as &mut dyn FnMut(&[Tid]));
+            match f.pi.unlock((n, d), &word, key, who, out) {
+                Ok(kcore::pifutex::Unlock::Handed { to }) => {
+                    // (the wake is issued with the bucket lock held, as `futex_wake` does)
+                    thread::wake_many_quiet(&[to]);
+                    Ok(true)
+                }
+                Ok(kcore::pifutex::Unlock::Free) => Ok(true),
+                Err(kcore::pifutex::PiError::Unsettled) => Ok(false),
+                Err(e) => Err(e),
             }
-            Ok(kcore::pifutex::Unlock::Free) => Ok(true),
-            Err(kcore::pifutex::PiError::Unsettled) => Ok(false),
-            Err(e) => Err(e),
-        });
-        f.pi.drain_wake_into(thread::wake_many_quiet);
-        r
+        })
     });
     r.map_err(pi_status)
 }
@@ -534,17 +570,34 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
         None => return fail(Status::TimedOut),
         Some(false) => {}
     }
-    thread::wait_prepared(
-        || {
-            killed_now().is_some()
-                || interrupted_now()
-                || !futex_table().with_key(key, |f| f.pi.still_waiting(who))
-        },
-        || thread::Registered::Yes,
-        deadline,
-    );
+    // (queued by the step, which armed it)
+    let Some(node) = thread::own_futex() else {
+        return fail(Status::BadState);
+    };
+    loop {
+        thread::wait_prepared(
+            || {
+                killed_now().is_some()
+                    || interrupted_now()
+                    || !node.is_queued()
+                    // (NR10: a change of this thread's effective priority marked its node: it files itself again, below)
+                    || node.is_stale()
+            },
+            || thread::Registered::Yes,
+            deadline,
+        );
+        // (woken to be filed again, with the wait not over: file, and sleep again for the same deadline)
+        if !(node.is_queued() && node.is_stale())
+            || killed_now().is_some()
+            || interrupted_now()
+            || thread::now_ns() >= deadline
+        {
+            break;
+        }
+        futex_region(|| pi_refile(key, node));
+    }
     // how it ended: the owner handed the lock over or died (an outcome waits for us), or we give up (a deadline, a kill, an interrupt)
-    let ended = futex_region(|| pi_ended(who, a[0], key));
+    let ended = futex_region(|| pi_ended(node, a[0], key));
     match ended {
         Some(kcore::pifutex::Outcome::Granted) => Ok((None, None)),
         Some(kcore::pifutex::Outcome::Died) => fail(Status::BadState),
@@ -553,11 +606,22 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     }
 }
 
+/// A queued PI waiter files itself again at its effective priority now (NR10): its node was marked when a change of priority reached the thread. Its own bucket's
+/// lock and the donation graph's, nothing else, so a change of priority never takes a second bucket lock.
+#[inline(never)]
+fn pi_refile(key: Key, node: &kcore::futex::FutexNode) {
+    futex_table().with_key(key, |f, n| thread::pi_op(|d, _| f.pi.refile((n, d), node)));
+}
+
 /// How the wait of `who` on the PI futex `key` (the word at `addr`) ended, with no `OBJ0` (a `SHARED` word too: it is only translated); if it gives up, it leaves the queue, and the last to leave
 /// clears the word's `WAITERS` bit (T258): the word is found first, **translated only**, under the caller's `AS` lock (the caller of a process that is
 /// going finds none: the bit stays, and the owner's next unlock falls to the kernel once), and the bucket lock and the donation graph's come after it.
 #[inline(never)]
-fn pi_ended(who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
+fn pi_ended(
+    node: &kcore::futex::FutexNode,
+    addr: u64,
+    key: Key,
+) -> Option<kcore::pifutex::Outcome> {
     let s = super::shared();
     let me = caller().ok();
     let own = me.map(|m| AsLocks::one(s, m));
@@ -571,12 +635,12 @@ fn pi_ended(who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
         _ => None,
     };
     let word = word.map(|w| kmem::PhysWord(w.pa));
-    futex_table().with_key(key, |f| {
-        if f.pi.still_waiting(who) {
-            thread::pi_op(|d, sink| f.pi.cancel(d, who, word.as_ref(), sink));
+    futex_table().with_key(key, |f, n| {
+        if node.is_queued() {
+            thread::pi_op(|d, sink| f.pi.cancel((n, d), node, word.as_ref(), sink));
             None
         } else {
-            f.pi.take_outcome(who)
+            kcore::pifutex::PiFutexes::take_outcome(node)
         }
     })
 }
@@ -644,10 +708,11 @@ fn pi_owner_ended(s: &ksys::Shared, (tid, pid): (Tid, u64), donor: Tid, key: Key
     let mut own = AsLocks::one(s, pid);
     let word = pi_word_of(s, &mut own, pid, key);
     let value = word.map(|w| kcore::pifutex::Word::load(&kmem::PhysWord(w.pa)));
-    let poison = futex_table().with_key(key, |f| {
-        let p = thread::pi_op(|d, sink| f.pi.owner_died_one(d, (tid, donor), key, value, sink));
-        f.pi.drain_wake_into(thread::wake_many_quiet);
-        p
+    let poison = futex_table().with_key(key, |f, n| {
+        thread::pi_op(|d, sink| {
+            let out = (sink, &mut thread::wake_many_quiet as &mut dyn FnMut(&[Tid]));
+            f.pi.owner_died_one((n, d), (tid, donor), key, value, out)
+        })
     });
     if let (true, Some(w)) = (poison, word) {
         // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The `AS` lock is held

@@ -3,14 +3,16 @@
 //! an owner in a process that does not map the word writable (never did, or protected it read-only since) is not lent a priority: the lock answers BAD_STATE
 //! and poisons the word.
 mod common;
+#[path = "common/pirig.rs"]
+mod pirig;
 use common::FakeMem;
 use kcore::aspace::{AddressSpace, Vmos};
-use kcore::donate::host::HostGraph;
 use kcore::frame::FrameDb;
 use kcore::job::Jobs;
 use kcore::pagetable::{PageTable, Perms};
-use kcore::pifutex::{Lock, Owner, PiError, PiFutexes, Unlock, Word, OWNER_DIED};
+use kcore::pifutex::{Lock, Owner, PiError, Unlock, Word, OWNER_DIED};
 use kcore::Mm;
+use pirig::Rig;
 use std::cell::Cell;
 
 const PAGE: u64 = 4096;
@@ -91,37 +93,29 @@ fn rw() -> Perms {
 #[test]
 fn an_owner_in_a_third_process_that_maps_the_word_writable_is_accepted_with_no_recheck() {
     let m = machine([rw(), rw(), rw()]);
-    let (mut d, mut pi) = (HostGraph::new(), PiFutexes::new());
-    for t in [11, 12, 21, 31] {
-        d.add(t, 5);
-    }
+    let mut rig = Rig::new(&[(11, 5), (12, 5), (21, 5), (31, 5)]);
     let w = W(Cell::new(0));
     let key = (m.vmo.uid, 0x40);
     let live = m.live(0x40);
-    let sink = &mut |_| {};
-    assert_eq!(
-        pi.lock(&d, &w, key, 11, &live, true, sink),
-        Ok(Lock::Acquired)
-    );
+    assert_eq!(rig.lock(&w, key, 11, &live, true), Ok(Lock::Acquired));
     // the owner (process 1) is in a process neither of the first two waiters is in, and in the same one as the third
     for t in [21, 31, 12] {
         assert_eq!(
-            pi.lock(&d, &w, key, t, &live, true, sink),
+            rig.lock(&w, key, t, &live, true),
             Ok(Lock::Blocked),
             "thread {t}"
         );
     }
     // the lock passes 11 -> 21 (process 2) -> 31 (process 3) -> 12 (process 1) -> free
     for (owner, next) in [(11, Some(21)), (21, Some(31)), (31, Some(12)), (12, None)] {
-        match (pi.unlock(&d, &w, key, owner, sink), next) {
+        match (rig.unlock(&w, key, owner), next) {
             (Ok(Unlock::Handed { to }), Some(n)) => assert_eq!(to, n),
             (Ok(Unlock::Free), None) => {}
             (r, n) => panic!("unlock by {owner}: {r:?}, wanted {n:?}"),
         }
     }
     assert_eq!(w.0.get(), 0);
-    d.audit().unwrap();
-    pi.audit(&d).unwrap();
+    rig.audit().unwrap();
 }
 
 /// An owner in a process that does not map the word writable (a read-only mapping, or none) is not lent a priority: BAD_STATE, the word poisoned. A
@@ -129,23 +123,19 @@ fn an_owner_in_a_third_process_that_maps_the_word_writable_is_accepted_with_no_r
 #[test]
 fn an_owner_in_a_process_that_does_not_map_the_word_writable_is_bad_state() {
     let mut m = machine([rw(), rw(), Perms::R.user()]);
-    let (mut d, mut pi) = (HostGraph::new(), PiFutexes::new());
-    for t in [11, 21, 31] {
-        d.add(t, 5);
-    }
-    let sink = &mut |_| {};
+    let mut rig = Rig::new(&[(11, 5), (21, 5), (31, 5)]);
     // the word names thread 31, whose process maps it read-only
     let w = W(Cell::new(31));
     let key = (m.vmo.uid, 0x40);
     assert_eq!(
-        pi.lock(&d, &w, key, 21, m.live(0x40), true, sink),
+        rig.lock(&w, key, 21, m.live(0x40), true),
         Err(PiError::BadState)
     );
     assert!(w.0.get() & OWNER_DIED != 0, "the word is poisoned");
     // process 2 owns it, then protects its mapping read-only: the next locker finds no owner, and the word is poisoned
     let w = W(Cell::new(0));
     assert_eq!(
-        pi.lock(&d, &w, key, 21, m.live(0x40), true, sink),
+        rig.lock(&w, key, 21, m.live(0x40), true),
         Ok(Lock::Acquired)
     );
     let (mm, vmos, jobs) = (&mut m.mm, &mut m.vmos, &mut m.jobs);
@@ -153,7 +143,7 @@ fn an_owner_in_a_process_that_does_not_map_the_word_writable_is_bad_state() {
         .protect_range(mm, vmos, jobs, AT + 16 * PAGE, 4 * PAGE, Perms::R.user())
         .unwrap();
     assert_eq!(
-        pi.lock(&d, &w, key, 11, m.live(0x40), true, sink),
+        rig.lock(&w, key, 11, m.live(0x40), true),
         Err(PiError::BadState)
     );
     assert!(w.0.get() & OWNER_DIED != 0);

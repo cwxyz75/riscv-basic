@@ -257,9 +257,9 @@ pub fn port_wait_many_report(
 /// What `futex_wait` decided before sleeping.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FutexCheck {
-    /// The thread is on the futex's queue: sleep until it is removed, a kill, an interrupt or the deadline. The key and the mark are what
-    /// `futex_wait_report` and the sleep's test need (a requeue may have moved the thread to another futex: the table finds it by the mark).
-    Sleep { key: Key, mark: u64 },
+    /// The thread is on the futex's queue: sleep until it is removed, a kill, an interrupt or the deadline. The key is what `futex_wait_report` and the
+    /// sleep's test need (a requeue may have moved the thread to another futex: its node says where it is, and the key it queued on says whether it moved).
+    Sleep { key: Key },
     /// Do not sleep: the call's result.
     Done(Status),
 }
@@ -375,9 +375,6 @@ pub struct FutexWord {
     pub deadline: u64,
     /// The bits the sleeper answers to (`futex_wake`'s bitset).
     pub mask: u32,
-    /// The process's index of the buckets it sleeps in, made here if it is the process's first wait (KSC3): the room the enqueue needs for it, so that the
-    /// enqueue allocates nothing for it, and the end of the process finds its sleepers by it.
-    pub index: alloc::sync::Arc<kcore::futex::ProcIndex>,
 }
 
 /// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the memory locks, which are let go before the second
@@ -390,12 +387,12 @@ pub fn futex_wait_resolve<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    (a, buckets): ([u64; 6], usize),
+    a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     if !us.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
-    futex_wait_resolve_in(spaces.get_mut(me), mem, me, (a, buckets))
+    futex_wait_resolve_in(spaces.get_mut(me), mem, me, a)
 }
 
 /// The futex a wait is on: a shared wait's key is made from its mapping (readable, stable), a private one's from the process and the address. A frame of its
@@ -435,7 +432,7 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
     space: &mut kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    (a, buckets): ([u64; 6], usize),
+    a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     let (addr, expected, deadline) = (a[0], a[1], a[2]);
     let fl = futex_flags(a[3], a[4], true)?;
@@ -444,8 +441,6 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
     }
     let key = wait_key(space, mem, me, addr, fl.shared)?;
     let pa = kcore::usercopy::resolve_user_word_in(space, mem, addr)?;
-    // (the process's index of its futex buckets: the one reportable allocation of a wait, made where it can be refused, KT9)
-    let index = space.futex_index(buckets).map_err(|_| Status::NoMemory)?;
     Ok(FutexWord {
         addr,
         key,
@@ -453,7 +448,6 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
         expected: expected as u32,
         deadline,
         mask: fl.mask,
-        index,
     })
 }
 
@@ -464,12 +458,12 @@ fn read_word<M: PhysMem>(mem: &M, pa: u64) -> u32 {
 }
 
 /// Second half: under the key's bucket lock (no memory lock held: `FUTEX` is before them), compare the word with `expected` and queue the
-/// thread, one step, so that a wake after a user-mode store (which takes the same lock) is never lost. `who` is the thread's id.
+/// thread, one step, so that a wake after a user-mode store (which takes the same lock) is never lost. `node` is the thread's own futex node, **armed** for it
+/// (`FutexNode::arm`): queueing allocates nothing, so a wait that decides to sleep is never refused for want of memory (NR10).
 pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &M,
-    me: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
     w: &FutexWord,
 ) -> FutexCheck {
     if w.deadline == 0 {
@@ -482,13 +476,10 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
             },
         );
     }
-    match table.enqueue_indexed(w.key, (me, w.mask), who, Some(&w.index), || {
-        read_word(mem, w.pa) == w.expected
-    }) {
-        Ok(Some(mark)) => FutexCheck::Sleep { key: w.key, mark },
-        Ok(None) => FutexCheck::Done(Status::ShouldWait), // the word changed: do not sleep
-        // (KT9: the queue entry could not be made, so the thread is not asleep: a call that decides to sleep is where running out is reported)
-        Err(_) => FutexCheck::Done(Status::NoMemory),
+    if table.enqueue_if(w.key, w.mask, node, || read_word(mem, w.pa) == w.expected) {
+        FutexCheck::Sleep { key: w.key }
+    } else {
+        FutexCheck::Done(Status::ShouldWait) // the word changed: do not sleep
     }
 }
 
@@ -499,22 +490,21 @@ pub fn futex_wait_check<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
     a: [u64; 6],
 ) -> Result<FutexCheck, Status> {
-    let w = futex_wait_resolve(us, spaces, mem, me, (a, table.bucket_count()))?;
-    Ok(futex_wait_enqueue(table, &mem.mm().mem, me, who, &w))
+    let w = futex_wait_resolve(us, spaces, mem, me, a)?;
+    Ok(futex_wait_enqueue(table, &mem.mm().mem, node, &w))
 }
 
 /// How `futex_wait` reports once the sleep is over: still in the table means the deadline (or a kill or an interrupt) ended it.
 pub fn futex_wait_report<B: Buckets>(
     table: &FutexTable<B>,
     key: Key,
-    mark: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    let timed_out = table.leave(key, mark, who);
+    let timed_out = table.leave(key, node);
     if timed_out && take_interrupt() {
         fail(Status::Interrupted)
     } else if timed_out {
@@ -946,24 +936,22 @@ pub fn futex_requeue_resolve_in<M: PhysMem>(
 
 /// Second half: with both buckets locked (in key order), if the first word still holds `expected`, wake up to `wake` sleepers of the first futex and move
 /// up to `requeue` of the rest to the second (they keep their bitsets and their places in line). Returns `(woken, requeued)`; SHOULD_WAIT when the word
-/// has changed (nothing is done: the caller's view of the futex is out of date). When the destination has no room the call ends early: it succeeds
-/// with the counts of what it did (the caller compares them with what it expected), and NO_MEMORY only when it woke nobody and moved nobody.
+/// has changed (nothing is done: the caller's view of the futex is out of date). A move allocates nothing, so every sleeper asked for moves and the call is
+/// never refused for want of memory (NR10).
 pub fn futex_requeue<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &M,
     w: &RequeueWord,
     wake: impl FnMut(&[u64]),
 ) -> Result<(usize, usize), Status> {
-    match table.requeue(
-        w.keys,
-        (w.wake, w.requeue),
-        || read_word(mem, w.pa) == w.expected,
-        wake,
-    ) {
-        Ok(Some(counts)) => Ok(counts),
-        Ok(None) => Err(Status::ShouldWait),
-        Err(_) => Err(Status::NoMemory),
-    }
+    table
+        .requeue(
+            w.keys,
+            (w.wake, w.requeue),
+            || read_word(mem, w.pa) == w.expected,
+            wake,
+        )
+        .ok_or(Status::ShouldWait)
 }
 
 // ---- channel_call ----

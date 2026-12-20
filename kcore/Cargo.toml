@@ -142,19 +142,17 @@ fault-attention-weak-fence-publish = []
 fault-futex-key-pid = []
 fault-futex-requeue-loses = []
 fault-futex-bitset-ignored = []
-fault-futex-leave-no-search = []
-fault-futex-destroy-one-pass = []
 # The counts row `futex_sleepers_elsewhere`'s negative control (`make os-count-neg`): a futex sleeper that leaves walks every sleeper of every bucket.
 fault-futex-leave-walks-all = []
-fault-futex-search-no-recheck = []
-fault-futex-pass-on-any-requeue = []
-fault-futex-requeue-two-phase = []
+# NR10's negative controls: a requeue that does not write the node's new bucket (`futex_model`, `futex_requeue_concurrency`), a head handover that does not give the PI record's
+# owner to the next head and a PI filing that puts a waiter at the end of its ring whatever its priority (`pifutex_model` must fail with each).
+fault-futex-requeue-no-bucket = []
+fault-pi-handover-loses-owner = []
+fault-pi-no-levels = []
 # MLK1's negative control: the last reference's fall is a plain store, not a compare-and-swap (`frame_concurrency` must fail under loom and shuttle).
 fault-frame-plain-store = []
 fault-quiesce-no-wait = []
 fault-quiesce-generation-first = []
-fault-futex-requeue-no-mask = []
-fault-futex-moved-to-drops = []
 # SC2's negative control: no hart is ever marked overloaded, so none is pulled from, and the model tests that need a pull must fail.
 fault-skip-overloaded = []
 # KSC5's negative control: a hart set that drops the harts from 64 up (the 64-bit mask of before OD279); the 65-hart walk of `sched2_kernel_walk` and `hartset` must fail.

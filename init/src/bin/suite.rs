@@ -60303,6 +60303,239 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     ended
 }
 
+/// The commit drained: VMOs of 32 MiB, then of a megabyte, then of a page, made in job `j` until the machine's commit ledger has no page left to promise
+/// (`threads_until_the_commit_runs_out_get_no_memory`'s step 2). `vmos` is made before the drain (no page of the suite's own is touched for the first time
+/// while the frames are out); the count made, or the odd status that ended it.
+fn drain_the_commit(j: u64, vmos: &mut [u64]) -> Result<usize, Option<S>> {
+    let mut nv = 0usize;
+    for pages in [8192u64, 256, 1] {
+        while nv < vmos.len() {
+            let v = sys::vmo_create_in(pages, j);
+            match st(v) {
+                Some(S::Ok) => {
+                    vmos[nv] = v.a1 as u64;
+                    nv += 1;
+                }
+                Some(S::NoMemory) => break,
+                other => return Err(other),
+            }
+        }
+    }
+    Ok(nv)
+}
+
+/// The gate the sleepers of the two tests below wait on (an event, signal bit 24), the number that have reached it, and what each futex wait answered (+ 1; 0:
+/// still asleep).
+static NM_GATE: AtomicU64 = AtomicU64::new(0);
+static NM_PARKED: AtomicU64 = AtomicU64::new(0);
+static NM_NEXT: AtomicU64 = AtomicU64::new(0);
+const NM_THREADS: usize = 200;
+static NM_WORDS: [AtomicU32; NM_THREADS] = [const { AtomicU32::new(0) }; NM_THREADS];
+static NM_RESULT: [AtomicU64; NM_THREADS] = [const { AtomicU64::new(0) }; NM_THREADS];
+
+/// A thread that parks at the gate, and then sleeps on a futex word of its own (200 threads, 200 futexes).
+extern "C" fn nm_sleeper(_arg: u64, _tid: u64) -> ! {
+    let i = NM_NEXT.fetch_add(1, Ordering::SeqCst) as usize;
+    NM_PARKED.fetch_add(1, Ordering::SeqCst);
+    sys::object_wait(
+        NM_GATE.load(Ordering::SeqCst),
+        1 << 24,
+        sys::clock_get() + SLOW_MS,
+    );
+    let r = sys::futex_wait(NM_WORDS[i].as_ptr(), 0, sys::clock_get() + SLOW_MS);
+    NM_RESULT[i].store(r.status as u64 + 1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// NR10 (F3, SYSCALLS "futex_wait"): a futex sleeper is queued with no allocation, so the call is never refused for memory. With the machine's commit
+/// drained (no page left to promise, the kernel on its reserve alone), 200 threads that were parked at a gate each sleep on a futex of their own: every one
+/// is queued (`debug_stat` 412 counts the sleepers in the table), none answered, and once the memory is back a wake of each ends its wait with OK.
+fn futex_wait_never_answers_no_memory() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let gate = event()?;
+    NM_GATE.store(gate, Ordering::SeqCst);
+    NM_PARKED.store(0, Ordering::SeqCst);
+    NM_NEXT.store(0, Ordering::SeqCst);
+    for r in &NM_RESULT {
+        r.store(0, Ordering::SeqCst);
+    }
+    let mut ts = Vec::new();
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut nv = 0usize;
+    let mut asleep = 0u64;
+    let mut early = 0usize;
+    let mut drained: Result<usize, Option<S>> = Ok(0);
+    let rec = rt::SpawnArgs {
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(nm_sleeper)
+    };
+    let me = me()?;
+    let r = (|| -> Outcome {
+        for i in 0..NM_THREADS {
+            let t = sys::thread_spawn(me, &rec);
+            ensure!(t.status == 0, "thread_spawn {i}: status {}", t.status);
+            ts.push(t.a1 as u64);
+        }
+        let t0 = sys::clock_get();
+        while NM_PARKED.load(Ordering::SeqCst) < NM_THREADS as u64 {
+            ensure!(
+                sys::clock_get() < t0 + SLOW_MS,
+                "{} of {NM_THREADS} at the gate",
+                NM_PARKED.load(Ordering::SeqCst)
+            );
+            nap(2)?;
+        }
+        nap(5)?;
+        let before = sys::debug_stat(412);
+        // the commit drained, then the gate opened: no page of the suite's own is touched while the frames are out
+        drained = drain_the_commit(j, &mut vmos);
+        if let Ok(n) = drained {
+            nv = n;
+            sys::event_signal(gate, 0, 1 << 24);
+            let t1 = sys::clock_get();
+            while sys::clock_get() < t1 + 60_000 {
+                asleep = sys::debug_stat(412).saturating_sub(before);
+                if asleep >= NM_THREADS as u64 {
+                    break;
+                }
+            }
+            early = NM_RESULT
+                .iter()
+                .filter(|r| r.load(Ordering::SeqCst) != 0)
+                .count();
+        }
+        Ok(())
+    })();
+    // the memory back before anything else (a failure message needs pages of its own)
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    // wake each sleeper (a word of its own), then see what each answered
+    for w in &NM_WORDS {
+        sys::futex_wake(w.as_ptr(), 1);
+    }
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(gate);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r?;
+    ensure!(drained.is_ok(), "the commit drain: {drained:?}");
+    ensure!(
+        nv < vmos.len(),
+        "{nv} VMOs of 32 MiB and the frames are not out"
+    );
+    ensure_eq!(
+        early,
+        0,
+        "futex waits that ended while the memory was out (NO_MEMORY would end one at once)"
+    );
+    ensure!(
+        asleep >= NM_THREADS as u64,
+        "{asleep} of {NM_THREADS} futex sleepers were queued with the memory out"
+    );
+    joined?;
+    for (i, r) in NM_RESULT.iter().enumerate() {
+        ensure_eq!(
+            r.load(Ordering::SeqCst),
+            1,
+            "the answer of sleeper {i} to its wake (OK + 1)"
+        );
+    }
+    Ok(())
+}
+
+/// The mutex of `a_mutex_under_memory_pressure_sleeps` and the count of the threads that went through it.
+static NM_MUTEX: rt::sync::Mutex<u64> = rt::sync::Mutex::new(0);
+
+/// A thread that parks at the gate and then takes the mutex, adds one and lets go.
+extern "C" fn nm_locker(_arg: u64, _tid: u64) -> ! {
+    NM_PARKED.fetch_add(1, Ordering::SeqCst);
+    sys::object_wait(
+        NM_GATE.load(Ordering::SeqCst),
+        1 << 24,
+        sys::clock_get() + SLOW_MS,
+    );
+    *NM_MUTEX.lock() += 1;
+    sys::thread_exit(0)
+}
+
+/// NR10 (F3): a contended `rt` mutex sleeps with no room, instead of spinning on a refusal. The suite holds the mutex, 16 threads wait at a gate and then
+/// take it, the machine's commit is drained, and the gate opens: every one of the 16 is asleep in the futex table (`debug_stat` 412, the sleeper count,
+/// which a spinning waiter would not raise) with the memory out, and when the memory is back and the suite lets go all 16 get through.
+fn a_mutex_under_memory_pressure_sleeps() -> Outcome {
+    const WAITERS: u64 = 16;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let gate = event()?;
+    NM_GATE.store(gate, Ordering::SeqCst);
+    NM_PARKED.store(0, Ordering::SeqCst);
+    let mut ts = Vec::new();
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut nv = 0usize;
+    let mut asleep = 0u64;
+    let mut drained: Result<usize, Option<S>> = Ok(0);
+    let rec = rt::SpawnArgs {
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(nm_locker)
+    };
+    let me = me()?;
+    let mut held = Some(NM_MUTEX.lock());
+    let r = (|| -> Outcome {
+        for i in 0..WAITERS {
+            let t = sys::thread_spawn(me, &rec);
+            ensure!(t.status == 0, "thread_spawn {i}: status {}", t.status);
+            ts.push(t.a1 as u64);
+        }
+        let t0 = sys::clock_get();
+        while NM_PARKED.load(Ordering::SeqCst) < WAITERS {
+            ensure!(
+                sys::clock_get() < t0 + SLOW_MS,
+                "{} of {WAITERS} at the gate",
+                NM_PARKED.load(Ordering::SeqCst)
+            );
+            nap(2)?;
+        }
+        nap(5)?;
+        let before = sys::debug_stat(412);
+        drained = drain_the_commit(j, &mut vmos);
+        if let Ok(n) = drained {
+            nv = n;
+            sys::event_signal(gate, 0, 1 << 24);
+            let t1 = sys::clock_get();
+            while sys::clock_get() < t1 + 60_000 {
+                asleep = sys::debug_stat(412).saturating_sub(before);
+                if asleep >= WAITERS {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })();
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    held.take(); // (let go: the sleepers pass the lock on one by one)
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(gate);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r?;
+    ensure!(drained.is_ok(), "the commit drain: {drained:?}");
+    ensure!(
+        nv < vmos.len(),
+        "{nv} VMOs of 32 MiB and the frames are not out"
+    );
+    ensure!(
+        asleep >= WAITERS,
+        "{asleep} of {WAITERS} lock waiters were asleep in the futex table with the memory out"
+    );
+    joined?;
+    ensure_eq!(*NM_MUTEX.lock(), WAITERS, "the threads that took the lock");
+    *NM_MUTEX.lock() = 0;
+    Ok(())
+}
+
 /// Write `buf` to channel end `x` until a write is refused: how many went, and `None` when the channel filled after one at least (SHOULD_WAIT),
 /// else the status that ended it.
 fn fill_with_messages(x: u64, buf: &[u8]) -> (usize, Option<Option<S>>) {
@@ -65717,6 +65950,14 @@ pub fn app_main() -> i32 {
         (
             "threads_until_the_commit_runs_out_get_no_memory",
             threads_until_the_commit_runs_out_get_no_memory,
+        ),
+        (
+            "futex_wait_never_answers_no_memory",
+            futex_wait_never_answers_no_memory,
+        ),
+        (
+            "a_mutex_under_memory_pressure_sleeps",
+            a_mutex_under_memory_pressure_sleeps,
         ),
         (
             "user_memory_is_refused_before_the_kernel_runs_dry",

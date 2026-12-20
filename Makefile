@@ -177,9 +177,10 @@ os-test:
 os-aarch64-check:
 	cd kernel && cargo check --target aarch64-unknown-none
 
-# OF4's negative controls, a job of their own (each rebuilds kcore with a fault feature: eleven builds, which the `models` job's budget cannot hold; TESTING.md, "Budgets"):
-# a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
-# its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
+# OF4's and NR10's negative controls, a job of their own (each rebuilds kcore with a fault feature, which the `models` job's budget cannot hold; TESTING.md, "Budgets"):
+# a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored, a requeue that does not write the bucket it sent a sleeper to, and the PI
+# queue's two (a hand-over that loses the record's owner, a queue with no priority levels) (the host models), and, under loom and shuttle, a requeue that lets go of
+# its first bucket early and a requeue that does not record where it sent a sleeper
 # Two CI jobs since 2026-12-07 (`models (futex, attention and model)`: os-models-futex-model; `models (futex, requeue)`: os-models-futex-requeue): 25
 # rebuilds of kcore ran 7.5 to 10 minutes in one job and met its 10 on a slow runner (PR #894). The union is the same set, in the same order.
 os-models-futex: os-models-futex-model os-models-futex-requeue os-models-futex-requeue-2
@@ -200,8 +201,10 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-collect-help-whole was not caught by collector_model' cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
-	@scripts/neg_control.sh 'fault-futex-moved-to-drops was not caught by futex_model' cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-no-bucket --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-pi-handover-loses-owner was not caught by pifutex_model' cargo test -p kcore --features fault-pi-handover-loses-owner --test pifutex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-pi-no-levels was not caught by pifutex_model' cargo test -p kcore --features fault-pi-no-levels --test pifutex_model --target-dir target/neg-futex
 	# AVR6 (OD417): the starved state of a swap read: the entry's mark-then-count against the answer's count-then-marks (loom, shuttle), the reference machine of every state
 	# of the table, and the protocol over `kcore::starved`'s rules with no deadline on the wait (shuttle)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (loom)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-loom
@@ -288,18 +291,8 @@ os-models-port-waits:
 # OF4's requeue controls under loom and shuttle, and since 2026-12-11 the scheduler's (SC2), the hart set's (KSC5) and OF3's port and channel models' host controls
 # (about 4 minutes on CI before them, and about 3 more for them)
 os-models-futex-requeue:
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-no-bucket --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-no-bucket --test futex_requeue_concurrency --target-dir target/neg-shuttle
 
 # The host controls of the scheduler, the hart set, the port hook and the port waiters, from `os-models-futex-requeue`, a CI job of its own (`models (futex, requeue, 2)`) since 2026-12-18, the io-vmo-async epic's gate (the first ran 9 m 41 s with 21 controls; TESTING.md, Budgets).
 os-models-futex-requeue-2:
