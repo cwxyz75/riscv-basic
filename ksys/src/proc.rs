@@ -4312,10 +4312,9 @@ fn clone_check<M: PhysMem, X: Machine>(
     )
 }
 
-/// `clone_check` without the V1 checks of the region's VMO (the stranger look and the busy check): what the plan and the check before the final section need is the
-/// region's shape and the target's room, and the call itself says whether the VMO may be cloned. A look is a budgeted walk kept in the family only while it is `More`: a
-/// plan that asked it too would finish it, restart it in the next step and never leave the budget to the call that has to answer it (NR9). `vmo_job` is the target's,
-/// which the plan's users do not read. A frame of its own (KT13).
+/// `clone_check` without the stranger look of the V1 checks (everything else is checked: the VMO's job, a stranger's mapping of a SHARE, the hold of a range call, so a
+/// refusal comes before any table is built, in the order SYSCALLS lists). A look is a budgeted walk kept in the family only while it is `More`: a plan that asked it too would
+/// finish it, restart it in the next step and never leave the budget to the call that has to answer it (NR9). A frame of its own (KT13).
 #[inline(never)]
 fn clone_shape<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
@@ -4386,11 +4385,7 @@ fn clone_jobs<M: PhysMem>(
     (caller_job, snapshot, v1): (JobId, bool, bool),
 ) -> Result<(JobId, JobId), Status> {
     let target_job = clone_room(procs, spaces, mem.ledger(), tpid, (vaddr, region.pages))?;
-    let vmo_job = if v1 {
-        clone_v1(procs, mem, region, (caller_job, target_job), snapshot)?
-    } else {
-        target_job
-    };
+    let vmo_job = clone_v1(procs, mem, region, (caller_job, target_job), (snapshot, v1))?;
     Ok((target_job, vmo_job))
 }
 
@@ -4504,7 +4499,7 @@ fn clone_v1<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     region: &kcore::aspace::RegionInfo,
     (caller_job, target_job): (JobId, JobId),
-    snapshot: bool,
+    (snapshot, look): (bool, bool),
 ) -> Result<JobId, Status> {
     let vmos = &mut *mem.fam(region.vmo).vmos;
     let vid = region.vmo;
@@ -4515,7 +4510,11 @@ fn clone_v1<M: PhysMem>(
             return Err(Status::AccessDenied);
         }
         // (V1, as `vmo_create_child`)
-        stranger_verdict(procs, vmos, vid, (0, u64::MAX), vmo_job)?;
+        // (the stranger look is the call's own: a plan that asked it too would finish it and restart it in the next step, so it is not left to run out of budget over and
+        // over, NR9; every other refusal is decided before any table is built, as `map_plan_held` does for a map)
+        if look {
+            stranger_verdict(procs, vmos, vid, (0, u64::MAX), vmo_job)?;
+        }
     } else if vmo_job != caller_job
         && vmo_job != target_job
         && !vmos.stranger_may_map(vid.id, region.vmo_page, region.pages)

@@ -1122,7 +1122,9 @@ fn process_map_rounds(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Re
         match map_attempt(cx, n, a, &mut taken) {
             Attempt::Done(r) => return r,
             Attempt::Small => {
-                // (NR9: a small call that plans after all, a VMO grown or a region changed since `map_plan`, is planned again as a large one)
+                // (NR9: a small call that plans after all, a VMO grown or a region changed since `map_plan`, is planned again as a large one. The round repeats only
+                // because another thread changed the call's VMO, region or handles between the plan and the call: the plan and the check before the final section take no
+                // stranger look (`clone_shape`), so this call's own work cannot make the next round differ, and each repeat is that thread's progress, as every round here)
                 match mem_table_run(cx, n, a) {
                     (_, true) => irq::window(),
                     (r, false) => return r,
