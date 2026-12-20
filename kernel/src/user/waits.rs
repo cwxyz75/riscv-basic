@@ -542,9 +542,12 @@ fn pi_lock_section(a: [u64; 6], who: Tid) -> Result<Option<(Key, Option<bool>)>,
     })
 }
 
-/// A kill or `thread_interrupt` ends a PI call that is making its step again (`ksys::pi_make_again`).
-fn pi_ended_by_signal() -> bool {
-    take_interrupt() || killed_now().is_some()
+/// A PI call whose step found the word changing under every try changed nothing: it posts the need to settle (`Need::Settle`, with its deadline) and answers the
+/// refusal carrier, and the trap's one remake loop passes a preemption point, ends the call on a kill, an interrupt or the deadline, and makes it again (NR7, NR9).
+#[inline(never)]
+fn pi_unsettled(deadline: Option<u64>) -> Reply {
+    crate::vmofam::put_need(ksys::settle_need(deadline));
+    fail(ksys::refuse())
 }
 
 /// `futex_lock_pi(addr, deadline, flags)` (L23, SYSCALLS.md): own the lock word at `addr`, or wait for it while lending the caller's priority to its owner.
@@ -554,15 +557,10 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     let deadline = a[1];
     // translate the word (for writing), then, under its bucket lock and the donation graph's, take it, queue, or (a poll)
     // find it held. A poll is decided here and nothing is queued, so a hand-over cannot land between a queue and a cancel.
-    // (a word that other threads keep storing to is tried again here, with every lock let go and a preemption point between the tries; NR7)
-    let (key, acquired) = match ksys::pi_make_again(
-        Some(deadline),
-        || futex_region(|| pi_lock_section(a, who)),
-        irq::window,
-        pi_ended_by_signal,
-        thread::now_ns,
-    ) {
-        Ok(step) => step,
+    // (a word that other threads keep storing to is made again by the trap's remake loop, with every lock let go and a preemption point between the tries; NR7, NR9)
+    let (key, acquired) = match futex_region(|| pi_lock_section(a, who)) {
+        Ok(Some(step)) => step,
+        Ok(None) => return pi_unsettled(Some(deadline)),
         Err(e) => return fail(e),
     };
     match acquired {
@@ -647,18 +645,14 @@ fn pi_ended(
 }
 
 /// `futex_unlock_pi(addr, flags)`: hand the lock to the waiter with the best effective priority (waking it), or free it. A word that other threads keep
-/// storing to is tried again here (NR7), with every lock let go and a preemption point between the tries; a kill or `thread_interrupt` ends the call.
+/// storing to is made again by the trap's remake loop (NR7, NR9), with every lock let go and a preemption point between the tries; a kill or `thread_interrupt` ends the call.
 pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     let who = thread::current();
-    ksys::pi_make_again(
-        None,
-        || futex_region(|| pi_unlock(a, who)).map(|done| done.then_some(())),
-        irq::window,
-        pi_ended_by_signal,
-        thread::now_ns,
-    )
-    .map(|()| (None, None))
-    .map_err(|e| (e, None, None))
+    match futex_region(|| pi_unlock(a, who)) {
+        Ok(true) => Ok((None, None)),
+        Ok(false) => pi_unsettled(None),
+        Err(e) => fail(e),
+    }
 }
 
 /// `futex_unlock_pi`'s step (a frame of its own: KT13). `false`: the word kept changing and nothing changed.
@@ -1158,12 +1152,12 @@ fn reply_wait_read(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<ksys::Re
 }
 
 /// The wait half of a `channel_reply_wait` whose message **was sent**: `port_wait_many`, its answer with `a2` 1. Nothing past this point may answer
-/// RETRY (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
+/// a refusal (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
 /// is waited for **here** and the wait made again.
 pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let r = loop {
         let r = port_wait_many(cx, a);
-        if !matches!(&r, Err((Status::Retry, _, _))) {
+        if !refused_with_need(&r) {
             break r;
         }
         match need_wait_in_call() {
@@ -1178,18 +1172,17 @@ pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
     }
 }
 
-/// What a RETRY of a call that **cannot be made again** (its request was sent: `channel_call`'s reply half, `channel_reply_wait`'s wait half) asked for, waited for
+/// What a refusal (the carrier, `ksys::refuse`, with its need posted) of a call that **cannot be made again** (its request was sent: `channel_call`'s reply half, `channel_reply_wait`'s wait half) asked for, waited for
 /// with the thread's own need, as the trap's remake loop waits (`trap::need_restart`): a page of a pager's VMO, a walk's fence, a bounded look's preemption point,
 /// the end of a REPLACE that holds the range a copy meets (NR6).
-/// `Ok`: look again. `Err`: the call's answer (the pager's failure, INTERRUPTED for an interrupt or a kill). A RETRY with **no need** is a bug (a copy that stops
-/// for a page, a fence or a look always posts one, and nothing else answers RETRY here): it is BAD_STATE (the kernel has no IO_ERROR status), never RETRY, which the caller could not tell from "send the
-/// request again" (NR1).
+/// `Ok`: look again. `Err`: the call's answer (the pager's failure, INTERRUPTED for an interrupt or a kill). A refusal with **no need** is a bug (a copy that stops
+/// for a page, a fence or a look always posts one, and the caller checks for one): it is BAD_STATE (the kernel has no IO_ERROR status) (NR1).
 #[inline(never)]
 fn need_wait_in_call() -> Result<(), Status> {
     let Some(need) = crate::vmofam::take_need() else {
         debug_assert!(
             false,
-            "a RETRY after a request was sent, with no need posted (NR1)"
+            "a refusal after a request was sent, with no need posted (NR1)"
         );
         return Err(Status::BadState);
     };
@@ -1229,7 +1222,17 @@ fn need_wait_in_call() -> Result<(), Status> {
                 super::spaceop::Waited::Own => Err(Status::BadState),
             }
         }
+        // (a PI call's need: the futex calls send no request and wait for no reply, so none reaches this wait)
+        kcore::aspace::NeedKind::Settle { .. } => {
+            debug_assert!(false, "a settle need after a request was sent (NR9)");
+            Err(Status::BadState)
+        }
     }
+}
+
+/// Did a call that **cannot be made again** answer the refusal carrier with a need posted (`ksys::refuse`, NR9)? Then `need_wait_in_call` waits for it.
+fn refused_with_need(r: &Reply) -> bool {
+    matches!(r, Err((s, _, _)) if *s == ksys::refuse()) && crate::vmofam::need_pending_mine()
 }
 
 /// `channel_call(channel, record)` with no `OBJ0` (ORG4): the request sent, the reply waited for and taken.
@@ -1471,7 +1474,7 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
-        if matches!(&r, Err((Status::Retry, _, _))) {
+        if refused_with_need(&r) {
             // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
             thread::pi_call_end(me);
             match need_wait_in_call() {

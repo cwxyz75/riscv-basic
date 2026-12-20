@@ -277,20 +277,15 @@ impl Drop for Net {
 /// Take the endpoint event that is queued, if there is one.
 fn try_event(ch: u64) -> Result<Option<Vec<u8>>, NetError> {
     let mut buf = alloc::vec![0u8; 2048];
-    loop {
-        let rd = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-        if rd.status == Status::Retry.code() {
-            continue; // (AC6: a page a pager owed arrived; nothing was taken: read again)
-        }
-        if rd.status == Status::ShouldWait.code() {
-            return Ok(None);
-        }
-        if rd.status != 0 {
-            return Err(NetError::Closed);
-        }
-        buf.truncate(rd.a1);
-        return Ok(Some(buf));
+    let rd = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    if rd.status == Status::ShouldWait.code() {
+        return Ok(None);
     }
+    if rd.status != 0 {
+        return Err(NetError::Closed);
+    }
+    buf.truncate(rd.a1);
+    Ok(Some(buf))
 }
 
 /// Wait until an endpoint's channel has something (or its peer is gone): whether the peer is gone.
@@ -809,9 +804,6 @@ impl Stream {
                 core::ptr::null_mut(),
                 0,
             );
-            if rd.status == Status::Retry.code() {
-                continue; // (AC6: nothing was taken: read again)
-            }
             if rd.status == Status::ShouldWait.code() {
                 if !gone && sys::object_signals(self.ch).a1 as u32 & signals::PEER_CLOSED != 0 {
                     // the peer may have written its last notice between the read and the look: read again
@@ -950,8 +942,6 @@ impl Stream {
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => return Ok(r.a1),
                 Some(Status::Ok) => return Ok(0),
-                // (AC6: nothing was taken: call again now)
-                Some(Status::Retry) => {}
                 Some(Status::ShouldWait) => {
                     let w = sys::object_wait(
                         self.sock,
@@ -991,8 +981,6 @@ impl Stream {
             let w = sys::socket_write(self.sock, data.as_ptr(), n);
             match w.status() {
                 Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
-                // (AC6: nothing was written: call again now)
-                Some(Status::Retry) => {}
                 Some(Status::Ok) | Some(Status::ShouldWait) => {
                     let o = sys::object_wait(
                         self.sock,
@@ -1017,19 +1005,15 @@ impl Stream {
     /// (the socket stays writable, so a caller that took it for no room would wait for a rise that never comes).
     pub fn try_write(&self, data: &[u8]) -> Result<usize, NetError> {
         let n = data.len().min(abi::limits::SOCKET_BUFFER);
-        loop {
-            let w = sys::socket_write(self.sock, data.as_ptr(), n);
-            match w.status() {
-                // (AC6: nothing was written: call again now)
-                Some(Status::Retry) => {}
-                Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
-                Some(Status::Ok) | Some(Status::ShouldWait) => return Err(NetError::TimedOut),
-                Some(Status::PeerClosed) => {
-                    drop(self.read_notices());
-                    return Err(NetError::Stack(pn::status::CONN_RESET));
-                }
-                _ => return Err(NetError::Sys(w.status)),
+        let w = sys::socket_write(self.sock, data.as_ptr(), n);
+        match w.status() {
+            Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
+            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::TimedOut),
+            Some(Status::PeerClosed) => {
+                drop(self.read_notices());
+                Err(NetError::Stack(pn::status::CONN_RESET))
             }
+            _ => Err(NetError::Sys(w.status)),
         }
     }
 

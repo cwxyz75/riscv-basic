@@ -510,8 +510,8 @@ fn thread_spawn_call(cx: &mut CallCx, a: [u64; 6]) -> Reply {
     spawn_rounds(cx, (me, a), (Some(prepared), pin), plan)
 }
 
-/// `thread_spawn_call` after the first plan: the rounds of `ksys::spawn_rounds` (T372, CONCURRENCY rule 1: a spawn that finds the tables stale says RETRY to
-/// this loop, never to the caller). A frame of its own (KT13).
+/// `thread_spawn_call` after the first plan: the rounds of `ksys::spawn_rounds` (T372, CONCURRENCY rule 1: a spawn that finds the tables stale says so to
+/// this loop (`SpawnErr::Stale`), never to the caller). A frame of its own (KT13).
 #[inline(never)]
 fn spawn_rounds(
     cx: &mut CallCx,
@@ -560,7 +560,7 @@ impl ksys::SpawnOps<Reply> for KSpawn<'_> {
 }
 
 /// `thread_spawn_call` for a call with no large stack (or one that will be refused): the spawn itself. `Err`: a stack that turned large since the plan was made
-/// says RETRY, and the caller plans it. A frame of its own (KT13).
+/// is stale, and the caller plans it. A frame of its own (KT13).
 #[inline(never)]
 fn spawn_plain(
     cx: &mut CallCx,
@@ -572,10 +572,10 @@ fn spawn_plain(
     };
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), ksys::SPAWN_SLICED)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
-        // (NR1: a RETRY that left a need is the record's page, absent: the trap waits for it and the call is made again; one with none is a stale table)
-        Err(Status::Retry) if crate::vmofam::need_pending_mine() => Ok(bad(Status::Retry)),
-        Err(Status::Retry) => Err(ksys::Stale),
-        Err(e) => Ok(bad(e)),
+        // (the tables are stale: the rounds build what is missing and ask again; any other refusal is the call's answer, and a need it posted (a page of the
+        // record that is absent, NR1) is the kernel's remake, which `bad` carries to the trap loop)
+        Err(ksys::SpawnErr::Stale) => Err(ksys::Stale),
+        Err(ksys::SpawnErr::Status(e)) => Ok(bad(e)),
     }
 }
 
@@ -599,12 +599,8 @@ fn spawn_once(
     let pre = ksys::spawn_pre(plan.start, plan.pages, plan.gen);
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), pre)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
-        Err(Status::Retry) if crate::vmofam::need_pending_mine() => {
-            super::calls::map_undo(cx, plan);
-            Ok(bad(Status::Retry))
-        }
-        Err(Status::Retry) => Err(ksys::Stale),
-        Err(e) => {
+        Err(ksys::SpawnErr::Stale) => Err(ksys::Stale),
+        Err(ksys::SpawnErr::Status(e)) => {
             super::calls::map_undo(cx, plan);
             Ok(bad(e))
         }
@@ -672,7 +668,7 @@ fn spawn_pinned(
     a: [u64; 6],
     (prepared, pin): (thread::PreparedThread, Option<usize>),
     pre: u128,
-) -> Result<(u64, Tid), Status> {
+) -> Result<(u64, Tid), ksys::SpawnErr> {
     let shared = shared();
     let creator = calls::creator_prio(shared);
     let _ht = htlocks::TableLocks::one(shared, me); // (the thread's handle goes into the caller's table)
@@ -697,7 +693,7 @@ fn spawn_read(
     (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], &u128),
     (target, kt): (Option<u64>, htlocks::KernelHold),
     (prepared, pin): (thread::PreparedThread, Option<usize>),
-) -> Result<(u64, Tid), Status> {
+) -> Result<(u64, Tid), ksys::SpawnErr> {
     let shared = us.shared;
     let rec = spawn_record(shared, me, *a)?;
     match target.and_then(|t| shared.procs.get(&t).map(|p| (t, p))) {
@@ -709,7 +705,7 @@ fn spawn_read(
             (prepared, pin),
         ),
         // (the call refuses the handle with the same lookup, before it reaches a space or a process)
-        None => Err(spawn_refused(us, (me, creator, a), &rec)),
+        None => Err(spawn_refused(us, (me, creator, a), &rec).into()),
     }
 }
 
@@ -724,7 +720,7 @@ fn spawn_refused(
     let mut mem = crate::vmofam::Session::call();
     ksys::thread_spawn_locked(us, &mut held, &mut mem, (me, creator), (a, 0), rec, None)
         .err()
-        .unwrap_or(Status::BadState)
+        .map_or(Status::BadState, ksys::SpawnErr::status)
 }
 
 /// `spawn_pinned` once the target is found (a frame of its own: KT13).
@@ -735,7 +731,7 @@ fn spawn_locked(
     rec: &ksys::SpawnRecord,
     ((tpid, p), mut kt): ((u64, &ksys::Process), htlocks::KernelHold),
     (prepared, pin): (thread::PreparedThread, Option<usize>),
-) -> Result<(u64, Tid), Status> {
+) -> Result<(u64, Tid), ksys::SpawnErr> {
     let mut g = p.lock();
     // (a channel began to cover the target since the look: the kernel's table is taken before the process's lock, never under it)
     if ksys::exception::covered(us.shared, tpid) && !us.shared.ktable.held() {
@@ -761,7 +757,7 @@ fn spawn_held(
     rec: &ksys::SpawnRecord,
     (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
     (prepared, pin): (thread::PreparedThread, Option<usize>),
-) -> Result<(u64, Tid), Status> {
+) -> Result<(u64, Tid), ksys::SpawnErr> {
     let mut spawn = spawn_in(us, (me, creator, a, pre), rec, (tpid, p, g))?;
     Ok((
         spawn.handle,
@@ -777,7 +773,7 @@ fn spawn_in(
     (me, creator, a, pre): (u64, kcore::sched::Prio, &[u64; 6], &u128),
     rec: &ksys::SpawnRecord,
     (tpid, p, g): (u64, &ksys::Process, &mut ksys::ProcInner),
-) -> Result<ksys::Spawn, Status> {
+) -> Result<ksys::Spawn, ksys::SpawnErr> {
     let mut held = AsLocks::one(us.shared, tpid);
     let mut mem = crate::vmofam::Session::call();
     ksys::thread_spawn_locked(

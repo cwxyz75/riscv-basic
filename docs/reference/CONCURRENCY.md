@@ -3,13 +3,13 @@
 For anyone who adds or changes a lock, a wait or a retry in the OS track, and for whoever reviews it. These are the owner's rules
 (2026-12-07 and 2026-12-12). `INVARIANTS.md` has the lock order and the invariants; this page says how to choose a design.
 
-**Where they apply.** To new and changed code. The kernel does not meet all of them yet (some calls answer RETRY, some refusals for
-room are retried or waited on): work item T354 covers that. A spec that asks for something these forbid still stands until the owner
+**Where they apply.** To new and changed code. The kernel does not meet all of them yet (some refusals for
+room are retried or waited on): work item T354 covers that. The RETRY part is done: no call answers RETRY, the status is deleted and -16 is never reused (NR9, OD419). A spec that asks for something these forbid still stands until the owner
 amends it: say so, and do not edit the spec.
 
 ## Waiting
 
-1. **No system call returns RETRY or anything like it.** The kernel may try again itself; it does not hand that to the caller.
+1. **No system call returns RETRY or anything like it** (the status is deleted, -16 is never reused: NR9, OD419). The kernel may try again itself; it does not hand that to the caller.
 2. **Wait for a thing, never for time.** A wait ends because a condition changed: a lock was acquired, a named piece of work
    finished. No sleeps, polling or back-off, and no timeout as a backstop for a wakeup that might be missed. A timeout the program
    asked for (a sleep, a timed wait) is a different thing.

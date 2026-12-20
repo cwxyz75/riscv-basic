@@ -40,8 +40,7 @@ impl Link for ChannelLink {
         );
         match r.status() {
             Some(Status::Ok) => Recv::Msg(self.rx[..r.a1].to_vec(), hs[..r.a2].to_vec()),
-            // (RETRY, AC6: nothing was taken and the message stays queued, so the channel stays readable)
-            Some(Status::ShouldWait | Status::Retry) => Recv::Empty,
+            Some(Status::ShouldWait) => Recv::Empty,
             // (PEER_CLOSED; or a message that does not fit, which would stay at the head of the queue for ever)
             _ => Recv::Closed,
         }

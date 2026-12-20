@@ -21,6 +21,7 @@
 
 extern crate alloc;
 
+pub use kcore::refuse;
 pub mod aread;
 mod create;
 mod handles;
@@ -99,7 +100,8 @@ pub use thread::{
     thread_registered_locked, thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_plan,
     thread_spawn_planned, thread_spawn_pre, thread_spawn_record, thread_spawn_sections,
     thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,
-    thread_unparked, total_threads, Spawn, SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
+    thread_unparked, total_threads, Spawn, SpawnErr, SpawnRecord, StartRecord, KSTACK_PAGES,
+    SPAWN_SLICED,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,
@@ -115,9 +117,9 @@ pub use wait::{
     futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
-    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, pi_make_again,
-    port_poll_many, port_wait_many_check, port_wait_many_report, reply_wait_args,
-    reply_wait_record, Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord,
+    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
+    port_wait_many_check, port_wait_many_report, reply_wait_args, reply_wait_record, settle_need,
+    settle_verdict, Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait, PiWord,
     ReplyWait, RequeueWord, WakeArgs,
 };
 

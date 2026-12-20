@@ -1221,7 +1221,7 @@ fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
     let used = w.pages_used(JobId::ROOT);
     // the caller slices and built none: RETRY, nothing made or charged
     let r = spawn!(ksys::SPAWN_SLICED);
-    assert_eq!(r.err(), Some(Status::Retry));
+    assert_eq!(r.err(), Some(ksys::refuse()));
     // tables that were built at another place, or at another generation of the space, are not the ones the call needs
     let gen = w.us.shared.procs[&2].aspace.held_ref().prune_gen();
     for pre in [
@@ -1230,7 +1230,7 @@ fn a_stack_longer_than_a_slice_has_its_tables_built_before_the_call() {
         ksys::spawn_pre(plan.start, plan.pages - 1, gen),
     ] {
         let r = spawn!(pre);
-        assert_eq!(r.err(), Some(Status::Retry), "stale tables: RETRY");
+        assert_eq!(r.err(), Some(ksys::refuse()), "stale tables: RETRY");
     }
     assert_eq!(
         (
@@ -1320,7 +1320,7 @@ fn a_stack_whose_tables_a_sibling_frees_again_and_again_is_spawned_in_the_end() 
         // (a table inside the stack's range goes: the tables are stale, and the call says RETRY to the kernel, changing nothing)
         free_at!(start + (round * 3 + 1) * 512 * 4096);
         let r = spawn!(ksys::spawn_pre(start, pages, gen));
-        assert_eq!(r.err(), Some(Status::Retry), "round {round}: stale");
+        assert_eq!(r.err(), Some(ksys::refuse()), "round {round}: stale");
         gen = build!();
     }
     // (frees elsewhere, as many as the ring holds: the tables are whole)
@@ -1337,7 +1337,7 @@ fn a_stack_whose_tables_a_sibling_frees_again_and_again_is_spawned_in_the_end() 
         free_at!(start + pages * 4096 + (i + 40) * (2 << 20));
     }
     let r = spawn!(ksys::spawn_pre(start, pages, gen));
-    assert_eq!(r.err(), Some(Status::Retry), "nine frees since: stale");
+    assert_eq!(r.err(), Some(ksys::refuse()), "nine frees since: stale");
 }
 
 /// A `thread_spawn` that is refused gives the thread backstop's unit back exactly once, whichever step refused it: the checks of the record (a bad flag, a stack

@@ -554,7 +554,7 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
             let mut mem = crate::vmofam::Session::local();
             let done = ksys::deferred_copy(cell.held_mut(), &mut mem, d, at, n);
             // (a copy that stopped for a page a pager owes leaves its need in the slot, for `need_restart`; any other leaves the slot as it was)
-            if done == Err(Status::Retry) {
+            if done == Err(ksys::refuse()) {
                 if let Some(need) = mem.take_need() {
                     drop(mem);
                     crate::vmofam::put_need(need);
@@ -2304,11 +2304,11 @@ fn dispatch_and_retry(
         crate::irq::window();
         dispatch_call(frame, n, a, cx.as_deref_mut());
     }
-    // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off answered RETRY with nothing changed; the thread sleeps until that walk ends,
+    // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off was refused with nothing changed; the thread sleeps until that walk ends,
     // lending the walker its priority, and makes the call again, so the caller never sees it. NR1, MM9: so does a call that met a page of a pager's VMO that
     // nobody has supplied: its need names the page, the thread sleeps until the pager supplies or fails it, and the call is made again from its saved
     // arguments. One loop for every need, keyed on the need posted (`need_restart`). No cap: every round waits for an event, which is another call's progress and
-    // bounded (KW1), the thread passes its preemption points meanwhile, and a kill ends it; a RETRY after N rounds would only move the same loop into the caller)
+    // bounded (KW1), the thread passes its preemption points meanwhile, and a kill ends it; a refusal after N rounds would only move the same loop into the caller)
     // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
     // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing. It is in this loop, so that a call made again for room that then meets a need
     // is made again for that too)
@@ -2355,7 +2355,7 @@ fn end_cx(
     }
 }
 
-/// NR1: a need is consumed in the remake loop or nowhere (`need_restart` takes it for every RETRY, `waits::need_wait_in_call` for a call that is not made again): a
+/// NR1: a need is consumed in the remake loop or nowhere (`need_restart` takes it for every a refusal, `waits::need_wait_in_call` for a call that is not made again): a
 /// call that returns to user mode with one still in its thread's record is a bug. In a build without assertions it is dropped, so that it never makes a later call
 /// wait for a page that is not its own. (`n` is 0 for the hot path's cold ends, which name no call.) A frame of its own (KT13).
 #[inline(never)]
@@ -2407,7 +2407,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     }
     dispatch_and_retry(frame, n, a, cx.as_mut());
     // (NR1: a need is consumed in the remake loop or nowhere: a call that returns with one still in its thread's record is a bug (`need_restart` takes it for
-    // every RETRY); in a build without assertions it is dropped here, as it never makes a later call wait for a page that is not its own)
+    // every a refusal); in a build without assertions it is dropped here, as it never makes a later call wait for a page that is not its own)
     no_need_left(n, frame);
     // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
     // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
@@ -2428,20 +2428,48 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     crate::latency::syscall_end(n, began);
 }
 
-/// Did the call answer RETRY with a need posted: a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`), a page
+/// Did the call is refused with a need posted: a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`), a page
 /// of a pager's VMO that nobody has supplied (NR1, MM9), a bounded look that ran out of budget, or another call in flight on the space (NR5)? Then wait for what
 /// the need names (a walk's end, the pager's supply or failure, a preemption point, the call's end) and say whether to make the call again. The pager's failure
 /// (PEER_CLOSED for a dead pager, the status the pager failed the page with) and an interrupt (INTERRUPTED, the flag taken) are the call's answer, with nothing of
 /// it done; a kill ends the thread. A frame of its own (KT13).
 #[inline(never)]
 fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
-    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) || !crate::vmofam::need_pending() {
+    if !crate::vmofam::need_pending() {
         return false;
     }
     let Some(need) = crate::vmofam::take_need() else {
         return false;
     };
+    // (NR9: the need decides, and the status is only its carrier: a call that answered anything but the carrier (`ksys::refuse`) is over, and a need it left is dropped, never
+    // a reason to make a finished call again)
+    if frame.arg(10) as i64 != i64::from(ksys::refuse().code()) {
+        debug_assert!(
+            false,
+            "a call that was not refused left a pager need (NR9): {need:?}"
+        );
+        return false;
+    }
     match need.kind() {
+        // (NR7, NR9: a PI call's step found the word changing under every try: a preemption point, then the call again, until it settles; a kill ends the thread, an
+        // interrupt answers INTERRUPTED and the deadline TIMED_OUT, each checked before the call is made again)
+        kcore::aspace::NeedKind::Settle { deadline } => {
+            crate::irq::window();
+            if super::lifecycle::killed_now().is_some() {
+                return false;
+            }
+            match ksys::settle_verdict(
+                deadline,
+                super::lifecycle::take_interrupt(),
+                crate::thread::now_ns(),
+            ) {
+                Ok(()) => true,
+                Err(status) => {
+                    status_ret(frame, status);
+                    false
+                }
+            }
+        }
         // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
         kcore::aspace::NeedKind::Look => {
             crate::irq::window();
@@ -2790,6 +2818,12 @@ fn lend_to_reader(lent: Option<kcore::ipc::CallTag>) -> u64 {
 }
 
 pub(super) fn reply(frame: &mut crate::trap::TrapFrame, r: Reply) {
+    // (NR9: a need posted is the remake's, and the refusal that posted it answers the carrier (`ksys::refuse`); any other answer with a need still in the thread's
+    // record is a call that forgot to consume it)
+    debug_assert!(
+        matches!(&r, Err((s, _, _)) if *s == ksys::refuse()) || !crate::vmofam::need_pending_mine(),
+        "a call answered with a pager need unconsumed (NR9)"
+    );
     match r {
         Ok((a1, a2)) => frame.set_return(0, a1, a2),
         Err((s, a1, a2)) => frame.set_return(s.code() as i64 as u64, a1, a2),

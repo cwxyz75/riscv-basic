@@ -727,7 +727,7 @@ fn reclaim_step(between: Between) -> Option<u64> {
         return Some(0);
     }
     // (one stretch with interrupts off for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
-    // supply and a mapping of the VMO would answer RETRY until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    // supply and a mapping of the VMO would is refused until it ran again. The run is at most one batch of 64 pages, as a decommit's)
     Some(reclaim_drop(&step, between))
 }
 
@@ -1082,8 +1082,8 @@ fn large_asking<R>(r: Result<R, Status>) -> Result<R, Status> {
 fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
     let r = process_map_rounds(cx, n, a);
     // (NR1: the checks a clone makes before the call (`tables_current`, `clone_plan`) may post a stranger look that ran out of budget; the look is kept in the family and
-    // goes on in the call itself, so a need left behind by a call that answers anything but RETRY is no one's to wait for)
-    if !matches!(&r, Err((Status::Retry, _, _))) {
+    // goes on in the call itself, so a need left behind by a call that answers anything but the refusal carrier is no one's to wait for)
+    if !matches!(&r, Err((s, _, _)) if *s == ksys::refuse()) {
         let _ = crate::vmofam::take_need();
     }
     r
@@ -1095,7 +1095,7 @@ fn process_map_rounds(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Re
     if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
         return process_replace_call(cx, a);
     }
-    // (no bound, and no RETRY for the caller, T372, CONCURRENCY rule 1: a round goes on only because another thread of the process did something since the
+    // (no bound, and no refusal for the caller, T372, CONCURRENCY rule 1: a round goes on only because another thread of the process did something since the
     // last one, a table freed in the range or the call's handle or region changed, so each round is another thread's progress and the call's own work
     // in it is a slice and a check of at most `PRUNE_RING` records; a lock-free argument, with no lock, flag or wait added)
     let mut taken = None;

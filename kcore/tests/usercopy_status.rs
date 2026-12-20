@@ -55,7 +55,8 @@ fn status_named(s: &str) -> Status {
         "NO_MEMORY" => Status::NoMemory,
         "QUOTA" => Status::Quota,
         "SHOULD_WAIT" => Status::ShouldWait,
-        "RETRY" => Status::Retry,
+        // a refusal that waits answers no status: the kernel's carrier of the need that decides (NR9)
+        "none (waited for)" => kcore::refuse(),
         other => panic!("SYSCALLS.md names a status this test does not know: {other}"),
     }
 }

@@ -24,6 +24,13 @@
 
 extern crate alloc;
 
+/// The value a refusal returns up the kernel's stack while its **need** (a `PagerNeed` in the thread's record, or in the call's session until the section ends) is
+/// what decides: the kernel's remake loop reads the need and never this value, which is always overwritten by the remake or by the wait's failure status (NR9, OD419).
+/// A call that is refused with no need posted is an ordinary BAD_STATE, so no refusal site may return this without having posted its need first.
+pub const fn refuse() -> abi::status::Status {
+    abi::status::Status::BadState
+}
+
 pub mod aiatree;
 pub mod aread;
 pub mod arena;

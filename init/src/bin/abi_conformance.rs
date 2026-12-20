@@ -455,13 +455,11 @@ fn channels(lib: &Lib, r: &mut Report) {
         empty.status == Status::ShouldWait.code(),
         "an empty channel is SHOULD_WAIT",
     );
-    // (AC6, KW1: "call again now" is a status of its own, -16; SHOULD_WAIT is only "would block", so the read above is never RETRY)
+    // (OD419, NR9: -16 was "call again now" and is retired: no status is named by it, and `defined` (every call of this sweep) refuses it; SHOULD_WAIT is only "would block")
     r.expect(
         lib,
-        Status::Retry.code() == -16
-            && Status::from_code(-16) == Some(Status::Retry)
-            && empty.status != Status::Retry.code(),
-        "RETRY is -16 and would-block is not RETRY",
+        Status::from_code(-16).is_none() && !defined(-16) && empty.status != -16,
+        "-16 is no status and the read above did not answer it",
     );
     lib.call("sys_handle_close", [a, 0, 0, 0, 0, 0]);
     let gone = lib.call(

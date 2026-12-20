@@ -170,8 +170,8 @@ pub fn port_poll_many<M: PhysMem>(
 ) -> Result<usize, Status> {
     let len = cap * rec;
     verify_writable_in(space, mem, buf, len).map_err(|e| match e {
-        // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says RETRY
-        Status::Retry => Status::Retry,
+        // (MM9) a page of a pager's VMO that is not there: its need is posted, and the kernel waits for it and makes the call again
+        e if e == crate::refuse() => e,
         _ => Status::InvalidArgs,
     })?;
     let mut out: Vec<ipc::PortItem> = Vec::new();
@@ -662,29 +662,25 @@ pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord
     }
 }
 
-/// The loop of a PI call whose step found the word changing under every try (NR7, `kcore::pifutex::PiError::Unsettled`): `step` runs with every lock let go
-/// at its end and answers `None` when it changed nothing for that reason; the call then passes a preemption point (`window`) and, before the step is made
-/// again, ends on a kill or `thread_interrupt` (`interrupted`: INTERRUPTED, taken once) or at `deadline` (`None`: no deadline; TIMED_OUT, `now` reads the clock).
-/// Each round follows sixteen swaps lost to other threads' stores, so it is progress made by others, not a spin on time.
-pub fn pi_make_again<T>(
-    deadline: Option<u64>,
-    mut step: impl FnMut() -> Result<Option<T>, Status>,
-    mut window: impl FnMut(),
-    mut interrupted: impl FnMut() -> bool,
-    mut now: impl FnMut() -> u64,
-) -> Result<T, Status> {
-    loop {
-        if let Some(t) = step()? {
-            return Ok(t);
-        }
-        window();
-        if interrupted() {
-            return Err(Status::Interrupted);
-        }
-        if deadline.is_some_and(|d| now() >= d) {
-            return Err(Status::TimedOut);
-        }
+/// The end of a round of a PI call whose step found the word changing under every try (NR7, `kcore::pifutex::PiError::Unsettled`, NR9): the step changed nothing and
+/// posted `Need::Settle` (`kcore::aspace::PagerNeed::settle`, with the call's `deadline` in ns, `u64::MAX` for none); the kernel's one remake loop passes a
+/// preemption point and asks here, before the call is made again, whether it goes on: INTERRUPTED when `thread_interrupt` named the thread (`interrupted`, taken once),
+/// TIMED_OUT when the deadline has passed (`now` is the clock), else `Ok`: make the call again. A kill ends the thread and is the caller's to check first. Each round
+/// follows sixteen swaps lost to other threads' stores, so it is progress made by others, not a spin on time.
+pub fn settle_verdict(deadline: u64, interrupted: bool, now: u64) -> Result<(), Status> {
+    if interrupted {
+        return Err(Status::Interrupted);
     }
+    if deadline != u64::MAX && now >= deadline {
+        return Err(Status::TimedOut);
+    }
+    Ok(())
+}
+
+/// A PI call whose step found the word changing under every try refuses: the need of `deadline` (`None`: no deadline) is for the caller to post, and this is the
+/// carrier it answers (`refuse`).
+pub fn settle_need(deadline: Option<u64>) -> kcore::aspace::PagerNeed {
+    kcore::aspace::PagerNeed::settle(deadline.unwrap_or(u64::MAX))
 }
 
 /// Does process `pid` map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a thread of such a process, F5.) Read from

@@ -717,9 +717,9 @@ pub fn app_main() -> i32 {
                 if rd != 0 {
                     return 40 + rd.unsigned_abs() as i32;
                 }
-                // (RETRY: another worker's decommit of the same VMO is under way, the control's case; the next round tries again)
+                // (another worker's decommit of the same VMO may be under way: the call waits for it inside the kernel)
                 let d = rt::sys::vmo_decommit(v, 0, PAGES * 4096).status;
-                if d != 0 && d != rt::abi::status::Status::Retry as i32 {
+                if d != 0 {
                     return 70 + d.unsigned_abs() as i32;
                 }
                 n = n.wrapping_add(1);
@@ -3019,21 +3019,15 @@ fn replace_while_siblings_read() -> i32 {
         if !spin_until(&R_PASSES, passes + 2) {
             return 920;
         }
-        let r = loop {
-            let r = rt::sys::process_map(
-                me,
-                vmo,
-                X,
-                0,
-                R_PAGES * 4096,
-                1 | rt::abi::map_flags::REPLACE,
-            );
-            // (RETRY: the workers faulted the old pages back in faster than the call could clear them; nothing changed, so again)
-            if r.status != rt::abi::status::Status::Retry.code() {
-                break r;
-            }
-            rt::sys::thread_yield();
-        };
+        // (the workers fault the old pages back in while the call clears them: the kernel waits for them and goes on inside the call, OD419)
+        let r = rt::sys::process_map(
+            me,
+            vmo,
+            X,
+            0,
+            R_PAGES * 4096,
+            1 | rt::abi::map_flags::REPLACE,
+        );
         if r.status != 0 {
             return 913;
         }

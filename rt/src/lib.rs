@@ -902,35 +902,14 @@ pub mod sys {
             [request as usize, buf as usize, capacity, 0, 0, 0],
         )
     }
-    /// `vmo_read` made again for as long as it answers RETRY. A page of a pager's VMO (a client's, or the swap area's for a page that went out) is not there
-    /// when the call finds it: the call waits for the page and answers RETRY, which means the page has arrived and nothing was copied (SYSCALLS.md, AC6), so
-    /// the caller asks again. Each RETRY follows a wait that ended because a page arrived; a wait that is ended by `thread_interrupt`, a kill or the pager's
-    /// death answers INTERRUPTED or the pager's status instead (T377).
-    pub fn vmo_read_retrying(vmo: u64, offset: u64, buf: *mut u8, len: usize) -> Ret {
-        loop {
-            let r = vmo_read(vmo, offset, buf, len);
-            if r.status != abi::status::Status::Retry.code() {
-                return r;
-            }
-        }
-    }
-    /// [`vmo_read_retrying`] for `vmo_write`.
-    pub fn vmo_write_retrying(vmo: u64, offset: u64, buf: *const u8, len: usize) -> Ret {
-        loop {
-            let r = vmo_write(vmo, offset, buf, len);
-            if r.status != abi::status::Status::Retry.code() {
-                return r;
-            }
-        }
-    }
-    /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more), each made again on RETRY (a page that was not there is now): the
+    /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more), each a plain `vmo_read` (a page of a pager's VMO that is not there is waited for inside the call, NR1): the
     /// first failing piece's status, or 0. It waits for as long as a pager takes to supply a page of the VMO: a server never calls it on a client's VMO: it makes
     /// read requests (`crate::aread`).
     pub fn vmo_read_all(vmo: u64, offset: u64, buf: &mut [u8]) -> i32 {
         let mut at = 0usize;
         while at < buf.len() {
             let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
-            let r = vmo_read_retrying(vmo, offset + at as u64, buf[at..].as_mut_ptr(), n);
+            let r = vmo_read(vmo, offset + at as u64, buf[at..].as_mut_ptr(), n);
             if r.status != 0 {
                 return r.status;
             }
@@ -938,12 +917,12 @@ pub mod sys {
         }
         0
     }
-    /// `vmo_write` of `buf` in pieces of at most `MAX_MSG_BYTES`, each made again on RETRY: the first failing piece's status, or 0.
+    /// `vmo_write` of `buf` in pieces of at most `MAX_MSG_BYTES`, each a plain `vmo_write`: the first failing piece's status, or 0.
     pub fn vmo_write_all(vmo: u64, offset: u64, buf: &[u8]) -> i32 {
         let mut at = 0usize;
         while at < buf.len() {
             let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
-            let r = vmo_write_retrying(vmo, offset + at as u64, buf[at..].as_ptr(), n);
+            let r = vmo_write(vmo, offset + at as u64, buf[at..].as_ptr(), n);
             if r.status != 0 {
                 return r.status;
             }

@@ -156,32 +156,24 @@ struct Kernel {
     vmos: alloc::collections::BTreeMap<NodeId, u64>,
 }
 
-/// A call that may answer `RETRY` ("nothing changed; call again now", AC6, OD261, KW1) is called again. There is nothing to wait
-/// for: what has to be waited for, the kernel waits for before it answers, and what conflicts is a call that is itself bounded.
-/// No other status is tried again.
-fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
-    for _ in 0..1000 {
-        let r = call();
-        if r.status == 0 {
-            return Ok(r);
-        }
-        if r.status != Status::Retry.code() {
-            return Err(PagerError(r.status));
-        }
+/// A kernel call's answer: the result, or the pager error of its status. Nothing is called again: what has to be waited for, the kernel waits for before it answers
+/// (OD419).
+fn kcall(r: rt::Ret) -> Result<rt::Ret, PagerError> {
+    if r.status == 0 {
+        Ok(r)
+    } else {
+        Err(PagerError(r.status))
     }
-    Err(PagerError(Status::Retry.code()))
 }
 
 impl Pages for Kernel {
     fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
-        let r = retry(|| {
-            sys::pager_create_vmo(
-                self.pager,
-                node,
-                pages * PAGE,
-                rt::abi::vmo_flags::RESIZABLE,
-            )
-        })?;
+        let r = kcall(sys::pager_create_vmo(
+            self.pager,
+            node,
+            pages * PAGE,
+            rt::abi::vmo_flags::RESIZABLE,
+        ))?;
         self.vmos.insert(node, r.a1 as u64);
         Ok(())
     }
@@ -191,7 +183,7 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        retry(|| sys::vmo_set_size(vmo, pages * PAGE)).map(|_| ())
+        kcall(sys::vmo_set_size(vmo, pages * PAGE)).map(|_| ())
     }
 
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError> {
@@ -201,9 +193,9 @@ impl Pages for Kernel {
             .ok_or(PagerError(Status::BadHandle.code()))?;
         // the run of pages moves from an anonymous VMO of ours (nothing maps it): one VMO, one write and one supply for it
         let len = data.len() as u64;
-        let src = retry(|| sys::vmo_create(len / PAGE))?.a1 as u64;
-        let r = retry(|| sys::vmo_write(src, 0, data.as_ptr(), data.len()))
-            .and_then(|_| retry(|| sys::pager_supply(self.pager, vmo, page * PAGE, len, src, 0)));
+        let src = kcall(sys::vmo_create(len / PAGE))?.a1 as u64;
+        let r = kcall(sys::vmo_write(src, 0, data.as_ptr(), data.len()))
+            .and_then(|_| kcall(sys::pager_supply(self.pager, vmo, page * PAGE, len, src, 0)));
         sys::handle_close(src);
         r.map(|_| ())
     }
@@ -211,10 +203,7 @@ impl Pages for Kernel {
     fn fail(&mut self, node: NodeId, page: u64, status: i32) {
         if let Some(&vmo) = self.vmos.get(&node) {
             // (a status the kernel does not take for a failure is a failure of the I/O)
-            let st = if status < 0
-                && status != Status::ShouldWait.code()
-                && status != Status::Retry.code()
-            {
+            let st = if status < 0 && status != Status::ShouldWait.code() {
                 status
             } else {
                 status::IO_ERROR
@@ -228,7 +217,7 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        retry(|| sys::vmo_decommit(vmo, page * PAGE, count * PAGE)).map(|_| ())
+        kcall(sys::vmo_decommit(vmo, page * PAGE, count * PAGE)).map(|_| ())
     }
 
     fn dirty_runs(
@@ -249,7 +238,7 @@ impl Pages for Kernel {
             let piece_end = end.min(at + most);
             // (the kernel lists at most this many runs a call: ask again after the last one if there are more)
             let mut words = [0u64; 2 * 256];
-            let r = retry(|| {
+            let r = kcall({
                 sys::pager_query_dirty(
                     self.pager,
                     vmo,
@@ -288,8 +277,13 @@ impl Pages for Kernel {
         let (mut at, end, mut moved) = (page, page + count, 0u64);
         while at < end {
             let n = (end - at).min(most);
-            moved += retry(|| sys::pager_writeback_begin(self.pager, vmo, at * PAGE, n * PAGE))?.a1
-                as u64;
+            moved += kcall(sys::pager_writeback_begin(
+                self.pager,
+                vmo,
+                at * PAGE,
+                n * PAGE,
+            ))?
+            .a1 as u64;
             at += n;
         }
         Ok(moved)
@@ -304,8 +298,13 @@ impl Pages for Kernel {
         let (mut at, end, mut clean) = (page, page + count, 0u64);
         while at < end {
             let n = (end - at).min(most);
-            clean += retry(|| sys::pager_writeback_done(self.pager, vmo, at * PAGE, n * PAGE))?.a1
-                as u64;
+            clean += kcall(sys::pager_writeback_done(
+                self.pager,
+                vmo,
+                at * PAGE,
+                n * PAGE,
+            ))?
+            .a1 as u64;
             at += n;
         }
         Ok(clean)
@@ -323,7 +322,7 @@ impl Pages for Kernel {
         }
         buf.resize(PAGE as usize, 0);
         // (a page that is dirty or in transit: the kernel keeps it, so this never waits for the pager)
-        retry(|| sys::vmo_read(vmo, page * PAGE, buf.as_mut_ptr(), buf.len()))?;
+        kcall(sys::vmo_read(vmo, page * PAGE, buf.as_mut_ptr(), buf.len()))?;
         Ok(buf)
     }
 
@@ -332,7 +331,7 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        retry(|| sys::vmo_write(vmo, offset, data.as_ptr(), data.len())).map(|_| ())
+        kcall(sys::vmo_write(vmo, offset, data.as_ptr(), data.len())).map(|_| ())
     }
 }
 

@@ -2870,19 +2870,10 @@ fn mem_want(what: &str, r: Ret) -> Result<(), String> {
     }
 }
 
-/// A call of `MemRig::round` on the pager's VMO, which must succeed once the conflict that answers RETRY has ended: the kernel's own reclaim pass (the other thread's forced
-/// `vmo_commit` refusal runs one) holds a pager's VMO with a range call of its own for a step, and `vmo_decommit`, `pager_supply` and the like then answer RETRY, "nothing
-/// changed; call again now" (SYSCALLS, "RETRY": the conflict is another call that is itself bounded). The caller's loop is the documented use, with a yield between
-/// two calls; a status other than RETRY ends it, and so does a million calls (a conflict that does not end is a failure).
+/// A call of `MemRig::round` on the pager's VMO, which must succeed: the kernel's own reclaim pass (the other thread's forced `vmo_commit` refusal runs one) holds a
+/// pager's VMO with a range call of its own for a step, and `vmo_decommit`, `pager_supply` and the like wait for it inside the call (OD419), so the call is made once.
 fn mem_want_again(what: &str, call: impl Fn() -> Ret) -> Result<(), String> {
-    for _ in 0..1_000_000 {
-        let r = call();
-        if st(r) != Some(S::Retry) {
-            return mem_want(what, r);
-        }
-        sys::thread_yield();
-    }
-    Err(format!("{what}: RETRY for a million calls"))
+    mem_want(what, call())
 }
 
 /// What one thread of `memory_calls_take_no_global_lock` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
@@ -3362,7 +3353,7 @@ fn snapshot_faults_take_no_global_lock() -> Outcome {
 }
 
 /// A SNAPSHOT child of the first `pages` pages of `v`. The kernel makes the call again itself when the source changes between its prepare and its attach (NR4), so it
-/// is asked once and never answers RETRY.
+/// is asked once and never is refused.
 fn snapshot_child(v: u64, pages: u64) -> Result<u64, Detail> {
     let c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
     Ok(ok(c, "the SNAPSHOT child")?.a1 as u64)
@@ -14157,7 +14148,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
     let src = vmo(1)?;
     ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
     let procs = kw1_mappers(src, PF_R)?;
-    let r = retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0));
+    let r = sys::pager_supply(pager, pv, 0, 4096, src, 0);
     let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "supply a page eight processes map");
     at_least_between_slices("pager_supply", got, KW1_MAPPERS, 1)?;
@@ -14167,7 +14158,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
         sys::vmo_write(pv, 0, [9u8].as_ptr(), 1),
         "make the page dirty",
     )?;
-    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
     let got = windows_of_last_call();
     ensure_eq!((r.status, r.a1), (0, 1), "the dirty page goes in transit");
     at_least_between_slices("pager_writeback_begin", got, KW1_MAPPERS, 1)?;
@@ -14226,7 +14217,7 @@ extern "C" fn snapch_changer(_: usize) -> ! {
         let w = sys::vmo_write(v, 6 * 4096, b.as_ptr(), b.len());
         let d = sys::vmo_decommit(v, 6 * 4096, 4096);
         for r in [w, d] {
-            // (a write or a decommit that meets a SNAPSHOT's fence waits for its walk, and the kernel makes the call again: neither answers RETRY)
+            // (a write or a decommit that meets a SNAPSHOT's fence waits for its walk, and the kernel makes the call again: neither is refused)
             if r.status != 0 {
                 SNAPCH_BAD.store(r.status as i64 as u64, Ordering::SeqCst);
             }
@@ -14239,7 +14230,7 @@ extern "C" fn snapch_changer(_: usize) -> ! {
 /// NR4: a RESIZABLE VMO of 4 pages is SNAPSHOT once (that child is kept: the source then hangs under a hidden node) and grown to 8 pages. One thread makes SNAPSHOT
 /// children of its first 4 pages in a loop while another writes page 6 and decommits it, back and forth, so that the source gains and loses an entry of its own between a
 /// SNAPSHOT's prepare and its attach (the kernel makes the child's object in between): the shape the prepare chose, the reuse of the hidden node or a new one, is not the
-/// one that applies, in both directions. Every SNAPSHOT succeeds (or answers QUOTA: never RETRY), and the changer's calls never answer RETRY either.
+/// one that applies, in both directions. Every SNAPSHOT succeeds (or answers QUOTA: never a status), and the changer's calls never is refused either.
 fn a_snapshot_whose_source_changes_while_it_is_made_succeeds() -> Outcome {
     let v = ok(
         sys::vmo_create_flags(4, 0, rt::abi::vmo_flags::RESIZABLE),
@@ -14298,7 +14289,7 @@ fn a_snapshot_whose_source_changes_while_it_is_made_succeeds() -> Outcome {
 
 /// T335 C (OD283): while SNAPSHOTs of a VMO walk its mappers, a thread keeps storing to it and another keeps copying into it with `vmo_read`. A store
 /// that would copy the page waits for the walk and goes on (the thread neither ends nor takes a fault exception), and a call whose copy meets the
-/// fence is made again by the kernel: `vmo_read` never answers RETRY. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
+/// fence is made again by the kernel: `vmo_read` never is refused. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
 fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     let v = vmo(1)?;
     let other = vmo(1)?;
@@ -15023,7 +15014,7 @@ const SO_MAPHOLE: u64 = 5;
 /// new contents in 20,000.
 const SO_READ: u64 = 6;
 /// NR6: `process_map_info` of the range with its answer buffer in the hole, which only the REPLACE's new mapping fills: a copy of the kernel in a hole of the range a
-/// REPLACE reserves waits for it (no RETRY, no INVALID_ARGS). A call that came before the REPLACE began finds the hole and answers INVALID_ARGS.
+/// REPLACE reserves waits for it (no refusal, no INVALID_ARGS). A call that came before the REPLACE began finds the hole and answers INVALID_ARGS.
 const SO_INFOHOLE: u64 = 7;
 
 fn so_call(kind: u64) -> u64 {
@@ -15198,7 +15189,7 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
 }
 
 /// The four calls' test: runs of `holder` against `waiter` over a 1 GiB mapping of the target `p` until one made a join (`debug_stat` 421 rose), every call
-/// OK (never RETRY) and no sleeper left linked (420).
+/// OK (never a status) and no sleeper left linked (420).
 fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
     so_test_judged(holder, waiter, hogs, 0)
 }
@@ -15298,7 +15289,7 @@ fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
     Ok(())
 }
 
-/// NR5: an unmap over a range a REPLACE holds waits for the REPLACE (no RETRY), lending it its priority, and succeeds.
+/// NR5: an unmap over a range a REPLACE holds waits for the REPLACE (no refusal), lending it its priority, and succeeds.
 fn an_unmap_held_off_by_a_replace_waits_and_succeeds() -> Outcome {
     so_test(SO_REPLACE, SO_UNMAP, false)
 }
@@ -15313,14 +15304,14 @@ fn a_replace_held_off_by_an_unmap_waits_and_succeeds() -> Outcome {
     so_test(SO_UNMAP, SO_REPLACE, false)
 }
 
-/// NR6: a map into a hole of the range a large REPLACE reserves waits for the REPLACE (no RETRY), lending it its priority, and is judged against what it left: the
+/// NR6: a map into a hole of the range a large REPLACE reserves waits for the REPLACE (no refusal), lending it its priority, and is judged against what it left: the
 /// range is one region, so INVALID_ARGS; the REPLACE succeeds.
 fn a_map_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
     so_test_judged(SO_REPLACE2, SO_MAPHOLE, false, S::InvalidArgs as i32 as u64)
 }
 
 /// NR6: a copy of the kernel into a hole of the range a REPLACE reserves (`process_map_info`'s answer buffer) waits for the REPLACE, lending it its priority, and
-/// is made again: it answers 0 (the copy lands in the new mapping), never RETRY.
+/// is made again: it answers 0 (the copy lands in the new mapping), never a status.
 fn a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
     so_test_judged(SO_REPLACE2, SO_INFOHOLE, false, 0)
 }
@@ -15407,7 +15398,7 @@ fn a_holder_of_a_range_runs_at_its_waiters_priority() -> Outcome {
 }
 
 /// NR5: an unmapper (a stranger process, `crash` mode 173, that unmaps a range of a process made for the purpose) is killed in the middle of its call: its regions it had not
-/// cleared are orphans, and a REPLACE over the range takes them over: it answers OK, never RETRY, and the whole range is mapped after it. At several kill
+/// cleared are orphans, and a REPLACE over the range takes them over: it answers OK, never a status, and the whole range is mapped after it. At several kill
 /// delays; none leaves a sleeper linked.
 fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
     // (a process of its own to unmap in: its handle can be given to the unmapper; one that never started has the same space calls)
@@ -16243,7 +16234,7 @@ fn rv_run(waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64, u64), Detail
     ))
 }
 
-/// Runs of the holder's decommit against `waiter` until one held the waiter off (`debug_stat` 374 rose), every call OK (never RETRY) and no sleeper left linked (373).
+/// Runs of the holder's decommit against `waiter` until one held the waiter off (`debug_stat` 374 rose), every call OK (never a status) and no sleeper left linked (373).
 fn rv_test(waiter: u64) -> Outcome {
     let v = ok(
         sys::vmo_create_flags(RV_PAGES, 0, rt::abi::vmo_flags::RESIZABLE),
@@ -16292,7 +16283,7 @@ fn rv_test(waiter: u64) -> Outcome {
     run
 }
 
-/// NR2: a second `vmo_decommit` of a VMO a decommit holds waits for it, lending it its priority, and succeeds: no RETRY.
+/// NR2: a second `vmo_decommit` of a VMO a decommit holds waits for it, lending it its priority, and succeeds: no refusal.
 fn a_decommit_under_way_holds_off_a_second_decommit() -> Outcome {
     rv_test(RV_DECOMMIT)
 }
@@ -17138,7 +17129,7 @@ fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
             let r = sys::vmo_write(v, at * 4096, buf.as_ptr(), (n * 4096) as usize);
             match st(r) {
                 Some(S::Ok) => break,
-                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -17174,7 +17165,7 @@ fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Det
                     failed += 1;
                     break;
                 }
-                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -17375,7 +17366,7 @@ extern "C" fn av_fill(_arg: usize) -> ! {
             let r = sys::vmo_write(v, p * 4096, buf.as_ptr() as *const u8, 4096);
             match st(r) {
                 Some(S::Ok) => break,
-                Some(S::Retry) | Some(S::NoMemory) if tries < 4_000_000 => {
+                Some(S::NoMemory) if tries < 4_000_000 => {
                     tries += 1;
                     sys::thread_yield();
                 }
@@ -17402,24 +17393,18 @@ extern "C" fn av_reader(arg: usize) -> ! {
         sys::thread_exit(2)
     }
     let p = AV_PAGE[arg].load(Ordering::SeqCst);
-    // (a call whose wait ended with the page there, or gone, answers RETRY: it is made again)
-    let mut r;
-    loop {
-        let own = AV_VMO_OF[arg].load(Ordering::SeqCst);
-        r = sys::vmo_read(
-            if own != 0 {
-                own
-            } else {
-                AV_VMO.load(Ordering::SeqCst)
-            },
-            p * 4096,
-            buf.as_mut_ptr() as *mut u8,
-            4096,
-        );
-        if st(r) != Some(S::Retry) {
-            break;
-        }
-    }
+    // (a page that is not there is waited for inside the call, which the kernel makes again: no refusal, NR1)
+    let own = AV_VMO_OF[arg].load(Ordering::SeqCst);
+    let r = sys::vmo_read(
+        if own != 0 {
+            own
+        } else {
+            AV_VMO.load(Ordering::SeqCst)
+        },
+        p * 4096,
+        buf.as_mut_ptr() as *mut u8,
+        4096,
+    );
     AV_RES[arg].store(r.status as i64 as u64, Ordering::SeqCst);
     AV_GOT[arg].store(buf[0], Ordering::SeqCst);
     AV_DONE[arg].store(1, Ordering::SeqCst);
@@ -23426,25 +23411,11 @@ const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
 
-/// A call that answers RETRY (SYSCALLS: nothing changed, call again) while another range call, the reclaim pass or the memory worker's, holds the VMO: made
-/// again, at most a million times. The status of the last call is the answer, so a test that checks a status still sees it.
-fn retrying(mut call: impl FnMut() -> Ret) -> Ret {
-    let mut r = call();
-    for _ in 0..1_000_000 {
-        if st(r) != Some(S::Retry) {
-            break;
-        }
-        sys::thread_yield();
-        r = call();
-    }
-    r
-}
-
-/// `pager_supply`, again while it answers RETRY (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
+/// `pager_supply`, again while it is refused (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
 /// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
 /// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
 fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
-    retrying(|| sys::pager_supply(pager, vmo, off, len, src, soff))
+    sys::pager_supply(pager, vmo, off, len, src, soff)
 }
 
 /// A source VMO of `len / 4096` pages for a request at byte offset `off`, each page filled with its number in the pager's VMO plus 1 (the pattern the pager tests read).
@@ -23965,11 +23936,16 @@ fn nr1_status_of(t: u64) -> Result<Option<S>, Detail> {
     );
     let w = NR1_STATUS.load(Ordering::SeqCst);
     ensure!(w != u64::MAX, "the thread stored no answer");
+    // (-16 is retired, OD419: a call that answered it would read as no status at all)
+    ensure!(
+        w as u32 as i32 != -16,
+        "the call answered -16, which is retired"
+    );
     Ok(S::from_code(w as u32 as i32))
 }
 
 /// NR1 (OD419, MM9): a call that meets a page of a pager's VMO nobody has supplied waits for it in the kernel and is made again from its saved arguments: the caller
-/// sees the call's own answer, **never RETRY**. A `channel_read` into the absent page of a mapping (the message is put back, the page waited for, the read made
+/// sees the call's own answer, **never a status**. A `channel_read` into the absent page of a mapping (the message is put back, the page waited for, the read made
 /// again and the bytes arrive), and a `futex_wait` on a word in an absent page (the word is read once the page is there: it sleeps to its deadline, or answers
 /// SHOULD_WAIT for a word that differs).
 fn a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
@@ -24330,7 +24306,7 @@ extern "C" fn nr1_spawner(arg: usize) -> ! {
 }
 
 /// NR1: a `thread_spawn` whose record is in a page of a pager's VMO nobody has supplied waits for the page and is made again by the kernel: it never spins in the
-/// kernel (the thread stays killable) and never answers RETRY (the record's bytes are the pager's, so the spawn says why it refuses them, whatever it says).
+/// kernel (the thread stays killable) and never is refused (the record's bytes are the pager's, so the spawn says why it refuses them, whatever it says).
 fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
     let me = me()?;
     let (pager, ch, v) = pager_vmo()?;
@@ -24357,11 +24333,8 @@ fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel(
         "supply the page"
     );
     sys::handle_close(src);
-    let got = nr1_status_of(t)?;
-    ensure!(
-        got != Some(S::Retry),
-        "a spawn with its record in an absent page never answers RETRY"
-    );
+    // (the spawn's own answer, whatever it says: nr1_status_of reads it; -16 is no status, so the sweep of `abi_conformance` is what pins that)
+    let _ = nr1_status_of(t)?;
     sys::handle_close(t);
     for h in [v, pager, ch] {
         sys::handle_close(h);
@@ -24460,7 +24433,7 @@ static PGF_OTHER: AtomicU32 = AtomicU32::new(0);
 /// The VMO of the test's waiters.
 static PGF_VMO: AtomicU64 = AtomicU64::new(0);
 
-/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes (the kernel waits for the page and makes the call again: no RETRY, NR1); ends with the status counted.
+/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes (the kernel waits for the page and makes the call again: no refusal, NR1); ends with the status counted.
 extern "C" fn pgf_waiter(arg: usize) -> ! {
     let v = PGF_VMO.load(Ordering::SeqCst);
     let mut b = [0u8; 8];
@@ -24532,14 +24505,7 @@ fn a_full_pager_channel_is_written_when_the_pager_reads() -> Outcome {
         "commit the source"
     );
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(
-            pager,
-            v,
-            0,
-            PGF_PAGES * 4096,
-            src,
-            0
-        ))),
+        st(sys::pager_supply(pager, v, 0, PGF_PAGES * 4096, src, 0)),
         Some(S::Ok),
         "supply every page"
     );
@@ -24643,13 +24609,13 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     let (_, off, _, _) = pager_request(ch)?;
     ensure_eq!(off, 2 * 4096, "it asked for page 2");
     ensure_eq!(
-        st(retrying(|| sys::pager_fail(
+        st(sys::pager_fail(
             pager,
             v,
             2 * 4096,
             4096,
             S::TimedOut.code()
-        ))),
+        )),
         Some(S::Ok),
         "fail it"
     );
@@ -24674,14 +24640,7 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
         "fill a page"
     );
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(
-            pager,
-            v,
-            2 * 4096,
-            4096,
-            src,
-            0
-        ))),
+        st(sys::pager_supply(pager, v, 2 * 4096, 4096, src, 0)),
         Some(S::Ok),
         "supply it"
     );
@@ -24770,14 +24729,7 @@ fn pager_request_once_per_page_on_four_harts() -> Outcome {
         "fill a page"
     );
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(
-            pager,
-            v,
-            4 * 4096,
-            4096,
-            src,
-            0
-        ))),
+        st(sys::pager_supply(pager, v, 4 * 4096, 4096, src, 0)),
         Some(S::Ok),
         "supply it"
     );
@@ -25265,15 +25217,15 @@ fn notices_run_off_the_call_tail() -> Outcome {
                     "window {window}, round {round}: no notice reached the pager within 2 s of 100 first stores"
                 );
                 ok(
-                    retrying(|| sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096)),
+                    sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096),
                     "pager_writeback_begin",
                 )?;
                 ok(
-                    retrying(|| sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096)),
+                    sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096),
                     "pager_writeback_done",
                 )?;
                 ok(
-                    retrying(|| {
+                    {
                         sys::pager_query_dirty(
                             pager,
                             v,
@@ -25282,7 +25234,7 @@ fn notices_run_off_the_call_tail() -> Outcome {
                             dirty.as_mut_ptr(),
                             16,
                         )
-                    }),
+                    },
                     "pager_query_dirty",
                 )?;
             }
@@ -25409,9 +25361,7 @@ fn passes_take_no_global_lock() -> Outcome {
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let r = ok(
-        retrying(|| {
-            sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2)
-        }),
+        sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
     Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
@@ -25478,7 +25428,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // a decommit of a VMO with a dirty page keeps it (the pager's only copy) and answers BAD_STATE
     ensure_eq!(
-        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
         Some(S::BadState),
         "a decommit keeps a dirty page"
     );
@@ -25490,7 +25440,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // begin: the dirty page is in transit, and write is taken away from the mapping
     let r = ok(
-        retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
+        sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
         "begin",
     )?;
     ensure_eq!(r.a1, 1, "one page went in transit");
@@ -25508,7 +25458,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         "a store during a writeback makes the page dirty again"
     );
     let r = ok(
-        retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
+        sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
         "done",
     )?;
     ensure_eq!(
@@ -25520,7 +25470,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     // begin and done with no store between: clean, and a decommit now takes it (the pager serves the page again)
     ensure_eq!(
         ok(
-            retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
+            sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
             "begin"
         )?
         .a1,
@@ -25529,7 +25479,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(
         ok(
-            retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
+            sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
             "done"
         )?
         .a1,
@@ -25538,7 +25488,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(dirty_runs_of(pager, v)?.1, 0, "no dirty page");
     ensure_eq!(
-        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
         Some(S::Ok),
         "a clean page may be decommitted"
     );
@@ -25796,9 +25746,7 @@ fn reclaim_served(n: u32) -> Outcome {
 fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let q = ok(
-        retrying(|| {
-            sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2)
-        }),
+        sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
     Ok((q.a2 as u64, out[0], out[1]))
@@ -25913,7 +25861,7 @@ static NR3_PAGER: AtomicU64 = AtomicU64::new(0);
 static NR3_V: AtomicU64 = AtomicU64::new(0);
 static NR3_SRC: AtomicU64 = AtomicU64::new(0);
 /// The supply's answer (`u64::MAX` until it returns), the hammer's stop, the kind of hold it puts up (0: a writeback of a dirty page, 1: a decommit of the
-/// destination's tail), the calls of the hammer that answered RETRY, and the calls it made.
+/// destination's tail), the calls of the hammer that was refused, and the calls it made.
 static NR3_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
 static NR3_STOP: AtomicU64 = AtomicU64::new(0);
 static NR3_KIND: AtomicU64 = AtomicU64::new(0);
@@ -25939,7 +25887,7 @@ extern "C" fn nr3_supplier(priority: usize) -> ! {
 }
 
 /// The holder: puts up a hold on the destination again and again (a writeback begin of a page it dirtied, which walks the mapping; or a decommit of the tail), and
-/// counts any call of its own that answered RETRY.
+/// counts any call of its own that was refused.
 extern "C" fn nr3_hammer(priority: usize) -> ! {
     if priority != 0 {
         inv_set_sched(priority as u8);
@@ -25976,7 +25924,7 @@ extern "C" fn nr3_hammer(priority: usize) -> ! {
 }
 
 /// One run: a supply of 4 MiB paused by the hook after its first batch, the hammer started, the supply released. Whether the supply was held off (`debug_stat` 374
-/// rose): the supply answered OK, no call answered RETRY, no sleeper is left linked, and the pages read back right (`checked` of them: the decommit kind keeps
+/// rose): the supply answered OK, no call was refused, no sleeper is left linked, and the pages read back right (`checked` of them: the decommit kind keeps
 /// dropping the tail).
 fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
     let me = me()?;
@@ -26097,7 +26045,7 @@ fn nr3_test(kind: u64, checked: u64) -> Outcome {
 
 /// NR3 (OD419): a `pager_supply` of 4 MiB whose destination gets a holder after the first batch (a writeback of a page dirtied meanwhile, walking the mapping,
 /// over and over; the kernel's hook pauses the supply after its first batch, so the order is certain) waits for the holder inside the call, lending it its
-/// priority, goes on from the pages it moved and answers OK, never RETRY; every page reads back from its own source page.
+/// priority, goes on from the pages it moved and answers OK, never a status; every page reads back from its own source page.
 fn a_supply_held_off_part_way_waits_and_finishes() -> Outcome {
     nr3_test(0, NR3_PAGES)
 }
@@ -26555,9 +26503,7 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
             // (every page of the source is written: a page nobody wrote is a hole, which a supply does not take)
             bad |= st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)) != Some(S::Ok);
         }
-        bad |= st(retrying(|| {
-            sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)
-        })) != Some(S::Ok);
+        bad |= st(sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)) != Some(S::Ok);
         sys::handle_close(src);
         sys::handle_close(v);
     }
@@ -26689,12 +26635,7 @@ fn pager_calls_check_their_arguments() -> Outcome {
         ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
     }
     ensure_eq!(
-        st(retrying(|| sys::pager_writeback_done(
-            pager,
-            big,
-            0,
-            cap * 4096
-        ))),
+        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
         Some(S::Ok),
         "pager_writeback_done at the limit"
     );
@@ -28857,9 +28798,8 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if v.status == 0 && src.status == 0 {
                     let data = [5u8; 8];
                     if sys::vmo_write(src.a1 as u64, 0, data.as_ptr(), data.len()).status == 0 {
-                        let _ = retrying(|| {
-                            sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0)
-                        });
+                        let _ =
+                            { sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0) };
                     }
                 }
                 for r in [v, src] {
@@ -44053,7 +43993,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         let mut b = [0u8; 1];
         let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
         ensure!(
-            r.status != 0 && st(r) != Some(S::Retry),
+            r.status != 0,
             "a kernel copy of a page past the end of the file fails ({what})"
         );
     }
@@ -44086,10 +44026,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     ensure_eq!(f.set_size(0), Ok(()), "an empty file");
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
-    ensure!(
-        r.status != 0 && st(r) != Some(S::Retry),
-        "an empty file has no page to read"
-    );
+    ensure!(r.status != 0, "an empty file has no page to read");
     // a directory has no bytes to map; a connection that cannot read is refused
     let (nv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     sys::handle_close(nv);
@@ -44442,13 +44379,9 @@ fn a_read_only_open_cannot_write() -> Outcome {
         c.close();
     }
     nap(50)?;
-    // (a page not yet there is asked of the pager, and the call says to try again)
-    let read = |h: u64, off: u64, out: &mut [u8]| loop {
-        let r = st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
-        if r != Some(S::Retry) {
-            break r;
-        }
-    };
+    // (a page not yet there is asked of the pager, and the call waits for it)
+    let read =
+        |h: u64, off: u64, out: &mut [u8]| st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
     let mut two = [0u8; 2];
     ensure_eq!(
         read(v, 4095, &mut two),
@@ -44867,7 +44800,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
     ensure!(
-        r.status != 0 && st(r) != Some(S::Retry),
+        r.status != 0,
         "a kernel copy of a page nobody supplied fails"
     );
     m.end();
@@ -55324,7 +55257,7 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
 }
 
 /// NR7 (`futex_lock_pi`, `futex_unlock_pi`): a word that other threads keep storing to is tried again inside the kernel, with a preemption point every 16
-/// tries (the answer is never SHOULD_WAIT, and never RETRY). It needs another hart that keeps storing to the word to make the loop run (on one hart nothing
+/// tries (the answer is never SHOULD_WAIT, and never a status). It needs another hart that keeps storing to the word to make the loop run (on one hart nothing
 /// runs beside the call, so the word cannot change under it; the rest of the test runs there too, shorter). **Lock**: the word names one of 24 live threads of
 /// the process and changes, with the waiters bit clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed
 /// 23 times in 24, so about half the calls go round the kernel's loop): each call has a deadline of a millisecond and ends with TIMED_OUT, whichever way it
@@ -55461,7 +55394,7 @@ fn pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_e
 /// turns while this process polls the lock: the owner the call read first differs from the one under the bucket lock again and again, which used to be
 /// RETRY after eight rechecks; every answer is now the poll's TIMED_OUT (the lock is held), and there are many polls. **Then** the lock is passed on:
 /// peer 1 holds it, peer 2 and this process wait for it (peer 2 first), and each hand-over wakes the next owner, who is in another process; every call
-/// answers OK, never RETRY or SHOULD_WAIT.
+/// answers OK, never a status or SHOULD_WAIT.
 fn a_shared_pi_lock_passed_among_three_processes_never_refuses() -> Outcome {
     let (v, base) = shared_page()?;
     let w = (base + 256) as *const u64;
@@ -56615,7 +56548,7 @@ fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
     let n = ok(sys::vmo_size(v), "the pager VMO's size")?.a1 as u64;
     let end = n.div_ceil(4096) * 4096;
     ok(
-        retrying(|| {
+        {
             sys::pager_supply(
                 pager,
                 v,
@@ -56624,7 +56557,7 @@ fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
                 src,
                 first * 4096,
             )
-        }),
+        },
         "the pager supplies its pages",
     )?;
     Ok(())
@@ -56768,7 +56701,7 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     sys::handle_close(hs[2]);
     hs[2] = sent2;
     ok(
-        retrying(|| sys::pager_supply(pg2, pv2, 0, 4096, src2, 0)),
+        sys::pager_supply(pg2, pv2, 0, 4096, src2, 0),
         "the first page",
     )?;
     let image = rt::spawn::ImageRef {
@@ -57161,7 +57094,7 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
         let before = sys::debug_stat(293);
         let mut b = [0u8; 1];
         ensure_eq!(
-            sys::vmo_read_retrying(mine, first * 4096, b.as_mut_ptr(), 1).status,
+            sys::vmo_read(mine, first * 4096, b.as_mut_ptr(), 1).status,
             0,
             "the page reads"
         );
@@ -58615,18 +58548,6 @@ fn fork_keeps_200_children_alive() -> Outcome {
     Ok(())
 }
 
-/// `process_clone_region` SNAPSHOT of `at`, asked again while it answers RETRY, bounded (the RETRY of a table freed between the call's checks, NR9's; a SNAPSHOT whose
-/// source changed answers none, NR4).
-fn clone_region_again(me: u64, target: u64, at: u64) -> Ret {
-    let mut r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
-    let mut tries = 0;
-    while st(r) == Some(S::Retry) && tries < 1000 {
-        tries += 1;
-        r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
-    }
-    r
-}
-
 /// The word the counter's writer stores into, its address in the suite's own space, and whether it is to stop (`fork_while_writing_sees_one_instant`).
 static FWC_AT: AtomicU64 = AtomicU64::new(0);
 static FWC_STOP: AtomicU32 = AtomicU32::new(0);
@@ -58679,7 +58600,7 @@ fn fork_while_writing_sees_one_instant() -> Outcome {
             kids.push(kid);
             let target = proc_create()?;
             targets.push(target);
-            let cloned = clone_region_again(me, target, at);
+            let cloned = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
             ensure_eq!(st(cloned), Some(S::Ok), "clone the region {i}");
             // SAFETY: as above.
             let after = unsafe { core::ptr::read_volatile(at as *const u64) };
@@ -64533,7 +64454,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     held.0.push(src);
     ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0))),
+        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
         Some(S::Ok),
         "pager_supply over N mappers"
     );
@@ -64543,7 +64464,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     )?;
     ensure_eq!(x[0], 3, "the supplied page");
     ok(sys::vmo_write(pv, 0, [4u8].as_ptr(), 1), "dirty the page")?;
-    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
     ensure_eq!(
         (r.status, r.a1),
         (0, 1),

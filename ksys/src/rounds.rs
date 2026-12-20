@@ -2,7 +2,7 @@
 //! thread, written against a trait so that the host tests drive the same loop with a scripted sibling (a table freed between two rounds) and a fake
 //! machine. The kernel's `ops` are its sections (`kernel/src/user/calls.rs`, `proccalls.rs`).
 //!
-//! **No bound and no RETRY for the caller** (CONCURRENCY rule 1): a round goes on only because another thread of the process did something since the last
+//! **No bound, and no refusal for the caller** (CONCURRENCY rule 1): a round goes on only because another thread of the process did something since the last
 //! one (freed a table in the range, or at least `PRUNE_RING` anywhere, or changed the call's handle, region or record), so each round is another thread's
 //! progress, and the call's own work in it is a slice and a check of at most `PRUNE_RING` records. No lock, flag or wait is added here.
 
@@ -109,9 +109,9 @@ pub fn spawn_rounds<R>(mut plan: Option<TablePlan>, ops: &mut dyn SpawnOps<R>) -
 }
 
 /// The section that makes a large mapping (`process_map` or `process_clone_region`, `n` with arguments `a`) once its tables are built: the plan is checked
-/// (`tables_current`), the call is made with the tables found built, and a RETRY it gives is looked at again, because the call's own section takes the spaces
-/// again after the check and a table freed in the gap makes it refuse before it changes anything (`Redo`); a RETRY that is the call's own (a decommit under
-/// way) goes on with the tables whole, as before. The caller takes the SNAPSHOT walker after a `Made`.
+/// (`tables_current`), the call is made with the tables found built, and a refusal it gives is looked at again, because the call's own section takes the spaces
+/// again after the check and a table freed in the gap makes it refuse before it changes anything (`Redo`); a refusal that is the call's own (a decommit under
+/// way: its need is posted) goes on with the tables whole, and the kernel makes the call again. The caller takes the SNAPSHOT walker after a `Made`.
 pub fn map_section<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
     n: usize,
@@ -144,8 +144,9 @@ pub fn map_section_with<M: PhysMem, X: Machine, C: AsCall<M, X>>(
         None,
         None,
     )));
-    if matches!(&r, Err(x) if x.0 == Status::Retry) {
-        // (the call's section holds the spaces still: they are let go before the objects are looked at again, OBJ comes before AS)
+    if r.is_err() {
+        // (a refusal: the call's own, which the plan being whole leaves to the kernel's remake, or the section's own finding of a table gone, which `tables_gone` answers
+        // with the carrier and which the check below calls `Redo`. The section holds the spaces still: they are let go before the objects are looked at again, OBJ comes before AS)
         c.call().end();
         if let Some(again) = step(&mut || crate::tables_current(c, n, a, plan)) {
             return again;

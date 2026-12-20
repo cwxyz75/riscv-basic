@@ -206,6 +206,32 @@ fn thread_spawn_target_section<M: PhysMem>(
     thread_spawn(us, &mut target, mem, (me, creator_prio), a, rec)
 }
 
+/// Why a spawn's sections made no thread: a status, or tables built for a stack the call no longer asks for or that lost a table since (T372, NR9): the kernel's
+/// rounds (`spawn_rounds`) build what is missing and ask again. Never a status, so that no refusal of the call can be taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnErr {
+    /// The tables the caller built are not the ones the call needs: nothing was made.
+    Stale,
+    /// The call's own refusal (a posted need is the kernel's remake, as for every call).
+    Status(Status),
+}
+
+impl From<Status> for SpawnErr {
+    fn from(s: Status) -> Self {
+        SpawnErr::Status(s)
+    }
+}
+
+impl SpawnErr {
+    /// The status of a refusal; a stale spawn is the carrier of a refusal (`refuse`) for a caller that plans no tables (it never is one: with no plan nothing is stale).
+    pub fn status(self) -> Status {
+        match self {
+            SpawnErr::Stale => crate::refuse(),
+            SpawnErr::Status(s) => s,
+        }
+    }
+}
+
 /// `thread_spawn(process, args, size) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3) once its record `rec` is read ([`thread_spawn_record`]): create and
 /// start a thread, with a stack the kernel maps in the process's stack arena (freed when the thread ends) unless the caller brings its own. `spaces` holds
 /// the target's space (`crate::spawn_target`). `handle` is 0 for a detached thread. The caller spawns the kernel thread at `prio` and returns
@@ -243,6 +269,7 @@ pub fn thread_spawn_pre<M: PhysMem>(
         _ => None,
     };
     thread_spawn_locked(us, spaces, mem, (me, creator_prio), (&a, pre), rec, target)
+        .map_err(SpawnErr::status)
 }
 
 /// [`thread_spawn`] under the target's `PROC` lock, which the caller holds over this and over the spawn and the registration that follow (OLF1: the state
@@ -257,7 +284,7 @@ pub fn thread_spawn_locked<M: PhysMem>(
     (a, pre): (&[u64; 6], u128),
     rec: &SpawnRecord,
     target: Option<(&Process, &mut ProcInner)>,
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     spawn_checked(us, spaces, mem, (me, creator_prio, pre), (a, rec), target)
 }
 
@@ -270,7 +297,7 @@ fn spawn_checked<M: PhysMem>(
     (me, creator_prio, pre): (u64, u8, u128),
     (a, rec): (&[u64; 6], &SpawnRecord),
     mut target: Option<(&Process, &mut ProcInner)>,
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     let args = spawn_args(
         us,
         spaces,
@@ -280,7 +307,7 @@ fn spawn_checked<M: PhysMem>(
         target.as_mut().map(|t| (t.0, &mut *t.1)),
     )?;
     let Some(target) = target else {
-        return Err(Status::BadState);
+        return Err(Status::BadState.into());
     };
     spawn_rest(us, spaces, mem, (me, pre), &args, target)
 }
@@ -295,7 +322,7 @@ fn spawn_rest<M: PhysMem>(
     (me, pre): (u64, u128),
     args: &SpawnArgs,
     (target, inner): (&Process, &mut ProcInner),
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     // (the checks' space and section let go: the thread's object comes first, OSP4 part 2)
     mem.end();
     spaces.release();
@@ -309,7 +336,7 @@ fn spawn_rest<M: PhysMem>(
             image,
             (target, inner),
         ),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     };
     if r.is_err() {
         us.release_thread_slot();
@@ -354,7 +381,7 @@ fn spawn_tail<M: PhysMem>(
     made: Option<(Handle, ObjId)>,
     image: NewImage,
     (target, inner): (&Process, &mut ProcInner),
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     let placed = spawn_stack_or_back(us, spaces, mem, (me, args, pre), made, (target, inner));
     spawn_finish(us, spaces, mem, args, (made, image, target), placed)
 }
@@ -373,9 +400,9 @@ fn spawn_finish<M: PhysMem>(
             Option<crate::SpawnStack>,
             Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
         ),
-        Status,
+        SpawnErr,
     >,
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     let (stack, room) = placed?;
     // (the stack's section and the target's space end before the registration takes the thread's object: OBJ comes first)
     mem.end();
@@ -399,7 +426,7 @@ fn spawn_stack_or_back<M: PhysMem>(
         Option<crate::SpawnStack>,
         Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
     ),
-    Status,
+    SpawnErr,
 > {
     let room = spawn_room_or_undo(us, mem.ledger(), (me, args), made)?;
     let Some(region) = args.place else {
@@ -415,7 +442,7 @@ fn spawn_stack_or_back<M: PhysMem>(
 }
 
 /// A call that places no stack (the caller's own): its room, unless tables were built for a stack the record no longer asks for (it was rewritten since the plan:
-/// RETRY, the tables are the caller's to give back). A frame of its own (KT13).
+/// a refusal, the tables are the caller's to give back). A frame of its own (KT13).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
 fn no_stack(
@@ -428,11 +455,11 @@ fn no_stack(
         Option<crate::SpawnStack>,
         Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
     ),
-    Status,
+    SpawnErr,
 > {
     if pre != 0 && pre != SPAWN_SLICED {
         room_back(us, jobs, room);
-        return Err(Status::Retry);
+        return Err(SpawnErr::Stale);
     }
     Ok((None, room))
 }
@@ -629,7 +656,7 @@ fn spawn_record<M: PhysMem>(
 }
 
 /// `thread_spawn_locked`'s `pre` for a caller that slices the tables of a large stack itself (the kernel): a stack of more than `TABLE_CHUNK_PAGES` pages is
-/// never built here, the call says RETRY and the caller plans it. With 0 (the host tests) the call builds any stack in its one section.
+/// never built here, the call is refused and the caller plans it. With 0 (the host tests) the call builds any stack in its one section.
 pub const SPAWN_SLICED: u128 = u128::MAX;
 
 /// What the section that maps a stack compares to know that the tables built for it are the ones it needs, one value that the caller made from its plan:
@@ -949,7 +976,7 @@ fn spawn_stack<M: PhysMem>(
     region: u64,
     made: Option<(Handle, ObjId)>,
     (target, inner): (&Process, &mut ProcInner),
-) -> Result<crate::SpawnStack, Status> {
+) -> Result<crate::SpawnStack, SpawnErr> {
     let (tpid, tjob, stack_len) = (args.tpid, args.tjob, args.stack_len);
     let shared = us.shared;
     let objs = &mut kcore::ipc::Kobjs::new(&shared.reg, &mut *us.sec);
@@ -999,7 +1026,7 @@ fn stack_map<M: PhysMem>(
     t: ((JobId, &mut ProcInner), &mut kcore::aspace::AddressSpace),
     mem: &mut dyn MemAccess<M>,
     (region, stack_len, pre): (u64, u64, u128),
-) -> Result<kcore::aspace::VmoRef, Status> {
+) -> Result<kcore::aspace::VmoRef, SpawnErr> {
     // (a VMO of its own, so a family of its own, T305 B)
     let uid = mem.uids(1)?;
     let f = mem.fresh()?;
@@ -1032,7 +1059,7 @@ fn stack_map_made<M: PhysMem>(
     f: kcore::vmofam::Sec<'_, M>,
     vmo: kcore::aspace::VmoRef,
     (region, stack_len, pre): (u64, u64, u128),
-) -> Result<kcore::aspace::VmoRef, Status> {
+) -> Result<kcore::aspace::VmoRef, SpawnErr> {
     let perms = Perms {
         read: true,
         write: true,
@@ -1045,7 +1072,7 @@ fn stack_map_made<M: PhysMem>(
     let pages = stack_len / 4096;
     // (KLIM4 follow-up: a stack of more than `TABLE_CHUNK_PAGES` pages has its tables built before this section, a slice at a time, by the caller
     // (`thread_spawn_plan`); they are the ones this section needs only if they are whole (no table freed since) and the stack goes where they were built.
-    // Otherwise nothing is made here and the caller builds them again: RETRY, which this section gives for no other reason)
+    // Otherwise nothing is made here and the caller builds them again: a refusal, which this section gives for no other reason)
     let stale = match pre {
         0 => false,
         SPAWN_SLICED => pages > crate::TABLE_CHUNK_PAGES,
@@ -1053,7 +1080,7 @@ fn stack_map_made<M: PhysMem>(
     };
     if stale {
         let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
-        return Err(Status::Retry);
+        return Err(SpawnErr::Stale);
     }
     let made = space.reserve_regions(f.jobs, 1).and_then(|()| {
         space
@@ -1072,7 +1099,7 @@ fn stack_map_made<M: PhysMem>(
     });
     if let Err(e) = made {
         let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
-        return Err(match e {
+        return Err(SpawnErr::Status(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             kcore::aspace::RegionError::Held => {
@@ -1081,7 +1108,7 @@ fn stack_map_made<M: PhysMem>(
                 Status::InvalidArgs
             }
             _ => Status::InvalidArgs,
-        });
+        }));
     }
     t.stack_hint = region + stack_len;
     Ok(vmo)
@@ -1100,7 +1127,7 @@ fn spawn_register(
     mut image: NewImage,
     exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
     target: &Process,
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     use abi::spawn as sp;
     let (tpid, flags) = (args.tpid, args.flags);
     let suspended = flags & sp::SUSPENDED != 0;

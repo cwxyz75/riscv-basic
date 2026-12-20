@@ -1064,12 +1064,23 @@ fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
             1,
             [w.pager, vh, 0, 2 * 4096, 0, 0]
         ),
-        Err(Status::Retry),
+        Err(ksys::refuse()),
         "a done while the begin's walk runs"
+    );
+    // (the refusal posted its need: the walk's fence, which the kernel waits for before it makes the call again)
+    assert_eq!(
+        w.vmos.take_need().map(|n| n.pager),
+        Some(kcore::aspace::FENCE_PAGER),
+        "the done's refusal posted the fence"
     );
     assert_eq!(
         w.writeback_begin([w.pager, vh, 0, 2 * 4096, 0, 0]),
-        Err(Status::Retry)
+        Err(ksys::refuse())
+    );
+    assert_eq!(
+        w.vmos.take_need().map(|n| n.pager),
+        Some(kcore::aspace::FENCE_PAGER),
+        "the begin's refusal posted the fence"
     );
     let owners = w.run_walk(walk);
     assert_eq!(owners, vec![1, 2, 3]);
@@ -1569,7 +1580,7 @@ fn a_supply_held_off_at_its_first_batch_is_made_again_not_waited_for() {
     let (pv, vh) = w.pager_vmo(5, 96);
     let mut run = SupplyRun::begin(&mut w, vh, sh, 96);
     assert_eq!(w.vmos.range_begin(&mut w.jobs, pv, 90, 96, None), Ok(true));
-    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Err(Status::Retry)));
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Err(ksys::refuse())));
     run.end(&mut w);
     assert!(w.vmos.take_need().is_some());
     assert_eq!(w.vmos.committed_pages(src), Some(96), "nothing moved");

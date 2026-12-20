@@ -506,17 +506,11 @@ pub(crate) fn wait_result(r: rt::Ret) -> Result<Status, c_int> {
     }
 }
 
-/// The status of a futex wait that a caller may look again on: woken, the word differed, interrupted, a pager's page arrived, or the deadline passed. Any other answer is a
+/// The status of a futex wait that a caller may look again on: woken, the word differed, interrupted, or the deadline passed. Any other answer is a
 /// bug (NR10: no futex call is refused for memory, so there is no "try again" status left): loud in a debug build, an abort naming the status in a release build, never a spin.
 pub(crate) fn expect_wait(r: rt::Ret) -> Status {
     match r.status() {
-        Some(
-            s @ (Status::Ok
-            | Status::ShouldWait
-            | Status::Interrupted
-            | Status::Retry
-            | Status::TimedOut),
-        ) => s,
+        Some(s @ (Status::Ok | Status::ShouldWait | Status::Interrupted | Status::TimedOut)) => s,
         other => {
             debug_assert!(
                 false,
@@ -825,8 +819,8 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                 }
                 return EINVAL;
             }
-            // (woken to look again; RETRY: a page of a pager's VMO the kernel waited for, which NR1 moves into the kernel's own remake and NR9 takes out of here)
-            Some(Status::Interrupted) | Some(Status::Retry) => {
+            // (woken to look again)
+            Some(Status::Interrupted) => {
                 rt::sys::thread_yield();
             }
             // (the kernel could not make the word's page: the call fails, and nothing was queued)
@@ -860,13 +854,13 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
         .is_err()
     {
         // (INTERRUPTED: a `thread_interrupt` ended the call before it handed over, with nothing changed; the interrupt is taken, so the call is made again, or
-        // the waiters are never woken. RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again; NR1 and NR9 take it out of here)
+        // the waiters are never woken)
         loop {
             let s = Status::from_code(
                 rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
             );
             match s {
-                Some(Status::Interrupted) | Some(Status::Retry) => {
+                Some(Status::Interrupted) => {
                     rt::sys::thread_yield();
                 }
                 // (the word's page could not be made: the lock is not handed over, and the caller has let go of its mutex already; there is no way back, and the waiters
