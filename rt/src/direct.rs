@@ -68,27 +68,22 @@ impl Direct {
     /// for the rest); `Ok(None)`, do it by the protocol (the call failed, or the file was cut while it ran: the bytes read are not used); `Err`, the pager
     /// could not get the file's bytes (`IO_ERROR`), or the call was interrupted (`INTERRUPTED`: nothing was taken).
     pub fn read(&self, off: u64, out: &mut [u8]) -> Result<Option<usize>, i32> {
-        loop {
-            let before = self.state();
-            if off >= before.size() || out.is_empty() {
-                return Ok(Some(0));
-            }
-            let n = (out.len() as u64)
-                .min(before.size() - off)
-                .min(abi::limits::MAX_MSG_BYTES as u64);
-            let r = sys::vmo_read(self.data, off, out.as_mut_ptr(), n as usize);
-            if r.status == 0 {
-                // (an optimistic read: a cut of the file while it ran may have shown zeros, and the protocol says what the file holds)
-                return Ok((self.state().cuts() == before.cuts()).then_some(n as usize));
-            }
-            if r.status == status::IO_ERROR || r.status == Status::Interrupted.code() {
-                return Err(r.status);
-            }
-            // (RETRY: NR9 deletes this arm; the call is made again as it was)
-            if r.status != Status::Retry.code() {
-                return Ok(None);
-            }
+        let before = self.state();
+        if off >= before.size() || out.is_empty() {
+            return Ok(Some(0));
         }
+        let n = (out.len() as u64)
+            .min(before.size() - off)
+            .min(abi::limits::MAX_MSG_BYTES as u64);
+        let r = sys::vmo_read(self.data, off, out.as_mut_ptr(), n as usize);
+        if r.status == 0 {
+            // (an optimistic read: a cut of the file while it ran may have shown zeros, and the protocol says what the file holds)
+            return Ok((self.state().cuts() == before.cuts()).then_some(n as usize));
+        }
+        if r.status == status::IO_ERROR || r.status == Status::Interrupted.code() {
+            return Err(r.status);
+        }
+        Ok(None)
     }
 
     /// Write `data` at `off` if the file is long enough to hold all of it: how many bytes went (a prefix; 0: none), the rest being the protocol's.
@@ -108,8 +103,6 @@ impl Direct {
             let r = sys::vmo_write(self.data, at, data[done..].as_ptr(), n as usize);
             if r.status == 0 {
                 done += n as usize;
-            } else if r.status == Status::Retry.code() {
-                // (NR9 deletes this arm)
             } else if (r.status == status::IO_ERROR || r.status == Status::Interrupted.code())
                 && done == 0
             {

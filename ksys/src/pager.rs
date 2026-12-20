@@ -42,7 +42,7 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
-        VmoError::Busy | VmoError::NeedPager => Status::Retry,
+        VmoError::Busy | VmoError::NeedPager => crate::refuse(),
         _ => Status::InvalidArgs,
     }
 }
@@ -155,12 +155,12 @@ pub struct PagerRef {
 /// `swap_attach` checks).
 static NEXT_PAGER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// A new pager's number: below `kcore::aspace::SPACE_OP_PAGER` (the lowest of the three numbers a `PagerNeed` keeps for what is no pager's page; a VMO's record keeps it in 32
+/// A new pager's number: below `kcore::aspace::STALE_PAGER` (the lowest of the five numbers a `PagerNeed` keeps for what is no pager's page; a VMO's record keeps it in 32
 /// bits, `kcore::aspace`), NO_MEMORY past it. A frame of its own (KT13).
 #[inline(never)]
 fn next_pager() -> Result<u64, Status> {
     let id = NEXT_PAGER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if id >= u64::from(kcore::aspace::SPACE_OP_PAGER) {
+    if id >= u64::from(kcore::aspace::STALE_PAGER) {
         return Err(Status::NoMemory);
     }
     Ok(id)
@@ -693,7 +693,7 @@ pub enum SupplyOutcome {
 
 /// `pager_supply`'s last part (holding no `AS` lock), once the walk has taken the source's pages out of every space: **one batch** of the frames' move (three
 /// phases, T305 B: out of the source under its family, into the pager's VMO under the other, back). What the step came to; the waits of the pages moved are
-/// `pager_supply_ending`'s, which the caller ends **after** the section (`end_waits`, P7), whatever the call answers. A destination held off before any page moved is `Done(Err(RETRY))` with its fence need posted: nothing changed, and the kernel makes the
+/// `pager_supply_ending`'s, which the caller ends **after** the section (`end_waits`, P7), whatever the call answers. A destination held off before any page moved is `Done(Err(refusal))` with its fence need posted: nothing changed, and the kernel makes the
 /// call again once the holder ends (`walk_refused`); held off after pages moved it is [`SupplyOutcome::Wait`] (NR3): the pages moved stay supplied, and the
 /// supply goes on from where it stopped. A frame of its own (KT13).
 #[inline(never)]
@@ -819,10 +819,10 @@ fn supply_sides<M: PhysMem>(
     let f = mem.fam(src);
     let s = f.vmos.supply_side(src.id, sfirst, count);
     let src_job = f.vmos.job_of(src.id).ok_or(Status::BadHandle)?;
-    // (the stranger check, a bounded look: RETRY when its budget ends, nothing changed, KW1)
+    // (the stranger check, a bounded look: a refusal when its budget ends, nothing changed, KW1)
     crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
     if let Err(e) = kcore::aspace::supply_judge(d, first, s, sfirst, count) {
-        // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again, never RETRY; the
+        // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again; the
         // destination's side first, as the judge reads them. The posting is a hold of the family of its own, and posts even if the hold ended between: the join then answers at once and the call is made again, `post_for_call`)
         if e == VmoError::Busy {
             if d.is_some_and(|d| d.held) {
@@ -869,12 +869,7 @@ pub fn pager_fail_check<M: PhysMem>(
     let status = i32::try_from(a[4] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| {
-            !matches!(
-                s,
-                Status::Ok | Status::ShouldWait | Status::Retry | Status::Interrupted
-            )
-        })
+        .filter(|s| !matches!(s, Status::Ok | Status::ShouldWait | Status::Interrupted))
         .ok_or(Status::InvalidArgs)?;
     Ok(Ending {
         obj: pager.obj,
@@ -2135,7 +2130,7 @@ pub fn pager_writeback_begin<M: PhysMem>(
 /// (`Vmos::protect_begin`: another range call, supply or writeback of it waits for the walk's end, lending, and is made again: OD284) and the walk that takes the write
 /// permission off its mappings of the window begins, in the same hold of the family's lock (T335 C). The kernel runs the walk a space at a time and
 /// then its end (`crate::walks::walk_end`) before the call returns: when any page went in transit (the answer is not 0), `walk` is that walk. A VMO a
-/// walk is under way for already is RETRY, and nothing changed.
+/// walk is under way for already is a refusal, and nothing changed.
 pub fn pager_writeback_start<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,

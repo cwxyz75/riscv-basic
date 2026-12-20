@@ -43,8 +43,16 @@ struct Tlb {
     snapshot: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
     /// The calls held off by another call in flight on a space (NR5): `(pid, token)` of the call each waits for.
     held_off: Vec<(u64, u32)>,
+    /// The mark a large call's final section leaves when its prebuilt tables were found stale (NR9).
+    stale: bool,
 }
 impl Machine for Tlb {
+    fn tables_stale(&mut self) {
+        self.stale = true;
+    }
+    fn take_tables_stale(&mut self) -> bool {
+        std::mem::take(&mut self.stale)
+    }
     fn held_off(&mut self, pid: u64, token: u32) {
         self.held_off.push((pid, token));
     }
@@ -2961,7 +2969,7 @@ fn a_strangers_large_mapping_of_a_vmo_a_decommit_holds_waits_before_any_table_is
     let t0 = w.procs[&2].aspace.held_ref().table_pages();
     let mut a = [ph, v, VA, 0, pages * 4096, R | W];
     let r = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a);
-    assert_eq!(r.err(), Some(Status::Retry));
+    assert_eq!(r.err(), Some(ksys::refuse()));
     let need = w.vmos.take_need().expect("the plan's look posted a need");
     assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
     assert_eq!(need.vmo, w.vmos.vr(id));
@@ -3686,7 +3694,7 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         c.machine.held_off.clear();
         assert_eq!(
             proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
-            Status::Retry,
+            ksys::refuse(),
             "call {n} {args:x?}"
         );
         assert_eq!(
@@ -3747,7 +3755,7 @@ fn a_read_of_a_range_being_replaced_waits_and_the_clearing_pass_is_made_once() {
             1,
         )
     };
-    assert_eq!(read(&mut w).err(), Some(Status::Retry), "the read waits");
+    assert_eq!(read(&mut w).err(), Some(ksys::refuse()), "the read waits");
     let need = w.vmos.take_need().expect("its need is posted");
     assert_eq!(
         need.kind(),
@@ -3844,7 +3852,7 @@ fn a_map_into_a_hole_of_a_range_being_replaced_waits_and_is_judged_against_the_r
             .expect("handled")
             .unwrap_err()
             .0,
-        Status::Retry
+        ksys::refuse()
     );
     assert_eq!(c.machine.held_off, vec![(2, call.token)]);
     proc_call(nr::PROCESS_MAP, beside, &mut c)
@@ -3858,7 +3866,7 @@ fn a_map_into_a_hole_of_a_range_being_replaced_waits_and_is_judged_against_the_r
             .expect("handled")
             .unwrap_err()
             .0,
-        Status::Retry
+        ksys::refuse()
     );
     assert_eq!(c.machine.held_off, vec![(2, call.token)]);
     assert_eq!(ksys::process_replace_end(&mut c, &a, &call), Ok(()));
@@ -3881,7 +3889,7 @@ fn a_map_into_a_hole_of_a_range_being_replaced_waits_and_is_judged_against_the_r
             .expect("handled")
             .unwrap_err()
             .0,
-        Status::Retry
+        ksys::refuse()
     );
     ksys::process_replace_abort(&mut c, &call);
     let _ = &mut call;
@@ -3921,7 +3929,7 @@ fn a_large_map_into_a_range_being_replaced_waits_for_the_replacement() {
     .expect("begins over a hole");
     c.machine.held_off.clear();
     let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut c).expect("handled");
-    assert_eq!(r.unwrap_err().0, Status::Retry);
+    assert_eq!(r.unwrap_err().0, ksys::refuse());
     assert_eq!(c.machine.held_off, vec![(2, call.token)]);
     assert!(
         c.procs[&2].aspace.held_ref().regions_info().is_empty(),
@@ -3958,7 +3966,7 @@ fn a_clone_into_a_range_being_replaced_waits_for_the_replacement() {
                 .expect("handled")
                 .unwrap_err()
                 .0,
-            Status::Retry,
+            ksys::refuse(),
             "mode {mode}"
         );
         assert_eq!(c.machine.held_off, vec![(2, call.token)], "mode {mode}");
@@ -5840,13 +5848,23 @@ fn a_snapshot_child_holds_no_space_and_walks_the_mappers_one_at_a_time() {
             VA + 4096,
             &[9],
         ),
-        Err(Status::Retry),
+        Err(ksys::refuse()),
         "a kernel copy that would copy the page waits for the walk"
     );
     assert_eq!(
+        w.vmos.take_need().map(|n| n.kind()),
+        Some(kcore::aspace::NeedKind::Fence),
+        "the refusal is the fence's need, not a BAD_STATE"
+    );
+    assert_eq!(
         w.err(nr::VMO_CREATE_CHILD, a),
-        Status::Retry,
+        ksys::refuse(),
         "a second SNAPSHOT of the source while the walk runs"
+    );
+    assert_eq!(
+        w.vmos.take_need().map(|n| n.kind()),
+        Some(kcore::aspace::NeedKind::Fence),
+        "and its need is the fence's"
     );
     let owners = w.run_walk(walk);
     assert_eq!(
@@ -5979,7 +5997,7 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
             [0, 4096, VA, 1, 0, 0],
         )
     };
-    assert_eq!(write(&mut w).expect_err("held off").0, Status::Retry);
+    assert_eq!(write(&mut w).expect_err("held off").0, ksys::refuse());
     // (the fence's need is posted, or the trap path would hand the RETRY to the user instead of sleeping: SYSCALLS "vmo_create_child")
     let need = w.vmos.take_need().expect("the refused write posted a need");
     assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
@@ -6417,7 +6435,7 @@ fn a_table_freed_between_the_check_and_the_mapping_is_not_mapped_over() {
     w.free_table_at(ph, VA + 700 * 4096);
     let before = w.held(JobId::ROOT);
     let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w)).expect("handled");
-    assert_eq!(r.unwrap_err().0, Status::Retry);
+    assert_eq!(r.unwrap_err().0, ksys::refuse());
     assert_eq!(w.held(JobId::ROOT), before, "nothing was changed");
     let (steps, built) = rebuild(&mut w, &mut plan);
     assert_eq!((steps, built), (2, 1));
@@ -6718,7 +6736,7 @@ fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_a
     ] {
         assert_eq!(
             rw(&mut w, writing, vmo, offset).expect_err(what).0,
-            Status::Retry,
+            ksys::refuse(),
             "{what}"
         );
         let need = w.vmos.take_need().expect("the refusal posted a need");
@@ -7614,7 +7632,7 @@ fn vmo_seal_waits_for_a_decommit_under_way() {
         .unwrap();
     // a chunked decommit of the child is under way (another thread's call between its sections)
     assert_eq!(w.vmos.range_begin(&mut w.jobs, cid, 0, 4, None), Ok(true));
-    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), Status::Retry);
+    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), ksys::refuse());
     // (the refusal posted the fence's need, the kernel's remake loop's key: the thread sleeps on the decommit's holder and the call is made again)
     let need = w.vmos.take_need().expect("the refusal posted a need");
     assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
@@ -7645,7 +7663,7 @@ fn a_decommit_under_way_posts_the_need_of_every_call_it_refuses() {
         .unwrap();
     assert_eq!(w.vmos.range_begin(&mut w.jobs, vid, 0, 4, None), Ok(true));
     let refused = |w: &mut W, n: usize, a: [u64; 6], what: &str| {
-        assert_eq!(w.err(n, a), Status::Retry, "{what}");
+        assert_eq!(w.err(n, a), ksys::refuse(), "{what}");
         let need = w
             .vmos
             .take_need()

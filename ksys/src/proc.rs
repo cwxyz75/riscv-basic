@@ -111,6 +111,14 @@ pub trait Machine {
     /// that the kernel's remake keys on, so that it sleeps until that call ends (lending it its priority) and makes the call again, the caller seeing no refusal. The
     /// default (the host tests) posts nothing.
     fn held_off(&mut self, _pid: u64, _token: u32) {}
+    /// The final section of a large call found the tables its earlier sections built stale (T372, NR9): the mark for the call's own rounds. The default (the host tests) keeps none.
+    fn tables_stale(&mut self) {}
+    /// Take the mark `tables_stale` left, and say whether there was one.
+    fn take_tables_stale(&mut self) -> bool {
+        false
+    }
+    /// The checks before a large call's final section (`tables_current`) may post a look that ran out of budget: the look is kept in the family and goes on in the call itself, so the need is no one's to wait for. Dropped here, so a need left at the end of the call is the call's own (NR9).
+    fn drop_check_need(&mut self) {}
     /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
     /// know it (it has ended) or there is no scheduler.
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
@@ -874,7 +882,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
         VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
-        VmoError::Busy => Status::Retry,
+        VmoError::Busy => crate::refuse(),
         _ => Status::InvalidArgs,
     }
 }
@@ -1001,7 +1009,7 @@ fn range_strangers(
 }
 
 /// The V1 check of strangers' mappings as a bounded look (KW1, ASF1, OD291: `Vmos::strangers_check`): `BadState` when a process of another job than
-/// `job` maps pages of the window; **RETRY when the look's budget ended** (nothing has changed: the look is kept in the VMO's family and the call made
+/// `job` maps pages of the window; **a refusal (the look's need) when the look's budget ended** (nothing has changed: the look is kept in the VMO's family and the call made
 /// again goes on from it, as a call that a walk held off is). The family's small cases are answered in the one look.
 pub(crate) fn stranger_verdict(
     procs: &dyn crate::Procs,
@@ -1021,7 +1029,7 @@ pub(crate) fn stranger_verdict(
     match vmos.strangers_check(&key, &|o| procs.job_of(o)) {
         kcore::aspace::Strangers::Found => Err(Status::BadState),
         kcore::aspace::Strangers::Clear => Ok(()),
-        kcore::aspace::Strangers::More => Err(Status::Retry),
+        kcore::aspace::Strangers::More => Err(crate::refuse()),
         kcore::aspace::Strangers::NoRoom => Err(Status::NoMemory),
     }
 }
@@ -1506,7 +1514,7 @@ fn unmap_status(x: kcore::aspace::RegionError) -> Status {
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
         kcore::aspace::RegionError::Quota => Status::Quota,
         // (the caller posted the need: the kernel makes the call again after the holder's end)
-        kcore::aspace::RegionError::Held => Status::Retry,
+        kcore::aspace::RegionError::Held => crate::refuse(),
         _ => Status::InvalidArgs,
     }
 }
@@ -1873,7 +1881,7 @@ fn map_plan_held<M: PhysMem, X: Machine>(
     // (the section is let go before the plan's own look takes the handle table again: `OBJ` comes before `VMO`)
     c.end();
     if held {
-        return Err(Status::Retry);
+        return Err(crate::refuse());
     }
     Ok(())
 }
@@ -2163,7 +2171,7 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
         // (a call held off by another call's operation, or by a range another REPLACE reserves: the caller has posted the need and the kernel makes the call again,
         // `process_replace_begin`)
-        kcore::aspace::RegionError::Held => Status::Retry,
+        kcore::aspace::RegionError::Held => crate::refuse(),
         kcore::aspace::RegionError::Wide => Status::TooBig,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
@@ -2558,7 +2566,7 @@ fn protect_op<M: PhysMem>(
             kcore::aspace::ProtectError::Denied => (Status::AccessDenied, None),
             kcore::aspace::ProtectError::TooMany => (Status::NoMemory, None),
             kcore::aspace::ProtectError::Quota => (Status::Quota, None),
-            kcore::aspace::ProtectError::Held => (Status::Retry, Some(space.refused_by())),
+            kcore::aspace::ProtectError::Held => (crate::refuse(), Some(space.refused_by())),
             _ => (Status::InvalidArgs, None),
         })
 }
@@ -3120,9 +3128,11 @@ fn map_commit_target<M: PhysMem, X: Machine>(
         prebuilt,
         (at.2, at.2.saturating_add(how.0[4])),
     ) {
-        return Err(Status::Retry);
+        // (nothing is refused: the mark tells the rounds to build what went and ask again)
+        c.machine.tables_stale();
+        return Err(Status::BadState);
     }
-    // (a refusal left by an earlier call is not this one's: `map_admit` can answer RETRY before the gate that clears it)
+    // (a refusal left by an earlier call is not this one's: `map_admit` can be refused before the gate that clears it)
     c.spaces.get_mut(tpid).take_refused_by();
     let r = map_commit(
         (tjob, c.spaces.get_mut(tpid)),
@@ -3131,14 +3141,14 @@ fn map_commit_target<M: PhysMem, X: Machine>(
         at,
         (how.0, how.1, how.2, prebuilt.is_some()),
     );
-    if r == Err(Status::Retry) {
+    if r.is_err() {
         post_held(&mut *c.machine, c.spaces.get_mut(tpid), tpid);
     }
     r
 }
 
 /// A mapping or a clone refused for a range a REPLACE reserves (NR6, `RegionError::Held`): the need to wait for the REPLACE's end is posted, as an unmap's is (NR5).
-/// Nothing is posted for another RETRY (`AddressSpace::map_gate` clears the refusal at its head, so one left by an earlier map is never read). A frame of its own (KT13).
+/// Nothing is posted for another refusal (`AddressSpace::map_gate` clears the refusal at its head, so one left by an earlier map is never read; the clone clears it at its head too). A frame of its own (KT13).
 #[inline(never)]
 fn post_held<X: Machine>(machine: &mut X, space: &mut kcore::aspace::AddressSpace, tpid: u64) {
     let t = space.take_refused_by();
@@ -3335,7 +3345,7 @@ fn map_region_made<M: PhysMem>(
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             // (NR6: the range is one a REPLACE reserves: the caller posts the need, and the kernel makes the call again after the REPLACE's end)
-            kcore::aspace::RegionError::Held => Status::Retry,
+            kcore::aspace::RegionError::Held => crate::refuse(),
             _ => Status::InvalidArgs,
         });
     }
@@ -3406,7 +3416,7 @@ fn map_admit<M: PhysMem>(
     }
     // (a stranger's mapping of pages being taken away would outlive the promise above: wait for the call to end)
     if vmo_job != Some(target_job) && f.vmos.busy_for_call(vid.id) {
-        return Err(Status::Retry);
+        return Err(crate::refuse());
     }
     Ok(())
 }
@@ -3447,7 +3457,7 @@ fn child_prepare<M: PhysMem, X: Machine>(
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
-            VmoError::Busy => Status::Retry,
+            VmoError::Busy => crate::refuse(),
             _ => Status::InvalidArgs,
         })?;
     // (VID5: the frames a shallow SNAPSHOT copies its source's few own pages into, if it can have them; the attach decides again)
@@ -3588,7 +3598,7 @@ fn child_publish<M: PhysMem, X: Machine>(
 
 /// `child_publish`'s attach of the prepared child, in a hold of the family (a frame of its own: KT13). The section was ended for the object: the
 /// source may have gained frames since the prepare, and a SNAPSHOT's node pays for them here, before the attach; refused, the unpublished object goes,
-/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY only when a range call or a walk over the source, or over the hidden parent a reuse hangs under, began in it: the holder's need is posted, so the kernel waits for its end and makes the call again. A window that changed the prepare's choice of node is no refusal: `child_attach_paid` takes the shape that applies, NR4). A SNAPSHOT's fence goes up in the hold that attached the child: no write
+/// and the prepared child with it, through the object's cleanup (QUOTA; a refusal only when a range call or a walk over the source, or over the hidden parent a reuse hangs under, began in it: the holder's need is posted, so the kernel waits for its end and makes the call again. A window that changed the prepare's choice of node is no refusal: `child_attach_paid` takes the shape that applies, NR4). A SNAPSHOT's fence goes up in the hold that attached the child: no write
 /// anywhere copies a page of either until the walk has taken the write permission off every mapping of the source (T335 C).
 #[inline(never)]
 fn child_attach_in<M: PhysMem>(
@@ -3620,7 +3630,7 @@ fn child_attach_in<M: PhysMem>(
             kcore::aspace::VmoError::Quota => Status::Quota,
             // (`settle_shape`'s slot for a reuse, or the heap's or the machine's refusal of the floor a new node needs: what a call that chose that shape from the start would answer)
             kcore::aspace::VmoError::NoMemory => Status::NoMemory,
-            kcore::aspace::VmoError::Busy => Status::Retry,
+            kcore::aspace::VmoError::Busy => crate::refuse(),
             // (the source went in the window the section was ended for: the child's object is made with no family held, and another thread of the caller's
             // process can close the source's last handle meanwhile; `child_attach_paid` checks it first, in either mode, and a VMO that is gone answers
             // BAD_HANDLE, SYSCALLS "Where the call takes effect")
@@ -3673,13 +3683,13 @@ fn child_object<M: PhysMem>(
     }
 }
 
-/// What a refusal of `vmo_seal` is to a program: BAD_HANDLE (the VMO went), RETRY (a walk or a range call of it is under way: the kernel waits for it and calls again,
+/// What a refusal of `vmo_seal` is to a program: BAD_HANDLE (the VMO went), a refusal (a walk or a range call of it is under way: the kernel waits for it and calls again,
 /// the fence's need is posted), NOT_SUPPORTED (not a PRIVATE child), BAD_STATE (sealed already).
 fn seal_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError;
     match e {
         VmoError::Gone => Status::BadHandle,
-        VmoError::Busy => Status::Retry,
+        VmoError::Busy => crate::refuse(),
         VmoError::NotCopyable => Status::NotSupported,
         _ => Status::BadState,
     }
@@ -4008,7 +4018,8 @@ fn clone_do<M: PhysMem, X: Machine>(
         prebuilt,
         (cl.vaddr, cl.vaddr + cl.region.pages * 4096),
     ) {
-        return Err(Status::Retry);
+        c.machine.tables_stale();
+        return Err(Status::BadState);
     }
     let prebuilt = prebuilt.is_some();
     // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which
@@ -4451,7 +4462,7 @@ fn clone_v1<M: PhysMem>(
         return Err(Status::BadState);
     }
     if vmo_job != target_job && mem.fam(vid).vmos.busy_for_call(vid.id) {
-        return Err(Status::Retry);
+        return Err(crate::refuse());
     }
     Ok(vmo_job)
 }
@@ -4491,7 +4502,7 @@ fn clone_source<M: PhysMem>(
             VmoError::JobMismatch => Status::AccessDenied,
             VmoError::Gone => Status::BadHandle,
             VmoError::NotCopyable => Status::NotSupported,
-            VmoError::Busy => Status::Retry,
+            VmoError::Busy => crate::refuse(),
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
@@ -4602,7 +4613,7 @@ fn clone_place<M: PhysMem>(
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             // (NR6, as `map_region_made`)
-            kcore::aspace::RegionError::Held => Status::Retry,
+            kcore::aspace::RegionError::Held => crate::refuse(),
             _ => Status::InvalidArgs,
         });
     }
@@ -4640,6 +4651,8 @@ fn clone_map<M: PhysMem, X: Machine>(
     let tjob = procs.job_of(tpid).ok_or(Status::BadState)?;
     let target = spaces.get_mut(tpid);
     target.set_region_limit(mem.ledger().at(|j| j.region_limit(tjob)));
+    // (a refusal left by an earlier call is not this one's: only a range a REPLACE reserves posts the need to wait for it)
+    target.take_refused_by();
     let undo = |mem: &mut dyn MemAccess<M>| {
         if let Some(c) = child {
             let f = mem.fam(c);
@@ -4662,10 +4675,8 @@ fn clone_map<M: PhysMem, X: Machine>(
         (vaddr, target_job, map_vmo, map_page, prebuilt),
     ) {
         undo(&mut **mem);
-        if x == Status::Retry {
-            // (NR6: the range is one a REPLACE reserves: the kernel waits for its end and makes the call again)
-            post_held(&mut **machine, &mut *target, tpid);
-        }
+        // (NR6: a range a REPLACE reserves: the need to wait for its end is posted (`take_refused_by` is 0 for every other refusal), and the kernel makes the call again)
+        post_held(&mut **machine, &mut *target, tpid);
         return Err(x);
     }
     target.merge_near_in(mem, vaddr, end);
@@ -4807,9 +4818,9 @@ pub fn map_info_finish<M: PhysMem, X: Machine>(
     if !spaces.holds(*pid) {
         return Err(Status::BadState);
     }
-    // (a RETRY is the copy's need, which the kernel waits for and then makes the call again: the call has changed nothing)
+    // (the refusal carrier is the copy's need, which the kernel waits for and then makes the call again: the call has changed nothing)
     kcore::usercopy::copy_to_user_in(&mut spaces.of(*pid), mem, call.buf, out).map_err(|e| {
-        if e == Status::Retry {
+        if e == crate::refuse() {
             e
         } else {
             Status::InvalidArgs

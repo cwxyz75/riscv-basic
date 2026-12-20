@@ -610,8 +610,6 @@ pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_in
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
-            // (AC6: nothing was taken: call again now)
-            Some(Status::Retry) => {}
             Some(Status::ShouldWait) if dontwait => return Err(EAGAIN),
             Some(Status::ShouldWait) => {
                 match wait_any(
@@ -651,8 +649,6 @@ pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Resu
                 }
                 return Err(32);
             }
-            // (AC6: nothing was written: call again now)
-            Some(Status::Retry) => {}
             Some(Status::ShouldWait) if dontwait => {
                 return if done > 0 { Ok(done) } else { Err(EAGAIN) };
             }

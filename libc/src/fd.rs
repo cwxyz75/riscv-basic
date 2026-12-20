@@ -675,7 +675,6 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         -3 => 13,           // EACCES
         -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        -16 => 11, // EAGAIN: RETRY, nothing changed (AC6)
         _ => 5,    // EIO
     }
 }
@@ -1551,18 +1550,14 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
 /// A read after `SHUT_RD`: what is queued, then the end; nothing is waited for (one call, so that two readers cannot both see the
 /// last byte and one then sleep).
 unsafe fn read_shut(h: u64, buf: *mut u8, n: usize) -> isize {
-    loop {
-        let r = rt::sys::socket_read(h, buf, n.min(CHUNK));
-        match r.status() {
-            Some(Status::Ok) => return r.a1 as isize,
-            // (nothing was taken: call again now)
-            Some(Status::Retry) => {}
-            Some(Status::NoMemory) => {
-                errno::set(12);
-                return -1;
-            }
-            _ => return 0,
+    let r = rt::sys::socket_read(h, buf, n.min(CHUNK));
+    match r.status() {
+        Some(Status::Ok) => r.a1 as isize,
+        Some(Status::NoMemory) => {
+            errno::set(12);
+            -1
         }
+        _ => 0,
     }
 }
 

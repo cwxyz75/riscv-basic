@@ -650,10 +650,10 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
         // (OD192) a RESERVE VMO's page that was never committed, written by the kernel for the caller: nothing is committed by a write
         Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
-        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says RETRY
-        Err(kcore::aspace::VmoError::NeedPager) => fail(Status::Retry),
+        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then makes the call again
+        Err(kcore::aspace::VmoError::NeedPager) => fail(crate::refuse()),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
-        Err(kcore::aspace::VmoError::Busy) => fail(Status::Retry),
+        Err(kcore::aspace::VmoError::Busy) => fail(crate::refuse()),
         // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
         Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
@@ -788,7 +788,7 @@ fn vmo_write_bytes<M: PhysMem>(
 /// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last
 /// handle closed on another hart), or be shrunk, in between: SYSCALLS "Where the call takes effect" answers BAD_HANDLE for a VMO that went meanwhile (it was
 /// NO_MEMORY, a status no write of a VMO that goes can have) and INVALID_ARGS for a range a shrink has taken. `Busy` is the SNAPSHOT fence (`FaultError::Fenced`:
-/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): RETRY, and the trap path sleeps on the fence and makes the call again (`need_restart`); it
+/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): a refusal, and the trap path sleeps on the fence and makes the call again (`need_restart`); it
 /// was NO_MEMORY too. Every variant is named, so a new one must be given its status here.
 pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
@@ -796,7 +796,7 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         E::Gone => Status::BadHandle,
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
-        E::Busy | E::NeedPager => Status::Retry,
+        E::Busy | E::NeedPager => crate::refuse(),
         E::Quota => Status::Quota,
         E::NotCommitted => Status::BadState,
         // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
@@ -819,8 +819,8 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
     match e {
         E::Gone => Status::BadHandle,
-        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `need_restart`)
-        E::NeedPager | E::Busy => Status::Retry,
+        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: a refusal, the trap path sleeps on the fence, `need_restart`)
+        E::NeedPager | E::Busy => crate::refuse(),
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
         // (not reached: the store's read returns none of these; INVALID_ARGS as before)
@@ -872,12 +872,12 @@ mod read_status_tests {
     use abi::status::Status;
     use kcore::aspace::VmoError;
 
-    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is RETRY here (the
-    /// trap path sleeps on the fence and reads again), not INVALID_ARGS.
+    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is the refusal
+    /// carrier here (its need is posted, the trap path sleeps on the fence and reads again), not INVALID_ARGS.
     #[test]
-    fn a_read_held_off_by_the_fence_is_retry() {
-        assert_eq!(read_status(VmoError::Busy), Status::Retry);
-        assert_eq!(read_status(VmoError::NeedPager), Status::Retry);
+    fn a_read_held_off_by_the_fence_is_a_refusal() {
+        assert_eq!(read_status(VmoError::Busy), crate::refuse());
+        assert_eq!(read_status(VmoError::NeedPager), crate::refuse());
         assert_eq!(read_status(VmoError::OutOfRange), Status::InvalidArgs);
     }
 }

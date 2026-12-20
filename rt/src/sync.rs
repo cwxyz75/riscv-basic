@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 const FOREVER: u64 = u64::MAX;
 
 fn wait(word: &AtomicU32, expected: u32, deadline: u64) -> Status {
-    // (OK: woken; SHOULD_WAIT: the word differed; RETRY: its page was a pager's and has come, AC6; TIMED_OUT: the deadline passed)
+    // (OK: woken; SHOULD_WAIT: the word differed; TIMED_OUT: the deadline passed)
     sys::futex_wait(word.as_ptr(), expected, deadline)
         .status()
         .unwrap_or(Status::BadSyscall)
@@ -193,7 +193,7 @@ impl Once {
                 Err(2) => return,
                 Err(_) => match wait(&self.state, 1, FOREVER) {
                     // (woken, or the word changed: look again)
-                    Status::Ok | Status::ShouldWait | Status::Interrupted | Status::Retry => {}
+                    Status::Ok | Status::ShouldWait | Status::Interrupted => {}
                     other => once_unexpected(other),
                 },
             }
@@ -223,8 +223,8 @@ struct KernelFutex;
 impl kcore::usync::Futex for KernelFutex {
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) -> kcore::usync::Wait {
         match wait(word, expected, deadline) {
-            // (RETRY, AC6: the word's page was a pager's and has arrived; nothing was done: the caller looks at the word again, as for a word that differed)
-            Status::ShouldWait | Status::Retry => kcore::usync::Wait::Differed,
+            // (SHOULD_WAIT: the word differed: the caller looks at it again)
+            Status::ShouldWait => kcore::usync::Wait::Differed,
             // (OK: woken; INTERRUPTED: `thread_interrupt` ended the wait, look again)
             Status::Ok | Status::Interrupted => kcore::usync::Wait::Woken,
             // (any other status says nothing about the word: a semaphore gives up rather than spin, a mutex aborts naming it: no futex call refuses for memory, NR10)

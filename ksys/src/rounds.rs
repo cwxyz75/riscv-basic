@@ -2,7 +2,7 @@
 //! thread, written against a trait so that the host tests drive the same loop with a scripted sibling (a table freed between two rounds) and a fake
 //! machine. The kernel's `ops` are its sections (`kernel/src/user/calls.rs`, `proccalls.rs`).
 //!
-//! **No bound and no RETRY for the caller** (CONCURRENCY rule 1): a round goes on only because another thread of the process did something since the last
+//! **No bound, and no refusal for the caller** (CONCURRENCY rule 1): a round goes on only because another thread of the process did something since the last
 //! one (freed a table in the range, or at least `PRUNE_RING` anywhere, or changed the call's handle, region or record), so each round is another thread's
 //! progress, and the call's own work in it is a slice and a check of at most `PRUNE_RING` records. No lock, flag or wait is added here.
 
@@ -109,9 +109,9 @@ pub fn spawn_rounds<R>(mut plan: Option<TablePlan>, ops: &mut dyn SpawnOps<R>) -
 }
 
 /// The section that makes a large mapping (`process_map` or `process_clone_region`, `n` with arguments `a`) once its tables are built: the plan is checked
-/// (`tables_current`), the call is made with the tables found built, and a RETRY it gives is looked at again, because the call's own section takes the spaces
-/// again after the check and a table freed in the gap makes it refuse before it changes anything (`Redo`); a RETRY that is the call's own (a decommit under
-/// way) goes on with the tables whole, as before. The caller takes the SNAPSHOT walker after a `Made`.
+/// (`tables_current`), the call is made with the tables found built, and a refusal it gives is looked at again, because the call's own section takes the spaces
+/// again after the check and a table freed in the gap makes it refuse before it changes anything (`Redo`); a refusal that is the call's own (a decommit under
+/// way: its need is posted) goes on with the tables whole, and the kernel makes the call again. The caller takes the SNAPSHOT walker after a `Made`.
 pub fn map_section<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
     n: usize,
@@ -119,6 +119,14 @@ pub fn map_section<M: PhysMem, X: Machine>(
     plan: &TablePlan,
 ) -> MapRound<Reply> {
     map_section_with(c, n, a, plan, |_| {})
+}
+
+/// The need the checks before the final section left is no one's to wait for (a look that ran out of budget is kept in the family and goes on in the call): the checks'
+/// section is ended first, so a look still in the open family moves to the thread's record, where it is dropped. A frame of its own (KT13).
+#[inline(never)]
+fn drop_checks_need<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>) {
+    c.call().end();
+    c.call().machine.drop_check_need();
 }
 
 /// [`map_section`] with `between` run after the plan was found whole and before the call is made: the gap in which the spaces are let go and a sibling's free
@@ -138,18 +146,18 @@ pub fn map_section_with<M: PhysMem, X: Machine, C: AsCall<M, X>>(
     if let Some(r) = step(&mut || crate::tables_current(c, n, a, plan)) {
         return r;
     }
+    drop_checks_need(c);
     between(c);
     let r = crate::proc_call_prebuilt(n, *a, plan.gen, c).unwrap_or(Err((
         Status::BadSyscall,
         None,
         None,
     )));
-    if matches!(&r, Err(x) if x.0 == Status::Retry) {
-        // (the call's section holds the spaces still: they are let go before the objects are looked at again, OBJ comes before AS)
+    // (a table freed in the gap between the check and the section: the section answered nothing, the mark says so, and the rounds build what went)
+    if c.call().machine.take_tables_stale() {
+        // (the call's section holds the spaces still: they are let go before the next round looks at the objects again, OBJ comes before AS)
         c.call().end();
-        if let Some(again) = step(&mut || crate::tables_current(c, n, a, plan)) {
-            return again;
-        }
+        return MapRound::Redo;
     }
     MapRound::Made(r)
 }

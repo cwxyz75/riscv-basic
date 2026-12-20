@@ -481,7 +481,7 @@ impl Netd {
                     }
                     _ => self.violation(),
                 },
-                Some(Sys::ShouldWait) | Some(Sys::Retry) => return,
+                Some(Sys::ShouldWait) => return,
                 _ => {
                     // the control channel is closed: the driver is gone until netsup sends a new one
                     self.detach();
@@ -1152,10 +1152,7 @@ impl Netd {
             sys::socket_write(h, b.as_ptr(), 0),
         ] {
             match x.status() {
-                Some(Sys::Ok)
-                | Some(Sys::ShouldWait)
-                | Some(Sys::Retry)
-                | Some(Sys::PeerClosed) => {}
+                Some(Sys::Ok) | Some(Sys::ShouldWait) | Some(Sys::PeerClosed) => {}
                 _ => return false,
             }
         }
@@ -2286,7 +2283,7 @@ impl Netd {
                         self.net.tcp_write(id, &piece[..r.a1]);
                         moved = true;
                     }
-                    Some(Sys::ShouldWait) | Some(Sys::Retry) | Some(Sys::Ok) => {
+                    Some(Sys::ShouldWait) | Some(Sys::Ok) => {
                         // (harmless on a binding that is armed)
                         lost =
                             sys::port_rearm(self.core.port(), sock_key(key, SOCK_RD)).status != 0;
@@ -2365,7 +2362,7 @@ impl Netd {
                             break;
                         }
                     }
-                    Some(Sys::ShouldWait) | Some(Sys::Retry) => {
+                    Some(Sys::ShouldWait) => {
                         if !self.arm_wr(key) {
                             self.net.tcp_abort(id);
                         }
@@ -2423,7 +2420,7 @@ impl Netd {
                             break;
                         }
                     }
-                    Some(Sys::ShouldWait) | Some(Sys::Retry) | Some(Sys::Ok) => {
+                    Some(Sys::ShouldWait) | Some(Sys::Ok) => {
                         if !self.arm_rd(key) {
                             self.net.tcp_abort(id);
                         }

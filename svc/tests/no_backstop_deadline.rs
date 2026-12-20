@@ -92,7 +92,7 @@ fn a_direct_read_neither_swallows_an_interrupt_nor_falls_back_a_page_at_a_time()
         "INTERRUPTED is returned by both read and write"
     );
     assert!(
-        !c.contains("Status::Retry.code() && r.status != Status::Interrupted"),
+        !c.contains("Interrupted.code() {\n                continue"),
         "INTERRUPTED counts as try again"
     );
 }

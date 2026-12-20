@@ -49,16 +49,14 @@ pub mod status {
         NotSupported = -11,
         TimedOut = -12,
         BadSyscall = -13,
-        /// Reserved (slice T, T56): a blocking call that was told to stop by `thread_interrupt`. Nothing
-        /// returns it yet; callers should treat it like a retry.
+        /// A blocking call that was told to stop by `thread_interrupt` (slice T, T56), or a call whose wait a kill or an interrupt ended: nothing it was
+        /// waiting for happened, and a call that changed nothing may be made again by the caller if it still wants it.
         Interrupted = -14,
         /// A call refused because the caller's job, or a job above it, is at one of its limits (OD188, KERNEL-V1-SPEC 4.7): the caller can
         /// free its own memory or ask for a larger limit. A machine with no memory to give (RAM, a system-wide backstop) is `NoMemory`.
         Quota = -15,
-        /// Nothing changed; call again now (AC6, KW1, OD261): a conflict the kernel did not wait out (a decommit, a shrink or a REPLACE under way on
-        /// the range or the VMO, a supply's source in motion, a restart limit reached, a page a pager owed that has arrived since the call began).
-        /// SHOULD_WAIT means only "would block".
-        Retry = -16,
+        // -16 was RETRY until ABI major 27 (OD419, NR9): no call answers "call again", the kernel waits for what held the call off and makes it again itself.
+        // Never reuse -16.
         /// `channel_reply` named a reply id whose call is not waiting any more (it timed out, was abandoned, its thread ended, or it was never a call, or it
         /// has its reply already). The reply was not kept and the handles it carried were closed (OD421, CALL2). -17; -16 stays retired (OD419).
         CallerGone = -17,
@@ -90,7 +88,6 @@ pub mod status {
                 -13 => Status::BadSyscall,
                 -14 => Status::Interrupted,
                 -15 => Status::Quota,
-                -16 => Status::Retry,
                 -17 => Status::CallerGone,
                 -18 => Status::NotDelivered,
                 _ => return None,

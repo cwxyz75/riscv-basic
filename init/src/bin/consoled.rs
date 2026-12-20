@@ -138,7 +138,7 @@ impl Console {
                 Some(Status::Ok) => {
                     self.serial_buf.drain(..r.a1);
                 }
-                Some(Status::ShouldWait) | Some(Status::Retry) => {
+                Some(Status::ShouldWait) => {
                     if !self.serial_w_bound {
                         self.bind(K_SERIAL_W, serial, signals::WRITABLE | signals::PEER_CLOSED);
                         self.serial_w_bound = true;
@@ -200,7 +200,7 @@ impl Console {
                 Some(Status::Ok) => {
                     self.deliver.drain(..r.a1);
                 }
-                Some(Status::ShouldWait) | Some(Status::Retry) => {
+                Some(Status::ShouldWait) => {
                     if !self.tty_w_bound {
                         self.bind(
                             K_TTY_W,
@@ -249,7 +249,7 @@ impl Console {
                 self.after_input(&input);
                 true
             }
-            Some(Status::ShouldWait) | Some(Status::Retry) => true,
+            Some(Status::ShouldWait) => true,
             _ if self.detachable => {
                 // the backend closed: a detach, not a hangup (UV7)
                 self.detach();
@@ -319,7 +319,7 @@ impl Console {
                 self.tty.client_out(&buf[..r.a1]);
                 true
             }
-            Some(Status::ShouldWait) | Some(Status::Retry) => true,
+            Some(Status::ShouldWait) => true,
             _ => false, // the session is over
         }
     }
@@ -349,7 +349,7 @@ impl Console {
         );
         match r.status() {
             Some(Status::Ok) => {}
-            Some(Status::ShouldWait) | Some(Status::Retry) => return,
+            Some(Status::ShouldWait) => return,
             _ => {
                 // closed, or a message too big for the protocol: stop listening, forget the job
                 self.drop_ctl();
@@ -450,7 +450,7 @@ impl Console {
         );
         match r.status() {
             Some(Status::Ok) => {}
-            Some(Status::ShouldWait) | Some(Status::Retry) => return true,
+            Some(Status::ShouldWait) => return true,
             _ => {
                 // the provider is gone: with no backend and no one to attach one the terminal carries on
                 self.unbind(K_TERM);

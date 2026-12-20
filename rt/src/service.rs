@@ -873,8 +873,8 @@ impl<C> Core<C> {
         } = p;
         match status {
             Some(Status::Ok) => Sent::Sent,
-            // (no room in the client's queue: hold the message until its WRITABLE; RETRY is NR9's to delete)
-            Some(Status::ShouldWait) | Some(Status::Retry) => {
+            // (no room in the client's queue: hold the message until its WRITABLE)
+            Some(Status::ShouldWait) => {
                 match self.conns.hold(
                     &mut self.accounts,
                     &mut HeapRoom,
@@ -1077,10 +1077,7 @@ impl<C> Core<C> {
         let r = sys::channel_write(slot.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
         match r.status() {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait)
-            | Some(Status::Retry)
-            | Some(Status::NoMemory)
-            | Some(Status::Quota) => Sent::Held,
+            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota) => Sent::Held,
             _ => {
                 self.close_conn(key);
                 Sent::Closed
@@ -1196,7 +1193,7 @@ impl<C> Core<C> {
                     self.close_conn(key);
                 }
             }
-            Some(Status::ShouldWait) | Some(Status::Retry)
+            Some(Status::ShouldWait)
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still no room: keep it, with its first `since`
@@ -1266,26 +1263,16 @@ impl<C> Core<C> {
         }
         let ch = slot.ch;
         let mut hs = [0u64; svc_max_handles()];
-        // (RETRY, AC6: nothing was taken, a page of the buffer a pager owed has come: read again now, a few times, then as if nothing were there; the
-        // message stays queued and the channel readable)
-        let mut tries = 0;
-        let r = loop {
-            let r = sys::channel_read(
-                ch,
-                self.rx.as_mut_ptr(),
-                self.rx.len(),
-                hs.as_mut_ptr(),
-                self.max_handles.min(hs.len()),
-            );
-            if r.status() == Some(Status::Retry) && tries < 8 {
-                tries += 1;
-                continue;
-            }
-            break r;
-        };
+        let r = sys::channel_read(
+            ch,
+            self.rx.as_mut_ptr(),
+            self.rx.len(),
+            hs.as_mut_ptr(),
+            self.max_handles.min(hs.len()),
+        );
         match r.status() {
             Some(Status::Ok) => {}
-            Some(Status::ShouldWait) | Some(Status::Retry) => return Read::Nothing,
+            Some(Status::ShouldWait) => return Read::Nothing,
             // PEER_CLOSED ends the connection quietly; BUFFER_TOO_SMALL (a message with more handles than
             // any request may carry, or too many bytes) is a protocol violation, as is any other error
             Some(Status::PeerClosed) => {

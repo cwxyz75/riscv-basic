@@ -128,7 +128,7 @@ impl VmoRef {
 /// and the page in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerNeed {
-    /// The pager's number (a swap area's is below `1 << 20`; a pager's is below `SPACE_OP_PAGER`, `next_pager` refuses the rest), or one of the three sentinels below. A `u32`, so that the run `pages` fits the
+    /// The pager's number (a swap area's is below `1 << 20`; a pager's is below `SPACE_OP_PAGER`, `next_pager` refuses the rest), or one of the five sentinels below. A `u32`, so that the run `pages` fits the
     /// record's size: the need is in the frames of every walk of a page (KT13).
     pub pager: u32,
     pub vmo: VmoRef,
@@ -138,7 +138,7 @@ pub struct PagerNeed {
     pub pages: u32,
 }
 
-/// What a posted need is, by its `pager`: the kernel's remake loop is keyed on it (NR5; NR9 makes it the loop's one key).
+/// What a posted need is, by its `pager`: the kernel's remake loop is keyed on it (NR5, NR9), for a reply that is the refusal carrier `crate::refuse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NeedKind {
     /// A page of a pager's VMO (or of a swap area) that nobody has supplied.
@@ -149,6 +149,11 @@ pub enum NeedKind {
     Look,
     /// A call held off by the call of operation `token` on process `pid`'s address space (`SPACE_OP_PAGER`, NR5): wait for it to end, lending it the priority.
     SpaceOp { pid: u64, token: u32 },
+    /// A call whose step found a word it works on changing under every try (a PI futex's lock word, `SETTLE_PAGER`, NR7, NR9): pass a preemption point, then make the call
+    /// again; a kill ends the thread, `thread_interrupt` answers INTERRUPTED, and `deadline` (a time in ns, `u64::MAX`: none) ends it with TIMED_OUT.
+    Settle { deadline: u64 },
+    /// The tables a large call built were found stale in its final section (`STALE_PAGER`, T372, NR9): no remake of the trap's; the call's own rounds take it (`Machine::take_tables_stale`) and build what is missing.
+    Stale,
 }
 
 impl PagerNeed {
@@ -162,6 +167,27 @@ impl PagerNeed {
         }
     }
 
+    /// The need of a call whose step met a word that other threads keep storing to (NR9): the kernel passes a preemption point and makes the call again, until
+    /// the word settles, a kill or an interrupt ends the thread's call, or `deadline` (a time in ns; `u64::MAX`: none) passes.
+    pub const fn settle(deadline: u64) -> PagerNeed {
+        PagerNeed {
+            pager: SETTLE_PAGER,
+            vmo: VmoRef { id: 0, uid: 0 },
+            page: deadline,
+            pages: 1,
+        }
+    }
+
+    /// The mark of a large call whose final section found its prebuilt tables stale (NR9): not a wait, a signal to the call's own rounds, which take it before the call returns.
+    pub const fn stale() -> PagerNeed {
+        PagerNeed {
+            pager: STALE_PAGER,
+            vmo: VmoRef { id: 0, uid: 0 },
+            page: 0,
+            pages: 1,
+        }
+    }
+
     /// What kind of need this is.
     pub fn kind(&self) -> NeedKind {
         match self.pager {
@@ -170,6 +196,10 @@ impl PagerNeed {
             SPACE_OP_PAGER => NeedKind::SpaceOp {
                 pid: self.vmo.id,
                 token: self.page as u32,
+            },
+            STALE_PAGER => NeedKind::Stale,
+            SETTLE_PAGER => NeedKind::Settle {
+                deadline: self.page,
             },
             _ => NeedKind::Page,
         }
@@ -2748,7 +2778,7 @@ impl CopyLog {
 /// VMO's hold to end (the counter to move) and makes the call again. No pager has this id (pager ids count up from 1).
 pub const FENCE_PAGER: u32 = u32::MAX;
 
-/// The pager of a `PagerNeed` that says a **bounded look's budget ended** (ASF1, OD291: `Vmos::strangers_check` answered `More`): the call answered RETRY
+/// The pager of a `PagerNeed` that says a **bounded look's budget ended** (ASF1, OD291: `Vmos::strangers_check` answered `More`): the call was refused
 /// with nothing changed and its look kept in the family's store, and the kernel makes the call again after a preemption point, so that the caller never
 /// sees it. No pager has this id either.
 pub const LOOK_PAGER: u32 = u32::MAX - 1;
@@ -2757,6 +2787,13 @@ pub const LOOK_PAGER: u32 = u32::MAX - 1;
 /// that an unmap or a REPLACE holds. `PagerNeed::space_op` makes it; the kernel sleeps on the holder's list, lending it the priority, and makes the call again.
 /// No pager has this id either.
 pub const SPACE_OP_PAGER: u32 = u32::MAX - 2;
+
+/// The pager of a `PagerNeed` that says a call's step met a word that other threads keep storing to (NR9, `PagerNeed::settle`): the kernel passes a preemption point and
+/// makes the call again, ending it on a kill, an interrupt or the deadline the need carries. No pager has this id either.
+pub const SETTLE_PAGER: u32 = u32::MAX - 3;
+
+/// The pager of the `PagerNeed::stale` mark (NR9): taken by the call's own rounds, never waited for. No pager has this id either.
+pub const STALE_PAGER: u32 = u32::MAX - 4;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
@@ -3947,7 +3984,7 @@ impl Vmos {
 
     /// The stranger check for the pages `first .. first + pages` of VMO `id` against mappings by a process not of `job`, **a bounded look
     /// a call** (KW1, ASF1, OD291, OD292): `More` says the look's budget (`STRANGER_BUDGET`) ended with the cursor kept in the family's store, so that the
-    /// call that answers RETRY and the same thread's next one asking the same (`id`, window and `job`) go on from there; `Found` and `Clear` end the look.
+    /// call that is refused and the same thread's next one asking the same (`id`, window and `job`) go on from there; `Found` and `Clear` end the look.
     /// **A look survives concurrent changes**: a mapping by a stranger made behind its cursor records itself in the look (`look_note`), a merge of an
     /// owner's regions behind it is seen by the resume's look at the entry before its place (`strangers_entries`), and what the cursor has not reached it
     /// sees, so it is done after as many calls as its units take (a move of the subtree cursor and an entry are a unit each) unless processes of the
@@ -4072,7 +4109,7 @@ impl Vmos {
         }
         let (id, vmo) = (look.tid, look.key.id);
         l.looks.push(StrangerLook { used, ..*look });
-        // (the call answers RETRY: the kernel asks the thread to make it again after a point, and names the look by its thread if the thread is killed first)
+        // (the call is refused: the kernel asks the thread to make it again after a point, and names the look by its thread if the thread is killed first)
         self.need = Some(PagerNeed {
             pager: LOOK_PAGER,
             vmo,
@@ -5905,7 +5942,7 @@ impl Vmos {
     }
 
     /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
-    /// need is posted and the call answers `NeedPager` (RETRY: the kernel waits for the page and the caller calls again), as a page of a pager's VMO that is not supplied is.
+    /// need is posted and the call answers `NeedPager` (a refusal: the kernel waits for the page and makes the call again), as a page of a pager's VMO that is not supplied is.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
     fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
         let Some(s) = self.vmo(src) else {
@@ -5932,7 +5969,7 @@ impl Vmos {
     }
 
     /// Is a walk over the VMO's mappings under way that holds other changes to its pages off (T335 slice C: a supply's, a SNAPSHOT's, a writeback
-    /// begin's)? A call that would change the VMO's pages, its family or its writeback state meanwhile is refused `Busy` (RETRY).
+    /// begin's)? A call that would change the VMO's pages, its family or its writeback state meanwhile is refused `Busy` (a refusal: its need is posted).
     fn walking(v: &Vmo) -> bool {
         v.holder.walk != 0
     }
@@ -6122,7 +6159,7 @@ impl Vmos {
     }
 
     /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (none out on swap: its need is posted and the
-    /// call answers RETRY once the kernel has waited for it; no range call or walk under way; inside the source; every page committed), except that
+    /// call is refused once the kernel has waited for it; no range call or walk under way; inside the source; every page committed), except that
     /// they may still be mapped (the walk that follows takes them out of every space; `supply_held_ready` checks that none is held then, and
     /// `vmofam::supply_held` moves them), and the source is marked as
     /// supplying until `supply_end`: from here a fault on it is `Fenced` (none can map a page again before the frames move), and every call that would
@@ -9536,7 +9573,8 @@ impl Vmos {
     #[inline(never)]
     #[cold]
     fn held_refused(&mut self, id: u64) -> VmoError {
-        if self.vmo(id).is_some_and(Self::held_off) {
+        // (posted for any VMO that exists: a hold that ended since the check is seen by the join, which answers at once, and the call is made again)
+        if self.vmo(id).is_some() {
             self.post_fence(id);
         }
         VmoError::Busy
@@ -9836,7 +9874,8 @@ impl Vmos {
             Some(p) => {
                 if !(p.complete && p.lo == lo && p.shape == self.slots.shape) {
                     debug_assert!(false, "a step's plan is stale");
-                    return Err(VmoError::Busy);
+                    // (never reached: the plan is applied in the section where it ended; a BAD_STATE for the call that gets here, nothing is waited for)
+                    return Err(VmoError::Unclean);
                 }
                 self.plan_oracle_step(id, out_len, p);
                 p

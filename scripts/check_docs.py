@@ -1412,6 +1412,42 @@ def check_records_append_only():
     return out
 
 
+NO_RETRY_PATTERN = re.compile(r"\bStatus::Retry\b|\bstatus::RETRY\b|\bSys::Retry\b|\bS::Retry\b")
+
+
+def no_retry(files):
+    """NR9 (OD419): the status RETRY (-16) is deleted and never reused: no Rust source names it (`Status::Retry`, `status::RETRY`). `abi::exception::RETRY` (the exception-resume
+    disposition), `proto::retry::RETRY` (a protocol's resend bit) and libc's own `RETRY` flag are other things and do not match. `files` maps a path to its text. Returns the problems."""
+    out = []
+    for name, text in sorted(files.items()):
+        for n, line in enumerate(text.splitlines(), 1):
+            if NO_RETRY_PATTERN.search(line):
+                out.append(f"{name}:{n}: names the status RETRY, which is deleted (-16 is never reused, OD419, NR9): {line.strip()[:80]}")
+    return out
+
+
+def check_no_retry():
+    files = {}
+    for top, dirs, names in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in ("target", ".git", "node_modules", "third_party")]
+        for n in names:
+            if n.endswith(".rs"):
+                path = os.path.join(top, n)
+                with open(path, encoding="utf-8") as f:
+                    files[os.path.relpath(path, ROOT)] = f.read()
+    return no_retry(files)
+
+
+def no_retry_self_test():
+    """Planted lines: each way of naming the deleted status is refused, and the other things called RETRY pass."""
+    for bad in ("Err(Status::Retry)", "x == abi::status::RETRY", "Some(Sys::Retry)"):
+        assert no_retry({"a.rs": bad}), f"not refused: {bad}"
+    for good in ("abi::exception::RETRY", "proto::retry::RETRY", "static RETRY: AtomicBool", "enum Retry { Now }"):
+        assert not no_retry({"a.rs": good}), f"refused: {good}"
+    assert check_no_retry() == [], f"the real tree: {check_no_retry()}"
+    return 4
+
+
 def main():
     problems = []
     for name, phrase, why in STALE:
@@ -1447,7 +1483,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1463,6 +1499,7 @@ if __name__ == "__main__":
         import stack_allows
         stack_allows.self_test()
         planted = work_classes_self_test()
+        print(f"no-retry rule self-test passed ({no_retry_self_test()} planted cases)")
         print(f"check_work_classes self-test passed ({planted} planted faults refused)")
         print(f"display_names self-test passed ({display_names_self_test()} planted faults refused)")
         print(f"ci_changes guards self-test passed ({ci_changes_self_test()} planted faults refused)")

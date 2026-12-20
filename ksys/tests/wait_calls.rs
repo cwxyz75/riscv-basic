@@ -1612,71 +1612,88 @@ fn the_owner_of_a_shared_pi_lock_is_asked_of_the_index_for_any_process() {
     );
 }
 
-/// NR7: the loop of a PI call whose step found the word changing every time (`ksys::pi_make_again`): the step is made again with a preemption point between
-/// the rounds; a step that settles ends it with its answer; a signal (a kill or `thread_interrupt`) ends it with INTERRUPTED, taken once; the deadline ends
-/// it with TIMED_OUT, checked before the step is made again, and no deadline (`None`) never does; an error of the step is the call's.
+/// NR7, NR9: a PI call whose step found the word changing every time posts `Need::Settle` (`ksys::settle_need`) and the kernel's one remake loop asks
+/// `ksys::settle_step` before it makes the call again, after a preemption point: no interrupt and the deadline not reached is `Ok` (again); `thread_interrupt` is
+/// INTERRUPTED, taken once; the deadline is TIMED_OUT, checked before the call is made again, and no deadline (`None`) never is; the loop below is the trap's, driven
+/// by a step that settles on a round, so the rounds, the points between them and each way out are counted.
 #[test]
-fn a_pi_call_whose_word_keeps_changing_makes_its_step_again_until_it_settles_a_signal_or_the_deadline(
-) {
-    use ksys::pi_make_again;
+fn a_pi_call_whose_word_keeps_changing_is_made_again_until_it_settles_a_signal_or_the_deadline() {
+    use kcore::aspace::NeedKind;
+    use ksys::{settle_need, settle_step, SettleStep};
     use std::cell::Cell;
-    // settles on the fifth round: four windows between
-    let (rounds, windows) = (Cell::new(0), Cell::new(0));
-    let r = pi_make_again(
-        None,
-        || {
-            rounds.set(rounds.get() + 1);
-            Ok((rounds.get() == 5).then_some("done"))
-        },
-        || windows.set(windows.get() + 1),
-        || false,
-        || 0,
+    // the need names the deadline, and none is the largest word
+    assert_eq!(
+        settle_need(Some(77)).kind(),
+        NeedKind::Settle { deadline: 77 }
     );
-    assert_eq!((r, rounds.get(), windows.get()), (Ok("done"), 5, 4));
-    // a signal after the second round ends it, and is asked once a round
-    let (rounds, asked) = (Cell::new(0), Cell::new(0));
-    let r: Result<(), _> = pi_make_again(
-        Some(u64::MAX),
-        || {
-            rounds.set(rounds.get() + 1);
-            Ok(None)
-        },
-        || {},
-        || {
-            asked.set(asked.get() + 1);
-            asked.get() == 2
-        },
-        || 0,
+    assert_eq!(
+        settle_need(None).kind(),
+        NeedKind::Settle { deadline: u64::MAX }
     );
-    assert_eq!((r, rounds.get()), (Err(Status::Interrupted), 2));
-    // the deadline: checked after the window and before the step is made again; a poll (0) is over at once
-    let (rounds, clock) = (Cell::new(0), Cell::new(0u64));
-    let r: Result<(), _> = pi_make_again(
-        Some(3),
-        || {
-            rounds.set(rounds.get() + 1);
-            Ok(None)
-        },
-        || clock.set(clock.get() + 1),
-        || false,
-        || clock.get(),
+    // the loop of `need_restart`: the call refuses with the need until `settles_on`, a point between two rounds, the verdict before the next
+    let run =
+        |deadline: Option<u64>, settles_on: u32, interrupt_on: u32, clock: &dyn Fn(u32) -> u64| {
+            let (rounds, points) = (Cell::new(0u32), Cell::new(0u32));
+            let r = loop {
+                rounds.set(rounds.get() + 1);
+                if rounds.get() == settles_on {
+                    break Ok(());
+                }
+                let NeedKind::Settle { deadline } = settle_need(deadline).kind() else {
+                    unreachable!()
+                };
+                points.set(points.get() + 1);
+                match settle_step(
+                    deadline,
+                    false,
+                    || rounds.get() == interrupt_on,
+                    || clock(points.get()),
+                ) {
+                    SettleStep::End(e) => break Err(e),
+                    SettleStep::Again => {}
+                    SettleStep::Killed => unreachable!(),
+                }
+            };
+            (r, rounds.get(), points.get())
+        };
+    // settles on the fifth round: four points between
+    assert_eq!(run(None, 5, 0, &|_| 0), (Ok(()), 5, 4));
+    // an interrupt after the second round ends it, and is asked once a round
+    assert_eq!(
+        run(Some(u64::MAX), 99, 2, &|_| 0),
+        (Err(Status::Interrupted), 2, 2)
     );
-    assert_eq!((r, rounds.get()), (Err(Status::TimedOut), 3));
-    let rounds = Cell::new(0);
-    let r: Result<(), _> = pi_make_again(
-        Some(0),
-        || {
-            rounds.set(rounds.get() + 1);
-            Ok(None)
-        },
-        || {},
-        || false,
-        || 0,
+    // the deadline: checked after the point and before the call is made again; a poll (0) is over at once
+    assert_eq!(
+        run(Some(3), 99, 0, &|p| u64::from(p)),
+        (Err(Status::TimedOut), 3, 3)
     );
-    assert_eq!((r, rounds.get()), (Err(Status::TimedOut), 1));
-    // an error of the step is the call's
-    let r: Result<(), _> = pi_make_again(None, || Err(Status::BadState), || {}, || false, || 0);
-    assert_eq!(r, Err(Status::BadState));
+    assert_eq!(run(Some(0), 99, 0, &|_| 0), (Err(Status::TimedOut), 1, 1));
+    // a kill is checked first: nothing is taken, the interrupt stays for the thread's end
+    let taken = Cell::new(false);
+    assert_eq!(
+        settle_step(
+            0,
+            true,
+            || {
+                taken.set(true);
+                true
+            },
+            || u64::MAX
+        ),
+        SettleStep::Killed
+    );
+    assert!(!taken.get(), "a killed thread's interrupt is not taken");
+    // no deadline: the clock is not asked
+    assert_eq!(
+        settle_step(u64::MAX, false, || false, || unreachable!("no clock")),
+        SettleStep::Again
+    );
+    // no deadline never ends it
+    assert_eq!(
+        run(None, 1000, 0, &|p| u64::from(p) << 40),
+        (Ok(()), 1000, 999)
+    );
 }
 
 /// NR10: a wait makes nothing for its process (no index of buckets, no room to make): the sleepers of one process in two futexes queue, and a wake takes
