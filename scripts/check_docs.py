@@ -390,8 +390,8 @@ jobs:
         assert text != makefile and any(needle in f for f in found), f"not refused: {what}: {found}"
     first = make_var(makefile, "MIRI_KSYS_1")[0]
     miri_refused(re.sub(rf"^(MIRI_KSYS_1 :?= .*?)\b{first}\b", r"\1", makefile, count=1, flags=re.M), "a ksys test file in no shard", "exactly one")
-    miri_refused(makefile.replace("\tcargo +nightly miri test -p klock --target-dir target/miri\n", ""), "a crate no shard runs", "-p klock")
-    miri_refused(makefile.replace("\tcargo +nightly miri test -p iommucore --doc --target-dir target/miri\n", ""), "iommucore's doc tests in no shard", "-p iommucore --doc")
+    miri_refused(makefile.replace("\tcargo +$(MIRI_TOOLCHAIN) miri test -p klock --target-dir target/miri\n", ""), "a crate no shard runs", "-p klock")
+    miri_refused(makefile.replace("\tcargo +$(MIRI_TOOLCHAIN) miri test -p iommucore --doc --target-dir target/miri\n", ""), "iommucore's doc tests in no shard", "-p iommucore --doc")
     miri_refused(makefile.replace("SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release $(MIRI_SHARDS)",
                                   "SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release os-miri"), "the whole of Miri as one piece", "longer than a piece")
     real_soak = read(".github/workflows/soak.yml")

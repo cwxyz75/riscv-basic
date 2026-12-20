@@ -106,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install nightly with Miri
-        run: rustup toolchain install nightly --profile minimal --component miri
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' init/rust-toolchain.toml)" --profile minimal --component miri --component rust-src
       - run: make ${{ matrix.shard }}
 
   # one soak target alone (the `target` input): the owner's two-hour piece (STAB0, T283)
@@ -126,7 +126,7 @@ jobs:
         run: rustup toolchain install
       - name: Install nightly with Miri (the Miri shards only)
         if: startsWith(inputs.target, 'os-miri-')
-        run: rustup toolchain install nightly --profile minimal --component miri
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' init/rust-toolchain.toml)" --profile minimal --component miri --component rust-src
       - uses: Swatinem/rust-cache@v2
         with:
           key: soak-piece-${{ inputs.target }}

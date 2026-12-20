@@ -453,25 +453,29 @@ fn build_busybox(dir: &str) -> Option<PathBuf> {
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    // HD2: every program is a static-PIE (`OS_PIE=0` links the old fixed-address layout, for comparison) (`link-pie.ld`, with `-pie` and text relocations allowed: the loader relocates the bytes it
-    // copies, so the prebuilt `core` library's absolute words need no startup code); the build also needs `-C relocation-model=pic` (`init/.cargo/config.toml`).
-    if std::env::var("OS_PIE").as_deref() != Ok("0") {
-        println!("cargo:rustc-link-arg=-T{dir}/link-pie.ld");
-        println!("cargo:rustc-link-arg=-pie");
-        println!("cargo:rustc-link-arg=-znotext");
-        println!("cargo:rustc-link-arg=--no-dynamic-linker");
-        println!("cargo:rerun-if-changed=link-pie.ld");
-    } else {
-        println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+    // Every program is a static-PIE (HD2, DL2): lld's default layout (no linker script) with `-pie`, no interpreter, `-z relro -z now` (a PT_GNU_RELRO that
+    // covers `.data.rel.ro`, `.got` and `.dynamic`; nothing is lazily bound), `-z pack-relative-relocs` (`.relr.dyn`; the target spec passes it too) and
+    // `-z text`: **the link fails if anything would relocate read-only memory**, a permanent check that no program has a text relocation. `-z separate-code`
+    // keeps text and the headers on pages of their own, which the loader (`kcore::elf`: no two segments share a page) needs. The loader applies the
+    // `R_RISCV_RELATIVE` relocations itself, to its copy of each writable segment's bytes, so the program needs no startup code of its own. The programs are
+    // built for the target of `targets/` (`relocation-model: pic`, `init/.cargo/config.toml`), with a `core` and `alloc` of the same kind (`-Z build-std`).
+    for arg in [
+        "-pie",
+        "--no-dynamic-linker",
+        "-zrelro",
+        "-znow",
+        "-ztext",
+        "-zseparate-code",
+        "-zpack-relative-relocs",
+    ] {
+        println!("cargo:rustc-link-arg={arg}");
     }
-    println!("cargo:rerun-if-env-changed=OS_PIE");
     println!("cargo:rustc-link-arg=--no-relax");
     // The programs are embedded in the boot image: leave out the debug info of the standard
     // library that would otherwise make each one over a megabyte.
     // (no symbol tables either: the image is held in several copies, so each program's 1 MiB of symbols cost several; on CI's machine
     // the tables were twice the size and the hog test found 26 MiB of heap left instead of 120)
     println!("cargo:rustc-link-arg=--strip-all");
-    println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CC_RISCV");
     println!("cargo:rerun-if-changed=../libc/include");

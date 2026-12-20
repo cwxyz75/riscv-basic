@@ -10,6 +10,7 @@ const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 
+#[derive(Clone, Copy)]
 struct Ph {
     kind: u32,
     flags: u32,
@@ -406,12 +407,37 @@ const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
 
-/// A static-PIE: text at 0x0 (file 0x1000), data at 0x2000 (file 0x2000) holding a dynamic section at 0x2000 and a relocation table at 0x2100.
-/// `dynamic` is the dynamic section's entries, `relas` the relocations as (offset, info, addend).
+/// A static-PIE: text at 0x0 (file 0x1000), data at 0x2000 (file 0x2000) holding a dynamic section at 0x2000, a relocation table at 0x2100 and a packed
+/// one (RELR) at 0x2180 (16 entries at most), then the words the relocations name from 0x2200. `dynamic` is the dynamic section's entries, `relas` the
+/// relocations as (offset, info, addend).
 fn pie(dynamic: &[(u64, u64)], relas: &[(u64, u64, u64)]) -> Vec<u8> {
-    let phs = [
+    pie_ex(dynamic, relas, &[], &[], &[])
+}
+
+/// [`pie`] with a packed table (`relr`: the entries, 8 bytes each), the words a RELR relocation takes its addend from (`words`: link address, value) and
+/// `extra` program headers (a PT_GNU_RELRO, say).
+fn pie_ex(
+    dynamic: &[(u64, u64)],
+    relas: &[(u64, u64, u64)],
+    relr: &[u64],
+    words: &[(u64, u64)],
+    extra: &[Ph],
+) -> Vec<u8> {
+    pie_sized(dynamic, relas, relr, words, extra, 0x400)
+}
+
+/// [`pie_ex`] with `data_filesz` bytes of file in the data segment (0x400 in the others: the tests that name its end).
+fn pie_sized(
+    dynamic: &[(u64, u64)],
+    relas: &[(u64, u64, u64)],
+    relr: &[u64],
+    words: &[(u64, u64)],
+    extra: &[Ph],
+    data_filesz: u64,
+) -> Vec<u8> {
+    let mut phs = vec![
         load(PF_R | PF_X, 0x1000, 0x0, 0x800, 0x800),
-        load(PF_R | PF_W, 0x2000, 0x2000, 0x400, 0x3000),
+        load(PF_R | PF_W, 0x2000, 0x2000, data_filesz, 0x3000),
         Ph {
             kind: 2, // PT_DYNAMIC
             flags: PF_R | PF_W,
@@ -421,9 +447,10 @@ fn pie(dynamic: &[(u64, u64)], relas: &[(u64, u64, u64)]) -> Vec<u8> {
             memsz: (dynamic.len() * 16) as u64,
         },
     ];
+    phs.extend(extra.iter().copied());
     let mut b = build(0x10, &phs, 0);
     b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-    b.resize(0x2400, 0);
+    b.resize(0x2000 + data_filesz as usize, 0);
     for (i, (tag, val)) in dynamic.iter().enumerate() {
         b[0x2000 + i * 16..0x2000 + i * 16 + 8].copy_from_slice(&tag.to_le_bytes());
         b[0x2000 + i * 16 + 8..0x2000 + i * 16 + 16].copy_from_slice(&val.to_le_bytes());
@@ -433,6 +460,14 @@ fn pie(dynamic: &[(u64, u64)], relas: &[(u64, u64, u64)]) -> Vec<u8> {
         b[at..at + 8].copy_from_slice(&off.to_le_bytes());
         b[at + 8..at + 16].copy_from_slice(&info.to_le_bytes());
         b[at + 16..at + 24].copy_from_slice(&add.to_le_bytes());
+    }
+    for (i, e) in relr.iter().enumerate() {
+        b[0x2180 + i * 8..0x2180 + i * 8 + 8].copy_from_slice(&e.to_le_bytes());
+    }
+    for (at, v) in words {
+        // (text is at link address 0 in file bytes 0x1000.., data at 0x2000 in 0x2000..)
+        let f = if *at < 0x800 { at + 0x1000 } else { *at } as usize;
+        b[f..f + 8].copy_from_slice(&v.to_le_bytes());
     }
     b
 }
@@ -466,22 +501,24 @@ fn a_static_pie_with_relative_relocations_is_accepted_and_reports_its_span() {
     assert!((!e.pie, e.span) == (true, 0));
 }
 
-/// The loader applies the relocations to its copy of the bytes: in the writable data and in the read-only text alike (a prebuilt library's absolute words).
+/// The loader applies the relocations to its copy of the bytes of the writable segment they are in (DL2: only there; the read-only segments hold none).
 #[test]
-fn the_loader_applies_relocations_to_its_copy_of_each_segment() {
-    let b = pie(&good_dyn(), &[(0x2200, 3, 0x40), (0x100, 3, 0x1000)]);
+fn the_loader_applies_relocations_to_its_copy_of_the_segment() {
+    let b = pie(&good_dyn(), &[(0x2200, 3, 0x40), (0x2300, 3, 0x1000)]);
     let img = parse(&b).unwrap();
     let base = 0x40_0000_0000u64;
     for seg in &img.segments {
         let mut buf = b[seg.offset as usize..(seg.offset + seg.filesz) as usize].to_vec();
+        let before = buf.clone();
         img.relocate(seg, &mut buf, base);
         let word = |off: u64| {
             u64::from_le_bytes(buf[(off - seg.vaddr) as usize..][..8].try_into().unwrap())
         };
         if seg.vaddr == 0 {
-            assert_eq!(word(0x100), base + 0x1000);
+            assert_eq!(buf, before, "the text has no relocation and is left alone");
         } else {
             assert_eq!(word(0x2200), base + 0x40);
+            assert_eq!(word(0x2300), base + 0x1000);
             // a word that is no relocation stays as the file had it
             assert_eq!(word(0x2208), 0);
         }
@@ -649,10 +686,20 @@ fn a_static_pie_too_big_for_the_user_half_is_refused() {
 
 #[test]
 fn mutated_static_pies_never_panic_and_accepted_ones_are_safe_to_relocate() {
-    let base = good_pie();
+    // (the RELA form, and a packed table with a bitmap and a PT_GNU_RELRO: DL2)
+    let bases = [
+        good_pie(),
+        pie_ex(
+            &relr_dyn(2, 0),
+            &[],
+            &[0x2200, 0b101],
+            &[(0x2200, 0x40), (0x2210, 0x10)],
+            &[relro(0x2000, 0x1000)],
+        ),
+    ];
     for seed in 0..SEEDS * 10 {
         let mut rng = Rng::new(seed ^ 0x9e37_79b9);
-        let mut b = base.clone();
+        let mut b = bases[(seed % 2) as usize].clone();
         for _ in 0..1 + rng.below(6) {
             if b.is_empty() {
                 break;
@@ -685,6 +732,24 @@ fn mutated_static_pies_never_panic_and_accepted_ones_are_safe_to_relocate() {
                         "seed {seed}: a segment outside the span"
                     );
                     assert!(!(s.perms.write && s.perms.exec), "seed {seed}: W+X");
+                }
+                // every relocation is a whole word in the file bytes of a writable segment, and RELRO is inside one
+                for r in img.relocs.iter() {
+                    assert!(
+                        img.segments.iter().any(|s| s.perms.write
+                            && r.offset >= s.vaddr
+                            && r.offset + 8 <= s.vaddr + s.filesz),
+                        "seed {seed}: a relocation outside the writable file bytes"
+                    );
+                    assert!(r.addend <= img.span, "seed {seed}: addend");
+                }
+                if let Some((a, z)) = img.relro {
+                    assert!(
+                        img.segments
+                            .iter()
+                            .any(|s| s.perms.write && s.vaddr <= a && z <= s.vaddr + s.memsz),
+                        "seed {seed}: relro"
+                    );
                 }
             }
         }
@@ -746,14 +811,14 @@ fn a_pie_span_of_1_gib_parses() {
 fn relocations_are_sorted_and_each_lands_in_its_own_segment() {
     let relas = [
         (0x2210u64, 3u64, 0x30u64),
-        (0x100, 3, 0x10),
+        (0x2300, 3, 0x10),
         (0x2200, 3, 0x20),
-        (0x108, 3, 0x40),
+        (0x2308, 3, 0x40),
     ];
     let b = pie(&good_dyn_for(relas.len()), &relas);
     let img = parse(&b).unwrap();
     let offsets: Vec<u64> = img.relocs.iter().map(|r| r.offset).collect();
-    assert_eq!(offsets, vec![0x100, 0x108, 0x2200, 0x2210]);
+    assert_eq!(offsets, vec![0x2200, 0x2210, 0x2300, 0x2308]);
     let base = 0x1000_0000u64;
     for seg in &img.segments {
         let mut buf = b[seg.offset as usize..(seg.offset + seg.filesz) as usize].to_vec();
@@ -762,10 +827,10 @@ fn relocations_are_sorted_and_each_lands_in_its_own_segment() {
             u64::from_le_bytes(buf[(off - seg.vaddr) as usize..][..8].try_into().unwrap())
         };
         if seg.vaddr == 0 {
-            assert_eq!((word(0x100), word(0x108)), (base + 0x10, base + 0x40));
-            assert!(img.relocs_in(seg));
+            assert!(!img.relocs_in(seg), "none in the text");
         } else {
             assert_eq!((word(0x2200), word(0x2210)), (base + 0x20, base + 0x30));
+            assert_eq!((word(0x2300), word(0x2308)), (base + 0x10, base + 0x40));
             assert!(img.relocs_in(seg));
         }
     }
@@ -781,4 +846,314 @@ fn good_dyn_for(n: usize) -> Vec<(u64, u64)> {
         (DT_RELAENT, 24),
         (DT_NULL, 0),
     ]
+}
+
+// ---- DL2: packed relocations (RELR), PT_GNU_RELRO, and relocations only where they belong ----
+
+const DT_TEXTREL: u64 = 22;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+const DT_RELRENT: u64 = 37;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
+
+fn relro(vaddr: u64, memsz: u64) -> Ph {
+    Ph {
+        kind: PT_GNU_RELRO,
+        flags: PF_R,
+        offset: vaddr,
+        vaddr,
+        filesz: memsz,
+        memsz,
+    }
+}
+
+/// The dynamic section of a PIE with a packed table of `n` entries at 0x2180 (and a RELA table of `rela` bytes at 0x2100, if any).
+fn relr_dyn(n: usize, rela: u64) -> Vec<(u64, u64)> {
+    let mut d = vec![
+        (DT_RELR, 0x2180),
+        (DT_RELRSZ, 8 * n as u64),
+        (DT_RELRENT, 8),
+    ];
+    if rela > 0 {
+        d.extend([(DT_RELA, 0x2100), (DT_RELASZ, rela), (DT_RELAENT, 24)]);
+    }
+    d.push((DT_NULL, 0));
+    d
+}
+
+/// The standard RELR encoding of ascending word offsets (the generic definition: an address entry, then bitmaps of the 63 words after it), made independently
+/// of the parser, for the tests that need many.
+fn encode_relr(offsets: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < offsets.len() {
+        out.push(offsets[i]);
+        let mut next = offsets[i] + 8;
+        i += 1;
+        loop {
+            let mut bits = 0u64;
+            let mut j = i;
+            while j < offsets.len() && offsets[j] < next + 63 * 8 {
+                assert_eq!((offsets[j] - next) % 8, 0);
+                bits |= 1 << (1 + (offsets[j] - next) / 8);
+                j += 1;
+            }
+            if j == i {
+                break;
+            }
+            out.push(bits | 1);
+            next += 63 * 8;
+            i = j;
+        }
+    }
+    out
+}
+
+fn relocs_of(img: &Image) -> Vec<(u64, u64)> {
+    img.relocs.iter().map(|r| (r.offset, r.addend)).collect()
+}
+
+/// A hand-made RELR table: `0x2200` (the address entry, relocating that word), then a bitmap whose bits 1 and 3 name the words at 0x2208 and 0x2218
+/// (bit k, from 1, is the word at 0x2208 + 8 * (k - 1)). The addends are the words' own contents.
+#[test]
+fn a_packed_table_decodes_to_the_relocations_the_rela_form_gives() {
+    let words = [(0x2200u64, 0x40u64), (0x2208, 0x1000), (0x2218, 0x20)];
+    let relr = [0x2200u64, 0b1011];
+    let packed = pie_ex(&relr_dyn(relr.len(), 0), &[], &relr, &words, &[]);
+    let rela = pie(
+        &good_dyn_for(3),
+        &[(0x2200, 3, 0x40), (0x2208, 3, 0x1000), (0x2218, 3, 0x20)],
+    );
+    let (a, b) = (parse(&packed).unwrap(), parse(&rela).unwrap());
+    assert_eq!(
+        relocs_of(&a),
+        vec![(0x2200, 0x40), (0x2208, 0x1000), (0x2218, 0x20)]
+    );
+    assert_eq!(
+        relocs_of(&a),
+        relocs_of(&b),
+        "the same list as the RELA form"
+    );
+    // and they relocate the same bytes
+    let seg = a.segments[1];
+    let bytes =
+        |img: &Vec<u8>| img[seg.offset as usize..(seg.offset + seg.filesz) as usize].to_vec();
+    let (mut x, mut y) = (bytes(&packed), bytes(&rela));
+    a.relocate(&seg, &mut x, 0x10_0000);
+    b.relocate(&seg, &mut y, 0x10_0000);
+    // (the RELA image keeps its table where the packed one has its own: compare the words, not the tables)
+    for off in [0x200usize, 0x208, 0x218] {
+        assert_eq!(x[off..off + 8], y[off..off + 8]);
+    }
+    assert_eq!(
+        u64::from_le_bytes(x[0x218..0x220].try_into().unwrap()),
+        0x10_0020
+    );
+}
+
+/// A table with several bitmaps and address entries (words more than 63 apart), made by the generic encoder, decodes to its offsets with the words as addends.
+#[test]
+fn a_packed_table_with_several_bitmaps_and_gaps_decodes_whole() {
+    // (a data segment with 0xe00 bytes of file after the table: 448 words)
+    let offs: Vec<u64> = [
+        0u64, 1, 2, 4, 62, 63, 64, 125, 126, 127, 128, 200, 300, 301, 447,
+    ]
+    .iter()
+    .map(|w| 0x2200 + 8 * w)
+    .collect();
+    let relr = encode_relr(&offs);
+    assert!(relr.len() > 4, "several entries: {relr:x?}");
+    assert!(relr.len() <= 16, "{relr:x?}");
+    let words: Vec<(u64, u64)> = offs.iter().map(|&o| (o, (o & 0xfff) * 3)).collect();
+    let b = pie_sized(
+        &relr_dyn(relr.len(), 0),
+        &[],
+        &relr,
+        &words,
+        &[],
+        0xe00 + 0x200,
+    );
+    let img = parse(&b).unwrap();
+    assert_eq!(relocs_of(&img), words);
+}
+
+/// RELR and RELA together (a linker may emit both): one sorted list.
+#[test]
+fn a_rela_table_and_a_packed_table_are_merged_sorted() {
+    let relr = [0x2210u64, 0b11];
+    let mut d = relr_dyn(relr.len(), 24);
+    d.retain(|e| e.0 != DT_RELASZ);
+    d.insert(0, (DT_RELASZ, 24));
+    let b = pie_ex(
+        &d,
+        &[(0x2200, 3, 0x50)],
+        &relr,
+        &[(0x2210, 0x60), (0x2218, 0x70)],
+        &[],
+    );
+    assert_eq!(
+        relocs_of(&parse(&b).unwrap()),
+        vec![(0x2200, 0x50), (0x2210, 0x60), (0x2218, 0x70)]
+    );
+}
+
+#[test]
+fn every_packed_table_rule_has_a_rejection() {
+    let ok_words = [(0x2200u64, 0x40u64), (0x2208, 0x50)];
+    let bad = |dynamic: &[(u64, u64)], relr: &[u64], words: &[(u64, u64)], want: ElfError| {
+        assert_eq!(parse(&pie_ex(dynamic, &[], relr, words, &[])), Err(want));
+    };
+    // (the accepted form first, so a rejection below is for its own reason)
+    assert!(parse(&pie_ex(&relr_dyn(1, 0), &[], &[0x2200], &ok_words, &[])).is_ok());
+    // a wrong entry size, a size that is not a whole number of entries, no size
+    bad(
+        &[
+            (DT_RELR, 0x2180),
+            (DT_RELRSZ, 8),
+            (DT_RELRENT, 4),
+            (DT_NULL, 0),
+        ],
+        &[0x2200],
+        &ok_words,
+        ElfError::Dynamic,
+    );
+    bad(
+        &[
+            (DT_RELR, 0x2180),
+            (DT_RELRSZ, 12),
+            (DT_RELRENT, 8),
+            (DT_NULL, 0),
+        ],
+        &[0x2200],
+        &ok_words,
+        ElfError::Dynamic,
+    );
+    // the table outside the file bytes of every segment
+    bad(
+        &[
+            (DT_RELR, 0x4000),
+            (DT_RELRSZ, 8),
+            (DT_RELRENT, 8),
+            (DT_NULL, 0),
+        ],
+        &[0x2200],
+        &ok_words,
+        ElfError::Relocation,
+    );
+    bad(
+        &[
+            (DT_RELR, u64::MAX - 4),
+            (DT_RELRSZ, 8),
+            (DT_RELRENT, 8),
+            (DT_NULL, 0),
+        ],
+        &[0x2200],
+        &ok_words,
+        ElfError::Relocation,
+    );
+    // a bitmap with no address before it
+    bad(&relr_dyn(1, 0), &[0b11], &ok_words, ElfError::Relocation);
+    // an address that is not word aligned, one outside the file bytes (the zero-filled tail, past the image, straddling the end)
+    for off in [0x2202u64, 0x2400, 0x5000, 0x23fc, 0x4ffc, u64::MAX - 1] {
+        bad(&relr_dyn(1, 0), &[off], &ok_words, ElfError::Relocation);
+    }
+    // a bitmap that reaches past the file bytes (the last word of the data's file bytes is at 0x23f8)
+    bad(
+        &relr_dyn(2, 0),
+        &[0x23f0, 0b111],
+        &ok_words,
+        ElfError::Relocation,
+    );
+    // offsets must go up: the same word twice, or backwards (also what keeps a table from naming a word again and again)
+    bad(
+        &relr_dyn(2, 0),
+        &[0x2208, 0x2200],
+        &ok_words,
+        ElfError::Relocation,
+    );
+    bad(
+        &relr_dyn(2, 0),
+        &[0x2200, 0x2200],
+        &ok_words,
+        ElfError::Relocation,
+    );
+}
+
+/// The addend of a packed relocation is the word's own content, and it must point into the image like a RELA addend.
+#[test]
+fn a_packed_relocations_stored_addend_must_point_into_the_image() {
+    let b = pie_ex(&relr_dyn(1, 0), &[], &[0x2200], &[(0x2200, 0x5001)], &[]);
+    assert_eq!(parse(&b), Err(ElfError::Relocation));
+    let b = pie_ex(&relr_dyn(1, 0), &[], &[0x2200], &[(0x2200, 0x5000)], &[]);
+    assert!(parse(&b).is_ok());
+}
+
+/// PT_GNU_RELRO's range is recorded; it must lie inside one writable segment, and there is at most one.
+#[test]
+fn the_relro_range_is_recorded_and_checked() {
+    let with = |r: &[Ph]| pie_ex(&good_dyn_for(1), &[(0x2200, 3, 0x40)], &[], &[], r);
+    assert_eq!(parse(&with(&[])).unwrap().relro, None);
+    let img = parse(&with(&[relro(0x2000, 0x1000)])).unwrap();
+    assert_eq!(img.relro, Some((0x2000, 0x3000)));
+    // in the read-only text, across two segments, past the memory of the writable one, empty at no place
+    for r in [
+        relro(0x0, 0x800),
+        relro(0x1800, 0x1000),
+        relro(0x2000, 0x3001),
+        relro(0x5000, 0x1000),
+    ] {
+        assert_eq!(
+            parse(&with(&[r])),
+            Err(ElfError::Relro),
+            "{:x?}",
+            (r.vaddr, r.memsz)
+        );
+    }
+    // two of them
+    assert_eq!(
+        parse(&with(&[relro(0x2000, 0x1000), relro(0x2000, 0x1000)])),
+        Err(ElfError::Relro)
+    );
+    // an empty one is no range
+    assert_eq!(parse(&with(&[relro(0x2000, 0)])).unwrap().relro, None);
+    // a fixed image's is checked too (it has nothing to relocate, but the header must be sane)
+    let phs = [
+        load(PF_R | PF_X, 0x1000, 0x1_0000, 0x800, 0x800),
+        load(PF_R | PF_W, 0x2000, 0x1_2000, 0x100, 0x3000),
+        relro(0x1_0000, 0x800),
+    ];
+    let mut b = build(0x1_0010, &phs, 0x2200);
+    b.resize(0x2100, 0xaa);
+    assert_eq!(parse(&b), Err(ElfError::Relro));
+}
+
+/// The rule that makes `-z text` a permanent check: a relocation is allowed only on a word of a writable segment (the RELRO range is inside one): none in
+/// a read-only segment, whichever table names it, and no `DT_TEXTREL`. (Mutation check of this test: let `check_relocations` take any segment again and
+/// the text cases below are accepted.)
+#[test]
+fn a_relocation_in_a_read_only_segment_is_refused_and_so_is_text_relocation() {
+    // RELA: in the text (link address 0x100: file 0x1100)
+    for off in [0x0u64, 0x100, 0x7f8] {
+        let b = pie(&good_dyn_for(1), &[(off, 3, 0x10)]);
+        assert_eq!(parse(&b), Err(ElfError::Relocation), "RELA at {off:#x}");
+        // RELR: the address entry, and a bitmap bit
+        let b = pie_ex(&relr_dyn(1, 0), &[], &[off], &[(off, 0x10)], &[]);
+        assert_eq!(parse(&b), Err(ElfError::Relocation), "RELR at {off:#x}");
+    }
+    let b = pie_ex(
+        &relr_dyn(2, 0),
+        &[],
+        &[0x7f0, 0b11],
+        &[(0x7f0, 0x10), (0x7f8, 0x10)],
+        &[],
+    );
+    assert_eq!(parse(&b), Err(ElfError::Relocation), "a bit in the text");
+    // the same words in the writable segment are fine
+    assert!(parse(&pie(&good_dyn_for(1), &[(0x2200, 3, 0x10)])).is_ok());
+    // DT_TEXTREL, with or without relocations
+    for relas in [&[][..], &[(0x2200, 3, 0x10)][..]] {
+        let mut d = good_dyn_for(relas.len());
+        d.insert(0, (DT_TEXTREL, 0));
+        assert_eq!(parse(&pie(&d, relas)), Err(ElfError::Dynamic));
+    }
 }

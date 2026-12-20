@@ -129,6 +129,17 @@ in `ci.yml` leaves it out and puts back the Markdown that code reads. The docs c
 
 **Tests that need a fresh machine (2026-12-19).** A test that needs 2 MiB blocks (`a_large_vmo_maps_with_no_level_zero_tables`, `a_jobs_large_page_limit_refuses_one_more`, `vmo_create_takes_windows_in_slices`) depends on a property of the machine that the suite uses up as it goes: the kernel holds frames for good (the object registry's cells, the heap's runs, stacks: by design, T382 Rounds 6 and 7), and the swap tests and `the_object_cap_is_reached_without_a_kernel_panic` run memory down, so after them 5 to 9 blocks are left of 128, scattered. That dependency is declared, not left to the order of the list: `FRESH_MACHINE` in `init/src/bin/suite.rs` names these tests, the runner runs them **first** in every boot and every slice that has them (before the other tests of the suite; the kernel's own tests come before the suite in any case), and `scripts/os_boot_test.py` reads the same list and fails a boot whose log has one of them after a test that consumes the machine (`MACHINE_CONSUMERS`: the object-cap test and every swap test; `--selftest-k` checks the check). A new test with this need is added to `FRESH_MACHINE` and nothing else; it gets no job of its own (the CI queue makes each job cost time). The tests keep their retry for a block (`large_block`).
 
+## Toolchains
+
+Two are pinned (DL2, OD423). The root `rust-toolchain.toml` pins a **stable** (the kernel, the home kernel and every host crate). `init/rust-toolchain.toml`
+pins a **nightly** (user space: `init/`'s programs and the crates they link, built for our own target, `targets/riscv64gc-unknown-riscv-os.json`, with
+`-Z build-std`; and Miri, which runs on the same nightly). rustup uses the nearest file, so a command run from inside `init/` is on the nightly; the Makefile
+reaches it only through `scripts/user_cargo.sh`, which installs the pin when it is missing (CI's jobs install the root file's only) and runs cargo with
+`--locked`, so that the nightly cargo never rewrites `Cargo.lock`. User space builds into its own target directory, `target/user/`. Its clippy runs with
+`--no-deps`: the shared crates are linted once, by the stable clippy of the host lint. A bump of either pin is a pull request of its own. (An older nightly,
+`nightly-2026-08-21`, has an LLVM that reports spurious assembler errors for the C library's `global_asm!` at opt-level 2: pick a nightly no older than the
+stable's LLVM.)
+
 ## When an epic's smoke is red
 
 The feature that broke the boot is one of the epic's commits, and none of them was booted. Find it mechanically:
