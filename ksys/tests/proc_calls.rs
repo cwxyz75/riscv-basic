@@ -43,8 +43,16 @@ struct Tlb {
     snapshot: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
     /// The calls held off by another call in flight on a space (NR5): `(pid, token)` of the call each waits for.
     held_off: Vec<(u64, u32)>,
+    /// The mark a large call's final section leaves when its prebuilt tables were found stale (NR9).
+    stale: bool,
 }
 impl Machine for Tlb {
+    fn tables_stale(&mut self) {
+        self.stale = true;
+    }
+    fn take_tables_stale(&mut self) -> bool {
+        std::mem::take(&mut self.stale)
+    }
     fn held_off(&mut self, pid: u64, token: u32) {
         self.held_off.push((pid, token));
     }
@@ -5844,9 +5852,19 @@ fn a_snapshot_child_holds_no_space_and_walks_the_mappers_one_at_a_time() {
         "a kernel copy that would copy the page waits for the walk"
     );
     assert_eq!(
+        w.vmos.take_need().map(|n| n.kind()),
+        Some(kcore::aspace::NeedKind::Fence),
+        "the refusal is the fence's need, not a BAD_STATE"
+    );
+    assert_eq!(
         w.err(nr::VMO_CREATE_CHILD, a),
         ksys::refuse(),
         "a second SNAPSHOT of the source while the walk runs"
+    );
+    assert_eq!(
+        w.vmos.take_need().map(|n| n.kind()),
+        Some(kcore::aspace::NeedKind::Fence),
+        "and its need is the fence's"
     );
     let owners = w.run_walk(walk);
     assert_eq!(

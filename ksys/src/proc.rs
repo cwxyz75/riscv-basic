@@ -111,6 +111,14 @@ pub trait Machine {
     /// that the kernel's remake keys on, so that it sleeps until that call ends (lending it its priority) and makes the call again, the caller seeing no refusal. The
     /// default (the host tests) posts nothing.
     fn held_off(&mut self, _pid: u64, _token: u32) {}
+    /// The final section of a large call found the tables its earlier sections built stale (T372, NR9): the mark for the call's own rounds. The default (the host tests) keeps none.
+    fn tables_stale(&mut self) {}
+    /// Take the mark `tables_stale` left, and say whether there was one.
+    fn take_tables_stale(&mut self) -> bool {
+        false
+    }
+    /// The checks before a large call's final section (`tables_current`) may post a look that ran out of budget: the look is kept in the family and goes on in the call itself, so the need is no one's to wait for. Dropped here, so a need left at the end of the call is the call's own (NR9).
+    fn drop_check_need(&mut self) {}
     /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
     /// know it (it has ended) or there is no scheduler.
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
@@ -3120,9 +3128,11 @@ fn map_commit_target<M: PhysMem, X: Machine>(
         prebuilt,
         (at.2, at.2.saturating_add(how.0[4])),
     ) {
-        return Err(crate::refuse());
+        // (nothing is refused: the mark tells the rounds to build what went and ask again)
+        c.machine.tables_stale();
+        return Err(Status::BadState);
     }
-    // (a refusal left by an earlier call is not this one's: `map_admit` can is refused before the gate that clears it)
+    // (a refusal left by an earlier call is not this one's: `map_admit` can be refused before the gate that clears it)
     c.spaces.get_mut(tpid).take_refused_by();
     let r = map_commit(
         (tjob, c.spaces.get_mut(tpid)),
@@ -4008,7 +4018,8 @@ fn clone_do<M: PhysMem, X: Machine>(
         prebuilt,
         (cl.vaddr, cl.vaddr + cl.region.pages * 4096),
     ) {
-        return Err(crate::refuse());
+        c.machine.tables_stale();
+        return Err(Status::BadState);
     }
     let prebuilt = prebuilt.is_some();
     // (KLIM4: a grow-down stack is cloned from its first page that has anything behind it; the child's stack below that is a RESERVE VMO of its own, which

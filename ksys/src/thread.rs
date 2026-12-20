@@ -223,7 +223,7 @@ impl From<Status> for SpawnErr {
 }
 
 impl SpawnErr {
-    /// The status of a refusal; a stale spawn is the carrier of a refusal (`refuse`) for a caller that plans no tables (it never is one: with no plan nothing is stale).
+    /// The status of the error, for the host entry `thread_spawn` (which plans no tables: with no plan nothing is stale, so a stale spawn there is the carrier with nothing to wait for, never reached).
     pub fn status(self) -> Status {
         match self {
             SpawnErr::Stale => crate::refuse(),
@@ -245,7 +245,7 @@ pub fn thread_spawn<M: PhysMem>(
     a: [u64; 6],
     rec: &SpawnRecord,
 ) -> Result<Spawn, Status> {
-    thread_spawn_pre(us, spaces, mem, (me, creator_prio), (a, 0), rec)
+    thread_spawn_pre(us, spaces, mem, (me, creator_prio), (a, 0), rec).map_err(SpawnErr::status)
 }
 
 /// [`thread_spawn`] with `pre`, what the caller built of the stack's tables (`spawn_pre`, or [`SPAWN_SLICED`], or 0: none; the host tests).
@@ -257,7 +257,7 @@ pub fn thread_spawn_pre<M: PhysMem>(
     (me, creator_prio): (u64, u8),
     (a, pre): ([u64; 6], u128),
     rec: &SpawnRecord,
-) -> Result<Spawn, Status> {
+) -> Result<Spawn, SpawnErr> {
     let us = &mut us.proc_cx();
     let shared = us.shared;
     let target = spawn_target(shared, me, a[0])
@@ -269,7 +269,6 @@ pub fn thread_spawn_pre<M: PhysMem>(
         _ => None,
     };
     thread_spawn_locked(us, spaces, mem, (me, creator_prio), (&a, pre), rec, target)
-        .map_err(SpawnErr::status)
 }
 
 /// [`thread_spawn`] under the target's `PROC` lock, which the caller holds over this and over the spawn and the registration that follow (OLF1: the state
@@ -442,7 +441,7 @@ fn spawn_stack_or_back<M: PhysMem>(
 }
 
 /// A call that places no stack (the caller's own): its room, unless tables were built for a stack the record no longer asks for (it was rewritten since the plan:
-/// a refusal, the tables are the caller's to give back). A frame of its own (KT13).
+/// stale: the tables are the caller's to give back). A frame of its own (KT13).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
 fn no_stack(
@@ -656,7 +655,7 @@ fn spawn_record<M: PhysMem>(
 }
 
 /// `thread_spawn_locked`'s `pre` for a caller that slices the tables of a large stack itself (the kernel): a stack of more than `TABLE_CHUNK_PAGES` pages is
-/// never built here, the call is refused and the caller plans it. With 0 (the host tests) the call builds any stack in its one section.
+/// never built here, the call says stale and the caller plans it. With 0 (the host tests) the call builds any stack in its one section.
 pub const SPAWN_SLICED: u128 = u128::MAX;
 
 /// What the section that maps a stack compares to know that the tables built for it are the ones it needs, one value that the caller made from its plan:
@@ -1072,7 +1071,7 @@ fn stack_map_made<M: PhysMem>(
     let pages = stack_len / 4096;
     // (KLIM4 follow-up: a stack of more than `TABLE_CHUNK_PAGES` pages has its tables built before this section, a slice at a time, by the caller
     // (`thread_spawn_plan`); they are the ones this section needs only if they are whole (no table freed since) and the stack goes where they were built.
-    // Otherwise nothing is made here and the caller builds them again: a refusal, which this section gives for no other reason)
+    // Otherwise nothing is made here and the caller builds them again: stale, which this section gives for no other reason)
     let stale = match pre {
         0 => false,
         SPAWN_SLICED => pages > crate::TABLE_CHUNK_PAGES,

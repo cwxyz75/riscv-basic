@@ -677,6 +677,34 @@ pub fn settle_verdict(deadline: u64, interrupted: bool, now: u64) -> Result<(), 
     Ok(())
 }
 
+/// What the remake loop does with a `Settle` need after its preemption point (NR9): the thread was killed (it ends: no status is written), the call is made again, or it
+/// ends with this status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleStep {
+    Killed,
+    Again,
+    End(Status),
+}
+
+/// The decision of one round of the PI remake loop: a kill first (`killed`: nothing is taken), then [`settle_verdict`] over the interrupt (`interrupted` is asked once, and
+/// only for a thread that was not killed) and the clock (`now`, asked only when the call has a deadline).
+pub fn settle_step(
+    deadline: u64,
+    killed: bool,
+    interrupted: impl FnOnce() -> bool,
+    now: impl FnOnce() -> u64,
+) -> SettleStep {
+    if killed {
+        return SettleStep::Killed;
+    }
+    let interrupted = interrupted();
+    let now = if deadline == u64::MAX { 0 } else { now() };
+    match settle_verdict(deadline, interrupted, now) {
+        Ok(()) => SettleStep::Again,
+        Err(e) => SettleStep::End(e),
+    }
+}
+
 /// A PI call whose step found the word changing under every try refuses: the need of `deadline` (`None`: no deadline) is for the caller to post, and this is the
 /// carrier it answers (`refuse`).
 pub fn settle_need(deadline: Option<u64>) -> kcore::aspace::PagerNeed {

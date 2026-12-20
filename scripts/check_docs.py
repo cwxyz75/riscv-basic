@@ -1412,7 +1412,7 @@ def check_records_append_only():
     return out
 
 
-NO_RETRY_PATTERN = re.compile(r"\bStatus::Retry\b|\bstatus::RETRY\b|\bSys::Retry\b")
+NO_RETRY_PATTERN = re.compile(r"\bStatus::Retry\b|\bstatus::RETRY\b|\bSys::Retry\b|\bS::Retry\b")
 
 
 def no_retry(files):

@@ -2870,12 +2870,6 @@ fn mem_want(what: &str, r: Ret) -> Result<(), String> {
     }
 }
 
-/// A call of `MemRig::round` on the pager's VMO, which must succeed: the kernel's own reclaim pass (the other thread's forced `vmo_commit` refusal runs one) holds a
-/// pager's VMO with a range call of its own for a step, and `vmo_decommit`, `pager_supply` and the like wait for it inside the call (OD419), so the call is made once.
-fn mem_want_again(what: &str, call: impl Fn() -> Ret) -> Result<(), String> {
-    mem_want(what, call())
-}
-
 /// What one thread of `memory_calls_take_no_global_lock` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
 /// a pager with a VMO of its own, a page to supply from, and the address it maps at (each thread its own).
 struct MemRig {
@@ -2973,12 +2967,15 @@ impl MemRig {
             "fill the source",
             sys::vmo_write(self.src, 0, fill.as_ptr(), 4096),
         )?;
-        mem_want_again("pager_supply", || {
-            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0)
-        })?;
-        mem_want_again("vmo_decommit (the pager's)", || {
-            sys::vmo_decommit(self.pv, 0, 4096)
-        })?;
+        // (a call the kernel's own reclaim pass holds off waits inside the call, OD419: each is made once and must succeed)
+        mem_want(
+            "pager_supply",
+            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0),
+        )?;
+        mem_want(
+            "vmo_decommit (the pager's)",
+            sys::vmo_decommit(self.pv, 0, 4096),
+        )?;
         want(
             "pager_fail",
             sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
@@ -2988,9 +2985,10 @@ impl MemRig {
             "pager_query_dirty",
             sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
         )?;
-        mem_want_again("pager_writeback_begin", || {
-            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096)
-        })?;
+        mem_want(
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096),
+        )?;
         want(
             "pager_writeback_done",
             sys::pager_writeback_done(self.pager, self.pv, 0, 4 * 4096),
@@ -3353,7 +3351,7 @@ fn snapshot_faults_take_no_global_lock() -> Outcome {
 }
 
 /// A SNAPSHOT child of the first `pages` pages of `v`. The kernel makes the call again itself when the source changes between its prepare and its attach (NR4), so it
-/// is asked once and never is refused.
+/// is asked once and is never refused.
 fn snapshot_child(v: u64, pages: u64) -> Result<u64, Detail> {
     let c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
     Ok(ok(c, "the SNAPSHOT child")?.a1 as u64)
@@ -14230,7 +14228,7 @@ extern "C" fn snapch_changer(_: usize) -> ! {
 /// NR4: a RESIZABLE VMO of 4 pages is SNAPSHOT once (that child is kept: the source then hangs under a hidden node) and grown to 8 pages. One thread makes SNAPSHOT
 /// children of its first 4 pages in a loop while another writes page 6 and decommits it, back and forth, so that the source gains and loses an entry of its own between a
 /// SNAPSHOT's prepare and its attach (the kernel makes the child's object in between): the shape the prepare chose, the reuse of the hidden node or a new one, is not the
-/// one that applies, in both directions. Every SNAPSHOT succeeds (or answers QUOTA: never a status), and the changer's calls never is refused either.
+/// one that applies, in both directions. Every SNAPSHOT succeeds (or answers QUOTA), and the changer's calls is never refused either.
 fn a_snapshot_whose_source_changes_while_it_is_made_succeeds() -> Outcome {
     let v = ok(
         sys::vmo_create_flags(4, 0, rt::abi::vmo_flags::RESIZABLE),
@@ -14289,7 +14287,7 @@ fn a_snapshot_whose_source_changes_while_it_is_made_succeeds() -> Outcome {
 
 /// T335 C (OD283): while SNAPSHOTs of a VMO walk its mappers, a thread keeps storing to it and another keeps copying into it with `vmo_read`. A store
 /// that would copy the page waits for the walk and goes on (the thread neither ends nor takes a fault exception), and a call whose copy meets the
-/// fence is made again by the kernel: `vmo_read` never is refused. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
+/// fence is made again by the kernel: `vmo_read` is never refused. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
 fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     let v = vmo(1)?;
     let other = vmo(1)?;
@@ -15189,7 +15187,7 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
 }
 
 /// The four calls' test: runs of `holder` against `waiter` over a 1 GiB mapping of the target `p` until one made a join (`debug_stat` 421 rose), every call
-/// OK (never a status) and no sleeper left linked (420).
+/// OK and no sleeper left linked (420).
 fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
     so_test_judged(holder, waiter, hogs, 0)
 }
@@ -15311,7 +15309,7 @@ fn a_map_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
 }
 
 /// NR6: a copy of the kernel into a hole of the range a REPLACE reserves (`process_map_info`'s answer buffer) waits for the REPLACE, lending it its priority, and
-/// is made again: it answers 0 (the copy lands in the new mapping), never a status.
+/// is made again: it answers 0 (the copy lands in the new mapping).
 fn a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
     so_test_judged(SO_REPLACE2, SO_INFOHOLE, false, 0)
 }
@@ -15398,7 +15396,7 @@ fn a_holder_of_a_range_runs_at_its_waiters_priority() -> Outcome {
 }
 
 /// NR5: an unmapper (a stranger process, `crash` mode 173, that unmaps a range of a process made for the purpose) is killed in the middle of its call: its regions it had not
-/// cleared are orphans, and a REPLACE over the range takes them over: it answers OK, never a status, and the whole range is mapped after it. At several kill
+/// cleared are orphans, and a REPLACE over the range takes them over: it answers OK, and the whole range is mapped after it. At several kill
 /// delays; none leaves a sleeper linked.
 fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
     // (a process of its own to unmap in: its handle can be given to the unmapper; one that never started has the same space calls)
@@ -16234,7 +16232,7 @@ fn rv_run(waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64, u64), Detail
     ))
 }
 
-/// Runs of the holder's decommit against `waiter` until one held the waiter off (`debug_stat` 374 rose), every call OK (never a status) and no sleeper left linked (373).
+/// Runs of the holder's decommit against `waiter` until one held the waiter off (`debug_stat` 374 rose), every call OK and no sleeper left linked (373).
 fn rv_test(waiter: u64) -> Outcome {
     let v = ok(
         sys::vmo_create_flags(RV_PAGES, 0, rt::abi::vmo_flags::RESIZABLE),
@@ -23411,13 +23409,6 @@ const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
 
-/// `pager_supply`, again while it is refused (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
-/// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
-/// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
-fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
-    sys::pager_supply(pager, vmo, off, len, src, soff)
-}
-
 /// A source VMO of `len / 4096` pages for a request at byte offset `off`, each page filled with its number in the pager's VMO plus 1 (the pattern the pager tests read).
 fn pager_source(off: u64, len: u64) -> u64 {
     let n = len / 4096;
@@ -23461,7 +23452,7 @@ extern "C" fn pg_server(_arg: usize) -> ! {
             continue;
         }
         let src = pager_source(off, len);
-        let r = pager_supply_again(
+        let r = sys::pager_supply(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
@@ -23528,7 +23519,7 @@ extern "C" fn pg_busy_server(_arg: usize) -> ! {
             continue;
         }
         let src = pager_source(off, len);
-        let r = pager_supply_again(
+        let r = sys::pager_supply(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
@@ -23945,7 +23936,7 @@ fn nr1_status_of(t: u64) -> Result<Option<S>, Detail> {
 }
 
 /// NR1 (OD419, MM9): a call that meets a page of a pager's VMO nobody has supplied waits for it in the kernel and is made again from its saved arguments: the caller
-/// sees the call's own answer, **never a status**. A `channel_read` into the absent page of a mapping (the message is put back, the page waited for, the read made
+/// sees the call's own answer, **never the carrier**. A `channel_read` into the absent page of a mapping (the message is put back, the page waited for, the read made
 /// again and the bytes arrive), and a `futex_wait` on a word in an absent page (the word is read once the page is there: it sleeps to its deadline, or answers
 /// SHOULD_WAIT for a word that differs).
 fn a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
@@ -24049,7 +24040,7 @@ fn a_vmo_write_over_absent_pages_asks_the_pager_once() -> Outcome {
         "commit the source"
     );
     ensure_eq!(
-        st(pager_supply_again(pager, v, 0, PG_PAGES * 4096, src, 0)),
+        st(sys::pager_supply(pager, v, 0, PG_PAGES * 4096, src, 0)),
         Some(S::Ok),
         "supply the run"
     );
@@ -24233,7 +24224,7 @@ fn a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call(
     ensure_eq!(off, 3 * 4096, "the reply buffer's page is asked for");
     let src = pager_source(off, 4096);
     ensure_eq!(
-        st(pager_supply_again(pager, v, off, 4096, src, 0)),
+        st(sys::pager_supply(pager, v, off, 4096, src, 0)),
         Some(S::Ok),
         "supply the page"
     );
@@ -24306,7 +24297,7 @@ extern "C" fn nr1_spawner(arg: usize) -> ! {
 }
 
 /// NR1: a `thread_spawn` whose record is in a page of a pager's VMO nobody has supplied waits for the page and is made again by the kernel: it never spins in the
-/// kernel (the thread stays killable) and never is refused (the record's bytes are the pager's, so the spawn says why it refuses them, whatever it says).
+/// kernel (the thread stays killable) and is never refused (the record's bytes are the pager's, so the spawn says why it refuses them, whatever it says).
 fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
     let me = me()?;
     let (pager, ch, v) = pager_vmo()?;
@@ -24328,7 +24319,7 @@ fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel(
     ensure_eq!(off, 6 * 4096, "the record's page is asked for");
     let src = pager_source(off, 4096);
     ensure_eq!(
-        st(pager_supply_again(pager, v, off, 4096, src, 0)),
+        st(sys::pager_supply(pager, v, off, 4096, src, 0)),
         Some(S::Ok),
         "supply the page"
     );
@@ -25696,14 +25687,7 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
             );
         }
         ensure_eq!(
-            st(pager_supply_again(
-                r.pager,
-                r.v,
-                at * 4096,
-                n * 4096,
-                src,
-                0
-            )),
+            st(sys::pager_supply(r.pager, r.v, at * 4096, n * 4096, src, 0)),
             Some(S::Ok),
             "supply {n} pages at {at}"
         );
@@ -26045,7 +26029,7 @@ fn nr3_test(kind: u64, checked: u64) -> Outcome {
 
 /// NR3 (OD419): a `pager_supply` of 4 MiB whose destination gets a holder after the first batch (a writeback of a page dirtied meanwhile, walking the mapping,
 /// over and over; the kernel's hook pauses the supply after its first batch, so the order is certain) waits for the holder inside the call, lending it its
-/// priority, goes on from the pages it moved and answers OK, never a status; every page reads back from its own source page.
+/// priority, goes on from the pages it moved and answers OK; every page reads back from its own source page.
 fn a_supply_held_off_part_way_waits_and_finishes() -> Outcome {
     nr3_test(0, NR3_PAGES)
 }
@@ -55219,6 +55203,8 @@ static SHP_GO: AtomicU32 = AtomicU32::new(0);
 static SHP_STOP: AtomicU32 = AtomicU32::new(0);
 /// The tid the unlock test's word keeps naming (the unlocking thread's).
 static SHP_ME: AtomicU64 = AtomicU64::new(0);
+/// What the locker thread's `futex_lock_pi` answered (`u64::MAX`: not yet).
+static SHP_LOCKED: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// A live thread of the process, whose id is a possible owner of the word: it records its id and waits for the event `arg`.
 extern "C" fn shp_helper(arg: usize) -> ! {
@@ -55227,6 +55213,13 @@ extern "C" fn shp_helper(arg: usize) -> ! {
         slot.store(pi_my_tid(), Ordering::SeqCst);
     }
     sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// A thread that locks the changing word with a deadline far off and writes what the call answered (NR9: the interrupt of a call the kernel makes again).
+extern "C" fn shp_locker(_arg: usize) -> ! {
+    let r = sys::futex_lock_pi(SHP_WORD.as_ptr(), sys::clock_get() + 20_000);
+    SHP_LOCKED.store(r.status as u64, Ordering::SeqCst);
     sys::thread_exit(0)
 }
 
@@ -55257,7 +55250,7 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
 }
 
 /// NR7 (`futex_lock_pi`, `futex_unlock_pi`): a word that other threads keep storing to is tried again inside the kernel, with a preemption point every 16
-/// tries (the answer is never SHOULD_WAIT, and never a status). It needs another hart that keeps storing to the word to make the loop run (on one hart nothing
+/// tries (the answer is never SHOULD_WAIT). It needs another hart that keeps storing to the word to make the loop run (on one hart nothing
 /// runs beside the call, so the word cannot change under it; the rest of the test runs there too, shorter). **Lock**: the word names one of 24 live threads of
 /// the process and changes, with the waiters bit clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed
 /// 23 times in 24, so about half the calls go round the kernel's loop): each call has a deadline of a millisecond and ends with TIMED_OUT, whichever way it
@@ -55308,6 +55301,23 @@ fn pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_e
                     "futex_lock_pi of a word that keeps changing answered {r:?} (call {calls}), not TIMED_OUT"
                 )));
             }
+        }
+        // (NR9: `thread_interrupt` ends a lock whose deadline is far off, whether the kernel is making the call again or the thread sleeps for the owner)
+        if harts >= 2 {
+            SHP_LOCKED.store(u64::MAX, Ordering::SeqCst);
+            let locker = new_thread(shp_locker, 0)?;
+            ts.push(locker);
+            let until = sys::clock_get() + 5_000;
+            while SHP_LOCKED.load(Ordering::SeqCst) == u64::MAX {
+                ensure!(sys::clock_get() < until, "the interrupted lock did not end");
+                let _ = sys::thread_interrupt(locker);
+                sys::thread_yield();
+            }
+            ensure_eq!(
+                SHP_LOCKED.load(Ordering::SeqCst) as i64,
+                S::Interrupted as i64,
+                "a lock interrupted answers INTERRUPTED"
+            );
         }
         SHP_STOP.store(1, Ordering::SeqCst);
         ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
@@ -55394,7 +55404,7 @@ fn pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_e
 /// turns while this process polls the lock: the owner the call read first differs from the one under the bucket lock again and again, which used to be
 /// RETRY after eight rechecks; every answer is now the poll's TIMED_OUT (the lock is held), and there are many polls. **Then** the lock is passed on:
 /// peer 1 holds it, peer 2 and this process wait for it (peer 2 first), and each hand-over wakes the next owner, who is in another process; every call
-/// answers OK, never a status or SHOULD_WAIT.
+/// answers OK, never SHOULD_WAIT.
 fn a_shared_pi_lock_passed_among_three_processes_never_refuses() -> Outcome {
     let (v, base) = shared_page()?;
     let w = (base + 256) as *const u64;
@@ -67700,7 +67710,7 @@ fn rr_serve_one(pager: u64, ch: u64, v: u64) -> Result<u64, Detail> {
         Some(S::Ok),
         "fill"
     );
-    let r = pager_supply_again(pager, v, off, 4096, src, 0);
+    let r = sys::pager_supply(pager, v, off, 4096, src, 0);
     sys::handle_close(src);
     ensure_eq!(st(r), Some(S::Ok), "supply");
     Ok(off / 4096)
@@ -67908,7 +67918,7 @@ fn a_stalled_pager_holds_only_its_request() -> Outcome {
         "fill"
     );
     ensure_eq!(
-        st(pager_supply_again(pager, v, 0, 4096, src, 0)),
+        st(sys::pager_supply(pager, v, 0, 4096, src, 0)),
         Some(S::Ok),
         "a supply for a closed request"
     );
@@ -68048,7 +68058,7 @@ fn a_long_read_is_a_sequence_of_requests() -> Outcome {
             Some(S::Ok),
             "fill"
         );
-        let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+        let r = sys::pager_supply(pager, v, p * 4096, 4096, src, 0);
         sys::handle_close(src);
         ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
         Ok(())
@@ -68343,7 +68353,7 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
                         Some(S::Ok),
                         "fill"
                     );
-                    let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+                    let r = sys::pager_supply(pager, v, p * 4096, 4096, src, 0);
                     sys::handle_close(src);
                     ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
                 }

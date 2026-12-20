@@ -138,19 +138,18 @@ pub fn map_section_with<M: PhysMem, X: Machine, C: AsCall<M, X>>(
     if let Some(r) = step(&mut || crate::tables_current(c, n, a, plan)) {
         return r;
     }
+    c.call().machine.drop_check_need();
     between(c);
     let r = crate::proc_call_prebuilt(n, *a, plan.gen, c).unwrap_or(Err((
         Status::BadSyscall,
         None,
         None,
     )));
-    if r.is_err() {
-        // (a refusal: the call's own, which the plan being whole leaves to the kernel's remake, or the section's own finding of a table gone, which `tables_gone` answers
-        // with the carrier and which the check below calls `Redo`. The section holds the spaces still: they are let go before the objects are looked at again, OBJ comes before AS)
+    // (a table freed in the gap between the check and the section: the section answered nothing, the mark says so, and the rounds build what went)
+    if c.call().machine.take_tables_stale() {
+        // (the call's section holds the spaces still: they are let go before the next round looks at the objects again, OBJ comes before AS)
         c.call().end();
-        if let Some(again) = step(&mut || crate::tables_current(c, n, a, plan)) {
-            return again;
-        }
+        return MapRound::Redo;
     }
     MapRound::Made(r)
 }

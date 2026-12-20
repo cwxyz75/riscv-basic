@@ -155,12 +155,12 @@ pub struct PagerRef {
 /// `swap_attach` checks).
 static NEXT_PAGER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// A new pager's number: below `kcore::aspace::SETTLE_PAGER` (the lowest of the four numbers a `PagerNeed` keeps for what is no pager's page; a VMO's record keeps it in 32
+/// A new pager's number: below `kcore::aspace::STALE_PAGER` (the lowest of the five numbers a `PagerNeed` keeps for what is no pager's page; a VMO's record keeps it in 32
 /// bits, `kcore::aspace`), NO_MEMORY past it. A frame of its own (KT13).
 #[inline(never)]
 fn next_pager() -> Result<u64, Status> {
     let id = NEXT_PAGER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if id >= u64::from(kcore::aspace::SETTLE_PAGER) {
+    if id >= u64::from(kcore::aspace::STALE_PAGER) {
         return Err(Status::NoMemory);
     }
     Ok(id)
@@ -822,7 +822,7 @@ fn supply_sides<M: PhysMem>(
     // (the stranger check, a bounded look: a refusal when its budget ends, nothing changed, KW1)
     crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
     if let Err(e) = kcore::aspace::supply_judge(d, first, s, sfirst, count) {
-        // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again, never a status; the
+        // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again; the
         // destination's side first, as the judge reads them. The posting is a hold of the family of its own, and posts even if the hold ended between: the join then answers at once and the call is made again, `post_for_call`)
         if e == VmoError::Busy {
             if d.is_some_and(|d| d.held) {

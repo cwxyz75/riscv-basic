@@ -301,6 +301,27 @@ impl ksys::Machine for KernelMachine {
         // (NR5: the calling thread's own record, as a pager's page is: `trap::need_restart` takes it after the call)
         crate::vmofam::put_need(kcore::aspace::PagerNeed::space_op(pid, token));
     }
+    fn drop_check_need(&mut self) {
+        let _ = crate::vmofam::take_need();
+    }
+    fn tables_stale(&mut self) {
+        // (NR9: the mark for the call's own rounds, in the thread's record as every need is; `take_tables_stale` takes it before the call returns)
+        crate::vmofam::put_need(kcore::aspace::PagerNeed::stale());
+    }
+    fn take_tables_stale(&mut self) -> bool {
+        if !crate::vmofam::need_pending_mine() {
+            return false;
+        }
+        match crate::vmofam::take_need() {
+            Some(n) if matches!(n.kind(), kcore::aspace::NeedKind::Stale) => true,
+            // (a need of the call's own: put back for the kernel's remake)
+            Some(n) => {
+                crate::vmofam::put_need(n);
+                false
+            }
+            None => false,
+        }
+    }
     fn icache_sync(&mut self, pages: u64) {
         crate::smp::icache_sync(pages);
     }
@@ -727,7 +748,7 @@ fn reclaim_step(between: Between) -> Option<u64> {
         return Some(0);
     }
     // (one stretch with interrupts off for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
-    // supply and a mapping of the VMO would is refused until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    // supply and a mapping of the VMO would be refused until it ran again. The run is at most one batch of 64 pages, as a decommit's)
     Some(reclaim_drop(&step, between))
 }
 
@@ -1080,13 +1101,8 @@ fn large_asking<R>(r: Result<R, Status>) -> Result<R, Status> {
 /// it needs (a table belongs to no region, and the charge is per table). Small mappings go straight to `mem_table_call` (ORG4's `Attempt::Small`, OMM3).
 #[inline(never)]
 fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
-    let r = process_map_rounds(cx, n, a);
-    // (NR1: the checks a clone makes before the call (`tables_current`, `clone_plan`) may post a stranger look that ran out of budget; the look is kept in the family and
-    // goes on in the call itself, so a need left behind by a call that answers anything but the refusal carrier is no one's to wait for)
-    if !matches!(&r, Err((s, _, _)) if *s == ksys::refuse()) {
-        let _ = crate::vmofam::take_need();
-    }
-    r
+    // (NR1, NR9: the checks a clone makes before the call (`tables_current`, `clone_plan`) post no need that outlives them: `map_attempt` and `map_section` drop it, so a need left at the end is the call's own)
+    process_map_rounds(cx, n, a)
 }
 
 /// `process_map_call`'s rounds. A frame of its own (KT13).
@@ -1204,7 +1220,10 @@ fn map_attempt(
     a: [u64; 6],
     taken: &mut Option<u64>,
 ) -> Attempt {
-    match map_plan(cx, n, a) {
+    let planned = map_plan(cx, n, a);
+    // (NR9: the plan's checks may have posted a look that ran out of budget; it goes on in the call itself, so its need is dropped and what is left at the end is the call's own)
+    let _ = crate::vmofam::take_need();
+    match planned {
         Ok(Some((mut plan, a2))) => map_planned(cx, n, (&mut plan, taken), a2),
         Ok(None) => Attempt::Small,
         Err(e) => Attempt::Done(bad(e)),

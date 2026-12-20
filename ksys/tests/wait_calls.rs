@@ -1613,13 +1613,13 @@ fn the_owner_of_a_shared_pi_lock_is_asked_of_the_index_for_any_process() {
 }
 
 /// NR7, NR9: a PI call whose step found the word changing every time posts `Need::Settle` (`ksys::settle_need`) and the kernel's one remake loop asks
-/// `ksys::settle_verdict` before it makes the call again, after a preemption point: no interrupt and the deadline not reached is `Ok` (again); `thread_interrupt` is
+/// `ksys::settle_step` before it makes the call again, after a preemption point: no interrupt and the deadline not reached is `Ok` (again); `thread_interrupt` is
 /// INTERRUPTED, taken once; the deadline is TIMED_OUT, checked before the call is made again, and no deadline (`None`) never is; the loop below is the trap's, driven
 /// by a step that settles on a round, so the rounds, the points between them and each way out are counted.
 #[test]
 fn a_pi_call_whose_word_keeps_changing_is_made_again_until_it_settles_a_signal_or_the_deadline() {
     use kcore::aspace::NeedKind;
-    use ksys::{settle_need, settle_verdict};
+    use ksys::{settle_need, settle_step, SettleStep};
     use std::cell::Cell;
     // the need names the deadline, and none is the largest word
     assert_eq!(
@@ -1643,10 +1643,15 @@ fn a_pi_call_whose_word_keeps_changing_is_made_again_until_it_settles_a_signal_o
                     unreachable!()
                 };
                 points.set(points.get() + 1);
-                if let Err(e) =
-                    settle_verdict(deadline, rounds.get() == interrupt_on, clock(points.get()))
-                {
-                    break Err(e);
+                match settle_step(
+                    deadline,
+                    false,
+                    || rounds.get() == interrupt_on,
+                    || clock(points.get()),
+                ) {
+                    SettleStep::End(e) => break Err(e),
+                    SettleStep::Again => {}
+                    SettleStep::Killed => unreachable!(),
                 }
             };
             (r, rounds.get(), points.get())
@@ -1664,6 +1669,26 @@ fn a_pi_call_whose_word_keeps_changing_is_made_again_until_it_settles_a_signal_o
         (Err(Status::TimedOut), 3, 3)
     );
     assert_eq!(run(Some(0), 99, 0, &|_| 0), (Err(Status::TimedOut), 1, 1));
+    // a kill is checked first: nothing is taken, the interrupt stays for the thread's end
+    let taken = Cell::new(false);
+    assert_eq!(
+        settle_step(
+            0,
+            true,
+            || {
+                taken.set(true);
+                true
+            },
+            || u64::MAX
+        ),
+        SettleStep::Killed
+    );
+    assert!(!taken.get(), "a killed thread's interrupt is not taken");
+    // no deadline: the clock is not asked
+    assert_eq!(
+        settle_step(u64::MAX, false, || false, || unreachable!("no clock")),
+        SettleStep::Again
+    );
     // no deadline never ends it
     assert_eq!(
         run(None, 1000, 0, &|p| u64::from(p) << 40),

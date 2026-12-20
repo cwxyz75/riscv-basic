@@ -2355,7 +2355,7 @@ fn end_cx(
     }
 }
 
-/// NR1: a need is consumed in the remake loop or nowhere (`need_restart` takes it for every a refusal, `waits::need_wait_in_call` for a call that is not made again): a
+/// NR1: a need is consumed in the remake loop or nowhere (`need_restart` takes it for every refusal, `waits::need_wait_in_call` for a call that is not made again): a
 /// call that returns to user mode with one still in its thread's record is a bug. In a build without assertions it is dropped, so that it never makes a later call
 /// wait for a page that is not its own. (`n` is 0 for the hot path's cold ends, which name no call.) A frame of its own (KT13).
 #[inline(never)]
@@ -2407,7 +2407,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     }
     dispatch_and_retry(frame, n, a, cx.as_mut());
     // (NR1: a need is consumed in the remake loop or nowhere: a call that returns with one still in its thread's record is a bug (`need_restart` takes it for
-    // every a refusal); in a build without assertions it is dropped here, as it never makes a later call wait for a page that is not its own)
+    // every refusal); in a build without assertions it is dropped here, as it never makes a later call wait for a page that is not its own)
     no_need_left(n, frame);
     // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
     // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
@@ -2428,7 +2428,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     crate::latency::syscall_end(n, began);
 }
 
-/// Did the call is refused with a need posted: a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`), a page
+/// Did the call answer the refusal carrier with a need posted: a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`), a page
 /// of a pager's VMO that nobody has supplied (NR1, MM9), a bounded look that ran out of budget, or another call in flight on the space (NR5)? Then wait for what
 /// the need names (a walk's end, the pager's supply or failure, a preemption point, the call's end) and say whether to make the call again. The pager's failure
 /// (PEER_CLOSED for a dead pager, the status the pager failed the page with) and an interrupt (INTERRUPTED, the flag taken) are the call's answer, with nothing of
@@ -2455,20 +2455,24 @@ fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
         // interrupt answers INTERRUPTED and the deadline TIMED_OUT, each checked before the call is made again)
         kcore::aspace::NeedKind::Settle { deadline } => {
             crate::irq::window();
-            if super::lifecycle::killed_now().is_some() {
-                return false;
-            }
-            match ksys::settle_verdict(
+            match ksys::settle_step(
                 deadline,
-                super::lifecycle::take_interrupt(),
-                crate::thread::now_ns(),
+                super::lifecycle::killed_now().is_some(),
+                super::lifecycle::take_interrupt,
+                crate::thread::now_ns,
             ) {
-                Ok(()) => true,
-                Err(status) => {
+                ksys::SettleStep::Again => true,
+                ksys::SettleStep::Killed => false,
+                ksys::SettleStep::End(status) => {
                     status_ret(frame, status);
                     false
                 }
             }
+        }
+        // (the mark of a large call's own rounds: taken before the call returns, never reached)
+        kcore::aspace::NeedKind::Stale => {
+            debug_assert!(false, "a stale-tables mark reached the remake (NR9)");
+            false
         }
         // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
         kcore::aspace::NeedKind::Look => {

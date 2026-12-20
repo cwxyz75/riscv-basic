@@ -1223,8 +1223,11 @@ fn need_wait_in_call() -> Result<(), Status> {
             }
         }
         // (a PI call's need: the futex calls send no request and wait for no reply, so none reaches this wait)
-        kcore::aspace::NeedKind::Settle { .. } => {
-            debug_assert!(false, "a settle need after a request was sent (NR9)");
+        kcore::aspace::NeedKind::Settle { .. } | kcore::aspace::NeedKind::Stale => {
+            debug_assert!(
+                false,
+                "a settle or stale need after a request was sent (NR9)"
+            );
             Err(Status::BadState)
         }
     }

@@ -128,7 +128,7 @@ impl VmoRef {
 /// and the page in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerNeed {
-    /// The pager's number (a swap area's is below `1 << 20`; a pager's is below `SPACE_OP_PAGER`, `next_pager` refuses the rest), or one of the four sentinels below. A `u32`, so that the run `pages` fits the
+    /// The pager's number (a swap area's is below `1 << 20`; a pager's is below `SPACE_OP_PAGER`, `next_pager` refuses the rest), or one of the five sentinels below. A `u32`, so that the run `pages` fits the
     /// record's size: the need is in the frames of every walk of a page (KT13).
     pub pager: u32,
     pub vmo: VmoRef,
@@ -138,7 +138,7 @@ pub struct PagerNeed {
     pub pages: u32,
 }
 
-/// What a posted need is, by its `pager`: the kernel's remake loop is keyed on it, and on nothing else (NR5, NR9).
+/// What a posted need is, by its `pager`: the kernel's remake loop is keyed on it (NR5, NR9), for a reply that is the refusal carrier `crate::refuse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NeedKind {
     /// A page of a pager's VMO (or of a swap area) that nobody has supplied.
@@ -152,6 +152,8 @@ pub enum NeedKind {
     /// A call whose step found a word it works on changing under every try (a PI futex's lock word, `SETTLE_PAGER`, NR7, NR9): pass a preemption point, then make the call
     /// again; a kill ends the thread, `thread_interrupt` answers INTERRUPTED, and `deadline` (a time in ns, `u64::MAX`: none) ends it with TIMED_OUT.
     Settle { deadline: u64 },
+    /// The tables a large call built were found stale in its final section (`STALE_PAGER`, T372, NR9): no remake of the trap's; the call's own rounds take it (`Machine::take_tables_stale`) and build what is missing.
+    Stale,
 }
 
 impl PagerNeed {
@@ -176,6 +178,16 @@ impl PagerNeed {
         }
     }
 
+    /// The mark of a large call whose final section found its prebuilt tables stale (NR9): not a wait, a signal to the call's own rounds, which take it before the call returns.
+    pub const fn stale() -> PagerNeed {
+        PagerNeed {
+            pager: STALE_PAGER,
+            vmo: VmoRef { id: 0, uid: 0 },
+            page: 0,
+            pages: 1,
+        }
+    }
+
     /// What kind of need this is.
     pub fn kind(&self) -> NeedKind {
         match self.pager {
@@ -185,6 +197,7 @@ impl PagerNeed {
                 pid: self.vmo.id,
                 token: self.page as u32,
             },
+            STALE_PAGER => NeedKind::Stale,
             SETTLE_PAGER => NeedKind::Settle {
                 deadline: self.page,
             },
@@ -2778,6 +2791,9 @@ pub const SPACE_OP_PAGER: u32 = u32::MAX - 2;
 /// The pager of a `PagerNeed` that says a call's step met a word that other threads keep storing to (NR9, `PagerNeed::settle`): the kernel passes a preemption point and
 /// makes the call again, ending it on a kill, an interrupt or the deadline the need carries. No pager has this id either.
 pub const SETTLE_PAGER: u32 = u32::MAX - 3;
+
+/// The pager of the `PagerNeed::stale` mark (NR9): taken by the call's own rounds, never waited for. No pager has this id either.
+pub const STALE_PAGER: u32 = u32::MAX - 4;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
@@ -9557,7 +9573,8 @@ impl Vmos {
     #[inline(never)]
     #[cold]
     fn held_refused(&mut self, id: u64) -> VmoError {
-        if self.vmo(id).is_some_and(Self::held_off) {
+        // (posted for any VMO that exists: a hold that ended since the check is seen by the join, which answers at once, and the call is made again)
+        if self.vmo(id).is_some() {
             self.post_fence(id);
         }
         VmoError::Busy
@@ -9857,7 +9874,8 @@ impl Vmos {
             Some(p) => {
                 if !(p.complete && p.lo == lo && p.shape == self.slots.shape) {
                     debug_assert!(false, "a step's plan is stale");
-                    return Err(VmoError::Busy);
+                    // (never reached: the plan is applied in the section where it ended; a BAD_STATE for the call that gets here, nothing is waited for)
+                    return Err(VmoError::Unclean);
                 }
                 self.plan_oracle_step(id, out_len, p);
                 p
