@@ -758,17 +758,14 @@ impl<C> Core<C> {
     /// through the client's queue, so it never waits for room and is never held. A request with reply id 0 was written, not called (its client reads its
     /// reply from its queue): the reply is then written plainly and may be held.
     ///
-    /// A request with reply id 0 was written by a client that then reads: its reply is written plainly (held for room as any message is) and a refusal is
-    /// answered as below.
-    ///
     /// Inside a request `run` handles, the reply is kept back and written with `run`'s next wait (one call, `channel_reply_wait`), or before anything
     /// else the runtime writes, whichever comes first; the answer here is then `Sent`.
     /// - **CALLER_GONE** (the call ended: its client timed out, was interrupted, or went): the reply is dropped, its handles were closed by the kernel (a
     ///   grant comes back as PEER_CLOSED), it is counted ([`Core::callers_gone`]) and the answer is `Sent`: not an error.
     /// - **QUOTA or NO_MEMORY** (the kernel refused the reply: the call's job is at its queued-data limit, or the system's budget is spent): the reply is
     ///   dropped and its handle closed (a grant is undone), and the request is answered at once with a **header-only reply** that carries the refusal's
-    ///   status, under the request's `txid` (the first four bytes of `bytes`), in the server's [`Frame`]. The connection stays usable, and the answer is `Sent`
-    ///   ([`Core::refusals_answered`] counts these) and the result is `Refused`, so that a server that did something on the strength of the reply being
+    ///   status, under the request's `txid` (the first four bytes of `bytes`), in the server's [`Frame`]. The connection stays usable, and the result is `Refused`
+    ///   ([`Core::refusals_answered`] counts these), so that a server that did something on the strength of the reply being
     ///   delivered (devmgr's claim) can undo it. If that small write is refused too, the connection ends (`Closed`).
     /// - Any other refusal: the handle is closed and the connection ends, which the client sees as PEER_CLOSED.
     pub fn reply(&mut self, req: Req, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
