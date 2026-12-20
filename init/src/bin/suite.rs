@@ -23797,6 +23797,277 @@ fn a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides() -> Outcome {
     Ok(())
 }
 
+/// The channel end, the answers and the reply buffer's page of the NR1 call tests' calling thread.
+static NR1_END: AtomicU64 = AtomicU64::new(0);
+static NR1_A1: AtomicU64 = AtomicU64::new(0);
+static NR1_A3: AtomicU64 = AtomicU64::new(0);
+/// What the resume of a kept call answered (status << 32 | `a1`), and the buffer it took the reply into.
+static NR1_RESUME: AtomicU64 = AtomicU64::new(u64::MAX);
+static mut NR1_RBUF: [u8; 64] = [0; 64];
+
+/// A server of one call: reads the request on the channel end `arg` and replies "the reply of the server" to it.
+extern "C" fn nr1_call_server(arg: usize) -> ! {
+    let end = arg as u64;
+    sys::object_wait(end, sig::READABLE, sys::clock_get() + 5000);
+    let mut b = [0u8; 64];
+    let r = sys::channel_read(end, b.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
+    if r.status == 0 {
+        let reply = *b"the reply of the server";
+        sys::channel_reply(
+            end,
+            r.a3 as u64,
+            reply.as_ptr(),
+            reply.len(),
+            core::ptr::null(),
+            0,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+/// The caller: one `channel_call` on `NR1_END` whose reply buffer is at byte 16 of page `arg` of the mapping `NR1_MAP`; keeps the status, `a1` and `a3`.
+extern "C" fn nr1_caller(arg: usize) -> ! {
+    let req = [7u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 8,
+        req_nhandles: 0,
+        rep_bytes: NR1_MAP + arg as u64 * 4096 + 16,
+        rep_handles: 0,
+        rep_max_bytes: 64,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 20_000,
+    };
+    let r = sys::channel_call(NR1_END.load(Ordering::SeqCst), &args);
+    NR1_A1.store(r.a1 as u64, Ordering::SeqCst);
+    NR1_A3.store(r.a3 as u64, Ordering::SeqCst);
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    // (a kept call is the thread's own: it is resumed here, with a buffer that works)
+    if r.status != 0 && r.a3 != 0 {
+        let rbuf = core::ptr::addr_of_mut!(NR1_RBUF);
+        let again = CallArgs {
+            req_bytes: 0,
+            req_handles: 0,
+            req_nbytes: 0,
+            req_nhandles: 0,
+            rep_bytes: rbuf as u64,
+            rep_handles: 0,
+            rep_max_bytes: 64,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 5_000,
+        };
+        let r = sys::channel_call_resume(NR1_END.load(Ordering::SeqCst), r.a3 as u64, &again);
+        NR1_RESUME.store(
+            u64::from(r.status as u32) << 32 | r.a1 as u64,
+            Ordering::SeqCst,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+/// NR1: a `channel_call` whose reply buffer is in a page of a pager's VMO nobody has supplied waits for the page **inside the call** (its request was sent, and is never
+/// sent twice): the reply is taken once the pager supplies the page. When the pager fails the page the call answers the pager's status with the reply still staged, so
+/// the call is **kept** (its id in `a3`) and `channel_call_resume` takes the reply with a buffer that works.
+fn a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (client, server_end) = (c.a1 as u64, c.a2 as u64);
+    NR1_END.store(client, Ordering::SeqCst);
+    // the page is supplied
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let server = new_thread(nr1_call_server, server_end as usize)?;
+    let t = new_thread(nr1_caller, 3)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 3 * 4096, "the reply buffer's page is asked for");
+    let src = pager_source(off, 4096);
+    ensure_eq!(
+        st(pager_supply_again(pager, v, off, 4096, src, 0)),
+        Some(S::Ok),
+        "supply the page"
+    );
+    sys::handle_close(src);
+    ensure_eq!(nr1_status_of(t)?, Some(S::Ok), "the call answers OK");
+    ensure_eq!(NR1_A1.load(Ordering::SeqCst), 23, "the whole reply");
+    // SAFETY: NR1_MAP is this test's read-write mapping of the pager's VMO; the page was supplied and the call has taken the reply into it.
+    let got = unsafe { core::slice::from_raw_parts((NR1_MAP + 3 * 4096 + 16) as *const u8, 23) };
+    ensure_eq!(got, &b"the reply of the server"[..], "the reply's bytes");
+    for h in [t, server] {
+        sys::handle_close(h);
+    }
+    // the page is failed: the call is kept, and resumed with a buffer that works
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    NR1_RESUME.store(u64::MAX, Ordering::SeqCst);
+    let server = new_thread(nr1_call_server, server_end as usize)?;
+    let t = new_thread(nr1_caller, 5)?;
+    // (the first call's reply dirtied its page: the pager is told with a WRITEBACK notice, a hint that is not a request for a page)
+    let (mut key2, mut off, mut len2, mut kind2) = pager_request(ch)?;
+    if kind2 == rt::abi::pager::WRITEBACK {
+        (key2, off, len2, kind2) = pager_request(ch)?;
+    }
+    ensure_eq!(
+        (off, len2, kind2, key2),
+        (5 * 4096, 4096, 1, PG_KEY),
+        "the second call's page is asked for"
+    );
+    ensure_eq!(
+        st(sys::pager_fail(pager, v, off, 4096, S::NotSupported as i32)),
+        Some(S::Ok),
+        "fail the page"
+    );
+    ensure_eq!(
+        nr1_status_of(t)?,
+        Some(S::NotSupported),
+        "the pager's status"
+    );
+    let id = NR1_A3.load(Ordering::SeqCst);
+    ensure!(id != 0, "the call is kept: its id is in a3");
+    // (the thread resumed its kept call and ended)
+    ensure_eq!(
+        NR1_RESUME.load(Ordering::SeqCst),
+        23,
+        "the resumed call takes the reply the server sent: OK, 23 bytes"
+    );
+    // SAFETY: the calling thread has ended; NR1_RBUF is only touched by it.
+    let got = unsafe { &*core::ptr::addr_of!(NR1_RBUF) };
+    ensure_eq!(
+        &got[..23],
+        &b"the reply of the server"[..],
+        "the reply's bytes"
+    );
+    for h in [t, server, client, server_end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    Ok(())
+}
+
+/// A thread that `thread_spawn`s with its record in page `arg` of the mapping `NR1_MAP` (a page nobody has supplied); keeps the status.
+extern "C" fn nr1_spawner(arg: usize) -> ! {
+    let me = me().unwrap_or(0);
+    let r = sys::thread_spawn_record(
+        me,
+        (NR1_MAP + arg as u64 * 4096) as usize,
+        core::mem::size_of::<rt::SpawnArgs>(),
+    );
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// NR1: a `thread_spawn` whose record is in a page of a pager's VMO nobody has supplied waits for the page and is made again by the kernel: it never spins in the
+/// kernel (the thread stays killable) and never answers RETRY (the record's bytes are the pager's, so the spawn says why it refuses them, whatever it says).
+fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_spawner, 6)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 6 * 4096, "the record's page is asked for");
+    let src = pager_source(off, 4096);
+    ensure_eq!(
+        st(pager_supply_again(pager, v, off, 4096, src, 0)),
+        Some(S::Ok),
+        "supply the page"
+    );
+    sys::handle_close(src);
+    let got = nr1_status_of(t)?;
+    ensure!(
+        got != Some(S::Retry),
+        "a spawn with its record in an absent page never answers RETRY"
+    );
+    sys::handle_close(t);
+    for h in [v, pager, ch] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    Ok(())
+}
+
+/// NR1: a `channel_reply_wait` whose packet buffer is in a page of a pager's VMO nobody has supplied waits for the page inside the call (its write half was made, and
+/// is never made twice) and takes the packet once the page is there.
+fn a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_the_call() -> Outcome
+{
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::port_queue(port, 77, [1, 2, 3, 4])),
+        Some(S::Ok),
+        "a packet is waiting"
+    );
+    // SAFETY: NR1_MAP is this test's read-write mapping of the pager's VMO; the call writes its one packet into the page, which the kernel waits for.
+    let buf =
+        unsafe { core::slice::from_raw_parts_mut((NR1_MAP + 7 * 4096) as *mut rt::PortPacket, 1) };
+    let r = sys::channel_reply_wait(w, b"to the peer", &[], port, buf, sys::clock_get() + 5_000);
+    ensure_eq!(
+        (st(r), r.a1),
+        (Some(S::Ok), 1),
+        "the wait half takes its packet into the absent page, after waiting for it"
+    );
+    ensure_eq!(buf[0].key, 77, "the packet's key");
+    let mut b = [0u8; 16];
+    let r = sys::channel_read(end, b.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        (st(r), r.a1),
+        (Some(S::Ok), 11),
+        "the write half was made once"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 500);
+    sys::handle_close(server);
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, port, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: a pager that goes away fails the reader waiting for it with a PAGER fault.
 fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
@@ -63438,6 +63709,18 @@ pub fn app_main() -> i32 {
         (
             "a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides",
             a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides,
+        ),
+        (
+            "a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call",
+            a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call,
+        ),
+        (
+            "a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel",
+            a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel,
+        ),
+        (
+            "a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_the_call",
+            a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_the_call,
         ),
         (
             "programs_are_placed_at_random",

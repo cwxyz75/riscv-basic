@@ -155,11 +155,12 @@ pub struct PagerRef {
 /// `swap_attach` checks).
 static NEXT_PAGER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// A new pager's number: below 2^32 (a VMO's record keeps it in 32 bits, `kcore::aspace`), NO_MEMORY past it. A frame of its own (KT13).
+/// A new pager's number: below `kcore::aspace::SPACE_OP_PAGER` (the lowest of the three numbers a `PagerNeed` keeps for what is no pager's page; a VMO's record keeps it in 32
+/// bits, `kcore::aspace`), NO_MEMORY past it. A frame of its own (KT13).
 #[inline(never)]
 fn next_pager() -> Result<u64, Status> {
     let id = NEXT_PAGER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if id > u64::from(u32::MAX) {
+    if id >= u64::from(kcore::aspace::SPACE_OP_PAGER) {
         return Err(Status::NoMemory);
     }
     Ok(id)

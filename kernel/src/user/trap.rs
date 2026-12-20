@@ -2295,6 +2295,21 @@ fn end_cx(
     }
 }
 
+/// NR1: a need is consumed in the remake loop or nowhere (`need_restart` takes it for every RETRY, `waits::need_wait_in_call` for a call that is not made again): a
+/// call that returns to user mode with one still in its thread's record is a bug. In a build without assertions it is dropped, so that it never makes a later call
+/// wait for a page that is not its own. (`n` is 0 for the hot path's cold ends, which name no call.) A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn no_need_left(n: usize, frame: &crate::trap::TrapFrame) {
+    if crate::vmofam::need_pending() {
+        let left = crate::vmofam::take_need();
+        debug_assert!(
+            left.is_none(),
+            "call {n} returned {} to user mode with a pager need unconsumed (NR1): {left:?}",
+            frame.arg(10) as i64
+        );
+    }
+}
+
 /// A system call from user mode: the arguments, then the call's own path (each group a frame of its own, so that the largest of them, not
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
 pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: bool) {
@@ -2333,14 +2348,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     dispatch_and_retry(frame, n, a, cx.as_mut());
     // (NR1: a need is consumed in the remake loop or nowhere: a call that returns with one still in its thread's record is a bug (`need_restart` takes it for
     // every RETRY); in a build without assertions it is dropped here, as it never makes a later call wait for a page that is not its own)
-    if crate::vmofam::need_pending() {
-        let left = crate::vmofam::take_need();
-        debug_assert!(
-            left.is_none(),
-            "call {n} returned {} to user mode with a pager need unconsumed (NR1): {left:?}",
-            frame.arg(10) as i64
-        );
-    }
+    no_need_left(n, frame);
     // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
     // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
     if cx.is_some() {

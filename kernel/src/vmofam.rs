@@ -1483,6 +1483,11 @@ pub fn need_dropped() {
     NEEDS_HELD.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// Does the calling thread hold a pager need? Its own record only (NR1: a section's refusal that is the page it copied from, not a stale table).
+pub fn need_pending_mine() -> bool {
+    crate::percpu::owed(|_, o| o.has_need())
+}
+
 /// Does any thread hold a pager need? One load, after every call (a thread's own take decides whether it is its own).
 pub fn need_pending() -> bool {
     NEEDS_HELD.load(Ordering::Acquire) != 0

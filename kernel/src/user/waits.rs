@@ -1402,7 +1402,11 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
             thread::pi_call_end(me);
             match need_wait_in_call() {
                 Ok(()) => continue,
-                Err(e) => return Err((e, None, None)),
+                // (the reply is staged: the call is parked for `channel_call_resume`, as for a copy that failed, so the request that was run is not lost, NR1)
+                Err(e) => {
+                    ksys::channel_call_park(&mut cx.objs(), call);
+                    return Err((e, None, None));
+                }
             }
         }
         return r;

@@ -1601,6 +1601,17 @@ pub fn channel_call_keep_failed(objs: &mut kcore::ipc::Kobjs, c: &Call, r: Reply
     r
 }
 
+/// A reply that is staged for the caller and cannot be copied out now, and whose wait for the page of the buffer ended in an answer (the pager's failure, a peer
+/// that is gone, an interrupt): the call is **parked** (CALL3, the id in `a3`), so the caller can take the reply with `channel_call_resume` (the server has run the
+/// request, which is never sent twice, CR2) (NR1). `false`: the call has no reply staged (nothing is parked).
+pub fn channel_call_park(objs: &mut kcore::ipc::Kobjs, c: &Call) -> bool {
+    if ipc::call_keep(&mut objs.view(), c.end, c.id) {
+        c.kept.set(true);
+        return true;
+    }
+    false
+}
+
 /// `channel_call_reply_deferred`'s read of the reply (take, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's
 /// status; nothing there to take is TIMED_OUT, which the kernel's reply half waits again for while the deadline is ahead). One take: a look first and
 /// a read after would be two, and a hot read of the same end (OSP4 part 3, with no `OBJ0`) could hold the reply between them, so the read would answer

@@ -127,7 +127,7 @@ impl VmoRef {
 /// and the page in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerNeed {
-    /// The pager's number (below `1 << 20`: ids are small and sequential; swap areas' too), or one of the three sentinels below. A `u32`, so that the run `pages` fits the
+    /// The pager's number (a swap area's is below `1 << 20`; a pager's is below `SPACE_OP_PAGER`, `next_pager` refuses the rest), or one of the three sentinels below. A `u32`, so that the run `pages` fits the
     /// record's size: the need is in the frames of every walk of a page (KT13).
     pub pager: u32,
     pub vmo: VmoRef,
