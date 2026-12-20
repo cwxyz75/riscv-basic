@@ -24,7 +24,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -106 | `QUOTA` | An account's or a job's limit is reached (OD188). | `EDQUOT` 122 | devd, fsd, launcher, memfsd, procd, registryd |
 | -107 | `BAD_ELF` | The file to start is not a loadable program (launcher). | `EIO` 5 | launcher |
 | -108 | `BAD_REQUEST` | A malformed request, argument or path the server refuses. | `EINVAL` 22 | devd, fsd, launcher, memfsd, procd, registryd |
-| -109 | `UNAVAILABLE` | The service behind a published name is gone: try again later. | `EIO` 5 | registryd |
+| -109 | `UNAVAILABLE` | The service behind a published name is gone, and the open did not ask to wait (`registry::OPEN_WAIT`, OD420): an open that waits is answered OK and held until the service publishes, so a client does not retry on this status. | `EIO` 5 | registryd |
 | -110 | `NO_ATTR` | No attribute of that name (FS-SPEC 9.1). | `EIO` 5 | fsd, memfsd |
 | -111 | `NO_INDEX` | No index of that name. | `EIO` 5 | fsd, memfsd |
 | -112 | `BAD_VALUE` | An attribute value or query term that does not fit its type, or is too long. | `EIO` 5 | fsd, memfsd |

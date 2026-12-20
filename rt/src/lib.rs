@@ -42,6 +42,7 @@ pub mod service;
 pub mod spawn;
 #[cfg(feature = "heap")]
 pub mod startup;
+pub mod svc;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
 /// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.

@@ -723,11 +723,11 @@ pub fn stop_stack(mut s: Stack) {
     if let Some(mut r) = s.registry.take() {
         if let Ok(names) = r.read_dir() {
             for e in names.iter().filter(|e| e.name.starts_with(b"vol-uuid-")) {
-                if let Ok(mut v) = r.open_retry(
+                // (a volume that is listed and whose server is gone has nothing to make durable: the open is not made to wait)
+                if let Ok(mut v) = r.open(
                     &e.name,
                     proto::file::flags::DIRECTORY,
                     proto::file::rights::READ | proto::file::rights::WRITE,
-                    sys::clock_get() + 1000,
                 ) {
                     let _ = v.sync();
                     v.close();

@@ -68,7 +68,7 @@ fn net_connection() -> Result<&'static Net, c_int> {
         return Err(EACCES);
     }
     let mut svc = Fs::new(h);
-    match Net::connect(&mut svc, b"net", now() + 10_000) {
+    match Net::connect(&mut svc, b"net") {
         Ok(n) => {
             let n = Box::into_raw(Box::new(n));
             match NET.compare_exchange(

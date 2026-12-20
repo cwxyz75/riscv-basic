@@ -497,7 +497,7 @@ pub fn app_main() -> i32 {
         return 3;
     };
     let www = Fs::new(www_h);
-    let net = match Net::connect(&mut Fs::new(svc), b"net", sys::clock_get() + 10_000) {
+    let net = match Net::connect(&mut Fs::new(svc), b"net") {
         Ok(n) => n,
         Err(_) => return 4,
     };

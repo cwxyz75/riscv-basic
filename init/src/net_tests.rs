@@ -742,7 +742,7 @@ impl Full {
     /// A connection to a published name, waiting until the stack has published it.
     fn connect(&mut self, name: &[u8]) -> Result<rt::net::Net, Detail> {
         let mut v = self.view(name)?;
-        rt::net::Net::connect(&mut v, name, sys::clock_get() + 15_000).map_err(|e| {
+        let detail = |e: rt::net::NetError| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut d,
@@ -752,7 +752,14 @@ impl Full {
                 ),
             );
             d
-        })
+        };
+        let net = rt::net::Net::connect(&mut v, name).map_err(detail)?;
+        // (the open returns at once and the registry holds it until the stack has published the name, OD420: the first call waits for that, under
+        // this deadline of the test's own, and any answer of the stack, a refusal included, shows it is there)
+        match net.info(sys::clock_get() + 15_000) {
+            Ok(_) | Err(rt::net::NetError::Stack(_)) => Ok(net),
+            Err(e) => Err(detail(e)),
+        }
     }
 
     fn close(self) {
@@ -1682,7 +1689,7 @@ pub fn net_children_restart() -> Outcome {
             sup_status(&f).is_some_and(|s| s.0[2].0),
             "the DHCP client runs again"
         );
-        // Q12: kill the stack: the client's endpoint is closed, the registry says UNAVAILABLE and then answers, the address is
+        // Q12: kill the stack: the client's endpoint is closed, the registry holds a new open until the stack is back, the address is
         // back with no new DISCOVER (the blob), and pings work again
         ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let t1 = sys::clock_get();
@@ -2836,10 +2843,11 @@ pub fn random_service_gives_seeded_distinct_bytes() -> Outcome {
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut v = f.view(b"random")?;
-        let mut r = rt::random::Random::connect(&mut v, t(8000)).map_err(|_| msg_at(line!()))?;
+        let mut r = rt::random::Random::connect(&mut v).map_err(|_| msg_at(line!()))?;
         let mut a = [0u8; 4096];
         let mut b = [0u8; 4096];
-        match r.fill(&mut a, t(5000)) {
+        // (the first call: the registry holds the open until the service has published, so this deadline covers that wait)
+        match r.fill(&mut a, t(8000)) {
             Ok(()) => {}
             Err(rt::random::RandomError::NotSeeded) => {
                 sys::debug_write(
@@ -2979,9 +2987,9 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         let mut v = root
             .view(&[b"random"], prt::READ | prt::ENUMERATE)
             .map_err(|e| msg_e(e, line!()))?;
-        let mut rs = rt::random::Random::connect(&mut v, t(8000)).map_err(|_| msg_at(line!()))?;
+        let mut rs = rt::random::Random::connect(&mut v).map_err(|_| msg_at(line!()))?;
         let mut a = [0u8; 256];
-        match rs.fill(&mut a, t(5000)) {
+        match rs.fill(&mut a, t(8000)) {
             Ok(()) => {}
             Err(rt::random::RandomError::NotSeeded) => {
                 return Err(msg_at(line!()));

@@ -1024,8 +1024,10 @@ fn secret_env(registry: Option<u64>) -> Vec<Vec<u8>> {
     let mut from_rngd = false;
     if let Some(reg) = registry {
         let mut fs = rt::fs::Fs::new(reg);
-        if let Ok(mut r) = rt::random::Random::connect(&mut fs, sys::clock_get() + 15_000) {
-            from_rngd = r.fill(&mut seed, sys::clock_get() + 10_000).is_ok();
+        // (the open waits in the registry for `rngd`; this deadline, on the first call, is netsup's own: the stack is not held up for ever by a
+        // generator that never comes, and the stand-in below says so)
+        if let Ok(mut r) = rt::random::Random::connect(&mut fs) {
+            from_rngd = r.fill(&mut seed, sys::clock_get() + 15_000).is_ok();
         }
     }
     if !from_rngd {
