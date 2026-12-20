@@ -111,6 +111,8 @@ pub struct WaitNode {
     vmo_uid: AtomicU64,
     page: AtomicU64,
     result: AtomicU32,
+    /// The run of pages from `page` the waiter's call needs (NR1; 1 for a fault): the length of the request the entry carries, in pages.
+    run: u32,
     words: [AtomicUsize; FIELDS],
     linked: AtomicBool,
     /// The waiter's effective priority when it began its wait (AVR6, F3): what the starved mark of its area carries when its read finds no frame, so that the
@@ -143,12 +145,23 @@ impl WaitNode {
             vmo_uid: AtomicU64::new(vmo.uid),
             page: AtomicU64::new(page),
             result: AtomicU32::new(0),
+            run: 1,
             words: [const { AtomicUsize::new(0) }; FIELDS],
             linked: AtomicBool::new(false),
             prio,
             req: AtomicUsize::new(0),
             word: crate::aread::Word::new(),
         }
+    }
+
+    /// The run of pages from the waited-for page that the request this node carries asks for (NR1): at least 1 (set before the node is linked).
+    pub fn set_run(&mut self, pages: u32) {
+        self.run = pages.max(1);
+    }
+
+    /// The run of pages the node's call needs from its page on (1 unless [`WaitNode::set_run`]).
+    pub fn run(&self) -> u32 {
+        self.run
     }
 
     /// The node of a read request made by thread `tid` at priority `prio` (AVR2): the key is set by [`WaitNode::set_key`] before each registration, and the
@@ -453,6 +466,10 @@ pub trait Waiters {
     /// The record's waiter's effective priority when it began its wait (0 where records carry none).
     fn prio(&self, _id: usize) -> u8 {
         0
+    }
+    /// The run of pages from its page that the record's waiter needs, which its request asks for (NR1; 1 where records carry none).
+    fn run(&self, _id: usize) -> u32 {
+        1
     }
     /// Mark the record linked (true) or not (false).
     fn mark_linked(&mut self, id: usize, on: bool);
@@ -921,6 +938,17 @@ pub fn sending_prio<W: Waiters + ?Sized>(w: &W) -> u8 {
         0
     } else {
         w.prio(id)
+    }
+}
+
+/// The run of pages (from the page of [`claim`]'s request) that the waiter whose request [`claim`] took needs: the request asks the pager for all of them (NR1). 1 with no
+/// claim held.
+pub fn sending_run<W: Waiters + ?Sized>(w: &W) -> u32 {
+    let id = w.head().sending;
+    if id == 0 {
+        1
+    } else {
+        w.run(id).max(1)
     }
 }
 

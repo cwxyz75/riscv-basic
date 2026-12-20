@@ -127,9 +127,14 @@ impl VmoRef {
 /// and the page in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerNeed {
-    pub pager: u64,
+    /// The pager's number (a swap area's is below `1 << 20`; a pager's is below `SPACE_OP_PAGER`, `next_pager` refuses the rest), or one of the three sentinels below. A `u32`, so that the run `pages` fits the
+    /// record's size: the need is in the frames of every walk of a page (KT13).
+    pub pager: u32,
     pub vmo: VmoRef,
     pub page: u64,
+    /// The run of pages the call that posted it needs from `page` on, 1 or more (NR1: a `vmo_write`, `vmo_commit` or `vmo_read` over absent pages asks the pager
+    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence, a look and a swap's need.
+    pub pages: u32,
 }
 
 /// What a posted need is, by its `pager`: the kernel's remake loop is keyed on it (NR5; NR9 makes it the loop's one key).
@@ -152,6 +157,7 @@ impl PagerNeed {
             pager: SPACE_OP_PAGER,
             vmo: VmoRef { id: pid, uid: 0 },
             page: token as u64,
+            pages: 1,
         }
     }
 
@@ -2707,19 +2713,19 @@ fn walk_ended() {
 }
 
 /// The pager of a `PagerNeed` that is not a pager's page but a walk's fence (T335 slice C): a kernel copy or call that met `FaultError::Fenced` posts
-/// `PagerNeed { pager: FENCE_PAGER, vmo, page: WALKS_ENDED as it was then }`, and the kernel, instead of asking a pager, waits for `WALKS_ENDED` to move
+/// `PagerNeed { pager: FENCE_PAGER, vmo, page: WALKS_ENDED as it was then, pages: 1 }`, and the kernel, instead of asking a pager, waits for `WALKS_ENDED` to move
 /// and makes the call again. No pager has this id (pager ids count up from 1).
-pub const FENCE_PAGER: u64 = u64::MAX;
+pub const FENCE_PAGER: u32 = u32::MAX;
 
 /// The pager of a `PagerNeed` that says a **bounded look's budget ended** (ASF1, OD291: `Vmos::strangers_check` answered `More`): the call answered RETRY
 /// with nothing changed and its look kept in the family's store, and the kernel makes the call again after a preemption point, so that the caller never
 /// sees it. No pager has this id either.
-pub const LOOK_PAGER: u64 = u64::MAX - 1;
+pub const LOOK_PAGER: u32 = u32::MAX - 1;
 
 /// The pager of a `PagerNeed` that says a call was **held off by another call in flight on the address space** (NR5): an unmap, a protect or a REPLACE met a range
 /// that an unmap or a REPLACE holds. `PagerNeed::space_op` makes it; the kernel sleeps on the holder's list, lending it the priority, and makes the call again.
 /// No pager has this id either.
-pub const SPACE_OP_PAGER: u64 = u64::MAX - 2;
+pub const SPACE_OP_PAGER: u32 = u32::MAX - 2;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
@@ -4040,6 +4046,7 @@ impl Vmos {
             pager: LOOK_PAGER,
             vmo,
             page: id,
+            pages: 1,
         });
         self.flag(&PAGER_NEED_PENDING, true);
         Strangers::More
@@ -5207,12 +5214,13 @@ impl Vmos {
         }
         let v = self.vmo(node)?;
         Some(PagerNeed {
-            pager: v.pager?.pager(),
+            pager: u32::try_from(v.pager?.pager()).ok()?,
             vmo: VmoRef {
                 id: node,
                 uid: v.uid,
             },
             page,
+            pages: 1,
         })
     }
 
@@ -5388,9 +5396,11 @@ impl Vmos {
             return None;
         };
         let need = PagerNeed {
-            pager: slot >> crate::job::SWAP_AREA_SHIFT,
+            // (an area's number: a `u32` by the pager numbers, below `1 << 20`)
+            pager: u32::try_from(slot >> crate::job::SWAP_AREA_SHIFT).unwrap_or(0),
             vmo: self.vr(node),
             page,
+            pages: 1,
         };
         self.need = Some(need);
         self.flag(&PAGER_NEED_PENDING, true);
@@ -5846,7 +5856,7 @@ impl Vmos {
         self.vmo(need.vmo.id)
             .filter(|v| v.uid == need.vmo.uid)
             .and_then(|v| v.committed.swap_slot(need.page))
-            .filter(|slot| slot >> crate::job::SWAP_AREA_SHIFT == need.pager)
+            .filter(|slot| slot >> crate::job::SWAP_AREA_SHIFT == u64::from(need.pager))
     }
 
     /// The whole move in one store (`vmofam::supply` over this store alone): what the host tests and a store of every VMO use.
@@ -8415,7 +8425,14 @@ impl Vmos {
         };
         while at.pages.len() < want {
             let page = first + at.pages.len() as u64;
-            let Some(p) = self.plan_page(id, page, (kind, may_take), &mut at.rs, &mut left)? else {
+            let end_page = first + want as u64;
+            let planned = self.plan_page_run(
+                id,
+                (page, end_page),
+                (kind, may_take),
+                (&mut at.rs, &mut left),
+            )?;
+            let Some(p) = planned else {
                 at.shape = self.slots.shape;
                 return Ok(false);
             };
@@ -8462,6 +8479,66 @@ impl Vmos {
             }
         }
         Some(Planned::Make(Some(Hit::Frame(pfn, false))))
+    }
+
+    /// `plan_page` for the page `page` of a call over `page .. end`: a page that needs a pager posts the need of the **run** it starts (`extend_need_run`). A frame of its own
+    /// (KT13).
+    #[inline(never)]
+    fn plan_page_run(
+        &mut self,
+        id: u64,
+        (page, end): (u64, u64),
+        (kind, may_take): (PlanFor, bool),
+        (rs, left): (&mut Resume, &mut usize),
+    ) -> Result<Option<Planned>, VmoError> {
+        let planned = self.plan_page(id, page, (kind, may_take), rs, left);
+        if matches!(planned, Err(VmoError::NeedPager)) {
+            self.extend_need_run(id, (page, end), left);
+        }
+        planned
+    }
+
+    /// NR1: a call over the pages `page .. end` of VMO `id` met the absent page `page` of a pager's VMO, and its need is posted: make the need the **run** of absent pages
+    /// from there that the same pager owes, as far as the call's range goes (and `MAX_PAGER_RANGE_PAGES`), so the pager is asked for them in one request and the call is
+    /// made again once. Each page after the first is one climb in the call's slice (`left`); the run ends at the first page that is present, is out on swap or is another
+    /// pager's, or when the slice ends. Changes nothing but the posted need's `pages`. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: page < end, both are page numbers of one VMO (below the user limit), and the run is at most `MAX_PAGER_RANGE_PAGES`
+    #[inline(never)]
+    fn extend_need_run(&mut self, id: u64, (page, end): (u64, u64), left: &mut usize) {
+        let Some(posted) = self
+            .need
+            .filter(|n| n.pages == 1 && n.kind() == NeedKind::Page)
+        else {
+            return;
+        };
+        let mut run = 1u64;
+        let mut rs = Resume::NEW;
+        while page + run < end && run < abi::limits::MAX_PAGER_RANGE_PAGES {
+            let Ok(Some(found)) = self.climb_page(id, page + run, &mut rs, left) else {
+                break;
+            };
+            // (a page the same pager owes, in the same node, the next page of it: Entry::None with the pager's node; a swapped page, a frame or a hole ends the run)
+            match self.need_of(&found) {
+                Some(n)
+                    if n.pager == posted.pager
+                        && n.vmo == posted.vmo
+                        && n.page == posted.page + run => {}
+                _ => break,
+            }
+            run += 1;
+            rs = Resume::NEW;
+        }
+        if run > 1 {
+            // (the posted need is still the first page's: nothing above posted another)
+            if let Some(n) = self
+                .need
+                .as_mut()
+                .filter(|n| n.page == posted.page && n.vmo == posted.vmo)
+            {
+                n.pages = u32::try_from(run).unwrap_or(u32::MAX);
+            }
+        }
     }
 
     /// What the plan decides for a page by what the climb found (`plan_page`). A frame of its own (KT13).
@@ -8680,13 +8757,18 @@ impl Vmos {
             let byte = offset + at.done as u64;
             let (page, inner) = (byte / PAGE_SIZE, (byte % PAGE_SIZE) as usize);
             let n = (PAGE_SIZE as usize - inner).min(len - at.done);
-            if !self.read_page(
+            let read = self.read_page(
                 mm,
                 (id, page, inner as u64),
                 (out, n),
                 (at, &mut left),
                 touches,
-            )? {
+            );
+            if read == Err(VmoError::NeedPager) {
+                let last = (end - 1) / PAGE_SIZE + 1;
+                self.extend_need_run(id, (page, last), &mut left);
+            }
+            if !read? {
                 return Ok(false);
             }
             at.done += n;
@@ -10018,6 +10100,7 @@ impl Vmos {
             pager: FENCE_PAGER,
             vmo: self.vr(id),
             page: WALKS_ENDED.load(core::sync::atomic::Ordering::SeqCst),
+            pages: 1,
         });
         self.flag(&PAGER_NEED_PENDING, true);
     }

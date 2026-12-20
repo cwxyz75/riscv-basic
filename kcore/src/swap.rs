@@ -865,7 +865,7 @@ pub enum Fetch {
 /// many wait. The frame it is read into is allocated now (the page is committed: it is paid for) and is in no index until `in_done`. The caller holds the
 /// area's lock and found it alive (a dead area's waits end as its pager's death ends them).
 pub fn in_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Area, need: PagerNeed) -> Fetch {
-    if swap.pager != need.pager {
+    if swap.pager != u64::from(need.pager) {
         return Fetch::Dead;
     }
     let s = mem.fam(need.vmo);

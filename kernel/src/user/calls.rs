@@ -298,7 +298,7 @@ impl ksys::Machine for KernelMachine {
         crate::smp::flush_space(cell, batch, remote)
     }
     fn held_off(&mut self, pid: u64, token: u32) {
-        // (NR5: the calling thread's own record, as a pager's page is: `trap::fence_restart` takes it after the call)
+        // (NR5: the calling thread's own record, as a pager's page is: `trap::need_restart` takes it after the call)
         crate::vmofam::put_need(kcore::aspace::PagerNeed::space_op(pid, token));
     }
     fn icache_sync(&mut self, pages: u64) {
@@ -984,9 +984,10 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
         return false;
     };
     let need = kcore::aspace::PagerNeed {
-        pager: area,
+        pager: u32::try_from(area).unwrap_or(0),
         vmo: kcore::swap::ROOM_VMO,
         page: 0,
+        pages: 1,
     };
     match super::waits::pager_wait(need, in_call) {
         Ok(()) => true,
@@ -1058,6 +1059,18 @@ fn large_asking<R>(r: Result<R, Status>) -> Result<R, Status> {
 /// it needs (a table belongs to no region, and the charge is per table). Small mappings go straight to `mem_table_call` (ORG4's `Attempt::Small`, OMM3).
 #[inline(never)]
 fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
+    let r = process_map_rounds(cx, n, a);
+    // (NR1: the checks a clone makes before the call (`tables_current`, `clone_plan`) may post a stranger look that ran out of budget; the look is kept in the family and
+    // goes on in the call itself, so a need left behind by a call that answers anything but RETRY is no one's to wait for)
+    if !matches!(&r, Err((Status::Retry, _, _))) {
+        let _ = crate::vmofam::take_need();
+    }
+    r
+}
+
+/// `process_map_call`'s rounds. A frame of its own (KT13).
+#[inline(never)]
+fn process_map_rounds(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
     if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
         return process_replace_call(cx, a);
     }

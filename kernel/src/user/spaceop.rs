@@ -1,6 +1,6 @@
 //! Threads a call in flight on an address space's ranges holds off (NR5, OD419): an unmap, a protect or a REPLACE refused for a range an unmap or a REPLACE holds
 //! (`kcore::aspace::AddressSpace::op_begin`, the region's `held` token) sleeps **until that call ends, lending its effective priority to the thread that runs it**,
-//! and the kernel makes the call again (`trap::fence_restart`), so the caller never sees the refusal. The model is the walk's fence (`super::fence`): the wait is bounded by
+//! and the kernel makes the call again (`trap::need_restart`), so the caller never sees the refusal. The model is the walk's fence (`super::fence`): the wait is bounded by
 //! the holder's call (KW1), and it ends with the holder's end, the holder's kill (the killed unmapper ends its operation first), the target's teardown, a kill or an
 //! interrupt of the sleeper.
 //!

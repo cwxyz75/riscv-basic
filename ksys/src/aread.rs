@@ -342,7 +342,7 @@ fn register<M: PhysMem, E: Env + ?Sized>(
     // (S8: counted before the look at the page, which is made under the area's lock: a call that frees the slot after the look finds the count)
     let swap_page = kcore::swap::on()
         && need.vmo != kcore::swap::ROOM_VMO
-        && kcore::swap::area_obj(need.pager).is_some();
+        && kcore::swap::area_obj(u64::from(need.pager)).is_some();
     if swap_page && !rq.set_counted(true) {
         kcore::swap::waiting_enter();
     }
