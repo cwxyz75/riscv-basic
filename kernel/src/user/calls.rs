@@ -1759,7 +1759,9 @@ fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
                 // (no need: the destination went, and the next step answers BAD_HANDLE. The wait does not stop for a suspension: this thread holds the source's
                 // mark, and is killed out of it)
                 if let Some(need) = need.filter(|n| n.kind() == kcore::aspace::NeedKind::Fence) {
+                    supply_stat_wait(false);
                     if !super::fence::wait_holding(need) {
+                        supply_stat_wait(true);
                         // (killed: the pages moved stay moved, the rest stay with the source)
                         break Err(Status::Interrupted);
                     }
@@ -1799,7 +1801,14 @@ static SUPPLY_PAUSED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 static SUPPLY_GO: AtomicU64 = AtomicU64::new(0);
 
-/// `debug_stat` 423 to 425 (the suite's hook in `supply_finish`): 423 arms the calling thread's next supply (0 returned), 424 reads the count of supplies paused, 425
+/// The waits for a destination's holder entered since boot (`debug_stat` 426) and the supplies a kill ended inside such a wait (427): the suite's positive controls
+/// that its test reached the wait.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_WAITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_KILLED: AtomicU64 = AtomicU64::new(0);
+
+/// `debug_stat` 423 to 427 (the suite's hook in `supply_finish`): 423 arms the calling thread's next supply (0 returned), 424 reads the count of supplies paused, 425
 /// releases the paused one. Test kernels and the release-suite kernel only (the others answer 0).
 pub(super) fn supply_hook_stat(which: u64) -> u64 {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
@@ -1810,7 +1819,15 @@ pub(super) fn supply_hook_stat(which: u64) -> u64 {
                 SUPPLY_PAUSE.store((thread::current() as u64).wrapping_add(1), Ordering::SeqCst);
                 0
             }
+            // (428: arms the next supply of any thread: a child process that has no debug resource of its own)
+            428 => {
+                SUPPLY_GO.store(0, Ordering::SeqCst);
+                SUPPLY_PAUSE.store(u64::MAX, Ordering::SeqCst);
+                0
+            }
             424 => SUPPLY_PAUSED.load(Ordering::SeqCst),
+            426 => SUPPLY_WAITS.load(Ordering::SeqCst),
+            427 => SUPPLY_KILLED.load(Ordering::SeqCst),
             _ => {
                 SUPPLY_GO.store(1, Ordering::SeqCst);
                 0
@@ -1828,12 +1845,28 @@ pub(super) fn supply_hook_stat(which: u64) -> u64 {
 fn supply_hook_armed() -> bool {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
-        SUPPLY_PAUSE.load(Ordering::SeqCst) == (thread::current() as u64).wrapping_add(1)
+        matches!(SUPPLY_PAUSE.load(Ordering::SeqCst), u64::MAX)
+            || SUPPLY_PAUSE.load(Ordering::SeqCst) == (thread::current() as u64).wrapping_add(1)
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
     {
         false
     }
+}
+
+/// The suite's counters of waits (test kernels only): a wait entered, or one a kill ended.
+fn supply_stat_wait(killed: bool) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        let c = if killed {
+            &SUPPLY_KILLED
+        } else {
+            &SUPPLY_WAITS
+        };
+        c.fetch_add(1, Ordering::SeqCst);
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let _ = killed;
 }
 
 /// The suite's pause between two batches (test kernels only): with the supply's first batch done and no lock held, the thread says so (`debug_stat` 424) and
@@ -1843,8 +1876,13 @@ fn supply_pause_hook(prog: &ksys::pager::SupplyProgress) {
     if prog.cur.done > 0 && supply_hook_armed() {
         SUPPLY_PAUSE.store(0, Ordering::SeqCst);
         SUPPLY_PAUSED.fetch_add(1, Ordering::SeqCst);
+        // (asleep in 1 ms naps, not spinning: the suite runs busy threads beside it, and a test hook is no reason to hold a hart)
         while SUPPLY_GO.swap(0, Ordering::SeqCst) == 0 && super::lifecycle::killed_now().is_none() {
-            thread::yield_now();
+            thread::wait_unstopping(
+                || SUPPLY_GO.load(Ordering::SeqCst) != 0,
+                || thread::Registered::Yes,
+                thread::now_ns().saturating_add(1_000_000),
+            );
         }
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]

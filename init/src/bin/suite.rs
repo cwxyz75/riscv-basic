@@ -25716,7 +25716,10 @@ static NR3_RETRY: AtomicU64 = AtomicU64::new(0);
 static NR3_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The supplier: it asks the kernel to pause its next supply after the first batch (`debug_stat` 423, a test kernel's hook) and supplies the whole VMO.
-extern "C" fn nr3_supplier(_: usize) -> ! {
+extern "C" fn nr3_supplier(priority: usize) -> ! {
+    if priority != 0 {
+        inv_set_sched(priority as u8);
+    }
     sys::debug_stat(423);
     let r = sys::pager_supply(
         NR3_PAGER.load(Ordering::SeqCst),
@@ -25732,12 +25735,24 @@ extern "C" fn nr3_supplier(_: usize) -> ! {
 
 /// The holder: puts up a hold on the destination again and again (a writeback begin of a page it dirtied, which walks the mapping; or a decommit of the tail), and
 /// counts any call of its own that answered RETRY.
-extern "C" fn nr3_hammer(_: usize) -> ! {
+extern "C" fn nr3_hammer(priority: usize) -> ! {
+    if priority != 0 {
+        inv_set_sched(priority as u8);
+    }
     let (p, v) = (
         NR3_PAGER.load(Ordering::SeqCst),
         NR3_V.load(Ordering::SeqCst),
     );
     let b = [0xeeu8];
+    if NR3_KIND.load(Ordering::SeqCst) == 2 {
+        // (one long hold: the decommit of the 3072 pages supplied beyond the supply's range, in chunks of 64 with a preemption point between)
+        let r = sys::vmo_decommit(v, NR3_PAGES * 4096, 3072 * 4096);
+        NR3_CALLS.fetch_add(1, Ordering::SeqCst);
+        if r.status == -16 {
+            NR3_RETRY.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
     while NR3_STOP.load(Ordering::SeqCst) == 0 {
         let mut rs = [0i32; 3];
         if NR3_KIND.load(Ordering::SeqCst) == 0 {
@@ -25886,6 +25901,278 @@ fn a_supply_held_off_part_way_waits_and_finishes() -> Outcome {
 /// waits and answers OK (the pages below the tail read back right: the decommit keeps dropping what is supplied in its range).
 fn a_supply_held_off_by_a_decommit_waits_and_finishes() -> Outcome {
     nr3_test(1, 512)
+}
+
+/// The answer of the toucher (`u64::MAX` until its call returns): a decommit of a page of the supply's source, which the supply's mark holds off.
+static NR3_TOUCH: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A thread that decommits a page of the supply's source: held off by its mark (the fence's sleeper on the source), it returns when the supply ends, however it ends.
+extern "C" fn nr3_toucher(priority: usize) -> ! {
+    if priority != 0 {
+        inv_set_sched(priority as u8);
+    }
+    // (a call that would change the source waits for the supply: OD284, `vmo_decommit` of one page of it)
+    let r = sys::vmo_decommit(NR3_SRC.load(Ordering::SeqCst), 700 * 4096, 4096);
+    NR3_TOUCH.store(r.status as u64, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The rig of the NR3 kill and suspend tests: a pager's VMO of `NR3_PAGES` pages mapped here, a source of the same size, the statics set. `(pager, channel, vmo, source)`.
+fn nr3_rig(kind: u64, dst_pages: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo_of(dst_pages)?;
+    let src = pager_source(0, NR3_PAGES * 4096);
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR3_MAP,
+            0,
+            dst_pages * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    for (a, x) in [
+        (&NR3_PAGER, pager),
+        (&NR3_V, v),
+        (&NR3_SRC, src),
+        (&NR3_STATUS, u64::MAX),
+        (&NR3_STOP, 0),
+        (&NR3_KIND, kind),
+        (&NR3_RETRY, 0),
+        (&NR3_CALLS, 0),
+        (&NR3_TOUCH, u64::MAX),
+    ] {
+        a.store(x, Ordering::SeqCst);
+    }
+    Ok((pager, ch, v, src))
+}
+
+/// Wait until `debug_stat(which)` is above `above` (20 s).
+fn nr3_wait_stat(which: u64, above: u64, what: &str) -> Outcome {
+    let deadline = sys::clock_get() + 20_000;
+    while sys::debug_stat(which) <= above {
+        ensure!(sys::clock_get() < deadline, "{what}");
+        inv_sleep(1);
+    }
+    Ok(())
+}
+
+/// Wait until the toucher has answered (20 s).
+fn nr3_wait_touch(what: &str) -> Outcome {
+    let deadline = sys::clock_get() + 20_000;
+    while NR3_TOUCH.load(Ordering::SeqCst) == u64::MAX {
+        ensure!(sys::clock_get() < deadline, "{what}");
+        inv_sleep(1);
+    }
+    ensure_eq!(NR3_TOUCH.load(Ordering::SeqCst), 0, "the toucher's read");
+    Ok(())
+}
+
+/// One run of the kill test: a child process supplies 4 MiB with its own handles (`crash` role 3010), paused by the hook after the first batch; a thread of ours is held
+/// off by the supply's mark on the source; the holder starts, the child is released and killed once it has waited for the holder. Whether the kill ended a wait
+/// (`debug_stat` 427 rose); every end checks that the held-off thread came out (the source's sleepers woken, with the mark down), no sleeper is left linked, the pages
+/// moved stay supplied.
+fn nr3_kill_run() -> Result<bool, Detail> {
+    let me = me()?;
+    let (pager, ch, v, src) = nr3_rig(0, NR3_PAGES)?;
+    let mut threads = Vec::new();
+    let run = (|| -> Result<bool, Detail> {
+        let (p, mine) = launch(3010)?;
+        child_ready(p, mine)?;
+        let theirs = [
+            ok(
+                sys::handle_duplicate(pager, Rights::SAME.0),
+                "duplicate the pager",
+            )?
+            .a1 as u64,
+            ok(
+                sys::handle_duplicate(v, Rights::SAME.0),
+                "duplicate the VMO",
+            )?
+            .a1 as u64,
+            ok(
+                sys::handle_duplicate(src, Rights::SAME.0),
+                "duplicate the source",
+            )?
+            .a1 as u64,
+        ];
+        let (paused, waits, killed) = (
+            sys::debug_stat(424),
+            sys::debug_stat(426),
+            sys::debug_stat(427),
+        );
+        sys::debug_stat(428);
+        ensure_eq!(
+            sys::channel_write(mine, b"x".as_ptr(), 1, theirs.as_ptr(), 3).status,
+            0,
+            "send the handles"
+        );
+        let hooked = nr3_wait_stat(424, paused, "");
+        ensure!(
+            hooked.is_ok(),
+            "the child's supply never reached the hook (the child's exit code {}, terminated: {})",
+            sys::process_exit_code(p).a1 as i64,
+            sys::object_signals(p).a1 as u32 & sig::TERMINATED != 0
+        );
+        threads.push(new_thread(nr3_toucher, 0)?);
+        inv_sleep(5);
+        ensure_eq!(
+            NR3_TOUCH.load(Ordering::SeqCst),
+            u64::MAX,
+            "the source's mark did not hold the toucher off (its read returned while the supply was paused)"
+        );
+        threads.push(new_thread(nr3_hammer, 0)?);
+        inv_sleep(3);
+        sys::debug_stat(425);
+        let waited = nr3_wait_stat(426, waits, "").is_ok();
+        // (a child whose supply ended first is already gone: the run says nothing)
+        let killed_now = st(sys::process_kill(p, 9)) == Some(S::Ok);
+        wait_ended(p, 20_000)?;
+        sys::handle_close(p);
+        sys::handle_close(mine);
+        nr3_wait_touch("the thread the supply held off on its source was never woken after the supplier was killed (the mark stayed up, or its wake was lost)")?;
+        // (the mark is down: a second look at the source is not held off)
+        NR3_TOUCH.store(u64::MAX, Ordering::SeqCst);
+        threads.push(new_thread(nr3_toucher, 0)?);
+        nr3_wait_touch("the source stayed marked after the supplier was killed")?;
+        ensure_eq!(
+            sys::debug_stat(373),
+            0,
+            "fence sleepers left linked after the kill"
+        );
+        Ok(killed_now && waited && sys::debug_stat(427) > killed)
+    })();
+    NR3_STOP.store(1, Ordering::SeqCst);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    // (the supply may have moved nothing but its first batch: what moved stays, what did not stays with the source)
+    let _ = sys::process_unmap(me, NR3_MAP);
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    run
+}
+
+/// NR3 (ticket step 4): a supplier killed while it waits for its destination's holder ends its supply on the way out: the source's mark goes, the thread it held off is
+/// woken (once: its one call returns), nothing is left linked. Runs until one kill landed inside a wait (`debug_stat` 427).
+fn a_supplier_killed_in_its_wait_wakes_the_sources_sleepers() -> Outcome {
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    for _ in 0..9 {
+        if nr3_kill_run()? || harts == 1 {
+            return Ok(());
+        }
+    }
+    ensure!(
+        false,
+        "in nine runs no kill ended a supplier's wait (debug_stat 427 did not rise)"
+    );
+    Ok(())
+}
+
+/// NR3 (F1 of the review): a `thread_suspend` of the supplier while it waits for its destination's holder does not stop it inside the wait (it holds the source's
+/// mark): the supply finishes, the thread the mark held off is woken, and the supplier stops only on its way back to user mode.
+fn a_suspended_supplier_does_not_keep_the_source_marked() -> Outcome {
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    // (main above the busy threads: it must run to look)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let run = (|| -> Outcome {
+        for _ in 0..9 {
+            if nr3_suspend_run(harts)? {
+                return Ok(());
+            }
+        }
+        ensure!(
+            false,
+            "in nine runs the supply never waited for the holder before the suspension"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    run
+}
+
+/// One run of the suspend test. Whether the supplier had waited for the holder when it was suspended (else the run says nothing: the supply was over first).
+fn nr3_suspend_run(harts: u64) -> Result<bool, Detail> {
+    let me = me()?;
+    let (pager, ch, v, src) = nr3_rig(2, NR3_PAGES + 3072)?;
+    let mut threads = Vec::new();
+    let mut supplier = 0;
+    let run = (|| -> Result<bool, Detail> {
+        let paused = sys::debug_stat(424);
+        // (the pages beyond the supply's range are supplied already: the hammer's one decommit of them is a hold of many chunks)
+        let tail = pager_source(NR3_PAGES * 4096, 3072 * 4096);
+        ensure_eq!(
+            st(sys::pager_supply(
+                pager,
+                v,
+                NR3_PAGES * 4096,
+                3072 * 4096,
+                tail,
+                0
+            )),
+            Some(S::Ok),
+            "supply the tail"
+        );
+        sys::handle_close(tail);
+        supplier = new_thread(nr3_supplier, 0)?;
+        threads.push(supplier);
+        nr3_wait_stat(424, paused, "the supply never reached the hook")?;
+        threads.push(new_thread(nr3_toucher, 0)?);
+        inv_sleep(5);
+        ensure_eq!(
+            NR3_TOUCH.load(Ordering::SeqCst),
+            u64::MAX,
+            "the source's mark did not hold the toucher off (its read returned while the supply was paused)"
+        );
+        // (the holder at 5, the supplier at 10: the supplier's lend gets it going)
+        threads.push(new_thread(nr3_hammer, 5)?);
+        inv_sleep(1);
+        // (suspended while it is paused at the hook: the stop is pending when it meets the holder and enters its wait, where a wait that stops would stop it)
+        ensure_eq!(
+            st(sys::thread_suspend(supplier)),
+            Some(S::Ok),
+            "suspend the supplier"
+        );
+        // (the supplier's own join of the destination's holder, which sleeps it, is what the stop would catch: `debug_stat` 374, nobody else joins now)
+        let joins = sys::debug_stat(374);
+        sys::debug_stat(425);
+        nr3_wait_touch("the source stayed marked while the supplier was suspended: its wait stopped it with the mark up")?;
+        let waited = sys::debug_stat(374) > joins;
+        ensure_eq!(st(sys::thread_resume(supplier)), Some(S::Ok), "resume");
+        let deadline = sys::clock_get() + 20_000;
+        while NR3_STATUS.load(Ordering::SeqCst) == u64::MAX {
+            ensure!(sys::clock_get() < deadline, "the supply never returned");
+            inv_sleep(1);
+        }
+        ensure_eq!(
+            NR3_STATUS.load(Ordering::SeqCst),
+            0,
+            "the supply answers OK"
+        );
+        Ok(waited || harts == 1)
+    })();
+    NR3_STOP.store(1, Ordering::SeqCst);
+    if supplier != 0 {
+        let _ = sys::thread_resume(supplier);
+    }
+    sys::debug_stat(425);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    let _ = sys::process_unmap(me, NR3_MAP);
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    run
 }
 
 /// T321 (PG1, PG2): reclaim takes clean pages and never a dirty one. Of a pager's 4096 pages all are supplied and the upper half is written (dirty, the
@@ -65765,6 +66052,14 @@ pub fn app_main() -> i32 {
         (
             "a_supply_held_off_by_a_decommit_waits_and_finishes",
             a_supply_held_off_by_a_decommit_waits_and_finishes,
+        ),
+        (
+            "a_supplier_killed_in_its_wait_wakes_the_sources_sleepers",
+            a_supplier_killed_in_its_wait_wakes_the_sources_sleepers,
+        ),
+        (
+            "a_suspended_supplier_does_not_keep_the_source_marked",
+            a_suspended_supplier_does_not_keep_the_source_marked,
         ),
         (
             "a_dirty_mapped_page_is_never_dropped",

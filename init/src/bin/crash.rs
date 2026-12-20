@@ -192,6 +192,22 @@ pub fn app_main() -> i32 {
                 core::hint::spin_loop();
             }
         }
+        3010 => {
+            // NR3: a supplier with a pager of its own to supply (the suite's): it says it is ready, takes `[pager, destination, source]` in one message and supplies
+            // 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code (the suite kills it while it waits)
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(
+                rt::BOOTSTRAP,
+                rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+                u64::MAX,
+            );
+            let (mut byte, mut got) = ([0u8; 1], [0u64; 3]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 3);
+            if r.status != 0 || r.a2 != 3 {
+                return 100;
+            }
+            return rt::sys::pager_supply(got[0], got[1], 0, 1024 * 4096, got[2], 0).status;
+        }
         80 => {
             // spin calling `clock_get` (L12c: a hart running this should take no big kernel lock for it)
             loop {
