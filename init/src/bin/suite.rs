@@ -26479,6 +26479,7 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
         sys::debug_stat(425);
         threads.push(hammer?);
         held?;
+        let deadline = sys::clock_get() + 20_000;
         if kind == 0 {
             nr3_wait_stat(
                 426,
