@@ -9966,6 +9966,160 @@ fn a_job_that_may_not_make_code_cannot_make_code() -> Outcome {
     Ok(())
 }
 
+/// The status the crash role 87 child answers for its `vmo_write` (four bytes on the bootstrap channel `mine`).
+fn policy_child_answer(mine: u64, what: &str) -> Result<i32, Detail> {
+    wait_signal(mine, sig::READABLE | sig::PEER_CLOSED, 20_000, what)?;
+    let mut b = [0u8; 4];
+    let r = sys::channel_read(mine, b.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "read the child's answer");
+    Ok(i32::from_le_bytes(b))
+}
+
+/// Ask the role 87 child for a write, handing it the VMO `h` with the first ask. The status of the send.
+fn policy_child_send(mine: u64, h: Option<u64>) -> i32 {
+    let hs = [h.unwrap_or(0)];
+    sys::channel_write(
+        mine,
+        b"x".as_ptr(),
+        1,
+        hs.as_ptr(),
+        usize::from(h.is_some()),
+    )
+    .status
+}
+
+/// End the role 87 child.
+fn end_policy_child(p: u64) -> Outcome {
+    sys::process_kill(p, 3);
+    wait_ended(p, 3000)
+}
+
+/// T384: the code-creation policy is the VMO's as well as the mapping's. A process that started before its job got `MAKE_EXEC` (crash role 87) writes, with `vmo_write`, a
+/// VMO that an executable mapping of its own space sees: refused, nothing written; with no executable mapping the write is made, and the VMO is never mapped executable
+/// afterwards (the writable mapping that is unmapped before the executable one is made is the same, a VMO that a writable mapping of the job's once held is never executable).
+fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
+    use rt::abi::deny as d;
+    use rt::abi::rights::VmoRights as VR;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 87, j)?;
+    child_ready(p, mine)?;
+    // a VMO the child maps writable before the bit is added (T384, F4)
+    let old = vmo(4)?;
+    let old_at = ok(
+        sys::process_map_anywhere(p, old, 0, 0x4000, PF_R | PF_W),
+        "map W in the child, before the policy",
+    )?
+    .a1 as u64;
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(j, &l)),
+        Some(S::Ok),
+        "the bit is added to the running child's job"
+    );
+    let answer = |what: &str| policy_child_answer(mine, what);
+    let (denied, fine) = (S::AccessDenied.code(), S::Ok.code());
+    // route 1: the VMO is executable in the child's space; the child's write is refused, and a VMO it may write is not executable after
+    let v = vmo(4)?;
+    let theirs = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let x = ok(
+        sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X),
+        "map X in the child",
+    )?
+    .a1 as u64;
+    ensure_eq!(policy_child_send(mine, Some(theirs)), 0, "send the VMO");
+    ensure_eq!(
+        answer("the child's vmo_write")?,
+        denied,
+        "vmo_write into a VMO an executable mapping of the job sees"
+    );
+    let mut got = [0xffu8; 1];
+    ok(sys::vmo_read(v, 0, got.as_mut_ptr(), 1), "vmo_read")?;
+    ensure_eq!(got[0], 0, "nothing was written");
+    ok(sys::process_unmap(p, x), "unmap X")?;
+    ensure_eq!(policy_child_send(mine, None), 0, "ask again");
+    ensure_eq!(
+        answer("the child's second vmo_write")?,
+        fine,
+        "the write with no executable mapping"
+    );
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO written by the job is not mapped executable in it"
+    );
+    // route 2: map writable, unmap, map executable
+    let w = vmo(4)?;
+    let at = ok(
+        sys::process_map_anywhere(p, w, 0, 0x4000, PF_R | PF_W),
+        "map W in the child",
+    )?
+    .a1 as u64;
+    ok(sys::process_unmap(p, at), "unmap W")?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, w, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO the job once mapped writable is not mapped executable in it"
+    );
+    // the mapping that predates the bit goes after it: the VMO is marked
+    ok(sys::process_unmap(p, old_at), "unmap the old W mapping")?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, old, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a writable mapping older than the bit marks its VMO when it goes"
+    );
+    // a child shows its source: executable in the job, the source is closed to its writes (T384, F1)
+    let src = vmo(4)?;
+    let src_w = ok(sys::handle_duplicate(src, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let src_ro = weaker(
+        src,
+        VR::EXECUTE.rights().0 | Rights::READ.0 | VR::MAP.rights().0 | Rights::DUPLICATE.0,
+    )?;
+    let kid = ok(
+        sys::vmo_create_child(src_ro, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child of an executable handle",
+    )?
+    .a1 as u64;
+    ok(
+        sys::process_map_anywhere(p, kid, 0, 0x4000, PF_R | PF_X),
+        "map the child executable in the job",
+    )?;
+    ensure_eq!(policy_child_send(mine, Some(src_w)), 0, "send the source");
+    ensure_eq!(
+        answer("the child's vmo_write into the source")?,
+        denied,
+        "the source shows through the child's executable mapping"
+    );
+    // (and a VMO nothing under the policy wrote is as it was: a received handle with EXECUTE maps executable)
+    let fresh = vmo(4)?;
+    ok(
+        sys::process_map_anywhere(p, fresh, 0, 0x4000, PF_R | PF_X),
+        "map X of a VMO nobody under the policy wrote",
+    )?;
+    // a seal reaches the job's space through the ledger's policy (T384): a PRIVATE child mapped writable in the job, then sealed
+    let sc_src = vmo(4)?;
+    let sc = ok(
+        sys::vmo_create_child(sc_src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ok(
+        sys::process_map_anywhere(p, sc, 0, 0x4000, PF_R | PF_W),
+        "map it writable in the job",
+    )?;
+    ok(
+        sys::vmo_seal(sc),
+        "vmo_seal with a mapping in a space under the policy",
+    )?;
+    sys::handle_close(sc);
+    sys::handle_close(sc_src);
+    end_policy_child(p)?;
+    for h in [v, w, fresh, old, src, src_ro, kid, mine, p, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
 fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
     let root = root_job()?;
@@ -64891,6 +65045,10 @@ pub fn app_main() -> i32 {
         (
             "a_job_that_may_not_make_code_cannot_make_code",
             a_job_that_may_not_make_code_cannot_make_code,
+        ),
+        (
+            "a_job_under_the_policy_cannot_run_what_it_wrote",
+            a_job_under_the_policy_cannot_run_what_it_wrote,
         ),
         (
             "a_sealed_child_is_charged_what_it_owns",

@@ -43,6 +43,8 @@ struct W {
     tlb: Tlb,
     /// The anonymous VMOs the pages were supplied from (emptied by the supply).
     srcs: Vec<u64>,
+    /// The job the anonymous source VMOs are charged to (the root's, unless a test sets it).
+    src_job: JobId,
 }
 
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
@@ -92,6 +94,7 @@ fn world() -> W {
         pager,
         tlb: Tlb::default(),
         srcs: Vec::new(),
+        src_job: JobId::ROOT,
     }
 }
 
@@ -157,7 +160,11 @@ impl W {
                 f.vmos.host_uids(1),
             );
             let f = acc.fresh().unwrap();
-            let src = f.vmos.create(f.jobs, pages).id;
+            let src = f
+                .vmos
+                .create_in(f.jobs, pages, self.src_job, f.vmos.host_uids(1))
+                .unwrap()
+                .id;
             f.vmos
                 .write(
                     f.mm,
@@ -605,4 +612,29 @@ fn a_drop_whose_walk_needs_a_second_hold_goes_on_and_ends_the_same_as_one_that_d
         // (the VMO is free again: a later pass can take it up)
         assert!(w.reclaim(u64::MAX, 8) > 0 || w.state(v, 63).is_none());
     }
+}
+
+/// T384: a `pager_supply` is a write into the pager's VMO of the bytes the source holds, so a source charged to a job under `MAKE_EXEC` marks the destination written
+/// (`Vmos::code_written`), and a source of a job outside the policy leaves no mark.
+#[test]
+fn a_supply_from_a_source_under_the_code_policy_marks_the_pagers_vmo_written() {
+    let mut w = world();
+    let (plain, _) = w.pager_vmo(1, 2);
+    let jail = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            kcore::job::Limits {
+                deny: abi::deny::MAKE_EXEC,
+                ..kcore::job::Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.src_job = jail;
+    let (marked, _) = w.pager_vmo(2, 2);
+    let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
+    assert!(!common::fam_by_id(&mut acc, plain).vmos.code_written(plain));
+    assert!(common::fam_by_id(&mut acc, marked)
+        .vmos
+        .code_written(marked));
 }

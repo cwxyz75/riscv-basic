@@ -576,7 +576,8 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
 fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Reply {
     let need = if writing { Rights::WRITE } else { Rights::READ };
     let id = vmo_resolve(cx, a[0], need)?;
-    let (r, pager) = vmo_rw_locked(writing, id, cx.aspace(), a);
+    let job = cx.job;
+    let (r, pager) = vmo_rw_locked(writing, (id, job), cx.aspace(), a);
     put_need_back(pager);
     r
 }
@@ -676,13 +677,13 @@ fn read_result_copy(
 #[inline(never)]
 fn vmo_rw_locked(
     writing: bool,
-    id: kcore::aspace::VmoRef,
+    (id, job): (kcore::aspace::VmoRef, kcore::job::JobId),
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
     let mut mem = crate::vmofam::Session::local();
-    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, id, a);
+    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, (id, job), a);
     (r, mem.take_need())
 }
 

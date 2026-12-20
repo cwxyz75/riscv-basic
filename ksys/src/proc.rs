@@ -2324,6 +2324,50 @@ fn replace_swap<M: PhysMem, X: Machine>(
     )
 }
 
+/// `replace_swap_in`'s prepare: the swap's checks (`AddressSpace::replace_prepare_in`), then the policy's own check again (T384), in the section that swaps the new region
+/// in: `replace_check` looked, and the old regions' families were opened since, which let this VMO's go; a write under the policy in that window marked it, and the new
+/// region may not be executable by what that left. A refusal undoes the prepare. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
+#[inline(never)]
+fn replace_prepare<M: PhysMem>(
+    space: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    (job, call): (JobId, &ReplaceCall),
+    (vid, vmo_page, perms): (kcore::aspace::VmoRef, u64, Perms),
+) -> Result<u64, Status> {
+    let fam = space
+        .replace_prepare_in(
+            &mut *mem,
+            (call.start, call.end - call.start, call.token),
+            (vid, vmo_page),
+            perms,
+        )
+        .map_err(replace_status)?;
+    if !replace_policy(&mut *mem, job, (vid, perms)) {
+        space.replace_unprepare_in(&mut *mem, vid, fam);
+        return Err(Status::AccessDenied);
+    }
+    Ok(fam)
+}
+
+/// `replace_swap_in`'s policy check (T384): may the new region of VMO `vid` with `perms` be swapped in under the code-creation policy of `job`? Not an executable one of a
+/// VMO written under it; a writable one marks the VMO (`Vmos::claim_code_write`), and is refused while the VMO is executable. A frame of its own (KT13).
+#[inline(never)]
+fn replace_policy<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    job: JobId,
+    (vid, perms): (kcore::aspace::VmoRef, Perms),
+) -> bool {
+    if mem.ledger().at(|j| j.may_make_exec(job)) {
+        if perms.exec {
+            mem.fam(vid).vmos.note_exec_view(vid.id);
+        }
+        return true;
+    }
+    let vmos = &mut *mem.fam(vid).vmos;
+    !(perms.exec && !vmos.claim_code_exec(vid.id) || perms.write && !vmos.claim_code_write(vid.id))
+}
+
 /// `replace_swap` once the target's job is known (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
 #[inline(never)]
@@ -2338,14 +2382,9 @@ fn replace_swap_in<M: PhysMem, X: Machine>(
         return None;
     }
     let space = spaces.get_mut(call.tpid);
-    let fam = match space.replace_prepare_in(
-        &mut *mem,
-        (call.start, call.end - call.start, call.token),
-        (vid, vmo_page),
-        perms,
-    ) {
+    let fam = match replace_prepare(space, &mut *mem, (job, call), (vid, vmo_page, perms)) {
         Ok(f) => f,
-        Err(x) => return Some(Err(replace_status(x))),
+        Err(s) => return Some(Err(s)),
     };
     // (T297, OD201: the tables the new region is touched through, built and charged after every check and before anything of the swap, all or
     // nothing; a large mapping's were built in slices before the call began, and only a table a sibling's unmap freed since is missing)
@@ -3035,7 +3074,10 @@ fn map_where<M: PhysMem, X: Machine>(
 /// * **The code-creation policy** (`abi::deny::MAKE_EXEC` of the target's job; a read of the lock-free policy): a handle with both WRITE and EXECUTE would let one VMO be
 ///   written in one place and executed in another, which is making code, so the mapping's ceiling has one of the two, and which is chosen by this call's flags (X, or
 ///   else W: a protect cannot switch it); and the call is ACCESS_DENIED if the VMO already has a mapping of the other kind (a writable one for an X request, an
-///   executable one for a W request): one look at the VMO's list of mappings, which is only made for such a handle.
+///   executable one for a W request): a constant-time look at the VMO's counts of writable and executable mappings;
+/// * **and the VMO's own mark** (T384): an X request is ACCESS_DENIED for a VMO a job under the policy ever wrote (`Vmos::code_written`: a `vmo_write` by one, or a mapping
+///   of it made or raised to writable in one), and a W request marks it (`Vmos::claim_code_write`), so the unmapping of the writable mapping before the executable one is
+///   made does not matter. Constant time, but the walk of the chain for an X request (at most `WALK_BUDGET` links, `Vmos::claim_code_exec`).
 ///
 /// A frame of its own (KT13).
 #[inline(never)]
@@ -3055,16 +3097,27 @@ fn map_policy<M: PhysMem, X: Machine>(
     let tjob = c.procs.job_of(tpid).ok_or(Status::BadState)?;
     // (the check is on the VMO, not on the handle: a W+X handle narrowed twice, one copy without EXECUTE and one without WRITE, is the same VMO)
     if c.mem.ledger().at(|j| j.may_make_exec(tjob)) {
+        // (T384: not covered, but an executable mapping shows its ancestors' pages: they are marked as seen executing, for a job under the policy that shares them)
+        if perms.exec {
+            c.mem.fam(vid).vmos.note_exec_view(vid.id);
+        }
         return Ok(max);
     }
     let f = c.mem.fam(vid);
     let vmos = &*f.vmos;
     let other = if perms.exec {
-        vmos.maps_live(vid.id).any(|(_, m)| m.writable())
+        vmos.is_write_mapped(vid.id)
     } else {
-        perms.write && vmos.maps_live(vid.id).any(|(_, m)| m.executable())
+        perms.write && vmos.is_exec_mapped(vid.id)
     };
     if other {
+        return Err(Status::AccessDenied);
+    }
+    // (T384: the VMO's own memory of what a job under the policy wrote: executable only if it never was, and writable marks it, in this same section as the mapping
+    // that follows. The mark stays if a later step of the call fails: it only ever refuses more)
+    if perms.exec && !f.vmos.claim_code_exec(vid.id)
+        || perms.write && !f.vmos.claim_code_write(vid.id)
+    {
         return Err(Status::AccessDenied);
     }
     Ok(if !(max.write && max.exec) {
@@ -4487,6 +4540,9 @@ fn clone_policy<M: PhysMem>(
         return (max, true);
     }
     if mem.ledger().at(|j| j.may_make_exec(job)) {
+        if region.perms.exec {
+            mem.fam(map_vmo).vmos.note_exec_view(map_vmo.id);
+        }
         return (max, false);
     }
     let max = if max.write && max.exec {
@@ -4501,10 +4557,14 @@ fn clone_policy<M: PhysMem>(
     } else {
         max
     };
-    let vmos = &*mem.fam(map_vmo).vmos;
+    let vmos = &mut *mem.fam(map_vmo).vmos;
     let refused = map_vmo == region.vmo
-        && (region.perms.write && vmos.maps_live(map_vmo.id).any(|(_, m)| m.executable())
-            || region.perms.exec && vmos.maps_live(map_vmo.id).any(|(_, m)| m.writable()));
+        && (region.perms.write && vmos.is_exec_mapped(map_vmo.id)
+            || region.perms.exec && vmos.is_write_mapped(map_vmo.id));
+    // (T384: the VMO's own mark, as `map_policy`: a region executable here is refused for a VMO a job under the policy wrote, and a region writable here marks it)
+    let refused = refused
+        || region.perms.exec && !vmos.claim_code_exec(map_vmo.id)
+        || region.perms.write && !vmos.claim_code_write(map_vmo.id);
     (max, refused)
 }
 

@@ -43,6 +43,31 @@ pub fn app_main() -> i32 {
             // SAFETY: deliberately invalid; the kernel must stop this thread for its exception channel.
             unsafe { asm!("csrr t0, sstatus") };
         }
+        87 => {
+            // T384: a program whose job gets the code-creation policy (`MAKE_EXEC`) after it started: it says it is ready, and for every message it is sent (the first
+            // carries a VMO handle, which it keeps) it writes one byte into that VMO with `vmo_write` and answers the call's status as four bytes
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            let mut vmo = 0u64;
+            loop {
+                rt::sys::object_wait(
+                    rt::BOOTSTRAP,
+                    rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+                    u64::MAX,
+                );
+                let (mut byte, mut got) = ([0u8; 1], [0u64; 1]);
+                let r =
+                    rt::sys::channel_read(rt::BOOTSTRAP, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 1);
+                if r.status != 0 {
+                    return 100;
+                }
+                if r.a2 == 1 {
+                    vmo = got[0];
+                }
+                let w = rt::sys::vmo_write(vmo, 0, byte.as_ptr(), 1);
+                let answer = w.status.to_le_bytes();
+                rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+            }
+        }
         5 => {
             // an instruction user mode may not run
             // SAFETY: as above.
