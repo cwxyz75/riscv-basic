@@ -452,11 +452,20 @@ impl Server {
                         return;
                     }
                 };
-                let Ok(new_owner) = self.fs.owner_open(owner, cap) else {
-                    let _ = self.core.accounts().close(account);
-                    close_ep(endpoint);
-                    self.send(rq, txid, status::QUOTA, 0, &[], None);
-                    return;
+                let new_owner = match self.fs.owner_open(owner, cap) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = self.core.accounts().close(account);
+                        close_ep(endpoint);
+                        // (the owner table could not grow: the heap's refusal, not a full account, so the status is NO_MEMORY, OD409 (7); QDEF2)
+                        let st = if e == Error::NoMemory {
+                            Status::NoMemory.code()
+                        } else {
+                            status::QUOTA
+                        };
+                        self.send(rq, txid, st, 0, &[], None);
+                        return;
+                    }
                 };
                 let opened = self.open(
                     account,

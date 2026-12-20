@@ -678,6 +678,8 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
 /// section). It runs to its end whatever became of the caller: the mark it took down would otherwise stay. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn walk_run(mut w: ksys::VmoWalk) {
+    // (the suite's hook: the walk's mark is up and the thread holds the VMO until released; no lock is held)
+    super::spaceop::WALK_PAUSE.point();
     loop {
         let v = match mem_section(false, |m| ksys::walks::walk_next_in(m, &mut w)) {
             WalkStep::Visit(v) => v,
@@ -1184,10 +1186,16 @@ fn process_replace_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> {
     let mut call = replace_section(cx, Some(&a), 0, |c| ksys::process_replace_begin(c, a))?;
     super::spaceop::count_adopted(call.adopted);
+    let mut stepped = false;
     let r = loop {
-        match replace_section(cx, None, call.tpid, |c| {
+        let step = replace_section(cx, None, call.tpid, |c| {
             ksys::process_replace_step(c, &mut call)
-        }) {
+        });
+        if !core::mem::replace(&mut stepped, true) && step.is_ok() {
+            // (the suite's hook: the range is reserved and its first batch cleared; no lock is held)
+            super::spaceop::OPS_PAUSE.point();
+        }
+        match step {
             Ok(true) => {}
             Ok(false) => {
                 irq::window(); // (the switch point between two batches)
@@ -1430,6 +1438,8 @@ fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
             }
         })
     };
+    // (the suite's hook: the regions are marked dying and no step is made; no lock is held)
+    super::spaceop::OPS_PAUSE.point();
     let mut r = part(cx, false);
     while r == Ok(false) {
         irq::window();

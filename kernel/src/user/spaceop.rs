@@ -32,6 +32,101 @@ pub(crate) static REPLACE_CALLS: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub(crate) static REPLACE_PASSES: AtomicU64 = AtomicU64::new(0);
 
+/// The suite's pause hooks (test kernels and the release-suite kernel only; the others compile them out): a thread armed for a hook stops at the hook's point in its next
+/// call, says so (a count the test reads), and sleeps in 1 ms naps until the test releases it or it is killed. Not a wait of the system: a hook that makes an order certain
+/// where a timed guess made it probable (an earlier version of the tests made the kill or the lend land by delays, and failed on a loaded host).
+#[cfg_attr(
+    all(feature = "release", not(feature = "release-suite")),
+    allow(dead_code)
+)]
+pub(super) struct PauseHook {
+    /// The thread (its id plus one) whose next call pauses, `u64::MAX` for any thread's (a child process has no debug resource of its own), 0 for none.
+    who: core::sync::atomic::AtomicU64,
+    paused: core::sync::atomic::AtomicU64,
+    go: core::sync::atomic::AtomicU64,
+}
+
+/// A range call's pause (`debug_stat` 431 to 434): an unmap's after its begin (the regions marked dying, no step made), a REPLACE's after its first clearing step (the range
+/// reserved and its first page cleared).
+pub(super) static OPS_PAUSE: PauseHook = PauseHook::new();
+/// A walk's pause (`debug_stat` 435 to 437): the start of a walk the thread runs with the VMO's mark up (a writeback's), so that the thread is the holder of the VMO until released.
+pub(super) static WALK_PAUSE: PauseHook = PauseHook::new();
+
+impl PauseHook {
+    const fn new() -> Self {
+        PauseHook {
+            who: core::sync::atomic::AtomicU64::new(0),
+            paused: core::sync::atomic::AtomicU64::new(0),
+            go: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Arm the hook for the calling thread (`any`: for whichever thread reaches it first).
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    fn arm(&self, any: bool) {
+        self.go.store(0, Ordering::SeqCst);
+        let who = if any {
+            u64::MAX
+        } else {
+            (thread::current() as u64).wrapping_add(1)
+        };
+        self.who.store(who, Ordering::SeqCst);
+    }
+
+    /// The hook's point: a thread it is armed for stops here until released or killed.
+    #[inline(always)]
+    pub(super) fn point(&self) {
+        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+        {
+            let who = self.who.load(Ordering::SeqCst);
+            if who == 0 || (who != u64::MAX && who != (thread::current() as u64).wrapping_add(1)) {
+                return;
+            }
+            // (one thread takes the arming: the swap)
+            if self
+                .who
+                .compare_exchange(who, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            self.paused.fetch_add(1, Ordering::SeqCst);
+            // (asleep in 1 ms naps, not spinning: the suite runs busy threads beside it, and a test hook is no reason to hold a hart)
+            while self.go.swap(0, Ordering::SeqCst) == 0 && super::lifecycle::killed_now().is_none()
+            {
+                thread::wait_unstopping(
+                    || self.go.load(Ordering::SeqCst) != 0,
+                    || thread::Registered::Yes,
+                    thread::now_ns().saturating_add(1_000_000),
+                );
+            }
+        }
+    }
+}
+
+/// `debug_stat` 431 to 437: 431 arms the calling thread's next range call at `OPS_PAUSE` (0 returned), 432 any thread's, 433 reads the count of calls paused there, 434
+/// releases the paused one; 435 arms the calling thread's next walk at `WALK_PAUSE`, 436 reads the count paused, 437 releases it. The production kernel answers 0.
+pub(super) fn pause_stat(which: u64) -> u64 {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        match which {
+            431 => OPS_PAUSE.arm(false),
+            432 => OPS_PAUSE.arm(true),
+            433 => return OPS_PAUSE.paused.load(Ordering::SeqCst),
+            434 => OPS_PAUSE.go.store(1, Ordering::SeqCst),
+            435 => WALK_PAUSE.arm(false),
+            436 => return WALK_PAUSE.paused.load(Ordering::SeqCst),
+            _ => WALK_PAUSE.go.store(1, Ordering::SeqCst),
+        }
+        0
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        let _ = which;
+        0
+    }
+}
+
 pub(super) use ksys::spaceop::Waited;
 
 /// Sleep until the call of operation `token` on process `pid`'s space has ended, lending it this thread's priority. The wait holds no lock. `interruptible`: an interrupt
