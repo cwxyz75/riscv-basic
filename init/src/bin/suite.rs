@@ -59092,12 +59092,17 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
     Ok(())
 }
 
-/// NR12 (OD420): through `rt::direct`, a read of a range of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 16 pages in one call) makes progress and returns the
-/// file's bytes, with no page-at-a-time fallback to help it (the kernel waits for the range's absent pages and remakes the call, NR1). And an interrupt of the
-/// thread that waits for a page the pager does not supply (`fsd` stopped) is the caller's: `Direct::read` returns INTERRUPTED, where it once swallowed it.
+/// NR12 (OD420): through `rt::direct`, a read of a file of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 48 pages, asked for in one `read` loop) makes progress and returns
+/// the file's bytes, with no retry to help it: a call covers one page (a call over 16 pages needs all 16 resident at once, and supplying the last of them drops the first, so
+/// it would be made again for ever: the hang of the epic gate's `a_direct_read_...`). The whole read runs in a thread with a deadline of its own: a read that never ends is
+/// this test's failure (the thread is interrupted), not a stall of the boot. And an interrupt of the thread that waits for a page the pager does not supply (`fsd` stopped) is
+/// the caller's: `Direct::read` returns INTERRUPTED, where it once swallowed it.
 fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -> Outcome {
     static DIRECT: AtomicU64 = AtomicU64::new(0);
     static RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static ALL_LEN: AtomicU64 = AtomicU64::new(0);
+    static ALL_DONE: AtomicU64 = AtomicU64::new(0);
     extern "C" fn read_one_page(_: usize) -> ! {
         // SAFETY: the pointer is of a `Direct` that the test keeps alive until this thread has ended.
         let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
@@ -59108,6 +59113,30 @@ fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -
             Err(e) => e as i64,
         };
         RESULT.store(r as u64, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    // (the whole file, in the longest reads `read` gives: the result is `ALL_DONE`, and `u64::MAX` for a read that failed)
+    extern "C" fn read_all(_: usize) -> ! {
+        // SAFETY: the pointers are of a `Direct` and of a buffer of `ALL_LEN` bytes that the test keeps alive until this thread has ended.
+        let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
+        // SAFETY: as above.
+        let all = unsafe {
+            core::slice::from_raw_parts_mut(
+                ALL.load(Ordering::SeqCst) as *mut u8,
+                ALL_LEN.load(Ordering::SeqCst) as usize,
+            )
+        };
+        let mut done = 0;
+        while done < all.len() {
+            match d.read(done as u64, &mut all[done..]) {
+                Ok(Some(n)) if n > 0 => done += n,
+                _ => {
+                    ALL_DONE.store(u64::MAX, Ordering::SeqCst);
+                    sys::thread_exit(0)
+                }
+            }
+            ALL_DONE.store(done as u64, Ordering::SeqCst);
+        }
         sys::thread_exit(0)
     }
     let Some(mut rig) = DiskRig::start("fsddirect")? else {
@@ -59124,20 +59153,31 @@ fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -
         .open(b"big", 0, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
-    // (the whole file, in the longest reads a call takes: 16 pages each, twice the cap)
     let mut all = alloc::vec![0u8; data.len()];
-    let mut done = 0;
-    let t0 = sys::clock_get();
-    while done < all.len() {
-        match direct.read(done as u64, &mut all[done..]) {
-            Ok(Some(n)) if n > 0 => done += n,
-            _ => return Err(msg_at(line!())),
-        }
+    DIRECT.store(&direct as *const _ as u64, Ordering::SeqCst);
+    ALL.store(all.as_mut_ptr() as u64, Ordering::SeqCst);
+    ALL_LEN.store(all.len() as u64, Ordering::SeqCst);
+    ALL_DONE.store(0, Ordering::SeqCst);
+    let reader = new_thread(read_all, 0)?;
+    let ended = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 20_000);
+    if ended.status != 0 {
+        // (no end in 20 s: the read does not make progress; interrupt it, so that the buffer and the `Direct` it uses are not freed under it)
+        let at = ALL_DONE.load(Ordering::SeqCst);
+        sys::thread_interrupt(reader);
+        let stopped = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 5000);
         ensure!(
-            sys::clock_get() - t0 < 20_000,
-            "the reads make no progress ({done} bytes in 20 s)"
+            stopped.status == 0,
+            "the reads make no progress ({at} of {} bytes in 20 s) and the reader does not end when interrupted",
+            all.len()
         );
+        return Err(msg_at(line!()));
     }
+    sys::handle_close(reader);
+    ensure_eq!(
+        ALL_DONE.load(Ordering::SeqCst),
+        all.len() as u64,
+        "every read of the file made progress"
+    );
     ensure!(all == data, "the bytes are the file's");
     // an interrupt: with the pager stopped, a thread reads page 0 (the oldest page the cap dropped, so not there) and waits for it
     ok(sys::process_suspend(p), "suspend fsd")?;
