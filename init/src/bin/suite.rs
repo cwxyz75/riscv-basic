@@ -56486,6 +56486,8 @@ fn an_interrupted_file_call_resumes() -> Outcome {
             Ordering::SeqCst,
         );
         let kept = r.err().and_then(|e| e.kept());
+        // (the server answers only now: the reply must not be there before the interrupt has ended the wait, or the call would take it)
+        GO.store(1, Ordering::SeqCst);
         KEPT.store(kept.unwrap_or(0), Ordering::SeqCst);
         if let (1, Some(id)) = (arg, kept) {
             match fs.resume(id) {
@@ -56508,7 +56510,8 @@ fn an_interrupted_file_call_resumes() -> Outcome {
             sys::thread_exit(1)
         }
         SERVER_READ.store(1, Ordering::SeqCst);
-        // (the reply comes after the caller has been interrupted: the test says when)
+        // (the reply comes after the caller has been interrupted: it says so itself, by `GO`, when its call has ended. The interrupt may meet a caller
+        // that has not yet blocked, as the request is readable before its thread waits: the interrupt then stays pending and ends the wait when it comes)
         let until = sys::clock_get() + 10_000;
         while GO.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
             nap_ticks(5);
@@ -56575,7 +56578,6 @@ fn an_interrupted_file_call_resumes() -> Outcome {
         Some(S::Ok),
         "thread_interrupt"
     );
-    GO.store(1, Ordering::SeqCst);
     ensure_eq!(
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000).status,
         0,
