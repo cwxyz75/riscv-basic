@@ -14998,6 +14998,13 @@ fn kw1_mapping(p: u64) -> Result<(u64, u64), Detail> {
 static SO_PROC: AtomicU64 = AtomicU64::new(0);
 static SO_ADDR: AtomicU64 = AtomicU64::new(0);
 static SO_VMO: AtomicU64 = AtomicU64::new(0);
+/// NR6: a second VMO of the same size whose first page holds `SO_NEW` where the first one's holds `SO_OLD`, and a one-page VMO for the map into a hole.
+static SO_VMO2: AtomicU64 = AtomicU64::new(0);
+static SO_SMALL: AtomicU64 = AtomicU64::new(0);
+const SO_OLD: u8 = 0xaa;
+const SO_NEW: u8 = 0xbb;
+/// Where the hole is, from the mapping's start (NR6).
+const SO_HOLE: u64 = KW1_MAP_BYTES / 2;
 static SO_GO: AtomicU32 = AtomicU32::new(0);
 static SO_BEGUN: AtomicU32 = AtomicU32::new(0);
 static SO_STOP: AtomicU32 = AtomicU32::new(0);
@@ -15007,6 +15014,17 @@ static SO_WAIT_ST: AtomicU64 = AtomicU64::new(99);
 const SO_UNMAP: u64 = 1;
 const SO_REPLACE: u64 = 2;
 const SO_PROTECT: u64 = 3;
+/// NR6: a REPLACE of the whole range by the second VMO (the first page of which holds `SO_NEW`).
+const SO_REPLACE2: u64 = 4;
+/// NR6: a map of the one-page VMO into the hole of the range. Judged against what the REPLACE left: INVALID_ARGS if it waited, OK if it came before the REPLACE began.
+const SO_MAPHOLE: u64 = 5;
+/// NR6: reads of the first page of the range, a read a millisecond (on one hart a spinning reader at 20 would keep the holder at 5 from ever beginning), until one
+/// shows the new contents. Status 0: every read showed the old contents or the new, and the last the new; 1: a read showed something else; 2: no read showed the
+/// new contents in 20,000.
+const SO_READ: u64 = 6;
+/// NR6: `process_map_info` of the range with its answer buffer in the hole, which only the REPLACE's new mapping fills: a copy of the kernel in a hole of the range a
+/// REPLACE reserves waits for it (no RETRY, no INVALID_ARGS). A call that came before the REPLACE began finds the hole and answers INVALID_ARGS.
+const SO_INFOHOLE: u64 = 7;
 
 fn so_call(kind: u64) -> u64 {
     let (p, at, v) = (
@@ -15016,6 +15034,24 @@ fn so_call(kind: u64) -> u64 {
     );
     let r = match kind {
         SO_UNMAP => sys::process_unmap_range(p, at, KW1_MAP_BYTES),
+        SO_REPLACE2 => sys::process_map(
+            p,
+            SO_VMO2.load(Ordering::SeqCst),
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE,
+        ),
+        SO_MAPHOLE => sys::process_map(
+            p,
+            SO_SMALL.load(Ordering::SeqCst),
+            at + SO_HOLE,
+            0,
+            4096,
+            PF_R | PF_W,
+        ),
+        SO_READ => return so_read(at),
+        SO_INFOHOLE => sys::process_map_info_raw(p, at, (at + SO_HOLE) as usize, 64),
         SO_REPLACE => sys::process_map(
             p,
             v,
@@ -15027,6 +15063,23 @@ fn so_call(kind: u64) -> u64 {
         _ => sys::process_protect(p, at, KW1_MAP_BYTES, PF_R),
     };
     r.status as u64
+}
+
+/// `SO_READ`'s loop: the status it ends with.
+fn so_read(at: u64) -> u64 {
+    for _ in 0..20_000 {
+        // SAFETY: the first page of the range is mapped (the run's prelude) and committed; a replacement of it swaps another committed page in, and a read that meets it
+        // waits in the fault (that is what the test shows).
+        let v = unsafe { core::ptr::read_volatile(at as *const u8) };
+        if v == SO_NEW {
+            return 0;
+        }
+        if v != SO_OLD {
+            return 1;
+        }
+        inv_sleep(1);
+    }
+    2
 }
 
 extern "C" fn so_holder(kind: usize) -> ! {
@@ -15083,6 +15136,14 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
         Some(S::Ok),
         "make the mapping whole"
     );
+    if waiter == SO_MAPHOLE || waiter == SO_INFOHOLE {
+        // (NR6: a hole in the middle of the range, which the REPLACE over it reserves with the rest)
+        ensure_eq!(
+            st(sys::process_unmap_range(p, at + SO_HOLE, 4096)),
+            Some(S::Ok),
+            "punch the hole"
+        );
+    }
     for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
         a.store(0, Ordering::SeqCst);
     }
@@ -15139,11 +15200,40 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
 /// The four calls' test: runs of `holder` against `waiter` over a 1 GiB mapping of the target `p` until one made a join (`debug_stat` 421 rose), every call
 /// OK (never RETRY) and no sleeper left linked (420).
 fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
+    so_test_judged(holder, waiter, hogs, 0)
+}
+
+/// `so_test`, where the waiter's call, when it was held off, answers `want` (NR6: a map into a hole answers what the REPLACE's result says, INVALID_ARGS). A run in
+/// which the waiter was not held off (its call came first) answers 0 or `want`. Over the runs the REPLACEs made no clearing pass twice (`debug_stat` 429 and 430).
+fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
     let p = me()?;
     let (v, at) = kw1_mapping(p)?;
+    // (NR6: the second VMO and the one-page VMO, with the first page of each committed and written)
+    let v2 = ok(
+        sys::vmo_create_flags(KW1_MAP_BYTES / 4096, 0, rt::abi::vmo_flags::RESERVE),
+        "the second 1 GiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let small = ok(sys::vmo_create(1), "a one-page VMO")?.a1 as u64;
+    for (vmo, byte) in [(v, SO_OLD), (v2, SO_NEW)] {
+        let page = [byte; 8];
+        ok(sys::vmo_commit(vmo, 0, 4096), "commit the first page")?;
+        ok(
+            sys::vmo_write(vmo, 0, page.as_ptr(), page.len()),
+            "write the first page",
+        )?;
+    }
+    // (the page of the hole in the second VMO: a RESERVE VMO's page is only there to be copied into once it is committed)
+    ok(
+        sys::vmo_commit(v2, SO_HOLE, 4096),
+        "commit the page the hole becomes",
+    )?;
     SO_PROC.store(p, Ordering::SeqCst);
     SO_ADDR.store(at, Ordering::SeqCst);
     SO_VMO.store(v, Ordering::SeqCst);
+    SO_VMO2.store(v2, Ordering::SeqCst);
+    SO_SMALL.store(small, Ordering::SeqCst);
+    let (calls0, passes0) = (sys::debug_stat(429), sys::debug_stat(430));
     // (main above the hogs' 20, as the walk tests': its looks each millisecond are not kept off a hart that the busy threads fill)
     ok(
         sys::thread_set_sched(0, 31, 0),
@@ -15154,7 +15244,23 @@ fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
         for delay in [1u64, 2, 4, 0, 8, 3, 16, 6, 32] {
             let (w, h, joins) = so_run(holder, waiter, if hogs { 0 } else { delay }, hogs)?;
             ensure_eq!(h, 0, "the holder's call was refused (RETRY is -16)");
-            ensure_eq!(w, 0, "the waiter's call was refused (RETRY is -16)");
+            // (what a call that came before the holder began answers: 0, but for the copy into a hole, which was not there yet)
+            let first = if waiter == SO_INFOHOLE {
+                S::InvalidArgs as i32 as u64
+            } else {
+                0
+            };
+            ensure!(
+                w == first || w == want,
+                "the waiter's call answered {w}, not {first} or {want} (RETRY is -16)"
+            );
+            if joins > 0 {
+                ensure_eq!(
+                    w,
+                    want,
+                    "the waiter's call, held off and made again, answered what the holder's result says"
+                );
+            }
             ensure_eq!(
                 sys::debug_stat(420),
                 0,
@@ -15175,7 +15281,21 @@ fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
     let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
     sys::handle_close(p);
     sys::handle_close(v);
-    run
+    sys::handle_close(v2);
+    sys::handle_close(small);
+    run?;
+    // (NR6: no REPLACE of the runs started its clearing pass again: one pass for each call)
+    let (calls, passes) = (
+        sys::debug_stat(429).saturating_sub(calls0),
+        sys::debug_stat(430).saturating_sub(passes0),
+    );
+    ensure!(calls > 0, "no REPLACE call was counted (debug_stat 429)");
+    ensure_eq!(
+        passes,
+        calls,
+        "clearing passes made (debug_stat 430) and REPLACE calls ended (429): a pass was started again"
+    );
+    Ok(())
 }
 
 /// NR5: an unmap over a range a REPLACE holds waits for the REPLACE (no RETRY), lending it its priority, and succeeds.
@@ -15191,6 +15311,30 @@ fn a_protect_held_off_by_a_replace_waits_and_succeeds() -> Outcome {
 /// NR5: a REPLACE over a range an unmap holds waits for the unmap and succeeds.
 fn a_replace_held_off_by_an_unmap_waits_and_succeeds() -> Outcome {
     so_test(SO_UNMAP, SO_REPLACE, false)
+}
+
+/// NR6: a map into a hole of the range a large REPLACE reserves waits for the REPLACE (no RETRY), lending it its priority, and is judged against what it left: the
+/// range is one region, so INVALID_ARGS; the REPLACE succeeds.
+fn a_map_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
+    so_test_judged(SO_REPLACE2, SO_MAPHOLE, false, S::InvalidArgs as i32 as u64)
+}
+
+/// NR6: a copy of the kernel into a hole of the range a REPLACE reserves (`process_map_info`'s answer buffer) waits for the REPLACE, lending it its priority, and
+/// is made again: it answers 0 (the copy lands in the new mapping), never RETRY.
+fn a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
+    so_test_judged(SO_REPLACE2, SO_INFOHOLE, false, 0)
+}
+
+/// NR6: a thread that reads a page of a range being replaced by a VMO of another content waits in the fault for the REPLACE's end, and every read shows the old
+/// contents or the new, never a fault, a hole or anything else; the REPLACE ends with no restart (one clearing pass, counted by `debug_stat` 429 and 430).
+fn a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping() -> Outcome {
+    so_test(SO_REPLACE2, SO_READ, false)
+}
+
+/// NR6, the priority variant: the replacer at 5 with busy threads at 20 (one more than harts); the faulter at 20 lends it its priority, so the REPLACE finishes while
+/// the busy threads still run.
+fn a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it() -> Outcome {
+    so_test(SO_REPLACE2, SO_READ, true)
 }
 
 /// The priority test's negative control: the holder at 5 with the busy threads at 20 (one more than harts) and **no waiter** does not get on a hart: its call is
@@ -65678,8 +65822,24 @@ pub fn app_main() -> i32 {
             killed_fence_sleeper_leaves_the_family_list,
         ),
         (
+            "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
+            a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace,
+        ),
+        (
             "an_unmap_held_off_by_a_replace_waits_and_succeeds",
             an_unmap_held_off_by_a_replace_waits_and_succeeds,
+        ),
+        (
+            "a_map_into_a_range_being_replaced_waits_for_the_replace",
+            a_map_into_a_range_being_replaced_waits_for_the_replace,
+        ),
+        (
+            "a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping",
+            a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping,
+        ),
+        (
+            "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
+            a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it,
         ),
         (
             "a_protect_held_off_by_a_replace_waits_and_succeeds",

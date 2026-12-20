@@ -762,14 +762,7 @@ impl Session {
         };
         let me = crate::percpu::this();
         if open.cell == CellPtr::NONE {
-            debug_assert!(
-                open.guard.as_ref().is_none_or(|v| v.is_empty()),
-                "nothing is made in the store of no family"
-            );
-            self.end_alone();
-            me.mem_open.store(0, Ordering::Relaxed);
-            me.mem_fault.store(false, Ordering::Relaxed);
-            drop(open.guard);
+            self.end_no_family(open);
             return;
         }
         // SAFETY: the open section's cell: pinned, or kept by a live region, or the kernel's.
@@ -832,6 +825,31 @@ impl Session {
         if told.gone {
             unpin(open.cell);
         }
+    }
+
+    /// The end of the section of no family: its need kept (NR6: a fault or a copy in a hole of the range a REPLACE reserves runs there and posts its need, the
+    /// REPLACE's end, in that store: it goes where a family's need goes, into the session's own, or the thread's record for a call), then the end of the work outside
+    /// a family. A frame of its own (KT13).
+    #[inline(never)]
+    fn end_no_family(&mut self, mut open: Open) {
+        // (the need first: a store holding one is not empty)
+        let need = open.guard.as_mut().and_then(|v| v.take_need());
+        debug_assert!(
+            open.guard.as_ref().is_none_or(|v| v.is_empty()),
+            "nothing is made in the store of no family"
+        );
+        if let Some(need) = need {
+            if self.call {
+                put_need(need);
+            } else {
+                self.need = Some(need);
+            }
+        }
+        self.end_alone();
+        let me = crate::percpu::this();
+        me.mem_open.store(0, Ordering::Relaxed);
+        me.mem_fault.store(false, Ordering::Relaxed);
+        drop(open.guard);
     }
 
     /// The end of a session's work outside any family's section: frames it moved between families counted (one atomic add), the tail let go.

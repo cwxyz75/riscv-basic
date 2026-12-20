@@ -1075,6 +1075,11 @@ fn stack_map_made<M: PhysMem>(
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
+            kcore::aspace::RegionError::Held => {
+                // (`find_gap` places no stack in a range a REPLACE reserves, and the placement and the map are one hold, NR6)
+                debug_assert!(false, "a stack placed in a range a REPLACE reserves");
+                Status::InvalidArgs
+            }
             _ => Status::InvalidArgs,
         });
     }

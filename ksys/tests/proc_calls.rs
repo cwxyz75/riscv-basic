@@ -3678,6 +3678,8 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         (nr::PROCESS_UNMAP, [ph, VA + 2 * 4096, 4096, 0, 0, 0]),
         (nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R, 0, 0]),
         (nr::PROCESS_MAP, a),
+        // (NR6: a plain map over the range waits for the replacement too, and is judged against what it leaves)
+        (nr::PROCESS_MAP, [ph, n, VA + 4096, 0, 4096, R]),
     ] {
         // (NR5: the refusal the kernel's remake answers: the call posts the need that names the holder, and the thread sleeps for its end and makes the call
         // again; the host has no thread to sleep, so the refusal and the need are what it can see)
@@ -3707,11 +3709,12 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     assert_eq!(byte(&mut w, 2, VA + 4096), 0);
 }
 
-/// OD322: the end of a replacement lets the target's lock go to resolve the handles (their objects' locks come before it, OSP4 part 2), so a sibling
-/// that reads the range faults a page back in after the clearing pass every time (`map_fixed_replace_is_atomic`: the call answered RETRY for ever).
-/// The end clears what came back under the lock it then holds to the swap, and the replacement is made.
+/// NR6 (OD322, OD419): the end of a replacement lets the target's lock go to resolve the handles (their objects' locks come before it, OSP4 part 2), and a sibling
+/// that reads the range used to fault a page back in then, every time (`map_fixed_replace_is_atomic`: the call answered RETRY for ever). The range is reserved
+/// now: a page of it that is read waits for the replacement's end (RETRY with the need that names the replacement, which the kernel sleeps on and makes the copy
+/// again), nothing comes back, the one clearing pass is the only one (`ReplaceCall::passes`), and the end swaps with no second clearing.
 #[test]
-fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
+fn a_read_of_a_range_being_replaced_waits_and_the_clearing_pass_is_made_once() {
     let (mut w, ph) = world();
     let v = w.vmo(4, JobId::ROOT);
     let n = w.vmo(2, JobId::ROOT);
@@ -3734,12 +3737,27 @@ fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
         while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
         call
     };
-    // (between the sections: a sibling reads the range, and the old page comes back)
+    // (between the sections: a sibling reads the range, and the read waits for the replacement)
+    let read = |w: &mut W| {
+        let t = w.procs.get(&2).unwrap();
+        kcore::usercopy::copy_from_user_in(
+            t.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            VA + 4096,
+            1,
+        )
+    };
+    assert_eq!(read(&mut w).err(), Some(Status::Retry), "the read waits");
+    let need = w.vmos.take_need().expect("its need is posted");
     assert_eq!(
-        byte(&mut w, 2, VA + 4096),
-        9,
-        "the old mapping until the swap"
+        need.kind(),
+        kcore::aspace::NeedKind::SpaceOp {
+            pid: 2,
+            token: call.token
+        }
     );
+    // (a page beside the range is read as ever)
+    assert_eq!(byte(&mut w, 2, VA), 7, "the edge as it was");
     let mut held = ksys::Spaces::every(&w.procs).unwrap();
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let mut c = PCtx {
@@ -3751,20 +3769,19 @@ fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
         machine: &mut w.tlb,
     };
     let r = ksys::process_replace_end(&mut c, &a, &call);
-    assert!(
-        matches!(r, Some(Ok(()))),
-        "the end clears the page that came back and swaps: {r:?}"
-    );
+    assert_eq!(r, Ok(()), "the end swaps with no second clearing");
+    assert_eq!(call.passes(), 1, "one clearing pass");
     drop(mem);
     drop(held);
+    // (the waiting read, made again, sees the new mapping)
     assert_eq!(byte(&mut w, 2, VA + 4096), 0, "the new mapping");
     assert_eq!(byte(&mut w, 2, VA), 7, "the edge as it was");
 }
 
-/// OD322, the same over a range longer than a step can scan (4096 pages: a second pass from the start would look at 2048 entries and stop): the end
-/// clears the windows the faults mapped in (`AddressSpace::refaulted_since`), not the range, so a reader of a large mapping does not keep it from ending.
+/// NR6, the same over a range longer than a step can scan (4096 pages: a second pass from the start would look at 2048 entries and stop): the pass is made once
+/// over the whole range, a read of its far end waits, and the end swaps.
 #[test]
-fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
+fn a_read_of_a_large_range_being_replaced_waits_and_the_pass_is_made_once() {
     const PAGES: u64 = 4096;
     let (mut w, ph) = world();
     let v = w.vmo(PAGES, JobId::ROOT);
@@ -3773,22 +3790,6 @@ fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
     let far = VA + (PAGES - 3) * 4096;
     put(&mut w, 2, far, 9);
     let a = [ph, n, VA, 0, PAGES * 4096, R | REPLACE];
-    let call = {
-        let mut held = ksys::Spaces::every(&w.procs).unwrap();
-        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let mut c = PCtx {
-            spaces: &mut held,
-            objs: w.objs.cx(),
-            procs: &mut w.procs,
-            me: 1,
-            mem: &mut mem,
-            machine: &mut w.tlb,
-        };
-        let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
-        while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
-        call
-    };
-    assert_eq!(byte(&mut w, 2, far), 9, "the old mapping until the swap");
     let mut held = ksys::Spaces::every(&w.procs).unwrap();
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let mut c = PCtx {
@@ -3799,14 +3800,178 @@ fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
         mem: &mut mem,
         machine: &mut w.tlb,
     };
+    let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
+    let mut steps = 1;
+    while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {
+        steps += 1;
+    }
     let r = ksys::process_replace_end(&mut c, &a, &call);
-    assert!(
-        matches!(r, Some(Ok(()))),
-        "the end clears the window that came back and swaps: {r:?}"
-    );
+    assert_eq!(r, Ok(()), "the end swaps");
+    assert_eq!(call.passes(), 1, "one clearing pass over {steps} steps");
     drop(mem);
     drop(held);
     assert_eq!(byte(&mut w, 2, far), 0, "the new mapping");
+}
+
+/// NR6: a map into a hole of the range a replacement reserves waits for it (RETRY with the need that names the replacement: the kernel sleeps and makes the call
+/// again), and is judged against what the replacement left, an overlap with its new region (INVALID_ARGS), the order Linux's `mmap_lock` gives. A map beside the
+/// range is not held off. After an abort the hole is free again.
+#[test]
+fn a_map_into_a_hole_of_a_range_being_replaced_waits_and_is_judged_against_the_result() {
+    let (mut w, ph) = world();
+    let v = w.vmo(2, JobId::ROOT);
+    let n = w.vmo(4, JobId::ROOT);
+    let m = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R | W]);
+    // the replacement: four pages, of which the last two are a hole
+    let a = [ph, n, VA, 0, 4 * 4096, R | REPLACE];
+    let hole = [ph, m, VA + 2 * 4096, 0, 2 * 4096, R | W];
+    let beside = [ph, m, VA + 4 * 4096, 0, 2 * 4096, R | W];
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
+    c.machine.held_off.clear();
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, hole, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        Status::Retry
+    );
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    proc_call(nr::PROCESS_MAP, beside, &mut c)
+        .expect("handled")
+        .expect("a map beside the range");
+    // (the same map, after the clearing pass: still held off)
+    while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
+    c.machine.held_off.clear();
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, hole, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        Status::Retry
+    );
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    assert_eq!(ksys::process_replace_end(&mut c, &a, &call), Ok(()));
+    // the replacement is over: the call that waited is made again and judged against the new region
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, hole, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        Status::InvalidArgs
+    );
+    // (and a REPLACE that is given up leaves the hole free)
+    let mut call =
+        ksys::process_replace_begin(&mut c, [ph, n, VA + 8 * 4096, 0, 2 * 4096, R | REPLACE])
+            .expect("begins over a hole");
+    c.machine.held_off.clear();
+    let into = [ph, m, VA + 8 * 4096, 0, 2 * 4096, R | W];
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, into, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        Status::Retry
+    );
+    ksys::process_replace_abort(&mut c, &call);
+    let _ = &mut call;
+    proc_call(nr::PROCESS_MAP, into, &mut c)
+        .expect("handled")
+        .expect("the hole is free after the abort");
+}
+
+/// NR6: a large mapping whose tables were built in slices meets a range a replacement reserves in its hole: RETRY with the need that names the replacement,
+/// nothing mapped, and the kernel makes the call again once the replacement has ended.
+#[test]
+fn a_large_map_into_a_range_being_replaced_waits_for_the_replacement() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 100;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let small = w.vmo(2, JobId::ROOT);
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("a large mapping is planned");
+    while !ksys::tables_step(&mut pctx!(w), &mut plan).unwrap() {}
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    // a replacement over a hole in the middle of the range the large mapping wants
+    let call = ksys::process_replace_begin(
+        &mut c,
+        [ph, small, VA + 0x20_0000, 0, 2 * 4096, R | REPLACE],
+    )
+    .expect("begins over a hole");
+    c.machine.held_off.clear();
+    let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut c).expect("handled");
+    assert_eq!(r.unwrap_err().0, Status::Retry);
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    assert!(
+        c.procs[&2].aspace.held_ref().regions_info().is_empty(),
+        "nothing was mapped"
+    );
+}
+
+/// NR6: a clone into a range of the target that a replacement reserves (a hole of it) waits for the replacement: RETRY with the need that names it, the child
+/// VMO of a SNAPSHOT undone, and after the replacement's abort the same clone is made.
+#[test]
+fn a_clone_into_a_range_being_replaced_waits_for_the_replacement() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let v = w.vmo(2, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 2 * 4096, R | W]);
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    // the target has nothing at VA: the replacement reserves a hole
+    let call = ksys::process_replace_begin(&mut c, [ph, n, VA, 0, 2 * 4096, R | REPLACE])
+        .expect("begins over a hole");
+    c.machine.held_off.clear();
+    for mode in [abi::clone_mode::SHARE, abi::clone_mode::SNAPSHOT] {
+        assert_eq!(
+            proc_call(nr::PROCESS_CLONE_REGION, [ph1, ph, VA, mode, 0, 0], &mut c)
+                .expect("handled")
+                .unwrap_err()
+                .0,
+            Status::Retry,
+            "mode {mode}"
+        );
+        assert_eq!(c.machine.held_off, vec![(2, call.token)], "mode {mode}");
+        c.machine.held_off.clear();
+    }
+    ksys::process_replace_abort(&mut c, &call);
+    proc_call(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+        &mut c,
+    )
+    .expect("handled")
+    .expect("the clone is made once the replacement is given up");
 }
 
 #[test]

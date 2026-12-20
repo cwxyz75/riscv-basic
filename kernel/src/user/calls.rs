@@ -1127,8 +1127,8 @@ fn replace_section<R>(
 
 /// `process_map` with REPLACE (T306, NT's `MEM_REPLACE_PLACEHOLDER`): a large mapping's page tables in slices first (as `process_map_call`), then the
 /// regions in the range are marked replacing under the target's lock (every check is there; the handle resolved first, T335), their translations go a batch at a time under the
-/// target's lock with a shootdown before it is let go and the switch point between batches (a sibling that touches the range meanwhile maps the old
-/// page again, and the pass starts over), and the swap is one section: a sibling sees the old mapping or the new one, never a hole. A refusal anywhere
+/// target's lock with a shootdown before it is let go and the switch point between batches (a map, a clone or a fault that meets the range meanwhile waits for the
+/// REPLACE's end: the range is reserved, NR6), and the swap is one section: a sibling sees the old mapping or the new one, never a hole. A refusal anywhere
 /// puts the old regions back as they were (all or nothing, KERNEL-V1-SPEC 3.5 as amended 2026-11-30).
 #[inline(never)]
 fn process_replace_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
@@ -1168,14 +1168,12 @@ fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> 
             }
             Err(e) => break Err(e),
         }
-        match replace_section(cx, Some(&a), call.tpid, |c| {
-            Ok(ksys::process_replace_end(c, &a, &call))
-        }) {
-            Ok(Some(r)) => break r,
-            Ok(None) => irq::window(), // (a page came back: clear again)
-            Err(e) => break Err(e),
-        }
+        // (NR6: the range is reserved, so nothing came back while the pass ran: the end follows the one pass)
+        break replace_section(cx, Some(&a), call.tpid, |c| {
+            ksys::process_replace_end(c, &a, &call)
+        });
     };
+    super::spaceop::count_replace(call.passes());
     if r.is_err() {
         // (the old regions as they were; a target that ended is its teardown's)
         let _ = replace_section(cx, None, call.tpid, |c| {

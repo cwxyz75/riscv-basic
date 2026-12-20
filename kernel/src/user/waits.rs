@@ -1179,7 +1179,8 @@ pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
 }
 
 /// What a RETRY of a call that **cannot be made again** (its request was sent: `channel_call`'s reply half, `channel_reply_wait`'s wait half) asked for, waited for
-/// with the thread's own need, as the trap's remake loop waits (`trap::need_restart`): a page of a pager's VMO, a walk's fence, a bounded look's preemption point.
+/// with the thread's own need, as the trap's remake loop waits (`trap::need_restart`): a page of a pager's VMO, a walk's fence, a bounded look's preemption point,
+/// the end of a REPLACE that holds the range a copy meets (NR6).
 /// `Ok`: look again. `Err`: the call's answer (the pager's failure, INTERRUPTED for an interrupt or a kill). A RETRY with **no need** is a bug (a copy that stops
 /// for a page, a fence or a look always posts one, and nothing else answers RETRY here): it is BAD_STATE (the kernel has no IO_ERROR status), never RETRY, which the caller could not tell from "send the
 /// request again" (NR1).
@@ -1216,10 +1217,17 @@ fn need_wait_in_call() -> Result<(), Status> {
             }
             Ok(())
         }
-        // (a copy to or from user memory never holds a call of the space off)
-        kcore::aspace::NeedKind::SpaceOp { .. } => {
-            debug_assert!(false, "a space call's need after a request was sent (NR1)");
-            Err(Status::BadState)
+        // (NR6: a copy into or out of a range a REPLACE of the caller's own space holds: wait for the REPLACE's end, lending it the priority, and copy again. A
+        // kill ends the thread; an interrupt answers INTERRUPTED, as for any wait of the call)
+        kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            match super::spaceop::wait(pid, token, true) {
+                super::spaceop::Waited::Remake => Ok(()),
+                super::spaceop::Waited::Interrupted | super::spaceop::Waited::Killed => {
+                    Err(Status::Interrupted)
+                }
+                // (the REPLACE is the caller's own call: never reached, and a sleep for itself would never end)
+                super::spaceop::Waited::Own => Err(Status::BadState),
+            }
         }
     }
 }

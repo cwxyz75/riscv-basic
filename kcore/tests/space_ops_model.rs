@@ -8,11 +8,18 @@
 //! orphan of a **killed** unmapper (or `OP_ORPHAN`). At the end every actor has finished (a sleeper that is never woken is the failure), no operation is left, a
 //! REPLACE over the whole window adopts the orphans (an abort gives them back as orphans; the swap takes them), and an unmap over them clears them.
 //!
+//! NR6 (OD419): a REPLACE reserves its whole range, holes and all. Mappers (a `map_region` of a few pages, as `process_map` and `process_clone_region` make them) and
+//! faulters (a read of one page) race the REPLACEs: one that meets a range a live REPLACE reserves is refused with the REPLACE's token (a map: `Held`, `refused_by`; a
+//! fault on a page of a region the REPLACE holds: `Fenced`, with the need `SpaceOp` posted) and sleeps on it like any other refused call. A map that succeeds never
+//! overlaps a live REPLACE's range, the clearing pass of a REPLACE only moves forward (it is never started again), and the swap finds no translation in its range
+//! (`replace_swap_in`'s debug assertion), which a fault that mapped a page there would have left. The mutation checks by hand: drop the reservation check of
+//! `map_region_obj`, and the model reports a map inside a replaced range; drop the fault's wait, and the swap's assertion fires.
+//!
 //! Mutation checks (each must be caught by the model): an end that forgets to detach its sleepers, and a killed unmapper that does not end its operation.
 mod common;
 use common::{FakeMem, Rng};
 use kcore::aspace::{
-    AddressSpace, Gone, OpKind, ProtectError, RegionError, VmoRef, Vmos, OP_ORPHAN,
+    Access, AddressSpace, Gone, OpKind, ProtectError, RegionError, VmoRef, Vmos, OP_ORPHAN,
 };
 use kcore::fence::{self, Sleepers, VecSleepers, BATCH};
 use kcore::frame::FrameDb;
@@ -40,6 +47,10 @@ enum Call {
     Unmap,
     Replace,
     Protect,
+    /// NR6: a map of a few pages (any range of the window).
+    Map,
+    /// NR6: a fault, a read of one page.
+    Fault,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +84,10 @@ struct World {
     mutation: Mutation,
     refusals: u32,
     wakes: u32,
+    /// Maps that succeeded and faults that were held off by a REPLACE (the positive controls).
+    maps: u32,
+    faults_held: u32,
+    maps_held: u32,
 }
 
 fn rw() -> Perms {
@@ -124,6 +139,9 @@ fn world(seed: u64, mutation: Mutation, rng: &mut Rng) -> World {
         mutation,
         refusals: 0,
         wakes: 0,
+        maps: 0,
+        faults_held: 0,
+        maps_held: 0,
     }
 }
 
@@ -140,10 +158,12 @@ impl World {
             return;
         }
         act.calls_left -= 1;
-        act.call = match rng.below(5) {
+        act.call = match rng.below(9) {
             0 | 1 => Call::Unmap,
             2 | 3 => Call::Replace,
-            _ => Call::Protect,
+            4 => Call::Protect,
+            5 | 6 => Call::Map,
+            _ => Call::Fault,
         };
         let s = rng.below(WIN);
         let n = 1 + rng.below((WIN - s).min(10));
@@ -193,11 +213,97 @@ impl World {
         Ok(())
     }
 
+    /// The ranges the running REPLACEs reserve.
+    fn live_replaces(&self) -> Vec<(u64, u64)> {
+        self.actors
+            .iter()
+            .filter(|x| x.call == Call::Replace && matches!(x.phase, Phase::Running(_)))
+            .map(|x| {
+                (
+                    BASE + x.range.0 * PAGE,
+                    BASE + (x.range.0 + x.range.1) * PAGE,
+                )
+            })
+            .collect()
+    }
+
     fn step(&mut self, i: usize, rng: &mut Rng) -> Result<(), String> {
         let (s, n) = self.actors[i].range;
         let (start, len) = (BASE + s * PAGE, n * PAGE);
         match (self.actors[i].call, self.actors[i].phase) {
             (_, Phase::Done | Phase::Asleep(..)) => {}
+            (Call::Map, Phase::Idle) => {
+                let live = self.live_replaces();
+                let v = self.vmos.vr(self.vid);
+                self.a.take_refused_by();
+                match self
+                    .a
+                    .map_region(&mut self.vmos, start, n.min(3), v, 0, rw())
+                {
+                    Ok(()) => {
+                        if live
+                            .iter()
+                            .any(|&(a, b)| start < b && start + n.min(3) * PAGE > a)
+                        {
+                            return Err(format!(
+                                "a map of {start:#x}.. landed inside a range a live REPLACE reserves: {live:x?}"
+                            ));
+                        }
+                        self.maps += 1;
+                        self.arm(i, rng);
+                    }
+                    Err(RegionError::Held) => {
+                        let t = self.a.take_refused_by();
+                        if !live
+                            .iter()
+                            .any(|&(a, b)| start < b && start + n.min(3) * PAGE > a)
+                        {
+                            return Err(
+                                "a map was held off by a range no live REPLACE reserves".into()
+                            );
+                        }
+                        self.maps_held += 1;
+                        self.sleep_on(i, t);
+                    }
+                    // (an overlap with a region, or a window past the VMO: judged against the state the REPLACE left)
+                    Err(_) => self.arm(i, rng),
+                }
+            }
+            (Call::Fault, Phase::Idle) => {
+                let live = self.live_replaces();
+                match self.a.handle_fault(
+                    &mut self.mm,
+                    &mut self.vmos,
+                    &mut self.jobs,
+                    start,
+                    Access::Read,
+                ) {
+                    Err(kcore::aspace::FaultError::Fenced) => {
+                        let need = self
+                            .vmos
+                            .take_need()
+                            .ok_or("a fenced fault posted no need")?;
+                        let kcore::aspace::NeedKind::SpaceOp { token, .. } = need.kind() else {
+                            return Err(format!("a fault was held off with a need that is not a REPLACE's: {need:?}"));
+                        };
+                        if self.a.live_token(token).is_none() {
+                            return Err("a fault waits for an operation that is not live".into());
+                        }
+                        if !live.iter().any(|&(a, b)| start >= a && start < b) {
+                            return Err(
+                                "a fault was held off at an address no live REPLACE reserves"
+                                    .into(),
+                            );
+                        }
+                        self.faults_held += 1;
+                        self.sleep_on(i, token);
+                    }
+                    _ => {
+                        let _ = self.vmos.take_need();
+                        self.arm(i, rng);
+                    }
+                }
+            }
             (Call::Protect, Phase::Idle) => {
                 let mut mem = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
                 match self.a.protect_begin_in(&mut mem, start, len, Perms::R) {
@@ -290,9 +396,14 @@ impl World {
             }
             (Call::Replace, Phase::Running(tok)) => {
                 let end = start + len;
-                let mut cursor = self.actors[i].cursor;
+                let before = self.actors[i].cursor;
+                let mut cursor = before;
                 self.a
                     .replace_clear_step(&mut self.mm, &mut cursor, end, 2, 64);
+                // (the one clearing pass only moves forward: nothing can map into the range, so it never has to start again)
+                if cursor < before {
+                    return Err("a REPLACE's clearing pass went back".into());
+                }
                 self.actors[i].cursor = cursor;
                 if cursor >= end {
                     let mut mem = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
@@ -305,8 +416,8 @@ impl World {
                     )
                     .vmos
                     .vr(self.vid);
-                    // (a replacement over a hole reserves nothing: another call may make a region in it before the swap, which the swap's checks refuse as `Busy`: the call
-                    // gives up and its caller makes it again, until NR6 reserves the hole; every other refusal is a failure of the model)
+                    // (the range is reserved, holes and all: nothing was mapped into it since the begin, so the checks of the swap never refuse; a call that gives up
+                    // does so for its own reason, here at random)
                     let swapped = if rng.chance(30) {
                         None
                     } else {
@@ -315,14 +426,13 @@ impl World {
                             .replace_prepare_in(&mut mem, (start, len, tok), (v, 0), rw())
                         {
                             Ok(fam) => Some(fam),
-                            Err(RegionError::Busy) => None,
                             Err(e) => return Err(format!("replace prepare: {e:?}")),
                         }
                     };
                     match swapped {
                         Some(fam) => self.a.replace_swap_in(
                             &mut mem,
-                            (start, end),
+                            (start, end, tok),
                             (v, 0, 0, fam),
                             (rw(), rw()),
                         ),
@@ -332,7 +442,9 @@ impl World {
                     self.arm(i, rng);
                 }
             }
-            (Call::Protect, Phase::Running(_)) => unreachable!("a protect holds no operation"),
+            (Call::Protect | Call::Map | Call::Fault, Phase::Running(_)) => {
+                unreachable!("a protect, a map and a fault hold no operation")
+            }
         }
         Ok(())
     }
@@ -393,7 +505,7 @@ impl World {
 }
 
 /// One run: `Ok` when every invariant held and every actor finished.
-fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32), String> {
+fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32, u32, u32, u32), String> {
     let mut rng = Rng::new(seed);
     let mut w = world(seed, mutation, &mut rng);
     for i in 0..w.actors.len() {
@@ -462,17 +574,27 @@ fn run(seed: u64, mutation: Mutation) -> Result<(u32, u32), String> {
             return Err(format!("seed {seed}: an unmap left regions or marks"));
         }
     }
-    Ok((w.refusals, w.wakes))
+    Ok((w.refusals, w.wakes, w.maps, w.faults_held, w.maps_held))
 }
 
 #[test]
 fn held_off_calls_wait_for_exactly_the_call_that_holds_them() {
-    let (mut refusals, mut wakes) = (0, 0);
+    let (mut refusals, mut wakes, mut maps, mut faults, mut maps_held) = (0, 0, 0, 0, 0);
     for seed in 1..=200u64 {
-        let (r, k) = run(seed, Mutation::None).unwrap_or_else(|e| panic!("{e}"));
+        let (r, k, m, f, h) = run(seed, Mutation::None).unwrap_or_else(|e| panic!("{e}"));
         refusals += r;
         wakes += k;
+        maps += m;
+        faults += f;
+        maps_held += h;
     }
+    // (NR6's positive controls: maps were made, and faults were held off by a REPLACE's reservation)
+    assert!(maps > 50, "only {maps} maps succeeded in 200 runs");
+    assert!(faults > 5, "only {faults} faults met a REPLACE in 200 runs");
+    assert!(
+        maps_held > 5,
+        "only {maps_held} maps were held off by a REPLACE's range in 200 runs"
+    );
     // (the positive control: the runs did make calls wait, and each was woken by its holder's end)
     assert!(
         refusals > 100,
