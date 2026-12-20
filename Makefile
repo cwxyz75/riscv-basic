@@ -1,4 +1,9 @@
 KERNEL_TARGET := riscv64gc-unknown-none-elf
+# User space (DL2) is built on its own pinned nightly for our own target (`targets/`), into its own target directory (`init/.cargo/config.toml`).
+USER_TARGET   := riscv64gc-unknown-riscv-os
+USER_DIR      := target/user/$(USER_TARGET)
+# The nightly user space is pinned to (`init/rust-toolchain.toml`): Miri runs on the same one.
+MIRI_TOOLCHAIN := $(shell sed -n 's/^channel *= *"\(.*\)"/\1/p' init/rust-toolchain.toml)
 HOME_ELF      := target/$(KERNEL_TARGET)/debug/home-kernel
 QEMU          := qemu-system-riscv64
 QEMU_FLAGS    := -machine virt -nographic -bios default
@@ -50,7 +55,9 @@ lint-host:
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
-	cd init && cargo clippy -p rt -p oslibc -p init -- -D warnings
+	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
+	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
+	scripts/user_cargo.sh clippy --no-deps -p rt -p oslibc -p init -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
@@ -142,7 +149,7 @@ OS_RTLATE_IRQOFF_ELF := target/os-fault-rtlate-irqoff/$(KERNEL_TARGET)/debug/ker
 # The user programs (init, crash) are built for the no-FPU user target and embedded in the
 # kernel image, so they must exist before the kernel is built.
 os-user:
-	cd init && cargo build
+	scripts/user_cargo.sh build
 
 # Only the normal kernel (what the smoke boot needs); `kernel` adds the fail-demo and round-robin builds.
 kernel-main: os-user
@@ -728,8 +735,8 @@ os-models-shuttle-runs-hot:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
-# Miri needs a nightly toolchain with the miri component (rustup toolchain install
-# nightly --profile minimal --component miri); CI runs it, `make check` does not.
+# Miri needs a nightly toolchain with the miri component: the pin of `init/rust-toolchain.toml` (DL2: one nightly for user space and Miri; `rustup toolchain
+# install <pin> --profile minimal --component miri --component rust-src`); CI runs it, `make check` does not.
 # Of kcore, only the unit tests and the frame-database model run under Miri: the page-table and
 # address-space model tests are minutes slow there, and kcore forbids unsafe code,
 # so Miri has little to find in them (the fake memory in the tests is safe code too).
@@ -748,23 +755,23 @@ MIRI_SHARDS := os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6
 os-miri:
 	$(MAKE) $(MIRI_SHARDS)
 os-miri-1:
-	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_1)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_1)) --target-dir target/miri
 os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
-	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
 os-miri-3:
-	cargo +nightly miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
-	cargo +nightly miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
-	cargo +nightly miri test -p ksys --doc --target-dir target/miri
-	cargo +nightly miri test -p klock --target-dir target/miri
-	cargo +nightly miri test -p iommucore --lib $(addprefix --test ,$(MIRI_IOMMU_3)) --target-dir target/miri
-	cargo +nightly miri test -p iommucore --doc --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --doc --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p klock --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore --lib $(addprefix --test ,$(MIRI_IOMMU_3)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore --doc --target-dir target/miri
 os-miri-4:
-	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_4)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_4)) --target-dir target/miri
 os-miri-5:
-	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_5)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_5)) --target-dir target/miri
 os-miri-6:
-	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_6)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_6)) --target-dir target/miri
 
 # Tier 1 (smoke, OD83): the whole suite once, on the default (AIA) machine at four harts. The normal
 # kernel at four harts is also the fastest full run (35 s: waits overlap).
@@ -844,12 +851,12 @@ os-ktest-big-threads: os-user
 OS_KREL_ELF := target/os-krelease/$(KERNEL_TARGET)/release/kernel
 # (in two slices, `OS_KSLICE=0/2` here and `1/2` in `os-ktest-release-2`: cancelled at 10 minutes, run 50497388016; TESTING.md, Budgets)
 os-ktest-release:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
 	OS_KSLICE=0/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
 os-ktest-release-2:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
 	OS_KSLICE=1/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
@@ -858,17 +865,17 @@ os-ktest-release-2:
 OS_KRC_ELF := target/os-krc/$(KERNEL_TARGET)/release/kernel
 # (in two slices, `OS_KSLICE=0/2` here, with the checks of the images, and `1/2` in `os-ktest-release-content-2`; TESTING.md, Budgets)
 os-ktest-release-content:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	python3 scripts/check_pie.py --self-test
-	python3 scripts/check_pie.py target/$(KERNEL_TARGET)/release
+	python3 scripts/check_pie.py $(USER_DIR)/release
 	# AB7: no program makes a system call of its own (only the test programs `crash` and `suite` plant them)
 	python3 scripts/check_ecall.py --self-test
-	python3 scripts/check_ecall.py target/$(KERNEL_TARGET)/release
+	python3 scripts/check_ecall.py $(USER_DIR)/release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
 	OS_RELEASE_SUITE=1 OS_KSLICE=0/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
 os-ktest-release-content-2:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
 	OS_RELEASE_SUITE=1 OS_KSLICE=1/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
@@ -879,15 +886,15 @@ OS_SHUF_ELF := target/os-shuffle/$(KERNEL_TARGET)/release/kernel
 OS_NOENTRY_ELF := target/os-fault-entry/$(KERNEL_TARGET)/debug/kernel
 # (in two slices, `OS_KSLICE=0/2` here and `1/2` in `os-ktest-shuffle-2`: 7 minutes of boot in a job of 10, red run 50431842414; TESTING.md, Budgets)
 os-ktest-shuffle:
-	cd init && ABI_SHUFFLE_SEED=ab8-seed cargo build --release
+	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
 	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
 	OS_KSLICE=0/2 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-shuffle-2:
-	cd init && ABI_SHUFFLE_SEED=ab8-seed cargo build --release
+	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
 	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
 	OS_KSLICE=1/2 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-entry-neg:
-	cd init && cargo build
+	scripts/user_cargo.sh build
 	cd kernel && cargo build --features fault-skip-entry-check --target-dir ../target/os-fault-entry
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOENTRY_ELF) child_faults_are_contained
 
@@ -989,7 +996,7 @@ os-boot-test-rr: kernel
 # what a real release would be: optimisation and assertions can each hide or expose bugs.
 OS_REL_ELF := target/os-release/$(KERNEL_TARGET)/release/kernel
 os-boot-test-release:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --target-dir ../target/os-release
 	python3 scripts/os_boot_test.py $(OS_REL_ELF)
 	OS_SMP=4 python3 scripts/os_boot_test.py $(OS_REL_ELF)
@@ -1198,7 +1205,7 @@ os-run: os-interactive
 OS_RELEASE_ELF := target/os-release-run/$(KERNEL_TARGET)/release/kernel
 
 os-release:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --no-default-features --features release --target-dir ../target/os-release-run
 
 os-release-run: os-release
@@ -1383,7 +1390,7 @@ os-boot-test-checked:
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 	smp=$$(python3 scripts/host_cores.py --cap 8 "os-boot-test-checked: the eight-hart kernel-only boot") && OS_SHARD=k OS_SMP=$$smp python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 os-kchecked-build:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --profile release-checked --target-dir ../target/os-kchecked
 
 # KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`CHAOS_SEEDS=1..20` by default: about 10 seeds fit a two-hour piece on a 4-core runner (OD183), so 20 fit the 300-minute overnight job; a larger range is run as pieces);
@@ -1392,7 +1399,7 @@ os-kchecked-build:
 CHAOS_SEEDS ?= 1..20
 OS_CHAOS_ELF := target/os-chaos/$(KERNEL_TARGET)/debug/kernel
 os-chaos:
-	cd init && cargo build
+	scripts/user_cargo.sh build
 	cd kernel && cargo build --features chaos --target-dir ../target/os-chaos
 	python3 scripts/chaos.py $(OS_CHAOS_ELF) "$(CHAOS_SEEDS)"
 

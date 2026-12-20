@@ -1155,6 +1155,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "channel_read"
         | "channel_reply"
         | "channel_call"
+        | "channel_call_resume"
         | "event_signal"
         | "timer_set"
         | "timer_cancel"

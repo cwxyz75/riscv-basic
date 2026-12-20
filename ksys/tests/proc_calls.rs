@@ -7431,3 +7431,97 @@ fn a_clone_of_a_writable_region_of_a_sealed_vmo_is_refused() {
     );
     assert!(!region(&w, 2, VA).max_perms.write);
 }
+
+/// T384 (review F-C): a protect to execute by a job outside the policy marks the ancestors of the region's VMO as seen executing (`protect_exec_view`), so that a job
+/// that gets the bit afterwards does not write them. (The same mark at a map, a clone and a REPLACE is made again by the map's own mark first, which no deterministic
+/// sequence tells apart: the redundant calls are for the race with a policed write.)
+#[test]
+fn a_raise_to_execute_outside_the_policy_closes_the_ancestors_to_a_job_that_gets_the_bit() {
+    let (mut w, ph) = world();
+    let len = 4096;
+    let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+    let c = child_of(&mut w, v, len, abi::child_flags::PRIVATE);
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    buffer_in_p1(&mut w);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied,
+        "the raise is older than the bit"
+    );
+}
+
+/// T384 (review F-C): a seal of a region that was never written (a writable ceiling only) leaves its VMO unmarked, and of one a job under the policy could write marks
+/// it (`seal_vmo`'s `note_writable_gone`).
+#[test]
+fn a_seal_marks_a_vmo_only_when_a_mapping_of_it_could_write() {
+    let len = 4096;
+    for writable in [false, true] {
+        let (mut w, ph) = world();
+        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+        let (c, _) = w.ok(
+            nr::VMO_CREATE_CHILD,
+            [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+        );
+        let c = c.unwrap();
+        // (a mapping older than the bit: a policed map of it writable would mark by itself)
+        let perms = if writable { W | R } else { R };
+        w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, perms]);
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        w.procs[&2].aspace.held_mut().set_meter(sub);
+        // (the mapping stays: it is the seal that marks, not an unmap)
+        w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+        let r = w.call(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, X | R]);
+        if writable {
+            assert_eq!(r.expect_err("marked").0, Status::AccessDenied, "written");
+        } else {
+            r.expect("a region that was never written leaves no mark");
+        }
+    }
+}
+
+/// T384 (review F-C): a REPLACE that drops a mapping that could write marks its VMO (`replace_drop_old_in`'s `note_writable_gone`), a mapping older than the bit.
+#[test]
+fn a_replace_that_drops_a_writable_mapping_marks_its_vmo() {
+    let (mut w, ph) = world();
+    let len = 4096;
+    let (a, _) = w.vmo_and_id(1, JobId::ROOT);
+    let (b, _) = w.vmo_and_id(1, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, a, VA, 0, len, W | R]);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    let a_x = exec_read_only(&mut w, a);
+    w.ok(nr::PROCESS_MAP, [ph, b, VA, 0, len, R | REPLACE]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, a_x, VA + 0x10_0000, 0, len, X | R]),
+        Status::AccessDenied,
+        "the replaced mapping could write"
+    );
+}
+
+/// T384 (review F-A, pinned as it is): a child made of a VMO that a mapping of a job outside the policy writes at that moment is marked for good: a job that gets the bit
+/// is refused it executable, also after the writer unmapped. (The conservative rule of `inherit_code_mark`; the spec amendment states it.)
+#[test]
+fn a_child_of_what_an_outside_job_writes_stays_marked_after_the_writer_unmaps() {
+    let (mut w, ph) = world();
+    let len = 4096;
+    let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, W | R]);
+    let c = child_of(&mut w, v, len, abi::child_flags::SNAPSHOT);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA, 0, len, X | R]),
+        Status::AccessDenied
+    );
+    // a child made after the writer left is not marked
+    let c2 = child_of(&mut w, v, len, abi::child_flags::SNAPSHOT);
+    w.ok(nr::PROCESS_MAP, [ph, c2, VA, 0, len, X | R]);
+}
