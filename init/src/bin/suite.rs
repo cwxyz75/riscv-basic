@@ -7415,27 +7415,42 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         nap(5)?;
         ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
         nap(5)?;
-        // (SFU3: the measurement the decision of OD304 rests on: the instructions of a stop and a continue of a blocked process, each of which scans every hart's
-        // published process, at this many harts)
-        let per = instr_per_op(8, || {
-            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P again");
-            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P again");
-            Ok(())
-        })?;
-        println!("##BENCH attention_stop_continue_{harts}harts {per} instr");
         ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
         wait_ended(p, 1000)
     })();
     let (k1, f1) = (all(316, harts), all(317, harts));
-    disband(&mut spinners);
     sys::handle_close(p);
     sys::handle_close(mine);
+    // (SFU3: the measurement the decision of OD304 rests on: the instructions of a stop and a continue of a blocked process, each of which scans every hart's
+    // published process, at this many harts. After the counters above were read and on a process of its own: eight back-to-back pairs, no nap between, wake P's thread
+    // each time, and a call that finds it running on a hart (a host that stalls that hart's vCPU in the middle of its few instructions) rightly kicks that hart, which is
+    // not the kick the check above is about)
+    let bench = (|| -> Outcome {
+        if r.is_err() {
+            return Ok(());
+        }
+        let (p2, mine2) = launch(16)?;
+        nap(10)?; // (it has run and blocked)
+        let per = instr_per_op(8, || {
+            ensure_eq!(st(sys::process_suspend(p2)), Some(S::Ok), "stop P again");
+            ensure_eq!(st(sys::process_resume(p2)), Some(S::Ok), "continue P again");
+            Ok(())
+        });
+        let ended = st(sys::process_kill(p2, -7)) == Some(S::Ok) && wait_ended(p2, 1000).is_ok();
+        sys::handle_close(p2);
+        sys::handle_close(mine2);
+        let per = per?;
+        ensure!(ended, "P again ended");
+        println!("##BENCH attention_stop_continue_{harts}harts {per} instr");
+        Ok(())
+    })();
+    disband(&mut spinners);
     r?;
     ensure!(
         k1 == k0 && f1 == f0,
         "a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q, and the idle ones, were not to be told"
     );
-    Ok(())
+    bench
 }
 
 /// SFU3 (KSC2, K6): a hart that has stopped running a process publishes none, so a kill of that process sends it nothing. A process runs a counting thread on
@@ -15070,6 +15085,10 @@ static SO_GO: AtomicU32 = AtomicU32::new(0);
 static SO_BEGUN: AtomicU32 = AtomicU32::new(0);
 static SO_STOP: AtomicU32 = AtomicU32::new(0);
 static SO_DELAY: AtomicU64 = AtomicU64::new(0);
+/// Set for the priority runs: the holder's call pauses at the kernel's hook (`debug_stat` 431 to 434; an unmap's after its begin, a REPLACE's after its first clearing
+/// step), so that the order is certain: the busy threads start only once the holder is inside its call, and it is released once the waiter has joined its list (the lend
+/// alone lets it run then).
+static SO_HOOK: AtomicU32 = AtomicU32::new(0);
 static SO_HOLD_ST: AtomicU64 = AtomicU64::new(99);
 static SO_WAIT_ST: AtomicU64 = AtomicU64::new(99);
 const SO_UNMAP: u64 = 1;
@@ -15148,6 +15167,9 @@ extern "C" fn so_holder(kind: usize) -> ! {
     while SO_GO.load(Ordering::SeqCst) == 0 {
         core::hint::spin_loop();
     }
+    if SO_HOOK.load(Ordering::SeqCst) != 0 {
+        sys::debug_stat(431);
+    }
     SO_BEGUN.store(1, Ordering::SeqCst);
     SO_HOLD_ST.store(so_call(kind as u64), Ordering::SeqCst);
     sys::thread_exit(0)
@@ -15212,6 +15234,8 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
     SO_HOLD_ST.store(99, Ordering::SeqCst);
     SO_WAIT_ST.store(99, Ordering::SeqCst);
     let joins = sys::debug_stat(421);
+    let paused0 = sys::debug_stat(433);
+    SO_HOOK.store(hogs as u32, Ordering::SeqCst);
     let mut threads = Vec::new();
     let run = (|| -> Outcome {
         threads.push(new_thread(so_holder, holder as usize)?);
@@ -15220,7 +15244,13 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
         }
         SO_GO.store(1, Ordering::SeqCst);
         if hogs {
-            while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+            // (the holder is inside its call, paused at the hook: its range is held, the first of its steps made)
+            let hooked = sys::clock_get() + 20_000;
+            while sys::debug_stat(433) == paused0 {
+                ensure!(
+                    sys::clock_get() < hooked,
+                    "the holder's call never reached the kernel's pause (debug_stat 433)"
+                );
                 inv_sleep(1);
             }
             let harts = job_use(root_job()?, R::Processors)?.0;
@@ -15232,7 +15262,13 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
             // finishing while the hogs still run)
         }
         let deadline = sys::clock_get() + 20_000;
+        let mut released = !hogs;
         while SO_WAIT_ST.load(Ordering::SeqCst) == 99 && sys::clock_get() < deadline {
+            // (the waiter has joined the holder's list and lent it its priority: the holder is let go, and only the lend gets it onto a hart among the busy threads)
+            if !released && sys::debug_stat(421) > joins {
+                sys::debug_stat(434);
+                released = true;
+            }
             inv_sleep(1);
         }
         SO_STOP.store(1, Ordering::SeqCst);
@@ -15246,10 +15282,15 @@ fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64,
         Ok(())
     })();
     SO_STOP.store(1, Ordering::SeqCst);
+    // (whatever the run did, the holder is let go and the hook's arming is not left for another call)
+    if hogs {
+        sys::debug_stat(434);
+    }
     for t in threads {
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
         sys::handle_close(t);
     }
+    SO_HOOK.store(0, Ordering::SeqCst);
     run?;
     Ok((
         SO_WAIT_ST.load(Ordering::SeqCst),
@@ -15399,54 +15440,61 @@ fn a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it() -> Outcome
 }
 
 /// The priority test's negative control: the holder at 5 with the busy threads at 20 (one more than harts) and **no waiter** does not get on a hart: its call is
-/// still under way after 1.5 s. So the lend of `a_holder_of_a_range_runs_at_its_waiters_priority` is what lets it finish, not the scheduler's goodwill. A run in
-/// which the holder had finished before the busy threads were made proves nothing and is made again (five times at most).
+/// still under way after 1.5 s. So the lend of `a_holder_of_a_range_runs_at_its_waiters_priority` is what lets it finish, not the scheduler's goodwill.
+/// The kernel's pause hook (`debug_stat` 431 to 434) makes the order certain: the busy threads start once the holder is inside its call.
 fn so_holder_alone_is_starved_by_the_busy_threads(p: u64, v: u64, at: u64) -> Outcome {
-    for _ in 0..5 {
-        ensure_eq!(
-            st(sys::process_map(
-                p,
-                v,
-                at,
-                0,
-                KW1_MAP_BYTES,
-                PF_R | PF_W | rt::abi::map_flags::REPLACE
-            )),
-            Some(S::Ok),
-            "make the mapping whole"
-        );
-        for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
-            a.store(0, Ordering::SeqCst);
-        }
-        SO_HOLD_ST.store(99, Ordering::SeqCst);
-        let mut threads = vec![new_thread(so_holder, SO_UNMAP as usize)?];
+    ensure_eq!(
+        st(sys::process_map(
+            p,
+            v,
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE
+        )),
+        Some(S::Ok),
+        "make the mapping whole"
+    );
+    for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+        a.store(0, Ordering::SeqCst);
+    }
+    SO_HOLD_ST.store(99, Ordering::SeqCst);
+    // (the holder pauses inside its call at the kernel's hook: the busy threads start only then, so the holder certainly began)
+    SO_HOOK.store(1, Ordering::SeqCst);
+    let paused0 = sys::debug_stat(433);
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(so_holder, SO_UNMAP as usize)?);
         SO_GO.store(1, Ordering::SeqCst);
-        while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+        let by = sys::clock_get() + 20_000;
+        while sys::debug_stat(433) == paused0 {
+            ensure!(
+                sys::clock_get() < by,
+                "the holder's call never reached the kernel's pause (debug_stat 433)"
+            );
             inv_sleep(1);
         }
         let harts = job_use(root_job()?, R::Processors)?.0;
         for _ in 0..harts + 1 {
             threads.push(new_thread(so_hog, 0)?);
         }
-        let unfinished = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        // (released: it runs on only if a hart is its to take)
+        sys::debug_stat(434);
         inv_sleep(1_500);
-        let still = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
-        SO_STOP.store(1, Ordering::SeqCst);
-        for t in threads {
-            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
-            sys::handle_close(t);
-        }
-        if unfinished {
-            ensure!(
-                still,
-                "the holder at 5 finished its call in 1.5 s with the busy threads at 20 on every hart and no waiter lending to it"
-            );
-            return Ok(());
-        }
+        ensure!(
+            SO_HOLD_ST.load(Ordering::SeqCst) == 99,
+            "the holder at 5 finished its call in 1.5 s with the busy threads at 20 on every hart and no waiter lending to it"
+        );
+        Ok(())
+    })();
+    SO_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat(434);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
     }
-    Err(detail(
-        "in five runs the holder had finished its call before the busy threads were made",
-    ))
+    SO_HOOK.store(0, Ordering::SeqCst);
+    run
 }
 
 /// NR5, the lend: a holder at 5 that busy threads at 20 (one more than harts) keep off every hart still finishes, because the waiter that it holds off lends it
@@ -15476,7 +15524,13 @@ fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
     let (v, at) = kw1_mapping(p)?;
     let run = (|| -> Outcome {
         let adopted0 = sys::debug_stat(422);
-        for delay in [0u64, 1, 2, 3, 5, 8, 2, 4, 6, 10, 1, 3, 12, 7] {
+        // (the first run is the positive control: the kernel's hook stops the unmapper after it has marked its regions dying and before its first step, so the kill is certain to
+        // land inside the call; the others kill it after a delay in ms, wherever that lands, and judge only what must hold wherever it lands)
+        for (run, delay) in [0u64, 0, 1, 2, 3, 5, 8, 2, 4, 6, 10, 1, 3, 12, 7]
+            .into_iter()
+            .enumerate()
+        {
+            let hooked = run == 0;
             let (child, ch) = launch(173)?;
             let d = ok(sys::handle_duplicate(p, Rights::SAME.0), "duplicate")?.a1 as u64;
             let mut rec = [0u8; 16];
@@ -15490,11 +15544,35 @@ fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
             wait_signal(ch, sig::READABLE, 3000, "the unmapper has its target")?;
             let mut b = [0u8; 4];
             sys::channel_read(ch, b.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+            let paused0 = sys::debug_stat(433);
+            if hooked {
+                sys::debug_stat(432);
+            }
             sys::channel_write(ch, [1u8].as_ptr(), 1, core::ptr::null(), 0);
-            if delay != 0 {
+            if hooked {
+                let by = sys::clock_get() + 20_000;
+                while sys::debug_stat(433) == paused0 {
+                    if sys::clock_get() >= by {
+                        // (nothing is left armed or paused, and the child is not left)
+                        sys::debug_stat(434);
+                        sys::process_kill(child, 0);
+                        let _ = wait_ended(child, 10_000);
+                        sys::handle_close(ch);
+                        sys::handle_close(child);
+                        return Err(detail(
+                            "the unmapper's call never reached the kernel's pause (debug_stat 433)",
+                        ));
+                    }
+                    inv_sleep(1);
+                }
+            } else if delay != 0 {
                 inv_sleep(delay);
             }
             sys::process_kill(child, 0);
+            if hooked {
+                // (the arming is down whatever happened)
+                sys::debug_stat(434);
+            }
             let ended = wait_ended(child, 10_000);
             sys::handle_close(ch);
             sys::handle_close(child);
@@ -15522,15 +15600,14 @@ fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
                 0,
                 "sleepers left linked on an operation of the space"
             );
-            // (the positive control: a kill that landed mid-call left regions that this REPLACE took over; enough runs have been made when one did)
-            if sys::debug_stat(422) > adopted0 {
-                return Ok(());
+            // (the positive control, the hooked run: a kill that landed mid-call left regions that this REPLACE took over)
+            if hooked {
+                ensure!(
+                    sys::debug_stat(422) > adopted0,
+                    "a kill inside the unmap left no dying regions for the REPLACE to adopt (debug_stat 422 did not rise)"
+                );
             }
         }
-        ensure!(
-            false,
-            "in fourteen runs no kill landed in the middle of the unmap (debug_stat 422, the dying regions a REPLACE adopted, did not rise)"
-        );
         Ok(())
     })();
     let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
@@ -26303,9 +26380,13 @@ extern "C" fn nr3_hammer(priority: usize) -> ! {
         }
         sys::thread_exit(0)
     }
+    if NR3_KIND.load(Ordering::SeqCst) == 3 {
+        // (the kill test's holder: the first writeback's walk stops at the kernel's hook with the VMO's mark up, until the test lets it go (`debug_stat` 435 to 437))
+        sys::debug_stat(435);
+    }
     while NR3_STOP.load(Ordering::SeqCst) == 0 {
         let mut rs = [0i32; 3];
-        if NR3_KIND.load(Ordering::SeqCst) == 0 {
+        if matches!(NR3_KIND.load(Ordering::SeqCst), 0 | 3) {
             rs[0] = sys::vmo_write(v, 64, b.as_ptr(), 1).status;
             rs[1] = sys::pager_writeback_begin(p, v, 0, 4096).status;
             rs[2] = sys::pager_writeback_done(p, v, 0, 4096).status;
@@ -26522,14 +26603,15 @@ fn nr3_wait_touch(what: &str) -> Outcome {
 }
 
 /// One run of the kill test: a child process supplies 4 MiB with its own handles (`crash` role 3010), paused by the hook after the first batch; a thread of ours is held
-/// off by the supply's mark on the source; the holder starts, the child is released and killed once it has waited for the holder. Whether the kill ended a wait
-/// (`debug_stat` 427 rose); every end checks that the held-off thread came out (the source's sleepers woken, with the mark down), no sleeper is left linked, the pages
+/// off by the supply's mark on the source; the holder starts, the child is released and killed once it has waited for the holder, which is stopped at the walk hook so that the wait is certain: the kill must end it
+/// (`debug_stat` 427 rises); every end checks that the held-off thread came out (the source's sleepers woken, with the mark down), no sleeper is left linked, the pages
 /// moved stay supplied.
-fn nr3_kill_run() -> Result<bool, Detail> {
+fn nr3_kill_run() -> Outcome {
     let me = me()?;
-    let (pager, ch, v, src) = nr3_rig(0, NR3_PAGES)?;
+    let (pager, ch, v, src) = nr3_rig(3, NR3_PAGES)?;
     let mut threads = Vec::new();
-    let run = (|| -> Result<bool, Detail> {
+    let walks = sys::debug_stat(436);
+    let run = (|| -> Outcome {
         let (p, mine) = launch(3010)?;
         child_ready(p, mine)?;
         let theirs = [
@@ -26575,11 +26657,23 @@ fn nr3_kill_run() -> Result<bool, Detail> {
             "the source's mark did not hold the toucher off (its read returned while the supply was paused)"
         );
         threads.push(new_thread(nr3_hammer, 0)?);
-        inv_sleep(3);
+        // (the holder is in its writeback's walk, stopped at the kernel's hook with the mark up: the supply that goes on meets it, and waits until it is let go)
+        nr3_wait_stat(
+            436,
+            walks,
+            "the holder's writeback never reached the kernel's pause (debug_stat 436)",
+        )?;
         sys::debug_stat(425);
-        let waited = nr3_wait_stat(426, waits, "").is_ok();
-        // (a child whose supply ended first is already gone: the run says nothing)
-        let killed_now = st(sys::process_kill(p, 9)) == Some(S::Ok);
+        nr3_wait_stat(
+            426,
+            waits,
+            "the supply never waited for the holder (debug_stat 426 did not rise)",
+        )?;
+        ensure_eq!(
+            st(sys::process_kill(p, 9)),
+            Some(S::Ok),
+            "kill the supplier inside its wait"
+        );
         wait_ended(p, 20_000)?;
         sys::handle_close(p);
         sys::handle_close(mine);
@@ -26593,9 +26687,16 @@ fn nr3_kill_run() -> Result<bool, Detail> {
             0,
             "fence sleepers left linked after the kill"
         );
-        Ok(killed_now && waited && sys::debug_stat(427) > killed)
+        // (the holder goes on only now: the wait the kill ended was certain to be a wait)
+        sys::debug_stat(437);
+        ensure!(
+            sys::debug_stat(427) > killed,
+            "the kill did not end a supplier's wait (debug_stat 427 did not rise)"
+        );
+        Ok(())
     })();
     NR3_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat(437);
     for t in threads {
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
         sys::handle_close(t);
@@ -26609,19 +26710,9 @@ fn nr3_kill_run() -> Result<bool, Detail> {
 }
 
 /// NR3 (ticket step 4): a supplier killed while it waits for its destination's holder ends its supply on the way out: the source's mark goes, the thread it held off is
-/// woken (once: its one call returns), nothing is left linked. Runs until one kill landed inside a wait (`debug_stat` 427).
+/// woken (once: its one call returns), nothing is left linked. The holder is stopped at the kernel's hook (`debug_stat` 435 to 437), so the supplier is certain to be in its wait when it is killed (`debug_stat` 427 says it was).
 fn a_supplier_killed_in_its_wait_wakes_the_sources_sleepers() -> Outcome {
-    let harts = job_use(root_job()?, R::Processors)?.0;
-    for _ in 0..9 {
-        if nr3_kill_run()? || harts == 1 {
-            return Ok(());
-        }
-    }
-    ensure!(
-        false,
-        "in nine runs no kill ended a supplier's wait (debug_stat 427 did not rise)"
-    );
-    Ok(())
+    nr3_kill_run()
 }
 
 /// NR3 (F1 of the review): a `thread_suspend` of the supplier while it waits for its destination's holder does not stop it inside the wait (it holds the source's
