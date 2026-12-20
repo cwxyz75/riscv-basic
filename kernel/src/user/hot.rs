@@ -292,6 +292,7 @@ fn cold_end(
 ) {
     let r = call_cold(call);
     reply(frame, r);
+    super::trap::no_need_left(0, frame);
     // (CALL3: the id of the call this one kept, or 0)
     frame.set_a3(thread::take_kept());
     settle_handle_table(growth);
@@ -320,6 +321,7 @@ fn wait_cold_end(
         }
     };
     reply(frame, r);
+    super::trap::no_need_left(0, frame);
     settle_handle_table(growth);
     full_tail(frame);
     windows_end();

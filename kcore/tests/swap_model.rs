@@ -162,7 +162,7 @@ impl W {
     /// The need the last access posted: read the page back through the area (begin, the backend's read, done).
     fn bring_back(&mut self) {
         let need = self.vmos.take_need().expect("a need was posted");
-        assert_eq!(need.pager, AREA, "the area the slot names");
+        assert_eq!(u64::from(need.pager), AREA, "the area the slot names");
         // (a full window: the pager answers a write first, which frees a window page; bounded by the window)
         for _ in 0..=WINDOW {
             let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);

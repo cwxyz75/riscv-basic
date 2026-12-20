@@ -572,6 +572,8 @@ fn spawn_plain(
     };
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), ksys::SPAWN_SLICED)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
+        // (NR1: a RETRY that left a need is the record's page, absent: the trap waits for it and the call is made again; one with none is a stale table)
+        Err(Status::Retry) if crate::vmofam::need_pending_mine() => Ok(bad(Status::Retry)),
         Err(Status::Retry) => Err(ksys::Stale),
         Err(e) => Ok(bad(e)),
     }
@@ -597,6 +599,10 @@ fn spawn_once(
     let pre = ksys::spawn_pre(plan.start, plan.pages, plan.gen);
     match pinned(|| spawn_pinned(cx, me, a, (prepared, pin), pre)) {
         Ok((handle, tid)) => Ok(Ok((Some(handle), Some(tid)))),
+        Err(Status::Retry) if crate::vmofam::need_pending_mine() => {
+            super::calls::map_undo(cx, plan);
+            Ok(bad(Status::Retry))
+        }
         Err(Status::Retry) => Err(ksys::Stale),
         Err(e) => {
             super::calls::map_undo(cx, plan);
@@ -623,9 +629,18 @@ fn spawn_plan_pinned(cx: &mut CallCx, me: u64, a: [u64; 6]) -> Option<ksys::Tabl
         shared,
         sec: cx.sec(),
     };
-    let rec = spawn_record(shared, me, a).ok()?;
+    let rec = spawn_plan_record(shared, me, a)?;
     let mut g = p.lock();
     plan_in(&mut us, (me, creator, &a), &rec, (tpid, p, &mut g))
+}
+
+/// The record for the plan (a frame of its own: KT13). The plan only looks: a page the record is in that is absent is waited for by the call itself, which
+/// copies it again, so the need the copy posted is dropped here (NR1).
+#[inline(never)]
+fn spawn_plan_record(shared: &ksys::Shared, me: u64, a: [u64; 6]) -> Option<ksys::SpawnRecord> {
+    let rec = spawn_record(shared, me, a).ok();
+    let _ = crate::vmofam::take_need();
+    rec
 }
 
 /// `ksys::thread_spawn_plan` under the target's address-space lock and the memory locks (a frame of its own, KT13).

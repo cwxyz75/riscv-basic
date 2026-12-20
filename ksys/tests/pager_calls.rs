@@ -250,15 +250,21 @@ impl W {
     /// A thread's wait as the kernel begins it: the node linked in the pager's hold, then the flush. `Err` when the pager is gone (or found dead by the
     /// flush's write: the wait ended at once).
     fn begin(&mut self, tid: u64, vmo: u64, page: u64) -> Result<(), Status> {
+        self.begin_run(tid, vmo, page, 1)
+    }
+    /// [`W::begin`] for a call that needs `pages` pages from `page` (NR1): its request asks the pager for them all.
+    fn begin_run(&mut self, tid: u64, vmo: u64, page: u64, pages: u32) -> Result<(), Status> {
         let need = PagerNeed {
-            pager: self.pid,
+            pager: u32::try_from(self.pid).unwrap(),
             vmo: self.vmos.vr(vmo),
             page,
+            pages,
         };
         let vr_vmo = need.vmo;
         let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
         let obj = need_object(&mut mem, &need).ok_or(Status::PeerClosed)?;
-        let node = Box::new(WaitNode::new(tid, vr_vmo, page));
+        let mut node = Box::new(WaitNode::new(tid, vr_vmo, page));
+        node.set_run(pages);
         match pager_wait_begin(&self.env, &mut mem, &node, need, obj) {
             Begin::Linked => {}
             Begin::Present => return Ok(()),
@@ -1172,9 +1178,10 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     // (the kernel's end, read through the pager's object before any section: OSP5 item 4)
     let end = ipc::pager_end(&w.us.shared.reg, w.pobj).unwrap();
     let need = PagerNeed {
-        pager: w.pid,
+        pager: u32::try_from(w.pid).unwrap(),
         vmo: w.vmos.vr(vmo),
         page: 0,
+        pages: 1,
     };
     {
         // (the control: a section that reached the family and the ledger, left open, makes the close of the kernel's end panic)
@@ -1369,5 +1376,25 @@ fn a_death_clears_alive_before_it_ends_the_waiters() {
         env.seen,
         Some(false),
         "the waiters were ended while the pager was still alive: a wait that began then would never be ended"
+    );
+}
+
+/// NR1: a call that needs a run of pages asks for them in one request: the byte length is the run's, as far as the VMO goes; a later waiter of a page inside the run
+/// is asked for on its own (the first request was one entry, the page's).
+#[test]
+fn a_call_that_needs_a_run_asks_the_pager_for_the_run_in_one_request() {
+    let mut w = world();
+    let (vmo, _vh) = w.pager_vmo(0x77, 8);
+    w.begin_run(10, vmo, 2, 4).unwrap();
+    w.begin_run(11, vmo, 6, 9).unwrap();
+    w.begin(12, vmo, 3).unwrap();
+    assert_eq!(
+        w.requests(),
+        vec![
+            [0x77, 2 * 4096, 4 * 4096, abi::pager::READ, 0],
+            [0x77, 6 * 4096, 2 * 4096, abi::pager::READ, 0],
+            [0x77, 3 * 4096, 4096, abi::pager::READ, 0],
+        ],
+        "the run in one request (clamped to the VMO's end), a waiter of a page inside it asked on its own, first come first"
     );
 }

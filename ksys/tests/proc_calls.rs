@@ -5783,7 +5783,7 @@ fn process_unmap_steps_take_the_space_before_the_memory_locks() {
 }
 
 /// A `vmo_write` that meets a SNAPSHOT's fence (the walk that write-protects the source is under way, T335 C) is held off: it answers RETRY (the trap path
-/// sleeps on the fence and makes the call again, `fence_restart`) and writes nothing, and once the walk has ended it completes OK. It was NO_MEMORY.
+/// sleeps on the fence and makes the call again, `need_restart`) and writes nothing, and once the walk has ended it completes OK. It was NO_MEMORY.
 #[test]
 fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
     let (mut w, ph, ph3) = world_of_four(800);
@@ -6461,7 +6461,7 @@ fn a_free_in_the_gap_after_the_check_is_a_redo_not_a_retry_for_the_caller() {
 
 /// VID5 (review F3): the holds a shallow SNAPSHOT's fence adds are the fence's existing contract (T335 C): `vmo_read` of a page staged in the child, and `vmo_write` to
 /// any page of the source (its own pages are mapped read-only until the copy is made), answer RETRY with the fence's need posted and change nothing, so the trap path sleeps
-/// on the fence and makes the call again (`fence_restart`: the caller never sees RETRY). Once the walk has ended both complete, and the read finds the source's page as it
+/// on the fence and makes the call again (`need_restart`: the caller never sees RETRY). Once the walk has ended both complete, and the read finds the source's page as it
 /// was at the snapshot.
 #[test]
 fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_and_then_complete() {
