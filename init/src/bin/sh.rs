@@ -224,6 +224,20 @@ fn refuses_room(e: impl Into<i32>) -> bool {
         || e == Status::TimedOut.code()
 }
 
+/// Open the volume `name` in the registry. A name the registry lists is one a volume manager published for a configured volume: if its server is
+/// restarting (the entry is stale) the open waits in the registry until it is back (OD420), and the first call is answered then. A name the registry
+/// does not list is not known to be configured (a disk that is not there, a mistyped `/mnt/` name): the open fails at once.
+fn open_volume_name(reg: &mut Fs, name: &[u8], fl: u16, want: u32) -> Result<Fs, rt::fs::FsError> {
+    let listed = reg
+        .read_dir()
+        .is_ok_and(|es| es.iter().any(|e| e.name == name));
+    if listed {
+        reg.open_waiting(name, fl, want)
+    } else {
+        reg.open(name, fl, want)
+    }
+}
+
 /// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
 /// then the account gets what the connection has). With `wait`, a refusal for want of room is given a little time to clear: what a
 /// program that has just ended held on the server is given back as the server takes the closes (and the kernel its credit), a
@@ -1807,9 +1821,12 @@ impl Os {
                     .map(|(_, p)| mint_account(p, &l, false)),
                 None => match self.registry.as_mut() {
                     Some(r) => {
-                        // (a volume named in `/etc/mounts` is configured: the registry holds the open until its volume server publishes it, OD420)
-                        let mut c =
-                            r.open_waiting(name, flags::DIRECTORY, rights::ALL & !rights::PUBLISH)?;
+                        let mut c = open_volume_name(
+                            r,
+                            name,
+                            flags::DIRECTORY,
+                            rights::ALL & !rights::PUBLISH,
+                        )?;
                         let a = mint_account(&mut c, &l, true);
                         c.close();
                         Some(a)
@@ -1845,7 +1862,7 @@ impl Os {
             .registry
             .as_mut()
             .ok_or(proto::file::status::NOT_FOUND)?;
-        let mut v = reg.open_waiting(name, flags::DIRECTORY, want)?;
+        let mut v = open_volume_name(reg, name, flags::DIRECTORY, want)?;
         if sub.is_empty() {
             return Ok(v);
         }

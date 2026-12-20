@@ -33826,6 +33826,27 @@ fn a_full_listener_holds_the_open() -> Outcome {
     };
     let n = (one.0 / one.1 + 100).max(300) as usize;
     let mut clients = Vec::new();
+    // fill the listener's queue exactly (the opens so far were forwarded), then one open that is held and closes its end while the queue is the
+    // only one it was in: the listener is still full, and the next open must be held, not refused (the registry's watch for WRITABLE outlived the queue)
+    loop {
+        let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+        if rec.queued_cost + one.1 > rec.capacity {
+            break;
+        }
+        clients.push(
+            root.open(b"toy", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    let lone = root
+        .open(b"toy", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(lone.ch);
+    let after = root
+        .open(b"toy", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    clients.push(after);
+    let n = n - clients.len().min(n);
     for i in 0..n {
         // (a plain open and a waiting one alike: neither is answered UNAVAILABLE)
         let r = if i % 2 == 0 {
@@ -33855,7 +33876,7 @@ fn a_full_listener_holds_the_open() -> Outcome {
     );
     // now it reads: every open comes, in the order the opens were made (one more than the clients: the probe above went first)
     let mut buf = [0u8; 64];
-    let got = 1 + n;
+    let got = 1 + clients.len();
     let mut eps = Vec::new();
     let until = sys::clock_get() + 15_000;
     while eps.len() < got {
@@ -44000,21 +44021,26 @@ fn volume_publish_bound() -> Result<u64, Detail> {
 }
 
 /// Open the published volume `name`: a waiting open (the registry holds it until the volume manager publishes the name), and a first call on it,
-/// which is answered when the volume server is up (a call that times out before `volume_publish_bound` is over is asked again: a wait on the
-/// reply, not a poll); a failure says what the registry lists.
+/// which is answered when the volume server is up (under rt's reply bound); a failure says what the registry lists.
 fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
     let mut view = root
         .view(&[name], prt::ALL)
         .map_err(|e| msg_e(e, line!()))?;
     let t0 = sys::clock_get();
-    let until = t0 + volume_publish_bound()?;
-    loop {
+    let _ = volume_publish_bound()?;
+    {
+        // (one waiting open and one call: the call is answered when the volume server is up, under rt's reply bound)
         let r = view
             .open_waiting(name, pfl::DIRECTORY, rights)
-            .and_then(|mut f| f.fstat().map(|_| f));
+            .and_then(|mut f| match f.fstat() {
+                Ok(_) => Ok(f),
+                Err(e) => {
+                    f.close();
+                    Err(e)
+                }
+            });
         match r {
-            Ok(f) => return Ok(f),
-            Err(e) if e == S::TimedOut.code() && sys::clock_get() < until => {}
+            Ok(f) => Ok(f),
             Err(e) => {
                 let listed: Vec<alloc::string::String> = root
                     .read_dir()
@@ -44033,7 +44059,7 @@ fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
                         sys::clock_get() - t0
                     ),
                 );
-                return Err(d);
+                Err(d)
             }
         }
     }

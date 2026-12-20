@@ -342,6 +342,12 @@ impl Fs {
         self.open_with(path, flags, rights, crate::svc::is_system(path))
     }
 
+    /// [`Fs::open`] that never asks the registry to wait, even for a system service: for a caller that has its own answer for a service that is not
+    /// there (the volume manager's `memd`, which a session may not have at all).
+    pub fn open_plain(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, false)
+    }
+
     /// [`Fs::open`] asking the registry to wait for `name` whether or not it is a system service: for a name the caller knows is configured, a
     /// volume it read from `/etc/mounts` (the shell and the session service). Only the registry reads the option.
     pub fn open_waiting(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {

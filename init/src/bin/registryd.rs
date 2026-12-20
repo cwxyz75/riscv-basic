@@ -39,6 +39,7 @@ const LISTENER_KEY: u64 = 1 << 63;
 const WRITABLE_KEY: u64 = 1 << 62;
 const PENDING_KEY: u64 = 1 << 61;
 const KEY_MASK: u64 = !(LISTENER_KEY | WRITABLE_KEY | PENDING_KEY);
+// (The tags of bits 62 and 61 narrow that margin to 2^37 reuses of a slot, still beyond what a registry sees.)
 // (A listener's port key is the tag OR the listener's handle: a 64-bit handle has bit 63 clear until its slot has been reused 2^39 times, about 17 years
 // at a million reuses a second (KERNEL-V1-SPEC 3.2), so the two do not meet.)
 
@@ -190,9 +191,14 @@ impl Registry {
             .account_of(rq.key)
             .expect("a request came from a live connection");
         // (watched first: a client that has closed its end already is reported by the next wait)
-        if sys::port_bind(self.core.port(), ep, signals::PEER_CLOSED, PENDING_KEY | ep).status != 0
-        {
-            return refuse(self, Status::NoMemory.code());
+        let bound = sys::port_bind(self.core.port(), ep, signals::PEER_CLOSED, PENDING_KEY | ep);
+        if bound.status != 0 {
+            let st = if bound.status == Status::Quota.code() {
+                status::QUOTA
+            } else {
+                Status::NoMemory.code()
+            };
+            return refuse(self, st);
         }
         if let Err(e) = self.dir.enqueue(
             name,
@@ -228,6 +234,8 @@ impl Registry {
     /// Watch the listener `l`, whose queue is blocked, for WRITABLE: one binding for a listener, however long its backlog. False if the port
     /// cannot take the binding (a shortage: the caller fails an open now rather than wait for a wake that would not come).
     fn watch_writable(&mut self, l: u64) -> bool {
+        // (a binding left by a queue that went away while blocked, its last open having closed, is replaced, not refused as a key in use)
+        sys::port_unbind(self.core.port(), WRITABLE_KEY | l);
         sys::port_bind(self.core.port(), l, signals::WRITABLE, WRITABLE_KEY | l).status == 0
     }
 

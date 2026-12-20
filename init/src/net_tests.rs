@@ -1689,7 +1689,7 @@ pub fn net_children_restart() -> Outcome {
             sup_status(&f).is_some_and(|s| s.0[2].0),
             "the DHCP client runs again"
         );
-        // Q12: kill the stack: the client's endpoint is closed, the registry says UNAVAILABLE and then answers, the address is
+        // Q12: kill the stack: the client's endpoint is closed, the registry holds a new open until the stack is back, the address is
         // back with no new DISCOVER (the blob), and pings work again
         ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let t1 = sys::clock_get();

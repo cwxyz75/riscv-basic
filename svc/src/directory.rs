@@ -72,8 +72,8 @@ pub fn pending_bytes(name: &[u8]) -> u32 {
 pub enum Lookup {
     /// No such name (or not in the view: the same answer).
     NotFound,
-    /// The name is published but its service is gone (its listener closed); try again later, the service
-    /// may be restarting. The directory queues nothing.
+    /// The name is published but its service is gone (its listener closed), and the open did not ask to wait: an open that waits is held
+    /// (`Directory::route`).
     Unavailable,
 }
 
@@ -482,16 +482,41 @@ impl<L: Ord + Copy> Directory<L> {
 
     /// `listener` is now the live listener of `name`: its queue, if it has one, is ready under it (and not blocked).
     fn listener_is_up(&mut self, name: &[u8], listener: L) {
-        let Some(q) = self.queues.get_mut(name) else {
+        Self::make_ready(
+            &mut self.queues,
+            &mut self.ready,
+            &mut self.garbage,
+            name,
+            listener,
+            true,
+        );
+    }
+
+    /// The body of [`Directory::listener_is_up`] over the fields it changes, so that a caller that holds a borrow of another field (the name, in
+    /// `by_listener`) need not copy the name (an allocation that cannot be asked for first). `unblock` clears the queue's blocked flag too.
+    fn make_ready(
+        queues: &mut BTreeMap<Vec<u8>, Queue<L>>,
+        ready: &mut VecDeque<L>,
+        garbage: &mut usize,
+        name: &[u8],
+        listener: L,
+        unblock: bool,
+    ) {
+        let Some(q) = queues.get_mut(name) else {
             return;
         };
-        q.blocked = false;
+        if unblock {
+            q.blocked = false;
+        }
+        if q.blocked {
+            return;
+        }
         if q.ready_as != Some(listener) {
             if q.ready_as.is_some() {
-                self.garbage += 1;
+                *garbage += 1;
             }
             q.ready_as = Some(listener);
-            self.ready.push_back(listener);
+            ready.push_back(listener);
         }
     }
 
@@ -546,13 +571,29 @@ impl<L: Ord + Copy> Directory<L> {
         send: &mut dyn FnMut(&Pending<L>) -> Sent,
         left: &mut dyn FnMut(Pending<L>, bool),
     ) -> Pass {
+        // (the name is taken out of the index by listener for the pass, and put back: no copy)
+        let Some(name) = self.by_listener.get_mut(&listener).map(core::mem::take) else {
+            return Pass::Stale;
+        };
+        let end = self.pass(&name, listener, accounts, send, left);
+        if let Some(slot) = self.by_listener.get_mut(&listener) {
+            *slot = name;
+        }
+        end
+    }
+
+    fn pass(
+        &mut self,
+        name: &[u8],
+        listener: L,
+        accounts: &mut Accounts,
+        send: &mut dyn FnMut(&Pending<L>) -> Sent,
+        left: &mut dyn FnMut(Pending<L>, bool),
+    ) -> Pass {
         for _ in 0..FORWARD_BATCH {
-            let Some(name) = self.by_listener.get(&listener).cloned() else {
-                return Pass::Stale;
-            };
             let Some((seq, p)) = self
                 .queues
-                .get(&name)
+                .get(name)
                 .and_then(|q| q.pending.first_key_value().map(|(k, v)| (*k, *v)))
             else {
                 return Pass::Done;
@@ -560,26 +601,33 @@ impl<L: Ord + Copy> Directory<L> {
             match send(&p) {
                 s @ (Sent::Delivered | Sent::Refused) => {
                     let p = self
-                        .take(&name, seq, accounts)
+                        .take(name, seq, accounts)
                         .expect("the open was just seen");
                     let payer = p.payer;
                     left(p, s == Sent::Delivered);
                     accounts.reap(payer);
                 }
                 Sent::Full => {
-                    if let Some(q) = self.queues.get_mut(&name) {
+                    if let Some(q) = self.queues.get_mut(name) {
                         q.blocked = true;
                     }
                     return Pass::Blocked;
                 }
                 Sent::Closed => {
-                    self.mark_stale(&name);
+                    self.mark_stale(name);
                     return Pass::Stale;
                 }
             }
         }
-        if self.queues.contains_key(&self.by_listener[&listener]) {
-            self.requeue(listener);
+        if self.queues.contains_key(name) {
+            Self::make_ready(
+                &mut self.queues,
+                &mut self.ready,
+                &mut self.garbage,
+                name,
+                listener,
+                false,
+            );
             Pass::More
         } else {
             Pass::Done
@@ -588,8 +636,12 @@ impl<L: Ord + Copy> Directory<L> {
 
     /// Take the oldest open held for the name `listener` serves (see [`Directory::pop_named`]).
     pub fn pop(&mut self, listener: L, accounts: &mut Accounts) -> Option<Pending<L>> {
-        let name = self.by_listener.get(&listener)?.clone();
-        self.pop_named(&name, accounts)
+        let name = self.by_listener.get_mut(&listener).map(core::mem::take)?;
+        let p = self.pop_named(&name, accounts);
+        if let Some(slot) = self.by_listener.get_mut(&listener) {
+            *slot = name;
+        }
+        p
     }
 
     /// Take the oldest open held for `name`, and give back its charge: the way an unpublished name's opens are closed one by one (the caller closes
@@ -617,7 +669,7 @@ impl<L: Ord + Copy> Directory<L> {
     /// The client of the open held on `endpoint` closed its end: drop that open and give back its charge. Found by the endpoint, not by a walk.
     pub fn cancel(&mut self, endpoint: L, accounts: &mut Accounts) -> Option<Pending<L>> {
         self.visit(1);
-        let (name, seq) = self.by_pending.get(&endpoint)?.clone();
+        let (name, seq) = self.by_pending.remove(&endpoint)?;
         self.take(&name, seq, accounts)
     }
 
@@ -646,24 +698,36 @@ impl<L: Ord + Copy> Directory<L> {
 
     /// The listener is writable again: its queue is ready.
     pub fn unblock(&mut self, listener: L) {
-        let Some(name) = self.by_listener.get(&listener).cloned() else {
+        let Some(name) = self.by_listener.get(&listener) else {
             return;
         };
-        if self.entries.get(&name).is_some_and(|e| !e.stale) {
-            self.listener_is_up(&name, listener);
-        } else if let Some(q) = self.queues.get_mut(&name) {
+        if self.entries.get(name).is_some_and(|e| !e.stale) {
+            Self::make_ready(
+                &mut self.queues,
+                &mut self.ready,
+                &mut self.garbage,
+                name,
+                listener,
+                true,
+            );
+        } else if let Some(q) = self.queues.get_mut(name) {
             q.blocked = false;
         }
     }
 
     /// A pass left opens in the queue `listener` serves: it goes to the end of the ready list.
     pub fn requeue(&mut self, listener: L) {
-        let Some(name) = self.by_listener.get(&listener).cloned() else {
+        let Some(name) = self.by_listener.get(&listener) else {
             return;
         };
-        if self.queues.get(&name).is_some_and(|q| !q.blocked) {
-            self.listener_is_up(&name, listener);
-        }
+        Self::make_ready(
+            &mut self.queues,
+            &mut self.ready,
+            &mut self.garbage,
+            name,
+            listener,
+            false,
+        );
     }
 
     /// How many opens are held for `name`.
