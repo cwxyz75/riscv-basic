@@ -3647,6 +3647,9 @@ fn child_attach_in<M: PhysMem>(
             .child_settle(f.mm, f.jobs, (child.id, id.id), (first, pages));
         f.vmos
             .child_stage(f.mm, f.jobs, (child.id, id.id), (first, pages));
+        // (settled again: what was staged just now is kept only if the shallow plan can have its slot in the hidden parent's set of children, else it goes back)
+        f.vmos
+            .child_settle(f.mm, f.jobs, (child.id, id.id), (first, pages));
     }
     if let Err(x) = f
         .vmos
