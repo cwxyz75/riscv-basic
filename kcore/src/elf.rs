@@ -195,6 +195,19 @@ pub struct Reloc {
 }
 
 impl Image {
+    /// The permissions a loader maps `seg` with: `seg.perms`, but **read-only when the segment lies wholly inside the `PT_GNU_RELRO` range** (DL2): the
+    /// relocations were written through the segment's VMO before it is mapped, so the relocated pointers, the GOT and the dynamic section are read-only at run
+    /// time, as RELRO says.
+    pub fn mapped_perms(&self, seg: &Segment) -> Perms {
+        let mut p = seg.perms;
+        if let Some((start, end)) = self.relro {
+            if start <= seg.vaddr && seg.vaddr.saturating_add(seg.memsz) <= end {
+                p.write = false;
+            }
+        }
+        p
+    }
+
     /// Does any relocation fall in segment `seg`'s file bytes (a search, not a pass)?
     pub fn relocs_in(&self, seg: &Segment) -> bool {
         let from = self.relocs.partition_point(|r| r.offset < seg.vaddr);
@@ -576,6 +589,7 @@ fn check_relocations<S: Source + ?Sized>(
         let mut next = 0u64; // the word a bitmap's first bit is about
         let mut last: Option<u64> = None; // the last word named: they go up, so no word is named twice and the list is as long as the words
         let mut have_address = false;
+        let limit = r.src.len() / 8;
         for i in 0..relrsz / 8 {
             let mut e = [0u8; 8];
             match r.at(at0 + i * 8, 8) {
@@ -587,14 +601,14 @@ fn check_relocations<S: Source + ?Sized>(
                 // an address: that word, and the bitmaps that follow are about the words after it
                 have_address = true;
                 next = entry.checked_add(8).ok_or(ElfError::Relocation)?;
-                push_packed(&mut out, &mut last, index, entry)?;
+                push_packed(&mut out, &mut last, index, limit, entry)?;
             } else if have_address {
                 // a bitmap: bit k (from 1) is the word `next + 8 * (k - 1)`; the next bitmap is about the 63 words after these
                 let (mut word, mut bits) = (next, entry >> 1);
                 next = next.checked_add(63 * 8).ok_or(ElfError::Relocation)?;
                 while bits != 0 {
                     if bits & 1 == 1 {
-                        push_packed(&mut out, &mut last, index, word)?;
+                        push_packed(&mut out, &mut last, index, limit, word)?;
                     }
                     bits >>= 1;
                     word = word.checked_add(8).ok_or(ElfError::Relocation)?;
@@ -640,6 +654,14 @@ fn check_relocations<S: Source + ?Sized>(
         }
     }
     sort_relocs(&mut out);
+    // (a word relocated twice, by RELA twice or by both tables, has no one meaning)
+    if out
+        .iter()
+        .zip(out.iter().skip(1))
+        .any(|(a, b)| a.offset == b.offset)
+    {
+        return Err(ElfError::Relocation);
+    }
     Ok(out)
 }
 
@@ -649,9 +671,15 @@ fn push_packed(
     out: &mut crate::chunkvec::ChunkVec<Reloc>,
     last: &mut Option<u64>,
     index: &[FileRange],
+    limit: u64,
     word: u64,
 ) -> Result<(), ElfError> {
-    if last.is_some_and(|l| word <= l) || relocatable_word(index, word).is_none() {
+    // (the list is no longer than the file has words: segments may name the same bytes of the file at several addresses, and 8 bytes of table name 63 words
+    // in each, so the ascending rule alone would let a small image stand for a very long list)
+    if last.is_some_and(|l| word <= l)
+        || relocatable_word(index, word).is_none()
+        || out.len() as u64 >= limit
+    {
         return Err(ElfError::Relocation);
     }
     // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)

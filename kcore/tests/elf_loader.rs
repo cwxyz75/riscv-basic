@@ -1140,14 +1140,19 @@ fn a_relocation_in_a_read_only_segment_is_refused_and_so_is_text_relocation() {
         let b = pie_ex(&relr_dyn(1, 0), &[], &[off], &[(off, 0x10)], &[]);
         assert_eq!(parse(&b), Err(ElfError::Relocation), "RELR at {off:#x}");
     }
+    // a bitmap bit that names a word past the data's file bytes (the address entry is the data's last word)
     let b = pie_ex(
         &relr_dyn(2, 0),
         &[],
-        &[0x7f0, 0b11],
-        &[(0x7f0, 0x10), (0x7f8, 0x10)],
+        &[0x23f8, 0b11],
+        &[(0x23f8, 0x10)],
         &[],
     );
-    assert_eq!(parse(&b), Err(ElfError::Relocation), "a bit in the text");
+    assert_eq!(
+        parse(&b),
+        Err(ElfError::Relocation),
+        "a bit past the file bytes"
+    );
     // the same words in the writable segment are fine
     assert!(parse(&pie(&good_dyn_for(1), &[(0x2200, 3, 0x10)])).is_ok());
     // DT_TEXTREL, with or without relocations
@@ -1156,4 +1161,46 @@ fn a_relocation_in_a_read_only_segment_is_refused_and_so_is_text_relocation() {
         d.insert(0, (DT_TEXTREL, 0));
         assert_eq!(parse(&pie(&d, relas)), Err(ElfError::Dynamic));
     }
+}
+
+/// A word relocated twice has no one meaning.
+#[test]
+fn a_word_is_relocated_once() {
+    let twice = pie(&good_dyn_for(2), &[(0x2200, 3, 0x10), (0x2200, 3, 0x20)]);
+    assert_eq!(parse(&twice), Err(ElfError::Relocation));
+    let mut d = relr_dyn(1, 24);
+    d.retain(|e| e.0 != DT_RELASZ);
+    d.insert(0, (DT_RELASZ, 24));
+    let both = pie_ex(&d, &[(0x2200, 3, 0x10)], &[0x2200], &[(0x2200, 0x10)], &[]);
+    assert_eq!(parse(&both), Err(ElfError::Relocation));
+}
+
+/// A segment inside the RELRO range is mapped read-only; one that is not, as its flags say.
+#[test]
+fn the_relro_range_is_mapped_read_only() {
+    let all = pie_ex(
+        &good_dyn_for(1),
+        &[(0x2200, 3, 0x40)],
+        &[],
+        &[],
+        &[relro(0x2000, 0x3000)],
+    );
+    let img = parse(&all).unwrap();
+    assert!(
+        !img.mapped_perms(&img.segments[1]).write,
+        "the data segment is all RELRO"
+    );
+    assert!(img.mapped_perms(&img.segments[0]).exec);
+    let part = pie_ex(
+        &good_dyn_for(1),
+        &[(0x2200, 3, 0x40)],
+        &[],
+        &[],
+        &[relro(0x2000, 0x1000)],
+    );
+    let img = parse(&part).unwrap();
+    assert!(
+        img.mapped_perms(&img.segments[1]).write,
+        "a segment only partly in RELRO stays writable"
+    );
 }

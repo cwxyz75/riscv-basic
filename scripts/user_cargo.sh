@@ -8,7 +8,7 @@ set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root/init"
 pin="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-if ! rustup toolchain list | grep -q "^$pin"; then
+if ! rustup toolchain list | grep -q "^$pin" || ! rustup component list --toolchain "$pin" | grep -q "^clippy.*(installed)"; then
     echo "user_cargo: installing $pin (init/rust-toolchain.toml)" >&2
     rustup toolchain install >&2
 fi

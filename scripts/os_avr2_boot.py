@@ -93,7 +93,7 @@ def main():
             narrow(heads, TESTS if want == ["rel"] else [SWAPPED])
             if run(["make", "os-user"]) != 0:
                 return 1
-            if run(["cargo", "build", "--release"], cwd=os.path.join(ROOT, "init")) != 0:
+            if run(["scripts/user_cargo.sh", "build", "--release"]) != 0:
                 return 1
             renv = dict(os.environ, OS_USER_PROFILE="release")
             if run(["cargo", "build", "--release", "--no-default-features", "--features", "release-suite,test-knobs", "--target-dir", "../target/os-avr2-rel"],
