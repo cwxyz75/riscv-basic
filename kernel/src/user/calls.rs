@@ -1732,19 +1732,115 @@ fn supply_begin(
     })
 }
 
-/// The last section of `pager_supply`, and what follows it: the frames moved, then the waits for them end and the source's mark is down. A frame of its own (KT13).
+/// The last part of `pager_supply` (NR3): the frames move a batch at a time, the waits of the pages moved end after each section (P7, OMM1: **then** the waits
+/// end, under the pager's `OBJ` alone), and a destination another call holds off after pages moved is waited for here, with no lock held, lending the holder this
+/// thread's priority (`fence::wait`, as the kernel's remake waits for it); the supply then goes on from the pages moved. The source's mark stays up meanwhile (the
+/// supply is in progress) and goes at the end, whatever the end was (a kill included): the threads it held off are woken, and their lends to this thread go. A
+/// frame of its own (KT13).
 #[inline(never)]
 fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
-    let (ending, r) = mem_section(false, |m| {
-        ksys::pager::pager_supply_finish(&mut *m.mem, call)
-    });
-    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
-    if let Some(mut env) = super::pagers::KernelEnv::new() {
-        ksys::pager::end_waits(&mut env, &ending);
-    }
+    let mut prog = ksys::pager::SupplyProgress::default();
+    let r = loop {
+        let outcome = supply_steps(call, &mut prog);
+        if let Some(ending) = ksys::pager::pager_supply_ending(call, &mut prog) {
+            if let Some(mut env) = super::pagers::KernelEnv::new() {
+                ksys::pager::end_waits(&mut env, &ending);
+            }
+        }
+        match outcome {
+            ksys::pager::SupplyOutcome::More => supply_pause_hook(&prog),
+            ksys::pager::SupplyOutcome::Wait => {
+                // (no need: the holder ended between the refusal and here, and the step is made again at once)
+                if let Some(need) = crate::vmofam::take_need() {
+                    if !super::fence::wait(need) {
+                        // (killed: the pages moved stay moved, the rest stay with the source)
+                        break Err(Status::Interrupted);
+                    }
+                }
+            }
+            ksys::pager::SupplyOutcome::Done(r) => break r,
+        }
+    };
+    mem_section(false, |m| ksys::pager::pager_supply_end(&mut *m.mem, call));
     // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
     super::fence::ended(&[call.source()]);
     r
+}
+
+/// The batches of `supply_finish` in one section of the families (the frames of each in its own frame, KT13): up to the first step that is not `More`. A kernel built
+/// with the suite's hook stops after the first batch of a supply it was asked to pause (`supply_pause_hook`).
+#[inline(never)]
+fn supply_steps(
+    call: &ksys::pager::SupplyCall,
+    prog: &mut ksys::pager::SupplyProgress,
+) -> ksys::pager::SupplyOutcome {
+    mem_section(false, |m| loop {
+        let outcome = ksys::pager::pager_supply_step(&mut *m.mem, call, prog);
+        if outcome != ksys::pager::SupplyOutcome::More || supply_hook_armed() {
+            return outcome;
+        }
+    })
+}
+
+/// The thread (its id plus one, 0: none) whose next `pager_supply` pauses after its first batch (`debug_stat` 423, test kernels: the suite's
+/// `a_supply_held_off_part_way_waits_and_finishes` makes its order certain, a holder of the destination put up between two batches).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_PAUSE: AtomicU64 = AtomicU64::new(0);
+/// The supplies paused at the hook since boot (`debug_stat` 424), and the release the test gives the paused one (`debug_stat` 425).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_PAUSED: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_GO: AtomicU64 = AtomicU64::new(0);
+
+/// `debug_stat` 423 to 425 (the suite's hook in `supply_finish`): 423 arms the calling thread's next supply (0 returned), 424 reads the count of supplies paused, 425
+/// releases the paused one. Test kernels and the release-suite kernel only (the others answer 0).
+pub(super) fn supply_hook_stat(which: u64) -> u64 {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        match which {
+            423 => {
+                SUPPLY_PAUSE.store((thread::current() as u64).wrapping_add(1), Ordering::SeqCst);
+                0
+            }
+            424 => SUPPLY_PAUSED.load(Ordering::SeqCst),
+            _ => {
+                SUPPLY_GO.store(1, Ordering::SeqCst);
+                0
+            }
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        let _ = which;
+        0
+    }
+}
+
+/// Is a pause asked for the calling thread's supply?
+fn supply_hook_armed() -> bool {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        SUPPLY_PAUSE.load(Ordering::SeqCst) == (thread::current() as u64).wrapping_add(1)
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        false
+    }
+}
+
+/// The suite's pause between two batches (test kernels only): with the supply's first batch done and no lock held, the thread says so (`debug_stat` 424) and
+/// yields until the test releases it (425). Not a wait of the system: a hook that makes an order certain.
+fn supply_pause_hook(prog: &ksys::pager::SupplyProgress) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if prog.cur.done > 0 && supply_hook_armed() {
+        SUPPLY_PAUSE.store(0, Ordering::SeqCst);
+        SUPPLY_PAUSED.fetch_add(1, Ordering::SeqCst);
+        while SUPPLY_GO.swap(0, Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let _ = prog;
 }
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
