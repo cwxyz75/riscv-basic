@@ -5,6 +5,11 @@
 //! **Waits.** A page nobody has supplied is asked of the pager by the kernel, which waits for the whole range's absent pages in one round and makes the call
 //! again (NR1): nothing here loops on it, and a call that comes back is the answer. An `INTERRUPTED` (a `thread_interrupt` of this thread) is the caller's:
 //! it is returned as `Err`, not made again.
+//!
+//! **One page a call.** A call of `n` pages needs all `n` resident at once (the kernel copies what is there, and at the first page a pager owes it waits for
+//! the pager and makes the call again from its start), and a server's cache may hold fewer (`fsd`'s `CACHE_PAGES`, or a job's page limit): supplying the
+//! last pages of a run drops the first, and a call over more pages than the cache holds would be made again for ever. So no call here covers more than the
+//! rest of one page, which needs one page and always completes; a caller asks again for the rest of what it wants (`read` may return fewer bytes than asked).
 
 use crate::fs::Fs;
 use crate::sys;
@@ -74,7 +79,7 @@ impl Direct {
         }
         let n = (out.len() as u64)
             .min(before.size() - off)
-            .min(abi::limits::MAX_MSG_BYTES as u64);
+            .min(PAGE - off % PAGE);
         let r = sys::vmo_read(self.data, off, out.as_mut_ptr(), n as usize);
         if r.status == 0 {
             // (an optimistic read: a cut of the file while it ran may have shown zeros, and the protocol says what the file holds)
@@ -99,7 +104,7 @@ impl Direct {
         let mut done = 0;
         while done < data.len() {
             let at = off + done as u64;
-            let n = ((data.len() - done) as u64).min(abi::limits::MAX_MSG_BYTES as u64);
+            let n = ((data.len() - done) as u64).min(PAGE - at % PAGE);
             let r = sys::vmo_write(self.data, at, data[done..].as_ptr(), n as usize);
             if r.status == 0 {
                 done += n as usize;
