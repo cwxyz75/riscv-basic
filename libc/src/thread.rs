@@ -497,11 +497,11 @@ pub(crate) fn wait_on(w: &AtomicU32, expected: u32, deadline: u64, flags: u64) -
 }
 
 /// `expect_wait` for a caller that can say the call failed: a word whose page the kernel could not make (NO_MEMORY, or QUOTA of the job: the one refusal a futex call
-/// has left, which it makes before it queues anything) is the call's error, `ENOMEM` or `EAGAIN`, and nothing else is looked at again.
+/// has left, which it makes before it queues anything) is the call's error, `ENOMEM`, and nothing else is looked at again.
 pub(crate) fn wait_result(r: rt::Ret) -> Result<Status, c_int> {
     match r.status() {
         Some(Status::NoMemory) => Err(12),
-        Some(Status::Quota) => Err(11),
+        Some(Status::Quota) => Err(12), // (as the C library maps it everywhere: compat.rs)
         _ => Ok(expect_wait(r)),
     }
 }
@@ -831,7 +831,7 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
             }
             // (the kernel could not make the word's page: the call fails, and nothing was queued)
             Some(Status::NoMemory) => return 12,
-            Some(Status::Quota) => return 11,
+            Some(Status::Quota) => return 12,
             _ => return EINVAL,
         }
     }
@@ -861,13 +861,22 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
     {
         // (INTERRUPTED: a `thread_interrupt` ended the call before it handed over, with nothing changed; the interrupt is taken, so the call is made again, or
         // the waiters are never woken. RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again; NR1 and NR9 take it out of here)
-        while matches!(
-            Status::from_code(
+        loop {
+            let s = Status::from_code(
                 rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
-            ),
-            Some(Status::Interrupted) | Some(Status::Retry)
-        ) {
-            rt::sys::thread_yield();
+            );
+            match s {
+                Some(Status::Interrupted) | Some(Status::Retry) => {
+                    rt::sys::thread_yield();
+                }
+                // (the word's page could not be made: the lock is not handed over, and the caller has let go of its mutex already; there is no way back, and the waiters
+                // would never be woken: the process ends naming the status)
+                Some(Status::NoMemory) | Some(Status::Quota) => {
+                    rt::println!("##ABORT futex_unlock_pi answered {:?}", s);
+                    rt::sys::exit(134)
+                }
+                _ => break,
+            }
         }
     }
 }
@@ -1112,7 +1121,17 @@ unsafe fn cond_wait(c: *mut Cond, m: *mut Mutex_, deadline: u64) -> c_int {
     }
     // (a sleeper a broadcast moved onto the mutex's word is woken by an unlock, which wakes one only if the word says there are sleepers: so the lock comes back marked as one)
     let rc = mutex_lock(m, Wait::Forever, true);
+    if rc == 12 {
+        // (the kernel could not make the mutex word's page: `cond_wait` returns with the mutex held or not at all, and the lock is not ours: the process ends naming it)
+        rt::println!("##ABORT pthread_cond_wait could not take its mutex again: the word's page could not be made");
+        rt::sys::exit(134)
+    }
     (*m).count = depth.max(1);
+    let rc = if rc == 0 && matches!(r.status(), Some(Status::NoMemory) | Some(Status::Quota)) {
+        12 // (the wait on the sequence word could not be made: the mutex is held again, and the call says so)
+    } else {
+        rc
+    };
     if rc != 0 {
         rc // (EOWNERDEAD: the caller holds the mutex, and has to make it consistent)
     } else if r.status() == Some(Status::TimedOut) {

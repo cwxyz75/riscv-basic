@@ -587,7 +587,8 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
             deadline,
         );
         // (woken to be filed again, with the wait not over: file, and sleep again for the same deadline)
-        if !(node.is_queued() && node.is_stale())
+        // (the wait is over only if the node is out of the table or the call is ended: a mark that another thread's unlock has taken meanwhile is no end)
+        if !node.is_queued()
             || killed_now().is_some()
             || interrupted_now()
             || thread::now_ns() >= deadline

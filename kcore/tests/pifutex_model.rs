@@ -718,12 +718,12 @@ fn filing_and_leaving_and_the_pick_cost_nothing_in_the_number_of_waiters() {
         );
     }
     for &(n, all) in &handoff {
-        // (one look for each waiter that is retargeted, one for each in the look for a waiter that has not filed itself again, and the same few besides,
+        // (one look for each waiter that is retargeted, two for each in the walk for waiters that have not filed themselves again, and the same few besides,
         // whatever the number)
         assert_eq!(
-            all - 2 * n as usize,
-            h0.1 - 2 * h0.0 as usize,
-            "{n} waiters: the unlock took {all} looks: more than two for each waiter and a constant"
+            all - 3 * n as usize,
+            h0.1 - 3 * h0.0 as usize,
+            "{n} waiters: the unlock took {all} looks: more than three for each waiter and a constant"
         );
     }
 }
