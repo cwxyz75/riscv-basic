@@ -176,7 +176,7 @@ fn a_socket_write_takes_what_the_job_has_room_for() {
     };
     assert_eq!(wr(&mut w, 600), Ok(600));
     assert_eq!(wr(&mut w, 600), Ok(400), "clipped to the room left");
-    assert_eq!(wr(&mut w, 1), Err(Status::Quota));
+    assert_eq!(wr(&mut w, 1), Err(Status::ShouldWait)); // (NR14: the reader holds bytes, so a read frees room)
     assert_eq!(w.used(j, Resource::IpcBytes), 1000);
     let got = ipc::socket_read_in(&mut w.reg.cx(), &w.table, b, 500, &mut w.jobs).unwrap();
     assert_eq!(got.len(), 500);

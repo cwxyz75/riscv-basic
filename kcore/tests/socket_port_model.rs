@@ -755,3 +755,176 @@ fn a_batch_wait_checks_its_handle_like_a_single_one() {
         "nothing ready"
     );
 }
+
+// ---- NR14: a write refused for room while the reader holds unread bytes is SHOULD_WAIT and lowers WRITABLE until the next read ----
+
+mod room {
+    use super::*;
+    use kcore::job::{JobId, Jobs, Limits, Payer, Resource};
+
+    pub struct W {
+        pub reg: kcore::ipc::KOwned,
+        pub t: HandleTable,
+        pub jobs: Jobs,
+        pub job: JobId,
+    }
+
+    /// A pair whose creating job has `quota` bytes of queued IPC.
+    pub fn world(quota: u64) -> (W, Handle, Handle) {
+        let mut jobs = Jobs::new();
+        let job = jobs
+            .create(
+                JobId::ROOT,
+                Limits {
+                    ipc_bytes: quota,
+                    ..Limits::UNLIMITED
+                },
+            )
+            .unwrap();
+        let mut reg = kcore::ipc::KOwned::new();
+        let mut t = HandleTable::new(64);
+        let (a, b) = {
+            let mut q = Quota::new(&mut jobs, Payer::unpoliced(job));
+            socket_create_in(&mut reg.cx(), &mut t, &mut q).unwrap()
+        };
+        (W { reg, t, jobs, job }, a, b)
+    }
+
+    impl W {
+        pub fn write(&mut self, h: Handle, n: usize) -> Result<usize, Status> {
+            socket_write_in(
+                &mut self.reg.cx(),
+                &self.t,
+                h,
+                &vec![1u8; n],
+                &mut self.jobs,
+            )
+        }
+        pub fn read(&mut self, h: Handle, n: usize) -> Result<Vec<u8>, Status> {
+            socket_read_in(&mut self.reg.cx(), &self.t, h, n, &mut self.jobs)
+        }
+        pub fn writable(&self, h: Handle) -> bool {
+            signals_of(&self.reg.reg, &self.t, h).unwrap() & signals::WRITABLE != 0
+        }
+        pub fn used(&self) -> u64 {
+            self.jobs.usage(self.job).unwrap().get(Resource::IpcBytes)
+        }
+    }
+}
+
+#[test]
+fn a_write_refused_for_room_with_bytes_unread_is_should_wait_and_lowers_writable() {
+    let (mut w, a, b) = room::world(1000);
+    assert_eq!(w.write(a, 1000), Ok(1000));
+    assert!(w.writable(a), "the buffer has room: nothing refused yet");
+    assert_eq!(
+        w.write(a, 1),
+        Err(Status::ShouldWait),
+        "the quota ended it and the reader holds bytes: a read will free room"
+    );
+    assert!(!w.writable(a), "WRITABLE is low until the next read");
+    // a port bound to WRITABLE reports nothing
+    let port = port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    port_bind(&mut w.reg.cx(), &w.t, port, a, signals::WRITABLE, 7).unwrap();
+    assert_eq!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap(), None);
+    // a second refusal changes nothing
+    assert_eq!(w.write(a, 5), Err(Status::ShouldWait));
+    assert!(!w.writable(a));
+    let _ = b;
+}
+
+#[test]
+fn a_read_raises_writable_after_a_room_refusal() {
+    let (mut w, a, b) = room::world(1000);
+    assert_eq!(w.write(a, 1000), Ok(1000));
+    assert_eq!(w.write(a, 1), Err(Status::ShouldWait));
+    let port = port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    port_bind(&mut w.reg.cx(), &w.t, port, a, signals::WRITABLE, 7).unwrap();
+    assert_eq!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap(), None);
+    assert_eq!(w.read(b, 10).unwrap().len(), 10);
+    assert!(w.writable(a), "the read raised WRITABLE");
+    assert!(
+        port_poll(&mut w.reg.cx(), &w.t, port).unwrap().is_some(),
+        "and the binding reports it: a writer waiting on it is woken"
+    );
+    assert_eq!(w.write(a, 50), Ok(10), "the room the read made");
+    assert_eq!(w.write(a, 1), Err(Status::ShouldWait));
+    assert!(!w.writable(a), "refused again: low again");
+    // a read that takes nothing (empty read, max 0) does not raise it
+    assert_eq!(w.read(b, 0), Ok(vec![]));
+    assert!(!w.writable(a));
+}
+
+#[test]
+fn a_room_refusal_with_nothing_unread_is_quota_and_leaves_writable() {
+    // the job's quota is spent through another socket: nothing a read of this one frees
+    let mut w = room::world(1000).0;
+    let (a, b) = {
+        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(w.job));
+        socket_create_in(&mut w.reg.cx(), &mut w.t, &mut q).unwrap()
+    };
+    let (c, _d) = {
+        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(w.job));
+        socket_create_in(&mut w.reg.cx(), &mut w.t, &mut q).unwrap()
+    };
+    assert_eq!(w.write(c, 1000), Ok(1000));
+    assert_eq!(w.write(a, 1), Err(Status::Quota));
+    assert!(
+        w.writable(a),
+        "WRITABLE stays: no read of this socket can help"
+    );
+    let _ = b;
+}
+
+/// A random walk against a reference model of the rule: refusal for the quota sets the flag iff the reader holds bytes; a read of n > 0 clears it.
+#[test]
+fn random_room_refusals_against_a_model() {
+    for seed in 0..SEEDS / 5 {
+        let mut rng = Rng::new(seed);
+        let quota = 3000u64;
+        let (mut w, a, b) = room::world(quota);
+        let (mut queued, mut flag) = (0usize, false);
+        for _ in 0..STEPS {
+            match rng.below(3) {
+                0 => {
+                    let n = 1 + rng.below(1500) as usize;
+                    let room = (quota as usize - queued).min(SOCKET_BUFFER - queued);
+                    let want = if SOCKET_BUFFER == queued {
+                        Err(Status::ShouldWait)
+                    } else if room == 0 && queued > 0 {
+                        flag = true;
+                        Err(Status::ShouldWait)
+                    } else if room == 0 {
+                        Err(Status::Quota)
+                    } else {
+                        Ok(room.min(n))
+                    };
+                    assert_eq!(w.write(a, n), want, "queued {queued}");
+                    if let Ok(k) = want {
+                        queued += k;
+                    }
+                }
+                1 => {
+                    let n = rng.below(1500) as usize;
+                    let want = if n == 0 { 0 } else { n.min(queued) };
+                    if queued == 0 && n > 0 {
+                        assert_eq!(w.read(b, n), Err(Status::ShouldWait));
+                    } else {
+                        assert_eq!(w.read(b, n).unwrap().len(), want);
+                    }
+                    queued -= want;
+                    if want > 0 {
+                        flag = false;
+                    }
+                }
+                _ => {}
+            }
+            assert_eq!(
+                w.writable(a),
+                queued < SOCKET_BUFFER && !flag,
+                "queued {queued} flag {flag}"
+            );
+            assert_eq!(w.used(), queued as u64);
+        }
+    }
+}

@@ -883,7 +883,8 @@ pub fn app_main() -> i32 {
                 for _ in 0..32 {
                     let w = rt::sys::socket_write(pair.a1 as u64, block.as_ptr(), block.len());
                     if w.status != 0 {
-                        return if w.status == -15 {
+                        // (NR14: the pair holds unread bytes, so the refusal for the quota is SHOULD_WAIT: a read would make room)
+                        return if w.status == -15 || w.status == -6 {
                             (queued / 1024) as i32
                         } else {
                             -2
