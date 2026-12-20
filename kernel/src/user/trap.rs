@@ -1390,7 +1390,7 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         373 => return super::fence::FENCE_LINKED.load(Ordering::Relaxed),
         374 => return super::fence::FENCE_JOINS.load(Ordering::Relaxed),
         // 420 and 421 (NR5): the sleepers linked on a call's list in every space now (0 at rest), and the joins of such a list since boot
-        420..=422 | 426 | 427 => return super::spaceop::stat(a[1]),
+        420..=422 | 429 | 430 => return super::spaceop::stat(a[1]),
         // 423 to 425 (NR3, test kernels): the suite's pause between two batches of a `pager_supply` (`calls::supply_hook_stat`)
         423..=428 => return super::calls::supply_hook_stat(a[1]),
         _ => {}

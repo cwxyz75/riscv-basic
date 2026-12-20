@@ -26,7 +26,7 @@ pub(crate) static SPACEOP_LINKED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SPACEOP_ADOPTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub(crate) static SPACEOP_JOINS: AtomicU64 = AtomicU64::new(0);
-/// The REPLACE calls that have run since boot and the clearing passes they made (`debug_stat` 426 and 427): equal while no pass ever starts again (NR6).
+/// The REPLACE calls that have run since boot and the clearing passes they made (`debug_stat` 429 and 430): equal while no pass ever starts again (NR6).
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub(crate) static REPLACE_CALLS: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
@@ -259,12 +259,12 @@ pub(super) fn count_adopted(_n: u32) {
     SPACEOP_ADOPTED.fetch_add(u64::from(_n), Ordering::Relaxed);
 }
 
-/// A REPLACE call ended having made `passes` clearing passes (`debug_stat` 426 and 427; test kernels only).
+/// A REPLACE call ended having made `passes` clearing passes (`debug_stat` 429 and 430; test kernels only).
 #[inline(always)]
 pub(super) fn count_replace(_passes: u32) {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
-        // (a call that took no step, its target ended first, made no pass and is not counted: 426 and 427 differ only if a pass was started again)
+        // (a call that took no step, its target ended first, made no pass and is not counted: 429 and 430 differ only if a pass was started again)
         if _passes == 0 {
             return;
         }
@@ -273,15 +273,15 @@ pub(super) fn count_replace(_passes: u32) {
     }
 }
 
-/// The counters for `debug_stat` 420, 421, 422, 426 and 427 (0 in the production kernel).
+/// The counters for `debug_stat` 420, 421, 422, 429 and 430 (0 in the production kernel).
 pub(super) fn stat(which: u64) -> u64 {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
         match which {
             420 => SPACEOP_LINKED.load(Ordering::Relaxed),
             421 => SPACEOP_JOINS.load(Ordering::Relaxed),
-            426 => REPLACE_CALLS.load(Ordering::Relaxed),
-            427 => REPLACE_PASSES.load(Ordering::Relaxed),
+            429 => REPLACE_CALLS.load(Ordering::Relaxed),
+            430 => REPLACE_PASSES.load(Ordering::Relaxed),
             _ => SPACEOP_ADOPTED.load(Ordering::Relaxed),
         }
     }

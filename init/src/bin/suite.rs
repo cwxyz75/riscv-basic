@@ -15204,7 +15204,7 @@ fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
 }
 
 /// `so_test`, where the waiter's call, when it was held off, answers `want` (NR6: a map into a hole answers what the REPLACE's result says, INVALID_ARGS). A run in
-/// which the waiter was not held off (its call came first) answers 0 or `want`. Over the runs the REPLACEs made no clearing pass twice (`debug_stat` 426 and 427).
+/// which the waiter was not held off (its call came first) answers 0 or `want`. Over the runs the REPLACEs made no clearing pass twice (`debug_stat` 429 and 430).
 fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
     let p = me()?;
     let (v, at) = kw1_mapping(p)?;
@@ -15223,12 +15223,17 @@ fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
             "write the first page",
         )?;
     }
+    // (the page of the hole in the second VMO: a RESERVE VMO's page is only there to be copied into once it is committed)
+    ok(
+        sys::vmo_commit(v2, SO_HOLE, 4096),
+        "commit the page the hole becomes",
+    )?;
     SO_PROC.store(p, Ordering::SeqCst);
     SO_ADDR.store(at, Ordering::SeqCst);
     SO_VMO.store(v, Ordering::SeqCst);
     SO_VMO2.store(v2, Ordering::SeqCst);
     SO_SMALL.store(small, Ordering::SeqCst);
-    let (calls0, passes0) = (sys::debug_stat(426), sys::debug_stat(427));
+    let (calls0, passes0) = (sys::debug_stat(429), sys::debug_stat(430));
     // (main above the hogs' 20, as the walk tests': its looks each millisecond are not kept off a hart that the busy threads fill)
     ok(
         sys::thread_set_sched(0, 31, 0),
@@ -15281,14 +15286,14 @@ fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
     run?;
     // (NR6: no REPLACE of the runs started its clearing pass again: one pass for each call)
     let (calls, passes) = (
-        sys::debug_stat(426).saturating_sub(calls0),
-        sys::debug_stat(427).saturating_sub(passes0),
+        sys::debug_stat(429).saturating_sub(calls0),
+        sys::debug_stat(430).saturating_sub(passes0),
     );
-    ensure!(calls > 0, "no REPLACE call was counted (debug_stat 426)");
+    ensure!(calls > 0, "no REPLACE call was counted (debug_stat 429)");
     ensure_eq!(
         passes,
         calls,
-        "clearing passes made (debug_stat 427) and REPLACE calls ended (426): a pass was started again"
+        "clearing passes made (debug_stat 430) and REPLACE calls ended (429): a pass was started again"
     );
     Ok(())
 }
@@ -15321,7 +15326,7 @@ fn a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace() -> Outcome 
 }
 
 /// NR6: a thread that reads a page of a range being replaced by a VMO of another content waits in the fault for the REPLACE's end, and every read shows the old
-/// contents or the new, never a fault, a hole or anything else; the REPLACE ends with no restart (one clearing pass, counted by `debug_stat` 426 and 427).
+/// contents or the new, never a fault, a hole or anything else; the REPLACE ends with no restart (one clearing pass, counted by `debug_stat` 429 and 430).
 fn a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping() -> Outcome {
     so_test(SO_REPLACE2, SO_READ, false)
 }

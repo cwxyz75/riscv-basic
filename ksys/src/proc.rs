@@ -2284,7 +2284,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     } = c;
     target_live(*procs, spaces, &mut **mem, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
-    // (a pass begins where the range begins: one that started again would count a second, and `debug_stat` 427 and the tests would see it)
+    // (a pass begins where the range begins: one that started again would count a second, and `debug_stat` 430 and the tests would see it)
     if call.cursor == call.start {
         call.passes = call.passes.saturating_add(1);
     }
