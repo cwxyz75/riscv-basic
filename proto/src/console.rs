@@ -482,7 +482,8 @@ pub mod term {
     pub const OP_ATTACH: u16 = 1;
     /// Let go of the current backend without ending anything.
     pub const OP_DETACH: u16 = 2;
-    /// The user hung up: the owner gets a `Hangup` event, the foreground job is killed and the terminal ends.
+    /// The user hung up: the owner gets a `Hangup` event and the terminal ends when the foreground processes have ended (their own end is the event: no grace
+    /// timer); when the owner lets go of the control channel first, what is left is killed and the terminal ends.
     pub const OP_HANGUP: u16 = 3;
 
     pub fn encode(txid: u32, op: u16) -> Vec<u8> {

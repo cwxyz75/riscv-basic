@@ -32,8 +32,6 @@ use rt::sys;
 const KILLED: i32 = -130;
 /// What Ctrl-\\ ends a job with: killed by SIGQUIT (`-2000 - 3`, as the C library's default action does).
 const QUIT_KILLED: i32 = -2003;
-/// How long a hangup lets the foreground programs act on SIGHUP before the console server ends them.
-const HANGUP_GRACE_MS: u64 = 500;
 /// Bytes held for the serial line, and for the client.
 const OUT_CAP: usize = 16 * 1024;
 const DELIVER_CAP: usize = 4 * 1024;
@@ -47,6 +45,8 @@ const K_TTY: u64 = 3;
 const K_TTY_W: u64 = 4;
 const K_CTL: u64 = 5;
 const K_TERM: u64 = 6;
+/// A foreground process's `TERMINATED` after a hangup: the key is `K_FG + the index in `jobs``.
+const K_FG: u64 = 0x100;
 /// What the terminal remembers of its recent output, to show a backend that attaches later.
 const SCROLL_CAP: usize = 8 * 1024;
 
@@ -71,8 +71,10 @@ struct Console {
     fg_active: bool,
     serial_w_bound: bool,
     tty_w_bound: bool,
-    /// A write failed for lack of kernel memory: retry on a timer, not on a signal.
-    retry: bool,
+    /// A hangup was reported to the owner (the shell) and the foreground processes it names have yet to end: the session ends when the last
+    /// of them has (`fg_left` counts those still running), or when the owner lets go of the control channel (it has nothing more to wait for).
+    hanging: bool,
+    fg_left: usize,
     /// When the pending size query gives up.
     query_deadline: Option<u64>,
 }
@@ -90,6 +92,7 @@ impl Console {
         for h in self.jobs.drain(..) {
             sys::handle_close(h);
         }
+        self.fg_left = 0;
         // (a set that was large does not keep its room)
         self.jobs.shrink_to_fit();
     }
@@ -145,10 +148,14 @@ impl Console {
                     }
                     return true;
                 }
+                // the backend's quota is spent and nothing is unread in the socket (NR14: with bytes unread it would be SHOULD_WAIT): no read
+                // can make room and no event will say so, so what is held is dropped and counted (S4-SPEC: the notice says how many)
                 Some(Status::NoMemory | Status::Quota) => {
-                    self.retry = true;
+                    let n = self.serial_buf.len();
+                    self.serial_buf.clear();
+                    self.tty.note_dropped(n);
                     if self.serial_w_bound {
-                        // (a level-triggered binding would fire at once and spin)
+                        // (WRITABLE stays set: a level binding would fire at once and spin)
                         self.unbind(K_SERIAL_W);
                         self.serial_w_bound = false;
                     }
@@ -211,8 +218,10 @@ impl Console {
                     }
                     return true;
                 }
+                // (the client's quota is spent with nothing unread in the socket: no read can make room, no event will come: dropped and counted)
                 Some(Status::NoMemory | Status::Quota) => {
-                    self.retry = true;
+                    self.lost_input += self.deliver.len() as u64;
+                    self.deliver.clear();
                     if self.tty_w_bound {
                         self.unbind(K_TTY_W);
                         self.tty_w_bound = false;
@@ -474,13 +483,25 @@ impl Console {
             Some((txid, _hangup)) => {
                 self.reply(ch, rid, txid, 0);
                 self.event(ctl::Event::Hangup);
-                // SIGHUP reaches the programs through the shell (it has just been told): they get a moment to run their handlers
-                // or end by the default action before what is left is ended (the terminal is going, nothing else waits for this)
-                if !self.jobs.is_empty() {
-                    rt::io::nap(HANGUP_GRACE_MS);
+                // SIGHUP reaches the programs through the shell (it has just been told): the session ends when the foreground processes
+                // have ended (each one's TERMINATED is an event of this loop), or when the owner lets go of the control channel (then
+                // nothing is waiting for them and what is left is killed). No timer ends the wait: a program that ignores the hangup
+                // is the owner's to end, and its end is the event.
+                self.hanging = true;
+                self.fg_left = 0;
+                for (i, &h) in self.jobs.iter().enumerate() {
+                    let b = sys::port_bind_flags(
+                        self.port,
+                        h,
+                        signals::TERMINATED,
+                        K_FG + i as u64,
+                        rt::abi::port_flags::ONESHOT,
+                    );
+                    if b.status == 0 {
+                        self.fg_left += 1;
+                    }
                 }
-                self.kill_jobs();
-                false
+                true
             }
             None => {
                 for &h in &handles[..nh] {
@@ -509,15 +530,25 @@ impl Console {
         let Some(serial) = self.serial else {
             return;
         };
+        // (the 1 s is S4-SPEC's: the serial line is a device, and what it will take in that time is all there is to wait for)
         let deadline = sys::clock_get() + 1000;
         while sys::clock_get() < deadline {
+            let dropped = self.tty.dropped_total();
             if !self.pump_serial() {
                 return; // the serial line is gone: nothing more can be flushed
+            }
+            if self.tty.dropped_total() != dropped {
+                return; // refused with nothing unread there: nothing more can be flushed
             }
             if self.serial_buf.is_empty() && !self.tty.has_output() {
                 return;
             }
-            sys::object_wait(serial, signals::WRITABLE, sys::clock_get() + 20);
+            // (a refusal for room lowered WRITABLE until the line takes bytes: one wait, to the end of the window, for that or the close)
+            if sys::object_wait(serial, signals::WRITABLE | signals::PEER_CLOSED, deadline).status
+                != 0
+            {
+                return;
+            }
         }
     }
 }
@@ -556,7 +587,8 @@ pub fn app_main() -> i32 {
         fg_active: false,
         serial_w_bound: false,
         tty_w_bound: false,
-        retry: false,
+        hanging: false,
+        fg_left: 0,
         query_deadline: None,
     };
     c.bind(K_SERIAL, serial, signals::READABLE | signals::PEER_CLOSED);
@@ -566,11 +598,7 @@ pub fn app_main() -> i32 {
         c.bind(K_TERM, t, signals::READABLE | signals::PEER_CLOSED);
     }
     loop {
-        let mut deadline = if c.retry {
-            sys::clock_get() + 10
-        } else {
-            u64::MAX
-        };
+        let mut deadline = u64::MAX;
         if let Some(q) = c.query_deadline {
             deadline = deadline.min(q);
         }
@@ -585,9 +613,18 @@ pub fn app_main() -> i32 {
                     K_CTL => {
                         if observed & signals::READABLE != 0 {
                             c.on_ctl();
+                            true
                         } else {
+                            // (after a hangup the owner's letting go is the end of the wait for the programs)
+                            if c.hanging {
+                                c.kill_jobs();
+                            }
                             c.drop_ctl();
+                            true
                         }
+                    }
+                    k if k >= K_FG => {
+                        c.fg_left = c.fg_left.saturating_sub(1);
                         true
                     }
                     K_SERIAL_W if c.detachable => {
@@ -608,12 +645,16 @@ pub fn app_main() -> i32 {
             }
             _ => return 5,
         };
-        if !alive {
+        // (a hangup was reported and the foreground processes have ended, or none is left to wait for: the session is over)
+        let hung_up = c.hanging && c.fg_left == 0;
+        if hung_up {
+            c.kill_jobs();
+        }
+        if !alive || hung_up {
             c.flush_at_end();
             c.clear_jobs();
             return 0;
         }
-        c.retry = false; // (each pump sets it again when its write needs a retry)
         let tty_ok = c.pump_tty();
         let serial_ok = c.pump_serial();
         if !serial_ok || !tty_ok {

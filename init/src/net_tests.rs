@@ -4229,3 +4229,228 @@ pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
     f.close();
     r
 }
+
+/// NR15: a client of the stack whose socket pair was made by `hand` (a process of a job with a small IPC quota): the bytes queued toward the
+/// client are charged to the hand's job, whoever reads them, and the hand reads them when told (`'Q'`: it folds what it reads into a hash).
+/// `Connect` goes to `port` on this machine; the endpoint channel (its notices) is returned.
+fn hand_connect(net: &rt::net::Net, hand: &stream_proto::Hand, port: u16) -> Result<u64, Detail> {
+    use proto::net as pn;
+    let end = hand
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let (mine, theirs) = channel()?;
+    let (status, _) = net
+        .call(
+            &pn::Request::Open {
+                kind: pn::kind::TCP_STREAM,
+                local_port: 0,
+                local_addr: [0; 4],
+                oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
+            },
+            Some(theirs),
+            sys::clock_get() + 5000,
+        )
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(status, pn::status::OK, "the endpoint is opened");
+    raw_request(
+        mine,
+        &pn::encode_connect(1, [10, 0, 2, 15], port, 0, 0),
+        &[end],
+    )?;
+    Ok(mine)
+}
+
+/// FNV-1a over `data`, as the hand's `'Q'` computes it.
+fn fnv1a(data: impl Iterator<Item = u8>) -> u32 {
+    data.fold(2_166_136_261u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(16_777_619)
+    })
+}
+
+/// NR15, NET15: a stream whose client holds unread bytes at its quota waits for the client's read, with no timer in the stack. A client in a
+/// job with a 40 KiB IPC limit does not read while the peer sends a megabyte; the stack's write into its socket is refused for the quota with
+/// bytes unread (SHOULD_WAIT, NR14), it waits on the socket's WRITABLE, and the client's reads bring the rest, every byte in order (the hash). The
+/// stack's `client_write_wait` counter rose, and no write was refused with nothing unread (`client_quota_wait`, which resets the stream).
+pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outcome {
+    use proto::net::netd_stat::{CLIENT_QUOTA_REFUSED, CLIENT_WRITE_WAIT};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(8210, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let root = root_job()?;
+        let poor = stream_proto::ipc_job(root, 40 * 1024)?;
+        let hand = stream_proto::Hand::start(poor)?;
+        let ch = hand_connect(&net, &hand, 8210)?;
+        let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+        let (wait0, refused0) = (
+            netd_counter(&mut cfg, CLIENT_WRITE_WAIT)?,
+            netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)?,
+        );
+        const TOTAL: usize = 1 << 20;
+        let data: Vec<u8> = (0..TOTAL).map(|i| pattern(7, i)).collect();
+        let mut sent = 0;
+        // the client does not read: the bytes go until every buffer of the path and the client's quota are full, and then nothing moves
+        loop {
+            match s.try_write(&data[sent..(sent + 4096).min(TOTAL)]) {
+                Ok(n) => sent += n,
+                Err(NetError::TimedOut) => {
+                    if sys::object_wait(s.socket(), sig::WRITABLE, t(500)).status != 0 {
+                        break;
+                    }
+                }
+                Err(e) => return Err(detail(&format!("write while the client holds off: {e:?}"))),
+            }
+            ensure!(sent < TOTAL, "the whole megabyte went in with no reader");
+        }
+        let waited = netd_counter(&mut cfg, CLIENT_WRITE_WAIT)? - wait0;
+        ensure!(
+            waited >= 1,
+            "the stack's write into the client's socket was refused for room and it waited ({waited})"
+        );
+        // the client reads: the stack's wait ends on the socket's WRITABLE, and the rest comes
+        let (mut got, mut hash) = (0usize, 0u32);
+        let until = t(60_000);
+        while got < TOTAL {
+            ensure!(sys::clock_get() < until, "{got} of {TOTAL} bytes arrived");
+            let q = hand.cmd(b'Q', 0, None)?;
+            ensure_eq!(q.status, 0, "the client's reads end with no more now");
+            (got, hash) = (got + q.a as usize, q.c);
+            if sent < TOTAL {
+                match s.try_write(&data[sent..(sent + 16384).min(TOTAL)]) {
+                    Ok(n) => sent += n,
+                    Err(NetError::TimedOut) => {}
+                    Err(e) => return Err(detail(&format!("write after the reads: {e:?}"))),
+                }
+            }
+            if q.a == 0 {
+                sys::object_wait(s.socket(), sig::WRITABLE, t(100));
+            }
+        }
+        ensure_eq!(got, TOTAL, "every byte arrived");
+        ensure_eq!(
+            hash,
+            fnv1a(data.iter().copied()),
+            "in order, none lost or repeated"
+        );
+        ensure_eq!(
+            netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)? - refused0,
+            0,
+            "no write was refused with nothing unread: the stream was never reset"
+        );
+        drop(s);
+        sys::handle_close(ch);
+        hand.finish();
+        sys::handle_close(poor);
+        sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// NR15, NET15 (owner's decision of 2026-12-20): a client with nothing unread in a stream's socket and no quota left (it was spent in a private socket
+/// of the same job) is reset, reason 3 (aborted locally), and not retried on a timer: its endpoint channel says `Reset` with detail 3, its socket
+/// reads as closed, the peer sees the reset, and `client_quota_wait` counts one. Another client's stream is unaffected.
+pub fn net_a_client_with_no_quota_left_is_reset_not_retried() -> Outcome {
+    use proto::net::{self as pn, netd_stat::CLIENT_QUOTA_REFUSED, EpEvent};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(8220, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let (by_c, mut by_s, _by_l) = pair(&mut net, 8221)?;
+        let root = root_job()?;
+        let poor = stream_proto::ipc_job(root, 40 * 1024)?;
+        // the job's quota is spent in a private socket: its far end is ours, and we write until the quota says no
+        let filler = stream_proto::Hand::start(poor)?;
+        let private = filler
+            .cmd(b'C', 0, None)?
+            .handle
+            .ok_or_else(|| msg_at(line!()))?;
+        let block = [9u8; 1024];
+        loop {
+            let w = sys::socket_write(private, block.as_ptr(), block.len());
+            if w.status != 0 {
+                break;
+            }
+        }
+        let hand = stream_proto::Hand::start(poor)?;
+        let ch = hand_connect(&net, &hand, 8220)?;
+        let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+        let refused0 = netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)?;
+        s.write_all(&[0x5au8; 8192], t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        // the endpoint channel: the connect, then the reset with reason 3
+        let reason = loop {
+            match pn::decode_ep_event(&raw_message(ch)?) {
+                Some(EpEvent::Notice {
+                    code: pn::notice::RESET,
+                    detail,
+                    ..
+                }) => break detail,
+                Some(EpEvent::Notice {
+                    code: pn::notice::PEER_FIN,
+                    ..
+                }) => return Err(detail("a FIN, not a reset")),
+                _ => {}
+            }
+        };
+        ensure_eq!(
+            reason,
+            pn::reset_reason::ABORTED,
+            "reset, reason 3: aborted locally"
+        );
+        let q = hand.cmd(b'Q', 0, None)?;
+        ensure_eq!(
+            (q.a, q.status),
+            (0, S::PeerClosed.code()),
+            "the client's socket reads as closed, with nothing delivered"
+        );
+        let mut buf = [0u8; 16];
+        ensure_eq!(
+            s.read(&mut buf, t(5000)),
+            Err(NetError::Stack(pn::status::CONN_RESET)),
+            "the peer is reset"
+        );
+        ensure_eq!(
+            netd_counter(&mut cfg, CLIENT_QUOTA_REFUSED)? - refused0,
+            1,
+            "one write was refused with nothing unread"
+        );
+        // another client of the stack is unaffected
+        by_c.write_all(b"hello", t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut got = [0u8; 5];
+        read_exact(&mut by_s, &mut got, t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(&got, b"hello", "another stream still carries data");
+        for h in [private, ch] {
+            sys::handle_close(h);
+        }
+        filler.finish();
+        hand.finish();
+        sys::handle_close(poor);
+        sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}

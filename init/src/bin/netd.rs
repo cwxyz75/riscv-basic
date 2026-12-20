@@ -5,7 +5,9 @@
 //!
 //! **Driven by readiness** (T330, OD385). There is no poll and no round: a pass does what something has asked for. A stream is pumped
 //! when it is in the ready queue, which its socket's bindings, the segments that arrive for it and its own timers put it into. The loop
-//! sleeps until the first timer (the core's, a retry of a stream's write, the end of a drain) or an event.
+//! sleeps until the first timer (the core's, the end of a drain) or an event. A write into a client's socket that is refused for room leaves the
+//! stream waiting on the socket's WRITABLE (the kernel lowers it until the client's next read, NR14); one refused with nothing unread at the
+//! client (its quota is spent elsewhere, so no read of this socket can help) resets the stream, reason 3 (NR15, NET15).
 //!
 //! Handles (startup message): `NetRing`, `NetRxPool` (read-only, no DMA right), `NetTxPool`, the doorbell events
 //! `NetEventToStack` (wait) and `NetEventToDriver` (signal), `NetCtl` (the driver's control channel), `ServiceRegistry` (a
@@ -112,7 +114,7 @@ const CONN_BYTES: u64 = {
         + pn::btree_slot_bytes(size_of::<ConnId>() + size_of::<Draining>()) // draining
         + 2 * pn::btree_slot_bytes(size_of::<u64>() + size_of::<ConnId>()) // drain_keys, drain_due
         + pn::btree_slot_bytes(size_of::<u32>() + size_of::<u64>()) // accepts
-        + 2 * pn::btree_slot_bytes(size_of::<u64>() + size_of::<u64>()) // queued, retries
+        + pn::btree_slot_bytes(size_of::<u64>() + size_of::<u64>()) // queued
         + size_of::<u64>() // ready
         + pn::btree_slot_bytes(size_of::<ConnId>()); // parked
     pn::round_charge(
@@ -174,9 +176,6 @@ struct StreamState {
     /// The client shut its write side down and we told the core.
     client_eof: bool,
     sock_shut: bool,
-    /// A write into the socket was refused for want of the client's quota: retry at this tick.
-    retry_at: Option<u64>,
-    retry_delay: u64,
 }
 
 impl StreamState {
@@ -201,8 +200,6 @@ impl StreamState {
             fin_seen: false,
             client_eof: false,
             sock_shut: false,
-            retry_at: None,
-            retry_delay: 20,
         }
     }
 }
@@ -345,14 +342,16 @@ struct Netd {
     /// The streams (by key) that may have bytes to move, in the order they became ready, each once.
     ready: VecDeque<u64>,
     queued: BTreeSet<u64>,
-    /// The streams whose write the client's quota refused, by the tick of the next try (`StreamState::retry_at`).
-    retries: BTreeSet<(u64, u64)>,
     /// Where bytes are on their way between a socket and the core.
     piece: Vec<u8>,
     more: bool,
     /// The counters of `proto::net::netd_stat`.
     wakes: u64,
     timer_wakes: u64,
+    /// Writes into a client's socket refused with SHOULD_WAIT (`client_write_wait`), and refused for quota or memory with nothing unread
+    /// there (`client_quota_wait`: the stream is reset).
+    client_write_wait: u64,
+    client_quota_refused: u64,
     conn_work: u64,
     blob: Option<netblob::Blob>,
     /// Negative controls (`FAULT=` in the environment): never signal the driver; crash on a marked datagram.
@@ -950,6 +949,11 @@ impl Netd {
                 pairs.extend([
                     (pn::netd_stat::WAKES, self.wakes),
                     (pn::netd_stat::TIMER_WAKES, self.timer_wakes),
+                    (pn::netd_stat::CLIENT_WRITE_WAIT, self.client_write_wait),
+                    (
+                        pn::netd_stat::CLIENT_QUOTA_REFUSED,
+                        self.client_quota_refused,
+                    ),
                     (
                         pn::netd_stat::CONN_WORK,
                         self.conn_work + self.net.tcp_visits(),
@@ -1595,9 +1599,6 @@ impl Netd {
 
     /// A stream's endpoint channel closed (the client let go, or died).
     fn stream_closed(&mut self, st: StreamState) {
-        if let Some(t) = st.retry_at {
-            self.retries.remove(&(t, st.key));
-        }
         // What the stream cost goes back now, unless its connection outlives it (draining, or an orphan): the connection and its socket are
         // then still held, so the charge stays with the connection until it is released (`TcpEvent::Released`).
         let mut cost = Some((st.account, CONN_BYTES));
@@ -1887,9 +1888,6 @@ impl Netd {
         let sock = match self.core.conn_mut(key) {
             Some(Conn::Stream(st)) => {
                 st.phase = Phase::Over;
-                if let Some(t) = st.retry_at.take() {
-                    self.retries.remove(&(t, key));
-                }
                 st.sock.take()
             }
             _ => None,
@@ -2203,13 +2201,6 @@ impl Netd {
     /// move goes to the back of the queue. Returns whether anything moved.
     fn pump_streams(&mut self) -> bool {
         let now = sys::clock_get();
-        while let Some(&(t, key)) = self.retries.first() {
-            if t > now {
-                break;
-            }
-            self.retries.pop_first();
-            self.ready_stream(key);
-        }
         while let Some(&(t, id)) = self.drain_due.first() {
             if t > now {
                 break;
@@ -2231,7 +2222,7 @@ impl Netd {
             let mut piece = core::mem::take(&mut self.piece);
             moved |= match self.drain_keys.get(&key) {
                 Some(&id) => self.pump_draining(id, now, &mut piece),
-                None => self.pump_stream(key, now, &mut piece),
+                None => self.pump_stream(key, &mut piece),
             };
             self.piece = piece;
         }
@@ -2315,16 +2306,12 @@ impl Netd {
         moved
     }
 
-    fn pump_stream(&mut self, key: u64, now: u64, piece: &mut [u8]) -> bool {
-        let (id, sock, retry_at, client_eof, sock_shut, rd_armed, wr_armed) = match self
-            .core
-            .conn(key)
-        {
+    fn pump_stream(&mut self, key: u64, piece: &mut [u8]) -> bool {
+        let (id, sock, client_eof, sock_shut, rd_armed, wr_armed) = match self.core.conn(key) {
             Some(Conn::Stream(st)) if st.phase == Phase::Established => match (st.core, st.sock) {
                 (Some(id), Some(sock)) => (
                     id,
                     sock,
-                    st.retry_at,
                     st.client_eof,
                     st.sock_shut,
                     st.rd_armed,
@@ -2337,7 +2324,7 @@ impl Netd {
         let mut moved = false;
         let mut again = false;
         // the receive path: bytes the peer sent, from R into the client's socket (not while its room is being waited for)
-        if !wr_armed && retry_at.is_none_or(|t| now >= t) {
+        if !wr_armed {
             let mut pieces = 0;
             while self.net.tcp_readable(id) > 0 {
                 if pieces == 2 {
@@ -2351,10 +2338,6 @@ impl Netd {
                     Some(Sys::Ok) => {
                         self.net.tcp_consume(id, w.a1);
                         moved = true;
-                        if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
-                            st.retry_at = None;
-                            st.retry_delay = 20;
-                        }
                         if w.a1 < n {
                             if !self.arm_wr(key) {
                                 self.net.tcp_abort(id);
@@ -2362,20 +2345,21 @@ impl Netd {
                             break;
                         }
                     }
+                    // no room, and a read of the socket by the client would make some (the buffer is full, or the client's quota holds
+                    // bytes it has not read): the kernel lowers WRITABLE until that read (NR14), and the binding says when
                     Some(Sys::ShouldWait) => {
+                        self.client_write_wait += 1;
                         if !self.arm_wr(key) {
                             self.net.tcp_abort(id);
                         }
                         break;
                     }
+                    // the client's quota is spent and nothing is unread in this socket: no read of it will make room, no event will
+                    // come (a timer would only stand in for one). The stream is reset, reason 3 (aborted locally), NET15
                     Some(Sys::NoMemory | Sys::Quota) => {
-                        // the client's own quota is spent: WRITABLE stays set, so wait on a timer (20 ms doubling to 500 ms)
-                        if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
-                            let t = now + st.retry_delay;
-                            st.retry_at = Some(t);
-                            st.retry_delay = (st.retry_delay * 2).min(500);
-                            self.retries.insert((t, key));
-                        }
+                        self.client_quota_refused += 1;
+                        self.net.tcp_abort(id);
+                        moved = true;
                         break;
                     }
                     _ => {
@@ -2454,11 +2438,10 @@ impl Netd {
         moved
     }
 
-    /// The first time netd has to wake by itself: a timer of the core, a stream's retry, or the end of a drain (ticks).
+    /// The first time netd has to wake by itself: a timer of the core or the end of a drain (ticks).
     fn first_timer(&self) -> Option<u64> {
         [
             self.net.next_timer().map(|ns| ns.div_ceil(1_000_000)),
-            self.retries.first().map(|r| r.0),
             self.drain_due.first().map(|d| d.0),
         ]
         .into_iter()
@@ -2712,11 +2695,12 @@ pub fn app_main() -> i32 {
         drain_due: BTreeSet::new(),
         ready: VecDeque::new(),
         queued: BTreeSet::new(),
-        retries: BTreeSet::new(),
         piece: alloc::vec![0; PIECE],
         more: true,
         wakes: 0,
         timer_wakes: 0,
+        client_write_wait: 0,
+        client_quota_refused: 0,
         conn_work: 0,
         blob: None,
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),

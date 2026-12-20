@@ -12,7 +12,7 @@ use storm_pattern::{msg_byte, msg_len, stream_byte};
 
 const MAX: u64 = u64::MAX;
 /// A job with an IPC byte limit and nothing else limited.
-fn ipc_job(root: u64, ipc: u64) -> Result<u64, Detail> {
+pub(crate) fn ipc_job(root: u64, ipc: u64) -> Result<u64, Detail> {
     Ok(ok(
         sys::job_create(root, &[MAX, MAX, MAX, MAX, MAX, ipc, 0, u64::MAX]),
         "an IPC-limited job",
@@ -21,19 +21,21 @@ fn ipc_job(root: u64, ipc: u64) -> Result<u64, Detail> {
 }
 
 /// A socket hand: a child that obeys one-letter commands on its bootstrap channel.
-struct Hand {
-    proc: u64,
-    ch: u64,
+pub(crate) struct Hand {
+    pub(crate) proc: u64,
+    pub(crate) ch: u64,
 }
 
-struct Reply {
-    a: u32,
-    status: i32,
-    handle: Option<u64>,
+pub(crate) struct Reply {
+    pub(crate) a: u32,
+    pub(crate) status: i32,
+    /// The reply's last word (`'Q'`: the running hash).
+    pub(crate) c: u32,
+    pub(crate) handle: Option<u64>,
 }
 
 impl Hand {
-    fn start(job: u64) -> Result<Hand, Detail> {
+    pub(crate) fn start(job: u64) -> Result<Hand, Detail> {
         let (proc, ch) = launch_image_in(IMAGE.load(Ordering::Relaxed), 70, job)?;
         Ok(Hand { proc, ch })
     }
@@ -69,16 +71,17 @@ impl Hand {
         Ok(Reply {
             a: u32::from_le_bytes([b[1], b[2], b[3], b[4]]),
             status: i32::from_le_bytes([b[5], b[6], b[7], b[8]]),
+            c: u32::from_le_bytes([b[9], b[10], b[11], b[12]]),
             handle: (r.a2 == 1).then_some(h[0]),
         })
     }
 
-    fn cmd(&self, cmd: u8, n: u8, h: Option<u64>) -> Result<Reply, Detail> {
+    pub(crate) fn cmd(&self, cmd: u8, n: u8, h: Option<u64>) -> Result<Reply, Detail> {
         self.send(cmd, n, h)?;
         self.reply()
     }
 
-    fn finish(self) {
+    pub(crate) fn finish(self) {
         let _ = self.send(b'X', 0, None);
         let _ = wait_ended(self.proc, 3000);
         sys::handle_close(self.proc);
@@ -86,7 +89,7 @@ impl Hand {
     }
 }
 
-fn ipc_used(j: u64) -> Result<u64, Detail> {
+pub(crate) fn ipc_used(j: u64) -> Result<u64, Detail> {
     Ok(job_use(j, R::IpcBytes)?.0)
 }
 

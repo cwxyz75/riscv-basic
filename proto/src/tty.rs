@@ -291,6 +291,13 @@ impl Tty {
         !self.out.is_empty() || self.dropped > 0
     }
 
+    /// `n` bytes taken from the queue could not be delivered and are gone (the serial socket refused them for quota with nothing unread: no event
+    /// would say that room is back): they are counted, and the next notice says so.
+    pub fn note_dropped(&mut self, n: usize) {
+        self.dropped += n as u64;
+        self.dropped_total += n as u64;
+    }
+
     /// Bytes dropped since the start.
     pub fn dropped_total(&self) -> u64 {
         self.dropped_total
@@ -443,6 +450,18 @@ mod tests {
         // the report is made once
         t.client_out(b"x");
         assert_eq!(drain(&mut t), "x");
+    }
+
+    #[test]
+    fn bytes_the_serial_line_refused_are_counted_in_the_notice() {
+        let mut t = Tty::new(64);
+        t.client_out(b"abc");
+        let taken = t.take_out(512);
+        assert_eq!(taken, b"abc");
+        t.note_dropped(taken.len()); // refused for quota with nothing unread: gone
+        assert_eq!(t.dropped_total(), 3);
+        assert!(t.has_output());
+        assert_eq!(drain(&mut t), "\r\n[console: 3 bytes dropped]\r\n");
     }
 
     #[test]

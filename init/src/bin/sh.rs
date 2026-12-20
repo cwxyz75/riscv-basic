@@ -214,6 +214,11 @@ fn refused(what: &str, status: impl Into<i32>) -> HostError {
     )
 }
 
+/// A builtin's I/O that could not be waited for because the shell's port had no room for a binding (rule 4: a refusal is a plain failure).
+fn no_memory() -> HostError {
+    refused("waiting for a pipe", Status::NoMemory.code())
+}
+
 /// Open the volume `name` in the registry. A name the registry lists is one a volume manager published for a configured volume: if its server is
 /// restarting (the entry is stale) the open waits in the registry until it is back (OD420), and the first call is answered then. A name the registry
 /// does not list is not known to be configured (a disk that is not there, a mistyped `/mnt/` name): the open fails at once.
@@ -1023,14 +1028,15 @@ impl Os {
     }
 
     /// Wait on `h` for `mask` (or a few milliseconds) while serving; the shell never sits in a blocking read or write while a
-    /// program of its own is waiting for it.
-    fn serve_wait(&mut self, h: u64, mask: u32) {
+    /// program of its own is waiting for it. `false`: the binding was refused for room, and nothing was waited for (no event would say that the
+    /// room is back: the caller fails its I/O, NR15).
+    fn serve_wait(&mut self, h: u64, mask: u32) -> bool {
         if !self.watch(h, mask, KEY_WAIT | 0xffff_ffff) {
-            io::nap(2);
-            return self.serve();
+            return false;
         }
         self.pump(sys::clock_get() + 20);
         self.unwatch(KEY_WAIT | 0xffff_ffff);
+        true
     }
 
     /// One request of a program, `rid` the reply id its call came with (0: a plain write).
@@ -2481,7 +2487,9 @@ impl Host for Os {
             match r.status() {
                 Some(Status::Ok) => return Ok(r.a1),
                 Some(Status::ShouldWait) => {
-                    self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED)
+                    if !self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED) {
+                        return Err(no_memory());
+                    }
                 }
                 _ => return Ok(0), // the end of the stream
             }
@@ -2511,6 +2519,7 @@ impl Host for Os {
                 }
             }
             let mut bound = 0;
+            let mut refused = false;
             for (i, h) in handles.iter().enumerate() {
                 if let Some(h) = h {
                     if self.watch(
@@ -2519,8 +2528,18 @@ impl Host for Os {
                         KEY_WAIT | i as u64,
                     ) {
                         bound = i + 1;
+                    } else {
+                        // (no room for the binding: an event that would end the wait may never come, so none is waited for)
+                        refused = true;
+                        break;
                     }
                 }
+            }
+            if refused {
+                for i in 0..bound {
+                    self.unwatch(KEY_WAIT | i as u64);
+                }
+                return Err(no_memory());
             }
             self.pump(sys::clock_get() + 20);
             for i in 0..bound {
@@ -2553,7 +2572,9 @@ impl Host for Os {
             match r.status() {
                 Some(Status::Ok) => at += r.a1,
                 Some(Status::ShouldWait) => {
-                    self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED)
+                    if !self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED) {
+                        return Err(no_memory());
+                    }
                 }
                 Some(Status::PeerClosed) => return Err(HostError::Closed),
                 _ => return Err(HostError::Other(String::from("write failed"))),

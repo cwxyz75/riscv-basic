@@ -20605,6 +20605,267 @@ fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
     Ok(())
 }
 
+/// Start the boot image's program `name` with `roles` and `hs` (consoled and its foreground processes, in the NR15 tests).
+fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Result<u64, Detail> {
+    let bi = boot_image_vmo()?;
+    let mut path = b"bin/".to_vec();
+    path.extend_from_slice(name);
+    let (off, len) = image_entry(bi, &path)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let s = Startup {
+        args: vec![name.to_vec()],
+        roles,
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    image.spawn(&bytes, hs).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+        d
+    })
+}
+
+/// NR15 (OD420, no timer for an event): the console server holds what it cannot give a stalled client until the client reads, and wakes for nothing
+/// meanwhile. The terminal's client is a hand in a job with an 8 KiB IPC limit, which does not read while a hundred lines are typed on the serial line:
+/// the socket takes what the quota allows, then a write is refused for the quota with bytes unread (SHOULD_WAIT, NR14) and the rest waits in the
+/// server (up to its 4 KiB), with no retry on a 10 ms timer. Across a second of the stall the server's CPU time stays under 2 ms (the retry timer
+/// woke it a hundred times in that second); then the client reads and every line is there, in order (the hash).
+fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
+    let root = root_job()?;
+    let poor = stream_proto::ipc_job(root, 8 * 1024)?;
+    let hand = stream_proto::Hand::start(poor)?;
+    let tty_theirs = hand
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let (serial_ours, serial_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let consoled = spawn_boot_program(
+        b"consoled",
+        vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
+        &[serial_theirs, tty_theirs, ctl_theirs],
+    )?;
+    let mut procs = KillProcsOnDrop(vec![consoled]);
+    let mut want = Vec::new();
+    let mut typed = Vec::new();
+    for i in 0..86 {
+        let line = format!("line {i:04} {:->89}\n", "");
+        typed.extend_from_slice(line.as_bytes());
+        want.extend_from_slice(line.as_bytes());
+    }
+    // (the echo goes back on the serial line: it is read, so that the server is never held up by it)
+    let mut at = 0;
+    let until = sys::clock_get() + 20_000;
+    while at < typed.len() {
+        ensure!(sys::clock_get() < until, "the lines were typed in time");
+        let w = sys::socket_write(serial_ours, typed[at..].as_ptr(), typed.len() - at);
+        match st(w) {
+            Some(S::Ok) => at += w.a1,
+            Some(S::ShouldWait) => {
+                sys::object_wait(serial_ours, sig::WRITABLE, sys::clock_get() + 100);
+            }
+            other => return Err(detail(&format!("typing: {other:?}"))),
+        }
+        let mut b = [0u8; 512];
+        while sys::socket_read(serial_ours, b.as_mut_ptr(), b.len()).status == 0 {}
+    }
+    // the stall: the lines are typed, the client has not read; the server is quiet
+    nap(300)?;
+    println!(
+        "consoled stalled: the client's job holds {} bytes of its 8192",
+        stream_proto::ipc_used(poor)?
+    );
+    let cpu0 = ok(sys::process_cpu_ns(consoled), "consoled's CPU time")?.a1 as u64;
+    nap(1000)?;
+    let cpu1 = ok(sys::process_cpu_ns(consoled), "consoled's CPU time")?.a1 as u64;
+    println!(
+        "consoled stalled: {} us of CPU in 1000 ms",
+        (cpu1 - cpu0) / 1000
+    );
+    ensure!(
+        cpu1 - cpu0 < 2_000_000,
+        "a server with a stalled client wakes for no timer: {} ns of CPU in a second",
+        cpu1 - cpu0
+    );
+    // the client reads: what was held comes, every line, in order
+    let (mut got, mut hash) = (0usize, 0u32);
+    let until = sys::clock_get() + 10_000;
+    while got < want.len() {
+        ensure!(
+            sys::clock_get() < until,
+            "{got} of {} bytes arrived",
+            want.len()
+        );
+        let q = hand.cmd(b'Q', 0, None)?;
+        (got, hash) = (got + q.a as usize, q.c);
+        if q.a == 0 {
+            nap(20)?;
+        }
+    }
+    ensure_eq!(got, want.len(), "every line arrived");
+    ensure_eq!(
+        hash,
+        {
+            let mut h = 2_166_136_261u32;
+            for &b in &want {
+                h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
+            }
+            h
+        },
+        "in order, none lost or repeated"
+    );
+    procs.done(consoled);
+    sys::process_kill(consoled, -1);
+    sys::handle_close(consoled);
+    for h in [serial_ours, ctl] {
+        sys::handle_close(h);
+    }
+    hand.finish();
+    sys::handle_close(poor);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// NR15 (OD420): after a hangup the console server ends when the foreground processes have ended, on that event, and not after a grace of 500 ms: its
+/// owner is told (`Hangup`), the two spinning foreground processes are still there 800 ms later (the grace would have killed them at 500), the first one's
+/// end leaves the server running, the second one's ends it (exit 0) at once. A second server, hung up with a process that ignores the hangup, ends when its
+/// owner lets go of the control channel, and kills what is left then.
+fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
+    use proto::console as pc;
+    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
+    let mut procs = KillProcsOnDrop(Vec::new());
+    let start = |procs: &mut KillProcsOnDrop,
+                 n: usize|
+     -> Result<(u64, u64, u64, Vec<u64>), Detail> {
+        let (_serial_ours, serial_theirs) = socket()?;
+        let (_tty_ours, tty_theirs) = socket()?;
+        let (ctl, ctl_theirs) = channel()?;
+        let (term, term_theirs) = channel()?;
+        let consoled = spawn_boot_program(
+            b"consoled",
+            vec![
+                (Role::Serial, 0),
+                (Role::Tty, 1),
+                (Role::ServiceConsole, 2),
+                (Role::ServiceTerm, 3),
+            ],
+            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+        )?;
+        procs.0.push(consoled);
+        let mut kids = Vec::new();
+        for _ in 0..n {
+            let c = spawn_boot_program(b"spin", vec![], &[])?;
+            procs.0.push(c);
+            kids.push(c);
+        }
+        let req = pc::encode(7000, pc::Control::SetForeground);
+        let hs: Vec<u64> = kids
+            .iter()
+            .map(|&k| weaker(k, rights))
+            .collect::<Result<_, _>>()?;
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl,
+                req.as_ptr(),
+                req.len(),
+                hs.as_ptr(),
+                hs.len()
+            )),
+            Some(S::Ok),
+            "SetForeground"
+        );
+        let w = sys::object_wait(ctl, sig::READABLE, sys::clock_get() + 5000);
+        ensure_eq!(w.status, 0, "consoled answers");
+        let mut buf = [0u8; 16];
+        ensure!(
+            sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
+                == 0,
+            "the answer is read"
+        );
+        Ok((consoled, ctl, term, kids))
+    };
+    let hangup = |term: u64| -> Outcome {
+        let m = pc::term::encode(7001, pc::term::OP_HANGUP);
+        ensure_eq!(
+            st(sys::channel_write(
+                term,
+                m.as_ptr(),
+                m.len(),
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "the hangup"
+        );
+        Ok(())
+    };
+    // the foreground ends on its own
+    let (consoled, ctl, term, kids) = start(&mut procs, 2)?;
+    hangup(term)?;
+    nap(800)?;
+    for &k in &kids {
+        ensure!(
+            sys::object_wait(k, sig::TERMINATED, 0).status != 0,
+            "a foreground process is not ended by a timer of the server"
+        );
+    }
+    ensure!(
+        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
+        "the server waits for the foreground processes"
+    );
+    sys::process_kill(kids[0], -1);
+    wait_signal(kids[0], sig::TERMINATED, 2000, "the first process ended")?;
+    nap(200)?;
+    ensure!(
+        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
+        "one foreground process is still running"
+    );
+    sys::process_kill(kids[1], -1);
+    wait_signal(
+        consoled,
+        sig::TERMINATED,
+        3000,
+        "the server ended with the last",
+    )?;
+    ensure_eq!(
+        sys::process_exit_code(consoled).a1 as i64,
+        0,
+        "it ends cleanly"
+    );
+    for &h in &kids {
+        procs.done(h);
+        sys::handle_close(h);
+    }
+    procs.done(consoled);
+    for h in [consoled, ctl, term] {
+        sys::handle_close(h);
+    }
+    // the owner lets go: what is left is killed and the server ends
+    let (consoled, ctl, term, kids) = start(&mut procs, 1)?;
+    hangup(term)?;
+    nap(300)?;
+    ensure!(
+        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
+        "the server waits for its owner and the process"
+    );
+    sys::handle_close(ctl);
+    wait_signal(consoled, sig::TERMINATED, 3000, "the server ended")?;
+    wait_signal(kids[0], sig::TERMINATED, 3000, "what was left was killed")?;
+    for &h in &kids {
+        procs.done(h);
+        sys::handle_close(h);
+    }
+    procs.done(consoled);
+    for h in [consoled, term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T320 (OD236 (4)): the pressure object's handle, and what its waiter saw (the waiter thread of `pressure_rises_and_falls_with_the_commit`).
 static PRESSURE_H: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_STOP: AtomicU32 = AtomicU32::new(0);
@@ -57060,6 +57321,118 @@ fn a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length() -> Outc
     Ok(())
 }
 
+/// NR15 (OD420, rule 4): a shell that cannot watch a pipe for want of room for the binding fails the read, and does not wait for an event that nothing says
+/// will come (it napped 2 ms and tried again, a timer in place of the event). The shell (`bin/sh`, in a job `sj` with a 256 KiB IPC limit) runs `spin tick | each ...`, whose stage reads the program's output from a pipe; `spin tick` says a line every 50 ms and ends when its output is closed. A hand of `sj`
+/// then spends the job's whole IPC quota in private sockets, so that the shell's next binding (32 bytes of that quota) is refused: the read ends with
+/// an error (NO_MEMORY) at once, and the shell says `read failed: no memory` and ends the script (the old shell went on reading the program's ticks for ever,
+/// with its 2 ms naps, and said nothing).
+fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = stream_proto::ipc_job(rj, 256 * 1024)?;
+    sys::handle_close(rj);
+    let (tty, tty_theirs) = socket()?;
+    let s = Startup {
+        args: vec![b"sh".to_vec()],
+        roles: vec![
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+        ],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let shell = image
+        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    let script = b"spin tick | each @ l do print got $l end\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    // the program is running: the shell has read its line and waits on the pipe
+    let until = sys::clock_get() + 20_000;
+    while job_use(rig.programs, R::Processes)?.0 < 1 {
+        ensure!(sys::clock_get() < until, "the program started");
+        nap(20)?;
+    }
+    nap(300)?;
+    // the job's IPC limit is lowered below what it holds: no new charge is made (the shell's next binding, 32 bytes, is refused; the program's next tick
+    // finds its pipe over quota and is not written, which `spin tick` takes as no reason to end)
+    let held = stream_proto::ipc_used(sj)?;
+    ensure!(
+        held >= 64,
+        "the shell's job holds queued bytes (its bindings): {held}"
+    );
+    ok(
+        sys::job_set_limits(
+            sj,
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                held - 64,
+                0,
+                u64::MAX,
+            ],
+        ),
+        "the lowered limit",
+    )?;
+    // the shell's next wait on the pipe is refused its binding: the read fails (the script, which has no more to say, ends with the error), the shell lets go of the pipe, and `spin tick` finds it closed and ends
+    // (the old shell took the refusal for a reason to try again, and read the program's ticks for ever)
+    let mut said: Vec<u8> = Vec::new();
+    let until = sys::clock_get() + 20_000;
+    while !said.windows(11).any(|w| w == b"read failed") {
+        ensure!(
+            sys::clock_get() < until,
+            "the shell said the read failed (heard {:?}; the shell's job holds {:?}; the shell: {:?})",
+            core::str::from_utf8(&said).unwrap_or("?"),
+            ledger_of(sj).ok(),
+            {
+                let w = sys::object_wait(shell, sig::TERMINATED, 0);
+                (w.status, sys::process_exit_code(shell).a1 as i64)
+            }
+        );
+        let w = sys::object_wait(tty, sig::READABLE, sys::clock_get() + 1000);
+        if w.status != 0 {
+            continue;
+        }
+        let mut b = [0u8; 256];
+        let r = ok(sys::socket_read(tty, b.as_mut_ptr(), 256), "read")?;
+        said.extend_from_slice(&b[..r.a1]);
+    }
+    println!(
+        "sh at its quota said: {:?}",
+        core::str::from_utf8(&said).unwrap_or("?")
+    );
+    job_quiet(rig.programs)?;
+    wait_ended(shell, 30_000)?;
+    sys::handle_close(shell);
+    job_settled(sj, R::Processes, 0)?;
+    sys::handle_close(sj);
+    sys::handle_close(tty);
+    sys::handle_close(rig.ch2);
+    sys::handle_close(rig.programs);
+    sys::handle_close(rig.own);
+    Ok(())
+}
+
 /// AVR5 (OD416): a read request that waits for a pager nobody serves is cancelled by its close or by its program's end, and **no thread ever existed**, so the paying job's
 /// ledger is what it was and its thread count one before, while the request waits and after. `hello aread` (a program in a job of its own) makes a `rt::aread::Reader`
 /// on a VMO of its own pager (as a server reads a client's strings), says `start`, `ready` once the pager has been asked and `cancelled` when told `c` (the reader dropped);
@@ -67302,7 +67675,27 @@ pub fn app_main() -> i32 {
             net_tests::net_fetch_from_a_host_server,
         ),
         ("net_httpd_for_the_host", net_tests::net_httpd_for_the_host),
+        (
+            "consoled_holds_a_stalled_clients_lines_until_it_reads",
+            consoled_holds_a_stalled_clients_lines_until_it_reads,
+        ),
+        (
+            "a_hangup_ends_the_console_when_the_foreground_has_ended",
+            a_hangup_ends_the_console_when_the_foreground_has_ended,
+        ),
+        (
+            "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
+            sh_reports_no_memory_when_it_cannot_watch_a_pipe,
+        ),
         ("idle_netd_does_not_wake", net_tests::idle_netd_does_not_wake),
+        (
+            "net_a_stream_at_its_clients_quota_resumes_when_the_client_reads",
+            net_tests::net_a_stream_at_its_clients_quota_resumes_when_the_client_reads,
+        ),
+        (
+            "net_a_client_with_no_quota_left_is_reset_not_retried",
+            net_tests::net_a_client_with_no_quota_left_is_reset_not_retried,
+        ),
         (
             "net_dropped_streams_give_their_reservations_back",
             net_tests::net_dropped_streams_give_their_reservations_back,
