@@ -4486,8 +4486,8 @@ pub(crate) type SocketLeft = (Option<Vec<u8>>, Option<VecDeque<u8>>);
 
 /// `socket_write`'s append of what fits of `data` (staged by the caller, before any lock) to `peer`'s buffer, charged to its job and the meter, and the
 /// pair settled, in **one take** of the two ends' locks: the room is looked at where the bytes go in. Both limits apply: the end's buffer (SHOULD_WAIT)
-/// and the system-wide budget (NO_MEMORY, not SHOULD_WAIT: other sockets' readers will not make room for this one), then the receiving end's job (QUOTA:
-/// its creator pays for what is queued). The bytes are **moved** in when the buffer is empty (the staged vector becomes the buffer), copied into room
+/// and the system-wide budget, then the receiving end's job (its creator pays for what is queued). A refusal for the budget (NO_MEMORY) or the job (QUOTA)
+/// is SHOULD_WAIT while the receiving end holds unread bytes (NR14: `room_refusal`), else it stays NO_MEMORY or QUOTA. The bytes are **moved** in when the buffer is empty (the staged vector becomes the buffer), copied into room
 /// the buffer has, or (the registry's own view only) into a buffer grown under the lock; a hot call whose buffer has no room goes to the full path.
 /// How much went, and what to drop after the locks (a frame of its own: KT13).
 pub(crate) fn socket_append(
@@ -4556,6 +4556,7 @@ fn socket_append_take(
 /// and `p` remembers it (`room_refused`), so the peer's WRITABLE is low until a read of `p` takes bytes and the pair settles in this same take. With nothing
 /// unread no read of this socket can free the room: the refusal stays QUOTA or NO_MEMORY, and the flag stays down (CONCURRENCY rule 4). A NO_MEMORY from the
 /// heap (a buffer that cannot grow) is not a refusal for room and stays NO_MEMORY, as every other error.
+#[inline(never)]
 fn room_refusal(p: &mut SocketEnd, e: HotError) -> Settled<Result<usize, HotError>> {
     let for_room = matches!(
         e,
@@ -4564,10 +4565,10 @@ fn room_refusal(p: &mut SocketEnd, e: HotError) -> Settled<Result<usize, HotErro
     if !for_room || p.buf.is_empty() {
         return refused(Err(e));
     }
-    p.room_refused = true;
+    let was_set = core::mem::replace(&mut p.room_refused, true);
     Settled {
         out: Err(Status::ShouldWait.into()),
-        changed: true,
+        changed: !was_set,
         asserted: 0,
         arrived: None,
     }
@@ -4575,7 +4576,7 @@ fn room_refusal(p: &mut SocketEnd, e: HotError) -> Settled<Result<usize, HotErro
 
 /// How many of `len` bytes a socket append may take, looked at before anything is taken: the end's room (SHOULD_WAIT), the system's budget
 /// (NO_MEMORY), the job's room (QUOTA), and where the bytes go (a hot call does not grow a buffer that holds bytes under the lock: `Full(SocketRoom)`).
-/// A frame of its own (KT13).
+/// A frame of its own (KT13). (The refusals for the budget and the job are `room_refusal`'s to turn into SHOULD_WAIT: NR14.)
 #[inline(never)]
 fn socket_room(
     cx: &crate::observe::SettleCx<'_, KObj>,

@@ -51,7 +51,7 @@ pub fn read(h: u64, buf: &mut [u8]) -> Result<usize, IoError> {
     }
 }
 
-/// Write all of `data`, waiting for room (the peer's WRITABLE) as needed. A write refused for memory or quota ends the call with that error.
+/// Write all of `data`, waiting for room (the peer's WRITABLE) as needed. A write refused for memory or quota while the reader holds unread bytes is SHOULD_WAIT (NR14), so it waits for the reader's read; with nothing unread the refusal ends the call with that error.
 pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
     while !data.is_empty() {
         // The kernel refuses a single write larger than one socket buffer (TOO_BIG).

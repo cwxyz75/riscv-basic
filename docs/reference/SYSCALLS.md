@@ -1667,7 +1667,7 @@ ACCESS_DENIED; BAD_STATE (the thread has ended). Callers treat INTERRUPTED as a 
 A socket is a connected pair of byte-stream endpoints (pipes, stdio, network socket endpoints
 build on it). Each endpoint owns an inbound buffer of at most `SOCKET_BUFFER` (65536) bytes.
 Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT. Signals: READABLE (own buffer not empty),
-WRITABLE (peer exists, its buffer has free space, and no write of this end was refused for room since the peer last read: NR14, below), PEER_CLOSED (the peer endpoint is gone;
+WRITABLE (peer exists, its buffer has free space, and no write to the peer was refused for room since the peer's last read that took bytes: NR14, below; the state belongs to the pair, not to the handle that wrote), PEER_CLOSED (the peer endpoint is gone;
 READABLE stays set while bytes remain, so a reader drains them and then sees the end).
 
 ### socket_create(job) -> status, handle0, handle1

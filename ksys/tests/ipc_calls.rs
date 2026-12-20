@@ -1012,3 +1012,24 @@ fn a_socket_write_refused_for_the_quota_with_nothing_unread_is_quota() {
         "no read of this socket can help: WRITABLE stays"
     );
 }
+
+#[test]
+fn a_socket_write_refused_for_the_system_budget_is_should_wait_with_bytes_unread_and_no_memory_without(
+) {
+    let mut w = world();
+    let (x, y) = w.pair(nr::SOCKET_CREATE);
+    let (c, _d) = w.pair(nr::SOCKET_CREATE);
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 64, 0, 0, 0]).0, Some(64));
+    w.objs.cx().set_caps(1 << 20, 64); // (the budget is spent)
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    assert!(!writable(&mut w, x));
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [c, BASE, 8, 0, 0, 0]),
+        Status::NoMemory
+    );
+    w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4, 0, 0, 0]);
+    assert!(writable(&mut w, x));
+}

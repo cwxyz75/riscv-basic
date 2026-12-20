@@ -323,10 +323,18 @@ pub fn a_writer_at_the_readers_quota_waits_for_its_read() -> Outcome {
         .handle
         .ok_or_else(|| msg_at(line!()))?;
     let t = new_thread(worker_write_all_at_a_quota, e as usize)?;
-    // the writer fills the quota and sleeps on WRITABLE
-    let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 300);
+    // the writer fills the quota, is refused with SHOULD_WAIT (WRITABLE low) and sleeps on WRITABLE: wait for that state, not for a time
+    let mut refused = false;
+    for _ in 0..500 {
+        if sys::object_signals(e).a1 as u32 & sig::WRITABLE == 0 {
+            refused = true;
+            break;
+        }
+        nap(10)?;
+    }
+    ensure!(refused, "the writer was never refused for room");
     ensure_eq!(
-        r.status,
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 50).status,
         S::TimedOut.code(),
         "the writer is waiting for the reader"
     );
