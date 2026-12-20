@@ -346,6 +346,8 @@ fault-aread-no-gone-note = []
 # `WALKS_ENDED` (a sleeper that looks between them joins a walk whose end has passed)
 fault-fence-join-split = []
 fault-fence-collect-before-bump = []
+# NR3: a supplier that waited for its destination's holder ends its hold on the source without waking the source's sleepers
+fault-chain-supplier-end-skips-collect = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")
