@@ -473,6 +473,10 @@ pub struct SocketEnd {
     peer_closed: bool,
     /// This end called `socket_shutdown`: it writes no more, its peer reads end-of-stream.
     shut: bool,
+    /// NR14: a write to this end was refused for room (the job's quota or the system's budget) while this end held unread bytes, so a read here will
+    /// free room: its peer's WRITABLE is low until the next read that takes bytes (`socket_commit_in` clears it). With nothing unread no read can help, and
+    /// the refusal is QUOTA or NO_MEMORY with the flag unset.
+    room_refused: bool,
     /// How many bytes have been read from this end, ever (OD161): a read that copies with no lock held names the bytes it copied by this
     /// count, so its commit removes exactly those, or finds that another read took them first.
     taken: u64,
@@ -4324,7 +4328,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             if e.peer_closed {
                 s |= signals::PEER_CLOSED;
             } else if let Some(KObj::Socket(p)) = peer {
-                if p.buf.len() < SOCKET_BUFFER && !e.shut {
+                if p.buf.len() < SOCKET_BUFFER && !p.room_refused && !e.shut {
                     s |= signals::WRITABLE;
                 }
                 if p.shut {
@@ -4370,6 +4374,7 @@ fn new_socket_end(reg: &mut Kobjs, q: &mut Quota) -> ObjId {
             buf: VecDeque::new(),
             peer_closed: false,
             shut: false,
+            room_refused: false,
             taken: 0,
         }),
     )
@@ -4481,8 +4486,8 @@ pub(crate) type SocketLeft = (Option<Vec<u8>>, Option<VecDeque<u8>>);
 
 /// `socket_write`'s append of what fits of `data` (staged by the caller, before any lock) to `peer`'s buffer, charged to its job and the meter, and the
 /// pair settled, in **one take** of the two ends' locks: the room is looked at where the bytes go in. Both limits apply: the end's buffer (SHOULD_WAIT)
-/// and the system-wide budget (NO_MEMORY, not SHOULD_WAIT: other sockets' readers will not make room for this one), then the receiving end's job (QUOTA:
-/// its creator pays for what is queued). The bytes are **moved** in when the buffer is empty (the staged vector becomes the buffer), copied into room
+/// and the system-wide budget, then the receiving end's job (its creator pays for what is queued). A refusal for the budget (NO_MEMORY) or the job (QUOTA)
+/// is SHOULD_WAIT while the receiving end holds unread bytes (NR14: `room_refusal`), else it stays NO_MEMORY or QUOTA. The bytes are **moved** in when the buffer is empty (the staged vector becomes the buffer), copied into room
 /// the buffer has, or (the registry's own view only) into a buffer grown under the lock; a hot call whose buffer has no room goes to the full path.
 /// How much went, and what to drop after the locks (a frame of its own: KT13).
 pub(crate) fn socket_append(
@@ -4523,15 +4528,20 @@ fn socket_append_take(
     }
     let want = match socket_room(cx, p, (job, &mut *jobs), len) {
         Ok(w) => w,
-        Err(e) => return refused(Err(e)),
+        Err(e) => return room_refusal(p, e),
     };
     // (the system's budget is taken atomically, as much of the rest as fits: OSP4 re-review finding 3)
     let n = cx.shared.meter_take_up_to(want);
     if n == 0 {
-        return refused(Err(Status::NoMemory.into()));
+        return room_refusal(p, Status::NoMemory.into());
     }
     if let Err(st) = socket_charge_put(cx, p, (job, jobs), (staged, left), n) {
-        return refused(Err(st));
+        // (only the job's charge is a refusal for room: a buffer that could not grow is the heap's NO_MEMORY)
+        return if matches!(st, HotError::Status(Status::Quota)) {
+            room_refusal(p, st)
+        } else {
+            refused(Err(st))
+        };
     }
     // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
     Settled {
@@ -4542,9 +4552,31 @@ fn socket_append_take(
     }
 }
 
+/// A socket append's refusal `e`, with the receiving end `p` locked (NR14): a QUOTA or NO_MEMORY refusal for room while `p` holds unread bytes is SHOULD_WAIT,
+/// and `p` remembers it (`room_refused`), so the peer's WRITABLE is low until a read of `p` takes bytes and the pair settles in this same take. With nothing
+/// unread no read of this socket can free the room: the refusal stays QUOTA or NO_MEMORY, and the flag stays down (CONCURRENCY rule 4). A NO_MEMORY from the
+/// heap (a buffer that cannot grow) is not a refusal for room and stays NO_MEMORY, as every other error.
+#[inline(never)]
+fn room_refusal(p: &mut SocketEnd, e: HotError) -> Settled<Result<usize, HotError>> {
+    let for_room = matches!(
+        e,
+        HotError::Status(Status::Quota) | HotError::Status(Status::NoMemory)
+    );
+    if !for_room || p.buf.is_empty() {
+        return refused(Err(e));
+    }
+    let was_set = core::mem::replace(&mut p.room_refused, true);
+    Settled {
+        out: Err(Status::ShouldWait.into()),
+        changed: !was_set,
+        asserted: 0,
+        arrived: None,
+    }
+}
+
 /// How many of `len` bytes a socket append may take, looked at before anything is taken: the end's room (SHOULD_WAIT), the system's budget
 /// (NO_MEMORY), the job's room (QUOTA), and where the bytes go (a hot call does not grow a buffer that holds bytes under the lock: `Full(SocketRoom)`).
-/// A frame of its own (KT13).
+/// A frame of its own (KT13). (The refusals for the budget and the job are `room_refusal`'s to turn into SHOULD_WAIT: NR14.)
 #[inline(never)]
 fn socket_room(
     cx: &crate::observe::SettleCx<'_, KObj>,
@@ -4797,6 +4829,10 @@ pub(crate) fn socket_commit_in(
         }
         s.buf.drain(..n);
         s.taken += n as u64;
+        // (NR14: room came back to the writer: a refusal for room is over, and the settle below raises its WRITABLE)
+        if n > 0 {
+            s.room_refused = false;
+        }
         // give the memory back: an idle socket holds nothing (dropped by the caller, after the lock)
         let old = s.buf.is_empty().then(|| core::mem::take(&mut s.buf));
         cx.shared.meter_sub(n);

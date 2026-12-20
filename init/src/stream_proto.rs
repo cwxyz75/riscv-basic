@@ -175,8 +175,9 @@ pub fn stream_buffers_are_charged_to_the_client() -> Outcome {
     charged_to(false)
 }
 
-/// P2: a client whose job has almost no IPC quota left: the server's write is refused with QUOTA while the end is still
-/// WRITABLE, the server's retry rule keeps the attempts few, another client is unaffected, and the first resumes as it reads.
+/// P2: a client whose job has almost no IPC quota left (NR14): the server's write is refused for the quota with the client holding unread bytes,
+/// so it is SHOULD_WAIT and the end's WRITABLE is low, with no timer anywhere; another client is unaffected, and the first resumes as it reads
+/// (the read raises WRITABLE, which a level binding reports).
 pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     let root = root_job()?;
     let poor = ipc_job(root, 40 * KIB)?;
@@ -206,35 +207,27 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     let (n1, s1) = fill(e1);
     ensure_eq!(
         s1,
-        S::Quota.code(),
-        "the poor client's quota, not its buffer, ended the writes"
+        S::ShouldWait.code(),
+        "the poor client holds unread bytes, so a read will make room: SHOULD_WAIT, not QUOTA"
     );
     ensure!(
         (24 * KIB..=40 * KIB).contains(&n1),
-        "the poor client took {n1} bytes of a 40 KiB quota"
+        "the poor client took {n1} bytes of a 40 KiB quota (the quota ended it, not the 64 KiB buffer)"
     );
     ensure!(
-        sys::object_signals(e1).a1 as u32 & sig::WRITABLE != 0,
-        "WRITABLE stays set at QUOTA (so a level-triggered wait on it would spin)"
+        sys::object_signals(e1).a1 as u32 & sig::WRITABLE == 0,
+        "WRITABLE is low after a refusal for room"
     );
-    // the retry rule of S9-SPEC 4.4: 20 ms, doubling to 500 ms; count the attempts in two seconds
-    let (mut attempts, mut delay) = (0u32, 20u64);
-    let end = sys::clock_get() + 2000;
-    while sys::clock_get() < end {
-        attempts += 1;
-        let w = sys::socket_write(e1, block.as_ptr(), block.len());
-        ensure_eq!(
-            w.status as i32,
-            S::Quota.code(),
-            "still QUOTA while the client does not read"
-        );
-        nap(delay)?;
-        delay = (delay * 2).min(500);
-    }
-    println!("##PROTO p2 attempts_in_2s={attempts}");
-    ensure!(
-        (3..=60).contains(&attempts),
-        "{attempts} attempts in two seconds"
+    // a level binding on WRITABLE is not ready: the server has nothing to wake for until the client reads (no timer)
+    let port = ok(sys::port_create(), "a port")?.a1 as u64;
+    ok(
+        sys::port_bind(port, e1, sig::WRITABLE, 1),
+        "a level WRITABLE binding",
+    )?;
+    ensure_eq!(
+        sys::port_wait(port, 0).status,
+        S::TimedOut.code(),
+        "the binding is not ready while the client does not read"
     );
     // another client is not affected: its whole buffer fills, and it is the buffer (SHOULD_WAIT) that ends it
     let (n2, s2) = fill(e2);
@@ -243,14 +236,120 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     // the poor client reads what is queued: its quota comes back and the server's next write goes in
     let r = c1.cmd(b'R', 0, None)?;
     ensure_eq!(r.a as u64, n1, "the client read what the server wrote");
+    let r = sys::port_wait(port, sys::clock_get() + 1000);
+    ensure_eq!(
+        (r.status, r.a1 as u64),
+        (0, 1),
+        "the read raised WRITABLE and the binding reports it"
+    );
     let w = sys::socket_write(e1, block.as_ptr(), block.len());
     ensure_eq!(w.status, 0, "the stalled client resumed");
+    sys::handle_close(port);
     sys::handle_close(e1);
     sys::handle_close(e2);
     c1.finish();
     c2.finish();
     sys::handle_close(poor);
     sys::handle_close(rich);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// NR14: a write refused for room with nothing unread at the reader can be helped by no read of that socket: it stays QUOTA, WRITABLE stays set.
+/// The client's job quota is spent through its first socket; its second socket holds nothing.
+pub fn a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota() -> Outcome {
+    let root = root_job()?;
+    let poor = ipc_job(root, 40 * KIB)?;
+    let c = Hand::start(poor)?;
+    let first = c
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let block = [5u8; 1024];
+    let status = loop {
+        let w = sys::socket_write(first, block.as_ptr(), block.len());
+        if w.status != 0 {
+            break w.status as i32;
+        }
+    };
+    ensure_eq!(
+        status,
+        S::ShouldWait.code(),
+        "the first socket holds unread bytes: SHOULD_WAIT"
+    );
+    let second = c
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let w = sys::socket_write(second, block.as_ptr(), block.len());
+    ensure_eq!(
+        w.status as i32,
+        S::Quota.code(),
+        "nothing is unread at the second socket's reader, so no read of it makes room: QUOTA"
+    );
+    ensure!(
+        sys::object_signals(second).a1 as u32 & sig::WRITABLE != 0,
+        "WRITABLE stays set at QUOTA with nothing unread"
+    );
+    sys::handle_close(first);
+    sys::handle_close(second);
+    c.finish();
+    sys::handle_close(poor);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// The writer of `a_writer_at_the_readers_quota_waits_for_its_read`: 48 KiB through `rt::io::write_all` into a 40 KiB quota. Exits 0 when it all went,
+/// 1 when it saw QUOTA, 2 on any other error.
+extern "C" fn worker_write_all_at_a_quota(arg: usize) -> ! {
+    // (a static: the suite's thread stacks are small)
+    static DATA: [u8; 48 * 1024] = [9u8; 48 * 1024];
+    let code = match rt::io::write_all(arg as u64, &DATA) {
+        Ok(()) => 0,
+        Err(rt::io::IoError::Quota) => 1,
+        Err(_) => 2,
+    };
+    sys::thread_exit(code)
+}
+
+/// NR14: a blocked `rt::io::write_all` at the reader's quota finishes when the reader reads, and sees no QUOTA: the refusal was SHOULD_WAIT, so the
+/// writer waited on WRITABLE, which the read raised.
+pub fn a_writer_at_the_readers_quota_waits_for_its_read() -> Outcome {
+    let root = root_job()?;
+    let poor = ipc_job(root, 40 * KIB)?;
+    let c = Hand::start(poor)?;
+    let e = c
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let t = new_thread(worker_write_all_at_a_quota, e as usize)?;
+    // the writer fills the quota, is refused with SHOULD_WAIT (WRITABLE low) and sleeps on WRITABLE: wait for that state, not for a time
+    let mut refused = false;
+    for _ in 0..500 {
+        if sys::object_signals(e).a1 as u32 & sig::WRITABLE == 0 {
+            refused = true;
+            break;
+        }
+        nap(10)?;
+    }
+    ensure!(refused, "the writer was never refused for room");
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 50).status,
+        S::TimedOut.code(),
+        "the writer is waiting for the reader"
+    );
+    let r = c.cmd(b'R', 0, None)?;
+    ensure!(r.a as u64 >= 24 * KIB, "the client read what was queued");
+    let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    ensure_eq!(r.status, 0, "the read woke the writer and it finished");
+    ensure_eq!(
+        sys::thread_exit_code(t).a1,
+        0,
+        "all of it written, and no QUOTA seen"
+    );
+    sys::handle_close(e);
+    c.finish();
+    sys::handle_close(poor);
     sys::handle_close(root);
     Ok(())
 }

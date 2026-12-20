@@ -960,3 +960,76 @@ fn channel_set_capacity_rows() {
     );
     w.ok(nr::CHANNEL_SET_CAPACITY, [y, u64::MAX, 0, 0, 0, 0]);
 }
+
+/// The IPC-byte quota of the job, in `limit` bytes, and the two ends of a socket it created.
+fn socket_in_a_job(w: &mut World, limit: u64) -> (u64, u64) {
+    let job = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                ipc_bytes: limit,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.job = job;
+    w.pair(nr::SOCKET_CREATE)
+}
+
+fn writable(w: &mut World, h: u64) -> bool {
+    w.ok(nr::OBJECT_SIGNALS, [h, 0, 0, 0, 0, 0]).0.unwrap() & u64::from(abi::signals::WRITABLE) != 0
+}
+
+#[test]
+fn a_socket_write_refused_for_the_quota_with_bytes_unread_is_should_wait_until_a_read() {
+    // NR14: the reader holds bytes, so a read makes room: SHOULD_WAIT, WRITABLE low, and a read raises it
+    let mut w = world();
+    let (x, y) = socket_in_a_job(&mut w, 64);
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 64, 0, 0, 0]).0, Some(64));
+    assert!(writable(&mut w, x));
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    assert!(!writable(&mut w, x));
+    w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4, 0, 0, 0]);
+    assert!(writable(&mut w, x), "the read raised WRITABLE");
+}
+
+#[test]
+fn a_socket_write_refused_for_the_quota_with_nothing_unread_is_quota() {
+    let mut w = world();
+    let (x, _y) = socket_in_a_job(&mut w, 64);
+    let (c, _d) = w.pair(nr::SOCKET_CREATE);
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [c, BASE, 64, 0, 0, 0]).0, Some(64));
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
+        Status::Quota
+    );
+    assert!(
+        writable(&mut w, x),
+        "no read of this socket can help: WRITABLE stays"
+    );
+}
+
+#[test]
+fn a_socket_write_refused_for_the_system_budget_is_should_wait_with_bytes_unread_and_no_memory_without(
+) {
+    let mut w = world();
+    let (x, y) = w.pair(nr::SOCKET_CREATE);
+    let (c, _d) = w.pair(nr::SOCKET_CREATE);
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 64, 0, 0, 0]).0, Some(64));
+    w.objs.cx().set_caps(1 << 20, 64); // (the budget is spent)
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    assert!(!writable(&mut w, x));
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [c, BASE, 8, 0, 0, 0]),
+        Status::NoMemory
+    );
+    w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4, 0, 0, 0]);
+    assert!(writable(&mut w, x));
+}

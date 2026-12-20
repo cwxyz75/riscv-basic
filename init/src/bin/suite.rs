@@ -67237,6 +67237,14 @@ pub fn app_main() -> i32 {
             stream_proto::a_client_at_quota_stalls_only_itself,
         ),
         (
+            "a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota",
+            stream_proto::a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota,
+        ),
+        (
+            "a_writer_at_the_readers_quota_waits_for_its_read",
+            stream_proto::a_writer_at_the_readers_quota_waits_for_its_read,
+        ),
+        (
             "one_socket_two_one_shot_bindings",
             stream_proto::one_socket_two_one_shot_bindings,
         ),
