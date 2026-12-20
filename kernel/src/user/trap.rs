@@ -1393,6 +1393,8 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         420..=422 | 429 | 430 => return super::spaceop::stat(a[1]),
         // 423 to 425 (NR3, test kernels): the suite's pause between two batches of a `pager_supply` (`calls::supply_hook_stat`)
         423..=428 => return super::calls::supply_hook_stat(a[1]),
+        // 431 to 437 (NR5, NR6, NR3, test kernels): the suite's pauses in a range call and in a walk (`spaceop::pause_stat`)
+        431..=437 => return super::spaceop::pause_stat(a[1]),
         _ => {}
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
