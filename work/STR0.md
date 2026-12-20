@@ -1,0 +1,86 @@
+---
+id: STR0
+kind: slice
+title: "The streams epic (umbrella): a file is read, written and appended through one kernel object, so every write fails the same way; the writer pays for what it dirties; file locks are real"
+area: fs
+horizon: long
+complexity: H
+change_risk: H
+epic: streams
+blocked_by: []
+refs: [OD394, OD395, OD396, OD426, T114, T142, T147, FA6, FA7, DL4, S4-SPEC, FS-SPEC, KERNEL-V1-SPEC, CONCURRENCY]
+---
+
+**Purpose.** Today a write inside a file's size is a system call on its VMO, and a write past the end, an append or a truncate is a
+message to the server. They fail in different ways. This epic puts every read, write and append on a kernel **stream** (OD394, modelled on
+Fuchsia's `zx_stream`). The proposal is `docs/records/ipc-libc-rationalization-2026-12-14.md`, section "Files"; where research since then
+corrected it, this epic's text wins.
+
+**What research corrected (2026-12-20):**
+- doofs never overwrites a block in place (`doofs/src/lib.rs:1074-1089`), so **every** page that goes from clean to dirty needs a new
+  block reserved, not only holes and growth.
+- A pure kernel `ftruncate` could bring old data back when the file grows again. **Truncate stays a request to the server**, which sets the size.
+- `O_APPEND` can change after open (`fcntl`), so append is a flag of the stream that can be set, not a mode fixed at creation.
+- `/tmp` files stay ordinary VMOs with a limit the server raises. Pager-backed `/tmp` pages would never become clean.
+- A server must never wait on its own trap, and an append's hold must never block the server's own calls.
+
+## The design in one page
+
+| Piece | Rule |
+|---|---|
+| Content size | A byte-exact length per file VMO, kept by the kernel beside the page size. Reads past it are short. |
+| Stream | A VMO reference, a seek offset, read/write rights and an append flag. Duplicated and forked handles share it. |
+| Append hold | One writer at a time per VMO advances the end. Waiters queue in order and lend priority to the holder. The server's calls ignore it. |
+| Grant | The server allows growth (ordinary VMO) or dirtying (pager VMO) a range at a time. A write with no grant asks, and sleeps until the server grants or fails it. |
+| Payer | Clean pages: the server's job. A dirty page: the job that dirtied it first (OD394). |
+| Let-go | The kernel tells the server when nothing outside it holds the file any more (OD396). |
+
+## Rules for every ticket
+
+File and line references are to commit 1c1cfc87 (2026-12-20); find the named function if a line has moved.
+
+- **Waits.** Every wait names the event that ends it. No sleep, poll, back-off, retry loop or timeout as the end of a wait
+  (CONCURRENCY rules 1 to 4). No system call answers RETRY or a status that means "call again". A deadline exists only where the program
+  gave one or the outside world is being waited for. A shortage is a plain failure, unless a named event will end it.
+- **Performance antipatterns** (the owner's list, as in NR0; reviewers check each):
+  - no scan of a whole class of objects, and no unbounded list walked on a per-call path;
+  - no global atomic written, and no single-instance lock taken, on a per-call or per-event path;
+  - no work, allocation or copy under a lock that grows with a size the caller chose: slice it, with a preemption point between slices;
+  - no wake-all: wake only those who can now proceed;
+  - no recursion over a structure a user shapes.
+- **The client pays.** Memory made on a caller's behalf is charged to the caller's job.
+- **Tests.** Write the acceptance test first and watch it fail. Logic goes on the host, syscall behaviour in the suite, and only what the
+  machine alone shows in QEMU. Run no smoke, no soak and no full gate: CI does. A change that touches kernel locking runs the one
+  lock-census boot `TESTING.md` rule 4 asks for.
+- **Reviews.** Kernel and security tickets get a Fable review and their own PR; the rest get the default review.
+- **Specs.** Only the amendments this umbrella lists, and only once the owner has approved this epic's plan (OD387). `SYSCALLS.md`,
+  `INVARIANTS.md` and the ABI version change in the same PR as the code.
+
+## Tickets
+
+| Ticket | What | Blocked by |
+|---|---|---|
+| STR1 | Kernel: content size and the stream object on ordinary VMOs, with ordered appends | — |
+| STR2 | Kernel: grants. A write past what the server has allowed asks it and sleeps until it answers | STR1 |
+| STR3 | Kernel: a file's pager VMO at its largest size; the end-of-file rules; truncation with children | STR1 |
+| STR4 | Kernel: the dirty trap on pager VMOs, and "writeback failed, keep the page dirty" | STR2, STR3, STR7 |
+| STR5 | Kernel: the writer pays. `Jobs::transfer`, a payer per dirty page | STR4 |
+| STR6 | Kernel: a writer at its limit waits for its own pages to be written back | STR5 |
+| STR7 | Kernel: the no-outside-holders signal, and the count of executable views | STR1 |
+| STR8 | fsd and memfsd share one request handler (`fileserver`) | — |
+| STR9 | memfsd, `rt` and libc on streams for `/tmp` and the boot image | STR2, STR7, STR8 |
+| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9 |
+| STR11 | The old paths go: `rt::direct`, the state page, `APPEND`, `DATA_VMO`, the shared-offset slots | STR10, STR12 |
+| STR12 | procd renders each `/proc` file once, at open | STR9 |
+| STR13 | Real `fcntl` and `flock` locks | STR9 |
+
+**Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
+real programs before the dirty trap exists.
+
+**Place in the sequence** (`docs/records/epic-sequence-2026-12-20.md`): after `falloc-core`, before `descriptors`. New code uses `falloc`'s
+types from the start. FA6 and FA7 convert what this epic leaves.
+
+**Spec amendments: approved and made** (owner, 2026-12-20, OD437): KERNEL-V1-SPEC, S4-SPEC and FS-SPEC each end with one dated 2026-12-20. Build what they say. If a ticket and an amendment differ, stop on that part and say so: the permission covers those three texts and no further change.
+
+**Done when** `write()` makes one system call whatever the offset, on `/tmp` and on the disk; no file operation but open, stat, truncate,
+sync, locks and directory work sends a message; and D7's charge rule holds under the models.

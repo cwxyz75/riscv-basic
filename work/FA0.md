@@ -93,6 +93,10 @@ find the next one added, so the rule is enforced by structure, not by reading co
 - `falloc-core`: FA1 first; FA2, FA3 and FA4 then in parallel; FA5 last.
 - `falloc`: the fs, daemon and supervisor tickets (FA6-FA9) in parallel with the network chain (FA10-FA12); FA13 closes it.
 
+**2026-12-20 (OD433).** `falloc` now runs after `streams`, `descriptors`, `ipc-kernel` and `sockets`
+(`docs/records/epic-sequence-2026-12-20.md`): they replace code in fsd, memfsd and `netd` that this epic would otherwise convert and throw away. New code there uses `falloc`'s types from the start, and a crate those epics add enters
+the daemons' closure only if it links no `alloc`.
+
 **Done when** the not-yet list is empty, the dependency check passes strictly in the feature gate, every daemon's out-of-memory suite
 test passes, and the always-yes heap mutant shows every daemon refusing and surviving. FA1-FA5 close in `falloc-core`'s closing commit,
 FA0 and FA6-FA13 and T379 in `falloc`'s.

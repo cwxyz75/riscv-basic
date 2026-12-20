@@ -4,8 +4,7 @@ kind: slice
 title: The freeze: the last review, three green soak and long runs started by the owner, the declaration
 area: kernel
 horizon: long
-blocked_by: [T364, DL0]
-
+blocked_by: [STR0, DSC0, IPK0, SKT0, SGN0, DL0]
 refs: [KERNEL-V1-SPEC, OD126, AC0]
 ---
 
@@ -20,3 +19,5 @@ refs: [KERNEL-V1-SPEC, OD126, AC0]
 **2026-12-06 (OD312).** Three more kernel epics come before the freeze: `ledger-scale` (LGS0), `mem-locks` (MLK0) and `thread-tables` (TTB0), between `obj-split` and `ipc-fast`.
 
 **2026-12-15 (OD406, OD407).** The kernel-limits epic (KLIM0) and the tidy items T360, T361 and T364 come before the freeze; each is removed from `blocked_by` when it closes. T362 (priority-donation chains stop at 8 hops) blocks the freeze only if the freeze is to certify priority inheritance for any service graph; if it does, add it here.
+
+**2026-12-20 (OD433).** The freeze waits for the umbrellas of `streams`, `descriptors`, `ipc-kernel`, `sockets`, `signals` and `dynlink`. OD387 already put the kernel parts and signals before it, but only T364 was a blocker here; the user-space epics come before it too, because they are the first users of the new calls. T364 is replaced by IPK1 to IPK5.

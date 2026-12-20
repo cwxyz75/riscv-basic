@@ -88,3 +88,5 @@ know about) is DL9.
   - `relro_is_sealed_after_load`.
 - **Docs:** the startup roles in `proto::startup`; `proto::ldsvc`; the libos ABI document (DL6) gets the loader's contract.
 - **Fable review.**
+
+**2026-12-20 (OD433).** The startup message already carries DSC2's `Descriptors` role and SGN6's `Process` role: number `ProgramImage` and `LoaderService` beside them. The signal thread (SGN3) must not start before relocation is done, and `exec` (SGN9) starts an image by this loader's path.

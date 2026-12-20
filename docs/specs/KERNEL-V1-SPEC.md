@@ -1091,3 +1091,50 @@ The amendment of 2026-12-17 (third) makes the rule per mapping. Two ways round i
 - The checks cost constant time, except the walk below. A job outside the policy is as before, and leaves no mark. Receiving is unchanged: a handle with EXECUTE maps a VMO nobody under the policy wrote, except that a child made of a VMO a mapping writes at that moment is marked, by whoever makes it, and a chain deeper than the walk's bound is not covered outside the policy.
 - **A mapping made before the policy counts when it goes.** When a writable mapping in a space of a job under the policy is unmapped, replaced, protected away from writable or sealed, the VMO is marked written. Setting the policy on a running job still revokes nothing.
 - **A child shows its ancestors' bytes.** An executable mapping, or a raise to execute, of a VMO under the policy is refused if the VMO or any ancestor is marked written or is mapped writable now, and a SNAPSHOT or PRIVATE child of a VMO that is marked written or mapped writable now is marked as it is. A VMO made executable, by a job under the policy or not, marks every ancestor as seen executing, and a process of the job does not write an ancestor so marked (`vmo_write`, a writable mapping). The walk is at most `WALK_BUDGET` (128) links; a VMO deeper than that is not made executable under the policy.
+
+## Amendment 2026-12-20: streams, the content size of a file, grants, and the writer pays (OD394, OD396, OD426) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `streams` epic needs amendments to KERNEL-V1-SPEC (streams, content size, grants, who pays for a file's pages, partial writes), S4-SPEC section 7 (opening a file hands out a stream; lock operations) and FS-SPEC F5 (the writer pays), the owner answered "please go ahead and make the amendments". The approval covers these three and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.5, 4.3, 4.4 and 4.7, and replaces the sentences it names.
+
+1. **A file's content size (3.5, 4.3).** A VMO may have a **content size**: a length in bytes, kept by the kernel beside its size in pages. A VMO without one behaves as before.
+   - `vmo_set_content_size(vmo, bytes)` needs RESIZE. The size and the bytes it covers change together: no reader sees a length without its bytes.
+   - Bytes between the old end and the new are zeros, in the last page too, whatever a mapping stored there. What a mapping stores past the end in the last page is kept or lost at the kernel's choice and is never part of the file.
+   - The kernel records when the content last changed, on the monotonic clock. `object_get_info` reports both.
+
+2. **The stream (3.5).** A **stream** is a kernel object: a VMO, a seek offset, read and write rights, and an append flag.
+   - `stream_create(vmo, flags, seek, job) -> stream`. READ and WRITE on the stream need the same right on `vmo`. Every handle to a stream shares its offset and flag, in this process or another.
+   - `stream_readv` and `stream_writev` move a vector of buffers at the seek offset or at a given one. `stream_seek` moves the offset, also relative to the end. `stream_set_flags` sets or clears the append flag, and nothing else.
+   - A read past the content size is short. A write past it grows it, and zeros fill a gap.
+   - **An append is one piece.** A write with the append flag starts at the content size and ends before any other write that grows the file begins, whichever stream or process makes it. Those that wait are served in order, and the one being served runs at the best priority among them. A write that stays inside the content size waits for none of this.
+   - A program cannot hold up other programs' appends by never supplying the memory it writes from: the write ends short.
+
+3. **A stream transfer may succeed in part.** Once a byte has moved, whatever stops the call (no room, an interrupt, the process's end) ends it with OK and the count moved; with none moved, the call answers the status and changes nothing. The call is never made again from its start. This is the one exception, with the reads and writes of a socket, to the rule that a call does all it says or nothing.
+
+4. **A file server's VMO (4.4).** `pager_create_vmo` takes the flag **FILE**: the VMO has the largest size a VMO may have, for its whole life, and a content size. It grows and shrinks by its content size alone, and `vmo_set_size` of it is refused. This is how a file server makes its files. The RESIZABLE flag of the amendment of 2026-12-02 stays for other pagers.
+   - A touch at or past the end of the last page that holds content, through a mapping or a kernel copy, fails at once and asks the pager for nothing: a fault is an exception of kind PAGER.
+   - Pages a write adds past the end are the kernel's zeros. The pager is not asked for them.
+   - **A cut is allowed while the VMO has children and mappings.** The new length holds from the first step; the pages past it are then dropped, dirty ones too, and the waits for them end. A child keeps the pages it owns. This is an exception to the amendment of 2026-12-01 (OD243), which refuses a shrink while there are children, and it is the pager's own act as regards V4.
+
+5. **Grants (4.4).** A file server decides how far its files may grow and which of their pages may become dirty, ahead of time, so that a write needs no message while it stays inside what was allowed.
+   - An ordinary VMO may name a pager for its growth: it then has a **limit**, in whole pages, at or above its content size. Its pages stay ordinary: they are reclaimed, swapped and charged as before.
+   - A pager's VMO made with the flag **TRAP_DIRTY** needs a grant for a page to go from clean to dirty, or to come into being by growth. The grant is spent by that step. A page stored to while it is being written back needs a new one, since a file system that never overwrites needs a new place for it.
+   - A stream write or a store that has no grant sends the pager one request, of a kind of its own, and waits. `pager_grant(pager, vmo, offset, length)` allows a range, which may be more than was asked. `pager_fail` refuses with a status: the write ends with it, or short, and a mapped store is an exception of kind PAGER. `pager_revoke` takes back what was not used, and never waits.
+   - The wait is the wait of PG1, with every end listed there, and has no deadline. Waits for a page's contents and waits for a grant are kept apart, and neither ends the other.
+   - The kernel may reclaim a clean page that has a grant; the grant stays.
+   - **A server never waits for itself:** its own writes through the VMO handle it made need no grant and raise the limit with them. Handles it gives to clients are **views**, made by `vmo_create_view`, and those do.
+   - `pager_writeback_fail(pager, vmo, offset, length)` says that a page being written back could not be: it is dirty again.
+
+6. **Who pays for a file's pages (4.7).** A clean page of a pager's VMO is charged to the VMO's job. **A dirty page is charged to the job whose write made it dirty first**, from that moment until it is written back, cut away or dropped; a second writer pays nothing.
+   - The charge moves in one step that counts no job twice, shared ancestors and the machine's commit limit included.
+   - When a page has been written back its charge returns to the VMO's job. If that job has no room, the page stays charged to the writer and `pager_writeback_done` says how many did, so that the pager can drop them. No limit is passed and nothing waits.
+   - A writer whose job, or a job above it, is at its limit waits for dirty pages charged below that limit to be written back, whichever file they belong to; one that has already written something ends short instead. With none, the write fails with QUOTA. The wait also ends when the last of them is gone by any path, and when they cannot be written back.
+   - A job's charge for dirty file pages may outlast its processes.
+   - This replaces, for a dirty page, "a pager-backed VMO is charged page by page as `pager_supply` delivers" in the amendment of 2026-11-29, and "a page stays charged from its supply until it is dropped" in the amendment of 2026-12-01 (item 6). An ordinary VMO's pages do not change payer.
+
+7. **Letting a file go (4.4).** The kernel tells the maker of a file's VMO when nothing outside it holds the file any more: no view, stream, mapping, child or pending read made from one. It is a level signal on the maker's own handle, NO_HOLDERS. `object_get_info` also counts the holders that can write and those that can execute, exactly, as of the close that ended the last one.
+
+8. **Invariants.** Content never passes the limit. No page of a trapped VMO is dirty without a grant that was spent on it. A job's charge for file pages equals the pages it is the payer of. No wait above holds a lock, and each is ended by a named event.
+
+9. **Checked by** (section 8): reference models of the stream, the cut, the grants and the payer of each page under random operations; the append order, the grant and writeback races and the move of a charge under the schedule explorers; counts of the work per call at two sizes of file and two numbers of files.

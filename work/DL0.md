@@ -70,7 +70,7 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 | DL2 | Toolchain: user space on a pinned nightly with our own target and `build-std`; the root toolchain pinned; a real RELRO layout with packed relocations and `-z now`; `-z text` replaces `-znotext`; `kcore::elf` accepts RELR and RELRO and allows relocations only where they belong | — |
 | DL3 | Kernel: the code-creation policy (a job deny bit, monotonic), the child EXECUTE fix, EXECUTE on the boot-image VMO, `vmo_seal`, and the charging of sealed children | — |
 | DL4 | Shared images for static programs: the file protocol's exec form, executable bits in memfs and doofs, and `rt::spawn` mapping text and rodata straight from the file's VMO with RELRO and data as sealed private children (fixes D21) | DL2, DL3 |
-| DL5 | ELF TLS: the thread control block moves below `tp`, static TLS from `PT_TLS`, a DTV and `__tls_get_addr` | DL2 |
+| DL5 | ELF TLS. **Moved to the `signals` epic (2026-12-20)**, which runs before this one | — |
 | DL6 | `libos.so`: rt and oslibc built as one PIC shared object with versioned C-ABI exports, the symbol-list check, and the thin static `os` crate for Rust programs | DL2, DL5, FA5 |
 | DL1 | The loader in `libos.so`: `PT_INTERP`, the loader-service channel, `DT_NEEDED`, GNU hash, relocations, RELRO sealing, init arrays, libsys preloaded, the ABI-note rule | DL4, DL5, DL6 |
 | DL7 | `dlopen`, `dlsym`, `dladdr`, `dlclose` (never unloads), dynamic TLS; Lua C modules and SQLite extensions as the oracles | DL1 |
@@ -86,3 +86,5 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 **Order inside them.**
 - `dynlink-base`: DL2 and DL3 in parallel.
 - `dynlink`: DL4 and DL5, then DL6, DL1, then DL7 and DL8, then DL9.
+
+**2026-12-20 (OD433).** The epic runs after `signals` (`docs/records/epic-sequence-2026-12-20.md`). DL4 gains the rule that a running program's file is not written.

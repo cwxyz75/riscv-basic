@@ -308,3 +308,13 @@ anyway; the exact `INDEX` right name and where it is granted; whether step 0 sho
 - An open of a volume named in `/etc/mounts` asks to wait, and is held in the registry until that volume's `fsd` publishes again.
 - `rt::fs` has no retry loop: `Fs::open_retry` goes.
 - The restart test of step 11 checks that a client's open made while `fsd` is down succeeds once it is back, with no client-side retry.
+
+## Amendment 2026-12-20: the writer pays for the pages it has made dirty (F5; OD394) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `streams` epic needs amendments to KERNEL-V1-SPEC (streams, content size, grants, who pays for a file's pages, partial writes), S4-SPEC section 7 (opening a file hands out a stream; lock operations) and FS-SPEC F5 (the writer pays), the owner answered "please go ahead and make the amendments". The approval covers these three and no other. An agent may not amend a spec without it.
+
+1. **F5, who pays for memory.** Item 3 of the amendment of 2026-12-01 ("the cache is `fsd`'s") is replaced by: a **clean** page of a file's cache is `fsd`'s, charged to its job, bounded and trimmed as the amendment of 2026-12-15 says. A **dirty** page is charged to the job whose write made it dirty first, from that moment until it is written back, cut away or dropped (KERNEL-V1-SPEC 4.7, as amended 2026-12-20). This is the per-client charging F5 was waiting for.
+   - So a program that writes faster than the disk meets its own job's limit, and waits there for its own pages to be written. It does not use up `fsd`'s memory or another program's.
+   - A clean page whose charge `fsd`'s job has no room to take back is dropped from the cache.
+2. **F5, who pays for disk space** is unchanged: the quota domains on directory subtrees.
+3. **What stays `fsd`'s:** the block cache, its records of open files, and the page index of a file's VMO.

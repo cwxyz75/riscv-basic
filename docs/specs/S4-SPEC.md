@@ -539,3 +539,33 @@ the HANDLE_BASIC topic of `object_get_info`)". `object_info` is gone (no stub; S
 - Files carry an executable bit.
 - A connection has an EXECUTE right, granted and narrowed like the others.
 - `GetVmo` with its EXEC flag, on a connection with EXECUTE and a file with the executable bit, returns a read-only handle with EXECUTE (never WRITE). Without them, `GetVmo` returns what it does today, never with EXECUTE.
+
+## Amendment 2026-12-20: a file is read and written through a stream, and file locks (OD394, OD426) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-20.** Told that the `streams` epic needs amendments to KERNEL-V1-SPEC (streams, content size, grants, who pays for a file's pages, partial writes), S4-SPEC section 7 (opening a file hands out a stream; lock operations) and FS-SPEC F5 (the writer pays), the owner answered "please go ahead and make the amendments". The approval covers these three and no other. An agent may not amend a spec without it.
+
+It changes section 7.
+
+1. **`Open` hands out the file's data.** The reply to an `Open` of a regular file carries one handle: a **stream** (KERNEL-V1-SPEC, the amendment of 2026-12-20) with READ if the connection has READ and WRITE if it has WRITE. Reads, writes, appends, seeks and the file's length are system calls on it and send no message.
+   - A file of the boot image has a stream with READ only.
+   - The connection stays, for everything else: `Stat`, `SetSize`, `Sync`, `GetVmo`, attributes and locks.
+   - Closing the connection does not end a stream already handed out.
+
+2. **`Read` and `Write` are for servers that hold no stored data,** a device server for one. Such a server's `Open` carries no handle, and its files are read and written by message as before. A server that gave a stream answers `Read` and `Write` of that file with NOT_SUPPORTED. No other operation carries file data, and there is no operation to append.
+
+3. **Cutting or extending a file stays a request.** `SetSize` is the server's, because only the server can forget the old data of a file that is cut and then grows again. It sets the length every stream of the file then sees.
+
+4. **Quotas hold without a message for each write.** The server allows a file to grow by a range at a time, after the checks it always made: the file's, the server's and the account's limits, and the memory.
+   - A write past what was allowed asks the server, and gets the status `Write` would have given. A write that fits in part is short.
+   - An account is held to its limits to within one 16 KiB chunk for each open file. What was allowed and not used is taken back before anyone is refused for want of it.
+
+5. **`Stat`, `GetSize` and `ReadDir`.** The length and the time of the last change are those of the file's content at that moment, writes through a stream included. `Stat` of a path, of an open file and each entry of `ReadDir` give the same **node id**, which no other live node of that server has, and an id of the server's volume. The C library's `st_ino` and `st_dev` are these two.
+
+6. **Locks.** A server of regular files keeps advisory locks, of two kinds that do not see each other.
+   - **Whole-file locks** (`flock`) belong to the file connection, and so to everyone who shares it. They go when its last handle closes.
+   - **Range locks** (`fcntl`) belong to an owner. `LockOwner` on a file connection carries a channel end; the holder of the other end is the owner, sends its range locks there, and loses them all when that end closes, by its own act or by its death.
+   - `Lock(kind, range, wait)`, `Unlock(range)`, `TestLock(range)` and `LockCancel(ticket)`. **`Lock` always answers at once:** granted, refused, or queued with a ticket. A request that may wait carries a channel end of its own, where the server says when the lock is granted.
+   - Ranges are shared or exclusive, split and merge as POSIX says, and are granted in the order they were asked for among those that conflict. A request that would close a circle of owners waiting for each other on one server is refused as a deadlock.
+   - Locks bind only those who ask for them. They are never needed to read or write.
+
+7. **Statuses.** The new ones, a deadlock among them, are listed in FILE-STATUS (the amendment of 2026-11-30).

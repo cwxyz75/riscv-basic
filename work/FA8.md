@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: falloc
-blocked_by: [FA5]
+blocked_by: [FA5, SKT0]
 refs: [FA0, FA1, FA4, FA5, OD422, T379, D20, RFC7914]
 ---
 
@@ -75,3 +75,5 @@ check and set (`auth/src/lib.rs:79-82`).
 - These daemons and their crates (`auth`, the `proto::tty` part) leave the not-yet list. scrypt leaves the daemons' closure (check:
   whitelist updated).
 - **Default review.** The ROMix code gets the differential test above as its independent oracle.
+
+**2026-12-20 (OD433).** Runs after `sockets`. `procd` gets its process server half in SGN6, as a new daemon built on `falloc`; convert the `/proc` renderer only.

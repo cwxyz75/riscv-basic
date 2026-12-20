@@ -6,8 +6,8 @@ area: libc
 horizon: long
 complexity: M
 change_risk: M
-epic: dynlink
-blocked_by: []
+epic: signals
+blocked_by: [FA0]
 refs: [DL0, DL2, OD423, USER-VIEW-SPEC]
 ---
 
@@ -51,3 +51,5 @@ refs: [DL0, DL2, OD423, USER-VIEW-SPEC]
   - errno per thread with 8 threads.
   - DL7 adds the `dlopen` case.
 - **Docs:** the TCB layout in SYSCALLS.md's thread section, or the libos ABI document DL6 writes.
+
+**2026-12-20 (OD433).** Moved to the `signals` epic, as its first user-space ticket: the per-thread mask, pending set, depth, alternate stack and restart mark (SGN2) live in the thread control block this ticket lays out. Leave named room for them, and let SGN2 fill it, so the block is laid out once. It still needs only DL2, which is done.

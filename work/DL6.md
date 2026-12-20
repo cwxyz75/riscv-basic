@@ -67,3 +67,5 @@ refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b]
 - Static programs still build. They link `libos` as an rlib (`crt-static`) until DL8 switches them.
 - **Docs:** the C-ABI rules (status codes, buffers, ownership, versioning) as a reference document `LIBOS-ABI` under `docs/reference/`, with the symbol-list rule.
 - **Fable review.**
+
+**2026-12-20 (OD433).** Runs after `signals`, so the libc surface given `LIBOS_1` includes threads, signals, sockets and descriptors in their final shape. Check the layouts that programs compile in before they are fixed: `sigaction`, `ucontext`, `siginfo`, `msghdr`, `fd_set`, `epoll_event`, `stat`. Public entries keep SGN2's depth guard, the Rust `os_*` functions that take a libc lock included.

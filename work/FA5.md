@@ -63,3 +63,5 @@ refs: [FA0, FA1, FA3, FA4, OD422, D20, CALL4, NR12]
 - **Host:** rt has no host tests today. Add `failalloc` sweeps for its pure parts: the reply builders and `spawn`'s builders.
 - The suite and every tool build. The epic gate's boot runs them.
 - `scripts/alloc_check.py`'s `or_abort` table lists rt's startup aborts, if any.
+
+**2026-12-20 (OD433).** The `streams` epic follows this one at once and deletes `rt::direct` and the file state page (STR11). Convert `rt/src/direct.rs` only as far as it must compile, and put no work into its API. STR8, STR9, SGN6 and the `sockets` epic build on this ticket's types.

@@ -92,3 +92,5 @@ refs: [FA0, FA1, FA4, FA6, OD422, FI1, T379]
   refused, then a fresh connection lists everything intact. Also a remount after it shows no orphan left behind by a failed release.
 - doofs, fsfmt and fsd leave the not-yet list.
 - **Fable review**, and **Opus re-review of the rollback** (FA0).
+
+**2026-12-20 (OD433).** Runs after `streams`. STR10 replaces `mapped`, `shared`, `stuck` and the holder counts with a signal, adds block reservations to `fsfmt/src/pool.rs`, and writes back in runs. The reservation must obey this ticket's rule that rollback allocates nothing. The listings and the suspended-request list move in STR8. Read "Today" again against the code before starting.
