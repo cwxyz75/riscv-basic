@@ -741,7 +741,7 @@ impl Netd {
                     *dropped = dropped.saturating_add(1);
                 }
             }
-            Sent::Closed => {}
+            Sent::Closed | Sent::Refused => {}
         }
     }
 
@@ -2683,7 +2683,7 @@ pub fn app_main() -> i32 {
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             30_000,
-            rt::service::Frame::Short,
+            rt::service::Frame::Net,
         ),
         net: Net::new([0; 6]),
         // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.

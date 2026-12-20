@@ -30,12 +30,26 @@ fn a_file_call_waits_for_a_slow_server_past_thirty_seconds() {
         );
         assert!(!c.contains("30_000"), "{name} has a thirty-second bound");
     }
-    // every call of the file client and the launcher client is made with no deadline
-    assert_eq!(
-        code(FS).matches("NO_DEADLINE").count(),
-        3,
-        "fs.rs: the constant and its two uses"
-    );
+    // every call of the file client is made with no deadline: each `rpc::call(` and `rpc::resume(` passes `NO_DEADLINE` as its last argument
+    let fs = code(FS);
+    let mut calls = 0;
+    for start in fs
+        .match_indices("rpc::call(")
+        .chain(fs.match_indices("rpc::resume("))
+    {
+        let rest = &fs[start.0..];
+        let end = rest.find(");").expect("the call ends");
+        assert!(
+            rest[..end]
+                .trim_end()
+                .trim_end_matches(',')
+                .ends_with("NO_DEADLINE"),
+            "a call of fs.rs with a deadline: {}",
+            &rest[..end]
+        );
+        calls += 1;
+    }
+    assert!(calls >= 2, "fs.rs makes its calls through rpc");
     assert!(code(LAUNCH).contains("u64::MAX"));
 }
 

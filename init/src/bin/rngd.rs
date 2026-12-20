@@ -367,7 +367,7 @@ pub fn app_main() -> i32 {
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             30_000,
-            rt::service::Frame::Short,
+            rt::service::Frame::Random,
         ),
         drbg: Drbg::new(),
         dev,

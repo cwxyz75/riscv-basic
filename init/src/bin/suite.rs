@@ -57968,6 +57968,8 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
     static ANSWERED: AtomicU64 = AtomicU64::new(u64::MAX);
     static SERVE_PORT: AtomicU64 = AtomicU64::new(0);
     static SERVE_CH: AtomicU64 = AtomicU64::new(0);
+    // (the end the server keeps of the channel whose other end a refused reply carried)
+    static KEPT: AtomicU64 = AtomicU64::new(0);
     struct Big {
         core: Core<()>,
     }
@@ -57980,11 +57982,18 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
             for &h in handles {
                 sys::handle_close(h);
             }
-            if msg.get(4) == Some(&1) {
-                // (a reply too big for the job's queued-data limit)
+            if matches!(msg.get(4), Some(&1) | Some(&2)) {
+                // (a reply too big for the job's queued-data limit; kind 2 carries a handle, a grant the refusal must undo)
                 let mut v = alloc::vec![0xabu8; 40_000];
                 v[..4].copy_from_slice(&msg[..4]);
-                let _ = self.core.reply(req, v, None);
+                let grant = if msg.get(4) == Some(&2) {
+                    let c = sys::channel_create();
+                    KEPT.store(c.a1 as u64, Ordering::SeqCst);
+                    Some(c.a2 as u64)
+                } else {
+                    None
+                };
+                let _ = self.core.reply(req, v, grant);
             } else {
                 let _ = self.core.reply_copy(req, msg, None);
             }
@@ -58058,6 +58067,61 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
         1,
         "the runtime counted one refusal answered"
     );
+    // a refused reply that carries a handle: the grant is undone (the server's copy is closed, so the end it kept sees PEER_CLOSED) and QUOTA is the answer
+    let mut quota = alloc::vec![10u8, 0, 0, 0];
+    quota.extend_from_slice(&S::Quota.code().to_le_bytes());
+    ensure_eq!(
+        call(client, 2, 10),
+        Ok(quota),
+        "a refused reply that carried a handle is answered QUOTA too"
+    );
+    let kept = KEPT.load(Ordering::SeqCst);
+    ensure!(kept != 0, "the server made the channel it granted");
+    ensure_eq!(
+        sys::object_wait(kept, sig::PEER_CLOSED, sys::clock_get() + 5000).status,
+        0,
+        "the grant was undone: the other end is closed"
+    );
+    sys::handle_close(kept);
+    // a client that writes and reads (reply id 0): its refused reply is answered the same way, on its queue
+    let req = [11u8, 0, 0, 0, 1, 0, 0, 0];
+    ensure_eq!(
+        st(sys::channel_write(
+            client,
+            req.as_ptr(),
+            req.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a plain request"
+    );
+    ensure_eq!(
+        sys::object_wait(client, sig::READABLE, sys::clock_get() + 5000).status,
+        0,
+        "the answer arrives"
+    );
+    let mut rep = [0u8; 64];
+    let r = sys::channel_read(
+        client,
+        rep.as_mut_ptr(),
+        rep.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    ensure_eq!(st(r), Some(S::Ok), "read the answer");
+    let mut quota = alloc::vec![11u8, 0, 0, 0];
+    quota.extend_from_slice(&S::Quota.code().to_le_bytes());
+    ensure_eq!(
+        &rep[..r.a1],
+        &quota[..],
+        "QUOTA, header only, to a client that writes and reads"
+    );
+    ensure_eq!(
+        call(client, 0, 12),
+        Ok(alloc::vec![12u8, 0, 0, 0, 0, 0, 0, 0]),
+        "and the connection is served on"
+    );
     sys::handle_close(client);
     ensure_eq!(
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
@@ -58068,6 +58132,129 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
     sys::handle_close(port);
     sys::handle_close(j);
     sys::handle_close(root);
+    Ok(())
+}
+
+/// NR12 (OD420): the header-only reply a server writes when the kernel refuses its reply, for each `Frame` a server names, is a reply that the protocol's own decoder takes, under
+/// the request's txid, with the status the protocol has for the refusal (and no payload).
+fn a_refusal_frame_decodes_in_its_protocol() -> Outcome {
+    use rt::service::Frame;
+    let (q, m) = (S::Quota, S::NoMemory);
+    let b = Frame::File.refusal(7, q);
+    let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        (f.txid, f.status, f.payload.len()),
+        (7, proto::file::status::QUOTA, 0),
+        "file QUOTA"
+    );
+    let b = Frame::File.refusal(7, m);
+    let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
+    ensure_eq!((f.txid, f.status), (7, m.code()), "file NO_MEMORY");
+    ensure_eq!(
+        proto::net::decode_reply(&Frame::Net.refusal(8, q)).map(|r| (r.0, r.1, r.2.len())),
+        Some((8, proto::net::status::QUOTA, 0)),
+        "net QUOTA"
+    );
+    ensure_eq!(
+        proto::net::decode_reply(&Frame::Net.refusal(8, m)).map(|r| (r.0, r.1)),
+        Some((8, proto::net::status::NO_MEMORY)),
+        "net NO_MEMORY"
+    );
+    ensure_eq!(
+        proto::random::decode_reply(&Frame::Random.refusal(9, q)).map(|r| (r.0, r.1, r.2.len())),
+        Some((9, proto::random::status::NO_MEMORY, 0)),
+        "random"
+    );
+    let b = Frame::Memd.refusal(10, m);
+    let r = proto::memd::decode_reply(&b).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(
+        (r.txid, r.status, r.payload.len()),
+        (10, proto::memd::status::NO_ROOM, 0),
+        "memd"
+    );
+    ensure_eq!(
+        proto::blk::decode_reply(&Frame::Blk.refusal(11, q)).map(|r| (r.0, r.1, r.2.len())),
+        Some((11, proto::blk::Status::NoMemory, 0)),
+        "blk"
+    );
+    ensure_eq!(
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, q)),
+        Some((12, proto::devmgr::Status::Quota)),
+        "devmgr QUOTA"
+    );
+    ensure_eq!(
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, m)),
+        Some((12, proto::devmgr::Status::NoMemory)),
+        "devmgr NO_MEMORY"
+    );
+    ensure_eq!(
+        proto::launch::decode_reply(&Frame::Launch.refusal(13, q)),
+        Some((13, q.code())),
+        "launch"
+    );
+    ensure_eq!(
+        proto::clock::decode_reply(&Frame::Clock.refusal(14, m)).map(|r| (r.0, r.1)),
+        Some((14, m.code())),
+        "clock"
+    );
+    Ok(())
+}
+
+/// NR12 (OD420): `Fs::write_all` against a server that answers a write OK with 0 bytes, or with more than it was given, fails with an I/O error and asks once: it does not loop for ever
+/// or slice past the data.
+fn a_write_the_server_answers_with_no_progress_is_an_io_error() -> Outcome {
+    static CH: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static MORE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn serve(_: usize) -> ! {
+        let ch = CH.load(Ordering::SeqCst);
+        let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+        loop {
+            sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+            let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            if r.status != 0 {
+                break;
+            }
+            let rid = r.a3 as u64;
+            let Ok(req) = proto::file::decode_request(&buf[..r.a1]) else {
+                break;
+            };
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            let a = if MORE.load(Ordering::SeqCst) != 0 {
+                req.payload.len() as u64 + 1
+            } else {
+                0
+            };
+            let reply = proto::file::Reply {
+                txid: req.txid,
+                status: 0,
+                a,
+                payload: &[],
+            }
+            .encode()
+            .unwrap();
+            rt::service::answer(ch, rid, &reply, &[]);
+        }
+        // (a server that ends closes its end: a call still waiting sees PEER_CLOSED, not a wait for ever)
+        sys::handle_close(ch);
+        sys::thread_exit(0)
+    }
+    let (client, server) = channel()?;
+    CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    let mut fs = rt::fs::Fs::new(client);
+    let io = rt::fs::FsError::Status(proto::file::status::IO_ERROR);
+    ensure_eq!(fs.write_all(0, b"hello"), Err(io), "0 bytes with OK");
+    ensure_eq!(ASKED.load(Ordering::SeqCst), 1, "asked once");
+    MORE.store(1, Ordering::SeqCst);
+    ensure_eq!(
+        fs.write_all(0, b"hello"),
+        Err(io),
+        "more bytes than were given, with OK"
+    );
+    sys::handle_close(client);
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(t);
     Ok(())
 }
 
@@ -58186,12 +58373,16 @@ fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -
     RESULT.store(u64::MAX, Ordering::SeqCst);
     let t = new_thread(read_one_page, 0)?;
     nap_ticks(200);
-    ensure_eq!(
-        RESULT.load(Ordering::SeqCst),
-        u64::MAX,
-        "the reader waits for a page the stopped pager does not supply"
-    );
-    ok(sys::thread_interrupt(t), "thread_interrupt")?;
+    if RESULT.load(Ordering::SeqCst) != u64::MAX {
+        // (page 0 was resident, so the reader did not wait: end cleanly, then say so)
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::process_resume(p);
+        return Err(msg_at(line!()));
+    }
+    if let Err(d) = ok(sys::thread_interrupt(t), "thread_interrupt") {
+        sys::process_resume(p);
+        return Err(d);
+    }
     let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
     sys::process_resume(p);
     ensure_eq!(ended.status, 0, "the interrupted reader ended");
@@ -66081,6 +66272,14 @@ pub fn app_main() -> i32 {
         (
             "a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection",
             a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection,
+        ),
+        (
+            "a_refusal_frame_decodes_in_its_protocol",
+            a_refusal_frame_decodes_in_its_protocol,
+        ),
+        (
+            "a_write_the_server_answers_with_no_progress_is_an_io_error",
+            a_write_the_server_answers_with_no_progress_is_an_io_error,
         ),
         (
             "a_write_all_refused_for_quota_fails_at_once_with_one_call",

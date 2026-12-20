@@ -2112,6 +2112,10 @@ pub fn a_net_call_with_no_deadline_waits_for_the_stack() -> Outcome {
         // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
         let s = unsafe { &*(WRITER.load(Ordering::SeqCst) as *const rt::net::Stream) };
         let r = s.write_all(b"late", u64::MAX);
+        if r.is_err() {
+            // (the reader must not wait for ever for data that will not come: its read ends with the stream)
+            s.abort();
+        }
         sys::thread_exit(i32::from(r.is_err()))
     }
     let Some(mut f) = start_full()? else {

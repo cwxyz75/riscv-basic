@@ -582,8 +582,8 @@ impl Fs {
         while !data.is_empty() {
             let n = data.len().min(file::MAX_IO);
             let w = self.write(offset, &data[..n])?;
-            if w == 0 {
-                // (a write that moves no byte and says OK breaks the protocol: it is not asked again)
+            if w == 0 || w > n {
+                // (a write that moves no byte, or more than it was given, and says OK breaks the protocol: it is not asked again)
                 return Err(FsError::Status(file::status::IO_ERROR));
             }
             offset += w as u64;

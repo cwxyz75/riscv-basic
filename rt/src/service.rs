@@ -29,33 +29,78 @@ use alloc::vec::Vec;
 use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits, Room};
 
 /// The frame of a header-only reply: what a client of this server decodes as "the request failed with this status". The runtime cannot know a protocol's reply
-/// layout (a reply's bytes are the server's), so a server names it once, in [`Core::new`]. Every layout starts with the request's `txid:u32` and the `status:i32`.
+/// layout or its status codes (a reply's bytes are the server's), so a server names them once, in [`Core::new`]. Every layout starts with the request's
+/// `txid:u32` and the `status:i32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
-    /// `proto::file`: `txid, status, a:u64 = 0, len:u32 = 0` (20 bytes).
+    /// `proto::file`: `txid, status, a:u64 = 0, len:u32 = 0` (20 bytes); the protocol's `QUOTA` (-106) and the kernel's NO_MEMORY.
     File,
-    /// `txid, status` and nothing else (8 bytes): the block, net, random and device-manager protocols.
+    /// `txid, status` and nothing else (8 bytes), kernel status codes (a test's server).
     Short,
-    /// `proto::memd`: `txid, status, len:u32 = 0` (12 bytes).
+    /// `proto::blk`: `txid, status` (8 bytes); the protocol's `NoMemory` (7) for either refusal.
+    Blk,
+    /// `proto::devmgr`: `txid, status` (8 bytes); the protocol's `Quota` (5) and `NoMemory` (7).
+    Devmgr,
+    /// `proto::net`: `txid, status` (8 bytes), the protocol's own codes (`QUOTA` 6, `NO_MEMORY` 17).
+    Net,
+    /// `proto::random`: `txid, status` (8 bytes); the protocol's `NO_MEMORY` (3) for either refusal.
+    Random,
+    /// `proto::memd`: `txid, status, len:u32 = 0` (12 bytes); `NO_ROOM` (3) for either refusal.
     Memd,
-    /// `proto::launch`: `txid, status, version:u32` (12 bytes).
+    /// `proto::launch`: `txid, status, version:u32` (12 bytes), kernel status codes.
     Launch,
-    /// `proto::clock`: `txid, status`, and the time and its quality zero (24 bytes).
+    /// `proto::clock`: `txid, status`, and the time and its quality zero (24 bytes), kernel status codes (the client reads a negative status as the kernel's).
     Clock,
 }
 
 /// The longest header-only reply of any [`Frame`].
 const FRAME_MAX: usize = 24;
+const _: () = assert!(
+    proto::file::REPLY_HEADER <= FRAME_MAX
+        && proto::launch::REPLY_LEN <= FRAME_MAX
+        && proto::clock::REPLY_LEN <= FRAME_MAX
+        && proto::net::REPLY_HEADER <= FRAME_MAX
+);
 
 impl Frame {
-    /// The header-only reply of `txid` with `status`, built in `out` (no allocation: a refusal is answered when memory is short): its length.
-    fn encode(self, txid: u32, status: i32, out: &mut [u8; FRAME_MAX]) -> usize {
+    /// The bytes of the header-only reply of `txid` for the refusal `why` ([`Status::Quota`] or [`Status::NoMemory`]), as the runtime writes them.
+    pub fn refusal(self, txid: u32, why: Status) -> Vec<u8> {
+        let mut out = [0u8; FRAME_MAX];
+        let n = self.encode(txid, why, &mut out);
+        out[..n].to_vec()
+    }
+
+    /// The header-only reply of `txid` for the refusal `why` (QUOTA or NO_MEMORY), built in `out` (no allocation: a refusal is answered when memory is short):
+    /// its length.
+    fn encode(self, txid: u32, why: Status, out: &mut [u8; FRAME_MAX]) -> usize {
+        let quota = why == Status::Quota;
+        let status = match self {
+            Frame::File if quota => proto::file::status::QUOTA,
+            Frame::Blk => proto::blk::Status::NoMemory as i32,
+            Frame::Devmgr => {
+                if quota {
+                    proto::devmgr::Status::Quota as i32
+                } else {
+                    proto::devmgr::Status::NoMemory as i32
+                }
+            }
+            Frame::Net => {
+                if quota {
+                    proto::net::status::QUOTA
+                } else {
+                    proto::net::status::NO_MEMORY
+                }
+            }
+            Frame::Random => proto::random::status::NO_MEMORY,
+            Frame::Memd => proto::memd::status::NO_ROOM,
+            _ => why.code(),
+        };
         *out = [0; FRAME_MAX];
         out[0..4].copy_from_slice(&txid.to_le_bytes());
         out[4..8].copy_from_slice(&status.to_le_bytes());
         match self {
             Frame::File => proto::file::REPLY_HEADER,
-            Frame::Short => 8,
+            Frame::Short | Frame::Blk | Frame::Devmgr | Frame::Net | Frame::Random => 8,
             Frame::Memd => 12,
             Frame::Launch => {
                 out[8..12].copy_from_slice(&proto::launch::reply_bytes(txid, status)[8..12]);
@@ -203,6 +248,9 @@ pub enum Sent {
     Sent,
     /// The client had no room: the reply is held and the connection is not read again until it drains.
     Held,
+    /// The kernel refused the reply for quota or memory: it was dropped (its handle closed) and the request was answered with a header-only reply that carries the
+    /// status. The connection stays. A server that acted on a reply being delivered (a claim granted) must undo it.
+    Refused,
     /// The connection was closed (a hopeless write, no memory, or the account could not hold the reply).
     Closed,
 }
@@ -696,10 +744,9 @@ impl<C> Core<C> {
         self.close_conn(key);
     }
 
-    /// Send a message that answers no call, `bytes` (and `handle`, which the runtime now owns), on a connection: a notice, a request of the server's
-    /// own (fsd's to memd), or the reply to a client that writes and reads (one that is not in a `channel_call`: its requests carry no reply id). If the
-    /// client has no room the message is held and the connection is not read again until it drains; if the account cannot hold it, the connection ends.
-    /// The reply to a `channel_call` goes through [`Core::reply`].
+    /// Send a message that answers no request, `bytes` (and `handle`, which the runtime now owns), on a connection: a notice, or a request of the server's
+    /// own (fsd's to memd). If the client has no room the message is held and the connection is not read again until it drains; if the account cannot hold it,
+    /// the connection ends. A reply to a request, a call or a plain write, goes through [`Core::reply`].
     ///
     /// A message the kernel refuses for **quota or memory** is not held (no event says that room is back): its handle is closed, and the connection ends
     /// (there is no request to answer with the status).
@@ -709,7 +756,10 @@ impl<C> Core<C> {
 
     /// The reply to the request `req` (CALL4): `channel_reply` with the reply id the kernel gave it, which gives the reply straight to the call's record, never
     /// through the client's queue, so it never waits for room and is never held. A request with reply id 0 was written, not called (its client reads its
-    /// reply from its queue): the reply is then [`Core::send`].
+    /// reply from its queue): the reply is then written plainly and may be held.
+    ///
+    /// A request with reply id 0 was written by a client that then reads: its reply is written plainly (held for room as any message is) and a refusal is
+    /// answered as below.
     ///
     /// Inside a request `run` handles, the reply is kept back and written with `run`'s next wait (one call, `channel_reply_wait`), or before anything
     /// else the runtime writes, whichever comes first; the answer here is then `Sent`.
@@ -718,7 +768,8 @@ impl<C> Core<C> {
     /// - **QUOTA or NO_MEMORY** (the kernel refused the reply: the call's job is at its queued-data limit, or the system's budget is spent): the reply is
     ///   dropped and its handle closed (a grant is undone), and the request is answered at once with a **header-only reply** that carries the refusal's
     ///   status, under the request's `txid` (the first four bytes of `bytes`), in the server's [`Frame`]. The connection stays usable, and the answer is `Sent`
-    ///   ([`Core::refusals_answered`] counts these). If that small write is refused too, the connection ends (`Closed`).
+    ///   ([`Core::refusals_answered`] counts these) and the result is `Refused`, so that a server that did something on the strength of the reply being
+    ///   delivered (devmgr's claim) can undo it. If that small write is refused too, the connection ends (`Closed`).
     /// - Any other refusal: the handle is closed and the connection ends, which the client sees as PEER_CLOSED.
     pub fn reply(&mut self, req: Req, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
         self.send_vec(req.key, bytes, handle, req.rid, true)
@@ -884,7 +935,7 @@ impl<C> Core<C> {
             .get(..4)
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         let mut frame = [0u8; FRAME_MAX];
-        let n = self.frame.encode(txid, why.code(), &mut frame);
+        let n = self.frame.encode(txid, why, &mut frame);
         let r = if rid != 0 {
             sys::channel_reply(ch, rid, frame.as_ptr(), n, core::ptr::null(), 0)
         } else {
@@ -893,7 +944,7 @@ impl<C> Core<C> {
         match r.status() {
             Some(Status::Ok) => {
                 self.refusals += 1;
-                Sent::Sent
+                Sent::Refused
             }
             Some(Status::CallerGone) if rid != 0 => {
                 self.caller_gone += 1;
@@ -1095,12 +1146,32 @@ impl<C> Core<C> {
                 if let Some(handle) = h.handle {
                     sys::handle_close(handle);
                 }
-                self.refused(key, ch, 0, &h.bytes, Status::NoMemory, answers)
+                let r = self.refused(key, ch, 0, &h.bytes, Status::NoMemory, answers);
+                if r == Sent::Refused {
+                    // (the request is answered and the binding the failed bind removed is made again: the connection is read)
+                    return self.served_again(key, ch, r);
+                }
+                r
             }
             None => {
                 self.close_conn(key);
                 Sent::Closed
             }
+        }
+    }
+
+    /// A held message was answered with a refusal instead of being delivered: whoever asked to hear of its delivery hears it now, and the connection is bound for
+    /// requests again (`r` is what the answer was; a connection the port cannot watch ends).
+    fn served_again(&mut self, key: u64, ch: u64, r: Sent) -> Sent {
+        if self.conns.take_watch(key) {
+            // (room was reserved when the ask was made: this allocates nothing)
+            self.unheld.delivered(key);
+        }
+        if self.bind(key, ch, Watch::Requests) {
+            r
+        } else {
+            self.close_conn(key);
+            Sent::Closed
         }
     }
 
@@ -1146,14 +1217,10 @@ impl<C> Core<C> {
                 if let Some(handle) = h.handle {
                     sys::handle_close(handle);
                 }
-                if self.refused(key, ch, 0, &h.bytes, s, answers) == Sent::Sent {
+                let r = self.refused(key, ch, 0, &h.bytes, s, answers);
+                if r == Sent::Refused {
                     // (the request is answered: the connection is read again)
-                    if self.conns.take_watch(key) {
-                        self.unheld.delivered(key);
-                    }
-                    if !self.bind(key, ch, Watch::Requests) {
-                        self.close_conn(key);
-                    }
+                    self.served_again(key, ch, r);
                 }
             }
             _ => {
