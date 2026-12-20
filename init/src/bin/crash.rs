@@ -2749,6 +2749,7 @@ fn socket_hand() -> i32 {
     };
     let mut kept = 0u64;
     let mut sent = 0u64; // (the stream offset of the next 'P' byte)
+    let mut hash = 2_166_136_261u32; // (FNV-1a's offset basis: the running hash of 'Q')
     loop {
         let w = rt::sys::object_wait(rt::BOOTSTRAP, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
         let mut m = [0u8; 8];
@@ -2814,6 +2815,33 @@ fn socket_hand() -> i32 {
                     total += r.a1 as u32;
                 }
                 reply(b'R', total, 0, 0, None);
+            }
+            b'Q' => {
+                // (NR15) like 'R', but the bytes are folded into a running FNV-1a hash that the answer carries, and the answer's status is how the
+                // last read ended (0: nothing more now; PEER_CLOSED: the far end is closed and the queue is empty), so a test checks that
+                // every byte arrived in order and how the stream ended
+                let mut buf = [0u8; 1024];
+                let mut total = 0u32;
+                let mut last = 0i32;
+                loop {
+                    let r = rt::sys::socket_read(kept, buf.as_mut_ptr(), 1024);
+                    if r.status != 0 {
+                        last = if r.status as i32 == rt::abi::status::Status::ShouldWait.code() {
+                            0
+                        } else {
+                            r.status as i32
+                        };
+                        break;
+                    }
+                    if r.a1 == 0 {
+                        break;
+                    }
+                    for &b in &buf[..r.a1] {
+                        hash = (hash ^ u32::from(b)).wrapping_mul(16_777_619);
+                    }
+                    total += r.a1 as u32;
+                }
+                reply(b'Q', total, last, hash, None);
             }
             b'P' => {
                 // (T266) like 'W', but the bytes are the stream pattern at their offset (`stream_byte`), so the reader can check every byte
