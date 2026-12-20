@@ -496,8 +496,8 @@ pub fn app_main() -> i32 {
         let _ = p.complain(b"", "needs /svc and /www in its view");
         return 3;
     };
-    let www = Fs::new_at(www_h, 1 << 16);
-    let net = match Net::connect(&mut Fs::new(svc), b"net", sys::clock_get() + 10_000) {
+    let www = Fs::new(www_h);
+    let net = match Net::connect(&mut Fs::new(svc), b"net") {
         Ok(n) => n,
         Err(_) => return 4,
     };

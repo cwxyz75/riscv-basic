@@ -457,15 +457,9 @@ fn channel_call(
     reply: &mut [u8],
     got: &mut [u64],
 ) -> Result<usize, i32> {
-    let mut r = Err(Sys::Retry.code());
-    // (RETRY: nothing was taken, call again now, KW1; the conflict is another call that is itself bounded)
-    for _ in 0..1000 {
-        r = crate::rpc::call(ch, req, send, reply, got, u64::MAX);
-        if r != Err(Sys::Retry.code()) {
-            break;
-        }
-    }
-    r.map(|(n, _)| n)
+    crate::rpc::call(ch, req, send, reply, got, u64::MAX)
+        .map_err(|e| e.status())
+        .map(|(n, _)| n)
 }
 
 /// One request on the channel (the size question and the attach): the reply's length, if it says Ok. No deadline: the driver

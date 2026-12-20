@@ -474,7 +474,8 @@ fn exec_image(seed: u64, text: usize, data: usize, gap: usize) -> Vec<u8> {
     )
 }
 
-/// A static-PIE: text at 0 with a relocated word in it, data at 0x2000 holding the dynamic section, `n + 1` relocations (one in the text) and the `n` words they patch.
+/// A static-PIE: text at 0, data at 0x2000 holding the dynamic section, `n + 1` relocations (all of them in the writable data, DL2: a read-only segment holds none)
+/// and the words they patch.
 fn pie_image(seed: u64, n: usize, text: usize) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let (table, nrel) = (0x100usize, n + 1);
@@ -494,7 +495,7 @@ fn pie_image(seed: u64, n: usize, text: usize) -> Vec<u8> {
     let mut relas: Vec<(u64, u64)> = (0..n as u64)
         .map(|i| (0x2000 + words as u64 + 8 * i, 0x40 + i * 8))
         .collect();
-    relas.push((0x100, 0x800));
+    relas.push((0x2000 + 0x80, 0x800));
     for (i, (off, add)) in relas.iter().enumerate() {
         let at = table + 24 * i;
         data[at..at + 8].copy_from_slice(&off.to_le_bytes());
@@ -529,6 +530,85 @@ fn pie_image(seed: u64, n: usize, text: usize) -> Vec<u8> {
     img
 }
 
+/// A static-PIE like [`pie_image`] whose relocations are a packed table (`DT_RELR`, DL2): the `n` words are consecutive, so the table is an address entry and
+/// bitmaps; each word holds its own addend (`0x40 + 8 i`), and one word is set apart (at data offset 0x80) so that a bitmap is followed by a second address entry.
+fn pie_packed_image(seed: u64, n: usize, text: usize) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let table = 0x100usize;
+    let words = table + 8 * (n / 63 + 4); // (room for the table: an address entry, one bitmap per 63 words, and the lone word's)
+    let len = words + 8 * n + 16;
+    let mut data = r.bytes(len);
+    let mut at: Vec<u64> = vec![0x2000 + 0x80];
+    at.extend((0..n as u64).map(|i| 0x2000 + words as u64 + 8 * i));
+    let mut entries: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < at.len() {
+        entries.push(at[i]);
+        let mut next = at[i] + 8;
+        i += 1;
+        loop {
+            let mut bits = 0u64;
+            let mut j = i;
+            while j < at.len() && at[j] < next + 63 * 8 {
+                bits |= 1 << (1 + (at[j] - next) / 8);
+                j += 1;
+            }
+            if j == i {
+                break;
+            }
+            entries.push(bits | 1);
+            next += 63 * 8;
+            i = j;
+        }
+    }
+    assert!(
+        table + 8 * entries.len() <= words,
+        "the table fits before the words"
+    );
+    let dynamic: [(u64, u64); 4] = [
+        (36, 0x2000 + table as u64),
+        (35, 8 * entries.len() as u64),
+        (37, 8),
+        (0, 0),
+    ];
+    for (k, (t, v)) in dynamic.iter().enumerate() {
+        data[k * 16..k * 16 + 8].copy_from_slice(&t.to_le_bytes());
+        data[k * 16 + 8..k * 16 + 16].copy_from_slice(&v.to_le_bytes());
+    }
+    for (k, e) in entries.iter().enumerate() {
+        data[table + 8 * k..table + 8 * k + 8].copy_from_slice(&e.to_le_bytes());
+    }
+    for (k, w) in at.iter().enumerate() {
+        let o = (*w - 0x2000) as usize;
+        data[o..o + 8].copy_from_slice(&(0x40 + 8 * k as u64).to_le_bytes());
+    }
+    let text = text.max(0x200);
+    let mut img = image(
+        true,
+        0x10,
+        &[
+            Seg {
+                flags: PF_R | PF_X,
+                vaddr: 0,
+                data: r.bytes(text),
+                memsz: text as u64,
+            },
+            Seg {
+                flags: PF_R | PF_W,
+                vaddr: 0x2000,
+                data,
+                memsz: len as u64 + 0x1000,
+            },
+        ],
+        &[ph(2, PF_R | PF_W, 0, 0x2000, 64, 64)],
+        Some(&the_note()),
+        0,
+    );
+    let off = u64::from_le_bytes(img[64 + 56 + 8..64 + 56 + 16].try_into().unwrap());
+    img[64 + 112 + 8..64 + 112 + 16].copy_from_slice(&off.to_le_bytes());
+    img
+}
+
 fn corpus() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("exec, small", exec_image(1, 0x800, 0x300, 0)),
@@ -552,6 +632,15 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
         (
             "pie, a table over the window's growth",
             pie_image(7, 30_000, 0x800),
+        ),
+        ("pie, a packed table", pie_packed_image(8, 200, 0x800)),
+        (
+            "pie, a packed table of 3,000 words",
+            pie_packed_image(9, 3_000, 0x800),
+        ),
+        (
+            "pie, a packed table over the window's growth",
+            pie_packed_image(10, 30_000, 0x800),
         ),
     ]
 }

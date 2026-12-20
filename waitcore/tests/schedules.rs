@@ -148,10 +148,6 @@ impl Env for Sim {
         true
     }
 
-    fn recheck(&self) -> bool {
-        false
-    }
-
     fn urgent(&self) -> bool {
         self.urgent.load(Ordering::SeqCst)
     }
@@ -175,10 +171,6 @@ impl Env for Sim {
 
     fn taking(&self) -> bool {
         !self.fault_no_flag && self.taking.load(Ordering::SeqCst)
-    }
-
-    fn unheard(&self) -> bool {
-        false
     }
 
     fn kick(&self, on: bool) {

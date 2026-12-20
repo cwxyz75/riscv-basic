@@ -34,6 +34,7 @@ const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 2;
 const EINTR: c_int = 4;
+const ENOBUFS: c_int = 105;
 
 /// The exit code of a program ended by the default action of signal `sig`.
 pub const SIGNALED_BASE: i32 = -2000;
@@ -226,7 +227,8 @@ pub fn post(sig: c_int) {
     post_from(sig, Sender::default());
 }
 
-/// [`post`], with who sent it.
+/// [`post`], with who sent it. (It rings no bell: the reactor posts from under its lock, where the waiters are told by its own bookkeeping; any other poster
+/// must call `reactor::changed()` after it, as `raise` and `check_alarm` do, for a `sigwait` to hear.)
 pub fn post_from(sig: c_int, from: Sender) {
     if (1..=64).contains(&sig) {
         let mut t = TABLE.lock();
@@ -338,6 +340,8 @@ fn check_alarm() {
     let every = ALARM_EVERY.load(Ordering::Relaxed);
     ALARM_AT.store(if every == 0 { 0 } else { at + every }, Ordering::Relaxed);
     post(SIGALRM);
+    // (a blocked SIGALRM runs nothing, but a `sigwait` for it is waiting for exactly this: tell the waiters; callers hold no reactor lock)
+    crate::reactor::changed();
 }
 
 /// When the alarm that is set expires, in milliseconds of `clock_get` (0: none).
@@ -610,8 +614,6 @@ pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_in
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
-            // (AC6: nothing was taken: call again now)
-            Some(Status::Retry) => {}
             Some(Status::ShouldWait) if dontwait => return Err(EAGAIN),
             Some(Status::ShouldWait) => {
                 match wait_any(
@@ -635,13 +637,11 @@ pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_in
 /// now is not waited for: the number that did, or `EAGAIN` for none.
 pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Result<usize, c_int> {
     let mut done = 0;
-    let mut nomem_since: Option<u64> = None;
     while done < data.len() {
         let n = (data.len() - done).min(rt::abi::limits::SOCKET_BUFFER);
         let r = sys::socket_write(h, data[done..].as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => {
-                nomem_since = None;
                 done += r.a1;
             }
             // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
@@ -651,8 +651,6 @@ pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Resu
                 }
                 return Err(32);
             }
-            // (AC6: nothing was written: call again now)
-            Some(Status::Retry) => {}
             Some(Status::ShouldWait) if dontwait => {
                 return if done > 0 { Ok(done) } else { Err(EAGAIN) };
             }
@@ -664,15 +662,14 @@ pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Resu
                 };
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
-            Some(Status::NoMemory) | Some(Status::Quota) if dontwait => {
-                return if done > 0 { Ok(done) } else { Err(12) };
-            }
+            // (a refusal for room fails at once, with what was written: no nap and look again, NR13. ENOMEM for the machine, ENOBUFS for the job's quota)
             Some(Status::NoMemory) | Some(Status::Quota) => {
-                let now = sys::clock_get();
-                if now.saturating_sub(*nomem_since.get_or_insert(now)) >= 1000 {
-                    return Err(12);
-                }
-                rt::io::nap(10);
+                let e = if r.status() == Some(Status::Quota) {
+                    ENOBUFS
+                } else {
+                    12
+                };
+                return if done > 0 { Ok(done) } else { Err(e) };
             }
             _ => return Err(5),
         }
@@ -815,6 +812,9 @@ pub extern "C" fn raise(sig: c_int) -> c_int {
         return -1;
     }
     post_own(sig, SI_TKILL);
+    // (tell the threads that wait for a signal, `sigwait` and the like: they sleep on the reactor's change bell. Not in `post_from`: the reactor posts
+    // from under its own lock, which this takes)
+    crate::reactor::changed();
     deliver();
     0
 }
@@ -1035,6 +1035,8 @@ pub extern "C" fn getppid() -> c_int {
 fn wait_for(set: u64, deadline: u64) -> Option<c_int> {
     let wanted = set & !(bit(SIGKILL) | bit(SIGSTOP));
     loop {
+        // (read before the pending set is looked at: a signal posted after this ends the wait below)
+        let seen = crate::reactor::changes();
         crate::reactor::check();
         check_alarm();
         {
@@ -1050,7 +1052,8 @@ fn wait_for(set: u64, deadline: u64) -> Option<c_int> {
         if now >= deadline {
             return None;
         }
-        let _ = wait_any(&[], deadline.min(now + 10), true);
+        // (a signal another thread raises rings the change bell (`raise`): the wait has no tick, only the caller's own deadline, NR13)
+        let _ = wait_change(seen, deadline, true);
     }
 }
 

@@ -100,10 +100,8 @@ impl Bell for FutexBell {
         let r = sys::futex_wait_ext_ns(addr, seen, deadline, 0, 0);
         match r.status() {
             // (a peer that keeps waking, or keeps moving the word, must not keep us past the deadline)
-            Some(Status::Ok | Status::ShouldWait | Status::Retry) if expired(deadline) => {
-                Ok(Wait::TimedOut)
-            }
-            Some(Status::Ok | Status::ShouldWait | Status::Retry) => Ok(Wait::Woken),
+            Some(Status::Ok | Status::ShouldWait) if expired(deadline) => Ok(Wait::TimedOut),
+            Some(Status::Ok | Status::ShouldWait) => Ok(Wait::Woken),
             Some(Status::TimedOut) => Ok(Wait::TimedOut),
             s => Err(s.unwrap_or(Status::BadSyscall)),
         }

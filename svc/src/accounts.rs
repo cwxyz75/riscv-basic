@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub struct Limits {
     /// Open connections.
     pub conns: u32,
-    /// Bytes a server keeps for the account's clients: replies held for slow readers, request-id outcomes, sub-account records.
+    /// Bytes a server keeps for the account's clients: replies held for slow readers, cookie outcomes, sub-account records.
     pub held_bytes: u32,
     /// Requests being served at once.
     pub inflight: u32,
@@ -376,6 +376,21 @@ impl Accounts {
         self.v.remove(&id.0);
         self.live -= 1;
         Ok(())
+    }
+
+    /// Close `a` if it has nothing left (no connections, children, held bytes or requests), and its parents that become idle too: an account is only "the
+    /// connections descended from one root", and with none left it is gone.
+    pub fn reap(&mut self, mut a: AccountId) {
+        while a != ROOT {
+            let parent = self.parent(a);
+            if self.close(a).is_err() {
+                break;
+            }
+            match parent {
+                Some(p) => a = p,
+                None => break,
+            }
+        }
     }
 
     /// The account an account was opened under (`None` for the root).

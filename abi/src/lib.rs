@@ -49,16 +49,20 @@ pub mod status {
         NotSupported = -11,
         TimedOut = -12,
         BadSyscall = -13,
-        /// Reserved (slice T, T56): a blocking call that was told to stop by `thread_interrupt`. Nothing
-        /// returns it yet; callers should treat it like a retry.
+        /// A blocking call that was told to stop by `thread_interrupt` (slice T, T56), or a call whose wait a kill or an interrupt ended: nothing it was
+        /// waiting for happened, and a call that changed nothing may be made again by the caller if it still wants it.
         Interrupted = -14,
         /// A call refused because the caller's job, or a job above it, is at one of its limits (OD188, KERNEL-V1-SPEC 4.7): the caller can
         /// free its own memory or ask for a larger limit. A machine with no memory to give (RAM, a system-wide backstop) is `NoMemory`.
         Quota = -15,
-        /// Nothing changed; call again now (AC6, KW1, OD261): a conflict the kernel did not wait out (a decommit, a shrink or a REPLACE under way on
-        /// the range or the VMO, a supply's source in motion, a restart limit reached, a page a pager owed that has arrived since the call began).
-        /// SHOULD_WAIT means only "would block".
-        Retry = -16,
+        // -16 was RETRY until ABI major 27 (OD419, NR9): no call answers "call again", the kernel waits for what held the call off and makes it again itself.
+        // Never reuse -16.
+        /// `channel_reply` named a reply id whose call is not waiting any more (it timed out, was abandoned, its thread ended, or it was never a call, or it
+        /// has its reply already). The reply was not kept and the handles it carried were closed (OD421, CALL2). -17; -16 stays retired (OD419).
+        CallerGone = -17,
+        /// A `channel_call` was interrupted before the server read its request: the kernel took the request back out of the server's queue and its handles back into
+        /// the caller's table, in the slots they left. **Nothing happened**, so the call may be made again (OD421, CALL3). -18.
+        NotDelivered = -18,
     }
 
     impl Status {
@@ -84,7 +88,8 @@ pub mod status {
                 -13 => Status::BadSyscall,
                 -14 => Status::Interrupted,
                 -15 => Status::Quota,
-                -16 => Status::Retry,
+                -17 => Status::CallerGone,
+                -18 => Status::NotDelivered,
                 _ => return None,
             })
         }
@@ -1057,6 +1062,11 @@ pub mod signals {
     /// A thread has stopped because of `thread_suspend` (level: cleared when its suspend count falls to 0; never set with TERMINATED; EX1). A
     /// thread blocked in a call has stopped where it is.
     pub const SUSPENDED: u32 = 1 << 7;
+    /// A process that was stopped has been resumed (NR13; level: up from the `process_resume` of a stopped process until the next `process_suspend`, so a
+    /// process that was never stopped does not show it; never set with TERMINATED or STOPPED). It is asserted when it rises, which an EDGE binding hears: a
+    /// waiter for a process's going on waits for this and polls nothing, since STOPPED only goes down. Signal bits are per object kind: this one is a
+    /// process's, and has the bit a thread's SUSPENDED has.
+    pub const RESUMED: u32 = 1 << 7;
     /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
     /// a job's.
@@ -1079,7 +1089,7 @@ pub mod signals {
         | WRITE_CLOSED
         | INTERRUPT
         | STOPPED
-        | SUSPENDED
+        | SUSPENDED // (and a process's RESUMED, the same bit)
         | NO_PROCESSES
         | PRESSURE_NORMAL
         | PRESSURE_LOW
@@ -1117,9 +1127,16 @@ pub mod reply_wait {
     /// The size of each packet record (`port_wait_many`'s `record_size`).
     pub const RECORD_SIZE: usize = 9;
     /// The words of the first version of the record.
-    pub const WORDS: usize = 10;
-    /// Its size in bytes: the smallest, and today the only, size a caller may pass.
-    pub const BYTES_V1: usize = WORDS * 8;
+    pub const WORDS_V1: usize = 10;
+    /// Its size in bytes: the smallest size a caller may pass.
+    pub const BYTES_V1: usize = WORDS_V1 * 8;
+    /// The reply id the write half answers (CALL2, OD421; the second version): when it is not zero the write is a `channel_reply` to that id, with the same bytes
+    /// and handles, and **never** a plain write; 0 is a plain `channel_write`, as the first version's record always was.
+    pub const REPLY_ID: usize = 10;
+    /// The words of the record the kernel knows.
+    pub const WORDS: usize = 11;
+    /// Its size in bytes: a longer record is accepted only with a zero tail (NOT_SUPPORTED otherwise), a shorter one down to [`BYTES_V1`] reads as zeros.
+    pub const BYTES_V2: usize = WORDS * 8;
 }
 
 /// The limits record `job_create` and `job_set_limits` read (AC3, SYSCALLS.md "Versioned records"): a versioned `(ptr, size)` record of little-endian `u64` words.
@@ -1185,6 +1202,11 @@ pub mod deny {
     pub const TIMER: u64 = 1 << 12;
     /// `vmo_read_async` (AVR2, ABI 25.7).
     pub const READ_REQUEST: u64 = 1 << 13;
+    /// The code-creation policy (DL3, OD423; ABI 26.0): this job and every job below it **may not make executable memory**. Unlike the bits above it names no creating
+    /// call and is no argument of `Jobs::admit`: it is read by `Jobs::may_make_exec` where a new VMO's handle gets its rights, where a writable copy-on-write child
+    /// gets its rights, and by `process_map` and `process_protect`. Refusing to make is not an error at creation: the VMO is made, and its handle lacks EXECUTE.
+    /// Off by default (a clear bit is "the policy lets the job make code"); once set it is never cleared, and every job below inherits it, as for the other bits.
+    pub const MAKE_EXEC: u64 = 1 << 14;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -1199,7 +1221,8 @@ pub mod deny {
         | DEVICE_DOMAIN
         | PRESSURE
         | TIMER
-        | READ_REQUEST;
+        | READ_REQUEST
+        | MAKE_EXEC;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -1407,13 +1430,19 @@ pub mod syscall {
         CHANNEL_CREATE = 20,
         CHANNEL_WRITE = 21,
         CHANNEL_READ = 22,
-        CHANNEL_READ_TXID = 23,
+        /// `channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles)` (CALL2, OD421): answer the call the reply id (what `channel_read` returned in `a3` for its
+        /// request) names. The reply goes straight to the waiting call and never enters the channel's queue; CALLER_GONE when the call has ended.
+        CHANNEL_REPLY = 23,
         CHANNEL_CALL = 24,
         /// `channel_reply_wait(args, size) -> (status, count, sent)` (IPF1, OD364): write one message to a channel, then wait on a port for up to
         /// `capacity` packets, as `port_wait_many` does (seL4's ReplyRecv, QNX's reply-then-receive). `args` is a versioned record ([`reply_wait`]).
         CHANNEL_REPLY_WAIT = 25,
         /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): set the capacity of this end's inbound queue, in cost bytes; needs READ (SO_RCVBUF's meaning).
         CHANNEL_SET_CAPACITY = 26,
+        /// `channel_call_resume(channel, id, args)` (CALL3, OD421): wait again for the reply of an interrupted (or reply-copy-failed) `channel_call` the calling thread
+        /// still keeps, by the id that call returned, and take it. Sends nothing; BAD_STATE for an id the thread does not keep. `args` is `channel_call`'s record
+        /// (its request fields are not read).
+        CHANNEL_CALL_RESUME = 27,
         EVENT_CREATE = 30,
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
@@ -1437,6 +1466,8 @@ pub mod syscall {
         /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2, OD416, ABI 25.7): copy a complete read request's bytes to the caller's buffer; SHOULD_WAIT before it is complete.
         VMO_READ_RESULT = 45,
         VMO_CREATE_PHYSICAL = 44,
+        /// `vmo_seal(vmo)` (DL3, OD423, ABI 26.0): make a PRIVATE child read-only for the rest of its life; its writable mappings become read-only, and it is charged only the frames it owns. Needs WRITE.
+        VMO_SEAL = 46,
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.
         VMO_DECOMMIT = 48,

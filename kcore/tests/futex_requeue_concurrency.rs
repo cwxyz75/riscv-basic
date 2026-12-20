@@ -1,11 +1,16 @@
-//! OF4: a requeue moves sleepers between two buckets under both bucket locks (the lower first), and nothing is lost to a wake, a give-up or the end of
-//! the process that races it. Unlike `futex_concurrency.rs`, which puts the whole table under one lock, this table has a lock for each of its buckets (64 and 256 here),
-//! as the kernel's has, so a requeue, a wake and a destroy really do interleave.
+//! OF4, NR10: a requeue moves sleepers between two buckets under both bucket locks (the lower first), and nothing is lost to a wake or a give-up that races
+//! it. Unlike `futex_concurrency.rs`, which puts the whole table under one lock, this table has a lock for each of its buckets (64 and 256 here),
+//! as the kernel's has, so a requeue, a wake and a give-up really do interleave. A sleeper is its thread's own node (made before the model's threads run), which
+//! says the bucket it is in: a requeue writes it under both locks, and a sleeper that gives up takes the bucket it reads in its node, and again if a requeue moved
+//! it before it had the lock.
 //!
 //! * conservation: while both buckets are locked, the sleepers on the two keys and the ones already woken add up to the ones there were (a requeue that
-//!   detached under one lock and attached under the other would show a sleeper in neither);
-//! * a sleeper that gives up with the key and the mark it queued with finds itself wherever a requeue put it, and a requeued sleeper is not taken for woken;
-//! * the end of a process takes every sleeper of it, from whichever bucket it is in when the sweep gets there;
+//!   detached under one lock and attached under the other would show a sleeper in neither), and a node is linked in exactly one place, the one it names;
+//! * a wait, a requeue and a give-up of the same sleeper race: the node is linked in exactly one place at every step, the give-up finds it (`Home` or `Moved`,
+//!   as the requeue did or did not move it first), and nothing is left;
+//! * a requeue races a wake: no sleeper is lost, none is woken twice, and none is left both queued and woken;
+//! * a sleeper that gives up finds itself wherever requeues put it, however many times and however they interleave with its look, and a requeued sleeper is not
+//!   taken for woken;
 //! * a requeued sleeper is woken by a wake of the new word, and is never left blocked (the park protocol of `futex_concurrency.rs`).
 //!
 //! Run with
@@ -15,8 +20,10 @@
 #![cfg(any(loom, shuttle))]
 
 use kcore::aspace::VmoRef;
-use kcore::futex::{bucket_of, Buckets, FutexTable, Futexes, Key, ProcIndex, ALL_BITS};
-use kcore::sync::{AtomicU32, AtomicU64, Ordering};
+use kcore::futex::{
+    bucket_of, Arena, Buckets, FutexNode, FutexTable, Futexes, Key, Left, ALL_BITS,
+};
+use kcore::sync::{AtomicU32, Ordering};
 
 #[cfg(loom)]
 use loom::{
@@ -29,17 +36,17 @@ use shuttle::{
     thread,
 };
 
-/// The kernel's table, in miniature: one lock for each bucket (nested for a requeue by `FutexTable`, lower first), and the epoch the requeue counts in.
+/// The kernel's table, in miniature: one lock for each bucket (nested for a requeue by `FutexTable`, lower first), and the nodes of the threads.
 struct Locks {
     buckets: Vec<Mutex<Futexes>>,
-    epoch: AtomicU64,
+    nodes: Arena,
 }
 
 impl Locks {
-    fn new(n: usize) -> Locks {
+    fn new(n: usize, tids: &[u64]) -> Locks {
         Locks {
             buckets: (0..n).map(|b| Mutex::new(Futexes::at(b as u32))).collect(),
-            epoch: AtomicU64::new(0),
+            nodes: Arena::of(tids.iter().copied()),
         }
     }
 }
@@ -47,14 +54,15 @@ impl Locks {
 struct Held(Locks);
 
 impl Buckets for Held {
+    type N = Arena;
+    fn nodes(&self) -> &Arena {
+        &self.0.nodes
+    }
     fn count(&self) -> usize {
         self.0.buckets.len()
     }
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut Futexes) -> R) -> R {
         f(&mut self.0.buckets[b].lock().unwrap())
-    }
-    fn requeue_epoch(&self) -> &AtomicU64 {
-        &self.0.epoch
     }
 }
 
@@ -69,21 +77,29 @@ fn vmo(n: u64) -> VmoRef {
     VmoRef { id: n, uid: n }
 }
 
-fn table(n: usize) -> Arc<Table> {
-    Arc::new(FutexTable::new(Held(Locks::new(n))))
+/// A table of `n` buckets with a node for each thread of `tids` (made here, before the model's threads run).
+fn table(n: usize, tids: &[u64]) -> Arc<Table> {
+    Arc::new(FutexTable::new(Held(Locks::new(n, tids))))
 }
 
-/// Two shared keys whose buckets are in the order asked for: `first_is_lower` is whether the requeue's source bucket is below its destination's (a sweep of
-/// the buckets upwards meets a sleeper that a requeue moves down after it has passed, only when the source is the higher).
+/// The node of thread `who`.
+fn node(t: &Table, who: u64) -> &'static FutexNode {
+    t.buckets_ref().0.nodes.get(who).unwrap()
+}
+
+/// Thread `who` waits on `key` (the word is as it expects).
+fn wait(t: &Table, key: Key, who: u64) {
+    assert!(t.enqueue_if(key, ALL_BITS, node(t, who), || true));
+}
+
+/// Two shared keys whose buckets are in the order asked for: `first_is_lower` is whether the requeue's source bucket is below its destination's.
 fn keys(n: usize, first_is_lower: bool) -> (Key, Key) {
     for first in (0x40..0x80u64).step_by(4) {
         let a = Key::shared(vmo(7), first);
         for off in (0x84..0x4000u64).step_by(4) {
             let b = Key::shared(vmo(7), off);
-            // (in a table of more than 64 buckets, buckets of two words of a process's index: the bit a requeue clears and the one it sets are not in one word)
             if bucket_of(a, n) != bucket_of(b, n)
                 && (bucket_of(a, n) < bucket_of(b, n)) == first_is_lower
-                && (n <= 64 || bucket_of(a, n) / 64 != bucket_of(b, n) / 64)
             {
                 return (a, b);
             }
@@ -92,15 +108,32 @@ fn keys(n: usize, first_is_lower: bool) -> (Key, Key) {
     unreachable!("two keys in two buckets")
 }
 
-/// The sleepers on both keys plus `extra`, which is read while both of their buckets are held (the lower first, as the requeue takes them).
-fn on_both(t: &Table, k1: Key, k2: Key, extra: impl FnOnce() -> usize) -> usize {
+/// What `watch` sees while both buckets of the two keys are held (the lower first, as the requeue takes them): the sleepers on the two keys, `extra` (read
+/// inside the locks) and the answer of `look`; every node in either bucket names it (`Futexes::audit`).
+fn on_both<R>(
+    t: &Table,
+    k1: Key,
+    k2: Key,
+    extra: impl FnOnce() -> usize,
+    look: impl FnOnce() -> R,
+) -> (usize, R) {
     let (b1, b2) = (t.bucket_of(k1), t.bucket_of(k2));
     if b1 == b2 {
-        return t.with_key(k1, |f| f.queued_on(k1) + f.queued_on(k2) + extra());
+        return t.with_key(k1, |f, n| {
+            f.audit(n).unwrap();
+            (f.queued_on(n, k1) + f.queued_on(n, k2) + extra(), look())
+        });
     }
     let (lo_k, hi_k) = if b1 < b2 { (k1, k2) } else { (k2, k1) };
-    t.with_key(lo_k, |lo| {
-        t.with_key(hi_k, |hi| lo.queued_on(lo_k) + hi.queued_on(hi_k) + extra())
+    t.with_key(lo_k, |lo, n| {
+        t.with_key(hi_k, |hi, _| {
+            lo.audit(n).unwrap();
+            hi.audit(n).unwrap();
+            (
+                lo.queued_on(n, lo_k) + hi.queued_on(n, hi_k) + extra(),
+                look(),
+            )
+        })
     })
 }
 
@@ -108,27 +141,21 @@ fn on_both(t: &Table, k1: Key, k2: Key, extra: impl FnOnce() -> usize) -> usize 
 /// ones woken are the two there were.
 fn requeue_conserves_sleepers(n: usize, first_is_lower: bool) {
     let (k1, k2) = keys(n, first_is_lower);
-    let t = table(n);
+    let t = table(n, &[1, 2]);
     for w in [1u64, 2] {
-        t.enqueue_if(k1, (w, ALL_BITS), w, || true)
-            .unwrap()
-            .unwrap();
+        wait(&t, k1, w);
     }
     let woken = Arc::new(AtomicU32::new(0));
     let (ta, tb, tw) = (t.clone(), t.clone(), t.clone());
     let wb = woken.clone();
-    let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 2), || true, |_| {})
-            .unwrap()
-            .unwrap()
-    });
+    let a = thread::spawn(move || ta.requeue((k1, k2), (0, 2), || true, |_| {}).unwrap());
     let b = thread::spawn(move || {
         // (the wake of the destination counts what it takes inside its locked section, so a watcher that holds the bucket sees it counted)
         tb.wake_with(k2, 1, ALL_BITS, |p| {
             wb.fetch_add(p.len() as u32, Ordering::SeqCst);
         })
     });
-    let seen = on_both(&tw, k1, k2, || woken.load(Ordering::SeqCst) as usize);
+    let (seen, _) = on_both(&tw, k1, k2, || woken.load(Ordering::SeqCst) as usize, || ());
     assert_eq!(
         seen, 2,
         "a sleeper was in neither queue while the buckets were held"
@@ -136,26 +163,22 @@ fn requeue_conserves_sleepers(n: usize, first_is_lower: bool) {
     let (w, moved) = a.join().unwrap();
     let woke = b.join().unwrap();
     assert_eq!((w, moved), (0, 2));
-    assert_eq!(on_both(&t, k1, k2, || woke), 2, "a sleeper was lost");
+    assert_eq!(
+        on_both(&t, k1, k2, || woke, || ()).0,
+        2,
+        "a sleeper was lost"
+    );
     assert_eq!(woken.load(Ordering::SeqCst) as usize, woke);
 }
 
-/// A sleeper that gives up (its deadline, a kill) while a requeue moves it, with the key and the mark it queued with: it is found and taken out
-/// wherever it is, and nothing of it is left.
+/// A sleeper that gives up (its deadline, a kill) while a requeue moves it: it is found and taken out wherever it is, and nothing of it is left.
 fn give_up_finds_a_requeued_sleeper(n: usize, first_is_lower: bool) {
     let (k1, k2) = keys(n, first_is_lower);
-    let t = table(n);
-    let mark = t
-        .enqueue_if(k1, (1, ALL_BITS), 9, || true)
-        .unwrap()
-        .unwrap();
+    let t = table(n, &[9]);
+    wait(&t, k1, 9);
     let ta = t.clone();
-    let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 1), || true, |_| {})
-            .unwrap()
-            .unwrap()
-    });
-    let left = t.leave(k1, mark, 9);
+    let a = thread::spawn(move || ta.requeue((k1, k2), (0, 1), || true, |_| {}).unwrap());
+    let left = t.leave(k1, node(&t, 9));
     a.join().unwrap();
     assert!(left, "the sleeper was not found to be taken out");
     assert!(
@@ -164,56 +187,100 @@ fn give_up_finds_a_requeued_sleeper(n: usize, first_is_lower: bool) {
     );
 }
 
-/// The end of a process (`forget_process`) while a requeue moves its sleepers between buckets: every sleeper is taken out, and reported once.
-fn destroy_takes_requeued_sleepers(n: usize, first_is_lower: bool) {
+/// A wait, a requeue and a give-up of one sleeper race: the sleeper (a thread) waits on `k1` and gives up (its deadline); a requeue of `k1` to `k2` runs in
+/// between, before, or after; a watcher looks at both buckets with both held. At every look the node is linked in exactly one place, the one it names, or is
+/// not linked at all; the give-up finds it, `Home` if the requeue did not move it first and `Moved` if it did; nothing is left.
+fn a_wait_a_requeue_and_a_give_up_of_one_sleeper(n: usize, first_is_lower: bool) {
     let (k1, k2) = keys(n, first_is_lower);
-    let t = table(n);
-    for w in [1u64, 2] {
-        t.enqueue_if(k1, (5, ALL_BITS), w, || true)
-            .unwrap()
-            .unwrap();
-    }
-    let ta = t.clone();
-    let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 2), || true, |_| {})
-            .unwrap()
-            .unwrap()
+    let t = table(n, &[9]);
+    let (ts, tr) = (t.clone(), t.clone());
+    let sleeper = thread::spawn(move || {
+        let me = node(&ts, 9);
+        assert!(ts.enqueue_if(k1, ALL_BITS, me, || true));
+        ts.leave_at(k1, me)
     });
-    let mut gone = t.forget_process(5);
-    a.join().unwrap();
-    gone.sort();
-    assert_eq!(gone, [1, 2], "a sleeper of the dead process was missed");
-    assert!(t.is_empty(), "an entry is left for a dead thread");
+    let requeuer = thread::spawn(move || tr.requeue((k1, k2), (0, 1), || true, |_| {}).unwrap());
+    for _ in 0..2 {
+        let me = node(&t, 9);
+        let (count, queued) = on_both(&t, k1, k2, || 0, || me.is_queued());
+        assert_eq!(
+            count,
+            usize::from(queued),
+            "the sleeper is linked in exactly one place, or not at all"
+        );
+    }
+    let left = sleeper.join().unwrap();
+    let (woken, moved) = requeuer.join().unwrap();
+    assert_eq!(woken, 0);
+    assert_eq!(
+        left,
+        if moved == 1 { Left::Moved } else { Left::Home },
+        "the give-up found the sleeper where the requeue left it"
+    );
+    assert!(
+        t.is_empty(),
+        "an entry is left for a thread that is no longer asleep"
+    );
+    assert!(!node(&t, 9).is_queued());
 }
 
-/// SFU3 (the bound): requeues of **other** processes' sleepers, whatever their number, make the end of a process no longer than the one pass.
-fn unrelated_requeues_add_no_pass(n: usize) {
-    let (k1, k2) = keys(n, true);
-    let (u1, u2) = (Key::shared(vmo(8), 0x1000), Key::shared(vmo(8), 0x2000));
-    let t = table(n);
-    let (mine, theirs) = (ProcIndex::new(n).unwrap(), ProcIndex::new(n).unwrap());
-    t.enqueue_indexed(k1, (5, ALL_BITS), 1, Some(&mine), || true)
-        .unwrap()
-        .unwrap();
-    for w in [20u64, 21] {
-        t.enqueue_indexed(u1, (6, ALL_BITS), w, Some(&theirs), || true)
-            .unwrap()
-            .unwrap();
+/// A requeue races two wakes of the two keys (and a watcher of both): three sleepers on `k1`; the requeue wakes one and moves one; a waker wakes one of `k1`, then
+/// one of `k2`. No sleeper is lost or woken twice, none is left both queued and woken, and while both buckets are held the sleepers queued on the two keys and
+/// the ones woken are the three there were.
+fn a_requeue_races_wakes(n: usize, first_is_lower: bool) {
+    let (k1, k2) = keys(n, first_is_lower);
+    let t = table(n, &[1, 2, 3]);
+    for w in [1u64, 2, 3] {
+        wait(&t, k1, w);
     }
-    let ta = t.clone();
+    let woken = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let count = Arc::new(AtomicU32::new(0));
+    let (ta, tb) = (t.clone(), t.clone());
+    let (wa, wb) = (woken.clone(), woken.clone());
+    let (ca, cb) = (count.clone(), count.clone());
     let a = thread::spawn(move || {
-        ta.requeue((u1, u2), (0, 1), || true, |_| {}).unwrap();
-        ta.requeue((u2, u1), (0, 1), || true, |_| {}).unwrap();
-        ta.requeue((u1, u2), (0, 2), || true, |_| {}).unwrap();
+        ta.requeue(
+            (k1, k2),
+            (1, 1),
+            || true,
+            |p| {
+                wa.lock().unwrap().extend_from_slice(p);
+                ca.fetch_add(p.len() as u32, Ordering::SeqCst);
+            },
+        )
+        .unwrap()
     });
-    let passes = t.forget_process_quiet_passes(5, &mine);
-    a.join().unwrap();
-    let _ = k2;
+    let b = thread::spawn(move || {
+        for k in [k1, k2] {
+            tb.wake_with(k, 1, ALL_BITS, |p| {
+                wb.lock().unwrap().extend_from_slice(p);
+                cb.fetch_add(p.len() as u32, Ordering::SeqCst);
+            });
+        }
+    });
+    let (seen, _) = on_both(&t, k1, k2, || count.load(Ordering::SeqCst) as usize, || ());
     assert_eq!(
-        passes, 1,
-        "an unrelated requeue made the end of a process go round again"
+        seen, 3,
+        "a sleeper was in neither queue, or in both, while the buckets were held"
     );
-    assert_eq!(t.len(), 2, "only the dead process's sleeper left");
+    a.join().unwrap();
+    b.join().unwrap();
+    let mut woken = woken.lock().unwrap().clone();
+    woken.sort();
+    let before = woken.len();
+    woken.dedup();
+    assert_eq!(woken.len(), before, "a sleeper was woken twice: {woken:?}");
+    let asleep: Vec<u64> = (1..=3).filter(|&w| node(&t, w).is_queued()).collect();
+    assert_eq!(
+        asleep.len() + woken.len(),
+        3,
+        "a sleeper was lost: asleep {asleep:?}, woken {woken:?}"
+    );
+    assert!(
+        asleep.iter().all(|w| !woken.contains(w)),
+        "a sleeper was queued and woken"
+    );
+    assert_eq!(t.len(), asleep.len());
 }
 
 /// The parking state of one thread (SCHED-SMP-SPEC 3.7), reduced, as in `futex_concurrency.rs`.
@@ -223,6 +290,8 @@ const NOTIFIED: u32 = 2;
 const BLOCKED: u32 = 3;
 
 fn notify(park: &AtomicU32) {
+    // (the waker's compare-and-swap of the park word is a full barrier on the machine, after the store of the sleeper's state before it: see `futex_concurrency.rs`)
+    kcore::sync::fence(Ordering::SeqCst);
     loop {
         let s = park.load(Ordering::SeqCst);
         let to = match s {
@@ -244,22 +313,24 @@ fn notify(park: &AtomicU32) {
 fn sleep_loop(
     t: &Table,
     park: &AtomicU32,
-    (key, mark, who): (Key, u64, u64),
-    (keyed_only, dequeued): (bool, &AtomicU32),
+    (key, who): (Key, u64),
+    keyed_only: bool,
 ) -> (bool, bool) {
     for _ in 0..4 {
         park.store(PREPARED, Ordering::SeqCst);
+        // (the look is of the node's state, with no lock: the prepared state is made visible first, as in `futex_concurrency.rs`)
+        kcore::sync::fence(Ordering::SeqCst);
         let queued = if keyed_only {
-            t.contains(key, who)
+            t.with_key(key, |f, n| f.order_on(n, key).contains(&who))
         } else {
-            t.still_queued(key, mark, who)
+            t.still_queued(node(t, who))
         };
         if !queued {
             park.store(IDLE, Ordering::SeqCst);
-            // (it takes itself for woken: the wake has to have taken it out by now, which it says inside its locked section)
-            assert_eq!(
-                dequeued.load(Ordering::SeqCst),
-                1,
+            // (it takes itself for woken: the wake has to have taken it out by now: its node is not linked any more. The wake's own note comes a moment later,
+            // from inside the callback that follows the node's last touch)
+            assert!(
+                !node(t, who).is_queued(),
                 "a requeued sleeper took itself for woken while it was still queued"
             );
             return (false, true);
@@ -282,27 +353,20 @@ fn sleep_loop(
 /// wake it, and never take itself for woken while it is still queued.
 fn requeued_sleeper_is_woken_by_the_new_word(first_is_lower: bool, keyed_only: bool) {
     let (k1, k2) = keys(N64, first_is_lower);
-    let t = table(N64);
+    let t = table(N64, &[7]);
     let park = Arc::new(AtomicU32::new(IDLE));
-    let mark = t
-        .enqueue_if(k1, (1, ALL_BITS), 7, || true)
-        .unwrap()
-        .unwrap();
-    let dequeued = Arc::new(AtomicU32::new(0));
-    let (ta, pa, da) = (t.clone(), park.clone(), dequeued.clone());
+    wait(&t, k1, 7);
+    let (ta, pa) = (t.clone(), park.clone());
     let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 1), || true, |_| {})
-            .unwrap()
-            .unwrap();
+        ta.requeue((k1, k2), (0, 1), || true, |_| {}).unwrap();
         let mut n = 0;
         ta.wake_with(k2, 1, ALL_BITS, |p| {
             n += p.len();
-            da.store(1, Ordering::SeqCst); // (inside the locked section: whoever finds the sleeper gone sees this)
             notify(&pa); // (the kernel wakes with the bucket held: the dequeue is first either way)
         });
         n
     });
-    let (blocked, _) = sleep_loop(&t, &park, (k1, mark, 7), (keyed_only, &dequeued));
+    let (blocked, _) = sleep_loop(&t, &park, (k1, 7), keyed_only);
     let woke = a.join().unwrap();
     assert!(
         !(blocked && park.load(Ordering::SeqCst) == BLOCKED && woke == 1),
@@ -334,13 +398,17 @@ fn loom_give_up_finds_a_requeued_sleeper() {
 }
 #[cfg(loom)]
 #[test]
-fn loom_unrelated_requeues_add_no_pass() {
-    model(|| unrelated_requeues_add_no_pass(N256));
+fn loom_a_wait_a_requeue_and_a_give_up_of_one_sleeper() {
+    for lower in [false, true] {
+        model(move || a_wait_a_requeue_and_a_give_up_of_one_sleeper(N64, lower));
+    }
 }
 #[cfg(loom)]
 #[test]
-fn loom_destroy_takes_requeued_sleepers() {
-    model(|| destroy_takes_requeued_sleepers(N64, false));
+fn loom_a_requeue_races_wakes() {
+    for lower in [false, true] {
+        model(move || a_requeue_races_wakes(N64, lower));
+    }
 }
 #[cfg(loom)]
 #[test]
@@ -363,20 +431,30 @@ fn shuttle_requeue_conserves_sleepers() {
 }
 #[cfg(shuttle)]
 #[test]
-fn shuttle_unrelated_requeues_add_no_pass() {
-    shuttle::check_random(|| unrelated_requeues_add_no_pass(N256), 3000);
-}
-#[cfg(shuttle)]
-#[test]
 fn shuttle_give_up_finds_a_requeued_sleeper() {
     shuttle::check_random(|| give_up_finds_a_requeued_sleeper(N64, false), 3000);
     shuttle::check_random(|| give_up_finds_a_requeued_sleeper(N64, true), 3000);
 }
 #[cfg(shuttle)]
 #[test]
-fn shuttle_destroy_takes_requeued_sleepers() {
-    shuttle::check_random(|| destroy_takes_requeued_sleepers(N64, false), 3000);
-    shuttle::check_random(|| destroy_takes_requeued_sleepers(N64, true), 3000);
+fn shuttle_a_wait_a_requeue_and_a_give_up_of_one_sleeper() {
+    for n in [N64, N256] {
+        for lower in [false, true] {
+            shuttle::check_random(
+                move || a_wait_a_requeue_and_a_give_up_of_one_sleeper(n, lower),
+                3000,
+            );
+        }
+    }
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_requeue_races_wakes() {
+    for n in [N64, N256] {
+        for lower in [false, true] {
+            shuttle::check_random(move || a_requeue_races_wakes(n, lower), 3000);
+        }
+    }
 }
 #[cfg(shuttle)]
 #[test]
@@ -394,15 +472,17 @@ fn shuttle_requeued_sleeper_is_woken_by_the_new_word() {
 #[test]
 #[should_panic(expected = "took itself for woken")]
 fn shuttle_keyed_look_takes_a_requeued_sleeper_for_woken() {
-    shuttle::check_random(
+    // (PCT: the wake that runs between the sleeper's look and its prepare is many steps, which random scheduling meets too rarely, as in `futex_concurrency.rs`)
+    shuttle::check_pct(
         || requeued_sleeper_is_woken_by_the_new_word(true, true),
         3000,
+        3,
     );
 }
 
 /// A sleeper already moved once (`k1` to `k2`) is moved again (`k2` to `k3`, a LOWER bucket than `k2`'s) while it gives up or asks whether it is still
-/// asleep: the search that follows the first requeue to `k2` meets the second only through the epoch (it has looked at `k3`'s bucket before the sleeper
-/// arrives there), and a search that looks once misses the sleeper (the negative control `fault-futex-search-one-pass`).
+/// asleep: its node names the bucket it is in, so the give-up that read `k2`'s bucket before the second requeue finds the node moved when it has the lock, and
+/// looks again at `k3`'s (a give-up that does not look again, the negative control `fault-futex-requeue-no-bucket`, takes the wrong bucket).
 fn a_twice_requeued_sleeper_is_found(remove: bool) {
     let k1 = Key::shared(vmo(7), 0x40);
     let mut pair = None;
@@ -419,27 +499,18 @@ fn a_twice_requeued_sleeper_is_found(remove: bool) {
         }
     }
     let (k2, k3) = pair.expect("three futexes in three buckets, the third below the second");
-    let t = table(N64);
-    let mark = t
-        .enqueue_if(k1, (1, ALL_BITS), 9, || true)
-        .unwrap()
-        .unwrap();
-    t.requeue((k1, k2), (0, 1), || true, |_| {})
-        .unwrap()
-        .unwrap();
+    let t = table(N64, &[9]);
+    wait(&t, k1, 9);
+    t.requeue((k1, k2), (0, 1), || true, |_| {}).unwrap();
     let ta = t.clone();
-    let a = thread::spawn(move || {
-        ta.requeue((k2, k3), (0, 1), || true, |_| {})
-            .unwrap()
-            .unwrap()
-    });
+    let a = thread::spawn(move || ta.requeue((k2, k3), (0, 1), || true, |_| {}).unwrap());
     if remove {
-        let left = t.leave(k1, mark, 9);
+        let left = t.leave(k1, node(&t, 9));
         a.join().unwrap();
         assert!(left, "a twice-requeued sleeper was not found by leave");
         assert!(t.is_empty());
     } else {
-        let queued = t.still_queued(k1, mark, 9);
+        let queued = t.still_queued(node(&t, 9));
         a.join().unwrap();
         assert!(queued, "a twice-requeued sleeper took itself for woken");
     }
@@ -479,147 +550,61 @@ fn shuttle_the_races_at_256_buckets() {
     for lower in [false, true] {
         shuttle::check_random(move || requeue_conserves_sleepers(N256, lower), 3000);
         shuttle::check_random(move || give_up_finds_a_requeued_sleeper(N256, lower), 3000);
-        shuttle::check_random(move || destroy_takes_requeued_sleepers(N256, lower), 3000);
+        shuttle::check_random(move || kill_takes_requeued_sleepers(N256, lower), 3000);
     }
 }
 
-/// The end of a process by its index (`forget_process_quiet`) while a requeue moves its sleepers, a shared futex's, from one bucket to another, the
-/// requeue made by another process (which reaches the process's index only through the sleepers' records): every sleeper of the process is taken out,
-/// the index is empty, and nothing is left, whichever bucket is lower (the sweep that has passed the destination finds the sleeper there on its second look).
-fn quiet_destroy_by_index_takes_requeued_sleepers(n: usize, first_is_lower: bool) {
-    quiet_destroy_of(n, first_is_lower, 2);
-}
-
-/// `quiet_destroy_by_index_takes_requeued_sleepers` with `sleepers` of them: with one, the moment the requeue has taken it out of the first bucket and not
-/// yet put it in the second leaves the process's index empty unless the destination's bit is set first.
-fn quiet_destroy_of(n: usize, first_is_lower: bool, sleepers: u64) {
+/// A kill: the threads of a process give up their waits (each leaves the table as it dies, with the key it queued on) while a requeue moves them from one bucket
+/// to another: every sleeper is found where it is and taken out, and nothing is left, whichever bucket is lower.
+fn kill_takes_requeued_sleepers(n: usize, first_is_lower: bool) {
     let (k1, k2) = keys(n, first_is_lower);
-    let t = table(n);
-    let index = ProcIndex::new(n).unwrap();
-    for w in 1..=sleepers {
-        t.enqueue_indexed(k1, (5, ALL_BITS), w, Some(&index), || true)
-            .unwrap()
-            .unwrap();
+    let t = table(n, &[1, 2]);
+    for w in [1u64, 2] {
+        wait(&t, k1, w);
     }
     let ta = t.clone();
-    let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, sleepers), || true, |_| {})
-            .unwrap()
-            .unwrap()
-    });
-    t.forget_process_quiet(5, &index);
+    let a = thread::spawn(move || ta.requeue((k1, k2), (0, 2), || true, |_| {}).unwrap());
+    let gone: Vec<bool> = [1u64, 2]
+        .into_iter()
+        .map(|w| t.leave(k1, node(&t, w)))
+        .collect();
     a.join().unwrap();
-    assert!(t.is_empty(), "a sleeper of the dead process was missed: n={n} lower={first_is_lower} sleepers={sleepers} idx={}", index.count());
-    assert!(
-        index.is_empty(),
-        "the process's index names a bucket it has no sleeper in"
+    assert_eq!(
+        gone,
+        [true, true],
+        "a sleeper of the dead process was missed"
     );
+    assert!(t.is_empty(), "an entry is left for a dead thread");
 }
 
 #[cfg(loom)]
 #[test]
-fn loom_quiet_destroy_by_index_takes_requeued_sleepers() {
-    model(|| quiet_destroy_by_index_takes_requeued_sleepers(N64, false));
-}
-#[cfg(loom)]
-#[test]
-fn loom_quiet_destroy_by_index_takes_requeued_sleepers_at_256_buckets() {
-    model(|| quiet_destroy_by_index_takes_requeued_sleepers(N256, false));
+fn loom_kill_takes_requeued_sleepers() {
+    model(|| kill_takes_requeued_sleepers(N64, false));
+    model(|| kill_takes_requeued_sleepers(N256, true));
 }
 #[cfg(shuttle)]
 #[test]
-fn shuttle_quiet_destroy_by_index_takes_requeued_sleepers() {
+fn shuttle_kill_takes_requeued_sleepers() {
     for n in [N64, N256] {
-        shuttle::check_random(
-            move || quiet_destroy_by_index_takes_requeued_sleepers(n, false),
-            3000,
-        );
-        shuttle::check_random(
-            move || quiet_destroy_by_index_takes_requeued_sleepers(n, true),
-            3000,
-        );
+        shuttle::check_random(move || kill_takes_requeued_sleepers(n, false), 3000);
+        shuttle::check_random(move || kill_takes_requeued_sleepers(n, true), 3000);
     }
 }
 
-#[cfg(loom)]
-#[test]
-fn loom_quiet_destroy_of_one_requeued_sleeper() {
-    for lower in [false, true] {
-        model(move || quiet_destroy_of(N64, lower, 1));
-        model(move || quiet_destroy_of(N256, lower, 1));
-    }
-}
-#[cfg(shuttle)]
-#[test]
-fn shuttle_quiet_destroy_of_one_requeued_sleeper() {
-    for n in [N64, N256] {
-        for lower in [false, true] {
-            shuttle::check_random(move || quiet_destroy_of(n, lower, 1), 3000);
-        }
-    }
-}
-
-/// Two sleepers of two processes, requeued in one call: the end of the second's process (whose sleeper is moved after the first's) finds it. The epoch is
-/// bumped before each sleeper's detach, so a reader that began after the first sleeper's bump sees the count change for the second's clearing.
-fn quiet_destroy_of_the_second_processs_sleeper(n: usize, first_is_lower: bool) {
-    let (k1, k2) = keys(n, first_is_lower);
-    let t = table(n);
-    let (p5, p6) = (ProcIndex::new(n).unwrap(), ProcIndex::new(n).unwrap());
-    t.enqueue_indexed(k1, (5, ALL_BITS), 1, Some(&p5), || true)
-        .unwrap()
-        .unwrap();
-    t.enqueue_indexed(k1, (6, ALL_BITS), 2, Some(&p6), || true)
-        .unwrap()
-        .unwrap();
-    let ta = t.clone();
-    let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 2), || true, |_| {})
-            .unwrap()
-            .unwrap()
-    });
-    t.forget_process_quiet(6, &p6);
-    a.join().unwrap();
-    t.forget_process_quiet(5, &p5);
-    assert!(t.is_empty(), "the second process's sleeper was missed");
-}
-
-#[cfg(loom)]
-#[test]
-fn loom_quiet_destroy_of_the_second_processs_sleeper() {
-    for lower in [false, true] {
-        model(move || quiet_destroy_of_the_second_processs_sleeper(N256, lower));
-    }
-}
-#[cfg(shuttle)]
-#[test]
-fn shuttle_quiet_destroy_of_the_second_processs_sleeper() {
-    for lower in [false, true] {
-        shuttle::check_random(
-            move || quiet_destroy_of_the_second_processs_sleeper(N256, lower),
-            3000,
-        );
-    }
-}
-
-/// A sleeper that gives up while a requeue sends it to a second bucket and back (the second requeue's destination is the bucket the first left): the
-/// look from its own bucket may pass the first before the sleeper returns to it, and finds it only by looking again (the requeue epoch moved).
+/// A sleeper that gives up while a requeue sends it to a second bucket and back (the second requeue's destination is the bucket the first left): the give-up
+/// that read its node's bucket before the first requeue has that bucket's lock after both, and finds the node where it was: it looks again until the node is
+/// in the bucket it holds, and the sleeper is found, and nothing is left.
 fn give_up_finds_a_sleeper_requeued_there_and_back(n: usize, first_is_lower: bool) {
     let (k1, k2) = keys(n, first_is_lower);
-    let t = table(n);
-    let mark = t
-        .enqueue_if(k1, (1, ALL_BITS), 9, || true)
-        .unwrap()
-        .unwrap();
+    let t = table(n, &[9]);
+    wait(&t, k1, 9);
     let ta = t.clone();
     let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 1), || true, |_| {})
-            .unwrap()
-            .unwrap();
-        ta.requeue((k2, k1), (0, 1), || true, |_| {})
-            .unwrap()
-            .unwrap();
+        ta.requeue((k1, k2), (0, 1), || true, |_| {}).unwrap();
+        ta.requeue((k2, k1), (0, 1), || true, |_| {}).unwrap();
     });
-    let left = t.leave(k1, mark, 9);
+    let left = t.leave(k1, node(&t, 9));
     a.join().unwrap();
     assert!(left, "the sleeper was not found to be taken out");
     assert!(

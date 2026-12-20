@@ -509,9 +509,8 @@ pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_in
 ///   new one, never a hole, and a mapping that is refused (`ENOMEM`) leaves the old one and its contents as they were. A range over more than
 ///   the kernel replaces at once (`TOO_BIG`: more than 64 mappings in it) is replaced in parts, each of them atomic; a refusal of a later part
 ///   leaves the earlier parts replaced (POSIX allows it of a failed `MAP_FIXED`), and the table records them.
-/// - **`EAGAIN`**: a call on a range another thread of the process keeps replacing, unmapping or protecting is tried again a bounded number of
-///   times (the kernel's RETRY, AC6), then refused with `EAGAIN`; nothing changed. A map, a commit or a child of a VMO that a decommit or shrink
-///   keeps busy is tried again the same way.
+/// - **`EAGAIN`**: a call on a range another thread of the process is replacing, unmapping or protecting waits for it inside the kernel (OD419), as
+///   a map, a commit or a child of a VMO that a decommit or shrink keeps busy does: `EAGAIN` is no answer of these calls.
 const PAGE: usize = 4096;
 
 /// The most `vmo_commit` takes in one call (`SYSCALLS.md`: larger is TOO_BIG).
@@ -593,28 +592,7 @@ fn mem_errno(status: i32) -> c_int {
         Some(Status::NoMemory) | Some(Status::Quota) | Some(Status::TooBig) => 12,
         Some(Status::AccessDenied) => 13,
         Some(Status::InvalidArgs) => 22,
-        Some(Status::Retry) => 11, // (EAGAIN: `again` gave up, AC6)
         _ => 12,
-    }
-}
-
-/// How many times `again` makes a call the kernel answers RETRY.
-const AGAIN_TRIES: u32 = 256;
-
-/// A call made again while the kernel answers RETRY (nothing changed: a range another thread is replacing, T306, or a VMO a decommit keeps busy; that
-/// call ends soon; AC6), at most `AGAIN_TRIES` times with a yield between; then the RETRY is the answer (`EAGAIN`: the program's own threads keep the
-/// range busy).
-fn again(mut f: impl FnMut() -> rt::Ret) -> rt::Ret {
-    let mut tries = 1;
-    loop {
-        let r = f();
-        if tries >= AGAIN_TRIES
-            || rt::abi::status::Status::from_code(r.status) != Some(rt::abi::status::Status::Retry)
-        {
-            return r;
-        }
-        tries += 1;
-        rt::sys::thread_yield();
     }
 }
 
@@ -627,10 +605,10 @@ fn commit(vmo: u64, off: u64, len: u64) -> i32 {
     let mut done = 0;
     while done < len {
         let n = (len - done).min(COMMIT_CHUNK);
-        let r = again(|| rt::sys::vmo_commit(vmo, off + done, n));
+        let r = rt::sys::vmo_commit(vmo, off + done, n);
         if r.status != 0 {
             if done > 0 {
-                again(|| rt::sys::vmo_decommit(vmo, off, done));
+                rt::sys::vmo_decommit(vmo, off, done);
             }
             return r.status;
         }
@@ -645,7 +623,7 @@ fn release(rel: &[Release]) {
     for r in rel {
         match *r {
             Release::Decommit { vmo, off, len } => {
-                again(|| rt::sys::vmo_decommit(vmo, off, len));
+                rt::sys::vmo_decommit(vmo, off, len);
             }
             Release::Close(h) => {
                 rt::sys::handle_close(h);
@@ -825,7 +803,7 @@ fn map_anon(
         if done > 0 {
             // (a part of a range too big to replace at once: what was replaced is the new mapping's, the rest of its VMO goes)
             if done < size {
-                again(|| rt::sys::vmo_decommit(vmo.0, done as u64, (size - done) as u64));
+                rt::sys::vmo_decommit(vmo.0, done as u64, (size - done) as u64);
             }
             cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
             maps.insert(piece(addr, done));
@@ -837,16 +815,14 @@ fn map_anon(
             Ok(addr)
         };
     }
-    let r = again(|| {
-        rt::sys::process_map(
-            me,
-            vmo.0,
-            0,
-            0,
-            size as u64,
-            pf | rt::abi::map_flags::ANYWHERE,
-        )
-    });
+    let r = rt::sys::process_map(
+        me,
+        vmo.0,
+        0,
+        0,
+        size as u64,
+        pf | rt::abi::map_flags::ANYWHERE,
+    );
     if r.status != 0 {
         return Err(mem_errno(r.status));
     }
@@ -940,15 +916,13 @@ fn map_file(
             }
             fvoff = at_file;
         } else if pf & 2 != 0 {
-            let c = again(|| {
-                rt::sys::vmo_create_child(
-                    h.0,
-                    at_file,
-                    avail as u64,
-                    0,
-                    rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
-                )
-            });
+            let c = rt::sys::vmo_create_child(
+                h.0,
+                at_file,
+                avail as u64,
+                0,
+                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            );
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -974,15 +948,13 @@ fn map_file(
                 return Err(mem_errno(d.status));
             }
             keep = Own(d.a1 as u64);
-            let c = again(|| {
-                rt::sys::vmo_create_child(
-                    keep.0,
-                    at_file,
-                    avail as u64,
-                    0,
-                    rt::abi::child_flags::PRIVATE,
-                )
-            });
+            let c = rt::sys::vmo_create_child(
+                keep.0,
+                at_file,
+                avail as u64,
+                0,
+                rt::abi::child_flags::PRIVATE,
+            );
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -1077,9 +1049,7 @@ fn map_file(
                 return Err(mem_errno(st));
             }
         } else {
-            let r = again(|| {
-                rt::sys::process_map(me, hv.0, 0, 0, size as u64, rt::abi::map_flags::ANYWHERE)
-            });
+            let r = rt::sys::process_map(me, hv.0, 0, 0, size as u64, rt::abi::map_flags::ANYWHERE);
             if r.status != 0 {
                 return Err(mem_errno(r.status));
             }
@@ -1092,16 +1062,14 @@ fn map_file(
     }
     // the file's part
     if avail == size && !fixed {
-        let r = again(|| {
-            rt::sys::process_map(
-                me,
-                fv.0,
-                0,
-                fvoff,
-                size as u64,
-                pf | rt::abi::map_flags::ANYWHERE,
-            )
-        });
+        let r = rt::sys::process_map(
+            me,
+            fv.0,
+            0,
+            fvoff,
+            size as u64,
+            pf | rt::abi::map_flags::ANYWHERE,
+        );
         if r.status != 0 {
             return Err(errno(r.status));
         }
@@ -1119,7 +1087,7 @@ fn map_file(
     if st != 0 {
         if !fixed {
             // (the placeholder was ours alone: it goes)
-            again(|| rt::sys::process_unmap_range(me, base as u64, size as u64));
+            rt::sys::process_unmap_range(me, base as u64, size as u64);
             cut(&mut maps, &mut gone, &mut rel, base, base + size);
         }
         return Err(errno(st));
@@ -1131,16 +1099,14 @@ fn map_file(
 /// (TOO_BIG: it takes too many mappings away in one section) is replaced in halves, in order. Returns how many bytes from `at` were replaced and the
 /// status of the refusal that stopped it (0 when the whole range was).
 fn replace(me: u64, vmo: u64, at: usize, off: usize, len: usize, pf: u64) -> (usize, i32) {
-    let r = again(|| {
-        rt::sys::process_map(
-            me,
-            vmo,
-            at as u64,
-            off as u64,
-            len as u64,
-            pf | rt::abi::map_flags::REPLACE,
-        )
-    });
+    let r = rt::sys::process_map(
+        me,
+        vmo,
+        at as u64,
+        off as u64,
+        len as u64,
+        pf | rt::abi::map_flags::REPLACE,
+    );
     if rt::abi::status::Status::from_code(r.status) != Some(rt::abi::status::Status::TooBig)
         || len <= PAGE
     {
@@ -1177,7 +1143,7 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
         crate::errno::set(12);
         return -1;
     };
-    let r = again(|| rt::sys::process_unmap_range(me, addr as u64, size as u64));
+    let r = rt::sys::process_unmap_range(me, addr as u64, size as u64);
     if r.status != 0 {
         crate::errno::set(mem_errno(r.status));
         return -1;
@@ -1207,15 +1173,13 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
         let Some((mut gone, mut rel)) = cut_room(maps, a, b) else {
             return Err(12);
         };
-        let c = again(|| {
-            rt::sys::vmo_create_child(
-                p.src,
-                p.off + (a - p.base) as u64,
-                (b - a) as u64,
-                0,
-                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
-            )
-        });
+        let c = rt::sys::vmo_create_child(
+            p.src,
+            p.off + (a - p.base) as u64,
+            (b - a) as u64,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        );
         if c.status != 0 {
             return Err(mem_errno(c.status));
         }
@@ -1320,7 +1284,7 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
             return -1;
         }
     }
-    let r = again(|| rt::sys::process_protect(me, addr as u64, size as u64, pf));
+    let r = rt::sys::process_protect(me, addr as u64, size as u64, pf);
     if r.status != 0 {
         undo_commits(&mut maps, &fresh);
         // (the range is not all mapped: POSIX says ENOMEM; the other refusals are the kernel's own codes)
@@ -1338,7 +1302,7 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
 /// still a piece of its VMO).
 fn undo_commits(maps: &mut Table, fresh: &[Piece]) {
     for f in fresh {
-        again(|| rt::sys::vmo_decommit(f.vmo, f.off, f.len as u64));
+        rt::sys::vmo_decommit(f.vmo, f.off, f.len as u64);
         if let Some(p) = maps.get_mut(&f.base) {
             p.committed = false;
         }
@@ -1398,7 +1362,7 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
         done.dedup();
         for &src in &done {
             if let Err(status) = crate::fd::dir_view(src).sync() {
-                crate::errno::set(crate::fd::errno_of(status));
+                crate::errno::set(crate::fd::errno_of(status.status()));
                 return -1;
             }
         }

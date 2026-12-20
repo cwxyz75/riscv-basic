@@ -206,54 +206,48 @@ fn abi_oneshot() -> u64 {
 }
 
 /// A start refused with `status` while `what` was being done: the status the asking program is answered (`shell_core::refusal_status`) and the words.
-fn refused(what: &str, status: i32) -> HostError {
+fn refused(what: &str, status: impl Into<i32>) -> HostError {
+    let status = status.into();
     HostError::Refused(
         shell_core::refusal_status(status),
         shell_core::refusal_text(what, status),
     )
 }
 
-/// What the outcomes of one program's recent spawn and signal requests may hold in all (`svc::ids`: sixteen small replies).
-const BROKER_IDS_BYTES: u32 = 2048;
+/// A builtin's I/O that could not be waited for because the shell's port had no room for a binding (rule 4: a refusal is a plain failure).
+fn no_memory() -> HostError {
+    refused("waiting for a pipe", Status::NoMemory.code())
+}
 
-/// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
-/// program is not given connections outside its account (the launcher does the same).
-fn refuses_room(e: i32) -> bool {
-    e == proto::file::status::QUOTA
-        || e == Status::NoMemory.code()
-        || e == Status::Quota.code()
-        || e == Status::TimedOut.code()
+/// Open the volume `name` in the registry. A name the registry lists is one a volume manager published for a configured volume: if its server is
+/// restarting (the entry is stale) the open waits in the registry until it is back (OD420), and the first call is answered then. A name the registry
+/// does not list is not known to be configured (a disk that is not there, a mistyped `/mnt/` name): the open fails at once.
+fn open_volume_name(reg: &mut Fs, name: &[u8], fl: u16, want: u32) -> Result<Fs, rt::fs::FsError> {
+    let listed = reg
+        .read_dir()
+        .is_ok_and(|es| es.iter().any(|e| e.name == name));
+    if listed {
+        reg.open_waiting(name, fl, want)
+    } else {
+        reg.open(name, fl, want)
+    }
 }
 
 /// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
-/// then the account gets what the connection has). With `wait`, a refusal for want of room is given a little time to clear: what a
-/// program that has just ended held on the server is given back as the server takes the closes (and the kernel its credit), a
-/// moment after the shell has seen the program end, so a program started straight after another has room a moment later, not at
-/// once (T293: a command started right after a hog is the test of it). Only for the shell's own source: a program that starts a
-/// program holds what it holds and is blocked on this very call, so its refusal will not clear. A refusal that lasts is the answer.
-fn mint_account(src: &mut Fs, l: &svc::Limits, wait: bool) -> Result<Fs, i32> {
-    let deadline = sys::clock_get() + 1000;
-    loop {
-        let r = match src.account(
-            l.conns,
-            l.inflight,
-            l.held_bytes,
-            l.file_bytes_wire(),
-            PROGRAM_RIGHTS,
-        ) {
-            Err(e) if e == Status::AccessDenied.code() => src.account_same_rights(l),
-            other => other,
-        };
-        match r {
-            Err(e) if wait && refuses_room(e) && e != Status::TimedOut.code() => {
-                if sys::clock_get() >= deadline {
-                    return r;
-                }
-                io::nap(20);
-            }
-            other => return other,
-        }
-    }
+/// then the account gets what the connection has). A refusal for want of room is the answer, at once (OD420, CONCURRENCY rule 4): no
+/// event says that the server has room again, so nothing here waits for one, and a program that ended a moment ago is no reason to nap.
+fn mint_account(src: &mut Fs, l: &svc::Limits) -> Result<Fs, i32> {
+    let r = match src.account(
+        l.conns,
+        l.inflight,
+        l.held_bytes,
+        l.file_bytes_wire(),
+        PROGRAM_RIGHTS,
+    ) {
+        Err(e) if e == Status::AccessDenied.code() => src.account_same_rights(l),
+        other => other,
+    };
+    Ok(r?)
 }
 
 /// The rights of a program's account root (the shell's source for its connections): what any of them may have, a directory read and
@@ -323,9 +317,6 @@ struct Broker {
     tmp: Option<Vec<u8>>,
     /// The program has said it handles SIGINT (a handler or ignoring it): Ctrl-C is passed on to it as a signal.
     handles_int: bool,
-    /// The outcomes of the program's recent spawn and signal requests (OD189, `docs/reference/REQUEST-IDS.md`): a retry of one
-    /// whose reply the program did not get is answered from here and acts nothing twice.
-    ids: svc::Standalone,
     /// The program's spawn request whose strings a read request (charged to the program's job, no thread) is reading from its VMO (T377, AVR5): the channel is not read again until it is answered.
     pending: Option<PendingSpawn>,
     /// The program's job (AVR4: the launcher's answer gave it, with MANAGE and TRANSFER only), the payer of what the shell reads on the program's behalf. 0 until the
@@ -346,8 +337,8 @@ struct PendingSpawn {
     /// The request's message (the strings' length and the rest of the head are in it) and its three streams.
     msg: Vec<u8>,
     streams: Vec<u64>,
-    /// The request's id, to record its outcome when it is answered.
-    id: Option<u32>,
+    /// The reply id of the request's call (`channel_read`'s `a3`, CALL2): the answer goes to it. 0: the program wrote its request and reads the reply.
+    rid: u64,
 }
 
 impl Drop for PendingSpawn {
@@ -485,7 +476,8 @@ fn close_all(hs: &[u64]) {
 const ABI_MISMATCH_MSG: &str =
     "program was built for another ABI than this system's, or has no ABI note";
 
-fn host_err(e: i32) -> HostError {
+fn host_err(e: impl Into<i32>) -> HostError {
+    let e = e.into();
     if e == proto::file::status::NOT_FOUND {
         HostError::NotFound
     } else {
@@ -615,16 +607,25 @@ impl Os {
         }
     }
 
-    /// The terminal hung up while a job runs: SIGHUP goes to every program of the foreground job that holds a signal channel
-    /// (handlers run, the default action ends the program, both at its next wait). The console server gives them a moment and then
-    /// ends what is left.
+    /// The terminal hung up while a job runs. SIGHUP's default action ends the program, so the shell ends (killed by SIGHUP, `-2001`) every program of the
+    /// foreground job that has not said it handles signals (a program that never reads its signal channel, as the `rt` programs do, could not act on the
+    /// byte, and nothing else would end it); a program that has said it handles SIGINT is sent SIGHUP on its signal channel, and its handler or the default
+    /// action ends it at its next wait (one that ignores the hangup stays, as under `nohup`). The console server ends the session on the event of the last
+    /// program's end, with no grace timer, and kills what is left when the shell lets go of the control channel.
     fn hangup_foreground(&mut self) {
         // (each program of the job, and what its chain has started: looked up by pid, never a walk of every program)
         for &root in &self.fg_pids {
             let chain = self.chains.chain(root).collect::<Vec<u32>>();
             for pid in core::iter::once(root).chain(chain) {
-                if let Some(b) = self.chains.broker(pid) {
-                    sys::channel_write(b.sig, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+                match self.chains.broker(pid) {
+                    Some(b) if b.handles_int => {
+                        sys::channel_write(b.sig, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+                    }
+                    _ => {
+                        if let Some(&h) = self.procs.get(&pid) {
+                            sys::process_kill(h, -2001);
+                        }
+                    }
                 }
             }
         }
@@ -729,7 +730,7 @@ impl Os {
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) => self.inbuf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) | Some(Status::Retry) => {}
+                Some(Status::ShouldWait) => {}
                 _ => return,
             }
         }
@@ -740,42 +741,29 @@ impl Os {
     fn control_query(&mut self, what: Control) -> Option<u32> {
         self.txid = self.txid.wrapping_add(1);
         let msg = ctl::encode(self.txid, what);
-        if sys::channel_write(self.ctl, msg.as_ptr(), msg.len(), core::ptr::null(), 0).status != 0 {
-            return None;
-        }
-        let deadline = sys::clock_get() + 2000;
-        loop {
-            let mut rb = [0u8; 16];
-            let r = sys::channel_read(
-                self.ctl,
-                rb.as_mut_ptr(),
-                rb.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if r.status == 0 {
-                if let Some((t, st, v)) = ctl::decode_reply_value(&rb[..r.a1]) {
-                    if t == self.txid {
-                        return (st == 0).then_some(v);
-                    }
-                    continue;
-                }
-                match ctl::decode_event(&rb[..r.a1]) {
-                    Some(ctl::Event::Interrupt) => self.interrupt = true,
-                    Some(ctl::Event::JobInterrupt) => self.sigint_foreground(),
-                    Some(ctl::Event::JobQuit) => self.quit_foreground(),
-                    Some(ctl::Event::JobStop) => self.stop_req = true,
-                    Some(ctl::Event::Hangup) => self.hangup_foreground(),
-                    _ => {}
-                }
-                continue;
-            }
-            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry))
-                || sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline)
-                    .status
-                    != 0
-            {
-                return None;
+        let (rb, n) = self.control_call(&msg, &[])?;
+        let (_, st, v) = ctl::decode_reply_value(&rb[..n])?;
+        (st == 0).then_some(v)
+    }
+
+    /// One request to the console server and its reply, a `channel_call` made once (OD421): the console's events share this channel and stay queued for the
+    /// shell's own read, and the kernel gives the reply to this call by its reply id. `None`: the call failed (the outcome of one that timed out is unknown),
+    /// with the handles closed unless the request left with them.
+    fn control_call(&mut self, msg: &[u8], handles: &[u64]) -> Option<([u8; 16], usize)> {
+        let mut rb = [0u8; 16];
+        match rt::rpc::call(
+            self.ctl,
+            msg,
+            handles,
+            &mut rb,
+            &mut [],
+            sys::clock_get() + 2000,
+        ) {
+            Ok((n, _)) => Some((rb, n)),
+            Err(_) => {
+                // (a refused request left them ours, a sent one left values that name nothing: closing is right in both cases)
+                close_all(handles);
+                None
             }
         }
     }
@@ -783,72 +771,10 @@ impl Os {
     fn control(&mut self, what: Control, handles: &[u64]) -> bool {
         self.txid = self.txid.wrapping_add(1);
         let msg = ctl::encode(self.txid, what);
-        let w = sys::channel_write(
-            self.ctl,
-            msg.as_ptr(),
-            msg.len(),
-            handles.as_ptr(),
-            handles.len(),
-        );
-        if w.status != 0 {
-            close_all(handles);
+        let Some((rb, n)) = self.control_call(&msg, handles) else {
             return false;
-        }
-        // Unanswered at the half of the time, the request is sent again once, with the same id, the retry mark and no handles (they
-        // went with the first): the console server answers a request it already did with the first outcome (OD189).
-        let start = sys::clock_get();
-        let deadline = start + 2000;
-        let mut wait_until = start + 1000;
-        let mut retried = false;
-        loop {
-            let mut rb = [0u8; 16];
-            let r = sys::channel_read(
-                self.ctl,
-                rb.as_mut_ptr(),
-                rb.len(),
-                core::ptr::null_mut(),
-                0,
-            );
-            if r.status == 0 {
-                match ctl::decode_reply(&rb[..r.a1]) {
-                    Some((t, st)) if t == self.txid => return st == 0,
-                    Some(_) => continue, // a late reply to an earlier call: skip it
-                    None => {
-                        match ctl::decode_event(&rb[..r.a1]) {
-                            Some(ctl::Event::Interrupt) => self.interrupt = true,
-                            Some(ctl::Event::JobInterrupt) => self.sigint_foreground(),
-                            Some(ctl::Event::JobQuit) => self.quit_foreground(),
-                            Some(ctl::Event::JobStop) => self.stop_req = true,
-                            Some(ctl::Event::Hangup) => self.hangup_foreground(),
-                            _ => {}
-                        }
-                        continue;
-                    }
-                }
-            }
-            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
-                return false;
-            }
-            let w = sys::object_wait(
-                self.ctl,
-                signals::READABLE | signals::PEER_CLOSED,
-                wait_until,
-            );
-            if w.status != 0 {
-                if retried {
-                    return false;
-                }
-                retried = true;
-                wait_until = deadline;
-                let again = proto::retry::marked(&msg);
-                if sys::channel_write(self.ctl, again.as_ptr(), again.len(), core::ptr::null(), 0)
-                    .status
-                    != 0
-                {
-                    return false;
-                }
-            }
-        }
+        };
+        ctl::decode_reply(&rb[..n]).is_some_and(|(_, st)| st == 0)
     }
 
     /// The session's profile: the program grants and the identity it gives every program.
@@ -1042,7 +968,7 @@ impl Os {
             let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
             match r.status() {
                 Some(Status::Ok) => {}
-                Some(Status::ShouldWait) | Some(Status::Retry) => break,
+                Some(Status::ShouldWait) => break,
                 _ => {
                     // the program closed it, or sent what does not fit: no more requests from it
                     keep = false;
@@ -1050,7 +976,7 @@ impl Os {
                 }
             }
             served += 1;
-            if !self.answer_spawn(pid, &buf[..r.a1], &hs[..r.a2]) {
+            if !self.answer_spawn(pid, &buf[..r.a1], &hs[..r.a2], r.a3 as u64) {
                 keep = false;
                 break;
             }
@@ -1111,76 +1037,20 @@ impl Os {
     }
 
     /// Wait on `h` for `mask` (or a few milliseconds) while serving; the shell never sits in a blocking read or write while a
-    /// program of its own is waiting for it.
-    fn serve_wait(&mut self, h: u64, mask: u32) {
+    /// program of its own is waiting for it. `false`: the binding was refused for room, and nothing was waited for (no event would say that the
+    /// room is back: the caller fails its I/O, NR15).
+    fn serve_wait(&mut self, h: u64, mask: u32) -> bool {
         if !self.watch(h, mask, KEY_WAIT | 0xffff_ffff) {
-            io::nap(2);
-            return self.serve();
+            return false;
         }
         self.pump(sys::clock_get() + 20);
         self.unwatch(KEY_WAIT | 0xffff_ffff);
+        true
     }
 
-    /// One request of a program: through the table of request ids first (a retry of a request already answered gets the first
-    /// outcome and nothing is done twice; its handles, which travel once, went with the first reply), then served.
-    fn answer_spawn(&mut self, pid: u32, msg: &[u8], hs: &[u64]) -> bool {
-        let mut owned;
-        let mut msg = msg;
-        let mut id = None;
-        if let Some(k) = proto::spawn::request_key(msg) {
-            if k.retry {
-                owned = msg.to_vec();
-                proto::retry::clear(&mut owned);
-                msg = &owned;
-            }
-            if k.track {
-                let begun = match self.chains.broker_mut(pid) {
-                    Some(b) => b.ids.begin(k.id, k.fp, k.retry),
-                    None => return false,
-                };
-                match begun {
-                    svc::Begin::New => id = Some(k.id),
-                    svc::Begin::Replay(again) => {
-                        close_all(hs);
-                        if let Some(b) = self.chains.broker(pid) {
-                            sys::channel_write(
-                                b.ch,
-                                again.as_ptr(),
-                                again.len(),
-                                core::ptr::null(),
-                                0,
-                            );
-                        }
-                        return true;
-                    }
-                    svc::Begin::Quota | svc::Begin::NoMemory => {
-                        // (no room to remember the request: it is refused, and not recorded, so that the program is told ENOMEM now and not by a timeout)
-                        close_all(hs);
-                        if let Some(b) = self.chains.broker(pid) {
-                            let m = proto::spawn::encode_reply(
-                                proto::file::peek_txid(msg).unwrap_or(0),
-                                Status::NoMemory.code(),
-                                0,
-                            );
-                            sys::channel_write(b.ch, m.as_ptr(), m.len(), core::ptr::null(), 0);
-                        }
-                        return true;
-                    }
-                    svc::Begin::InFlight | svc::Begin::Lost => {
-                        close_all(hs);
-                        return true;
-                    }
-                }
-            }
-        }
-        let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(pid, msg, hs, &sent, Strings::Unread, id);
-        if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
-            if let Some(b) = self.chains.broker_mut(pid) {
-                let _ = b.ids.record(id, &bytes);
-            }
-        }
-        keep
+    /// One request of a program, `rid` the reply id its call came with (0: a plain write).
+    fn answer_spawn(&mut self, pid: u32, msg: &[u8], hs: &[u64], rid: u64) -> bool {
+        self.serve_spawn(pid, msg, hs, Strings::Unread, rid)
     }
 
     /// The program's channel is open (no PEER_CLOSED): `false` if the program is gone, which ends its broker and with it the pending request (the `PendingSpawn`'s drop
@@ -1244,19 +1114,13 @@ impl Os {
             Ok(b) => Strings::Read(b),
             Err(c) => Strings::Failed(c),
         };
-        let (msg, streams, id) = (
+        let (msg, streams, rid) = (
             core::mem::take(&mut p.msg),
             core::mem::take(&mut p.streams),
-            p.id,
+            p.rid,
         );
         drop(p);
-        let sent = core::cell::RefCell::new(None);
-        let keep = self.serve_spawn(pid, &msg, &streams, &sent, strings, id);
-        if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
-            if let Some(b) = self.chains.broker_mut(pid) {
-                let _ = b.ids.record(id, &bytes);
-            }
-        }
+        let keep = self.serve_spawn(pid, &msg, &streams, strings, rid);
         // (no room to watch the channel again: the program loses it, as for any resource the shell lacks)
         if !(keep && ch_watched) {
             self.drop_broker(pid);
@@ -1268,20 +1132,20 @@ impl Os {
         asker: u32,
         msg: &[u8],
         hs: &[u64],
-        sent: &core::cell::RefCell<Option<Vec<u8>>>,
         strings: Strings,
-        id: Option<u32>,
+        rid: u64,
     ) -> bool {
         let ch = self.chains.broker(asker).map_or(u64::MAX, |b| b.ch);
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         let reply = |status: i32, pid: u32, h: Option<u64>| {
             let m = proto::spawn::encode_reply(txid, status, pid);
-            *sent.borrow_mut() = Some(m.clone());
             let hv: &[u64] = match &h {
                 Some(x) => core::slice::from_ref(x),
                 None => &[],
             };
-            if sys::channel_write(ch, m.as_ptr(), m.len(), hv.as_ptr(), hv.len()).status != 0 {
+            // (a call that has ended, CALLER_GONE, had the handles closed by the kernel)
+            let st = rt::service::answer(ch, rid, &m, hv).status;
+            if st != 0 && st != Status::CallerGone.code() {
                 if let Some(x) = h {
                     sys::handle_close(x);
                 }
@@ -1356,7 +1220,7 @@ impl Os {
                             vmo,
                             msg: msg.to_vec(),
                             streams,
-                            id,
+                            rid,
                         };
                         self.unwatch(KEY_BROKER | key);
                         let bound = pending
@@ -1760,7 +1624,7 @@ impl Os {
             let r = sys::socket_read(p.rd, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => p.buf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) | Some(Status::Retry) => break,
+                Some(Status::ShouldWait) => break,
                 _ => {
                     ended = true;
                     break;
@@ -1785,7 +1649,7 @@ impl Os {
             let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
-                Some(Status::ShouldWait) | Some(Status::Retry) => break,
+                Some(Status::ShouldWait) => break,
                 _ => {
                     done = true; // the program stopped reading
                     break;
@@ -1876,12 +1740,11 @@ impl Os {
             ..Accts::default()
         };
         let l = accts.limits;
-        let from_shell = parent.is_none();
         let minted = match parent.as_deref_mut() {
             Some(p) => p.accts.mem.as_mut(),
             None => self.full_root.as_mut(),
         }
-        .map(|src| mint_account(src, &l, from_shell));
+        .map(|src| mint_account(src, &l));
         match minted {
             Some(Ok(a)) => accts.mem = Some(a),
             Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
@@ -1906,9 +1769,9 @@ impl Os {
             None => &mut self.root,
         };
         if rel.is_empty() {
-            src.clone_conn(want)
+            Ok(src.clone_conn(want)?)
         } else {
-            src.open(rel, flags::DIRECTORY, want)
+            Ok(src.open(rel, flags::DIRECTORY, want)?)
         }
     }
 
@@ -1916,9 +1779,9 @@ impl Os {
     fn tmp_conn(&mut self, accts: &mut Accts, name: &[u8]) -> Result<Fs, i32> {
         let want = rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE;
         match accts.mem.as_mut() {
-            Some(a) => a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want),
+            Some(a) => Ok(a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want)?),
             None => match self.tmp.as_mut() {
-                Some(t) => t.open(name, flags::DIRECTORY, want),
+                Some(t) => Ok(t.open(name, flags::DIRECTORY, want)?),
                 None => Err(proto::file::status::NOT_FOUND),
             },
         }
@@ -1936,7 +1799,6 @@ impl Os {
         name: &[u8],
         sub: &[u8],
         want: u32,
-        wait: u64,
     ) -> Result<Fs, i32> {
         let l = accts.limits;
         if accts.on && !accts.vols.iter().any(|(n, _)| n == name) {
@@ -1946,17 +1808,16 @@ impl Os {
                     .vols
                     .iter_mut()
                     .find(|(n, _)| n == name)
-                    .map(|(_, p)| mint_account(p, &l, false)),
+                    .map(|(_, p)| mint_account(p, &l)),
                 None => match self.registry.as_mut() {
                     Some(r) => {
-                        // a volume that cannot be opened is not made to wait a second time below
-                        let mut c = r.open_retry(
+                        let mut c = open_volume_name(
+                            r,
                             name,
                             flags::DIRECTORY,
                             rights::ALL & !rights::PUBLISH,
-                            sys::clock_get() + wait,
                         )?;
-                        let a = mint_account(&mut c, &l, true);
+                        let a = mint_account(&mut c, &l);
                         c.close();
                         Some(a)
                     }
@@ -1984,19 +1845,20 @@ impl Os {
                     go(p, want & (rights::READ | rights::ENUMERATE))
                 }
                 other => other,
-            };
+            }
+            .map_err(i32::from);
         }
         let reg = self
             .registry
             .as_mut()
             .ok_or(proto::file::status::NOT_FOUND)?;
-        let mut v = reg.open_retry(name, flags::DIRECTORY, want, sys::clock_get() + wait)?;
+        let mut v = open_volume_name(reg, name, flags::DIRECTORY, want)?;
         if sub.is_empty() {
             return Ok(v);
         }
         let r = v.open(sub, flags::DIRECTORY, want);
         v.close();
-        r
+        Ok(r?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2028,13 +1890,13 @@ impl Os {
         };
         let mut file = self.root.open(&path, 0, rights::READ).map_err(|e| {
             drop_stdio(stdio);
-            no_image(e)
+            no_image(e.status())
         })?;
         let image = file.get_vmo();
         file.close();
         let (vmo, offset, len) = image.map_err(|e| {
             drop_stdio(stdio);
-            no_image(e)
+            no_image(e.status())
         })?;
         let want = rights::READ | rights::ENUMERATE;
         let trust = self.trusted.iter().position(|t| t.name == name);
@@ -2193,7 +2055,9 @@ impl Os {
                         true,
                     );
                 }
-                Err(e) if shell_core::out_of_room(e) => refuse_room!("a connection to /dev", e),
+                Err(e) if shell_core::out_of_room(i32::from(e)) => {
+                    refuse_room!("a connection to /dev", e)
+                }
                 Err(_) => {}
             }
         }
@@ -2210,7 +2074,9 @@ impl Os {
                         false,
                     );
                 }
-                Err(e) if shell_core::out_of_room(e) => refuse_room!("a connection to /proc", e),
+                Err(e) if shell_core::out_of_room(i32::from(e)) => {
+                    refuse_room!("a connection to /proc", e)
+                }
                 Err(_) => {}
             }
         }
@@ -2242,7 +2108,7 @@ impl Os {
             let name = format!("j{}", self.jobs).into_bytes();
             let made = match self.tmp.as_mut().map(|t| t.mkdir(&name)) {
                 Some(Ok(_)) => true,
-                Some(Err(e)) if shell_core::out_of_room(e) => {
+                Some(Err(e)) if shell_core::out_of_room(i32::from(e)) => {
                     refuse_room!("making the program's /tmp", e)
                 }
                 _ => false,
@@ -2329,17 +2195,16 @@ impl Os {
                 } else {
                     rights::ALL & !rights::PUBLISH
                 };
-                let opened =
-                    match self.vol_conn(accts, parent.as_deref_mut(), &name, b"", want, 4000) {
-                        Ok(f) => Some(f),
-                        // a volume server with no room for the program's account is a refusal to start it, not a missing mount
-                        Err(e) if shell_core::account_refusal_ends_start(e) => {
-                            sys::handle_close(vmo);
-                            close_all(&forward);
-                            return Err(refused("an account on a volume", e));
-                        }
-                        Err(_) => None,
-                    };
+                let opened = match self.vol_conn(accts, parent.as_deref_mut(), &name, b"", want) {
+                    Ok(f) => Some(f),
+                    // a volume server with no room for the program's account is a refusal to start it, not a missing mount
+                    Err(e) if shell_core::account_refusal_ends_start(e) => {
+                        sys::handle_close(vmo);
+                        close_all(&forward);
+                        return Err(refused("an account on a volume", e));
+                    }
+                    Err(_) => None,
+                };
                 // a volume that is not there (no disk, or its server is down for good) is not a reason to refuse to run `ls`:
                 // the program starts without that mount point and its own errors say what is missing
                 if let Some(f) = opened {
@@ -2395,7 +2260,6 @@ impl Os {
                             confined: confined.clone(),
                             tmp: chain_tmp.clone(),
                             handles_int: false,
-                            ids: svc::Standalone::new(BROKER_IDS_BYTES),
                             pending: None,
                             job: 0,
                         });
@@ -2631,8 +2495,10 @@ impl Host for Os {
             let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) => return Ok(r.a1),
-                Some(Status::ShouldWait) | Some(Status::Retry) => {
-                    self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED)
+                Some(Status::ShouldWait) => {
+                    if !self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED) {
+                        return Err(no_memory());
+                    }
                 }
                 _ => return Ok(0), // the end of the stream
             }
@@ -2657,11 +2523,12 @@ impl Host for Os {
                 let r = sys::socket_read(*h, buf.as_mut_ptr(), buf.len());
                 match r.status() {
                     Some(Status::Ok) => return Ok((i, r.a1)),
-                    Some(Status::ShouldWait) | Some(Status::Retry) => {}
+                    Some(Status::ShouldWait) => {}
                     _ => return Ok((i, 0)), // PEER_CLOSED: the end of that stream
                 }
             }
             let mut bound = 0;
+            let mut refused = false;
             for (i, h) in handles.iter().enumerate() {
                 if let Some(h) = h {
                     if self.watch(
@@ -2670,8 +2537,18 @@ impl Host for Os {
                         KEY_WAIT | i as u64,
                     ) {
                         bound = i + 1;
+                    } else {
+                        // (no room for the binding: an event that would end the wait may never come, so none is waited for)
+                        refused = true;
+                        break;
                     }
                 }
+            }
+            if refused {
+                for i in 0..bound {
+                    self.unwatch(KEY_WAIT | i as u64);
+                }
+                return Err(no_memory());
             }
             self.pump(sys::clock_get() + 20);
             for i in 0..bound {
@@ -2703,8 +2580,10 @@ impl Host for Os {
             let r = sys::socket_write(h, bytes[at..].as_ptr(), bytes.len() - at);
             match r.status() {
                 Some(Status::Ok) => at += r.a1,
-                Some(Status::ShouldWait) | Some(Status::Retry) => {
-                    self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED)
+                Some(Status::ShouldWait) => {
+                    if !self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED) {
+                        return Err(no_memory());
+                    }
                 }
                 Some(Status::PeerClosed) => return Err(HostError::Closed),
                 _ => return Err(HostError::Other(String::from("write failed"))),
@@ -2880,14 +2759,14 @@ impl Host for Os {
                     Some(ctl::Event::Hangup) => return TermIn::Gone,
                     _ => {}
                 }
-            } else if !matches!(c.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
+            } else if !matches!(c.status(), Some(Status::ShouldWait)) {
                 return TermIn::Gone; // the console server closed the channel
             }
             let mut buf = [0u8; 256];
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => return TermIn::Bytes(buf[..r.a1].to_vec()),
-                Some(Status::Ok) | Some(Status::ShouldWait) | Some(Status::Retry) => {}
+                Some(Status::Ok) | Some(Status::ShouldWait) => {}
                 _ => return TermIn::Gone,
             }
         }
@@ -3219,9 +3098,7 @@ impl Os {
                 None => (rest, &b""[..]),
             };
             let name = [&b"vol-"[..], vol].concat();
-            return self
-                .vol_conn(accts, parent, &name, sub, want, 2000)
-                .map_err(map);
+            return self.vol_conn(accts, parent, &name, sub, want).map_err(map);
         }
         self.mem_conn(accts, rel, want).map_err(map)
     }

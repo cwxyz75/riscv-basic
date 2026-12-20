@@ -356,8 +356,6 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
         }
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.shared.procs.remove(&pid);
-        // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
-        let mut futex_index = None;
         if let Some(p) = process.as_ref() {
             // (the record has left the table: its unit of the process backstop goes back)
             s.shared.release_process();
@@ -370,7 +368,6 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
             let (charge, regions) = {
                 let held = klock::aslock::AsCell::hold(&p.aspace);
                 let a = held.get();
-                futex_index = a.futex_index_if_any().cloned();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(p.aspace.index(), pid, p.aspace.root(), (charge, regions));
@@ -379,11 +376,8 @@ pub(super) fn teardown_take(pid: u64) -> Option<ksys::RemovedProc> {
             }
             end_threads(s, p);
         }
-        // nobody of this process sleeps on a futex any more (a killed sleeper has normally left
-        // already; this is the backstop)
-        if let Some(index) = futex_index {
-            futex_table().forget_process_quiet(pid, &index);
-        }
+        // (nobody of this process sleeps on a futex now or later: each thread unlinks its own node on its way out of its call, killed or not, and a record is never
+        // freed while its node is linked; NR10 has no process-wide sweep and no index of the buckets a process sleeps in)
         process
     })
 }
@@ -535,6 +529,8 @@ pub(super) fn teardown_memory(pid: u64, removed: ksys::RemovedProc) {
     // vacated only after a grace period, when no such walker can still be about to take one, and after every share it took was dropped)
     // (ORG3: the collector's roots walk reads the process's handle table through the same header, under `ProcHead::handles_in`; the table is the record's, dropped
     // at the `drop(process)` below, after this wait, so a walk that found the header before the removal still has its table)
+    // (NR5: every call in flight on the space ends, and the threads each held off are woken: they hold shares of the cell, which the wait below is for)
+    super::spaceop::abandon_all(&removed.aspace);
     wait_walkers(pid, &removed.aspace);
     // (OLF1: the body comes back by value after a grace period: a call that found the record before it left the table has ended with it, so the record is
     // this thread's alone. The process stays in its box: only the end takes its cell out, KT13)
@@ -634,16 +630,17 @@ fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
 /// and is larger since it remembers the frees of its tables, T372).
 #[inline(never)]
 fn teardown_space(process: &mut ksys::Process, asids: &kcore::asid::AsidSnapshot) {
-    let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
+    let mut aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     let ran = process.aspace.ran_on().after_change();
-    teardown_mappings(process.aspace.index(), aspace, &ran, asids);
+    // (by reference below: the space is held by value here alone, one copy of it on the stack and not one a function, KT13)
+    teardown_mappings(process.aspace.index(), &mut aspace, &ran, asids);
 }
 
 /// `teardown_memory`, part 1.
 #[inline(never)]
 fn teardown_mappings(
     index: usize,
-    mut aspace: kcore::aspace::AddressSpace,
+    aspace: &mut kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
@@ -652,7 +649,7 @@ fn teardown_mappings(
     // then a preemption point (X4, KW1: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick is taken)
     loop {
         let was = irq::save_and_disable();
-        let done = teardown_user_chunk(&mut aspace, ran, asids);
+        let done = teardown_user_chunk(aspace, ran, asids);
         irq::restore(was);
         if done {
             break;
@@ -663,7 +660,7 @@ fn teardown_mappings(
     loop {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        let done = teardown_tables_chunk(&mut aspace, ran, asids);
+        let done = teardown_tables_chunk(aspace, ran, asids);
         irq::restore(was);
         if done {
             break;
@@ -673,7 +670,7 @@ fn teardown_mappings(
     {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        teardown_finish(index, aspace, ran, asids);
+        teardown_finish(index, &mut *aspace, ran, asids);
         irq::restore(was);
     }
 }
@@ -717,14 +714,14 @@ fn teardown_tables_chunk(
 #[inline(never)]
 fn teardown_finish(
     index: usize,
-    mut aspace: kcore::aspace::AddressSpace,
+    aspace: &mut kcore::aspace::AddressSpace,
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
     let mut f_g = kmem::frame_ops();
     let mut batch = aspace.take_batch();
     batch.note_tables();
-    aspace.finish_destroy_user(f_g.mm());
+    aspace.finish_destroy_user_in_place(f_g.mm());
     crate::ledger::dying_tables_freed(index); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
     crate::smp::flush_gone_space(ran, asids, &batch);
 }
@@ -999,6 +996,9 @@ fn leave_record(
     // (a reader of its own process's record: no step below reaches a switch point)
     let _pin = klock::kdomain::pin();
     let mut left = retire_thread(s, tid)?;
+    if let Some(mut p) = left.parked.take() {
+        abandon_parked(s, &mut p);
+    }
     let (pid, tobj) = (left.pid, left.obj);
     pi_thread_gone(s.shared, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
     let (detached, first, code) = account_leave(s, pid, tobj, code, whole)?;
@@ -1009,6 +1009,17 @@ fn leave_record(
         ipc::thread_mark_terminated(&mut s.objs(), o, code);
     }
     Some((pid, detached, left.alive, first))
+}
+
+/// The calls the leaving thread kept parked end with it (CALL3): each record leaves its end, a reply staged in it is freed with its handles closed, and a later
+/// reply is CALLER_GONE. The array of four is all it walks. A frame of its own (KT13).
+#[inline(never)]
+fn abandon_parked(s: &mut ksys::ProcCx<'_>, parked: &mut kcore::parkedset::ParkedSet) {
+    for r in parked.drain() {
+        let objs = &mut s.objs();
+        ipc::call_end(&mut objs.view(), r.end, r.id, &mut kmem::lazy_jobs());
+        objs.release_noted();
+    }
 }
 
 /// The leaving thread's accounts in its process and its job, while it is still one of the process's threads: its process's `detached`, whether this

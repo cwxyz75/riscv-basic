@@ -78,7 +78,7 @@ fn channel_call_send(
         objs,
         &mut handles,
         (space, mem),
-        (caller, call),
+        (caller, call, None),
         a,
         take_interrupt,
     )
@@ -105,7 +105,7 @@ fn channel_call_send_staged(
         objs,
         &mut handles,
         (space, mem),
-        (caller, call),
+        (caller, call, None),
         a,
         staged,
         take_interrupt,
@@ -123,7 +123,7 @@ fn channel_call_reply_deferred(
     c: &ksys::Call,
     deferred: &mut Option<ksys::Deferred>,
     defer_out: bool,
-    take_interrupt: impl FnOnce() -> bool,
+    take_interrupt: impl Fn() -> bool,
 ) -> ksys::Reply {
     let UserState { shared, sec, .. } = us;
     let ksys::Shared { reg, procs, .. } = &**shared;
@@ -139,7 +139,7 @@ fn channel_call_reply_deferred(
         c,
         deferred,
         defer_out,
-        take_interrupt,
+        (&take_interrupt, &take_interrupt),
     )
 }
 
@@ -151,7 +151,7 @@ fn channel_call_reply(
     ),
     me: u64,
     c: &ksys::Call,
-    take_interrupt: impl FnOnce() -> bool,
+    take_interrupt: impl Fn() -> bool,
 ) -> ksys::Reply {
     let UserState { shared, sec, .. } = us;
     let ksys::Shared { reg, procs, .. } = &**shared;
@@ -160,7 +160,13 @@ fn channel_call_reply(
         return Err((Status::BadState, None, None));
     };
     let mut handles = ksys::Handles::new(&p.handles);
-    ksys::channel_call_reply(objs, &mut handles, (space, mem), c, take_interrupt)
+    ksys::channel_call_reply(
+        objs,
+        &mut handles,
+        (space, mem),
+        c,
+        (&take_interrupt, &take_interrupt),
+    )
 }
 
 fn channel_call_ready(us: &UserState, me: u64, c: &ksys::Call, interrupted: bool) -> bool {
@@ -607,15 +613,15 @@ fn wait_in(w: &mut W, pid: u64, who: u64, a: [u64; 6]) -> Result<FutexCheck, Sta
         &w.futexes,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         pid,
-        who,
+        w.futexes.node_of(who),
         a,
     )
 }
 
-/// The key and the mark of a wait that went to sleep.
-fn slept(c: Result<FutexCheck, Status>) -> (Key, u64) {
+/// The key of a wait that went to sleep.
+fn slept(c: Result<FutexCheck, Status>) -> Key {
     match c.unwrap() {
-        FutexCheck::Sleep { key, mark } => (key, mark),
+        FutexCheck::Sleep { key } => key,
         other => panic!("not asleep: {other:?}"),
     }
 }
@@ -654,27 +660,27 @@ fn futex_wait_compares_polls_and_enqueues() {
         "a poll"
     );
     let key = Key::private(1, MEM);
-    assert!(!w.futexes.contains(key, who), "neither refusal enqueued");
-    let (k, mark) = slept(check(&mut w, MEM, 5, 9));
+    assert!(!w.futexes.contains(who), "neither refusal enqueued");
+    let k = slept(check(&mut w, MEM, 5, 9));
     assert_eq!(k, key);
-    assert!(w.futexes.contains(key, who));
+    assert!(w.futexes.contains(who));
     // woken by futex_wake: removed from the table, so the report is a plain success
     let ids = wake(&w, 1, [MEM, 1, 0, 0, 0, 0]).unwrap();
     assert_eq!(ids, vec![who]);
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, who, || true),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(who), || true),
         Ok((None, None))
     );
     // a sleeper whose deadline passed is still in the table: the report removes it
-    let (_, mark) = slept(check(&mut w, MEM, 5, 9));
+    slept(check(&mut w, MEM, 5, 9));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, who, || false),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(who), || false),
         Err((Status::TimedOut, None, None))
     );
-    assert!(!w.futexes.contains(key, who));
-    let (_, mark) = slept(check(&mut w, MEM, 5, 9));
+    assert!(!w.futexes.contains(who));
+    slept(check(&mut w, MEM, 5, 9));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, who, || true),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(who), || true),
         Err((Status::Interrupted, None, None))
     );
 }
@@ -726,7 +732,7 @@ fn a_shared_futex_is_the_vmo_and_the_offset() {
     // process 2 maps the VMO's pages 1.. at OTHER: its word at OTHER is the byte 0x1000 of the VMO, which process 1 has at MEM + 0x1000
     share(&mut w, 2, OTHER, 1, Perms::RW);
     w.poke(MEM + 0x1000, &7u32.to_le_bytes());
-    let (k, _) = slept(wait_in(&mut w, 2, 20, [OTHER, 7, 9, SHARED, 0, 0]));
+    let k = slept(wait_in(&mut w, 2, 20, [OTHER, 7, 9, SHARED, 0, 0]));
     assert_eq!(k, Key::shared(w.vmos.vr(w.vmo), 0x1000));
     // a private sleeper on the same word does not meet it, and one on another word of the VMO neither
     slept(wait_in(&mut w, 1, 10, [MEM + 0x1000, 7, 9, 0, 0, 0]));
@@ -954,23 +960,28 @@ fn requeue_moves_waiters_and_checks_in_order() {
         requeue(&mut w, 1, [a1, a2, 1, 2, 5, 0]),
         Ok((1, 2, vec![1]))
     );
-    assert!(
-        w.futexes.contains(Key::private(1, a2), 2) && w.futexes.contains(Key::private(1, a2), 3)
+    assert!(w.futexes.contains(2) && w.futexes.contains(3) && w.futexes.contains(4));
+    assert_eq!(
+        w.futexes.node_of(2).bucket(),
+        w.futexes.bucket_of(Key::private(1, a2))
     );
-    assert!(w.futexes.contains(Key::private(1, a1), 4));
+    assert_eq!(
+        w.futexes.node_of(4).bucket(),
+        w.futexes.bucket_of(Key::private(1, a1))
+    );
     // the moved sleepers answer to a wake of the new word and report by the mark they hold
     assert_eq!(wake(&w, 1, [a2, 9, 0, 0, 0, 0]).unwrap(), vec![2, 3]);
-    let (key, mark) = keys[3];
+    let key = keys[3];
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, key, mark, 4, || false),
+        ksys::futex_wait_report(&w.futexes, key, w.futexes.node_of(4), || false),
         Err((Status::TimedOut, None, None))
     );
     assert!(w.futexes.is_empty());
     // a sleeper that was moved and then times out is found where it went
-    let (k, mark) = slept(wait_in(&mut w, 1, 7, [a1, 5, 9, 0, 0, 0]));
+    let k = slept(wait_in(&mut w, 1, 7, [a1, 5, 9, 0, 0, 0]));
     assert_eq!(requeue(&mut w, 1, [a1, a2, 0, 9, 5, 0]), Ok((0, 1, vec![])));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, k, mark, 7, || false),
+        ksys::futex_wait_report(&w.futexes, k, w.futexes.node_of(7), || false),
         Err((Status::TimedOut, None, None))
     );
     assert!(w.futexes.is_empty());
@@ -1125,6 +1136,33 @@ fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
     )
 }
 
+/// The server's read of the oldest message at `server` (a call's request, which marks its call read), as process 1 does it.
+fn server_reads(w: &mut W, server: u64) -> ipc::Received {
+    ipc::channel_read_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        4096,
+        8,
+        &mut w.jobs,
+    )
+    .unwrap()
+}
+
+/// The server's answer to call `id` from `server`, by its id: staged in the call's record (CALL2), never queued.
+fn server_replies(w: &mut W, server: u64, id: u64, bytes: &[u8]) -> Result<(), Status> {
+    ipc::channel_reply_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        id,
+        bytes,
+        &[],
+        &mut w.jobs,
+        &mut |_, _| {},
+    )
+}
+
 fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status> {
     send_as(w, a, interrupted, 1)
 }
@@ -1146,12 +1184,13 @@ fn send_as(w: &mut W, a: [u64; 6], interrupted: bool, w_next: u64) -> Result<ksy
 }
 
 #[test]
-fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
+fn a_call_sends_waits_for_its_reply_id_and_takes_the_reply_from_its_record() {
     let mut w = world();
     let (client, server) = w.channel();
     let a = call_record(&mut w, client, 8, 9);
     let call = send(&mut w, a, false).unwrap();
-    assert_eq!((call.txid, call.deadline), (7, 9));
+    assert_eq!(call.deadline, 9);
+    assert_ne!(call.id, 0, "the call has a reply id");
     // the request is on the server's end; nothing is ready for the client yet
     assert!(!channel_call_ready(&w.us, 1, &call, false));
     assert!(
@@ -1171,18 +1210,8 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
         channel_call_ready(&w.us, 9, &call, false),
         "and a process that is gone"
     );
-    // an unrelated reply does not end it; the one with the transaction id does
-    let ph =
-        w.us.shared
-            .procs
-            .get(&1)
-            .unwrap()
-            .handles
-            .held_ref()
-            .get(abi::Handle(server))
-            .unwrap();
-    let _ = ph;
-    let mut other = vec![8u8, 0, 0, 0];
+    // a plain message the other way does not end it (a message is never a reply); the reply by the call's id does
+    let mut other = vec![7u8, 0, 0, 0];
     other.extend_from_slice(b"no");
     ipc::channel_write_in(
         &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
@@ -1194,21 +1223,23 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     )
     .unwrap();
     assert!(!channel_call_ready(&w.us, 1, &call, false));
-    let mut mine = vec![7u8, 0, 0, 0];
-    mine.extend_from_slice(b"yes");
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &mine,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(
+        req.lent.map(|t| t.id),
+        Some(call.id),
+        "the request names its call"
+    );
+    assert_eq!(
+        server_replies(&mut w, server, call.id + 1000, b"x"),
+        Err(Status::CallerGone),
+        "an id that names no call"
+    );
+    assert!(!channel_call_ready(&w.us, 1, &call, false));
+    server_replies(&mut w, server, call.id, b"yes").unwrap();
     assert!(channel_call_ready(&w.us, 1, &call, false));
     let r = call_reply(&mut w, &call, false);
-    assert_eq!(r, Ok((Some(7), Some(0))));
-    assert_eq!(w.peek(MEM + 0x400, 7), mine);
+    assert_eq!(r, Ok((Some(3), Some(0))));
+    assert_eq!(w.peek(MEM + 0x400, 3), b"yes");
 }
 
 #[test]
@@ -1228,16 +1259,15 @@ fn the_request_half_checks_in_order() {
     let a = call_record(&mut w, client, abi::limits::MAX_MSG_BYTES as u32 + 1, 9);
     assert_eq!(send(&mut w, a, false), Err(Status::TooBig));
     let a = call_record(&mut w, client, 3, 9);
-    assert_eq!(
-        send(&mut w, a, false),
-        Err(Status::InvalidArgs),
-        "a request needs its transaction id"
+    assert!(
+        send(&mut w, a, false).is_ok(),
+        "a request may be any length: the kernel reads no message's bytes"
     );
     let a = call_record(&mut w, client, 8, 9);
     assert_eq!(
         send(&mut w, a, true),
-        Err(Status::Interrupted),
-        "an interrupt ends it before anything is sent"
+        Err(Status::NotDelivered),
+        "an interrupt ends it before anything is sent: nothing happened (CALL3)"
     );
     let a = call_record(&mut w, client, 8, 0);
     assert!(send(&mut w, a, true).is_ok(), "a poll is not interrupted");
@@ -1275,25 +1305,31 @@ fn the_reply_half_reports_by_what_is_there() {
         call_reply(&mut w, &call, false),
         Err((Status::TimedOut, None, None))
     );
+    // an interrupt before the server read the request withdraws it: NOT_DELIVERED, the queue is as it was (CALL3)
     assert_eq!(
         call_reply(&mut w, &call, true),
-        Err((Status::Interrupted, None, None))
+        Err((Status::NotDelivered, None, None))
     );
-    // a reply too big for the buffer: the sizes come back, the message stays
-    let mut big = vec![7u8, 0, 0, 0];
-    big.extend_from_slice(&[0u8; 100]);
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &big,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    // an interrupt after the server read it parks the call: INTERRUPTED with the call's id in `a1`, kept for a resume
+    assert_eq!(
+        call_reply(&mut w, &call, true),
+        Err((Status::Interrupted, Some(call.id), None))
+    );
+    assert!(call.kept.get());
+    call.kept.set(false);
+    // a reply too big for the buffer: the sizes come back, the reply stays in the record
+    server_replies(&mut w, server, call.id, &[0u8; 100]).unwrap();
     assert_eq!(
         call_reply(&mut w, &call, false),
-        Err((Status::BufferTooSmall, Some(104), Some(0)))
+        Err((Status::BufferTooSmall, Some(100), Some(0)))
+    );
+    assert!(
+        call.kept.get(),
+        "a reply that did not fit is kept for a resume (CALL3)"
     );
     // a bad reply buffer loses nothing: the checks come before the message is taken
     let mut c2 = ksys::Call {
@@ -1308,8 +1344,8 @@ fn the_reply_half_reports_by_what_is_there() {
     c2.rd_bytes = MEM + 0x400;
     assert_eq!(
         call_reply(&mut w, &c2, false),
-        Ok((Some(104), Some(0))),
-        "the message was still there"
+        Ok((Some(100), Some(0))),
+        "the reply was still there"
     );
 }
 
@@ -1331,7 +1367,7 @@ fn a_call_is_numbered_by_the_number_it_is_given() {
         let mut oc = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
         let mut v = oc.view();
         let r = kcore::ipc::hot::read_begin(
-            &v,
+            &mut v,
             p.handles.held_ref(),
             abi::Handle(server),
             None,
@@ -1342,54 +1378,27 @@ fn a_call_is_numbered_by_the_number_it_is_given() {
         let _ = r.commit(&mut v, &mut w.jobs, &mut |x| lent = Some(x));
     }
     assert_eq!(
-        lent,
+        lent.map(|t| (t.tid, t.call_no)),
         Some((7, before)),
         "m3: the request's reader lends to the call numbered as `next_call` was before the send (the number the kernel began the call under)"
     );
 }
 
-/// OSP4 part 3, review m4 and re-review A1: the full path's reply half meeting a reply another read holds (a hot read of the same end, its copy under way)
-/// reports TIMED_OUT from its one take, never SHOULD_WAIT, and the kernel's reply half waits again for that only before the deadline and only for a
-/// caller that is not killed (a killed caller's wait ends at once: waiting again would loop for ever). Mutations: `call_reply_read` without its
-/// SHOULD_WAIT-to-TIMED_OUT mapping fails the first assert; `channel_call_waits_again` without its `killed` check fails the kill assert.
+/// OSP4 part 3, review m4 and re-review A1, CALL2: the full path's reply half that finds no reply in its call's record reports TIMED_OUT from its one take,
+/// never SHOULD_WAIT, and the kernel's reply half waits again for that only before the deadline and only for a caller that is not killed (a killed caller's
+/// wait ends at once: waiting again would loop for ever). Mutations: `call_reply_read` without its SHOULD_WAIT-to-TIMED_OUT mapping fails the first assert;
+/// `channel_call_waits_again` without its `killed` check fails the kill assert.
 #[test]
-fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wait_again() {
+fn the_reply_half_meeting_no_reply_times_out_and_a_killed_caller_does_not_wait_again() {
     let mut w = world();
     let (client, server) = w.channel();
     let a = call_record(&mut w, client, 8, 1_000);
     let call = send(&mut w, a, false).unwrap();
-    let mut mine = vec![7u8, 0, 0, 0];
-    mine.extend_from_slice(b"yes");
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &mine,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
-    assert!(channel_call_ready(&w.us, 1, &call, false), "the reply came");
-    // a sibling thread's hot read of the client's end holds the reply (between the wait's look and the reply half's take)
-    let held = {
-        let p = w.us.shared.procs.get(&1).unwrap();
-        let mut oc = kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec);
-        let v = oc.view();
-        kcore::ipc::hot::read_begin(
-            &v,
-            p.handles.held_ref(),
-            abi::Handle(client),
-            None,
-            (64, 0),
-            usize::MAX,
-        )
-        .unwrap()
-    };
     let r = call_reply(&mut w, &call, false);
     assert_eq!(
         r,
         Err((Status::TimedOut, None, None)),
-        "m4: the take finds nothing it may take: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
+        "m4: the record holds no reply: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
     );
     assert!(
         channel_call_waits_again(&w.us, 1, &call, &r, 10),
@@ -1429,14 +1438,12 @@ fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wa
         .aspace
         .life()
         .force(kcore::procstate::RUNNING, None, None);
-    // the holder's copy fails: the reply goes back and the reply half takes it
-    {
-        let mut oc = w.us.objs();
-        let mut v = oc.view();
-        held.abort(&mut v);
-    }
-    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(7), Some(0))));
-    assert_eq!(w.peek(MEM + 0x400, 7), mine);
+    // the server answers, by the call's id: the reply half takes it
+    let req = server_reads(&mut w, server);
+    assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    server_replies(&mut w, server, call.id, b"yes").unwrap();
+    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(3), Some(0))));
+    assert_eq!(w.peek(MEM + 0x400, 3), b"yes");
 }
 
 // ---- T215: the copies of a big channel_call are outside the object lock ----
@@ -1473,7 +1480,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     )
     .expect("the staged bytes are used, not the pointer");
     drop(own);
-    assert_eq!(call.txid, 7);
+    assert_ne!(call.id, 0);
     // a reply of 2 KiB is left for the caller to copy out; the destination was checked and the message taken. (the call's own record is read again for the
     // reply, from the `Call` it made: its reply buffer is 64 bytes, so a bigger `Call` is made by hand)
     let big = ksys::Call {
@@ -1483,15 +1490,12 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     };
     let mut reply = vec![7u8, 0, 0, 0];
     reply.extend((0..2044u32).map(|i| (i % 241) as u8));
-    ipc::channel_write_in(
-        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
-        w.us.shared.procs.get(&1).unwrap().handles.held_mut(),
-        abi::Handle(server),
-        &reply,
-        &[],
-        &mut w.jobs,
-    )
-    .unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(
+        (req.data, req.lent.map(|t| t.id)),
+        (body.clone(), Some(call.id))
+    );
+    server_replies(&mut w, server, call.id, &reply).unwrap();
     let mut deferred = None;
     let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     let r = channel_call_reply_deferred(
@@ -1515,13 +1519,11 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         vec![0; 4],
         "nothing was copied in the call"
     );
-    // (OD161) nothing was taken either: the reply is queued (held by the read, which every other read skips) until the caller has copied it out and
+    // (OD161) nothing was taken either: the reply is in the call's record (held by the read) and charged until the caller has copied it out and
     // committed
-    let still = |w: &W| {
-        let p = w.us.shared.procs.get(&1).unwrap();
-        still_queued(&w.us.shared.reg, p.handles.held_ref(), client)
-    };
-    assert_eq!(still(&w), Some(2048));
+    let charged = |w: &W| w.us.shared.reg.shared().meter();
+    let held = charged(&w);
+    assert!(held >= 2048, "the reply is still charged: {held}");
     {
         let ksys::UserState {
             shared,
@@ -1543,7 +1545,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
             d.data().len(),
         )
         .unwrap();
-        assert_eq!(still_queued(objs, p.handles.held_ref(), client), Some(2048));
+        let _ = objs;
         let done = ksys::deferred_commit(
             objs,
             p.handles.held_mut(),
@@ -1558,99 +1560,157 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         ));
     }
     assert_eq!(w.peek(MEM + 0x1000, 2048), reply);
-    assert_eq!(still(&w), Some(0), "the commit took it");
+    assert!(
+        charged(&w) + 2048 <= held,
+        "the commit took it: {} of {held} left",
+        charged(&w)
+    );
 }
 
-fn still_queued(
-    objs: &kcore::object::Registry<ipc::KObj>,
-    handles: &kcore::handle::HandleTable,
-    client: u64,
-) -> Option<usize> {
-    let obj = handles.get(abi::Handle(client)).ok()?.obj;
-    // (KLIM6: the queue keeps a cost; the data bytes are what it holds beyond one message's overhead)
-    ipc::channel_queued_check(objs, obj)
-        .map(|(cost, _)| cost.saturating_sub(if cost == 0 { 0 } else { ipc::MSG_OVERHEAD }))
-}
-
-/// T335 slice D: the loop of a shared `futex_lock_pi`. Each try holds the owner the last recheck named (the first, the one read before the locks); a try
-/// that runs ends the loop with its outcome; the `PI_RECHECKS`th recheck answers RETRY, and an error ends the loop as it is.
+/// NR7 (F5): the owner of a shared PI futex is asked of the VMO's list of mappings (`ksys::futex_pi_maps_shared`), under the family's lock, for any process:
+/// three processes passing one PI lock never see RETRY or SHOULD_WAIT (there is no recheck to count and the settle limit is the kernel's own loop), and the
+/// answer follows each process's permissions.
 #[test]
-fn a_shared_pi_lock_starts_again_with_the_owner_it_finds_and_answers_retry_after_eight_rechecks() {
-    use ksys::{pi_lock_rechecking, PiTry, PI_RECHECKS};
-    assert_eq!(PI_RECHECKS, 8);
-    // the word names owner 3, then 5: two tries, the second holding 5's space
-    let mut held = Vec::new();
-    let r = pi_lock_rechecking(Some(3), |o| {
-        held.push(o);
-        Ok(if o == Some(5) {
-            PiTry::Done("locked")
-        } else {
-            PiTry::Recheck(Some(5))
-        })
-    });
-    assert_eq!(r, Ok("locked"));
-    assert_eq!(held, vec![Some(3), Some(5)]);
-    // a word rewritten under every try: eight rechecks, then RETRY
-    let mut tries = 0;
-    let r: Result<(), _> = pi_lock_rechecking(None, |o| {
-        tries += 1;
-        Ok(PiTry::Recheck(Some(o.map_or(1, |p| p + 1))))
-    });
-    assert_eq!(r, Err(Status::Retry));
-    assert_eq!(tries, PI_RECHECKS, "the eighth recheck answers RETRY");
-    // seven rechecks, then the step runs
-    let mut tries = 0;
-    let r = pi_lock_rechecking(None, |_| {
-        tries += 1;
-        Ok(if tries == PI_RECHECKS {
-            PiTry::Done(())
-        } else {
-            PiTry::Recheck(None)
-        })
-    });
-    assert_eq!(r, Ok(()));
-    // an error of a try is the call's
-    let r: Result<(), _> = pi_lock_rechecking(Some(2), |_| Err(Status::BadState));
-    assert_eq!(r, Err(Status::BadState));
+fn the_owner_of_a_shared_pi_lock_is_asked_of_the_index_for_any_process() {
+    let mut w = world();
+    let vmo = w.vmos.vr(w.vmo);
+    // processes 2 and 3 map the same VMO (the world's process 1 maps it already, writable); 3 read-only
+    let mut spaces = Vec::new();
+    for (pid, perms) in [(2u64, Perms::RW.user()), (3, Perms::R.user())] {
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(pid);
+        a.map_region(&mut w.vmos, MEM + 0x10_0000 * pid, 4, vmo, 0, perms)
+            .unwrap();
+        spaces.push(a);
+    }
+    let word = 0x40u64;
+    // (the world's process 1 was built with `AddressSpace::new`, which gives a space an owner id of no process, from a counter: the one the list has besides 2 and 3)
+    let first = w
+        .vmos
+        .mappings(w.vmo)
+        .iter()
+        .map(|((o, _), _)| *o)
+        .find(|o| *o != 2 && *o != 3)
+        .expect("the first process's mapping");
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    for pid in [first, 2, 3] {
+        // (the lock passes around the processes: each in turn is the owner a locker in another one asks about)
+        let answer = ksys::futex_pi_maps_shared(&mut mem, pid, (vmo, word));
+        assert_eq!(
+            answer,
+            pid != 3,
+            "process {pid} maps the word writable: {answer}"
+        );
+    }
+    assert!(
+        !ksys::futex_pi_maps_shared(&mut mem, 4, (vmo, word)),
+        "a process that maps nothing"
+    );
+    assert!(
+        !ksys::futex_pi_maps_shared(&mut mem, 2, (vmo, 5 * 4096)),
+        "a word past the mapping"
+    );
 }
 
-/// KSC3: a process's first `futex_wait` makes its index of buckets (the room the enqueue needs, so the enqueue allocates nothing for it); each sleeper's
-/// bucket is in it while it sleeps there, and `forget_process_quiet` by the index takes the sleepers out and empties it.
+/// NR7, NR9: a PI call whose step found the word changing every time posts `Need::Settle` (`ksys::settle_need`) and the kernel's one remake loop asks
+/// `ksys::settle_step` before it makes the call again, after a preemption point: no interrupt and the deadline not reached is `Ok` (again); `thread_interrupt` is
+/// INTERRUPTED, taken once; the deadline is TIMED_OUT, checked before the call is made again, and no deadline (`None`) never is; the loop below is the trap's, driven
+/// by a step that settles on a round, so the rounds, the points between them and each way out are counted.
 #[test]
-fn futex_wait_makes_the_process_index_and_the_end_of_the_process_uses_it() {
+fn a_pi_call_whose_word_keeps_changing_is_made_again_until_it_settles_a_signal_or_the_deadline() {
+    use kcore::aspace::NeedKind;
+    use ksys::{settle_need, settle_step, SettleStep};
+    use std::cell::Cell;
+    // the need names the deadline, and none is the largest word
+    assert_eq!(
+        settle_need(Some(77)).kind(),
+        NeedKind::Settle { deadline: 77 }
+    );
+    assert_eq!(
+        settle_need(None).kind(),
+        NeedKind::Settle { deadline: u64::MAX }
+    );
+    // the loop of `need_restart`: the call refuses with the need until `settles_on`, a point between two rounds, the verdict before the next
+    let run =
+        |deadline: Option<u64>, settles_on: u32, interrupt_on: u32, clock: &dyn Fn(u32) -> u64| {
+            let (rounds, points) = (Cell::new(0u32), Cell::new(0u32));
+            let r = loop {
+                rounds.set(rounds.get() + 1);
+                if rounds.get() == settles_on {
+                    break Ok(());
+                }
+                let NeedKind::Settle { deadline } = settle_need(deadline).kind() else {
+                    unreachable!()
+                };
+                points.set(points.get() + 1);
+                match settle_step(
+                    deadline,
+                    false,
+                    || rounds.get() == interrupt_on,
+                    || clock(points.get()),
+                ) {
+                    SettleStep::End(e) => break Err(e),
+                    SettleStep::Again => {}
+                    SettleStep::Killed => unreachable!(),
+                }
+            };
+            (r, rounds.get(), points.get())
+        };
+    // settles on the fifth round: four points between
+    assert_eq!(run(None, 5, 0, &|_| 0), (Ok(()), 5, 4));
+    // an interrupt after the second round ends it, and is asked once a round
+    assert_eq!(
+        run(Some(u64::MAX), 99, 2, &|_| 0),
+        (Err(Status::Interrupted), 2, 2)
+    );
+    // the deadline: checked after the point and before the call is made again; a poll (0) is over at once
+    assert_eq!(
+        run(Some(3), 99, 0, &|p| u64::from(p)),
+        (Err(Status::TimedOut), 3, 3)
+    );
+    assert_eq!(run(Some(0), 99, 0, &|_| 0), (Err(Status::TimedOut), 1, 1));
+    // a kill is checked first: nothing is taken, the interrupt stays for the thread's end
+    let taken = Cell::new(false);
+    assert_eq!(
+        settle_step(
+            0,
+            true,
+            || {
+                taken.set(true);
+                true
+            },
+            || u64::MAX
+        ),
+        SettleStep::Killed
+    );
+    assert!(!taken.get(), "a killed thread's interrupt is not taken");
+    // no deadline: the clock is not asked
+    assert_eq!(
+        settle_step(u64::MAX, false, || false, || unreachable!("no clock")),
+        SettleStep::Again
+    );
+    // no deadline never ends it
+    assert_eq!(
+        run(None, 1000, 0, &|p| u64::from(p) << 40),
+        (Ok(()), 1000, 999)
+    );
+}
+
+/// NR10: a wait makes nothing for its process (no index of buckets, no room to make): the sleepers of one process in two futexes queue, and a wake takes
+/// the ones of its word.
+#[test]
+fn futex_wait_makes_nothing_for_its_process() {
     let mut w = world();
     w.poke(MEM, &5u32.to_le_bytes());
     w.poke(MEM + 0x40, &5u32.to_le_bytes());
-    {
-        let p = w.us.shared.procs.get(&1).unwrap();
-        assert!(p.aspace.held_ref().futex_index_if_any().is_none());
-    }
     slept(wait_in(&mut w, 1, 40, [MEM, 5, 9, 0, 0, 0]));
     slept(wait_in(&mut w, 1, 41, [MEM, 5, 9, 0, 0, 0]));
     slept(wait_in(&mut w, 1, 42, [MEM + 0x40, 5, 9, 0, 0, 0]));
-    let index =
-        w.us.shared
-            .procs
-            .get(&1)
-            .unwrap()
-            .aspace
-            .held_ref()
-            .futex_index_if_any()
-            .cloned()
-            .expect("the first wait made the process's index");
-    let mut buckets = vec![
-        w.futexes.bucket_of(Key::private(1, MEM)),
-        w.futexes.bucket_of(Key::private(1, MEM + 0x40)),
-    ];
-    buckets.sort();
-    buckets.dedup();
-    assert_eq!(index.count(), buckets.len());
     assert_eq!(w.futexes.len(), 3);
-    // a wake of one word takes both sleepers there: its bucket leaves the index unless the other word is in it too
     assert_eq!(wake(&w, 1, [MEM, 9, 0, 0, 0, 0]).unwrap().len(), 2);
-    assert_eq!(index.count(), 1.max(buckets.len() - 1));
-    w.futexes.forget_process_quiet(1, &index);
-    assert!(w.futexes.is_empty() && index.is_empty());
+    assert_eq!(w.futexes.len(), 1);
+    assert_eq!(wake(&w, 1, [MEM + 0x40, 9, 0, 0, 0, 0]).unwrap(), vec![42]);
+    assert!(w.futexes.is_empty());
 }
 
 /// KSC3 (T216 (1)): the lookup the give-up of a PI waiter makes finds the lock word of the futex only when it is translated now and the address still names
@@ -1707,5 +1767,102 @@ fn the_pi_give_up_finds_its_word_by_translation_alone() {
         w.mm.db.free_count(),
         frames_before,
         "the lookups made no frame"
+    );
+}
+
+// ---- CALL3: the resume's checks, and what a withdrawn call keeps ----
+
+/// `channel_call_resume`'s first half in process 1: the call the thread keeps as `id` on `ch`, found by the record `ptr` (`keeps`: whether the thread's own array has it).
+fn resume(w: &mut W, (ch, id, ptr): (u64, u64, u64), keeps: bool) -> Result<ksys::Call, Status> {
+    let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
+    let UserState { shared, sec, .. } = &mut w.us;
+    let ksys::Shared { reg, procs, .. } = &**shared;
+    let objs = &mut kcore::ipc::Kobjs::new(reg, sec);
+    let p = procs.get(&1).ok_or(Status::BadState)?;
+    let mut handles = ksys::Handles::new(&p.handles);
+    let mut call = None;
+    ksys::channel_call_resume(
+        (objs, &mut handles),
+        &mut own.of(1),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (7, abi::Handle(ch), id, ptr),
+        |_| keeps,
+        &mut call,
+    )?;
+    call.ok_or(Status::BadState)
+}
+
+#[test]
+fn a_resume_finds_the_parked_call_by_its_id_and_reads_no_request_field() {
+    let mut w = world();
+    let (client, server) = w.channel();
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
+    let _ = server_reads(&mut w, server);
+    assert_eq!(
+        call_reply(&mut w, &call, true),
+        Err((Status::Interrupted, Some(call.id), None))
+    );
+    // (the resume's record names a request of an impossible size: it is not read for anything)
+    let _ = call_record(&mut w, client, u32::MAX, 9);
+    w.poke(MEM + 20, &u32::MAX.to_le_bytes());
+    // an id the thread does not keep is BAD_STATE, and the call stays parked
+    assert_eq!(
+        resume(&mut w, (client, call.id, MEM), false).err(),
+        Some(Status::BadState)
+    );
+    assert_eq!(
+        resume(&mut w, (client, call.id + 1000, MEM), true).err(),
+        Some(Status::BadState),
+        "an id the end has no parked call for"
+    );
+    let again = resume(&mut w, (client, call.id, MEM), true).unwrap();
+    assert_eq!((again.id, again.end), (call.id, call.end));
+    // the resumed call takes its reply
+    server_replies(&mut w, server, call.id, &[9u8; 4]).unwrap();
+    assert_eq!(call_reply(&mut w, &again, false), Ok((Some(4), Some(0))));
+}
+
+#[test]
+fn a_resume_on_a_socket_with_read_and_write_is_wrong_type() {
+    let mut w = world();
+    let (client, _server) = w.channel();
+    let p = w.us.shared.procs.get(&1).unwrap();
+    let (s, _t) = ipc::socket_create_in(
+        &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+        p.handles.held_mut(),
+        &mut W::q(&mut w.jobs),
+    )
+    .unwrap();
+    let _ = call_record(&mut w, client, 8, 9);
+    assert_eq!(
+        resume(&mut w, (s.0, 1, MEM), true).err(),
+        Some(Status::WrongType)
+    );
+}
+
+#[test]
+fn a_withdrawn_call_holds_no_slots_to_release() {
+    let mut w = world();
+    let (client, _server) = w.channel();
+    let a = call_record(&mut w, client, 8, 9);
+    let mut call = send(&mut w, a, false).unwrap();
+    let ev = {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        ipc::event_create(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            p.handles.held_mut(),
+        )
+        .unwrap()
+    };
+    // (a call that carried a handle, made by hand: the slot is held for it)
+    call.held = Some(
+        kcore::fbox::FBox::try_new(ksys::HeldSlots(vec![ev])).unwrap_or_else(|_| panic!("no room")),
+    );
+    assert_eq!(call.held(), &[ev]);
+    call.withdrawn.set(true);
+    assert!(
+        call.held().is_empty(),
+        "a withdrawn call's slots are the table's again: a late release must not free them (a second call may hold the same slot)"
     );
 }

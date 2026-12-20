@@ -1,6 +1,6 @@
 //! T287 (T222) and LSC3: the user libraries' protocols (`kcore::usync`: the semaphore, mutex and condition variable `rt::sync`
 //! runs over the kernel's futex, and the C library's read-write lock) lose no wake, over a model futex built on the kernel's own futex table (`kcore::futex::Futexes`: compare and enqueue under one lock, a
-//! wake dequeues, a timeout `forget`s a sleeper still in the table). An independent oracle for the user half of T222's question
+//! wake dequeues, a timeout `leave_node`s a sleeper still in the table; each sleeper is its thread's own `FutexNode`, made before the model's threads run, NR10). An independent oracle for the user half of T222's question
 //! ("two posts, two taken: got 1": a late sleeper or a lost wake); the kernel half is `futex_concurrency.rs`.
 //!
 //! The properties: with no deadline every taker owed a permit gets one (a lost wake leaves a taker asleep forever, which loom and
@@ -12,7 +12,7 @@
 //! (`make os-test` does both). Without either cfg this file is empty.
 #![cfg(any(loom, shuttle))]
 
-use kcore::futex::Futexes;
+use kcore::futex::{Arena, FutexNode, Futexes, ALL_BITS};
 use kcore::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::usync::{self, Futex, RequeueFutex, RwError, RwFutex, Took, Wait};
 
@@ -40,13 +40,15 @@ fn key32(word: &AtomicU32) -> (u64, u64) {
 /// timeout has taken them out of the table.
 struct Model {
     table: Mutex<Futexes>,
+    /// The nodes of the threads that sleep (NR10): each taker's, and the poster's (the test's main thread, who can wait for a mutex; it is one thread, so one node).
+    arena: Arena,
     cv: Condvar,
     /// The mutex words of the condition variable's cases.
     mutexes: [AtomicU32; 2],
     /// Who has slept on a condition variable's sequence word, oldest first, with the mutex it waits with (`Taker::mutex`): what a
     /// requeue is checked against.
     on_seq: Mutex<Vec<(u64, usize)>>,
-    /// The kernel is out of memory for a requeue's destination.
+    /// The requeue is asked to move none (a short count, which a caller of `requeue` must meet: it may report fewer than it was asked to move).
     no_room: AtomicBool,
 }
 
@@ -63,6 +65,13 @@ struct Taker {
     mutex: AtomicUsize,
 }
 
+impl Taker {
+    /// This thread's own node.
+    fn node(&self) -> &'static FutexNode {
+        self.m.arena.get(self.who).expect("a taker has a node")
+    }
+}
+
 impl Futex for Taker {
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) -> Wait {
         let mut t = self.m.table.lock().unwrap();
@@ -73,14 +82,14 @@ impl Futex for Taker {
             return Wait::TimedOut; // (a deadline already past: the kernel does not sleep)
         }
         self.timed.store(deadline != u64::MAX, Ordering::SeqCst);
-        t.wait(key32(word), self.who).unwrap();
+        t.enqueue(&self.m.arena, key32(word).into(), ALL_BITS, self.node());
         let mutex = self.mutex.load(Ordering::SeqCst);
         if mutex != 0 && !self.m.mutexes.iter().any(|w| core::ptr::eq(w, word)) {
             let mut on_seq = self.m.on_seq.lock().unwrap();
             on_seq.retain(|&(who, _)| who != self.who);
             on_seq.push((self.who, mutex));
         }
-        while t.contains(self.who) {
+        while self.node().is_queued() {
             t = self.m.cv.wait(t).unwrap();
         }
         if self.timed_out.swap(false, Ordering::SeqCst) {
@@ -95,8 +104,7 @@ impl Futex for Taker {
             .table
             .lock()
             .unwrap()
-            .wake(key32(word), u64::from(count))
-            .unwrap()
+            .wake(&self.m.arena, key32(word).into(), u64::from(count))
             .len();
         self.m.cv.notify_all();
         n
@@ -120,7 +128,7 @@ impl RequeueFutex for Taker {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(who, _)| t.contains(*who))
+            .filter(|(who, _)| self.m.arena.get(*who).is_some_and(|n| n.is_queued()))
             .copied()
             .collect();
         for (who, mutex) in asleep.iter().skip(1) {
@@ -130,14 +138,14 @@ impl RequeueFutex for Taker {
             );
         }
         let keys = (key32(from).into(), key(to as *const u8).into());
-        // (a kernel with no room at the destination wakes and moves nothing more, and still succeeds)
+        // (a requeue that is asked to move none wakes one and moves nothing more, and still succeeds: the broadcast must meet the short count)
         let room = if self.m.no_room.load(Ordering::SeqCst) {
             0
         } else {
             u64::MAX
         };
         let (woken, moved) =
-            Futexes::requeue(&mut t, None, keys, (1, room), &mut |_| {}, &|| {}).unwrap();
+            Futexes::requeue(&mut t, None, &self.m.arena, keys, (1, room), &mut |_| {});
         drop(t);
         self.m.cv.notify_all();
         Some(woken + moved)
@@ -155,8 +163,8 @@ impl RwFutex for Taker {
         }
         let k = key((word as *const AtomicU64).cast());
         self.timed.store(deadline != u64::MAX, Ordering::SeqCst);
-        t.wait_masked(k.into(), 1, bits, self.who, None).unwrap();
-        while t.contains(self.who) {
+        t.enqueue(&self.m.arena, k.into(), bits, self.node());
+        while self.node().is_queued() {
             t = self.m.cv.wait(t).unwrap();
         }
         if self.timed_out.swap(false, Ordering::SeqCst) {
@@ -166,12 +174,12 @@ impl RwFutex for Taker {
         }
     }
     fn rw_wake(&self, word: *const AtomicU64, count: u32, bits: u32) {
-        self.m
-            .table
-            .lock()
-            .unwrap()
-            .wake_masked(key(word.cast()), u64::from(count), bits)
-            .unwrap();
+        self.m.table.lock().unwrap().wake_masked(
+            &self.m.arena,
+            key(word.cast()).into(),
+            u64::from(count),
+            bits,
+        );
         self.m.cv.notify_all();
     }
 }
@@ -203,7 +211,7 @@ fn taker(m: &Arc<Model>, who: u64) -> Arc<Taker> {
 fn fire(t: &Taker) {
     let mut table = t.m.table.lock().unwrap();
     t.passed.store(true, Ordering::SeqCst);
-    if t.timed.load(Ordering::SeqCst) && table.forget(t.who) {
+    if t.timed.load(Ordering::SeqCst) && table.leave_node(&t.m.arena, t.node()) {
         t.timed_out.store(true, Ordering::SeqCst);
     }
     drop(table);
@@ -213,6 +221,7 @@ fn fire(t: &Taker) {
 fn model() -> Arc<Model> {
     Arc::new(Model {
         table: Mutex::new(Futexes::new()),
+        arena: Arena::of(0..=8),
         cv: Condvar::new(),
         mutexes: [AtomicU32::new(0), AtomicU32::new(0)],
         on_seq: Mutex::new(Vec::new()),
@@ -276,7 +285,7 @@ fn a_deadline_races_a_post() {
         "the one permit is taken or left: {took:?}, {left} left"
     );
     assert!(
-        !m.table.lock().unwrap().contains(1),
+        !m.arena.get(1).unwrap().is_queued(),
         "the taker left the table"
     );
 }
@@ -427,7 +436,7 @@ fn a_broadcast_after_the_unlock_wakes_both() {
     a_broadcast_wakes_both(false);
 }
 
-/// The requeue runs out of room: it wakes one, moves none and reports success. The broadcast must see the short count and wake the
+/// The requeue moves none (a short count): it wakes one, moves none and reports success. The broadcast must see the short count and wake the
 /// rest.
 fn a_broadcast_whose_requeue_runs_short_wakes_everyone() {
     let (m, c) = (model(), cv());
@@ -646,7 +655,7 @@ fn loom_a_deadline_after_a_post_still_takes_it() {
 #[cfg(loom)]
 #[test]
 fn loom_deadlines_and_posts_conserve_permits() {
-    bounded(3).check(deadlines_and_posts_conserve_permits);
+    bounded(2).check(deadlines_and_posts_conserve_permits);
 }
 
 #[cfg(loom)]

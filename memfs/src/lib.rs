@@ -1095,6 +1095,26 @@ impl<S: Store> Fs<S> {
         Ok(())
     }
 
+    /// `rename` that does not replace (`RENAME_NOREPLACE`, the file protocol's `EXCLUSIVE` on `RENAME`): the same checks, and `Exists` when the target name is
+    /// taken, by anything, the source itself included. Nothing is moved or freed then.
+    pub fn rename_noreplace(
+        &mut self,
+        from_dir: NodeId,
+        from_name: &[u8],
+        to_dir: NodeId,
+        to_name: &[u8],
+    ) -> Result<(), Error> {
+        check_name(from_name)?;
+        check_name(to_name)?;
+        self.lookup(from_dir, from_name)?;
+        match self.lookup(to_dir, to_name) {
+            Ok(_) => return Err(Error::Exists),
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        self.rename(from_dir, from_name, to_dir, to_name)
+    }
+
     /// Is `target` the directory `root` itself or somewhere below it?
     fn is_within(&self, root: NodeId, target: NodeId) -> Result<bool, Error> {
         // (up from `target` by the parent links, one step per level: not a walk of everything below `root`, T192)

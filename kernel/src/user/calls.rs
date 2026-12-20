@@ -35,6 +35,7 @@ fn mem_process_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Repl
         nr::PROCESS_UNMAP => process_unmap_call(cx, a),
         nr::PROCESS_PROTECT => process_protect_call(cx, n, a),
         nr::VMO_DECOMMIT | nr::VMO_SET_SIZE => vmo_range_call(cx, n, a),
+        nr::VMO_SEAL => vmo_seal_call(cx, a),
         _ => mem_pager_call(cx, n, a),
     }
 }
@@ -296,6 +297,34 @@ impl ksys::Machine for KernelMachine {
     ) -> usize {
         crate::smp::flush_space(cell, batch, remote)
     }
+    fn held_off(&mut self, pid: u64, token: u32) {
+        // (NR5: the calling thread's own record, as a pager's page is: `trap::need_restart` takes it after the call)
+        crate::vmofam::put_need(kcore::aspace::PagerNeed::space_op(pid, token));
+    }
+    fn plans_in_call(&self) -> bool {
+        false
+    }
+    fn drop_check_need(&mut self) {
+        let _ = crate::vmofam::take_need();
+    }
+    fn tables_stale(&mut self) {
+        // (NR9: the mark for the call's own rounds, in the thread's record as every need is; `take_tables_stale` takes it before the call returns)
+        crate::vmofam::put_need(kcore::aspace::PagerNeed::stale());
+    }
+    fn take_tables_stale(&mut self) -> bool {
+        if !crate::vmofam::need_pending_mine() {
+            return false;
+        }
+        match crate::vmofam::take_need() {
+            Some(n) if matches!(n.kind(), kcore::aspace::NeedKind::Stale) => true,
+            // (a need of the call's own: put back for the kernel's remake)
+            Some(n) => {
+                crate::vmofam::put_need(n);
+                false
+            }
+            None => false,
+        }
+    }
     fn icache_sync(&mut self, pages: u64) {
         crate::smp::icache_sync(pages);
     }
@@ -438,6 +467,8 @@ fn call_section_in<R>(
     f: impl FnOnce(&mut ksys::CallCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
 ) -> R {
     let mut machine = KernelMachine::default();
+    // (NR5: the thread that runs the call, which an operation of the space names for those it holds off to lend their priority to)
+    machine.current_tid = thread::current();
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::CallCtx {
         objs,
@@ -628,6 +659,8 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
         };
         (kept, ending)
     });
+    // (NR2: the calls the VMO's hold kept off are woken, with no lock held, and lend nothing more to this thread: they make theirs again)
+    super::fence::ended_range(&[call.id]);
     // (OMM1: the waits for the pages the shrink took end after the family's section, under the pager's `OBJ` alone)
     if let (Some(e), Some(mut env)) = (ending, super::pagers::KernelEnv::new()) {
         ksys::pager::end_waits(&mut env, &e);
@@ -645,6 +678,8 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
 /// section). It runs to its end whatever became of the caller: the mark it took down would otherwise stay. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn walk_run(mut w: ksys::VmoWalk) {
+    // (the suite's hook: the walk's mark is up and the thread holds the VMO until released; no lock is held)
+    super::spaceop::WALK_PAUSE.point();
     loop {
         let v = match mem_section(false, |m| ksys::walks::walk_next_in(m, &mut w)) {
             WalkStep::Visit(v) => v,
@@ -663,7 +698,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     }
     if matches!(
         w.end,
-        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback
+        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback | ksys::WalkEnd::Seal
     ) {
         mem_section(false, |m| ksys::walks::walk_end_in(m, &w));
         // (the threads the walk held off are woken, and their lends to this thread go)
@@ -718,7 +753,7 @@ fn reclaim_step(between: Between) -> Option<u64> {
         return Some(0);
     }
     // (one stretch with interrupts off for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
-    // supply and a mapping of the VMO would answer RETRY until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    // supply and a mapping of the VMO would be refused until it ran again. The run is at most one batch of 64 pages, as a decommit's)
     Some(reclaim_drop(&step, between))
 }
 
@@ -740,7 +775,9 @@ fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
         let was = irq::save_and_disable();
         crate::percpu::no_switch_enter();
         let over = ksys::reclaim::reclaim_drop_hold(
-            &mut DropStretch,
+            &mut DropStretch {
+                idle: between == Between::Nothing,
+            },
             step,
             &mut run,
             &mut batch,
@@ -753,14 +790,30 @@ fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
         }
         between.point();
     }
+    reclaim_drop_ended(&run);
     run.dropped
+}
+
+/// The drop is over: the VMO it held is free, and the calls it kept off are woken, with no lock held, to make theirs again (NR2). A frame of its own (KT13).
+#[inline(never)]
+fn reclaim_drop_ended(run: &ksys::reclaim::DropRun) {
+    if let Some(vmo) = run.held_vmo() {
+        super::fence::ended_range(&[vmo]);
+    }
 }
 
 /// The kernel's sections of a drop (`ksys::reclaim::DropSections`), inside `reclaim_drop`'s stretch with interrupts off: each part a memory-only section
 /// (`pass_section`), each visit a `visit_section` (the owner's `AS` alone, then the family's). No lock is held between two.
-struct DropStretch;
+struct DropStretch {
+    /// The idle hart's pass (`Between::Nothing`): its holds name no thread to lend to (`ksys::reclaim::reclaim_begin`).
+    idle: bool,
+}
 
 impl ksys::reclaim::DropSections<kmem::DirectMap> for DropStretch {
+    fn idle(&self) -> bool {
+        self.idle
+    }
+
     fn section<R>(&mut self, f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R) -> R {
         pass_section(f)
     }
@@ -778,7 +831,8 @@ impl ksys::reclaim::DropSections<kmem::DirectMap> for DropStretch {
 /// What comes between two steps of a reclaim or swap-out pass (KW1).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Between {
-    /// Nothing: the idle loop's pass.
+    /// Nothing: the idle loop's pass. Its holds name no thread (NR2: it cannot be switched out, `external_trap`), so a call it keeps off sleeps without a lend; a test
+    /// that runs it from a thread (`census_reclaim_pass_has_its_own_path`) gets that too, and no more.
     Nothing,
     /// A switch point (`thread::preempt_point`, no lock held: OMM3): a page fault's pass, which takes no interrupt on top of the fault's frame.
     Switch,
@@ -977,9 +1031,10 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
         return false;
     };
     let need = kcore::aspace::PagerNeed {
-        pager: area,
+        pager: u32::try_from(area).unwrap_or(0),
         vmo: kcore::swap::ROOM_VMO,
         page: 0,
+        pages: 1,
     };
     match super::waits::pager_wait(need, in_call) {
         Ok(()) => true,
@@ -1051,17 +1106,32 @@ fn large_asking<R>(r: Result<R, Status>) -> Result<R, Status> {
 /// it needs (a table belongs to no region, and the charge is per table). Small mappings go straight to `mem_table_call` (ORG4's `Attempt::Small`, OMM3).
 #[inline(never)]
 fn process_map_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
+    // (NR1, NR9: the checks a clone makes before the call (`tables_current`, `clone_plan`) post no need that outlives them: `map_attempt` and `map_section` drop it, so a need left at the end is the call's own)
+    process_map_rounds(cx, n, a)
+}
+
+/// `process_map_call`'s rounds. A frame of its own (KT13).
+#[inline(never)]
+fn process_map_rounds(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
     if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
         return process_replace_call(cx, a);
     }
-    // (no bound, and no RETRY for the caller, T372, CONCURRENCY rule 1: a round goes on only because another thread of the process did something since the
+    // (no bound, and no refusal for the caller, T372, CONCURRENCY rule 1: a round goes on only because another thread of the process did something since the
     // last one, a table freed in the range or the call's handle or region changed, so each round is another thread's progress and the call's own work
     // in it is a slice and a check of at most `PRUNE_RING` records; a lock-free argument, with no lock, flag or wait added)
     let mut taken = None;
     loop {
         match map_attempt(cx, n, a, &mut taken) {
             Attempt::Done(r) => return r,
-            Attempt::Small => return mem_table_call(cx, n, a),
+            Attempt::Small => {
+                // (NR9: a small call that plans after all, a VMO grown or a region changed since `map_plan`, is planned again as a large one. The round repeats only
+                // because another thread changed the call's VMO, region or handles between the plan and the call: the plan and the check before the final section take no
+                // stranger look (`clone_shape`), so this call's own work cannot make the next round differ, and each repeat is that thread's progress, as every round here)
+                match mem_table_run(cx, n, a) {
+                    (_, true) => irq::window(),
+                    (r, false) => return r,
+                }
+            }
             Attempt::Again => irq::window(),
         }
     }
@@ -1086,8 +1156,8 @@ fn replace_section<R>(
 
 /// `process_map` with REPLACE (T306, NT's `MEM_REPLACE_PLACEHOLDER`): a large mapping's page tables in slices first (as `process_map_call`), then the
 /// regions in the range are marked replacing under the target's lock (every check is there; the handle resolved first, T335), their translations go a batch at a time under the
-/// target's lock with a shootdown before it is let go and the switch point between batches (a sibling that touches the range meanwhile maps the old
-/// page again, and the pass starts over), and the swap is one section: a sibling sees the old mapping or the new one, never a hole. A refusal anywhere
+/// target's lock with a shootdown before it is let go and the switch point between batches (a map, a clone or a fault that meets the range meanwhile waits for the
+/// REPLACE's end: the range is reserved, NR6), and the swap is one section: a sibling sees the old mapping or the new one, never a hole. A refusal anywhere
 /// puts the old regions back as they were (all or nothing, KERNEL-V1-SPEC 3.5 as amended 2026-11-30).
 #[inline(never)]
 fn process_replace_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
@@ -1115,10 +1185,17 @@ fn process_replace_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> {
     let mut call = replace_section(cx, Some(&a), 0, |c| ksys::process_replace_begin(c, a))?;
+    super::spaceop::count_adopted(call.adopted);
+    let mut stepped = false;
     let r = loop {
-        match replace_section(cx, None, call.tpid, |c| {
+        let step = replace_section(cx, None, call.tpid, |c| {
             ksys::process_replace_step(c, &mut call)
-        }) {
+        });
+        if !core::mem::replace(&mut stepped, true) && step.is_ok() {
+            // (the suite's hook: the range is reserved and its first batch cleared; no lock is held)
+            super::spaceop::OPS_PAUSE.point();
+        }
+        match step {
             Ok(true) => {}
             Ok(false) => {
                 irq::window(); // (the switch point between two batches)
@@ -1126,14 +1203,12 @@ fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> 
             }
             Err(e) => break Err(e),
         }
-        match replace_section(cx, Some(&a), call.tpid, |c| {
-            Ok(ksys::process_replace_end(c, &a, &call))
-        }) {
-            Ok(Some(r)) => break r,
-            Ok(None) => irq::window(), // (a page came back: clear again)
-            Err(e) => break Err(e),
-        }
+        // (NR6: the range is reserved, so nothing came back while the pass ran: the end follows the one pass)
+        break replace_section(cx, Some(&a), call.tpid, |c| {
+            ksys::process_replace_end(c, &a, &call)
+        });
     };
+    super::spaceop::count_replace(call.passes());
     if r.is_err() {
         // (the old regions as they were; a target that ended is its teardown's)
         let _ = replace_section(cx, None, call.tpid, |c| {
@@ -1141,6 +1216,8 @@ fn replace_run(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(), Status> 
             Ok(())
         });
     }
+    // (NR5: the replacement's operation ends after its swap or its abort, on every path, and wakes the calls it held off)
+    super::spaceop::ended(call.tpid, call.token);
     r
 }
 
@@ -1162,7 +1239,13 @@ fn map_attempt(
     a: [u64; 6],
     taken: &mut Option<u64>,
 ) -> Attempt {
-    match map_plan(cx, n, a) {
+    let planned = map_plan(cx, n, a);
+    // (NR9: the plan's checks may have posted a look that ran out of budget; it goes on in the call itself, so its need is dropped and what is left at the end is the call's own)
+    // (a plan that ended with the refusal carrier keeps its need: `map_plan_held`'s wait for a range call that holds the VMO, NR2)
+    if !matches!(&planned, Err(e) if *e == ksys::refuse()) {
+        let _ = crate::vmofam::take_need();
+    }
+    match planned {
         Ok(Some((mut plan, a2))) => map_planned(cx, n, (&mut plan, taken), a2),
         Ok(None) => Attempt::Small,
         Err(e) => Attempt::Done(bad(e)),
@@ -1355,11 +1438,16 @@ fn process_unmap_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
             }
         })
     };
+    // (the suite's hook: the regions are marked dying and no step is made; no lock is held)
+    super::spaceop::OPS_PAUSE.point();
     let mut r = part(cx, false);
     while r == Ok(false) {
         irq::window();
         r = part(cx, false);
     }
+    // (NR5: the unmap's steps are over, done or stopped by a kill or by the target's end; its operation ends here, on every path, so that what it holds off wakes
+    // (a REPLACE that waited for its regions adopts the ones a killed unmapper left). The tables below are not what a held-off call waits for)
+    super::spaceop::ended(call.tpid, call.token);
     // (the end runs on every path: what the unmap did not finish is given back, and a target that is gone has nothing to give: T297)
     while part(cx, true) == Ok(false) {
         irq::window();
@@ -1416,20 +1504,26 @@ fn process_protect_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> 
 /// The memory calls of one section (OMM3: `vmo_create_child`, `process_sync_icache`, `resource_swap`, and a small `process_map` or `process_clone_region`, ORG4's
 /// `Attempt::Small`), with no `OBJ0`: the caller's `HT` for `vmo_create_child` (its full-path object and publish write the table) and `resource_swap` (its paying job's handle looked up and charged in one hold), the spaces the handles name, the
 /// memory session, then `ksys::mem_call`; a SNAPSHOT's write-protect of its source's mappings is a walk after the section, a space at a time (COW1, T335 C).
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+#[inline(never)]
 fn mem_table_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
+    mem_table_run(cx, n, a).0
+}
+
+/// `mem_table_call`, and whether the call left the mark that its mapping needs its tables planned (`Machine::plans_in_call`). A frame of its own (KT13).
+#[inline(never)]
+fn mem_table_run(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> (Reply, bool) {
     // (`resource_swap` holds it too: the paying job's handle is looked up and charged in one hold, so no close of it frees the job between, OMM3)
     let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::RESOURCE_SWAP);
     let mut walk = None;
-    let r = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
+    let (r, stale) = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
         let r = ksys::mem_call(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
         walk = c.machine.take_snapshot();
-        r
+        (r, ksys::Machine::take_tables_stale(c.machine))
     });
     if let Some(sc) = walk {
         snapshot_run(sc);
     }
-    r
+    (r, stale)
 }
 
 /// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
@@ -1685,19 +1779,161 @@ fn supply_begin(
     })
 }
 
-/// The last section of `pager_supply`, and what follows it: the frames moved, then the waits for them end and the source's mark is down. A frame of its own (KT13).
+/// The last part of `pager_supply` (NR3): the frames move a batch at a time, the waits of the pages moved end after each section (P7, OMM1: **then** the waits
+/// end, under the pager's `OBJ` alone), and a destination another call holds off after pages moved is waited for here, with no lock held, lending the holder this
+/// thread's priority (`fence::wait`, as the kernel's remake waits for it); the supply then goes on from the pages moved. The source's mark stays up meanwhile (the
+/// supply is in progress) and goes at the end, whatever the end was (a kill included): the threads it held off are woken, and their lends to this thread go. A
+/// frame of its own (KT13).
 #[inline(never)]
 fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
-    let (ending, r) = mem_section(false, |m| {
-        ksys::pager::pager_supply_finish(&mut *m.mem, call)
-    });
-    // (P7, OMM1: the frames moved in the family's sections; **then** the waits for them end, under the pager's `OBJ` alone)
-    if let Some(mut env) = super::pagers::KernelEnv::new() {
-        ksys::pager::end_waits(&mut env, &ending);
-    }
+    let mut prog = ksys::pager::SupplyProgress::default();
+    let r = loop {
+        let outcome = supply_steps(call, &mut prog);
+        // (the need the refusal posted is taken before the waits end: ending them may run other processes' steps on this thread)
+        let need = if outcome == ksys::pager::SupplyOutcome::Wait {
+            crate::vmofam::take_need()
+        } else {
+            None
+        };
+        if let Some(ending) = ksys::pager::pager_supply_ending(call, &mut prog) {
+            if let Some(mut env) = super::pagers::KernelEnv::new() {
+                ksys::pager::end_waits(&mut env, &ending);
+            }
+        }
+        match outcome {
+            ksys::pager::SupplyOutcome::More => supply_pause_hook(&prog),
+            ksys::pager::SupplyOutcome::Wait => {
+                // (no need: the destination went, and the next step answers BAD_HANDLE. The wait does not stop for a suspension: this thread holds the source's
+                // mark, and is killed out of it)
+                if let Some(need) = need.filter(|n| n.kind() == kcore::aspace::NeedKind::Fence) {
+                    supply_stat_wait(false);
+                    if !super::fence::wait_holding(need) {
+                        supply_stat_wait(true);
+                        // (killed: the pages moved stay moved, the rest stay with the source)
+                        break Err(Status::Interrupted);
+                    }
+                }
+            }
+            ksys::pager::SupplyOutcome::Done(r) => break r,
+        }
+    };
+    mem_section(false, |m| ksys::pager::pager_supply_end(&mut *m.mem, call));
     // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
     super::fence::ended(&[call.source()]);
     r
+}
+
+/// The batches of `supply_finish` in one section of the families (the frames of each in its own frame, KT13): up to the first step that is not `More`. A kernel built
+/// with the suite's hook stops after the first batch of a supply it was asked to pause (`supply_pause_hook`).
+#[inline(never)]
+fn supply_steps(
+    call: &ksys::pager::SupplyCall,
+    prog: &mut ksys::pager::SupplyProgress,
+) -> ksys::pager::SupplyOutcome {
+    mem_section(false, |m| loop {
+        let outcome = ksys::pager::pager_supply_step(&mut *m.mem, call, prog);
+        if outcome != ksys::pager::SupplyOutcome::More || supply_hook_armed() {
+            return outcome;
+        }
+    })
+}
+
+/// The thread (its id plus one, 0: none) whose next `pager_supply` pauses after its first batch (`debug_stat` 423, test kernels: the suite's
+/// `a_supply_held_off_part_way_waits_and_finishes` makes its order certain, a holder of the destination put up between two batches).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_PAUSE: AtomicU64 = AtomicU64::new(0);
+/// The supplies paused at the hook since boot (`debug_stat` 424), and the release the test gives the paused one (`debug_stat` 425).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_PAUSED: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_GO: AtomicU64 = AtomicU64::new(0);
+
+/// The waits for a destination's holder entered since boot (`debug_stat` 426) and the supplies a kill ended inside such a wait (427): the suite's positive controls
+/// that its test reached the wait.
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_WAITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+static SUPPLY_KILLED: AtomicU64 = AtomicU64::new(0);
+
+/// `debug_stat` 423 to 427 (the suite's hook in `supply_finish`): 423 arms the calling thread's next supply (0 returned), 424 reads the count of supplies paused, 425
+/// releases the paused one. Test kernels and the release-suite kernel only (the others answer 0).
+pub(super) fn supply_hook_stat(which: u64) -> u64 {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        match which {
+            423 => {
+                SUPPLY_GO.store(0, Ordering::SeqCst);
+                SUPPLY_PAUSE.store((thread::current() as u64).wrapping_add(1), Ordering::SeqCst);
+                0
+            }
+            // (428: arms the next supply of any thread: a child process that has no debug resource of its own)
+            428 => {
+                SUPPLY_GO.store(0, Ordering::SeqCst);
+                SUPPLY_PAUSE.store(u64::MAX, Ordering::SeqCst);
+                0
+            }
+            424 => SUPPLY_PAUSED.load(Ordering::SeqCst),
+            426 => SUPPLY_WAITS.load(Ordering::SeqCst),
+            427 => SUPPLY_KILLED.load(Ordering::SeqCst),
+            _ => {
+                SUPPLY_GO.store(1, Ordering::SeqCst);
+                0
+            }
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        let _ = which;
+        0
+    }
+}
+
+/// Is a pause asked for the calling thread's supply?
+fn supply_hook_armed() -> bool {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        matches!(SUPPLY_PAUSE.load(Ordering::SeqCst), u64::MAX)
+            || SUPPLY_PAUSE.load(Ordering::SeqCst) == (thread::current() as u64).wrapping_add(1)
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        false
+    }
+}
+
+/// The suite's counters of waits (test kernels only): a wait entered, or one a kill ended.
+fn supply_stat_wait(killed: bool) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        let c = if killed {
+            &SUPPLY_KILLED
+        } else {
+            &SUPPLY_WAITS
+        };
+        c.fetch_add(1, Ordering::SeqCst);
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let _ = killed;
+}
+
+/// The suite's pause between two batches (test kernels only): with the supply's first batch done and no lock held, the thread says so (`debug_stat` 424) and
+/// yields until the test releases it (425). Not a wait of the system: a hook that makes an order certain.
+fn supply_pause_hook(prog: &ksys::pager::SupplyProgress) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if prog.cur.done > 0 && supply_hook_armed() {
+        SUPPLY_PAUSE.store(0, Ordering::SeqCst);
+        SUPPLY_PAUSED.fetch_add(1, Ordering::SeqCst);
+        // (asleep in 1 ms naps, not spinning: the suite runs busy threads beside it, and a test hook is no reason to hold a hart)
+        while SUPPLY_GO.swap(0, Ordering::SeqCst) == 0 && super::lifecycle::killed_now().is_none() {
+            thread::wait_unstopping(
+                || SUPPLY_GO.load(Ordering::SeqCst) != 0,
+                || thread::Registered::Yes,
+                thread::now_ns().saturating_add(1_000_000),
+            );
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let _ = prog;
 }
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
@@ -1763,6 +1999,25 @@ pub(super) fn pager_writeback_begin_call(cx: &mut super::call::CallCx, a: [u64; 
                 walk_run(w);
             }
             Ok((Some(n), None))
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// `vmo_seal(vmo)` (DL3, OD423): the first section makes the PRIVATE child read-only for good, credits what it was charged beyond the frames it owns and marks the VMO
+/// (`ksys::vmo_seal_start`, under the VMO's family's lock and the caller's handle table, no other lock class); the walk then takes the write permission off the regions and
+/// the translations of every space that maps it, a space at a time with a switch point between (T335 C, `ksys::walks`, `WalkEnd::Seal`), and its end takes the mark
+/// down. The call answers when the walk has ended: no hart can store to the VMO after that, and no mapping of it is writable. A frame of its own (KT13).
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let mut w = ksys::VmoWalk::EMPTY;
+    let started = call_section(cx, (false, Sp::None), |c| {
+        ksys::vmo_seal_start(c, a, &mut w)
+    });
+    match started {
+        Ok(()) => {
+            walk_run(w);
+            Ok((None, None))
         }
         Err(e) => bad(e),
     }

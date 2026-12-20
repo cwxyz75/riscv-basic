@@ -21,6 +21,7 @@
 
 extern crate alloc;
 
+pub use kcore::refuse;
 pub mod aread;
 mod create;
 mod handles;
@@ -45,6 +46,7 @@ pub use spaces::{
 pub mod collect;
 pub mod fence;
 pub mod part;
+pub mod spaceop;
 mod state;
 pub mod swap;
 mod thread;
@@ -68,16 +70,16 @@ pub use part::{Locked, PartDir, PendingRegs, UThread, UserPart};
 pub use proc::{
     attach_clone_child, clone_handles_begin, clone_handles_cancel, clone_handles_step, is_mem_call,
     lib_map, lib_unmap, map_info_begin, map_info_count, map_info_finish, mem_call, place_anywhere,
-    proc_call, proc_call_prebuilt, process_protect_begin, process_protect_end,
+    proc_call, proc_call_prebuilt, process_op_end, process_protect_begin, process_protect_end,
     process_protect_step, process_replace_abort, process_replace_begin, process_replace_end,
     process_replace_step, process_unmap_begin, process_unmap_end, process_unmap_end_step,
     process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
-    uncommitted_gap, visit_in, visit_owner, vmo_range_begin, vmo_range_finish,
-    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_in, vmo_range_unmap_owner, AsCall,
-    CallCtx, CloneRun, LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx, PlanCheck, ProcGuard,
-    ProcInner, ProcParts, ProcRec, ProcRoom, ProcShared, ProcState, ProcTable, Process,
-    ProtectCall, RangeBatch, RangeCall, RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap,
-    TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, REPLACE_RESTARTS,
+    uncommitted_gap, visit_in, visit_owner, visit_with, vmo_range_begin, vmo_range_finish,
+    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_in, vmo_range_unmap_owner,
+    vmo_seal_start, AsCall, CallCtx, CloneRun, LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx,
+    PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom, ProcShared, ProcState,
+    ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc, ReplaceCall, Shoot,
+    SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART,
     TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
 };
 pub use rounds::{
@@ -98,7 +100,8 @@ pub use thread::{
     thread_registered_locked, thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_plan,
     thread_spawn_planned, thread_spawn_pre, thread_spawn_record, thread_spawn_sections,
     thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,
-    thread_unparked, total_threads, Spawn, SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
+    thread_unparked, total_threads, Spawn, SpawnErr, SpawnRecord, StartRecord, KSTACK_PAGES,
+    SPAWN_SLICED,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,
@@ -107,16 +110,17 @@ pub use vmo::{
     LINKS_STAT_MAX,
 };
 pub use wait::{
-    channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
+    channel_call_end, channel_call_keep_failed, channel_call_park, channel_call_ready,
+    channel_call_reply, channel_call_reply_deferred, channel_call_resume, channel_call_send,
     channel_call_send_staged, channel_call_waits_again, encode_record, futex_flags,
     futex_pi_maps_shared, futex_pi_peek, futex_pi_resolve, futex_pi_word_of_owner,
     futex_pi_word_poisoned, futex_pi_word_present, futex_requeue, futex_requeue_resolve,
     futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
     futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
-    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report,
-    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report,
-    reply_wait_args, reply_wait_record, Call, FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry,
-    PiWord, ReplyWait, RequeueWord, WakeArgs, PI_RECHECKS,
+    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
+    port_wait_many_check, port_wait_many_report, reply_wait_args, reply_wait_record, settle_need,
+    settle_step, settle_verdict, Call, FutexCheck, FutexFlags, FutexWord, HeldSlots, ObjectWait,
+    PiWord, ReplyWait, RequeueWord, SettleStep, WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -140,15 +144,16 @@ pub type ReplyErr = (Status, Option<u64>, Option<u64>);
 /// A syscall's reply: the success values (`a1`, `a2`) or a failure.
 pub type Reply = Result<(Option<u64>, Option<u64>), ReplyErr>;
 
-/// The five calls that answer QUOTA or NO_MEMORY at once and wait for nothing, and so **ask** the collector for a pass when they refuse (SFU7, OD306): `vmo_create`,
-/// `process_create`, `thread_spawn`, `job_create` and `channel_write` (its refusal for the queue meter: QUOTA for the peer's job, NO_MEMORY for the budget). (The six
-/// creating calls of KSC6 wait for the pass and are not here.)
-pub const ASK_ON_REFUSAL: [usize; 5] = [
+/// The six calls that answer QUOTA or NO_MEMORY at once and wait for nothing, and so **ask** the collector for a pass when they refuse (SFU7, OD306): `vmo_create`,
+/// `process_create`, `thread_spawn`, `job_create`, `channel_write` and `channel_reply` (their refusal for the queue meter: QUOTA for the peer's job, NO_MEMORY for the
+/// budget; a reply is staged in the call's record, which the same meter counts, CALL2). (The six creating calls of KSC6 wait for the pass and are not here.)
+pub const ASK_ON_REFUSAL: [usize; 6] = [
     abi::syscall::VMO_CREATE,
     abi::syscall::PROCESS_CREATE,
     abi::syscall::THREAD_SPAWN,
     abi::syscall::JOB_CREATE,
     abi::syscall::CHANNEL_WRITE,
+    abi::syscall::CHANNEL_REPLY,
 ];
 
 /// Is `n` one of [`ASK_ON_REFUSAL`]'s calls?
@@ -197,6 +202,8 @@ pub struct ObjCtx<'a> {
 pub struct JobCtx<'a> {
     pub o: ObjCtx<'a>,
     pub jobs: &'a mut dyn JobsAt,
+    /// For a staged `channel_reply` that staged its reply: the call it answered (as [`Ctx::lent`]), for the caller to end the lend. Set by that call alone.
+    pub lent: Option<kcore::ipc::CallTag>,
 }
 
 /// One calling process, as these calls see it: its handles and address space, and the kernel state the calls act on. User memory
@@ -223,9 +230,10 @@ pub struct Ctx<'a, M: PhysMem> {
     /// `deferred` instead of copying it.
     pub defer_out: bool,
     pub deferred: Option<Deferred>,
-    /// The `channel_call` request a read took (L22, DC1): the calling thread and its call number, for the caller of the read to lend the reader that
-    /// thread's priority after the call. Set by the read alone.
-    pub lent: Option<(u64, u64)>,
+    /// The call a channel call touched (L22, DC1, CALL2): for a `channel_read` that took a `channel_call` request, its caller (thread, call number) and its
+    /// reply id, for the caller of the read to lend the reader that thread's priority after the call and to return the id in `a3`; for a `channel_reply` that
+    /// staged a reply, the call it answered, for the caller to end the lend. Set by those calls alone.
+    pub lent: Option<kcore::ipc::CallTag>,
 }
 
 /// What a write call's caller copied in for it (T215): the message or stream bytes, and the raw handle numbers of a message.
@@ -292,7 +300,6 @@ pub fn wide_argument_error(n: usize, a: &[u64; 6]) -> Option<Status> {
     match n {
         nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE if over(1) => Some(Status::AccessDenied),
         nr::EVENT_SIGNAL if over(1) || over(2) => Some(Status::InvalidArgs),
-        nr::CHANNEL_READ_TXID if over(1) => Some(Status::InvalidArgs),
         _ => None,
     }
 }
@@ -341,6 +348,8 @@ pub enum LedgerCall {
     Port(usize),
     /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took any object's lock (T215).
     StagedWrite { channel: bool, st: Staged },
+    /// A `channel_reply` whose bytes and handle words the caller copied in before it took any object's lock (CALL3: a big reply's copy is not made under the memory locks).
+    StagedReply(Staged),
     /// `job_set_nonpaged` (the syscall number): the ledger set, no user memory.
     Job(usize),
     /// `memory_pressure_create` (ORG4): a pressure object charged to the caller's job (or the one the call names), for a holder of the root resource.
@@ -365,6 +374,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
         }
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
+        (nr::CHANNEL_REPLY, Some(st)) => Some(LedgerCall::StagedReply(st)),
         (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
         (nr::MEMORY_PRESSURE_CREATE, _) => Some(LedgerCall::Pressure),
         _ => None,
@@ -383,6 +393,9 @@ pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
         LedgerCall::StagedWrite { channel: false, st } => {
             status_reply(socket_write_staged(a, c, st).map(|n| (Some(n as u64), None)))
         }
+        LedgerCall::StagedReply(st) => {
+            status_reply(channel_reply_staged(a, c, st).map(|()| (None, None)))
+        }
         LedgerCall::Job(n) => job::job_ledger_call(n, a, c),
         LedgerCall::Pressure => ipc_pressure(a, c),
     }
@@ -396,7 +409,8 @@ pub fn ipc_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::SOCKET_WRITE => ipc_socket_write(a, c),
         nr::SOCKET_READ => ipc_socket_read(a, c),
         nr::CHANNEL_WRITE => ipc_channel_write(a, c),
-        nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => ipc_channel_read(n, a, c),
+        nr::CHANNEL_READ => ipc_channel_read(a, c),
+        nr::CHANNEL_REPLY => ipc_channel_reply(a, c),
         nr::TIMER_SET => ipc_timer_set(a, c),
         _ => return None,
     })
@@ -806,13 +820,71 @@ fn channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Sta
     .map(|_| ())
 }
 
+/// `channel_reply(channel, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): a `channel_write`'s checks, copies and refusals, then the reply staged in the
+/// record of call `reply_id` of the peer end (`ipc::channel_reply_in`); CALLER_GONE when the call is not live. The call answered is left in `c.lent`, for the
+/// caller to end the lend (the revoke is the kernel's: it runs after the section).
 #[inline(never)]
-fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let (txid, bytes_at, max_bytes, handles_at, max_handles) = if n == nr::CHANNEL_READ {
-        (None, a[1], a[2] as usize, a[3], a[4] as usize)
-    } else {
-        (Some(a[1] as u32), a[2], a[3] as usize, a[4], a[5] as usize)
-    };
+fn ipc_channel_reply<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    status_reply(channel_reply(a, c).map(|()| (None, None)))
+}
+
+/// [`ipc_channel_reply`]'s work: the arguments as a write's (`channel, bytes, nbytes, handles, nhandles`), the reply id apart.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES (checked first), so nhandles * 8 is small
+#[inline(never)]
+fn channel_reply<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
+    let w = [a[0], a[2], a[3], a[4], a[5], 0];
+    let (nbytes, nhandles) = channel_write_checks(&w, &c.handles)?;
+    let (data, raw) = message_in(&w, c, nbytes, nhandles)?;
+    reply_send(a, c, (&data, &raw))
+}
+
+/// `channel_reply`'s send, the bytes and handle words copied in. A frame of its own (KT13).
+#[inline(never)]
+fn reply_send<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    (data, raw): (&[u8], &[u8]),
+) -> Result<(), Status> {
+    let id = a[1];
+    let mut answered = None;
+    let r = ipc::channel_reply_in(
+        &mut c.objs,
+        c.handles.table(),
+        h(a, 0),
+        id,
+        data,
+        &handle_list(raw)?,
+        c.mem.ledger(),
+        &mut |tid, call_no| answered = Some(kcore::ipc::CallTag { tid, call_no, id }),
+    );
+    c.lent = answered;
+    r
+}
+
+/// `channel_reply` with its reply staged (CALL3): the same checks and send as [`channel_reply`], over the ledger alone.
+#[inline(never)]
+fn channel_reply_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<(), Status> {
+    let w = [a[0], a[2], a[3], a[4], a[5], 0];
+    channel_write_checks(&w, &c.o.handles)?;
+    let id = a[1];
+    let mut answered = None;
+    let r = ipc::channel_reply_in(
+        &mut c.o.objs,
+        c.o.handles.table(),
+        h(a, 0),
+        id,
+        &st.data,
+        &handle_list(&st.handles)?,
+        c.jobs,
+        &mut |tid, call_no| answered = Some(kcore::ipc::CallTag { tid, call_no, id }),
+    );
+    c.lent = answered;
+    r
+}
+
+#[inline(never)]
+fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     // A message never exceeds the limits, so larger declared buffers act as the limit.
     let (mb, mh) = (
         max_bytes.min(MAX_MSG_BYTES),
@@ -824,7 +896,7 @@ fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> R
         c.aspace,
         &mut *c.mem,
         h(a, 0),
-        txid,
+        None,
         bytes_at,
         mb,
         handles_at,
@@ -853,16 +925,16 @@ pub(crate) fn read_message<M: PhysMem>(
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ch: Handle,
-    txid: Option<u32>,
+    reply: Option<u64>,
     bytes_at: u64,
     max_bytes: usize,
     handles_at: u64,
     max_handles: usize,
     defer_out: bool,
-    (deferred, lent): (&mut Option<Deferred>, &mut Option<(u64, u64)>),
+    (deferred, lent): (&mut Option<Deferred>, &mut Option<kcore::ipc::CallTag>),
 ) -> Reply {
     // (a match, not `?`: the frame keeps one copy of the held read, KT13)
-    match take_message(objs, handles, ch, txid, (max_bytes, max_handles)) {
+    match take_message(objs, handles, ch, reply, (max_bytes, max_handles)) {
         Ok(held) => read_held(
             (objs, handles, aspace, mem),
             held,
@@ -887,7 +959,7 @@ fn read_held<M: PhysMem>(
     held: ipc::hot::HeldRead,
     (bytes_at, handles_at): (u64, u64),
     defer_out: bool,
-    (deferred, lent): (&mut Option<Deferred>, &mut Option<(u64, u64)>),
+    (deferred, lent): (&mut Option<Deferred>, &mut Option<kcore::ipc::CallTag>),
 ) -> Reply {
     match read_copy(aspace, mem, (bytes_at, handles_at), &held, defer_out) {
         Err(e) => abort_read(objs, held, e),
@@ -931,10 +1003,10 @@ fn take_message(
     objs: &mut Kobjs,
     handles: &HandleTable,
     ch: Handle,
-    txid: Option<u32>,
+    reply: Option<u64>,
     (max_bytes, max_handles): (usize, usize),
 ) -> Result<ipc::hot::HeldRead, ReplyErr> {
-    match ipc::channel_take(objs, handles, ch, txid, max_bytes, max_handles) {
+    match ipc::channel_take(objs, handles, ch, reply, max_bytes, max_handles) {
         Ok(held) => Ok(held),
         Err(ReadError::TooSmall { bytes, handles }) => Err((
             Status::BufferTooSmall,
@@ -978,7 +1050,7 @@ fn finish_channel<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     held: ipc::hot::HeldRead,
     handles_at: u64,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
     match ipc::channel_finish_with(
         objs,
@@ -1080,7 +1152,7 @@ pub fn deferred_commit<M: PhysMem>(
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     d: Deferred,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Committed {
     match d.read {
         DeferredRead::Channel(held) => Committed::Done(finish_channel(

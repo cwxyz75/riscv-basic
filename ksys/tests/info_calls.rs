@@ -648,6 +648,39 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
     );
 }
 
+/// NR13: RESUMED rises when a stopped process goes on and falls when it is stopped again; a process never stopped shows nothing, a resume of a running one
+/// changes nothing, and a process that ends while stopped shows TERMINATED only.
+#[test]
+fn a_process_shows_resumed_only_after_a_stop_it_went_on_from() {
+    use abi::signals::{RESUMED, STOPPED, TERMINATED};
+    let mut w = world();
+    let ph = w.process_handle(2);
+    let (pobj, ..) = ipc::process_of(
+        &w.objs,
+        &w.procs[&1].handles,
+        abi::Handle(ph),
+        Rights::INSPECT,
+    )
+    .unwrap();
+    let word = |w: &mut W| ipc::signals_of_object(&w.objs, pobj).unwrap();
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED | TERMINATED), 0);
+    // a resume of a running process changes nothing
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, false, &|| ());
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED), 0);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, true, &|| ());
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED), STOPPED);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, false, &|| ());
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED), RESUMED);
+    // a second resume keeps it; a stop takes it down
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, false, &|| ());
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED), RESUMED);
+    ipc::process_set_stopped(&mut w.objs.cx(), pobj, true, &|| ());
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED), STOPPED);
+    // ended while stopped: TERMINATED only
+    ipc::process_mark_terminated(&mut w.objs.cx(), pobj, 1);
+    assert_eq!(word(&mut w) & (STOPPED | RESUMED | TERMINATED), TERMINATED);
+}
+
 #[test]
 fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
     let mut w = world();

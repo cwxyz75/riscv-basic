@@ -202,6 +202,10 @@ pub struct ThreadRec {
     /// The thread's node in the donation graph and what other threads read of it with no lock (TTB2, OD352: `kcore::donate`; the node's lock is of class `PI`,
     /// instance the thread id). Made with the record and **reset at the insert** (`register_kthread_inner`), which knows the id and the base priority.
     pi: Box<PiSlot>,
+    /// The thread's place in the futex table (NR10): its sleeper, plain or PI, is this node, so queueing allocates nothing and no futex call is refused for memory. It is
+    /// linked only while the thread is inside `futex_wait` or `futex_lock_pi`, by the thread itself and under the bucket's lock, and never freed while linked
+    /// (`FutexNode`'s drop stops the kernel on it): the record is reaped only after its thread has left its last call.
+    futex: Box<kcore::futex::FutexNode>,
 }
 
 /// A thread's slot in the donation graph.
@@ -224,6 +228,13 @@ fn pi_slot(tid: Tid, base: Prio) -> Box<PiSlot> {
         core::ptr::addr_of_mut!((*p).side).write(kcore::donate::Side::new(base));
         b.assume_init()
     }
+}
+
+/// A free futex node on the heap, made in a frame of its own (NR10; KT13: the record's constructors are on the spawn paths and hold none of it). Made with the record, so a
+/// futex call never allocates it.
+#[inline(never)]
+fn futex_node() -> Box<kcore::futex::FutexNode> {
+    Box::new(kcore::futex::FutexNode::new())
 }
 
 /// The record's slot is the thread's own from its insert: its id (the lock's instance) and its base priority, set in place before the record is visible.
@@ -278,6 +289,7 @@ impl ThreadRec {
             joiner: AtomicU64::new(0),
             part: None,
             pi: pi_slot(0, 1),
+            futex: futex_node(),
         }
     }
 
@@ -311,6 +323,7 @@ const _: () = assert!(
     kcore::job::charged_bytes(klock::ttab::node_bytes::<ThreadRec>() as u64)
         + kcore::job::charged_bytes(core::mem::size_of::<Context>() as u64)
         + kcore::job::charged_bytes(core::mem::size_of::<PiSlot>() as u64)
+        + kcore::job::charged_bytes(core::mem::size_of::<kcore::futex::FutexNode>() as u64)
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
@@ -433,6 +446,17 @@ pub fn bind_user(b: UserBinding) {
         r.user_pid.store(b.pid, Ordering::Relaxed);
     }
     irq::restore(was);
+}
+
+/// The futex node of the thread this hart is running (`None`: a kernel thread), with no lookup and no lock. The reference lasts as long as the thread runs here (the
+/// record is reaped only after the thread has exited and been switched away from).
+pub fn own_futex() -> Option<&'static kcore::futex::FutexNode> {
+    let was = irq::save_and_disable();
+    let n = running_rec_opt()
+        .filter(|r| r.part.is_some())
+        .map(|r| &*r.futex);
+    irq::restore(was);
+    n
 }
 
 /// The user part of the thread this hart is running, with no lookup and no lock (`None`: a kernel thread). The reference lasts as long as the thread runs here
@@ -2670,6 +2694,14 @@ fn pi_apply(g: &KGraph, c: kcore::donate::Change) {
             .need_resched
             .store(true, Ordering::Relaxed);
     }
+    // (NR10: a thread that waits for a PI futex is filed in the lock's queue at the priority it had; its node is marked and the thread is woken to file itself again,
+    // under its own bucket's lock and no other: this change is told with whatever locks its maker holds, and a second bucket's lock is not one of them to take)
+    if tab()
+        .get(c.tid, &g.pin)
+        .is_some_and(|r| r.futex.mark_stale())
+    {
+        wake_many_quiet(&[c.tid]);
+    }
 }
 
 /// The priority a thread waiting at a port is filed under (IPF2): its effective priority as the donation graph has it (a load: it is read under
@@ -2708,10 +2740,59 @@ pub fn push_owed() {
     });
 }
 
-/// `tid` is in `channel_call` number `call` (DC1, OSP4 part 3): from here until [`pi_call_end`], a reader of its request lends it the priority
-/// ([`pi_donate_for_call`]). The thread's own node lock alone (`PI`); no big lock.
-pub fn pi_call_begin(tid: Tid, call: u64) {
+/// `tid` begins a `channel_call` (DC1, OSP4 part 3): its number is the thread's own next (CALL2: a counter in its donation node, no global one), returned; from
+/// here until [`pi_call_end`], a reader of its request lends it the priority ([`pi_donate_for_call`]). The thread's own node lock alone (`PI`); no big lock.
+pub fn pi_call_begin(tid: Tid) -> u64 {
+    irq::off(|| kcore::donate::call_next(&KGraph::new(), tid))
+}
+
+/// `tid` is in call `call` again (CALL3: `channel_call_resume`): the donation graph knows it as it knew it, and the thread that read the request, if there is one
+/// (`reader`, 0 for none), is lent `tid`'s priority again. A call that was replied to meanwhile lends nothing more: its lend goes with `pi_call_end`.
+pub fn pi_call_resume(tid: Tid, call: u64, reader: u64) {
     irq::off(|| kcore::donate::call_begin(&KGraph::new(), tid, call));
+    if reader != 0 {
+        pi_donate_for_call(tid, call, reader as Tid);
+    }
+}
+
+/// The calling thread keeps call `r` parked (CALL3): the oldest it keeps goes out of its array when the array is full, and is returned for the caller to end. Under the
+/// thread's own lock, which comes before `OBJ`, and nothing else. `Err`: no memory for the thread's array (made at its first park, outside the lock, and it can say no):
+/// the call is not kept.
+pub fn park_call(
+    r: kcore::parkedset::ParkedRef,
+) -> Result<Option<kcore::parkedset::ParkedRef>, ()> {
+    let p = own_part().ok_or(())?;
+    // (the set is boxed, so a thread's record stays small)
+    let fresh = if p.lock().calls.is_none() {
+        Some(kcore::fbox::FBox::try_new(kcore::parkedset::ParkedSet::new()).map_err(|_| ())?)
+    } else {
+        None
+    };
+    let mut g = p.lock();
+    if g.calls.is_none() {
+        g.calls = fresh;
+    }
+    Ok(g.calls.as_mut().and_then(|c| c.push(r)))
+}
+
+/// Does the calling thread keep call `id` of end `end` parked (CALL3)?
+pub fn keeps_call(end: kcore::object::ObjId, id: u64) -> bool {
+    own_part().is_some_and(|p| p.lock().calls.as_ref().is_some_and(|c| c.contains(end, id)))
+}
+
+/// The calling thread no longer keeps call `id` of end `end` (resumed): whether it did.
+pub fn unpark_call(end: kcore::object::ObjId, id: u64) -> bool {
+    own_part().is_some_and(|p| p.lock().calls.as_mut().is_some_and(|c| c.take(end, id)))
+}
+
+/// The call the calling thread's last `channel_call` kept, for its reply's `a3` (0: none; CALL3).
+pub fn take_kept() -> u64 {
+    own_part().map_or(0, |p| p.take_kept())
+}
+
+/// The reply to `tid`'s call `call` was staged (CALL2): the priority its reader was lent goes back, if `tid` is still in that call.
+pub fn pi_call_replied(tid: Tid, call: u64) {
+    irq::off(|| pi_op(|g, sink| kcore::donate::call_replied(g, (tid, call), sink)));
 }
 
 /// The reader `to` of call `call`'s request, made by `from`, is lent `from`'s priority if that call is still `from`'s (DC1): the check and the edge under the

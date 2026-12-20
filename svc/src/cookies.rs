@@ -10,13 +10,17 @@
 //! [`ENTRY_BYTES`] and a reserve of [`RESERVE`] bytes for its notice, held bytes of the connection's account, taken when the cookie
 //! arrives (before anything is done) and given back when the entry goes. Pure: no I/O.
 
-use crate::ids::{ENTRY_BYTES, MAX_IDS, RESERVE};
 use crate::{AccountId, Accounts};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-/// The answered cookies a table keeps (the same bound as the request-id table).
-pub const MAX_ANSWERED: usize = MAX_IDS;
+/// The answered cookies a table keeps.
+pub const MAX_ANSWERED: usize = 16;
+/// What an entry costs the account besides the notice it holds (the cookie, the hash and the bookkeeping).
+pub const ENTRY_BYTES: u32 = 32;
+/// What a cookie reserves when it begins, for its notice: most notices fit in it, so the charge that can fail comes **before** the server
+/// acts, and a request is refused (`Quota`) rather than answered and then forgotten.
+pub const RESERVE: u32 = 64;
 
 #[derive(Debug)]
 enum State {

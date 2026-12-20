@@ -91,16 +91,8 @@ const SHELL_ACCOUNT: svc::Limits = svc::Limits {
     file_bytes: u32::MAX,
 };
 
-/// The account all the programs' accounts are made under: no count of connections or requests (QDEF2, OD409: it was 150 connections,
-/// and a program of the session stopped at 146 clones of its working directory), 1 MiB of held replies, and 6 MiB of file bytes (of the
-/// server's 8 MiB pool, OD197): all the programs together can never take the room the shell needs for its own files.
-const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
-    conns: u32::MAX,
-    held_bytes: 1024 * 1024,
-    inflight: u32::MAX,
-    stream_bytes: 0,
-    file_bytes: 6 * 1024 * 1024,
-};
+/// The account all the programs' accounts are made under: `profile::PROGRAMS_POOL`, which `profile::program_account` never asks more than.
+const PROGRAMS_ACCOUNT: svc::Limits = profile::PROGRAMS_POOL;
 
 /// The handles the session holds for its shell until the shell is started: an error that ends the start closes what is left in
 /// it (a connection to memfsd or a channel left open would keep the server and the account behind it alive).
@@ -723,11 +715,11 @@ pub fn stop_stack(mut s: Stack) {
     if let Some(mut r) = s.registry.take() {
         if let Ok(names) = r.read_dir() {
             for e in names.iter().filter(|e| e.name.starts_with(b"vol-uuid-")) {
-                if let Ok(mut v) = r.open_retry(
+                // (a volume that is listed and whose server is gone has nothing to make durable: the open is not made to wait)
+                if let Ok(mut v) = r.open(
                     &e.name,
                     proto::file::flags::DIRECTORY,
                     proto::file::rights::READ | proto::file::rights::WRITE,
-                    sys::clock_get() + 1000,
                 ) {
                     let _ = v.sync();
                     v.close();
@@ -885,7 +877,7 @@ pub fn supervise(
 /// The channel to `authd` and the process behind it.
 pub struct Authd {
     pub ch: u64,
-    /// The next request id for a request that changes state (OD208): `authd` remembers the reply to each of the last 16.
+    /// The next number for a request that changes state (OD208): `authd` checks that it is there and nothing more (OD421).
     next_id: core::cell::Cell<u32>,
 }
 
@@ -926,32 +918,17 @@ pub fn start_authd(
 }
 
 impl Authd {
-    /// One request, one reply (a lost `authd` answers `gone`).
+    /// One request, one reply, a `channel_call` made once with no deadline (a lost `authd` answers `gone`).
     pub fn ask(&self, req: &str) -> String {
-        use rt::abi::signals;
-        use rt::sys;
-        sys::channel_write(self.ch, req.as_ptr(), req.len(), core::ptr::null(), 0);
-        let w = sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
-        if w.status != 0 {
-            return String::from("gone");
-        }
         let mut buf = [0u8; 128];
-        let r = sys::channel_read(
-            self.ch,
-            buf.as_mut_ptr(),
-            buf.len(),
-            core::ptr::null_mut(),
-            0,
-        );
-        if r.status != 0 {
-            return String::from("gone");
+        match rt::rpc::call(self.ch, req.as_bytes(), &[], &mut buf, &mut [], u64::MAX) {
+            Ok((n, _)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            Err(_) => String::from("gone"),
         }
-        String::from_utf8_lossy(&buf[..r.a1]).into_owned()
     }
 
-    /// One credential set, `authd`'s only request that changes state: it carries a fresh request id first (OD208), so a repeat of it
-    /// (this client waits for the reply without a timeout and never resends, but the protocol allows it) is answered with the first
-    /// reply and acts once.
+    /// One credential set, `authd`'s only request that changes state: it carries a number first (OD208), which `authd` checks and nothing more
+    /// (this client waits for the reply without a timeout and never sends a request again).
     pub fn set(&self, name: &str, pw: &str) -> String {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1).max(1));

@@ -19,7 +19,6 @@ pub mod aread;
 pub mod conns;
 pub mod cookies;
 pub mod directory;
-pub mod ids;
 pub mod pipeline;
 pub mod posted;
 pub mod room;
@@ -33,8 +32,7 @@ pub use conns::{
     ask_conn, ask_nodes, chain_count, conn_bytes, split_bytes, tree_ask, ConnTable, Held,
 };
 pub use cookies::{CookieBegin, CookieTable};
-pub use directory::{Directory, Gone, Lookup, View};
-pub use ids::{Begin, IdTable, Standalone};
+pub use directory::{Directory, Gone, Lookup, Pass, Pending, Route, Sent, View};
 pub use posted::PostedSet;
 pub use room::{Always, Budget, Room};
 pub use watch::DeliveryWatch;

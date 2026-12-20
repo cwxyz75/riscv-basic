@@ -121,7 +121,14 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
                 .reserve_tables(k.mm, k.jobs, JobId::ROOT, first * 4096, end - first)
                 .map_err(|_| LoadError::NoMemory)?;
             aspace
-                .map_region(k.vmos, first * 4096, end - first, id, 0, seg.perms)
+                .map_region(
+                    k.vmos,
+                    first * 4096,
+                    end - first,
+                    id,
+                    0,
+                    parsed.mapped_perms(seg),
+                )
                 .map_err(|_| LoadError::NoMemory)?;
         }
         let uid = mem.uids(1).map_err(|_| LoadError::NoMemory)?;

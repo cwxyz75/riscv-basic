@@ -11,7 +11,8 @@ set -eu
 home="${CARGO_HOME:-$HOME/.cargo}"
 mkdir -p "$home"
 host="$(rustc -vV | sed -n 's/^host: //p')"
-for t in "$host" riscv64gc-unknown-none-elf riscv64imac-unknown-none-elf aarch64-unknown-none; do
+# (riscv64gc-unknown-riscv-os is user space's own target, `targets/`, DL2: cargo names a JSON target by the file's stem)
+for t in "$host" riscv64gc-unknown-riscv-os riscv64gc-unknown-none-elf riscv64imac-unknown-none-elf aarch64-unknown-none; do
     printf '[target.%s]\nrustflags = ["-Dwarnings"]\n\n' "$t"
 done >> "$home/config.toml"
 echo "ci_deny_warnings: -Dwarnings for $host and the OS targets in $home/config.toml"

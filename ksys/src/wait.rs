@@ -10,7 +10,6 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::AddressSpace;
 use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
 #[allow(unused_imports)]
@@ -89,11 +88,22 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usi
 pub struct ReplyWait {
     /// `channel_write(ch, bytes, nbytes, handles, nhandles)`.
     pub write: [u64; 6],
+    /// The reply id of the V2 record (CALL2): non-zero, the write half is `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (`reply_args`); zero
+    /// (and always for a V1 record, whose tail the kernel reads as zero), a `channel_write`.
+    pub reply_id: u64,
     /// `port_wait_many(port, buffer, capacity, deadline, record_size)`.
     pub wait: [u64; 6],
 }
 
-/// The record's bytes `raw` (at least `reply_wait::BYTES_V1` of them: `versioned_finish` made them that long) as [`ReplyWait`].
+/// The write half of a record whose `reply_id` is not zero, as `channel_reply`'s arguments.
+impl ReplyWait {
+    pub fn reply_args(&self) -> [u64; 6] {
+        let w = self.write;
+        [w[0], self.reply_id, w[1], w[2], w[3], w[4]]
+    }
+}
+
+/// The record's bytes `raw` (at least `reply_wait::BYTES_V2` of them: `versioned_finish` made them that long) as [`ReplyWait`].
 pub fn reply_wait_args(raw: &[u8]) -> ReplyWait {
     use abi::reply_wait as r;
     let word = |i: usize| {
@@ -110,6 +120,7 @@ pub fn reply_wait_args(raw: &[u8]) -> ReplyWait {
             word(r::NHANDLES),
             0,
         ],
+        reply_id: word(r::REPLY_ID),
         wait: [
             word(r::PORT),
             word(r::BUFFER),
@@ -135,7 +146,7 @@ pub fn reply_wait_record<M: PhysMem>(
         ptr,
         size,
         abi::reply_wait::BYTES_V1,
-        abi::reply_wait::BYTES_V1,
+        abi::reply_wait::BYTES_V2,
     )?;
     Ok(reply_wait_args(&raw))
 }
@@ -159,8 +170,8 @@ pub fn port_poll_many<M: PhysMem>(
 ) -> Result<usize, Status> {
     let len = cap * rec;
     verify_writable_in(space, mem, buf, len).map_err(|e| match e {
-        // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says RETRY
-        Status::Retry => Status::Retry,
+        // (MM9) a page of a pager's VMO that is not there: its need is posted, and the kernel waits for it and makes the call again
+        e if e == crate::refuse() => e,
         _ => Status::InvalidArgs,
     })?;
     let mut out: Vec<ipc::PortItem> = Vec::new();
@@ -246,9 +257,9 @@ pub fn port_wait_many_report(
 /// What `futex_wait` decided before sleeping.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FutexCheck {
-    /// The thread is on the futex's queue: sleep until it is removed, a kill, an interrupt or the deadline. The key and the mark are what
-    /// `futex_wait_report` and the sleep's test need (a requeue may have moved the thread to another futex: the table finds it by the mark).
-    Sleep { key: Key, mark: u64 },
+    /// The thread is on the futex's queue: sleep until it is removed, a kill, an interrupt or the deadline. The key is what `futex_wait_report` and the
+    /// sleep's test need (a requeue may have moved the thread to another futex: its node says where it is, and the key it queued on says whether it moved).
+    Sleep { key: Key },
     /// Do not sleep: the call's result.
     Done(Status),
 }
@@ -364,9 +375,6 @@ pub struct FutexWord {
     pub deadline: u64,
     /// The bits the sleeper answers to (`futex_wake`'s bitset).
     pub mask: u32,
-    /// The process's index of the buckets it sleeps in, made here if it is the process's first wait (KSC3): the room the enqueue needs for it, so that the
-    /// enqueue allocates nothing for it, and the end of the process finds its sleepers by it.
-    pub index: alloc::sync::Arc<kcore::futex::ProcIndex>,
 }
 
 /// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the memory locks, which are let go before the second
@@ -379,12 +387,12 @@ pub fn futex_wait_resolve<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    (a, buckets): ([u64; 6], usize),
+    a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     if !us.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
-    futex_wait_resolve_in(spaces.get_mut(me), mem, me, (a, buckets))
+    futex_wait_resolve_in(spaces.get_mut(me), mem, me, a)
 }
 
 /// The futex a wait is on: a shared wait's key is made from its mapping (readable, stable), a private one's from the process and the address. A frame of its
@@ -424,7 +432,7 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
     space: &mut kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    (a, buckets): ([u64; 6], usize),
+    a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     let (addr, expected, deadline) = (a[0], a[1], a[2]);
     let fl = futex_flags(a[3], a[4], true)?;
@@ -433,8 +441,6 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
     }
     let key = wait_key(space, mem, me, addr, fl.shared)?;
     let pa = kcore::usercopy::resolve_user_word_in(space, mem, addr)?;
-    // (the process's index of its futex buckets: the one reportable allocation of a wait, made where it can be refused, KT9)
-    let index = space.futex_index(buckets).map_err(|_| Status::NoMemory)?;
     Ok(FutexWord {
         addr,
         key,
@@ -442,7 +448,6 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
         expected: expected as u32,
         deadline,
         mask: fl.mask,
-        index,
     })
 }
 
@@ -453,12 +458,12 @@ fn read_word<M: PhysMem>(mem: &M, pa: u64) -> u32 {
 }
 
 /// Second half: under the key's bucket lock (no memory lock held: `FUTEX` is before them), compare the word with `expected` and queue the
-/// thread, one step, so that a wake after a user-mode store (which takes the same lock) is never lost. `who` is the thread's id.
+/// thread, one step, so that a wake after a user-mode store (which takes the same lock) is never lost. `node` is the thread's own futex node, **armed** for it
+/// (`FutexNode::arm`): queueing allocates nothing, so a wait that decides to sleep is never refused for want of memory (NR10).
 pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &M,
-    me: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
     w: &FutexWord,
 ) -> FutexCheck {
     if w.deadline == 0 {
@@ -471,13 +476,10 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
             },
         );
     }
-    match table.enqueue_indexed(w.key, (me, w.mask), who, Some(&w.index), || {
-        read_word(mem, w.pa) == w.expected
-    }) {
-        Ok(Some(mark)) => FutexCheck::Sleep { key: w.key, mark },
-        Ok(None) => FutexCheck::Done(Status::ShouldWait), // the word changed: do not sleep
-        // (KT9: the queue entry could not be made, so the thread is not asleep: a call that decides to sleep is where running out is reported)
-        Err(_) => FutexCheck::Done(Status::NoMemory),
+    if table.enqueue_if(w.key, w.mask, node, || read_word(mem, w.pa) == w.expected) {
+        FutexCheck::Sleep { key: w.key }
+    } else {
+        FutexCheck::Done(Status::ShouldWait) // the word changed: do not sleep
     }
 }
 
@@ -488,22 +490,21 @@ pub fn futex_wait_check<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
     a: [u64; 6],
 ) -> Result<FutexCheck, Status> {
-    let w = futex_wait_resolve(us, spaces, mem, me, (a, table.bucket_count()))?;
-    Ok(futex_wait_enqueue(table, &mem.mm().mem, me, who, &w))
+    let w = futex_wait_resolve(us, spaces, mem, me, a)?;
+    Ok(futex_wait_enqueue(table, &mem.mm().mem, node, &w))
 }
 
 /// How `futex_wait` reports once the sleep is over: still in the table means the deadline (or a kill or an interrupt) ended it.
 pub fn futex_wait_report<B: Buckets>(
     table: &FutexTable<B>,
     key: Key,
-    mark: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    let timed_out = table.leave(key, mark, who);
+    let timed_out = table.leave(key, node);
     if timed_out && take_interrupt() {
         fail(Status::Interrupted)
     } else if timed_out {
@@ -661,47 +662,64 @@ pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord
     }
 }
 
-/// How many times a shared `futex_lock_pi` starts again because the word named an owner of a process whose space it did not hold (T335 slice D, OD283):
-/// the 8th such recheck answers RETRY (T354 covers it). Only a process that maps the word writable, and so shares the lock,
-/// can rewrite it so.
-pub const PI_RECHECKS: u32 = 8;
-
-/// One try of a shared `futex_lock_pi` (`pi_lock_rechecking`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PiTry<T> {
-    /// The step ran: its outcome.
-    Done(T),
-    /// The word named an owner whose process's space the try did not hold: nothing changed; try again holding this process's (`None`: the owner names
-    /// no live thread, and the caller's space alone is held).
-    Recheck(Option<u64>),
+/// The end of a round of a PI call whose step found the word changing under every try (NR7, `kcore::pifutex::PiError::Unsettled`, NR9): the step changed nothing and
+/// posted `Need::Settle` (`kcore::aspace::PagerNeed::settle`, with the call's `deadline` in ns, `u64::MAX` for none); the kernel's one remake loop passes a
+/// preemption point and asks here, before the call is made again, whether it goes on: INTERRUPTED when `thread_interrupt` named the thread (`interrupted`, taken once),
+/// TIMED_OUT when the deadline has passed (`now` is the clock), else `Ok`: make the call again. A kill ends the thread and is the caller's to check first. Each round
+/// follows sixteen swaps lost to other threads' stores, so it is progress made by others, not a spin on time.
+pub fn settle_verdict(deadline: u64, interrupted: bool, now: u64) -> Result<(), Status> {
+    if interrupted {
+        return Err(Status::Interrupted);
+    }
+    if deadline != u64::MAX && now >= deadline {
+        return Err(Status::TimedOut);
+    }
+    Ok(())
 }
 
-/// The loop of a shared `futex_lock_pi` (T335 slice D): `attempt(owner)` holds the caller's space and process `owner`'s (read from the word before the
-/// locks, `first`) as a pair and runs the step; a recheck starts again with the process it names; the `PI_RECHECKS`th recheck answers RETRY.
-pub fn pi_lock_rechecking<T>(
-    first: Option<u64>,
-    mut attempt: impl FnMut(Option<u64>) -> Result<PiTry<T>, Status>,
-) -> Result<T, Status> {
-    let mut owner = first;
-    let mut rechecks = 0u32;
-    loop {
-        match attempt(owner)? {
-            PiTry::Done(t) => return Ok(t),
-            PiTry::Recheck(next) => {
-                rechecks = rechecks.saturating_add(1);
-                if rechecks >= PI_RECHECKS {
-                    return Err(Status::Retry);
-                }
-                owner = next;
-            }
-        }
+/// What the remake loop does with a `Settle` need after its preemption point (NR9): the thread was killed (it ends: no status is written), the call is made again, or it
+/// ends with this status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleStep {
+    Killed,
+    Again,
+    End(Status),
+}
+
+/// The decision of one round of the PI remake loop: a kill first (`killed`: nothing is taken), then [`settle_verdict`] over the interrupt (`interrupted` is asked once, and
+/// only for a thread that was not killed) and the clock (`now`, asked only when the call has a deadline).
+pub fn settle_step(
+    deadline: u64,
+    killed: bool,
+    interrupted: impl FnOnce() -> bool,
+    now: impl FnOnce() -> u64,
+) -> SettleStep {
+    if killed {
+        return SettleStep::Killed;
+    }
+    let interrupted = interrupted();
+    let now = if deadline == u64::MAX { 0 } else { now() };
+    match settle_verdict(deadline, interrupted, now) {
+        Ok(()) => SettleStep::Again,
+        Err(e) => SettleStep::End(e),
     }
 }
 
-/// Does `space` (a process's, held by the caller) map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a
-/// thread of such a process.)
-pub fn futex_pi_maps_shared(space: &AddressSpace, vmo: kcore::aspace::VmoRef, offset: u64) -> bool {
-    space.maps_writable(vmo, offset)
+/// A PI call whose step found the word changing under every try refuses: the need of `deadline` (`None`: no deadline) is for the caller to post, and this is the
+/// carrier it answers (`refuse`).
+pub fn settle_need(deadline: Option<u64>) -> kcore::aspace::PagerNeed {
+    kcore::aspace::PagerNeed::settle(deadline.unwrap_or(u64::MAX))
+}
+
+/// Does process `pid` map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a thread of such a process, F5.) Read from
+/// the VMO's list of mappings under the family's lock (NR7: a lookup over `pid`'s mappings of this VMO, no look at `pid`'s space, so no `AS` of the owner's
+/// is held and nothing is rechecked). The caller holds the bucket lock of the futex: `FUTEX` is before `VMO` in the order.
+pub fn futex_pi_maps_shared<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pid: u64,
+    (vmo, offset): (kcore::aspace::VmoRef, u64),
+) -> bool {
+    mem.fam(vmo).vmos.maps_writable_by(vmo, pid, offset)
 }
 
 /// The arguments of `futex_wake(addr, count, flags, bitset)`, checked. Nothing here touches shared state (L14: the call runs without the big kernel
@@ -942,38 +960,154 @@ pub fn futex_requeue_resolve_in<M: PhysMem>(
 
 /// Second half: with both buckets locked (in key order), if the first word still holds `expected`, wake up to `wake` sleepers of the first futex and move
 /// up to `requeue` of the rest to the second (they keep their bitsets and their places in line). Returns `(woken, requeued)`; SHOULD_WAIT when the word
-/// has changed (nothing is done: the caller's view of the futex is out of date). When the destination has no room the call ends early: it succeeds
-/// with the counts of what it did (the caller compares them with what it expected), and NO_MEMORY only when it woke nobody and moved nobody.
+/// has changed (nothing is done: the caller's view of the futex is out of date). A move allocates nothing, so every sleeper asked for moves and the call is
+/// never refused for want of memory (NR10).
 pub fn futex_requeue<M: PhysMem, B: Buckets>(
     table: &FutexTable<B>,
     mem: &M,
     w: &RequeueWord,
     wake: impl FnMut(&[u64]),
 ) -> Result<(usize, usize), Status> {
-    match table.requeue(
-        w.keys,
-        (w.wake, w.requeue),
-        || read_word(mem, w.pa) == w.expected,
-        wake,
-    ) {
-        Ok(Some(counts)) => Ok(counts),
-        Ok(None) => Err(Status::ShouldWait),
-        Err(_) => Err(Status::NoMemory),
-    }
+    table
+        .requeue(
+            w.keys,
+            (w.wake, w.requeue),
+            || read_word(mem, w.pa) == w.expected,
+            wake,
+        )
+        .ok_or(Status::ShouldWait)
 }
 
 // ---- channel_call ----
 
 /// What `channel_call` keeps between its request and its reply.
-#[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     pub ch: Handle,
-    pub txid: u32,
+    /// The caller's end of the channel, which holds the call's record (CALL2).
+    pub end: kcore::object::ObjId,
+    /// The call's reply id: the key of its record, which a read of the reply names.
+    pub id: u64,
     pub rd_bytes: u64,
     pub rd_handles: u64,
-    pub rd_max_bytes: usize,
-    pub rd_max_handles: usize,
     pub deadline: u64,
+    /// The reply buffers' capacities (already within the message limits, so they fit: KT13 keeps this record, which the hot path carries, at 72 bytes; read them with
+    /// [`Call::max_bytes`] and [`Call::max_handles`]).
+    pub rd_max_bytes: u32,
+    pub rd_max_handles: u16,
+    /// Whether the call was **kept** (parked) instead of ended: the thread keeps it in its set of parked calls and answers its id in `a3` (CALL3).
+    pub kept: core::cell::Cell<bool>,
+    /// Whether the call was **withdrawn**: its handles are back in the slots they left, and the slots are no longer the call's to release.
+    pub withdrawn: core::cell::Cell<bool>,
+    /// The handles the request carried, whose slots in the caller's table are **held** until the call can no longer be withdrawn (CALL3: `HandleTable::hold_transfer`).
+    /// A withdraw puts them back; the call's end (or its parking) frees the slots. Empty for a call with no handles, which pays nothing for any of it.
+    pub held: Option<kcore::fbox::FBox<HeldSlots>>,
+}
+
+/// The handles a call's request carried, by value (a box of its own, so a call with none is one word: KT13).
+#[derive(Debug, PartialEq, Eq, Default)]
+pub struct HeldSlots(pub Vec<Handle>);
+
+impl HeldSlots {
+    /// The room for the box of a request that carries `n` handles, made **before** the request is sent (the call cannot fail for want of it after): `Ok(None)` for none.
+    pub fn room(n: usize) -> Result<Option<kcore::fbox::Room<HeldSlots>>, Status> {
+        if n == 0 {
+            return Ok(None);
+        }
+        kcore::fbox::FBox::room().map(Some).ok_or(Status::NoMemory)
+    }
+
+    /// The handles of a sent request, in the room made for them (allocates nothing).
+    pub fn fill(
+        room: Option<kcore::fbox::Room<HeldSlots>>,
+        list: Vec<Handle>,
+    ) -> Option<kcore::fbox::FBox<HeldSlots>> {
+        room.map(|r| r.fill_with(|| HeldSlots(list)))
+    }
+}
+
+impl PartialEq for Call {
+    // (by hand, like `Debug`: field by field, one frame each)
+    fn eq(&self, o: &Call) -> bool {
+        (self.ch, self.end, self.id, self.deadline) == (o.ch, o.end, o.id, o.deadline)
+            && (self.rd_bytes, self.rd_handles) == (o.rd_bytes, o.rd_handles)
+            && self.held == o.held
+            && self.kept.get() == o.kept.get()
+            && (self.rd_max_bytes, self.rd_max_handles) == (o.rd_max_bytes, o.rd_max_handles)
+    }
+}
+
+impl Eq for Call {}
+
+impl core::fmt::Debug for Call {
+    // (by hand: the derived one's frame holds the record's every field at once, over KT13's frame bound)
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Call")
+            .field("end", &self.end)
+            .field("id", &self.id)
+            .field("held", &self.held())
+            .field("kept", &self.kept.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Call {
+    /// The call for the full path to take over (a hot call that goes cold): the same call, its slots to release moved.
+    pub fn handed(&mut self) -> Call {
+        Call {
+            ch: self.ch,
+            end: self.end,
+            id: self.id,
+            rd_bytes: self.rd_bytes,
+            rd_handles: self.rd_handles,
+            rd_max_bytes: self.rd_max_bytes,
+            rd_max_handles: self.rd_max_handles,
+            deadline: self.deadline,
+            held: core::mem::take(&mut self.held),
+            kept: core::cell::Cell::new(false),
+            withdrawn: core::cell::Cell::new(false),
+        }
+    }
+
+    /// A call: its channel (the handle, and the end it names), its reply id, where its reply goes (the capacities within the message limits) and the slots held for its
+    /// request's handles.
+    pub fn new(
+        (ch, end, id): (Handle, kcore::object::ObjId, u64),
+        (rd_bytes, rd_handles): (u64, u64),
+        (max_bytes, max_handles): (usize, usize),
+        (deadline, held): (u64, Option<kcore::fbox::FBox<HeldSlots>>),
+    ) -> Call {
+        Call {
+            ch,
+            end,
+            id,
+            rd_bytes,
+            rd_handles,
+            deadline,
+            rd_max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
+            rd_max_handles: u16::try_from(max_handles).unwrap_or(u16::MAX),
+            kept: core::cell::Cell::new(false),
+            withdrawn: core::cell::Cell::new(false),
+            held,
+        }
+    }
+
+    /// The slots the request's handles left held (empty for a call with none).
+    pub fn held(&self) -> &[Handle] {
+        if self.withdrawn.get() {
+            return &[];
+        }
+        self.held.as_deref().map_or(&[], |h| &h.0)
+    }
+
+    /// The reply buffer's capacity in bytes.
+    pub fn max_bytes(&self) -> usize {
+        self.rd_max_bytes as usize
+    }
+
+    /// The reply handles buffer's capacity.
+    pub fn max_handles(&self) -> usize {
+        usize::from(self.rd_max_handles)
+    }
 }
 
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: every caller passes a constant offset whose four or eight bytes lie inside the fixed-size record it just copied in (the longest, offset 48, is in a record of 56 bytes)
@@ -996,7 +1130,7 @@ pub fn channel_call_send<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (caller, call): (u64, u64),
+    (caller, call, rec): (u64, u64, Option<u32>),
     a: [u64; 6],
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
@@ -1004,7 +1138,7 @@ pub fn channel_call_send<M: PhysMem>(
         objs,
         handles,
         (space, mem),
-        (caller, call),
+        (caller, call, rec),
         a,
         None,
         take_interrupt,
@@ -1018,17 +1152,16 @@ pub fn channel_call_send_staged<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (caller, call): (u64, u64),
+    (caller, call, rec): (u64, u64, Option<u32>),
     a: [u64; 6],
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
-    let r = call_record(space, mem, a[1])?;
     call_send_record(
         (objs, handles),
         (space, mem),
-        (caller, call),
-        (a, &r),
+        (caller, call, rec),
+        a,
         staged,
         take_interrupt,
     )
@@ -1039,17 +1172,25 @@ pub fn channel_call_send_staged<M: PhysMem>(
 fn call_send_record<M: PhysMem>(
     (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (caller, call): (u64, u64),
-    (a, r): ([u64; 6], &CallRecord),
+    (caller, call, rec): (u64, u64, Option<u32>),
+    a: [u64; 6],
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
     let ch = Handle(a[0]);
-    // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
+    let r = &call_record(space, mem, a[1])?;
+    // An interrupt already pending ends the call before anything is sent: nothing happened, which is NOT_DELIVERED (CALL3), so the call may be made again.
     if r.deadline != 0 && take_interrupt() {
-        return Err(Status::Interrupted);
+        return Err(Status::NotDelivered);
     }
-    call_send((objs, handles), space, mem, (ch, caller, call), r, staged)
+    call_send(
+        (objs, handles),
+        space,
+        mem,
+        (ch, caller, call, rec),
+        r,
+        staged,
+    )
 }
 
 /// Send `channel_call`'s request (after the record and the interrupt check): the rights, the bytes and handle words, the call's id, and the
@@ -1059,26 +1200,34 @@ fn call_send<M: PhysMem>(
     (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    (ch, caller, call): (Handle, u64, u64),
+    (ch, caller, call, rec): (Handle, u64, u64, Option<u32>),
     r: &CallRecord,
     staged: Option<crate::Staged>,
 ) -> Result<Call, Status> {
-    call_rights(objs, &*handles, ch)?;
-    let txid = call_write((objs, handles), space, mem, (ch, caller, call), r, staged)?;
+    let end = call_rights(objs, &*handles, ch)?;
+    let (id, held) = call_write(
+        (objs, handles),
+        space,
+        mem,
+        (ch, caller, call, rec),
+        r,
+        staged,
+    )?;
     // (from here until the call ends, a server that reads the request lends it the caller's priority: L22, by the donation graph's own call record)
-    Ok(call_of(ch, txid, r))
+    Ok(call_of((ch, end), id, r, held))
 }
 
-/// The request of `call_send`, made (`call_message`) and written on `ch` (`send_call`): its transaction id (the request's first four bytes). A frame of its own (KT13).
+/// The request of `call_send`, made (`call_message`) and written on `ch` (`send_call`): the call's reply id (CALL2: the kernel's, issued in the take that queues
+/// the request; no byte of the request is read for it). A frame of its own (KT13).
 #[inline(never)]
 fn call_write<M: PhysMem>(
     (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
     space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    (ch, caller, call): (Handle, u64, u64),
+    (ch, caller, call, rec): (Handle, u64, u64, Option<u32>),
     r: &CallRecord,
     staged: Option<crate::Staged>,
-) -> Result<u32, Status> {
+) -> Result<(u64, Option<kcore::fbox::FBox<HeldSlots>>), Status> {
     let (data, raw) = call_message(space, mem, r, staged)?;
     send_call(
         objs,
@@ -1086,22 +1235,30 @@ fn call_write<M: PhysMem>(
         mem.ledger(),
         ch,
         (&data, &raw),
-        (caller, call),
-    )?;
-    Ok(le32(&data, 0))
+        (caller, call, rec),
+    )
 }
 
-/// The call a sent request waits on: its channel, its transaction id and where its reply goes.
+/// The call a sent request waits on: its channel (the handle, and the end it names), its reply id and where its reply goes.
 #[inline(never)]
-fn call_of(ch: Handle, txid: u32, r: &CallRecord) -> Call {
+fn call_of(
+    (ch, end): (Handle, kcore::object::ObjId),
+    id: u64,
+    r: &CallRecord,
+    held: Option<kcore::fbox::FBox<HeldSlots>>,
+) -> Call {
     Call {
         ch,
-        txid,
+        end,
+        id,
         rd_bytes: r.rd_bytes,
         rd_handles: r.rd_handles,
-        rd_max_bytes: r.rd_max_bytes,
-        rd_max_handles: r.rd_max_handles,
+        rd_max_bytes: u32::try_from(r.rd_max_bytes).unwrap_or(u32::MAX),
+        rd_max_handles: u16::try_from(r.rd_max_handles).unwrap_or(u16::MAX),
         deadline: r.deadline,
+        held,
+        kept: core::cell::Cell::new(false),
+        withdrawn: core::cell::Cell::new(false),
     }
 }
 
@@ -1125,6 +1282,16 @@ fn call_record<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     ptr: u64,
 ) -> Result<CallRecord, Status> {
+    call_record_in(space, mem, ptr, true)
+}
+
+/// The record read; `request`: the request's sizes are checked against the limits (a resume sends nothing: its request fields are not read for anything, CALL3).
+fn call_record_in<M: PhysMem>(
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    ptr: u64,
+    request: bool,
+) -> Result<CallRecord, Status> {
     let rec = copy_from_user_in(space, mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
     let r = CallRecord {
         req_bytes: le64(&rec, 0),
@@ -1137,11 +1304,8 @@ fn call_record<M: PhysMem>(
         rd_max_handles: (le32(&rec, 44) as usize).min(MAX_MSG_HANDLES),
         deadline: le64(&rec, 48),
     };
-    if r.nbytes > MAX_MSG_BYTES || r.nhandles > MAX_MSG_HANDLES {
+    if request && (r.nbytes > MAX_MSG_BYTES || r.nhandles > MAX_MSG_HANDLES) {
         return Err(Status::TooBig);
-    }
-    if r.nbytes < 4 {
-        return Err(Status::InvalidArgs);
     }
     Ok(r)
 }
@@ -1152,15 +1316,16 @@ fn call_rights(
     objs: &ipc::Kobjs,
     handles: &dyn kcore::hview::Lookup,
     ch: Handle,
-) -> Result<(), Status> {
+) -> Result<kcore::object::ObjId, Status> {
     let (r, code) = ipc::resolve_with(objs, handles, ch, None, Rights::NONE, |o| o.kind_code())?;
+    // (WRONG_TYPE comes before ACCESS_DENIED: a socket with READ and WRITE is no channel to resume a call on)
+    if code != abi::info::kind::CHANNEL {
+        return Err(Status::WrongType);
+    }
     if !(r.rights.contains(Rights::READ) && r.rights.contains(Rights::WRITE)) {
-        if code != abi::info::kind::CHANNEL {
-            return Err(Status::WrongType);
-        }
         return Err(Status::AccessDenied);
     }
-    Ok(())
+    Ok(r.id)
 }
 
 /// The request's bytes and handle words (`call_bytes`, `call_handle_words`). A frame of its own (KT13).
@@ -1221,18 +1386,30 @@ fn send_call(
     jobs: &mut dyn JobsAt,
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
-    (caller, call): (kcore::sched::Tid, u64),
-) -> Result<(), Status> {
-    ipc::channel_write_from(
+    (caller, call, rec): (kcore::sched::Tid, u64, Option<u32>),
+) -> Result<(u64, Option<kcore::fbox::FBox<HeldSlots>>), Status> {
+    let via = kcore::observe::Via {
+        table: kcore::hview::Lookup::id(&*handles.table()),
+        handle: ch.0,
+    };
+    let list = crate::handle_list(raw)?;
+    // (the box that keeps the held slots is made before anything is sent: no allocation after the send)
+    let room = HeldSlots::room(list.len())?;
+    let id = ipc::channel_write_from(
         objs,
         handles.table(),
         ch,
         data,
-        &crate::handle_list(raw)?,
+        &list,
         jobs,
-        Some((caller, call)),
+        Some(kcore::observe::CallStart {
+            tid: caller,
+            call_no: call,
+            rec,
+            via,
+        }),
     )?;
-    Ok(())
+    Ok((id, HeldSlots::fill(room, list)))
 }
 
 /// The test that ends a call's sleep: the thread was killed or interrupted, or a reply with its transaction id (or the peer closing) is there. `table` is the
@@ -1247,16 +1424,86 @@ pub fn channel_call_ready(
         return true;
     }
     !matches!(
-        ipc::channel_peek(
-            reg,
-            table,
-            c.ch,
-            Some(c.txid),
-            c.rd_max_bytes,
-            c.rd_max_handles
-        ),
+        ipc::channel_peek(reg, table, c.ch, Some(c.id), c.max_bytes(), c.max_handles()),
         Err(ReadError::Status(Status::ShouldWait))
     )
+}
+
+/// `channel_call` is over, whichever way it ended (CALL2): its record is removed from the caller's end, with the wait's registration, and a reply no read took is
+/// freed (`ipc::call_end`). Nothing to do for a call whose end went or that ended already.
+pub fn channel_call_end<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    mem: &mut dyn MemAccess<M>,
+    c: &Call,
+) {
+    ipc::call_end(&mut objs.view(), c.end, c.id, mem.ledger());
+    objs.release_noted();
+}
+
+/// `channel_call_resume(channel, id, record)` (CALL3), its first half: the call the thread kept as `id` on `channel` taken off the end's parked list, and the call
+/// the reply half waits for again (`keeps` says whether this thread keeps `id` on that end: the thread's own array, which only the kernel can see; BAD_STATE when
+/// it does not, or when the end does not hold a parked call of this thread by that id). Nothing is sent and no byte of the record's request fields is read; its
+/// reply buffers are the ones the reply goes to. Returns what the donation graph needs (`kcore::ipc::Resumed`) and sets `call` (out of the result, so no frame holds both: KT13).
+#[inline(never)]
+pub fn channel_call_resume<M: PhysMem>(
+    (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    (me, ch, id, ptr): (kcore::sched::Tid, Handle, u64, u64),
+    keeps: impl FnOnce(kcore::object::ObjId) -> bool,
+    call: &mut Option<Call>,
+) -> Result<kcore::ipc::Resumed, Status> {
+    let end = resume_look((objs, handles), (space, mem), (ch, ptr), keeps, (id, call))?;
+    // (the call is the caller's only once it is registered again: a refusal leaves `call` empty and the call parked)
+    let via = kcore::observe::Via {
+        table: kcore::hview::Lookup::id(&*handles.table()),
+        handle: ch.0,
+    };
+    let resumed = resume_register(objs, (end, via), id, me);
+    if resumed.is_err() {
+        *call = None;
+    }
+    resumed
+}
+
+/// The call the resume waits on, set (a frame of its own: KT13).
+#[inline(never)]
+fn resume_call(
+    call: &mut Option<Call>,
+    chend: (Handle, kcore::object::ObjId),
+    id: u64,
+    r: &CallRecord,
+) {
+    *call = Some(call_of(chend, id, r, None));
+}
+
+/// `channel_call_resume`'s checks: the record read, the handle's end and whether the thread keeps the call there (a frame of its own: KT13).
+#[inline(never)]
+fn resume_look<M: PhysMem>(
+    (objs, handles): (&mut kcore::ipc::Kobjs, &mut Handles),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
+    (ch, ptr): (Handle, u64),
+    keeps: impl FnOnce(kcore::object::ObjId) -> bool,
+    (id, call): (u64, &mut Option<Call>),
+) -> Result<kcore::object::ObjId, Status> {
+    let r = call_record_in(space, mem, ptr, false)?;
+    let end = call_rights(objs, &*handles, ch)?;
+    if !keeps(end) {
+        return Err(Status::BadState);
+    }
+    resume_call(call, (ch, end), id, &r);
+    Ok(end)
+}
+
+/// The wait registered again on the parked call (a frame of its own: KT13).
+#[inline(never)]
+fn resume_register(
+    objs: &mut kcore::ipc::Kobjs,
+    (end, via): (kcore::object::ObjId, kcore::observe::Via),
+    id: u64,
+    me: kcore::sched::Tid,
+) -> Result<kcore::ipc::Resumed, Status> {
+    ipc::call_resume_via(&objs.view(), end, id, me, Some(via))
 }
 
 /// Whether `channel_call`'s reply half waits again after reply `r` (OSP4 part 3, review m4 and re-review A1): only for nothing to take (TIMED_OUT from
@@ -1275,7 +1522,7 @@ pub fn channel_call_reply<M: PhysMem>(
     handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     c: &Call,
-    take_interrupt: impl FnOnce() -> bool,
+    (interrupted, take_interrupt): (impl FnOnce() -> bool, impl FnOnce() -> bool),
 ) -> Reply {
     channel_call_reply_deferred(
         objs,
@@ -1284,7 +1531,7 @@ pub fn channel_call_reply<M: PhysMem>(
         c,
         &mut None,
         false,
-        take_interrupt,
+        (interrupted, take_interrupt),
     )
 }
 
@@ -1299,15 +1546,82 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
-    take_interrupt: impl FnOnce() -> bool,
+    (interrupted, take_interrupt): (impl FnOnce() -> bool, impl FnOnce() -> bool),
 ) -> Reply {
     let out = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
     match out {
-        Err((Status::TimedOut, ..)) if c.deadline != 0 && take_interrupt() => {
+        Err((Status::TimedOut, ..)) if c.deadline != 0 && interrupted() => {
+            call_interrupted(objs, handles, mem, c, take_interrupt)
+        }
+        other => channel_call_keep_failed(objs, c, other),
+    }
+}
+
+/// A `channel_call` interrupted (CALL3, OD421): the call is **withdrawn** when its server has not begun to read the request (its handles back in the slots held
+/// for them: NOT_DELIVERED, and nothing happened), and **parked** when it has (INTERRUPTED, the call's id in `a1`: the thread keeps it, and `channel_call_resume`
+/// waits for its reply again). The interrupt is consumed only when one of those is the answer: a reply that came (or the peer's close) is taken as it always was, and
+/// the interrupt stays pending for the next blocking call. A frame of its own (KT13).
+#[inline(never)]
+fn call_interrupted<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
+    mem: &mut dyn MemAccess<M>,
+    c: &Call,
+    take_interrupt: impl FnOnce() -> bool,
+) -> Reply {
+    let fate = ipc::call_interrupt(
+        &mut objs.view(),
+        handles.table(),
+        (c.end, c.id),
+        c.held(),
+        mem.ledger(),
+    );
+    objs.release_noted();
+    match fate {
+        ipc::Interrupt::Withdrawn => {
+            c.withdrawn.set(true);
+            take_interrupt();
+            fail(Status::NotDelivered)
+        }
+        ipc::Interrupt::Parked => {
+            take_interrupt();
+            c.kept.set(true);
+            Err((Status::Interrupted, Some(c.id), None))
+        }
+        // (a reply, or the peer gone: the take that follows finds it)
+        ipc::Interrupt::Take => fail(Status::TimedOut),
+        ipc::Interrupt::Ended => {
+            take_interrupt();
             fail(Status::Interrupted)
         }
-        other => other,
     }
+}
+
+/// A reply whose copy out failed with a status the caller can mend (a buffer that is not writable, a table with no room, no memory, a buffer too small) is **kept**:
+/// the reply stays staged in the call's record and the call is parked (CALL3), its id in `a3`, for `channel_call_resume` to take with buffers that work. Any other
+/// answer passes.
+pub fn channel_call_keep_failed(objs: &mut kcore::ipc::Kobjs, c: &Call, r: Reply) -> Reply {
+    if let Err((
+        Status::InvalidArgs | Status::Quota | Status::NoMemory | Status::BufferTooSmall,
+        ..,
+    )) = &r
+    {
+        if ipc::call_keep(&mut objs.view(), c.end, c.id) {
+            c.kept.set(true);
+        }
+    }
+    r
+}
+
+/// A reply that is staged for the caller and cannot be copied out now, and whose wait for the page of the buffer ended in an answer (the pager's failure, a peer
+/// that is gone, an interrupt): the call is **parked** (CALL3, the id in `a3`), so the caller can take the reply with `channel_call_resume` (the server has run the
+/// request, which is never sent twice, CR2) (NR1). `false`: the call has no reply staged (nothing is parked).
+pub fn channel_call_park(objs: &mut kcore::ipc::Kobjs, c: &Call) -> bool {
+    if ipc::call_keep(&mut objs.view(), c.end, c.id) {
+        c.kept.set(true);
+        return true;
+    }
+    false
 }
 
 /// `channel_call_reply_deferred`'s read of the reply (take, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's
@@ -1330,11 +1644,11 @@ fn call_reply_read<M: PhysMem>(
         pa,
         mem,
         c.ch,
-        Some(c.txid),
+        Some(c.id),
         c.rd_bytes,
-        c.rd_max_bytes,
+        c.max_bytes(),
         c.rd_handles,
-        c.rd_max_handles,
+        c.max_handles(),
         defer_out,
         // (a reply is read here, not a request: it lends nothing, L22)
         (deferred, &mut None),

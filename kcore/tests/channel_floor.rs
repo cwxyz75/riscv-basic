@@ -190,7 +190,7 @@ fn a_read_and_a_put_back_after_the_first_write_never_allocate() {
     let mut ans = Answer::new();
     ans.fit(w.own.reg.shared()).unwrap();
     let ask = hot::OnceAsk {
-        txid: None,
+        reply: None,
         max: (16, 0),
         calls_only: false,
     };

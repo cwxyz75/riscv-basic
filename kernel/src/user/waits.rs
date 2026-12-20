@@ -4,9 +4,6 @@ use super::*;
 use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
-/// The next call number of a full-path `channel_call` (U13: call ids need only be unique; the hot calls' own range has the top bit set, `hot::HOT_CALLS`).
-static NEXT_CALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
 /// An R point of the blocking calls (T177): make the calling thread known to the observers, with room for everything it can register or be woken by.
 /// Idempotent; no memory is `NoMemory` and nothing has changed.
 pub(super) fn admit_caller(cx: &mut super::call::CallCx) -> Result<(), ReplyErr> {
@@ -67,7 +64,8 @@ fn register_wait_kind(
         debug_assert!(false, "a thread registers only after it is admitted");
         return thread::Registered::Poll;
     };
-    if matches!(kind, ObsKind::Mask(_)) {
+    if matches!(kind, ObsKind::Mask(_) | ObsKind::Call(_)) {
+        // (CALL2: a call's wait is registered by the request's own take and kept until the call ends; the same look: registered, it stays)
         // (OLF5: a wait that goes round after a wake of another kind may still be listed: it stays listed, so no signal can fall between leaving and
         // joining again. The registration is still right: a match, a handle's removal and a destroyed object all unlink it)
         if objs.view().still_registered(rec) {
@@ -75,7 +73,7 @@ fn register_wait_kind(
             return thread::Registered::Yes;
         }
         // (unlinked: by a match since the look, whose word the registration below would clear? The next look takes it)
-        if objs.view().shared().obs_matched(rec).is_some() {
+        if matches!(kind, ObsKind::Mask(_)) && objs.view().shared().obs_matched(rec).is_some() {
             return thread::Registered::Met;
         }
     }
@@ -231,11 +229,25 @@ fn wait_report(seen: Result<u32, Status>, w: &ksys::ObjectWait) -> Reply {
 
 /// The futex buckets (L14): `max(64, next_pow2(16 * harts))` locks of class `Futex` (OD298), made once at boot (`init_futex_buckets`, after the harts are
 /// counted), a key to its bucket by hash. A bucket's lock is taken alone, except by `futex_requeue` (OF4), which holds two, the lower index first (the
-/// lock's instance is the bucket's index, and the checker admits two of the class only in ascending order). The count of requeues that moved a sleeper
-/// is beside them: a sleeper that looks for itself after one reads it (`kcore::futex`).
+/// lock's instance is the bucket's index, and the checker admits two of the class only in ascending order). A sleeper's place is a node in its thread's
+/// record (the thread record's `futex` node), so queueing one allocates nothing (NR10).
 pub(super) struct KBuckets {
     locks: &'static [klock::Spin<kcore::futex::Futexes, crate::lockcheck::Machine>],
-    epoch: kcore::sync::AtomicU64,
+}
+
+/// The futex nodes, reached by their names (`kcore::futex::Nodes`): an address turned back into the node it was made from.
+pub(super) struct KNodes;
+
+static NODES: KNodes = KNodes;
+
+impl kcore::futex::Nodes for KNodes {
+    fn node(&self, id: kcore::futex::NodeId) -> &kcore::futex::FutexNode {
+        // SAFETY: `id` names a node that is linked in a bucket whose lock the caller holds (or the one being linked or just unlinked in that hold): `FutexNode::id_of` exposed
+        // the address of a node in a thread's record (a heap box, `ThreadRec::futex`) that stays where it is for as long as the thread's record lives. A thread's `futex_wait` and
+        // `futex_lock_pi` do not return while their node is linked (the sleep ends only with the node unlinked, by a waker whose last touch is the node's state, or by the
+        // thread's own leave under the bucket's lock), and the node's `Drop` stops a record that is freed while linked. So the node is alive for every look the table makes.
+        unsafe { &*core::ptr::with_exposed_provenance::<kcore::futex::FutexNode>(id) }
+    }
 }
 
 /// The table, once `init_futex_buckets` has made it (a leaked allocation: it lives as long as the kernel).
@@ -260,24 +272,32 @@ pub(super) fn init_futex_buckets(harts: usize) {
     }
     let table = alloc::boxed::Box::leak(alloc::boxed::Box::new(KBuckets {
         locks: alloc::vec::Vec::leak(locks),
-        epoch: kcore::sync::AtomicU64::new(0),
     }));
     let was = FUTEX.swap(table, Ordering::AcqRel);
     assert!(was.is_null(), "the futex buckets are made once");
 }
 
 impl kcore::futex::Buckets for &'static KBuckets {
+    type N = KNodes;
+
+    fn nodes(&self) -> &KNodes {
+        &NODES
+    }
+
     fn count(&self) -> usize {
         self.locks.len()
+    }
+
+    /// The longest walk of a bucket's list of key heads this hart has made (`debug_stat` 411): one atomic of the hart's own record, written only by it.
+    fn walked(&self, steps: u32) {
+        crate::percpu::this()
+            .futex_walk_max
+            .fetch_max(steps, Ordering::Relaxed);
     }
 
     #[allow(clippy::indexing_slicing)] // INVARIANT: the table asks for b < count(), the slice's length
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut kcore::futex::Futexes) -> R) -> R {
         f(&mut self.locks[b].lock())
-    }
-
-    fn requeue_epoch(&self) -> &kcore::sync::AtomicU64 {
-        &self.epoch
     }
 }
 
@@ -311,29 +331,36 @@ fn futex_region<R>(f: impl FnOnce() -> R) -> R {
 /// `futex_wait(addr, expected, deadline, flags, bitset)` (S7b, SYSCALLS.md): sleep on the 32-bit word at `addr`
 /// if it still equals `expected`. The word is translated under the caller's `AS` lock and the thread queued (L14); the sleep holds nothing. The
 /// word is read again under the key's bucket lock, with no memory lock held, and the thread is queued in the same step, so a wake that
-/// follows a user-mode store (it takes the same bucket lock) is never lost. A requeue may move the sleeper to another futex: it keeps the
-/// `mark` the queueing returned, by which the table finds it again (`FutexTable::still_queued`).
+/// follows a user-mode store (it takes the same bucket lock) is never lost. The thread's place in the table is its own node (the thread record's `futex` node), so queueing
+/// allocates nothing and the call is never refused for memory (NR10); a requeue may move the node to another futex, and the node says where it is (`FutexTable::leave_at`).
 pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
     let who = thread::current() as u64;
     let deadline = a[2];
-    let (key, mark) = match futex_region(|| futex_wait_queue(a, who)) {
-        Ok(ksys::FutexCheck::Sleep { key, mark }) => (key, mark),
+    let Some(node) = own_futex_node(who) else {
+        return fail(Status::BadState); // (a kernel thread makes no futex call)
+    };
+    let key = match futex_region(|| futex_wait_queue(a, node)) {
+        Ok(ksys::FutexCheck::Sleep { key }) => key,
         Ok(ksys::FutexCheck::Done(status)) => return fail(status),
         Err(e) => return fail(e),
     };
     // sleep until woken (removed from the table), killed, or the deadline: not on the global queue,
     // only `futex_wake` and a kill wake this thread (by id)
     thread::wait_prepared(
-        || {
-            killed_now().is_some()
-                || interrupted_now()
-                || !futex_table().still_queued(key, mark, who)
-        },
+        || killed_now().is_some() || interrupted_now() || !node.is_queued(),
         || thread::Registered::Yes,
         deadline,
     );
     // still in the table: the deadline (or a kill) ended the wait: leave it
-    irq::off(|| ksys::futex_wait_report(&futex_table(), key, mark, who, take_interrupt))
+    irq::off(|| ksys::futex_wait_report(&futex_table(), key, node, take_interrupt))
+}
+
+/// The calling thread's futex node, armed for a wait (its record's, `None` for a kernel thread). The node is linked only while the thread is in a futex call, so
+/// it is free here.
+pub(super) fn own_futex_node(who: u64) -> Option<&'static kcore::futex::FutexNode> {
+    let node = thread::own_futex()?;
+    node.arm(who);
+    Some(node)
 }
 
 /// `futex_wait`'s translation under the memory locks (a session of its own, let go on return). A frame of its own (KT13).
@@ -345,12 +372,15 @@ fn futex_wait_resolved(
     a: [u64; 6],
 ) -> Result<ksys::FutexWord, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::futex_wait_resolve(s, own, &mut mem, me, (a, futex_table().bucket_count()))
+    ksys::futex_wait_resolve(s, own, &mut mem, me, a)
 }
 
 /// `futex_wait`'s translation and queueing (a frame of its own: KT13).
 #[inline(never)]
-fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
+fn futex_wait_queue(
+    a: [u64; 6],
+    node: &kcore::futex::FutexNode,
+) -> Result<ksys::FutexCheck, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
@@ -358,8 +388,7 @@ fn futex_wait_queue(a: [u64; 6], who: u64) -> Result<ksys::FutexCheck, Status> {
     Ok(ksys::futex_wait_enqueue(
         &futex_table(),
         &kmem::DirectMap,
-        me,
-        who,
+        node,
         &w,
     ))
 }
@@ -368,9 +397,11 @@ fn pi_status(e: kcore::pifutex::PiError) -> Status {
     match e {
         kcore::pifutex::PiError::BadState => Status::BadState,
         kcore::pifutex::PiError::NotOwner => Status::AccessDenied,
-        kcore::pifutex::PiError::NoMemory => Status::NoMemory,
-        // (the word changed under the call every time it looked: another hart keeps storing to it, SYSCALLS.md)
-        kcore::pifutex::PiError::Unsettled => Status::ShouldWait,
+        // (a word that kept changing under the call is no answer: the step is made again, `futex_lock_pi`'s and `futex_unlock_pi`'s loops, NR7)
+        kcore::pifutex::PiError::Unsettled => {
+            debug_assert!(false, "an unsettled word is made again, never answered");
+            Status::BadState
+        }
     }
 }
 
@@ -388,15 +419,19 @@ fn pi_owner_pid(s: &ksys::Shared, t: Tid) -> Option<u64> {
 
 /// Is thread `t` a live thread that may own the PI futex `key` that a thread of process `me` locks? A private futex's owner is a thread of `me`. A shared
 /// one's is a thread of a process that maps the word **writable** (OF4: the word is a lock the processes that write it share; a thread of one that
-/// could not write it is not lent a priority by it), asked of that process's space, which the call holds beside its own (T335 slice D: the pair of
-/// `pi_lock_section`). An owner in a process whose space is not held is `Recheck`: the call starts again holding that one.
-fn pi_owner_live(s: &ksys::Shared, held: &ksys::Spaces, t: Tid, me: u64, key: Key) -> Owner {
+/// could not write it is not lent a priority by it). That is read from the VMO's list of mappings under the family's lock (NR7, F5): the owner's thread
+/// names its process with no lock (`pi_owner_pid`), and no `AS` but the caller's is held, so there is no pair and no third process to recheck against.
+/// Called under the key's bucket lock (`FUTEX` is before `VMO` in the order).
+#[inline(never)]
+fn pi_owner_live(s: &ksys::Shared, t: Tid, me: u64, key: Key) -> Owner {
     match key {
         Key::Private { .. } => (pi_owner_pid(s, t) == Some(me)).into(),
         Key::Shared { vmo, offset } => match pi_owner_pid(s, t) {
             None => Owner::Gone,
-            Some(p) if held.holds(p) => ksys::futex_pi_maps_shared(held.get(p), vmo, offset).into(),
-            Some(_) => Owner::Recheck,
+            Some(p) => {
+                let mut mem = crate::vmofam::Session::local();
+                ksys::futex_pi_maps_shared(&mut mem, p, (vmo, offset)).into()
+            }
         },
     }
 }
@@ -420,136 +455,99 @@ fn pi_resolve(
 enum PiStep {
     /// `Some(true)` acquired, `Some(false)` queued, `None` a poll that would have had to wait.
     Done(Option<bool>),
-    /// The word names thread `t`, of a process whose space the step does not hold: nothing changed; start again holding its space.
-    Recheck(Tid),
+    /// The word changed under every try of the step (other threads kept storing to it): nothing changed; the call lets its locks go and makes the step again.
+    Unsettled,
 }
 
 /// The lock step of `futex_lock_pi`, under the key's bucket lock and the donation graph's.
 #[inline(never)]
 fn pi_lock_step(
-    (s, held): (&ksys::Shared, &ksys::Spaces),
+    s: &ksys::Shared,
     me: u64,
     w: &ksys::PiWord,
     who: Tid,
     deadline: u64,
 ) -> Result<PiStep, Status> {
+    let Some(node) = own_futex_node(who) else {
+        return Err(Status::BadState);
+    };
     let word = kmem::PhysWord(w.pa);
     let key = w.key;
-    let live = |t: Tid| pi_owner_live(s, held, t, me, key);
-    let r = futex_table().with_key(key, |f| {
-        let r = thread::pi_op(|d, sink| {
-            match f.pi.lock(d, &word, key, who, live, deadline != 0, sink) {
+    // (the answer for the owner the word names is asked once a step, not once a try: the step may go round its tries sixteen times against a word that keeps
+    // changing, and `refused` asks again; each ask opens the VMO family's section under the bucket lock)
+    let known = core::cell::Cell::new(None::<(Tid, Owner)>);
+    let live = |t: Tid| match known.get() {
+        Some((k, o)) if k == t => o,
+        _ => {
+            let o = pi_owner_live(s, t, me, key);
+            known.set(Some((t, o)));
+            o
+        }
+    };
+    // (waiters the call ends because the word and the record have come apart are woken as it goes, with the bucket lock held)
+    let r = futex_table().with_key(key, |f, n| {
+        thread::pi_op(|d, sink| {
+            let out = (sink, &mut thread::wake_many_quiet as &mut dyn FnMut(&[Tid]));
+            match f
+                .pi
+                .lock((n, d), &word, key, node, live, deadline != 0, out)
+            {
                 Ok(kcore::pifutex::Lock::Acquired) => Ok(PiStep::Done(Some(true))),
                 Ok(kcore::pifutex::Lock::WouldBlock) => Ok(PiStep::Done(None)),
                 Ok(kcore::pifutex::Lock::Blocked) => Ok(PiStep::Done(Some(false))),
-                Ok(kcore::pifutex::Lock::Recheck(t)) => Ok(PiStep::Recheck(t)),
+                Err(kcore::pifutex::PiError::Unsettled) => Ok(PiStep::Unsettled),
                 Err(e) => Err(e),
             }
-        });
-        // (waiters the call ended because the word and the record had come apart: woken with the bucket lock held)
-        f.pi.drain_wake_into(thread::wake_many_quiet);
-        r
-    });
-    match r {
-        Ok(outcome) => Ok(outcome),
-        Err(e) => Err(pi_status(e)),
-    }
-}
-
-/// The unlock step of `futex_unlock_pi`.
-#[inline(never)]
-fn pi_unlock_step(w: &ksys::PiWord, who: Tid) -> Result<(), Status> {
-    let word = kmem::PhysWord(w.pa);
-    let key = w.key;
-    let r = futex_table().with_key(key, |f| {
-        let r = thread::pi_op(|d, sink| match f.pi.unlock(d, &word, key, who, sink) {
-            Ok(kcore::pifutex::Unlock::Handed { to }) => {
-                // (the wake is issued with the bucket lock held, as `futex_wake` does)
-                thread::wake_many_quiet(&[to]);
-                Ok(())
-            }
-            Ok(kcore::pifutex::Unlock::Free) => Ok(()),
-            Err(e) => Err(e),
-        });
-        f.pi.drain_wake_into(thread::wake_many_quiet);
-        r
+        })
     });
     r.map_err(pi_status)
 }
 
-/// `futex_lock_pi`'s lock region (a frame of its own: KT13): the word translated (for writing), then the lock step. A private futex's
-/// owner is a thread of the caller's process: the caller's space alone. A shared one's may be a thread of another process, whose mapping of the word
-/// the step asks about (F5): the word's owner is read first through the caller's space, then the caller's space and the owner's process's are held as
-/// a pair, ascending (T335 slice D, SCHED-SMP-SPEC amendment of 2026-12-04 (a)); if under the bucket lock the word names an owner of a third process,
-/// the step changes nothing and the call starts again with that one; the `ksys::PI_RECHECKS`th such recheck answers RETRY (`ksys::pi_lock_rechecking`).
+/// The unlock step of `futex_unlock_pi`: `Ok(false)` when the word changed under every try (nothing changed: the call makes the step again).
 #[inline(never)]
-fn pi_lock_section(a: [u64; 6], who: Tid) -> Result<(Key, Option<bool>), Status> {
+fn pi_unlock_step(w: &ksys::PiWord, who: Tid) -> Result<bool, Status> {
+    let word = kmem::PhysWord(w.pa);
+    let key = w.key;
+    let r = futex_table().with_key(key, |f, n| {
+        thread::pi_op(|d, sink| {
+            let out = (sink, &mut thread::wake_many_quiet as &mut dyn FnMut(&[Tid]));
+            match f.pi.unlock((n, d), &word, key, who, out) {
+                Ok(kcore::pifutex::Unlock::Handed { to }) => {
+                    // (the wake is issued with the bucket lock held, as `futex_wake` does)
+                    thread::wake_many_quiet(&[to]);
+                    Ok(true)
+                }
+                Ok(kcore::pifutex::Unlock::Free) => Ok(true),
+                Err(kcore::pifutex::PiError::Unsettled) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+    });
+    r.map_err(pi_status)
+}
+
+/// `futex_lock_pi`'s lock region (a frame of its own: KT13): the caller's space held alone, the word translated (for writing), then the lock step. A private
+/// futex's owner is a thread of the caller's process; a shared one's may be a thread of any process that maps the word writable, which the step asks of the
+/// VMO's list of mappings (F5, NR7): the owner's space is never taken, so there is no pair and no recheck. `None`: the word kept changing under the step
+/// (`PiStep::Unsettled`) and nothing changed.
+#[inline(never)]
+fn pi_lock_section(a: [u64; 6], who: Tid) -> Result<Option<(Key, Option<bool>)>, Status> {
     let s = super::shared();
     let me = caller()?;
-    if a[2] & abi::futex_flags::SHARED == 0 {
-        // (a private futex's owner is asked of the caller's process only: never a recheck)
-        return match pi_lock_pair(s, (me, None), a, who)? {
-            (key, PiStep::Done(o)) => Ok((key, o)),
-            (_, PiStep::Recheck(_)) => Err(Status::BadState),
-        };
-    }
-    pi_lock_shared(s, me, a, who)
-}
-
-/// `pi_lock_section` of a shared futex: the owner read first, then the pair, the `ksys::PI_RECHECKS`th recheck answers RETRY (a frame of its own: KT13).
-#[inline(never)]
-fn pi_lock_shared(
-    s: &ksys::Shared,
-    me: u64,
-    a: [u64; 6],
-    who: Tid,
-) -> Result<(Key, Option<bool>), Status> {
-    let owner = pi_owner_now(s, me, a)?;
-    ksys::pi_lock_rechecking(owner, |o| {
-        Ok(match pi_lock_pair(s, (me, o), a, who)? {
-            (key, PiStep::Done(x)) => ksys::PiTry::Done((key, x)),
-            (_, PiStep::Recheck(t)) => ksys::PiTry::Recheck(pi_owner_pid(s, t)),
-        })
+    let mut held = AsLocks::one(s, me);
+    let w = pi_resolve((s, &mut held), me, a[0], a[2], true)?;
+    Ok(match pi_lock_step(s, me, &w, who, a[1])? {
+        PiStep::Done(o) => Some((w.key, o)),
+        PiStep::Unsettled => None,
     })
 }
 
-/// One try of a shared PI futex's lock: the caller's space and the owner's process's (`None`: the caller's alone) held as a pair, ascending, then the
-/// step (a frame of its own: KT13).
+/// A PI call whose step found the word changing under every try changed nothing: it posts the need to settle (`Need::Settle`, with its deadline) and answers the
+/// refusal carrier, and the trap's one remake loop passes a preemption point, ends the call on a kill, an interrupt or the deadline, and makes it again (NR7, NR9).
 #[inline(never)]
-fn pi_lock_pair(
-    s: &ksys::Shared,
-    (me, owner): (u64, Option<u64>),
-    a: [u64; 6],
-    who: Tid,
-) -> Result<(Key, PiStep), Status> {
-    let mut held = AsLocks::pair(s, me, owner.unwrap_or(me));
-    pi_lock_held((s, &mut held), me, a, who)
-}
-
-/// The process of the thread a shared PI futex's word names now (`None`: the word is free, poisoned or names no live thread), read through the caller's
-/// space alone before the pair is taken (a frame of its own: KT13).
-#[inline(never)]
-fn pi_owner_now(s: &ksys::Shared, me: u64, a: [u64; 6]) -> Result<Option<u64>, Status> {
-    let mut own = AsLocks::one(s, me);
-    let w = pi_resolve((s, &mut own), me, a[0], a[2], true)?;
-    let v = kcore::pifutex::Word::load(&kmem::PhysWord(w.pa));
-    Ok(match v & kcore::pifutex::OWNER_MASK {
-        0 => None,
-        t => pi_owner_pid(s, t),
-    })
-}
-
-/// `pi_lock_section` once the spaces are held (a frame of its own: KT13).
-#[inline(never)]
-fn pi_lock_held(
-    (s, held): (&ksys::Shared, &mut ksys::Spaces),
-    me: u64,
-    a: [u64; 6],
-    who: Tid,
-) -> Result<(Key, PiStep), Status> {
-    let w = pi_resolve((s, held), me, a[0], a[2], true)?;
-    let outcome = pi_lock_step((s, &*held), me, &w, who, a[1])?;
-    Ok((w.key, outcome))
+fn pi_unsettled(deadline: Option<u64>) -> Reply {
+    crate::vmofam::put_need(ksys::settle_need(deadline));
+    fail(ksys::refuse())
 }
 
 /// `futex_lock_pi(addr, deadline, flags)` (L23, SYSCALLS.md): own the lock word at `addr`, or wait for it while lending the caller's priority to its owner.
@@ -559,24 +557,46 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     let deadline = a[1];
     // translate the word (for writing), then, under its bucket lock and the donation graph's, take it, queue, or (a poll)
     // find it held. A poll is decided here and nothing is queued, so a hand-over cannot land between a queue and a cancel.
-    let step = futex_region(|| pi_lock_section(a, who)).map_err(|e| (e, None, None))?;
-    let (key, acquired) = step;
+    // (a word that other threads keep storing to is made again by the trap's remake loop, with every lock let go and a preemption point between the tries; NR7, NR9)
+    let (key, acquired) = match futex_region(|| pi_lock_section(a, who)) {
+        Ok(Some(step)) => step,
+        Ok(None) => return pi_unsettled(Some(deadline)),
+        Err(e) => return fail(e),
+    };
     match acquired {
         Some(true) => return Ok((None, None)),
         None => return fail(Status::TimedOut),
         Some(false) => {}
     }
-    thread::wait_prepared(
-        || {
-            killed_now().is_some()
-                || interrupted_now()
-                || !futex_table().with_key(key, |f| f.pi.still_waiting(who))
-        },
-        || thread::Registered::Yes,
-        deadline,
-    );
+    // (queued by the step, which armed it)
+    let Some(node) = thread::own_futex() else {
+        return fail(Status::BadState);
+    };
+    loop {
+        thread::wait_prepared(
+            || {
+                killed_now().is_some()
+                    || interrupted_now()
+                    || !node.is_queued()
+                    // (NR10: a change of this thread's effective priority marked its node: it files itself again, below)
+                    || node.is_stale()
+            },
+            || thread::Registered::Yes,
+            deadline,
+        );
+        // (woken to be filed again, with the wait not over: file, and sleep again for the same deadline)
+        // (the wait is over only if the node is out of the table or the call is ended: a mark that another thread's unlock has taken meanwhile is no end)
+        if !node.is_queued()
+            || killed_now().is_some()
+            || interrupted_now()
+            || thread::now_ns() >= deadline
+        {
+            break;
+        }
+        futex_region(|| pi_refile(key, node));
+    }
     // how it ended: the owner handed the lock over or died (an outcome waits for us), or we give up (a deadline, a kill, an interrupt)
-    let ended = futex_region(|| pi_ended(who, a[0], key));
+    let ended = futex_region(|| pi_ended(node, a[0], key));
     match ended {
         Some(kcore::pifutex::Outcome::Granted) => Ok((None, None)),
         Some(kcore::pifutex::Outcome::Died) => fail(Status::BadState),
@@ -585,11 +605,22 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     }
 }
 
+/// A queued PI waiter files itself again at its effective priority now (NR10): its node was marked when a change of priority reached the thread. Its own bucket's
+/// lock and the donation graph's, nothing else, so a change of priority never takes a second bucket lock.
+#[inline(never)]
+fn pi_refile(key: Key, node: &kcore::futex::FutexNode) {
+    futex_table().with_key(key, |f, n| thread::pi_op(|d, _| f.pi.refile((n, d), node)));
+}
+
 /// How the wait of `who` on the PI futex `key` (the word at `addr`) ended, with no `OBJ0` (a `SHARED` word too: it is only translated); if it gives up, it leaves the queue, and the last to leave
 /// clears the word's `WAITERS` bit (T258): the word is found first, **translated only**, under the caller's `AS` lock (the caller of a process that is
 /// going finds none: the bit stays, and the owner's next unlock falls to the kernel once), and the bucket lock and the donation graph's come after it.
 #[inline(never)]
-fn pi_ended(who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
+fn pi_ended(
+    node: &kcore::futex::FutexNode,
+    addr: u64,
+    key: Key,
+) -> Option<kcore::pifutex::Outcome> {
     let s = super::shared();
     let me = caller().ok();
     let own = me.map(|m| AsLocks::one(s, m));
@@ -603,27 +634,30 @@ fn pi_ended(who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
         _ => None,
     };
     let word = word.map(|w| kmem::PhysWord(w.pa));
-    futex_table().with_key(key, |f| {
-        if f.pi.still_waiting(who) {
-            thread::pi_op(|d, sink| f.pi.cancel(d, who, word.as_ref(), sink));
+    futex_table().with_key(key, |f, n| {
+        if node.is_queued() {
+            thread::pi_op(|d, sink| f.pi.cancel((n, d), node, word.as_ref(), sink));
             None
         } else {
-            f.pi.take_outcome(who)
+            kcore::pifutex::PiFutexes::take_outcome(node)
         }
     })
 }
 
-/// `futex_unlock_pi(addr, flags)`: hand the lock to the waiter with the best effective priority (waking it), or free it.
+/// `futex_unlock_pi(addr, flags)`: hand the lock to the waiter with the best effective priority (waking it), or free it. A word that other threads keep
+/// storing to is made again by the trap's remake loop (NR7, NR9), with every lock let go and a preemption point between the tries; a kill or `thread_interrupt` ends the call.
 pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     let who = thread::current();
-    futex_region(|| pi_unlock(a, who))
-        .map(|()| (None, None))
-        .map_err(|e| (e, None, None))
+    match futex_region(|| pi_unlock(a, who)) {
+        Ok(true) => Ok((None, None)),
+        Ok(false) => pi_unsettled(None),
+        Err(e) => fail(e),
+    }
 }
 
-/// `futex_unlock_pi`'s step (a frame of its own: KT13).
+/// `futex_unlock_pi`'s step (a frame of its own: KT13). `false`: the word kept changing and nothing changed.
 #[inline(never)]
-fn pi_unlock(a: [u64; 6], who: Tid) -> Result<(), Status> {
+fn pi_unlock(a: [u64; 6], who: Tid) -> Result<bool, Status> {
     let s = super::shared();
     let me = caller()?;
     let mut own = AsLocks::one(s, me);
@@ -669,10 +703,11 @@ fn pi_owner_ended(s: &ksys::Shared, (tid, pid): (Tid, u64), donor: Tid, key: Key
     let mut own = AsLocks::one(s, pid);
     let word = pi_word_of(s, &mut own, pid, key);
     let value = word.map(|w| kcore::pifutex::Word::load(&kmem::PhysWord(w.pa)));
-    let poison = futex_table().with_key(key, |f| {
-        let p = thread::pi_op(|d, sink| f.pi.owner_died_one(d, (tid, donor), key, value, sink));
-        f.pi.drain_wake_into(thread::wake_many_quiet);
-        p
+    let poison = futex_table().with_key(key, |f, n| {
+        thread::pi_op(|d, sink| {
+            let out = (sink, &mut thread::wake_many_quiet as &mut dyn FnMut(&[Tid]));
+            f.pi.owner_died_one((n, d), (tid, donor), key, value, out)
+        })
     });
     if let (true, Some(w)) = (poison, word) {
         // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The `AS` lock is held
@@ -834,25 +869,6 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
         };
     }
     super::pagers::pager_wait_page(need, in_call)
-}
-
-/// After a call that failed with RETRY because a page of a pager's VMO was not there (MM9): wait for the page, and make the call's answer
-/// what the wait came to: RETRY (the page is there now: nothing changed, call again; AC6) or the pager's failure status.
-pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
-    // (one load when no pager page was missing: the common case takes no lock)
-    if !crate::vmofam::need_pending() {
-        return;
-    }
-    let need = crate::vmofam::take_need();
-    let Some(need) = need else {
-        return;
-    };
-    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) {
-        return; // (the call went on without the page: nothing to wait for)
-    }
-    if let Err(status) = pager_wait(need, true) {
-        status_ret(frame, status);
-    }
 }
 
 /// Whether a port wait that found nothing ready sleeps: a deadline that has not passed, and no kill or interrupt pending.
@@ -1086,18 +1102,44 @@ fn port_wait_many_until(
 /// `channel_reply_wait(record, size)` on the full path (IPF1, OD364): the record read, the message written as `channel_write` writes it, then the wait
 /// of `port_wait_many` ([`reply_wait_wait`]). The write's errors come first and nothing is waited for; `a2` says whether the message was sent.
 pub(super) fn channel_reply_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let rw = match reply_wait_read(cx, a) {
-        Ok(rw) => rw,
-        Err(e) => return Err((e, Some(0), Some(0))),
-    };
-    let mut lent = None;
-    if let Err((e, _, _)) = super::trap::dispatch_free(cx, nr::CHANNEL_WRITE, rw.write, &mut lent) {
-        return Err((e, Some(0), Some(0)));
-    }
+    let wait = reply_wait_send(cx, a)?;
     // (the message is queued and this thread waits next: whoever it woke runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
-    reply_wait_wait(cx, rw.wait)
+    reply_wait_wait(cx, wait)
+}
+
+/// `channel_reply_wait`'s record read and its write half made: the wait half's arguments. The errors say the message was not sent (`a1`, `a2` 0). A frame of its own
+/// (KT13).
+#[inline(never)]
+fn reply_wait_send(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<[u64; 6], ReplyErr> {
+    let (n, args, wait) = match reply_wait_halves(cx, a) {
+        Ok(x) => x,
+        Err(e) => return Err((e, Some(0), Some(0))),
+    };
+    let mut lent = None;
+    if let Err((e, _, _)) = super::trap::dispatch_free(cx, n, args, &mut lent) {
+        return Err((e, Some(0), Some(0)));
+    }
+    if let Some(tag) = lent {
+        // (the reply is staged: what its reader was lent goes back)
+        thread::pi_call_replied(tag.tid as Tid, tag.call_no);
+    }
+    Ok(wait)
+}
+
+/// The record of `channel_reply_wait` split in its halves: the write half's call and arguments, and the wait half's. A frame of its own (KT13).
+#[inline(never)]
+fn reply_wait_halves(
+    cx: &mut super::call::CallCx,
+    a: [u64; 6],
+) -> Result<(usize, [u64; 6], [u64; 6]), Status> {
+    match &reply_wait_read(cx, a) {
+        // (CALL2: a record with a reply id answers that call: the write half is a `channel_reply`)
+        Ok(rw) if rw.reply_id != 0 => Ok((nr::CHANNEL_REPLY, rw.reply_args(), rw.wait)),
+        Ok(rw) => Ok((nr::CHANNEL_WRITE, rw.write, rw.wait)),
+        Err(e) => Err(*e),
+    }
 }
 
 /// The record of `channel_reply_wait` (a frame of its own: KT13).
@@ -1110,15 +1152,15 @@ fn reply_wait_read(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<ksys::Re
 }
 
 /// The wait half of a `channel_reply_wait` whose message **was sent**: `port_wait_many`, its answer with `a2` 1. Nothing past this point may answer
-/// RETRY (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
+/// a refusal (the call would be made again and the message sent twice): a page of the packet buffer that a pager has not supplied, or that a walk holds off,
 /// is waited for **here** and the wait made again.
 pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let r = loop {
         let r = port_wait_many(cx, a);
-        if !matches!(&r, Err((Status::Retry, _, _))) {
+        if !refused_with_need(&r) {
             break r;
         }
-        match reply_wait_page() {
+        match need_wait_in_call() {
             Ok(()) => {}
             Err(e) => break Err((e, None, None)),
         }
@@ -1130,57 +1172,230 @@ pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
     }
 }
 
-/// The page a RETRY of the wait half asked for, waited for as the trap's own retries wait (`trap::fence_restart`, `pager_after_call`). `Ok`: look again.
+/// What a refusal (the carrier, `ksys::refuse`, with its need posted) of a call that **cannot be made again** (its request was sent: `channel_call`'s reply half, `channel_reply_wait`'s wait half) asked for, waited for
+/// with the thread's own need, as the trap's remake loop waits (`trap::need_restart`): a page of a pager's VMO, a walk's fence, a bounded look's preemption point,
+/// the end of a REPLACE that holds the range a copy meets (NR6).
+/// `Ok`: look again. `Err`: the call's answer (the pager's failure, INTERRUPTED for an interrupt or a kill). A refusal with **no need** is a bug (a copy that stops
+/// for a page, a fence or a look always posts one, and the caller checks for one): it is BAD_STATE (the kernel has no IO_ERROR status) (NR1).
 #[inline(never)]
-fn reply_wait_page() -> Result<(), Status> {
+fn need_wait_in_call() -> Result<(), Status> {
     let Some(need) = crate::vmofam::take_need() else {
-        // (a RETRY with no need noted names nothing to wait for: it is the call's answer, as it is `port_wait_many`'s, never a spin)
-        return Err(Status::Retry);
+        debug_assert!(
+            false,
+            "a refusal after a request was sent, with no need posted (NR1)"
+        );
+        return Err(Status::BadState);
     };
-    if need.pager == kcore::aspace::LOOK_PAGER {
-        crate::irq::window();
-        if super::lifecycle::killed_now().is_some() {
-            super::calls::look_abandon(need.vmo, need.page);
-            return Err(Status::Interrupted);
-        }
-        Ok(())
-    } else if need.pager == kcore::aspace::FENCE_PAGER {
-        if super::fence::wait(need) {
+    match need.kind() {
+        kcore::aspace::NeedKind::Look => {
+            crate::irq::window();
+            if super::lifecycle::killed_now().is_some() {
+                super::calls::look_abandon(need.vmo, need.page);
+                return Err(Status::Interrupted);
+            }
             Ok(())
-        } else {
-            Err(Status::Interrupted)
         }
-    } else {
-        pager_wait(need, true)
+        kcore::aspace::NeedKind::Fence => {
+            if super::fence::wait(need) {
+                Ok(())
+            } else {
+                Err(Status::Interrupted)
+            }
+        }
+        kcore::aspace::NeedKind::Page => {
+            pager_wait(need, true)?;
+            // (a wait cut short by a kill is `Ok`: the thread is ending, and the call is not made again for it)
+            if super::lifecycle::killed_now().is_some() {
+                return Err(Status::Interrupted);
+            }
+            Ok(())
+        }
+        // (NR6: a copy into or out of a range a REPLACE of the caller's own space holds: wait for the REPLACE's end, lending it the priority, and copy again. A
+        // kill ends the thread; an interrupt answers INTERRUPTED, as for any wait of the call)
+        kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            match super::spaceop::wait(pid, token, true) {
+                super::spaceop::Waited::Remake => Ok(()),
+                super::spaceop::Waited::Interrupted | super::spaceop::Waited::Killed => {
+                    Err(Status::Interrupted)
+                }
+                // (the REPLACE is the caller's own call: never reached, and a sleep for itself would never end)
+                super::spaceop::Waited::Own => Err(Status::BadState),
+            }
+        }
+        // (a PI call's need: the futex calls send no request and wait for no reply, so none reaches this wait)
+        kcore::aspace::NeedKind::Settle { .. } | kcore::aspace::NeedKind::Stale => {
+            debug_assert!(
+                false,
+                "a settle or stale need after a request was sent (NR9)"
+            );
+            Err(Status::BadState)
+        }
     }
+}
+
+/// Did a call that **cannot be made again** answer the refusal carrier with a need posted (`ksys::refuse`, NR9)? Then `need_wait_in_call` waits for it.
+fn refused_with_need(r: &Reply) -> bool {
+    matches!(r, Err((s, _, _)) if *s == ksys::refuse()) && crate::vmofam::need_pending_mine()
 }
 
 /// `channel_call(channel, record)` with no `OBJ0` (ORG4): the request sent, the reply waited for and taken.
 pub(super) fn channel_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     // (T215: a big request is copied in before the table's lock, a big reply is copied out after it)
     let staged = super::trap::stage_call_in(a);
-    let r = channel_call_inner(cx, a, staged);
-    // the call is over, whichever way: the priority it lent to the server that read its request goes back (L22; DC1: one take of the donation graph, so after it no
-    // donation for this call can be made)
+    let mut call = None;
+    let r = channel_call_inner(cx, a, staged, &mut call);
+    // the call is over, whichever way: its record is removed from the caller's end (with the wait's registration, and a reply no read took freed: CALL2), and the
+    // priority it lent to the server that read its request goes back (L22; DC1: one take of the donation graph, so after it no donation for this call can be made)
+    if let Some(call) = call {
+        call_finish(cx, &call);
+    }
     let me = thread::current();
     thread::push_owed(); // (the server the request woke for a hand-off is on this hart: if the caller did not block, other harts are offered it, L24)
     thread::pi_call_end(me);
     r
 }
 
+/// `channel_call_resume(channel, id, record)` (CALL3): wait again for the reply of a call this thread kept (INTERRUPTED after its server read the request, or a
+/// reply that could not be copied out), and take it into the record's reply buffers. Nothing is sent. BAD_STATE for an id the thread does not keep on that channel.
+/// The call is the thread's in the donation graph again (at the number it had), and lends to the thread that read its request again; the end is `channel_call`'s.
+pub(super) fn channel_call_resume(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let mut call = None;
+    let r = resume_inner(cx, a, &mut call);
+    // (a resumed call ends, or is kept again, as `channel_call`'s: only a call that was registered again is in `call`)
+    if let Some(call) = call {
+        call_finish(cx, &call);
+    }
+    let me = thread::current();
+    thread::push_owed();
+    thread::pi_call_end(me);
+    r
+}
+
+/// The resume's work up to the reply (a frame of its own: KT13): admitted, the call found and registered again, the donation graph told, the reply waited for. The
+/// wait registers on the record again, in the sleep, which also looks first: a reply that came while the call was parked is taken at once.
+#[inline(never)]
+fn resume_inner(cx: &mut super::call::CallCx, a: [u64; 6], call: &mut Option<ksys::Call>) -> Reply {
+    admit_caller(cx)?;
+    let me = thread::current();
+    let resumed = resume_begin(cx, me, a, call).map_err(|e| (e, None, None))?;
+    thread::pi_call_resume(me, resumed.call_no, resumed.reader.unwrap_or(0));
+    match call.as_ref() {
+        Some(c) => call_reply(cx, c),
+        None => Err((Status::BadState, None, None)),
+    }
+}
+
+/// The first half of a resume: the record's reply buffers, the end the channel names, the thread's array and the end's list of parked calls (the call off both).
+/// A frame of its own (KT13).
+#[inline(never)]
+fn resume_begin(
+    cx: &mut super::call::CallCx,
+    me: Tid,
+    a: [u64; 6],
+    call: &mut Option<ksys::Call>,
+) -> Result<kcore::ipc::Resumed, Status> {
+    let (mut objs, caller) = cx.split();
+    let _ht = super::htlocks::TableLocks::of_cell(caller.handles);
+    let mut handles = ksys::Handles::new(caller.handles);
+    let mut space = ksys::Spaces::of_cell(caller.aspace);
+    let mut mem = crate::vmofam::Session::call();
+    let id = a[1];
+    let mut ended = None;
+    let resumed = ksys::channel_call_resume(
+        (&mut objs, &mut handles),
+        &mut space,
+        &mut mem,
+        (me, Handle(a[0]), id, a[2]),
+        |end| {
+            ended = Some(end);
+            thread::keeps_call(end, id)
+        },
+        call,
+    );
+    // (the thread's array and the end's list agree: the end's said yes, so this call is no longer parked anywhere. An end that does not hold the call any more (a close of
+    // the handle abandoned it) is a stale entry of the array: it goes too, so a live call is never pushed out for it)
+    if let Some(end) = ended {
+        if resumed.is_ok() || resumed == Err(Status::BadState) {
+            thread::unpark_call(end, id);
+        }
+    }
+    resumed
+}
+
 fn channel_call_inner(
     cx: &mut super::call::CallCx,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
+    made: &mut Option<ksys::Call>,
 ) -> Reply {
     // (before anything is sent: the wait below registers without allocating)
     admit_caller(cx)?;
-    let call = call_send_free(cx, a, staged)?;
+    let call = made.insert(call_send_free(cx, a, staged)?);
     // (the request is queued and this thread blocks next: the server it wakes, made now, runs on this hart, L24)
     super::wake::ask_sync_wake();
     cx.wake_now();
-    // Wait for the reply with that transaction id (or the peer closing, or the deadline).
-    call_reply(cx, &call)
+    // Wait for the reply to this call (or the peer closing, or the deadline).
+    call_reply(cx, call)
+}
+
+/// The call is over on the full path, whichever way (a frame of its own: KT13): a call that was **kept** (parked: INTERRUPTED after its server read the request, or
+/// a reply that could not be copied out) stays in its end's map and in the thread's array of four, and its request's slots are freed (it can no longer be
+/// withdrawn); the fifth the thread keeps ends the oldest. Any other call's record is removed.
+#[inline(never)]
+pub(super) fn call_finish(cx: &mut super::call::CallCx, call: &ksys::Call) {
+    if !call.kept.get() {
+        call_end_free(cx, call);
+        return;
+    }
+    release_held(cx, call.held());
+    let parked = thread::park_call(kcore::parkedset::ParkedRef {
+        end: call.end,
+        id: call.id,
+    });
+    let Ok(pushed) = parked else {
+        // (no memory for the thread's array: the call is not kept, and its record goes; a resume of its id is BAD_STATE)
+        let mut objs = cx.objs();
+        let mut mem = crate::vmofam::Session::call();
+        ipc::call_end(&mut objs.view(), call.end, call.id, mem.ledger());
+        objs.release_noted();
+        return;
+    };
+    if let Some(old) = pushed {
+        // (the call a fifth park pushed out: its record goes, its reply is freed with its handles closed, and a later reply to it is CALLER_GONE)
+        let mut objs = cx.objs();
+        let mut mem = crate::vmofam::Session::call();
+        ipc::call_end(&mut objs.view(), old.end, old.id, mem.ledger());
+        objs.release_noted();
+    }
+    if let Some(p) = thread::own_part() {
+        p.set_kept(call.id);
+    }
+}
+
+/// The call's end on the full path: its record out of the caller's end (`ksys::channel_call_end`), and its request's slots freed. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn call_end_free(cx: &mut super::call::CallCx, call: &ksys::Call) {
+    {
+        let mut objs = cx.objs();
+        let mut mem = crate::vmofam::Session::call();
+        ksys::channel_call_end(&mut objs, &mut mem, call);
+    }
+    release_held(cx, call.held());
+}
+
+/// The slots a call's request held for its handles, freed (the call can no longer be withdrawn: it ended or was parked). Under the caller's `HT` alone; a slot that was
+/// restored (a withdraw) or is already free is left as it is. Nothing for a call with no handles.
+#[inline(never)]
+pub(super) fn release_held(cx: &mut super::call::CallCx, held: &[Handle]) {
+    if held.is_empty() {
+        return;
+    }
+    let (_, caller) = cx.split();
+    caller.handles.with_table_mut(|t| {
+        for &h in held {
+            t.release_held(h);
+        }
+    });
 }
 
 /// The request half of `channel_call`: the call is this thread's in the donation graph **before** its request is queued (a hot read takes no `OBJ0`, so it could
@@ -1193,8 +1408,8 @@ fn call_send_free(
     staged: Option<ksys::Staged>,
 ) -> Result<ksys::Call, ReplyErr> {
     let me = thread::current();
-    let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
-    thread::pi_call_begin(me, id);
+    // (the call's number is the thread's own next: a counter in its donation node, CALL2)
+    let id = thread::pi_call_begin(me);
     call_send_held(cx, (me, id), a, staged).inspect_err(|_| thread::pi_call_end(me))
 }
 
@@ -1215,12 +1430,26 @@ fn call_send_held(
         &mut objs,
         &mut handles,
         (&mut space, &mut mem),
-        (me, id),
+        // (the wait's record: the request's own take registers it on the caller's end, CALL2)
+        (me, id, thread::obs_rec(me)),
         a,
         staged,
         take_interrupt,
     )
     .map_err(|e| (e, None, None))
+}
+
+/// The reply held for the caller, copied out and committed (OD161), a copy that failed after the claim kept for a resume (CALL3): the reply is back in the record
+/// and the call parked. A frame of its own (KT13).
+#[inline(never)]
+fn call_copied(cx: &mut super::call::CallCx, call: &ksys::Call, d: ksys::Deferred) -> Reply {
+    crate::chaos::point(crate::chaos::Point::CopyOut);
+    let r = super::trap::finish_read_free(cx, d, &mut None).unwrap_or(Err((
+        Status::BadState,
+        None,
+        None,
+    )));
+    ksys::channel_call_keep_failed(&mut cx.objs(), call, r)
 }
 
 /// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
@@ -1241,25 +1470,26 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         if let Some(d) = deferred {
             // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
             // read, so the commit always answers)
-            crate::chaos::point(crate::chaos::Point::CopyOut);
-            r = super::trap::finish_read_free(cx, d, &mut None).unwrap_or(Err((
-                Status::BadState,
-                None,
-                None,
-            )));
+            r = call_copied(cx, call, d);
         } else if again {
             wait = true;
             continue;
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
-        if matches!(&r, Err((Status::Retry, _, _))) {
-            if let Some(need) = crate::vmofam::take_need() {
-                // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
-                thread::pi_call_end(me);
-                match pager_wait(need, true) {
-                    Ok(()) => continue,
-                    Err(e) => return Err((e, None, None)),
+        if refused_with_need(&r) {
+            // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
+            thread::pi_call_end(me);
+            match need_wait_in_call() {
+                Ok(()) => continue,
+                // (the reply is staged: the call is parked for `channel_call_resume`, as for a copy that failed, so the request that was run is not lost, NR1)
+                Err(e) => {
+                    let parked = ksys::channel_call_park(&mut cx.objs(), call);
+                    debug_assert!(
+                        parked,
+                        "a reply staged for the caller could not be kept (NR1)"
+                    );
+                    return Err((e, None, None));
                 }
             }
         }
@@ -1285,10 +1515,11 @@ fn call_sleep(cx: &mut super::call::CallCx, call: &ksys::Call, me: Tid) {
             let _g = cell.lock();
             ksys::channel_call_ready(reg, cell.held_ref(), call, false)
         },
-        || register_wait_kind(&mut objs, &handles, me, call.ch, ObsKind::Call(call.txid)),
+        || register_wait_kind(&mut objs, &handles, me, call.ch, ObsKind::Call(call.id)),
         call.deadline,
     );
-    forget_wait(&mut objs, me);
+    // (the registration stays until the call ends: `call_end_free`; only the room the sleep gave back is made again)
+    awake(&mut objs);
 }
 
 /// The take of `call_reply`: the reply into the caller's buffers (or claimed for the copy after), and whether the wait goes round again.
@@ -1310,7 +1541,7 @@ fn call_take(
         call,
         deferred,
         true,
-        take_interrupt,
+        (interrupted_now, take_interrupt),
     );
     let again = ksys::channel_call_waits_again(
         caller.aspace.killed().is_some(),

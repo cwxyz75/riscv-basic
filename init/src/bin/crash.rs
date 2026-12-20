@@ -43,6 +43,31 @@ pub fn app_main() -> i32 {
             // SAFETY: deliberately invalid; the kernel must stop this thread for its exception channel.
             unsafe { asm!("csrr t0, sstatus") };
         }
+        87 => {
+            // T384: a program whose job gets the code-creation policy (`MAKE_EXEC`) after it started: it says it is ready, and for every message it is sent (the first
+            // carries a VMO handle, which it keeps) it writes one byte into that VMO with `vmo_write` and answers the call's status as four bytes
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            let mut vmo = 0u64;
+            loop {
+                rt::sys::object_wait(
+                    rt::BOOTSTRAP,
+                    rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+                    u64::MAX,
+                );
+                let (mut byte, mut got) = ([0u8; 1], [0u64; 1]);
+                let r =
+                    rt::sys::channel_read(rt::BOOTSTRAP, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 1);
+                if r.status != 0 {
+                    return 100;
+                }
+                if r.a2 == 1 {
+                    vmo = got[0];
+                }
+                let w = rt::sys::vmo_write(vmo, 0, byte.as_ptr(), 1);
+                let answer = w.status.to_le_bytes();
+                rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+            }
+        }
         5 => {
             // an instruction user mode may not run
             // SAFETY: as above.
@@ -166,6 +191,22 @@ pub fn app_main() -> i32 {
             loop {
                 core::hint::spin_loop();
             }
+        }
+        3010 => {
+            // NR3: a supplier with a pager of its own to supply (the suite's): it says it is ready, takes `[pager, destination, source]` in one message and supplies
+            // 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code (the suite kills it while it waits)
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(
+                rt::BOOTSTRAP,
+                rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+                u64::MAX,
+            );
+            let (mut byte, mut got) = ([0u8; 1], [0u64; 3]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 3);
+            if r.status != 0 || r.a2 != 3 {
+                return 100;
+            }
+            return rt::sys::pager_supply(got[0], got[1], 0, 1024 * 4096, got[2], 0).status;
         }
         80 => {
             // spin calling `clock_get` (L12c: a hart running this should take no big kernel lock for it)
@@ -676,9 +717,9 @@ pub fn app_main() -> i32 {
                 if rd != 0 {
                     return 40 + rd.unsigned_abs() as i32;
                 }
-                // (RETRY: another worker's decommit of the same VMO is under way, the control's case; the next round tries again)
+                // (another worker's decommit of the same VMO may be under way: the call waits for it inside the kernel)
                 let d = rt::sys::vmo_decommit(v, 0, PAGES * 4096).status;
-                if d != 0 && d != rt::abi::status::Status::Retry as i32 {
+                if d != 0 {
                     return 70 + d.unsigned_abs() as i32;
                 }
                 n = n.wrapping_add(1);
@@ -842,7 +883,8 @@ pub fn app_main() -> i32 {
                 for _ in 0..32 {
                     let w = rt::sys::socket_write(pair.a1 as u64, block.as_ptr(), block.len());
                     if w.status != 0 {
-                        return if w.status == -15 {
+                        // (NR14: the pair holds unread bytes, so the refusal for the quota is SHOULD_WAIT: a read would make room)
+                        return if w.status == -15 || w.status == -6 {
                             (queued / 1024) as i32
                         } else {
                             -2
@@ -915,6 +957,9 @@ pub fn app_main() -> i32 {
         // KLIM4 follow-up: threads with a stack of more than one slice of page tables (130 MiB: `ksys::TABLE_CHUNK_PAGES` is 128 MiB), made and ended three times:
         // the tables are built and freed in slices; 0 when each ran and ended, 900 + the step otherwise
         172 => return big_stack_threads(),
+        // NR5: a stranger that unmaps a range of its parent's space on command (the parent's process handle comes with a 16-byte record, address and length): it says
+        // `r` when it has the handle, then, on a byte from the parent, makes the call once and says its status on the channel
+        173 => return space_unmapper(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -1220,6 +1265,7 @@ fn hostile_driver() -> i32 {
                     status: 0,
                     a1: 0,
                     a2: 0,
+                    a3: 0,
                 }
             }
             5 => {
@@ -1237,6 +1283,7 @@ fn hostile_driver() -> i32 {
                     status: 0,
                     a1: v as usize,
                     a2: 0,
+                    a3: 0,
                 }
             }
             6 => {
@@ -1262,6 +1309,7 @@ fn hostile_driver() -> i32 {
                     status,
                     a1: ok,
                     a2: 0,
+                    a3: 0,
                 }
             }
             _ => return 0,
@@ -2701,6 +2749,7 @@ fn socket_hand() -> i32 {
     };
     let mut kept = 0u64;
     let mut sent = 0u64; // (the stream offset of the next 'P' byte)
+    let mut hash = 2_166_136_261u32; // (FNV-1a's offset basis: the running hash of 'Q')
     loop {
         let w = rt::sys::object_wait(rt::BOOTSTRAP, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
         let mut m = [0u8; 8];
@@ -2767,6 +2816,33 @@ fn socket_hand() -> i32 {
                 }
                 reply(b'R', total, 0, 0, None);
             }
+            b'Q' => {
+                // (NR15) like 'R', but the bytes are folded into a running FNV-1a hash that the answer carries, and the answer's status is how the
+                // last read ended (0: nothing more now; PEER_CLOSED: the far end is closed and the queue is empty), so a test checks that
+                // every byte arrived in order and how the stream ended
+                let mut buf = [0u8; 1024];
+                let mut total = 0u32;
+                let mut last = 0i32;
+                loop {
+                    let r = rt::sys::socket_read(kept, buf.as_mut_ptr(), 1024);
+                    if r.status != 0 {
+                        last = if r.status as i32 == rt::abi::status::Status::ShouldWait.code() {
+                            0
+                        } else {
+                            r.status as i32
+                        };
+                        break;
+                    }
+                    if r.a1 == 0 {
+                        break;
+                    }
+                    for &b in &buf[..r.a1] {
+                        hash = (hash ^ u32::from(b)).wrapping_mul(16_777_619);
+                    }
+                    total += r.a1 as u32;
+                }
+                reply(b'Q', total, last, hash, None);
+            }
             b'P' => {
                 // (T266) like 'W', but the bytes are the stream pattern at their offset (`stream_byte`), so the reader can check every byte
                 let mut block = [0u8; 1024];
@@ -2816,13 +2892,13 @@ fn hand_send_messages(ch: u64, n: u8) {
         for (o, b) in buf[..len].iter_mut().enumerate() {
             *b = msg_byte(i, o);
         }
-        if !send_with_two_events(ch, &buf[..len]) {
+        if !send_with_two_events(ch, 0, &buf[..len]) {
             break;
         }
     }
 }
 
-/// T266, the socket hand's 'S': serve `channel_call`s on `ch` until the peer closes: a request is (txid, i); the reply is message i with the
+/// T266, the socket hand's 'S': serve `channel_call`s on `ch` until the peer closes: a request is (txid, i); the reply (by the request's reply id) is message i with the
 /// txid in its first four bytes, and two fresh events. (Not inlined, as `hand_send_messages`.)
 #[inline(never)]
 fn hand_serve_calls(ch: u64) {
@@ -2844,7 +2920,7 @@ fn hand_serve_calls(ch: u64) {
             *b = msg_byte(i, o);
         }
         buf[..4].copy_from_slice(&req[..4]);
-        if !send_with_two_events(ch, &buf[..len]) {
+        if !send_with_two_events(ch, r.a3 as u64, &buf[..len]) {
             return;
         }
     }
@@ -2852,7 +2928,7 @@ fn hand_serve_calls(ch: u64) {
 
 /// Write `bytes` with two fresh events on `ch`, waiting out a full queue or a job at its limit. False when the peer has closed (or
 /// the events cannot be made).
-fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
+fn send_with_two_events(ch: u64, reply_id: u64, bytes: &[u8]) -> bool {
     use rt::abi::signals as sig;
     let (a, b) = (rt::sys::event_create(), rt::sys::event_create());
     if a.status != 0 || b.status != 0 {
@@ -2860,8 +2936,13 @@ fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
     }
     let hs = [a.a1 as u64, b.a1 as u64];
     loop {
-        let w = rt::sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2);
-        if w.status == 0 {
+        // (a reply, when `reply_id` is not 0: a call that has ended answers CALLER_GONE and closes the handles, which is the end of this one)
+        let w = if reply_id == 0 {
+            rt::sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2)
+        } else {
+            rt::sys::channel_reply(ch, reply_id, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2)
+        };
+        if w.status == 0 || w.status == rt::abi::status::Status::CallerGone as i32 {
             return true;
         }
         use rt::abi::status::Status as St;
@@ -2967,21 +3048,15 @@ fn replace_while_siblings_read() -> i32 {
         if !spin_until(&R_PASSES, passes + 2) {
             return 920;
         }
-        let r = loop {
-            let r = rt::sys::process_map(
-                me,
-                vmo,
-                X,
-                0,
-                R_PAGES * 4096,
-                1 | rt::abi::map_flags::REPLACE,
-            );
-            // (RETRY: the workers faulted the old pages back in faster than the call could clear them; nothing changed, so again)
-            if r.status != rt::abi::status::Status::Retry.code() {
-                break r;
-            }
-            rt::sys::thread_yield();
-        };
+        // (the workers fault the old pages back in while the call clears them: the kernel waits for them and goes on inside the call, OD419)
+        let r = rt::sys::process_map(
+            me,
+            vmo,
+            X,
+            0,
+            R_PAGES * 4096,
+            1 | rt::abi::map_flags::REPLACE,
+        );
         if r.status != 0 {
             return 913;
         }
@@ -3032,6 +3107,33 @@ fn cloned_signaller() -> i32 {
 /// status is `thread_set_sched`'s, or a refused sleep's); `b'P'` at priority `a` (0: as it is), store an increasing 64-bit count at o1, sleeping `c` ms
 /// between two stores (0: none), for `b` ms or until the word at o2 is not 0 (a1 is how many stores, a2 the longest store in ms: OMM2's writers that a
 /// walk's fence holds off). The process ends when the channel closes or a command is not one of these.
+fn space_unmapper() -> i32 {
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let (mut b, mut got) = ([0u8; 16], [0u64; 1]);
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 16, got.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 1;
+    }
+    let word = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b[at..at + 8]);
+        u64::from_le_bytes(w)
+    };
+    let (target, addr, len) = (got[0], word(0), word(8));
+    rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let mut go = [0u8; 1];
+    rt::sys::channel_read(rt::BOOTSTRAP, go.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+    let r = rt::sys::process_unmap_range(target, addr, len);
+    let st = (r.status as i32).to_le_bytes();
+    rt::sys::channel_write(rt::BOOTSTRAP, st.as_ptr(), 4, core::ptr::null(), 0);
+    0
+}
+
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
@@ -3465,7 +3567,7 @@ mod alloc_free {
     }
 }
 
-/// Mode 153: echo each request read on the bootstrap channel (a `channel_call` reply carries the request's transaction id, its first four bytes), until
+/// Mode 153: echo each request read on the bootstrap channel (a `channel_call` reply is made by the request's reply id, `a3` of its read), until
 /// the peer closes. Exit 0.
 fn call_server() -> i32 {
     use rt::abi::signals as sig;
@@ -3481,7 +3583,14 @@ fn call_server() -> i32 {
         );
         match r.status {
             0 => {
-                rt::sys::channel_write(rt::BOOTSTRAP, buf.as_ptr(), r.a1, core::ptr::null(), 0);
+                rt::sys::channel_reply(
+                    rt::BOOTSTRAP,
+                    r.a3 as u64,
+                    buf.as_ptr(),
+                    r.a1,
+                    core::ptr::null(),
+                    0,
+                );
             }
             s if s as i64 == i64::from(rt::abi::status::Status::ShouldWait.code()) => {}
             _ => return 0,

@@ -29,6 +29,8 @@ use std::sync::Arc;
 const NO_FLUSH_AFTER_READ: bool = cfg!(feature = "fault-pager-no-flush-after-read");
 /// The channel's room, in messages.
 const ROOM: usize = 2;
+/// The seed of the random exploration.
+const SEED: u64 = 1;
 
 fn vmo() -> VmoRef {
     VmoRef { id: 7, uid: 7 }
@@ -267,8 +269,13 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
         Default::default(),
     )
     .run(move || h());
+    // (a fixed seed: the negative controls must be caught on every run, not on 9 in 10 -- `fault-pager-refused-sticky` was missed by the random seeds of CI)
     let n = 5000;
-    shuttle::check_random(move || f(), n);
+    shuttle::Runner::new(
+        shuttle::scheduler::RandomScheduler::new_from_seed(SEED, n),
+        Default::default(),
+    )
+    .run(move || f());
     shuttle::check_pct(move || g(), n, 3);
 }
 

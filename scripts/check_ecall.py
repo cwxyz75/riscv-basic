@@ -60,7 +60,7 @@ def main():
     if "--self-test" in sys.argv:
         tool = objdump()
         # a program with an ecall is found: the test programs have them
-        here = os.path.join("target", "riscv64gc-unknown-none-elf")
+        here = os.path.join("target", "user", "riscv64gc-unknown-riscv-os")
         found = False
         for prof in ("debug", "release"):
             p = os.path.join(here, prof, "crash")

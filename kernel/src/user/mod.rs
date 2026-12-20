@@ -897,6 +897,7 @@ mod lifecycle;
 mod loader;
 pub(crate) mod pagers;
 mod proccalls;
+mod spaceop;
 mod syslib;
 pub mod timers;
 mod trap;

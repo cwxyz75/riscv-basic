@@ -9,7 +9,7 @@ use abi::syscall as nr;
 use abi::Handle;
 use kcore::aspace::VmoRef;
 use kcore::ipc;
-use kcore::job::Payer;
+use kcore::job::{JobId, Payer};
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::{copy_from_user_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
@@ -37,6 +37,16 @@ fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
         c.mem.ledger(),
         (value, abi::deny::VMO),
     )
+}
+
+/// What a handle to a VMO this call made carries: `rights`, without EXECUTE when the code-creation policy of the job that owns the new object (`payer`'s) says it may
+/// not make executable memory (DL3, OD423, `abi::deny::MAKE_EXEC`). Not a refusal: the VMO is made, it just cannot be executed. A read of the lock-free policy.
+pub fn made_rights<M: PhysMem>(mem: &mut dyn MemAccess<M>, payer: Payer, rights: Rights) -> Rights {
+    if mem.ledger().at(|j| j.may_make_exec(payer.job())) {
+        rights
+    } else {
+        Rights(rights.0 & !VmoRights::EXECUTE.bits())
+    }
 }
 
 /// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `payer`; without them the VMO goes again.
@@ -128,13 +138,17 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     // (the handle's object is charged to the job the memory is charged to)
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
-    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
-    let rights = if reserve {
-        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
-    } else {
-        Rights::VMO
-    };
+    let rights = made_rights(
+        c.mem,
+        payer,
+        if reserve {
+            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+        } else {
+            Rights::VMO
+        },
+    );
+    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
@@ -169,11 +183,15 @@ pub fn vmo_create_store<M: PhysMem>(
         (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
     )?;
     mem.end();
-    let rights = if reserve {
-        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
-    } else {
-        Rights::VMO
-    };
+    let rights = made_rights(
+        mem,
+        payer,
+        if reserve {
+            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+        } else {
+            Rights::VMO
+        },
+    );
     Ok((id, rights))
 }
 
@@ -229,14 +247,9 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     };
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
+    let rights = made_rights(c.mem, payer, large_rights());
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
-    match ipc::vmo_object_create_with(
-        &mut c.objs,
-        c.handles.table(),
-        id,
-        large_rights(),
-        &mut quota,
-    ) {
+    match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             vmo_create_unmake(c.mem, id);
@@ -337,7 +350,7 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let payer = make.payer;
-    let rights = large_rights();
+    let rights = made_rights(&mut *c.mem, payer, large_rights());
     // (OMM3: the object made the hot way under the caller's `HT` and a pin, `ipc::hot::vmo_object_create`, or on the full path when the hot one cannot)
     let made = crate::iodomain::make_object(
         &mut c.objs,
@@ -429,7 +442,8 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    vmo_publish(c, id, Rights::PAGER_VMO, payer)
+    let rights = made_rights(c.mem, payer, Rights::PAGER_VMO);
+    vmo_publish(c, id, rights, payer)
 }
 
 /// `pager_create_vmo`'s VMO in a fresh family (its room made first). A frame of its own (KT13).
@@ -593,7 +607,7 @@ fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    vmo_rw_resolved(writing, c.aspace, &mut *c.mem, id, *a)
+    vmo_rw_resolved(writing, c.aspace, &mut *c.mem, (id, c.job), *a)
 }
 
 /// The most parent links `debug_stat` 396 counts.
@@ -636,10 +650,10 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
         // (OD192) a RESERVE VMO's page that was never committed, written by the kernel for the caller: nothing is committed by a write
         Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
-        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says RETRY
-        Err(kcore::aspace::VmoError::NeedPager) => fail(Status::Retry),
+        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then makes the call again
+        Err(kcore::aspace::VmoError::NeedPager) => fail(crate::refuse()),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
-        Err(kcore::aspace::VmoError::Busy) => fail(Status::Retry),
+        Err(kcore::aspace::VmoError::Busy) => fail(crate::refuse()),
         // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
         Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
@@ -673,10 +687,10 @@ pub fn vmo_rw_resolved<M: PhysMem>(
     writing: bool,
     aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
-    id: VmoRef,
+    (id, job): (VmoRef, JobId),
     a: [u64; 6],
 ) -> Reply {
-    match vmo_rw_in(writing, (aspace, mem), id, &a) {
+    match vmo_rw_in(writing, (aspace, mem), (id, job), &a) {
         Ok(()) => Ok((None, None)),
         Err(e) => fail(e),
     }
@@ -714,16 +728,37 @@ fn rw_range<M: PhysMem>(
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    id: VmoRef,
+    (id, job): (VmoRef, JobId),
     a: &[u64; 6],
 ) -> Result<(), Status> {
     let (offset, buf, len) = (a[1], a[2], a[3]);
     let len = rw_range(mem, id, offset, len)?;
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
+        write_claim(mem, id, job)?;
         vmo_write_bytes(mem, id, offset, &data)
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
+    }
+}
+
+/// A write through `vmo_write` by a caller of job `job`, under the code-creation policy (T384, KERNEL-V1-SPEC amendment of 2026-12-19): when `job` may not make
+/// executable memory (`abi::deny::MAKE_EXEC`), the write is ACCESS_DENIED while the VMO has an executable mapping anywhere (the bytes would be code the moment they
+/// land), and otherwise marks the VMO written for good, so that no mapping of it is made executable by a job under the policy (`process_map`, `process_protect`). One
+/// read of the lock-free policy and one constant-time look at the VMO; a job that is not under the policy changes nothing. A frame of its own (KT13).
+#[inline(never)]
+fn write_claim<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    id: VmoRef,
+    job: JobId,
+) -> Result<(), Status> {
+    if mem.ledger().at(|j| j.may_make_exec(job)) {
+        return Ok(());
+    }
+    if mem.fam(id).vmos.claim_code_write(id.id) {
+        Ok(())
+    } else {
+        Err(Status::AccessDenied)
     }
 }
 
@@ -753,7 +788,7 @@ fn vmo_write_bytes<M: PhysMem>(
 /// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last
 /// handle closed on another hart), or be shrunk, in between: SYSCALLS "Where the call takes effect" answers BAD_HANDLE for a VMO that went meanwhile (it was
 /// NO_MEMORY, a status no write of a VMO that goes can have) and INVALID_ARGS for a range a shrink has taken. `Busy` is the SNAPSHOT fence (`FaultError::Fenced`:
-/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): RETRY, and the trap path sleeps on the fence and makes the call again (`fence_restart`); it
+/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): a refusal, and the trap path sleeps on the fence and makes the call again (`need_restart`); it
 /// was NO_MEMORY too. Every variant is named, so a new one must be given its status here.
 pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
@@ -761,7 +796,7 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         E::Gone => Status::BadHandle,
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
-        E::Busy | E::NeedPager => Status::Retry,
+        E::Busy | E::NeedPager => crate::refuse(),
         E::Quota => Status::Quota,
         E::NotCommitted => Status::BadState,
         // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
@@ -784,8 +819,8 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
     match e {
         E::Gone => Status::BadHandle,
-        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `fence_restart`)
-        E::NeedPager | E::Busy => Status::Retry,
+        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: a refusal, the trap path sleeps on the fence, `need_restart`)
+        E::NeedPager | E::Busy => crate::refuse(),
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,
         // (not reached: the store's read returns none of these; INVALID_ARGS as before)
@@ -837,12 +872,12 @@ mod read_status_tests {
     use abi::status::Status;
     use kcore::aspace::VmoError;
 
-    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is RETRY here (the
-    /// trap path sleeps on the fence and reads again), not INVALID_ARGS.
+    /// VID5 (review): a `vmo_read` of a page staged for a shallow SNAPSHOT's copy is held off until the walk's end: the store answers `Busy`, which is the refusal
+    /// carrier here (its need is posted, the trap path sleeps on the fence and reads again), not INVALID_ARGS.
     #[test]
-    fn a_read_held_off_by_the_fence_is_retry() {
-        assert_eq!(read_status(VmoError::Busy), Status::Retry);
-        assert_eq!(read_status(VmoError::NeedPager), Status::Retry);
+    fn a_read_held_off_by_the_fence_is_a_refusal() {
+        assert_eq!(read_status(VmoError::Busy), crate::refuse());
+        assert_eq!(read_status(VmoError::NeedPager), crate::refuse());
         assert_eq!(read_status(VmoError::OutOfRange), Status::InvalidArgs);
     }
 }

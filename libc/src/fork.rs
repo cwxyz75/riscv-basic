@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use rt::abi::{child_flags, clone_mode, start_features, status::Status, vmo_flags};
+use rt::abi::{child_flags, clone_mode, start_features, vmo_flags};
 use rt::sync::Mutex;
 use rt::sys;
 
@@ -141,8 +141,6 @@ static REMAP_PTR: AtomicUsize = AtomicUsize::new(0);
 static REMAP_LEN: AtomicUsize = AtomicUsize::new(0);
 /// A `fork` is being made (a handler that forks again would deadlock on the plan: refused with `EAGAIN`).
 static IN_FORK: AtomicBool = AtomicBool::new(false);
-/// A region the list named was gone when it was cloned (the stack of a thread that was ending): `fork` looks again.
-static RETRY: AtomicBool = AtomicBool::new(false);
 
 type Handler = Option<unsafe extern "C" fn()>;
 
@@ -175,17 +173,7 @@ unsafe fn run(hs: impl Iterator<Item = Handler>) {
     }
 }
 
-/// The `errno` of a refused memory call. NOT_SUPPORTED is a SNAPSHOT of a LARGE VMO (T318, OD245: a large-page mapping has no child, so a private one
-/// cannot be copied: the fork has no memory for it, `ENOMEM`; a shared one is cloned `SHARE` and never gets here).
-fn mem_errno(st: i32) -> c_int {
-    match Status::from_code(st) {
-        Some(Status::Quota)
-        | Some(Status::NoMemory)
-        | Some(Status::TooBig)
-        | Some(Status::NotSupported) => 12,
-        _ => 11,
-    }
-}
+use mapcore::fork::mem_errno;
 
 /// A region of the parent as `process_map_info` describes it.
 #[derive(Clone, Copy)]
@@ -261,20 +249,6 @@ fn pid_of(h: u64) -> Option<u32> {
     (r.status == 0 && r.a1 != 0).then_some(r.a1 as u32)
 }
 
-/// The prefix of the numbers a child's requests start at on connections it shares with its parent: `0x8000 | (pid & 0x7fff)`, never 0.
-fn prefix_of(pid: u32) -> u32 {
-    0x8000 | (pid & 0x7fff)
-}
-
-/// Number this process's requests on connections it may share from a range of its own (the top 16 bits of the transaction id): processes with
-/// neighbouring pids have different prefixes, and one with no prefix yet (a parent before its first fork) has none of the 0x8000 range.
-fn adopt_prefix(pid: u32) {
-    let prefix = prefix_of(pid);
-    rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
-    crate::spawn::rebase_tx(prefix);
-    crate::fd::fork_child(prefix);
-}
-
 #[no_mangle]
 unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
     if !crate::thread::single_threaded() {
@@ -285,24 +259,12 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
         errno::set(11);
         return -1;
     }
-    if rt::fs::TXID_PREFIX.load(Ordering::Relaxed) == 0 {
-        adopt_prefix(crate::sig::getpid() as u32);
-    }
     let hs = handlers();
     run(hs.iter().rev().map(|h| h.0));
-    let mut r = fork_inner(ctx);
-    // (a thread that has just ended may still have its stack in the list of regions when it is taken: the call that finds it gone fails, and a
-    // second look does not)
-    let mut again = 0;
-    while r < 0
-        && RETRY.swap(false, Ordering::SeqCst)
-        && again < 20
-        && crate::thread::single_threaded()
-    {
-        again += 1;
-        sys::thread_yield();
-        r = fork_inner(ctx);
-    }
+    // (a thread that has just ended may still have its stack in the list of regions: each is waited for until the kernel has ended it, so the list
+    // is the one that will be there when the regions are cloned)
+    crate::thread::wait_exited();
+    let r = fork_inner(ctx);
     run(hs.iter().map(|h| h.1));
     IN_FORK.store(false, Ordering::SeqCst);
     r
@@ -315,19 +277,14 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
     };
     let created = sys::process_create();
     if created.status != 0 {
-        errno::set(
-            if Status::from_code(created.status) == Some(Status::Quota) {
-                11 // EAGAIN: the job's process limit
-            } else {
-                12
-            },
-        );
+        // (QUOTA, the job's process limit, is EAGAIN; no memory is ENOMEM)
+        errno::set(mem_errno(created.status));
         return -1;
     }
     let child = created.a1 as u64;
     // the child is bound to the signal port before it runs, and before the memory it is a copy of is taken
     let watched = pid_of(child)
-        .ok_or(11)
+        .ok_or(22)
         .and_then(|pid| crate::spawn::adopt_child(pid as c_int, child));
     let mut made: Vec<(u64, u64)> = Vec::new();
     let built = match watched {
@@ -384,7 +341,7 @@ unsafe fn build(
     made: &mut Vec<(u64, u64)>,
 ) -> Result<u32, c_int> {
     let Some(pid) = pid_of(child) else {
-        return Err(11);
+        return Err(22);
     };
     let ppid = crate::sig::getpid() as u32;
 
@@ -460,7 +417,6 @@ unsafe fn build(
             share(by_ceiling(g))
         };
         if r.status != 0 {
-            RETRY.store(true, Ordering::SeqCst);
             return Err(aborted(mem_errno(r.status)));
         }
     }
@@ -518,10 +474,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::sig::renew_signalfds();
     crate::sig::fork_child(pid, ppid);
     crate::reactor::fork_child();
-    let prefix = prefix_of(pid);
-    rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
-    crate::spawn::fork_child(prefix);
-    crate::fd::fork_child(prefix);
+    crate::spawn::fork_child();
+    crate::fd::fork_child();
     crate::socket::fork_child();
     // (after the sockets are gone: what an epoll set still has is bound to a port of the child's own)
     crate::poll::fork_child();

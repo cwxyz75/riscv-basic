@@ -129,6 +129,10 @@ fault-unbind-frees-first = []
 # them is lost); and a put-back that relinks each item in a take of its own, in reverse (another poll takes the items out of their order).
 fault-putback-told-apart = []
 fault-putback-per-entry = []
+# CALL3's negative controls (`hot_concurrency` must fail with each): a withdraw that takes a request a read holds (it ignores the message's `held` and `out`), and a
+# call's end that does not give a staged reply's charge back.
+fault-withdraw-ignores-out = []
+fault-call-end-leaks-reply = []
 # KSC2's negative controls (`attention_concurrency`, loom, must fail with each): the process's word bumped before the mark; a quiet return that compares before it
 # publishes the process (the marker's scan then misses the hart)
 fault-attention-bump-first = []
@@ -138,19 +142,17 @@ fault-attention-weak-fence-publish = []
 fault-futex-key-pid = []
 fault-futex-requeue-loses = []
 fault-futex-bitset-ignored = []
-fault-futex-leave-no-search = []
-fault-futex-destroy-one-pass = []
 # The counts row `futex_sleepers_elsewhere`'s negative control (`make os-count-neg`): a futex sleeper that leaves walks every sleeper of every bucket.
 fault-futex-leave-walks-all = []
-fault-futex-search-no-recheck = []
-fault-futex-pass-on-any-requeue = []
-fault-futex-requeue-two-phase = []
+# NR10's negative controls: a requeue that does not write the node's new bucket (`futex_model`, `futex_requeue_concurrency`), a head handover that does not give the PI record's
+# owner to the next head and a PI filing that puts a waiter at the end of its ring whatever its priority (`pifutex_model` must fail with each).
+fault-futex-requeue-no-bucket = []
+fault-pi-handover-loses-owner = []
+fault-pi-no-levels = []
 # MLK1's negative control: the last reference's fall is a plain store, not a compare-and-swap (`frame_concurrency` must fail under loom and shuttle).
 fault-frame-plain-store = []
 fault-quiesce-no-wait = []
 fault-quiesce-generation-first = []
-fault-futex-requeue-no-mask = []
-fault-futex-moved-to-drops = []
 # SC2's negative control: no hart is ever marked overloaded, so none is pulled from, and the model tests that need a pull must fail.
 fault-skip-overloaded = []
 # KSC5's negative control: a hart set that drops the harts from 64 up (the 64-bit mask of before OD279); the 65-hart walk of `sched2_kernel_walk` and `hartset` must fail.
@@ -344,6 +346,8 @@ fault-aread-no-gone-note = []
 # `WALKS_ENDED` (a sleeper that looks between them joins a walk whose end has passed)
 fault-fence-join-split = []
 fault-fence-collect-before-bump = []
+# NR3: a supplier that waited for its destination's holder ends its hold on the source without waking the source's sleepers
+fault-chain-supplier-end-skips-collect = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

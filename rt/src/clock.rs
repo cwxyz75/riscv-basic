@@ -30,19 +30,13 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// Open `clock` in `svc` (a view or the registry root), retrying while the registry says the service is not there yet,
-    /// until `give_up` (ticks).
-    pub fn connect(svc: &mut Fs, give_up: u64) -> Result<Clock, ClockError> {
-        let mut wait = 50;
-        loop {
-            match svc.open(b"clock", 0, proto::file::rights::READ) {
-                Ok(f) => return Ok(Clock { ch: f.ch, txid: 0 }),
-                Err(_) if sys::clock_get() + wait < give_up => {
-                    crate::io::nap(wait);
-                    wait = (wait * 2).min(500);
-                }
-                Err(e) => return Err(ClockError::Sys(e)),
-            }
+    /// Open `clock` in `svc` (a view or the registry root): one open, which returns at once. A service that has not published the name yet, or is
+    /// restarting, holds the open in the registry (OD420): the first call on the connection is answered when it is there, under that call's own
+    /// deadline. The error is whatever the registry said (no `clock` in the view is NOT_FOUND), and is not a reason to try again.
+    pub fn connect(svc: &mut Fs) -> Result<Clock, ClockError> {
+        match svc.open(b"clock", 0, proto::file::rights::READ) {
+            Ok(f) => Ok(Clock { ch: f.ch, txid: 0 }),
+            Err(e) => Err(ClockError::Sys(e.status())),
         }
     }
 
@@ -86,9 +80,6 @@ impl Clock {
                 core::ptr::null_mut(),
                 0,
             );
-            if rd.status == Status::Retry.code() {
-                continue; // (AC6: a page a pager owed arrived; nothing was taken: read again)
-            }
             if rd.status == Status::ShouldWait.code() {
                 if wait.a1 as u32 & signals::PEER_CLOSED != 0 {
                     return Err(ClockError::Closed);
@@ -106,6 +97,9 @@ impl Clock {
             }
             return if st == pc::status::OK {
                 Ok(Now { nanos, quality })
+            } else if st < 0 {
+                // (a refusal of the runtime for quota or memory: the kernel's status, in a header-only reply)
+                Err(ClockError::Sys(st))
             } else {
                 Err(ClockError::Garbled)
             };

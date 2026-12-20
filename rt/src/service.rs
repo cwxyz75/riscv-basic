@@ -1,10 +1,20 @@
 //! The service runtime (slice R, R-SPEC.md, OD84): what every server used to hand-roll. A **port**, a table
 //! of **connections** (each a channel end bound to the port), **accounts** (who may use how much of the
-//! server), the **one backpressure policy** (a reply the client has no room for is held, polled on a timer,
-//! charged to the connection's account and ended after a timeout) and the **one violation policy** (a
+//! server), the **one backpressure policy** (a message the client has no room for, a notice or the reply to a client that writes and reads, is held until the
+//! client's queue has room (its WRITABLE), charged to the connection's account and ended after a timeout; **a reply the kernel refuses for quota or memory is
+//! not held** (no event says that room is back, and no timer stands in for one: OD420, NET-DESIGN's amendment of 2026-12-17): it is dropped and the request is
+//! answered at once with a header-only reply that carries the refusal's status ([`Frame`]), the connection stays usable, and if that small write is refused too
+//! the connection ends) and the **one violation policy** (a
 //! malformed frame closes that connection and counts against its account; it never ends the service).
 //!
-//! The pure parts (accounts, the connection table, held replies) are the `svc` crate, tested on the host;
+//! **Replies to calls (CALL4, OD421).** A client that sends its request with `channel_call` has it read with a reply id (`channel_read`'s `a3`, CALL2), which
+//! the runtime hands the server in the request's [`Req`] token. The reply goes to that call with `channel_reply` ([`Core::reply`]): to the call's record, never
+//! through the client's queue, so it needs no room and is never held; a call that has ended answers CALLER_GONE, which is counted ([`Core::callers_gone`]) and is
+//! no error. A server that answers later keeps the token. A message that was written (reply id 0) is answered by a plain write, held when its client has no room.
+//! Everything else the server writes (notices, requests of its own) goes by [`Core::send`]. Nothing here sends a request again, and no server keeps a table of
+//! request ids: a timeout means the outcome is unknown.
+//!
+//! The pure parts (accounts, the connection table, held messages) are the `svc` crate, tested on the host;
 //! this module wraps them around the syscalls. A server owns a [`Core`] next to its own state and implements
 //! [`Service`]; [`run`] is the loop.
 
@@ -16,11 +26,90 @@ extern crate alloc;
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use svc::{AccountId, Accounts, Begin, ConnTable, CookieBegin, Limits, Room};
+use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits, Room};
 
-/// How often (ticks) a held reply that the kernel refused for **quota or memory** (not for room) is tried again. No signal says that a job's quota or the
-/// system's memory has room again, so these are the only held replies on a timer; a reply held for room waits on the client's WRITABLE (OF3).
-pub const REFUSED_RETRY_TICKS: u64 = 10;
+/// The frame of a header-only reply: what a client of this server decodes as "the request failed with this status". The runtime cannot know a protocol's reply
+/// layout or its status codes (a reply's bytes are the server's), so a server names them once, in [`Core::new`]. Every layout starts with the request's
+/// `txid:u32` and the `status:i32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frame {
+    /// `proto::file`: `txid, status, a:u64 = 0, len:u32 = 0` (20 bytes); the protocol's `QUOTA` (-106) and the kernel's NO_MEMORY.
+    File,
+    /// `txid, status` and nothing else (8 bytes), kernel status codes (a test's server).
+    Short,
+    /// `proto::blk`: `txid, status` (8 bytes); the protocol's `NoMemory` (7) for either refusal.
+    Blk,
+    /// `proto::devmgr`: `txid, status` (8 bytes); the protocol's `Quota` (5) and `NoMemory` (7).
+    Devmgr,
+    /// `proto::net`: `txid, status` (8 bytes), the protocol's own codes (`QUOTA` 6, `NO_MEMORY` 17).
+    Net,
+    /// `proto::random`: `txid, status` (8 bytes); the protocol's `NO_MEMORY` (3) for either refusal.
+    Random,
+    /// `proto::memd`: `txid, status, len:u32 = 0` (12 bytes); `NO_ROOM` (3) for either refusal.
+    Memd,
+    /// `proto::launch`: `txid, status, version:u32` (12 bytes), kernel status codes.
+    Launch,
+    /// `proto::clock`: `txid, status`, and the time and its quality zero (24 bytes), kernel status codes (the client reads a negative status as the kernel's).
+    Clock,
+}
+
+/// The longest header-only reply of any [`Frame`].
+const FRAME_MAX: usize = 24;
+const _: () = assert!(
+    proto::file::REPLY_HEADER <= FRAME_MAX
+        && proto::launch::REPLY_LEN <= FRAME_MAX
+        && proto::clock::REPLY_LEN <= FRAME_MAX
+        && proto::net::REPLY_HEADER <= FRAME_MAX
+);
+
+impl Frame {
+    /// The bytes of the header-only reply of `txid` for the refusal `why` ([`Status::Quota`] or [`Status::NoMemory`]), as the runtime writes them.
+    pub fn refusal(self, txid: u32, why: Status) -> Vec<u8> {
+        let mut out = [0u8; FRAME_MAX];
+        let n = self.encode(txid, why, &mut out);
+        out[..n].to_vec()
+    }
+
+    /// The header-only reply of `txid` for the refusal `why` (QUOTA or NO_MEMORY), built in `out` (no allocation: a refusal is answered when memory is short):
+    /// its length.
+    fn encode(self, txid: u32, why: Status, out: &mut [u8; FRAME_MAX]) -> usize {
+        let quota = why == Status::Quota;
+        let status = match self {
+            Frame::File if quota => proto::file::status::QUOTA,
+            Frame::Blk => proto::blk::Status::NoMemory as i32,
+            Frame::Devmgr => {
+                if quota {
+                    proto::devmgr::Status::Quota as i32
+                } else {
+                    proto::devmgr::Status::NoMemory as i32
+                }
+            }
+            Frame::Net => {
+                if quota {
+                    proto::net::status::QUOTA
+                } else {
+                    proto::net::status::NO_MEMORY
+                }
+            }
+            Frame::Random => proto::random::status::NO_MEMORY,
+            Frame::Memd => proto::memd::status::NO_ROOM,
+            _ => why.code(),
+        };
+        *out = [0; FRAME_MAX];
+        out[0..4].copy_from_slice(&txid.to_le_bytes());
+        out[4..8].copy_from_slice(&status.to_le_bytes());
+        match self {
+            Frame::File => proto::file::REPLY_HEADER,
+            Frame::Short | Frame::Blk | Frame::Devmgr | Frame::Net | Frame::Random => 8,
+            Frame::Memd => 12,
+            Frame::Launch => {
+                out[8..12].copy_from_slice(&proto::launch::reply_bytes(txid, status)[8..12]);
+                proto::launch::REPLY_LEN
+            }
+            Frame::Clock => proto::clock::REPLY_LEN,
+        }
+    }
+}
 
 /// Fallible admission against the real heap (QDEF2, D20, INVARIANTS SV1): can the heap grow by `bytes`? The caller asks for what its
 /// admission allocates (a record and the nodes a tree insert may split, `svc::split_bytes`), and a reply that may be large is built
@@ -91,6 +180,14 @@ impl HeapRoom {
     }
 }
 
+/// One request as the runtime read it: its connection and the **reply id** the kernel gave it (CALL2, `channel_read`'s `a3`), the token a reply is made with
+/// ([`Core::reply`]). `rid` is 0 for a message that was written, not called: its client reads the reply from its queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Req {
+    pub key: u64,
+    pub rid: u64,
+}
+
 /// What the loop calls on a server.
 pub trait Service {
     /// Per-connection state (what the server needs to know about who it is talking to).
@@ -98,8 +195,10 @@ pub trait Service {
     /// The runtime the server owns (the server keeps its `Core` next to its own state).
     fn core(&mut self) -> &mut Core<Self::Conn>;
     /// One request arrived on connection `key`, with the handles that came with it (the callee owns them:
-    /// it must close or keep each). Replies go out through `core().send`.
-    fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]);
+    /// it must close or keep each). `req` names the connection and carries the kernel's reply id of the request (`channel_read`'s `a3`: 0 for a
+    /// message written plainly). Replies go out through `core().reply(req, ..)`, which a server that answers later keeps `req` for (CALL4); notices and the server's
+    /// own requests go through `core().send`.
+    fn request(&mut self, req: Req, msg: &[u8], handles: &[u64]);
     /// A connection ended (its state is handed back so the server can release what it held).
     fn closed(&mut self, conn: Self::Conn);
     /// An event on something that is not a connection (a key the server bound itself on the port, for example
@@ -109,15 +208,6 @@ pub trait Service {
     /// its `pipeline::Backend` has until there is nothing, answers the connections that waited (`send`, then [`Core::resume`]),
     /// and unwatches a back end that has died (its channel would be reported for ever).
     fn backend(&mut self, _key: u64) {}
-
-    /// The request key of `msg`, a request that arrived on connection `key`: the id the server remembers its outcome by (the
-    /// transaction id) and whether it is a retry (OD189, `proto::retry`). A server returns `proto::<protocol>::request_key(msg)`
-    /// for the requests of a protocol with replies (and `None` for a message that is not one: a datagram on an endpoint channel,
-    /// say). The loop then keeps the outcome of every request whose key says `track`, answers a retry from it without calling
-    /// [`Service::request`] again, and clears the retry mark before `request` sees a message.
-    fn request_key(&mut self, _key: u64, _msg: &[u8]) -> Option<proto::retry::Key> {
-        None
-    }
 
     /// The latest time (`sys::clock_get` ticks) the loop may sleep to even if nothing arrives (a server with timers, like
     /// the network stack's ARP retries and its safety poll). `None`: sleep until an event.
@@ -137,17 +227,15 @@ struct Slot<C> {
     state: C,
     /// The request waits on a back end (`park`): the connection is not read. A flag in the slot, so that it costs no allocation.
     parked: bool,
-    /// The held reply was refused for quota or memory (see `Core::refused_head`): the connection is in the list of those, linked through the
-    /// slots themselves (no allocation, and the retry walks only them).
-    refused: bool,
-    refused_prev: Option<u64>,
-    refused_next: Option<u64>,
+    /// The held message answers a request (written by [`Core::reply`] to a client that writes and reads), not a notice: if the kernel refuses it for quota or
+    /// memory when it is sent again, the request is answered with a header-only reply; a notice cannot be, and its connection ends.
+    held_answers: bool,
 }
 
 /// How a read from a connection ended.
 pub enum Read {
-    /// A message and the handles that came with it.
-    Msg(Vec<u8>, Vec<u64>),
+    /// A message, the handles that came with it and its reply id (0: written, not called).
+    Msg(Vec<u8>, Vec<u64>, u64),
     /// Nothing to read now (or a reply is being held, so nothing is read).
     Nothing,
     /// The connection ended (the peer closed, or the message broke the protocol: it has been closed).
@@ -160,6 +248,9 @@ pub enum Sent {
     Sent,
     /// The client had no room: the reply is held and the connection is not read again until it drains.
     Held,
+    /// The kernel refused the reply for quota or memory: it was dropped (its handle closed) and the request was answered with a header-only reply that carries the
+    /// status. The connection stays. A server that acted on a reply being delivered (a claim granted) must undo it.
+    Refused,
     /// The connection was closed (a hopeless write, no memory, or the account could not hold the reply).
     Closed,
 }
@@ -178,13 +269,10 @@ pub struct Core<C> {
     closed: Vec<C>,
     /// Set by `exit_with`: the loop returns this once the current request is done.
     exit: Option<i32>,
-    /// Connections whose held reply the kernel refused for quota or memory (`Sent`'s `Quota`/`NoMemory`/`Retry`): WRITABLE is up for them (it is about the
-    /// client's queue only), so they are not bound for it; `retry_refused` tries them on a timer.
-    refused_head: Option<u64>,
-    refused_tail: Option<u64>,
-    refused_len: usize,
-    /// The tick at which `retry_refused` next tries them (set when the first one is refused, and after each try).
-    next_retry: u64,
+    /// The frame of the header-only reply that answers a request whose reply the kernel refused for quota or memory.
+    frame: Frame,
+    /// Replies answered with a refusal's status instead of the reply (`Core::refusals_answered`).
+    refusals: u64,
     /// The reply `run` keeps back to send with its next wait (`channel_reply_wait`, IPF1): the last one a request produced.
     pending: Option<Pending>,
     /// Set by `run` around a request: `send` keeps its reply in `pending`.
@@ -193,6 +281,8 @@ pub struct Core<C> {
     backends: BTreeSet<u64>,
     /// Connections whose held reply the server wants to hear of when it is delivered (`notify_unheld`), and those delivered since (`take_unheld`).
     unheld: svc::DeliveryWatch,
+    /// Replies to calls that had ended (`Core::callers_gone`).
+    caller_gone: u64,
 }
 
 /// What `Core::notify_unheld` found.
@@ -212,6 +302,11 @@ struct Pending {
     ch: u64,
     bytes: Vec<u8>,
     handle: Option<u64>,
+    /// The reply id of the call this answers (CALL2), 0 for a message written plainly.
+    rid: u64,
+    /// The message answers a request ([`Core::reply`]), so a refusal for quota or memory is answered with a header-only reply; a [`Core::send`] (a notice, a
+    /// request of the server's own) has no request to answer.
+    answers: bool,
 }
 
 /// What a connection is bound for.
@@ -221,8 +316,6 @@ enum Watch {
     Requests,
     /// A reply is held for room in the client's queue: WRITABLE (room for a maximum-size message) and the client leaving.
     Room,
-    /// A reply is held and the kernel refused it for quota or memory: only the client leaving; the retry is on the timer.
-    Leaving,
 }
 
 impl<C> Core<C> {
@@ -236,13 +329,15 @@ impl<C> Core<C> {
 
     /// A runtime on `port`: `pool` is the server's total (the root account's limits), `max_msg` the largest
     /// request in bytes, `max_handles` the most handles one request may carry (a message with more is a
-    /// protocol violation), `hold_timeout` how long (ticks) a reply may be held before its connection ends.
+    /// protocol violation), `hold_timeout` how long (ticks) a reply may be held before its connection ends, `frame` the layout of the header-only reply that
+    /// answers a request whose reply the kernel refused for quota or memory.
     pub fn new(
         port: u64,
         pool: Limits,
         max_msg: usize,
         max_handles: usize,
         hold_timeout: u64,
+        frame: Frame,
     ) -> Core<C> {
         Core {
             port,
@@ -254,14 +349,13 @@ impl<C> Core<C> {
             hold_timeout,
             closed: Vec::new(),
             exit: None,
-            refused_head: None,
-            refused_tail: None,
-            refused_len: 0,
-            next_retry: 0,
+            frame,
+            refusals: 0,
             pending: None,
             defer: false,
             backends: BTreeSet::new(),
             unheld: svc::DeliveryWatch::new(),
+            caller_gone: 0,
         }
     }
 
@@ -348,14 +442,6 @@ impl<C> Core<C> {
         }
     }
 
-    /// A request that needs an id has arrived on connection `key` (OD189): what to do with it (see `svc::IdTable`). The caller
-    /// is [`dispatch`], or a server outside the loop that keeps its own `Core`.
-    pub fn begin_request(&mut self, key: u64, k: &proto::retry::Key) -> Begin {
-        self.conns
-            .begin_request(&mut self.accounts, &mut HeapRoom, key, k.id, k.fp, k.retry)
-            .unwrap_or(Begin::InFlight)
-    }
-
     /// A `Connect` or `Accept` with `cookie` has arrived on connection `key` (OD207; see `svc::CookieTable`).
     pub fn begin_cookie(&mut self, key: u64, cookie: u32) -> CookieBegin {
         self.conns
@@ -380,32 +466,6 @@ impl<C> Core<C> {
         self.conns.cookies_held(key)
     }
 
-    /// The outcomes the connection remembers and what they cost its account.
-    pub fn ids_held(&self, key: u64) -> Option<(usize, u32)> {
-        self.conns.ids_held(key)
-    }
-
-    /// Remember the reply about to be sent on `key` if its transaction id names a request being served that needs an id. `false`:
-    /// the account cannot hold the outcome (not even after forgetting the connection's older ones), so the connection has been
-    /// ended, as for a reply it cannot hold.
-    fn note_reply(&mut self, key: u64, bytes: &[u8]) -> bool {
-        let Some(id) = bytes
-            .get(..4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        else {
-            return true;
-        };
-        if self
-            .conns
-            .record_outcome(&mut self.accounts, key, id, bytes)
-            .is_err()
-        {
-            self.close_conn(key);
-            return false;
-        }
-        true
-    }
-
     /// The wait of `run`: with a reply kept back, `channel_reply_wait` writes it and waits; else `port_wait_many`. The wait's status and how many
     /// packets it wrote (`Ok` with none: the reply could not be written and nothing was waited for, which `written` has dealt with). `None`: the
     /// port fails.
@@ -421,7 +481,8 @@ impl<C> Core<C> {
         };
         let hs = [p.handle.unwrap_or(0)];
         let n = usize::from(p.handle.is_some());
-        let r = sys::channel_reply_wait(p.ch, &p.bytes, &hs[..n], port, packets, deadline);
+        let r =
+            sys::channel_reply_wait_id(p.ch, p.rid, &p.bytes, &hs[..n], port, packets, deadline);
         if r.a2 != 0 {
             return Some((r.status(), r.a1));
         }
@@ -564,7 +625,6 @@ impl<C> Core<C> {
         let mask = match watch {
             Watch::Requests => signals::READABLE | signals::PEER_CLOSED,
             Watch::Room => signals::WRITABLE | signals::PEER_CLOSED,
-            Watch::Leaving => signals::PEER_CLOSED,
         };
         sys::port_bind(self.port, ch, mask, key).status() == Some(Status::Ok)
     }
@@ -627,9 +687,7 @@ impl<C> Core<C> {
                 koid,
                 state,
                 parked: false,
-                refused: false,
-                refused_prev: None,
-                refused_next: None,
+                held_answers: false,
             },
         )?;
         if sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key).status != 0
@@ -657,7 +715,6 @@ impl<C> Core<C> {
                 sys::handle_close(handle);
             }
         }
-        self.refused_remove(key);
         let account = self.conns.account(key);
         if let Some(slot) = self.conns.remove(&mut self.accounts, key) {
             sys::port_unbind(self.port, key);
@@ -674,17 +731,8 @@ impl<C> Core<C> {
 
     /// Close an account that has no connections and no sub-accounts left, and its parents that become
     /// idle too (an account is only "the connections descended from one root"; with none left it is gone).
-    pub fn reap_account(&mut self, mut a: AccountId) {
-        while a != svc::ROOT {
-            let parent = self.accounts.parent(a);
-            if self.accounts.close(a).is_err() {
-                break;
-            }
-            match parent {
-                Some(p) => a = p,
-                None => break,
-            }
-        }
+    pub fn reap_account(&mut self, a: AccountId) {
+        self.accounts.reap(a);
     }
 
     /// A protocol violation: counted against the connection's account, the connection ends, the service
@@ -696,33 +744,68 @@ impl<C> Core<C> {
         self.close_conn(key);
     }
 
-    /// Send `bytes` (and `handle`, which the runtime now owns) on a connection. If the client has no room
-    /// the reply is held and the connection is not read again until it drains; if the account cannot hold
-    /// it, the connection ends.
+    /// Send a message that answers no request, `bytes` (and `handle`, which the runtime now owns), on a connection: a notice, or a request of the server's
+    /// own (fsd's to memd). If the client has no room the message is held and the connection is not read again until it drains; if the account cannot hold it,
+    /// the connection ends. A reply to a request, a call or a plain write, goes through [`Core::reply`].
     ///
-    /// Inside a request `run` handles, the reply is kept back and written with `run`'s next wait (one call, `channel_reply_wait`), or before
-    /// anything else the runtime writes, whichever comes first; the answer here is then `Sent`, and a write that fails later is handled as this one
-    /// would have been (held, or the connection ended).
+    /// A message the kernel refuses for **quota or memory** is not held (no event says that room is back): its handle is closed, and the connection ends
+    /// (there is no request to answer with the status).
     pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
-        self.send_vec(key, bytes, handle)
+        self.send_vec(key, bytes, handle, 0, false)
     }
 
-    /// [`Core::send`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
+    /// The reply to the request `req` (CALL4): `channel_reply` with the reply id the kernel gave it, which gives the reply straight to the call's record, never
+    /// through the client's queue, so it never waits for room and is never held. A request with reply id 0 was written, not called (its client reads its
+    /// reply from its queue): the reply is then written plainly and may be held.
+    ///
+    /// Inside a request `run` handles, the reply is kept back and written with `run`'s next wait (one call, `channel_reply_wait`), or before anything
+    /// else the runtime writes, whichever comes first; the answer here is then `Sent`.
+    /// - **CALLER_GONE** (the call ended: its client timed out, was interrupted, or went): the reply is dropped, its handles were closed by the kernel (a
+    ///   grant comes back as PEER_CLOSED), it is counted ([`Core::callers_gone`]) and the answer is `Sent`: not an error.
+    /// - **QUOTA or NO_MEMORY** (the kernel refused the reply: the call's job is at its queued-data limit, or the system's budget is spent): the reply is
+    ///   dropped and its handle closed (a grant is undone), and the request is answered at once with a **header-only reply** that carries the refusal's
+    ///   status, under the request's `txid` (the first four bytes of `bytes`), in the server's [`Frame`]. The connection stays usable, and the result is `Refused`
+    ///   ([`Core::refusals_answered`] counts these), so that a server that did something on the strength of the reply being
+    ///   delivered (devmgr's claim) can undo it. If that small write is refused too, the connection ends (`Closed`).
+    /// - Any other refusal: the handle is closed and the connection ends, which the client sees as PEER_CLOSED.
+    pub fn reply(&mut self, req: Req, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+        self.send_vec(req.key, bytes, handle, req.rid, true)
+    }
+
+    /// How many requests were answered with a refusal's status because the kernel refused their reply for quota or memory ([`Core::reply`]).
+    pub fn refusals_answered(&self) -> u64 {
+        self.refusals
+    }
+
+    /// [`Core::reply`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
     /// the connection ends (a reply of this size cannot be made smaller), the handle is closed, and the server lives.
-    pub fn send_copy(&mut self, key: u64, bytes: &[u8], handle: Option<u64>) -> Sent {
+    pub fn reply_copy(&mut self, req: Req, bytes: &[u8], handle: Option<u64>) -> Sent {
         match try_copy(bytes) {
-            Some(v) => self.send_vec(key, v, handle),
+            Some(v) => self.reply(req, v, handle),
             None => {
                 if let Some(h) = handle {
                     sys::handle_close(h);
                 }
-                self.close_conn(key);
+                // (the call stays unanswered: its client sees the connection end)
+                self.close_conn(req.key);
                 Sent::Closed
             }
         }
     }
 
-    fn send_vec(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+    /// How many replies this server made to calls that had ended (`CALLER_GONE`): a statistic, not an error.
+    pub fn callers_gone(&self) -> u64 {
+        self.caller_gone
+    }
+
+    fn send_vec(
+        &mut self,
+        key: u64,
+        bytes: Vec<u8>,
+        handle: Option<u64>,
+        rid: u64,
+        answers: bool,
+    ) -> Sent {
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
@@ -730,10 +813,6 @@ impl<C> Core<C> {
         };
         // (in the order sent)
         self.flush();
-        if self.conns.get(key).is_none() || !self.note_reply(key, &bytes) {
-            close_handle(handle);
-            return Sent::Closed;
-        }
         let Some(slot) = self.conns.get(key) else {
             close_handle(handle);
             return Sent::Closed;
@@ -743,8 +822,11 @@ impl<C> Core<C> {
             ch: slot.ch,
             bytes,
             handle,
+            rid,
+            answers,
         };
-        if self.defer && !self.conns.is_held(key) {
+        // (a held message keeps the order of a plain exchange; a call's reply is in no queue and has no order to keep)
+        if self.defer && (rid != 0 || !self.conns.is_held(key)) {
             self.pending = Some(p);
             return Sent::Sent;
         }
@@ -763,29 +845,36 @@ impl<C> Core<C> {
     fn write(&mut self, p: Pending) -> Sent {
         let hs = [p.handle.unwrap_or(0)];
         let n = usize::from(p.handle.is_some());
-        let r = sys::channel_write(p.ch, p.bytes.as_ptr(), p.bytes.len(), hs.as_ptr(), n);
+        let r = if p.rid != 0 {
+            sys::channel_reply(p.ch, p.rid, p.bytes.as_ptr(), p.bytes.len(), hs.as_ptr(), n)
+        } else {
+            sys::channel_write(p.ch, p.bytes.as_ptr(), p.bytes.len(), hs.as_ptr(), n)
+        };
         self.written(p, r.status())
     }
 
-    /// The write of `p` answered `status`: sent, held for the client's room, or the connection ended.
+    /// The write of `p` answered `status`: sent, held for the client's room, answered with a refusal, or the connection ended.
     fn written(&mut self, p: Pending, status: Option<Status>) -> Sent {
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
             }
         };
+        if p.rid != 0 {
+            return self.replied(p, status);
+        }
         let Pending {
             key,
             ch,
             bytes,
             handle,
+            rid: _,
+            answers,
         } = p;
         match status {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait)
-            | Some(Status::Retry)
-            | Some(Status::NoMemory)
-            | Some(Status::Quota) => {
+            // (no room in the client's queue: hold the message until its WRITABLE)
+            Some(Status::ShouldWait) => {
                 match self.conns.hold(
                     &mut self.accounts,
                     &mut HeapRoom,
@@ -795,8 +884,10 @@ impl<C> Core<C> {
                     sys::clock_get(),
                 ) {
                     Ok(()) => {
-                        self.watch_held(key, ch, status);
-                        Sent::Held
+                        if let Some(slot) = self.conns.get_mut(key) {
+                            slot.held_answers = answers;
+                        }
+                        self.watch_held(key, ch)
                     }
                     Err(_) => {
                         // too much is already waiting on clients that do not read: this one goes
@@ -806,10 +897,83 @@ impl<C> Core<C> {
                     }
                 }
             }
+            // (not held: no event says that quota or memory is back)
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
+                close_handle(handle);
+                self.refused(key, ch, 0, &bytes, s, answers)
+            }
             _ => {
                 // the client is gone or the write is hopeless
                 close_handle(handle);
                 self.close_conn(key);
+                Sent::Closed
+            }
+        }
+    }
+
+    /// The kernel refused a reply for quota or memory (`why`): answer the request, if the message answered one, with a header-only reply that carries the status
+    /// under its `txid`, and keep the connection; if there is no request (a notice), or the small answer is refused too, the connection ends. The reply's
+    /// handle is closed by the caller.
+    fn refused(
+        &mut self,
+        key: u64,
+        ch: u64,
+        rid: u64,
+        bytes: &[u8],
+        why: Status,
+        answers: bool,
+    ) -> Sent {
+        if !answers {
+            self.close_conn(key);
+            return Sent::Closed;
+        }
+        // (every protocol's reply begins with the request's txid)
+        let txid = bytes
+            .get(..4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let mut frame = [0u8; FRAME_MAX];
+        let n = self.frame.encode(txid, why, &mut frame);
+        let r = if rid != 0 {
+            sys::channel_reply(ch, rid, frame.as_ptr(), n, core::ptr::null(), 0)
+        } else {
+            sys::channel_write(ch, frame.as_ptr(), n, core::ptr::null(), 0)
+        };
+        match r.status() {
+            Some(Status::Ok) => {
+                self.refusals += 1;
+                Sent::Refused
+            }
+            Some(Status::CallerGone) if rid != 0 => {
+                self.caller_gone += 1;
+                Sent::Sent
+            }
+            _ => {
+                self.close_conn(key);
+                Sent::Closed
+            }
+        }
+    }
+
+    /// The `channel_reply` of `p` answered `status`: made, or its call had ended (counted; the kernel closed its handles), or refused for quota or memory
+    /// (answered with a header-only reply), or refused otherwise (the connection ends).
+    fn replied(&mut self, p: Pending, status: Option<Status>) -> Sent {
+        match status {
+            Some(Status::Ok) => Sent::Sent,
+            Some(Status::CallerGone) => {
+                self.caller_gone += 1;
+                Sent::Sent
+            }
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
+                if let Some(h) = p.handle {
+                    sys::handle_close(h);
+                }
+                self.refused(p.key, p.ch, p.rid, &p.bytes, s, p.answers)
+            }
+            _ => {
+                if let Some(h) = p.handle {
+                    sys::handle_close(h);
+                }
+                self.close_conn(p.key);
                 Sent::Closed
             }
         }
@@ -913,10 +1077,7 @@ impl<C> Core<C> {
         let r = sys::channel_write(slot.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
         match r.status() {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait)
-            | Some(Status::Retry)
-            | Some(Status::NoMemory)
-            | Some(Status::Quota) => Sent::Held,
+            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota) => Sent::Held,
             _ => {
                 self.close_conn(key);
                 Sent::Closed
@@ -924,28 +1085,40 @@ impl<C> Core<C> {
         }
     }
 
-    /// Send one reply that carries several handles (a device claim). No hold: if the client has no room or is gone, the
-    /// handles are closed and the connection ends (a claim reply is only ever the answer to a request just read).
-    pub fn send_handles(&mut self, key: u64, bytes: Vec<u8>, handles: Vec<u64>) -> Sent {
+    /// Send one reply that carries several handles (a device claim), as [`Core::reply`] (the client's call is answered by its reply id, a client that writes and
+    /// reads gets a plain write). It is written at once and is never held: if the call has ended its handles went with the kernel's close, and if the
+    /// client has no room or is gone, the handles are closed and the connection ends (a claim reply is only ever the answer to a request just read). A reply the kernel
+    /// refuses for quota or memory is answered as [`Core::reply`] answers it.
+    pub fn reply_handles(&mut self, req: Req, bytes: Vec<u8>, handles: Vec<u64>) -> Sent {
         self.flush();
-        if self.conns.get(key).is_none() || !self.note_reply(key, &bytes) {
+        let Req { key, rid } = req;
+        let Some(slot) = self.conns.get(key) else {
             for h in handles {
                 sys::handle_close(h);
             }
             return Sent::Closed;
-        }
-        let Some(slot) = self.conns.get(key) else {
-            return Sent::Closed;
         };
-        let r = sys::channel_write(
-            slot.ch,
-            bytes.as_ptr(),
-            bytes.len(),
-            handles.as_ptr(),
-            handles.len(),
-        );
-        if r.status() == Some(Status::Ok) {
-            return Sent::Sent;
+        let (ch, b, hs) = (slot.ch, bytes.as_ptr(), handles.as_ptr());
+        let r = if rid != 0 {
+            sys::channel_reply(ch, rid, b, bytes.len(), hs, handles.len())
+        } else {
+            sys::channel_write(ch, b, bytes.len(), hs, handles.len())
+        };
+        match r.status() {
+            Some(Status::Ok) => return Sent::Sent,
+            // (the kernel closed the handles with the reply it did not make)
+            Some(Status::CallerGone) if rid != 0 => {
+                self.caller_gone += 1;
+                return Sent::Sent;
+            }
+            // (refused for quota or memory: the grant is undone and the request is answered with the status, as [`Core::reply`] does)
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
+                for h in handles {
+                    sys::handle_close(h);
+                }
+                return self.refused(key, ch, rid, &bytes, s, true);
+            }
+            _ => {}
         }
         for h in handles {
             sys::handle_close(h);
@@ -954,27 +1127,55 @@ impl<C> Core<C> {
         Sent::Closed
     }
 
-    /// Bind a connection whose reply the kernel just refused with `why`: for room, wait on WRITABLE; for quota or memory (WRITABLE is up for those), the timer.
-    fn watch_held(&mut self, key: u64, ch: u64, why: Option<Status>) {
-        if why == Some(Status::ShouldWait) && self.bind(key, ch, Watch::Room) {
-            self.refused_remove(key);
-        } else {
-            // (quota or memory, or the port could not take the binding: the timer, and the hold timeout ends it if the client never reads)
-            if self.refused_head.is_none() {
-                self.next_retry = sys::clock_get().saturating_add(REFUSED_RETRY_TICKS);
+    /// Wait for the room a held message needs: the connection is bound for the client's WRITABLE (and for the client leaving). A port that cannot take the
+    /// binding leaves no way to hear of the room, so the message is not held: a reply is answered with NO_MEMORY (the heap or the port's budget has no room
+    /// for the binding) and a notice ends the connection.
+    fn watch_held(&mut self, key: u64, ch: u64) -> Sent {
+        if self.bind(key, ch, Watch::Room) {
+            return Sent::Held;
+        }
+        let answers = self.conns.get(key).is_some_and(|s| s.held_answers);
+        match self.conns.take_held(&mut self.accounts, key) {
+            Some(h) => {
+                if let Some(handle) = h.handle {
+                    sys::handle_close(handle);
+                }
+                let r = self.refused(key, ch, 0, &h.bytes, Status::NoMemory, answers);
+                if r == Sent::Refused {
+                    // (the request is answered and the binding the failed bind removed is made again: the connection is read)
+                    return self.served_again(key, ch, r);
+                }
+                r
             }
-            self.refused_add(key);
-            self.bind(key, ch, Watch::Leaving);
+            None => {
+                self.close_conn(key);
+                Sent::Closed
+            }
         }
     }
 
-    /// The client's queue has room (its WRITABLE), or the timer for a reply refused for quota or memory: send the held reply again. A reply held longer than the
-    /// timeout, or one whose client is gone, ends the connection.
+    /// A held message was answered with a refusal instead of being delivered: whoever asked to hear of its delivery hears it now, and the connection is bound for
+    /// requests again (`r` is what the answer was; a connection the port cannot watch ends).
+    fn served_again(&mut self, key: u64, ch: u64, r: Sent) -> Sent {
+        if self.conns.take_watch(key) {
+            // (room was reserved when the ask was made: this allocates nothing)
+            self.unheld.delivered(key);
+        }
+        if self.bind(key, ch, Watch::Requests) {
+            r
+        } else {
+            self.close_conn(key);
+            Sent::Closed
+        }
+    }
+
+    /// The client's queue has room (its WRITABLE): send the held message again. One held longer than the timeout, or whose client is gone, ends the
+    /// connection; one the kernel now refuses for quota or memory is not held again but answered (see [`Core::refused`]).
     fn retry_held(&mut self, key: u64) {
         let Some(slot) = self.conns.get(key) else {
             return;
         };
-        let ch = slot.ch;
+        let (ch, answers) = (slot.ch, slot.held_answers);
         let Some(h) = self.conns.take_held(&mut self.accounts, key) else {
             return;
         };
@@ -983,7 +1184,6 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => {
-                self.refused_remove(key);
                 if self.conns.take_watch(key) {
                     // (room was reserved when the ask was made: this allocates nothing)
                     self.unheld.delivered(key);
@@ -994,12 +1194,9 @@ impl<C> Core<C> {
                 }
             }
             Some(Status::ShouldWait)
-            | Some(Status::Retry)
-            | Some(Status::NoMemory)
-            | Some(Status::Quota)
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
-                // still no room (or quota): keep it, with its first `since`
+                // still no room: keep it, with its first `since`
                 if self
                     .conns
                     .rehold(&mut self.accounts, &mut HeapRoom, key, h)
@@ -1007,7 +1204,17 @@ impl<C> Core<C> {
                 {
                     self.close_conn(key);
                 } else {
-                    self.watch_held(key, ch, r.status());
+                    self.watch_held(key, ch);
+                }
+            }
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
+                if let Some(handle) = h.handle {
+                    sys::handle_close(handle);
+                }
+                let r = self.refused(key, ch, 0, &h.bytes, s, answers);
+                if r == Sent::Refused {
+                    // (the request is answered: the connection is read again)
+                    self.served_again(key, ch, r);
                 }
             }
             _ => {
@@ -1027,84 +1234,6 @@ impl<C> Core<C> {
         }
     }
 
-    /// Try again every reply the kernel refused for quota or memory (the timer: no signal says that those have room).
-    pub fn retry_refused(&mut self) {
-        let now = sys::clock_get();
-        if self.refused_head.is_none() || now < self.next_retry {
-            return;
-        }
-        self.next_retry = now.saturating_add(REFUSED_RETRY_TICKS);
-        // (the list is walked in place, and at most as many steps as it had: a retry that ends a connection may take others with it, then the
-        // walk goes on from the head, and a reply that is still refused stays where it is)
-        let mut budget = self.refused_len;
-        let mut cur = self.refused_head;
-        while let Some(k) = cur {
-            if budget == 0 {
-                break;
-            }
-            budget -= 1;
-            let next = self.conns.get(k).and_then(|s| s.refused_next);
-            self.retry_held(k);
-            cur = match next {
-                Some(n) if self.conns.get(n).is_some_and(|s| s.refused) => Some(n),
-                // (cannot happen: a retry changes only its own connection; start again from the oldest if it ever does)
-                Some(_) => self.refused_head,
-                None => None,
-            };
-        }
-    }
-
-    /// Put a connection in the list of refused replies, at the tail (the oldest refusal is retried first; nothing if it is there already).
-    /// No allocation.
-    fn refused_add(&mut self, key: u64) {
-        let tail = self.refused_tail;
-        match self.conns.get_mut(key) {
-            Some(slot) if !slot.refused => {
-                slot.refused = true;
-                slot.refused_prev = tail;
-                slot.refused_next = None;
-            }
-            _ => return,
-        }
-        match tail {
-            Some(t) => {
-                if let Some(s) = self.conns.get_mut(t) {
-                    s.refused_next = Some(key);
-                }
-            }
-            None => self.refused_head = Some(key),
-        }
-        self.refused_tail = Some(key);
-        self.refused_len += 1;
-    }
-
-    fn refused_remove(&mut self, key: u64) {
-        let (prev, next) = match self.conns.get_mut(key) {
-            Some(slot) if slot.refused => {
-                slot.refused = false;
-                (slot.refused_prev.take(), slot.refused_next.take())
-            }
-            _ => return,
-        };
-        match prev {
-            Some(p) => {
-                if let Some(s) = self.conns.get_mut(p) {
-                    s.refused_next = next;
-                }
-            }
-            None => self.refused_head = next,
-        }
-        match next {
-            Some(n) => {
-                if let Some(s) = self.conns.get_mut(n) {
-                    s.refused_prev = prev;
-                }
-            }
-            None => self.refused_tail = prev,
-        }
-        self.refused_len -= 1;
-    }
-
     /// End the connections whose reply has been held longer than the timeout (the client never reads).
     pub fn expire_held(&mut self) {
         let now = sys::clock_get();
@@ -1118,19 +1247,9 @@ impl<C> Core<C> {
         }
     }
 
-    /// When the loop must wake for held replies: the soonest timeout of a hold, and the retry timer while a reply refused for quota or memory is waiting.
-    /// (A reply held for room has no timer but its timeout: it waits on WRITABLE.)
+    /// When the loop must wake for held replies: the soonest timeout of a hold. (A reply held for room has no timer but its timeout: it waits on WRITABLE.)
     pub fn next_hold_deadline(&self) -> Option<u64> {
-        let expiry = self.conns.next_expiry(self.hold_timeout);
-        let retry = if self.refused_head.is_none() {
-            None
-        } else {
-            Some(self.next_retry)
-        };
-        match (expiry, retry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.conns.next_expiry(self.hold_timeout)
     }
 
     /// Read one message from a connection. A message that breaks the protocol ends the connection (a
@@ -1144,26 +1263,16 @@ impl<C> Core<C> {
         }
         let ch = slot.ch;
         let mut hs = [0u64; svc_max_handles()];
-        // (RETRY, AC6: nothing was taken, a page of the buffer a pager owed has come: read again now, a few times, then as if nothing were there; the
-        // message stays queued and the channel readable)
-        let mut tries = 0;
-        let r = loop {
-            let r = sys::channel_read(
-                ch,
-                self.rx.as_mut_ptr(),
-                self.rx.len(),
-                hs.as_mut_ptr(),
-                self.max_handles.min(hs.len()),
-            );
-            if r.status() == Some(Status::Retry) && tries < 8 {
-                tries += 1;
-                continue;
-            }
-            break r;
-        };
+        let r = sys::channel_read(
+            ch,
+            self.rx.as_mut_ptr(),
+            self.rx.len(),
+            hs.as_mut_ptr(),
+            self.max_handles.min(hs.len()),
+        );
         match r.status() {
             Some(Status::Ok) => {}
-            Some(Status::ShouldWait) | Some(Status::Retry) => return Read::Nothing,
+            Some(Status::ShouldWait) => return Read::Nothing,
             // PEER_CLOSED ends the connection quietly; BUFFER_TOO_SMALL (a message with more handles than
             // any request may carry, or too many bytes) is a protocol violation, as is any other error
             Some(Status::PeerClosed) => {
@@ -1195,13 +1304,38 @@ impl<C> Core<C> {
             return Read::Ended;
         }
         msg.extend_from_slice(&self.rx[..nb]);
-        Read::Msg(msg, handles)
+        // (a request of a `channel_call` came with the kernel's reply id, `a3`: the token its reply is made with)
+        Read::Msg(msg, handles, r.a3 as u64)
     }
 }
 
 /// The most handles one request may carry through the runtime (a message channel's own maximum).
 const fn svc_max_handles() -> usize {
     crate::abi::limits::MAX_MSG_HANDLES
+}
+
+/// The reply of a server that reads and writes its channels itself (no [`Core`]): `channel_reply` to the call `rid` (`a3` of the `channel_read` that took the
+/// request) when the request came in a `channel_call`, and a plain `channel_write` when it did not (`rid` 0: its client writes and reads). CALLER_GONE (the
+/// call ended) is the caller's business, not an error: the handles went with the kernel's close.
+pub fn answer(ch: u64, rid: u64, bytes: &[u8], handles: &[u64]) -> crate::Ret {
+    if rid != 0 {
+        sys::channel_reply(
+            ch,
+            rid,
+            bytes.as_ptr(),
+            bytes.len(),
+            handles.as_ptr(),
+            handles.len(),
+        )
+    } else {
+        sys::channel_write(
+            ch,
+            bytes.as_ptr(),
+            bytes.len(),
+            handles.as_ptr(),
+            handles.len(),
+        )
+    }
 }
 
 /// A copy that reports running out of memory instead of aborting the server.
@@ -1212,42 +1346,9 @@ pub fn try_copy(src: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Hand one request to the server, through the table of request ids (OD189): a request that needs an id is remembered (its reply is
-/// recorded when it is sent); a retry of one the table holds is answered from it and the server never sees it; a retry mark is
-/// cleared before the server looks at the message.
-pub fn dispatch<S: Service>(service: &mut S, key: u64, mut msg: Vec<u8>, handles: &[u64]) {
-    let Some(k) = service.request_key(key, &msg) else {
-        return service.request(key, &msg, handles);
-    };
-    if k.retry {
-        proto::retry::clear(&mut msg);
-    }
-    if !k.track {
-        return service.request(key, &msg, handles);
-    }
-    match service.core().begin_request(key, &k) {
-        Begin::New => service.request(key, &msg, handles),
-        Begin::Replay(bytes) => {
-            // the first reply's handles went with it: a retry gets the outcome and no handles, and what this one came with is closed
-            for &h in handles {
-                sys::handle_close(h);
-            }
-            let _ = service.core().send(key, bytes, None);
-        }
-        Begin::InFlight => {
-            for &h in handles {
-                sys::handle_close(h);
-            }
-        }
-        // the account has no room for the entry, or the first outcome could not be kept: nothing was done for this request, so the
-        // connection ends (the client sees it end and knows) rather than answer wrongly or act twice
-        Begin::Quota | Begin::NoMemory | Begin::Lost => {
-            for &h in handles {
-                sys::handle_close(h);
-            }
-            service.core().close_conn(key);
-        }
-    }
+/// Hand one request to the server (the loop's, or a server outside it that keeps its own `Core`).
+pub fn dispatch<S: Service>(service: &mut S, req: Req, msg: Vec<u8>, handles: &[u64]) {
+    service.request(req, &msg, handles);
 }
 
 /// Requests handled per wake-up of one connection (the port rotates, so none starves).
@@ -1285,7 +1386,6 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
             _ => return 8,
         }
         service.tick();
-        service.core().retry_refused();
         service.core().expire_held();
         while let Some(c) = service.core().pop_closed() {
             // (`closed` may wait: for a driver's process to end, say)
@@ -1328,9 +1428,9 @@ fn event<S: Service>(service: &mut S, key: u64, observed: u32) {
                 service.core().flush();
             }
             match service.core().read(key) {
-                Read::Msg(msg, handles) => {
+                Read::Msg(msg, handles, rid) => {
                     service.core().defer = true;
-                    dispatch(service, key, msg, &handles);
+                    dispatch(service, Req { key, rid }, msg, &handles);
                     service.core().defer = false;
                 }
                 Read::Nothing | Read::Ended => break,

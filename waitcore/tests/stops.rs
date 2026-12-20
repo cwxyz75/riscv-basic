@@ -157,3 +157,33 @@ fn a_second_stop_is_reported() {
     }
     assert_eq!(w.model.report, None, "the second stop was reported");
 }
+
+/// NR13: the going on is heard once, whichever port gets its packet first, and the other port's packet of the same stop tells of nothing.
+#[test]
+fn a_going_on_is_heard_once_whichever_port_hears_it_first() {
+    // the set's port heard the stop first; then the child went on, and the set's port hears that
+    let mut s = Stops::default();
+    assert!(s.heard_by_set(true));
+    assert!(s.heard_resume());
+    // the process's port gets its packet of the stop, and of the going on, late: neither records or reports anything new
+    assert!(!s.heard_by_process(false));
+    assert!(!s.heard_resume());
+    // a stop after that is a new one
+    assert!(s.heard_by_process(true));
+    assert!(s.stopped());
+    // and its going on, heard by the process's port, then the set's packet of the same going on
+    assert!(s.heard_resume());
+    assert!(!s.heard_resume());
+    assert!(!s.heard_by_set(false));
+}
+
+/// NR13: a child that was killed while stopped went on to nothing: with STOPPED down and RESUMED not up, the packets are for nothing.
+#[test]
+fn a_stop_that_ended_with_the_child_is_not_a_going_on() {
+    let mut s = Stops::default();
+    assert!(s.heard_by_set(true));
+    // (the caller does not call `heard_resume` without RESUMED up; the stale packets of the stop find it down)
+    assert!(!s.heard_by_process(false));
+    assert!(!s.heard_by_set(false));
+    assert!(s.stopped());
+}

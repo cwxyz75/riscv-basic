@@ -19,7 +19,6 @@ pub mod net;
 pub mod netledger;
 pub mod procfs;
 pub mod random;
-pub mod retry;
 pub mod spawn;
 pub mod startup;
 pub mod tty;

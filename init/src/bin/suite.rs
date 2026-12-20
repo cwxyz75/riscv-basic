@@ -903,7 +903,14 @@ extern "C" fn big_reply_server(arg: usize) -> ! {
         let r = sys::channel_read(ch, req.as_mut_ptr(), req.len(), core::ptr::null_mut(), 0);
         if r.status == 0 {
             rep[..4].copy_from_slice(&req[..4]);
-            sys::channel_write(ch, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+            sys::channel_reply(
+                ch,
+                r.a3 as u64,
+                rep.as_ptr(),
+                rep.len(),
+                core::ptr::null(),
+                0,
+            );
         } else if st(r) != Some(S::ShouldWait) {
             break;
         }
@@ -1196,6 +1203,78 @@ fn process_round() -> Outcome {
     ok(sys::process_kill(p, 5), "kill the child")?;
     wait_ended(p, 2000)?;
     sys::handle_close(t);
+    sys::handle_close(m);
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// NR13 (3): a process's RESUMED signal (bit 7) is up from the `process_resume` of a stopped process until its next `process_suspend` and never for one that
+/// was not stopped, and an EDGE binding of STOPPED | RESUMED is told of each rise once: a waiter for a process's going on waits for it and polls nothing.
+fn a_resume_raises_resumed_and_an_edge_binding_hears_it_once() -> Outcome {
+    let (p, m) = launch(16)?;
+    let port = ok(sys::port_create(), "a port")?.a1 as u64;
+    let mask = signals::STOPPED | signals::RESUMED;
+    let level = || sys::object_signals(p).a1 as u32 & mask;
+    let taken = |what: &str| -> Result<Option<u32>, Detail> {
+        let mut packets = [rt::PortPacket::default(); 4];
+        let r = sys::port_wait_many(port, &mut packets, 0);
+        if r.status() == Some(S::TimedOut) {
+            return Ok(None);
+        }
+        ensure_eq!(r.status, 0, "{what}: the take");
+        ensure_eq!(r.a1, 1, "{what}: one packet");
+        ensure_eq!(packets[0].key, 7, "{what}: the binding's key");
+        Ok(Some(packets[0].observed & mask))
+    };
+    ensure_eq!(level(), 0, "a process that was never stopped shows neither");
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            port,
+            p,
+            mask,
+            7,
+            rt::abi::port_flags::EDGE
+        )),
+        Some(S::Ok),
+        "an edge binding of STOPPED | RESUMED"
+    );
+    ensure_eq!(taken("bound")?, None, "nothing was up when it was bound");
+    ok(sys::process_resume(p), "resume a process that is running")?;
+    ensure_eq!(
+        level(),
+        0,
+        "resuming one that was not stopped raises nothing"
+    );
+    ensure_eq!(
+        taken("a resume of a running process")?,
+        None,
+        "and tells nobody"
+    );
+    ok(sys::process_suspend(p), "stop")?;
+    ensure_eq!(level(), signals::STOPPED, "stopped");
+    ensure_eq!(
+        taken("stop")?,
+        Some(signals::STOPPED),
+        "the stop is one packet"
+    );
+    ok(sys::process_resume(p), "go on")?;
+    ensure_eq!(level(), signals::RESUMED, "RESUMED is up, STOPPED down");
+    ensure_eq!(
+        taken("go on")?,
+        Some(signals::RESUMED),
+        "the going on is one packet"
+    );
+    ensure_eq!(taken("quiet")?, None, "and then quiet, whatever the level");
+    ok(sys::process_suspend(p), "stop again")?;
+    ensure_eq!(level(), signals::STOPPED, "stopping lowers RESUMED");
+    ensure_eq!(
+        taken("stop again")?,
+        Some(signals::STOPPED),
+        "the second stop"
+    );
+    ok(sys::process_kill(p, 5), "kill")?;
+    wait_ended(p, 2000)?;
+    sys::handle_close(port);
     sys::handle_close(m);
     sys::handle_close(p);
     Ok(())
@@ -2501,7 +2580,8 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     ensure!(image != 0, "no image was fetched");
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     for _ in 0..ROUNDS {
         covered_spawn_round()?;
         covered_start_round(&parsed, &bytes)?;
@@ -2862,21 +2942,6 @@ fn mem_want(what: &str, r: Ret) -> Result<(), String> {
     }
 }
 
-/// A call of `MemRig::round` on the pager's VMO, which must succeed once the conflict that answers RETRY has ended: the kernel's own reclaim pass (the other thread's forced
-/// `vmo_commit` refusal runs one) holds a pager's VMO with a range call of its own for a step, and `vmo_decommit`, `pager_supply` and the like then answer RETRY, "nothing
-/// changed; call again now" (SYSCALLS, "RETRY": the conflict is another call that is itself bounded). The caller's loop is the documented use, with a yield between
-/// two calls; a status other than RETRY ends it, and so does a million calls (a conflict that does not end is a failure).
-fn mem_want_again(what: &str, call: impl Fn() -> Ret) -> Result<(), String> {
-    for _ in 0..1_000_000 {
-        let r = call();
-        if st(r) != Some(S::Retry) {
-            return mem_want(what, r);
-        }
-        sys::thread_yield();
-    }
-    Err(format!("{what}: RETRY for a million calls"))
-}
-
 /// What one thread of `memory_calls_take_no_global_lock` makes its rounds over: its process, an unstarted process to clone into, a VMO of four pages, a resizable one,
 /// a pager with a VMO of its own, a page to supply from, and the address it maps at (each thread its own).
 struct MemRig {
@@ -2974,12 +3039,15 @@ impl MemRig {
             "fill the source",
             sys::vmo_write(self.src, 0, fill.as_ptr(), 4096),
         )?;
-        mem_want_again("pager_supply", || {
-            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0)
-        })?;
-        mem_want_again("vmo_decommit (the pager's)", || {
-            sys::vmo_decommit(self.pv, 0, 4096)
-        })?;
+        // (a call the kernel's own reclaim pass holds off waits inside the call, OD419: each is made once and must succeed)
+        mem_want(
+            "pager_supply",
+            sys::pager_supply(self.pager, self.pv, 0, 4096, self.src, 0),
+        )?;
+        mem_want(
+            "vmo_decommit (the pager's)",
+            sys::vmo_decommit(self.pv, 0, 4096),
+        )?;
         want(
             "pager_fail",
             sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
@@ -2989,9 +3057,10 @@ impl MemRig {
             "pager_query_dirty",
             sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
         )?;
-        mem_want_again("pager_writeback_begin", || {
-            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096)
-        })?;
+        mem_want(
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(self.pager, self.pv, 0, 4 * 4096),
+        )?;
         want(
             "pager_writeback_done",
             sys::pager_writeback_done(self.pager, self.pv, 0, 4 * 4096),
@@ -3353,15 +3422,10 @@ fn snapshot_faults_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
-/// A SNAPSHOT child of the first `pages` pages of `v` (asked again while it answers RETRY, bounded: a SNAPSHOT whose source changed between its prepare and its
-/// attach changes nothing).
+/// A SNAPSHOT child of the first `pages` pages of `v`. The kernel makes the call again itself when the source changes between its prepare and its attach (NR4), so it
+/// is asked once and is never refused.
 fn snapshot_child(v: u64, pages: u64) -> Result<u64, Detail> {
-    let mut c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    let mut tries = 0;
-    while st(c) == Some(S::Retry) && tries < 1000 {
-        tries += 1;
-        c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    }
+    let c = sys::vmo_create_child(v, 0, pages * 4096, 0, rt::abi::child_flags::SNAPSHOT);
     Ok(ok(c, "the SNAPSHOT child")?.a1 as u64)
 }
 
@@ -6009,10 +6073,12 @@ extern "C" fn reply_wait_server(_: usize) -> ! {
     let mut handle = [0u64; 1];
     let mut handles = 0;
     let mut reply = false;
+    let mut id = 0u64;
     loop {
         let r = if reply {
-            sys::channel_reply_wait(
+            sys::channel_reply_wait_id(
                 b,
+                id,
                 &request,
                 &handle[..handles],
                 port,
@@ -6028,6 +6094,7 @@ extern "C" fn reply_wait_server(_: usize) -> ! {
         let read = sys::channel_read(b, request.as_mut_ptr(), 8, handle.as_mut_ptr(), 1);
         reply = read.status == 0;
         handles = read.a2;
+        id = read.a3 as u64;
         if !reply && st(read) != Some(S::ShouldWait) {
             break;
         }
@@ -6282,11 +6349,18 @@ fn reply_and_wait_write_errors_come_before_the_wait() -> Outcome {
     };
     let r = raw(rt::abi::reply_wait::BYTES_V1 - 8);
     ensure_eq!((st(r), r.a2), (Some(S::InvalidArgs), 0), "a short record");
-    let r = raw(rt::abi::reply_wait::BYTES_V1 + 8);
+    let r = raw(rt::abi::reply_wait::BYTES_V2 + 8);
     ensure_eq!(
         (st(r), r.a2),
         (Some(S::NotSupported), 0),
         "a tail that is not zero"
+    );
+    // (a V1 record, 80 bytes, is still taken: the kernel treats the words past it as zero, so its write is a plain one, CALL2)
+    let r = raw(rt::abi::reply_wait::BYTES_V1);
+    ensure!(
+        st(r) != Some(S::InvalidArgs) && st(r) != Some(S::NotSupported),
+        "a V1 record is a record: {:?}",
+        st(r)
     );
     sys::handle_close(port);
     sys::handle_close(client);
@@ -6367,7 +6441,7 @@ extern "C" fn handle_reply_server(_: usize) -> ! {
             break;
         }
         let h = [sys::handle_duplicate(event, Rights::SAME.0).a1 as u64];
-        sys::channel_write(b, request.as_ptr(), read.a1, h.as_ptr(), 1);
+        sys::channel_reply(b, read.a3 as u64, request.as_ptr(), read.a1, h.as_ptr(), 1);
     }
     sys::thread_exit(0)
 }
@@ -6404,20 +6478,40 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
             Some(S::InvalidArgs),
             "a reply buffer that is not there"
         );
+        // (CALL3: the call is kept, with its reply, and its id is in a3)
+        let kept = r.a3 as u64;
+        ensure!(kept != 0, "the refused call is kept: its id is in a3");
         let mut buf = [0u8; 8];
         let mut h = [0u64; 1];
-        let r = sys::channel_read_txid(client, 7, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+        // (the reply, with the handle, waits in the call's record, and none reaches the caller's queue)
+        let r = sys::channel_read(client, buf.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
         ensure_eq!(
-            (r.status, r.a1, r.a2),
-            (0, 4, 1),
-            "the reply survived the refused call, with its handle"
+            st(r),
+            Some(S::ShouldWait),
+            "no reply is queued after the refused call"
         );
         ensure_eq!(
-            st(sys::event_signal(h[0], 0, 1 << 24)),
+            st(sys::event_signal(e, 0, 1 << 24)),
             Some(S::Ok),
-            "the handle is the event"
+            "the event the reply's handle duplicated is still there"
         );
-        ensure_eq!(st(sys::handle_close(h[0])), Some(S::Ok), "and closes");
+        // a resume with buffers that work takes the reply, with its handle
+        let mut rep = [0u8; 8];
+        let mut hs = [0u64; 1];
+        let r = sys::channel_call_resume(
+            client,
+            kept,
+            &args(rep.as_mut_ptr() as u64, hs.as_mut_ptr() as u64),
+        );
+        ensure_eq!((r.status, r.a1, r.a2), (0, 4, 1), "the kept reply, resumed");
+        ensure_eq!(r.a3, 0, "and not kept again");
+        ensure_eq!(&rep[..4], &req[..], "the reply's bytes");
+        ensure_eq!(
+            st(sys::event_signal(hs[0], 0, 1 << 24)),
+            Some(S::Ok),
+            "its handle is the event"
+        );
+        sys::handle_close(hs[0]);
     }
     sys::handle_close(client);
     ensure_eq!(
@@ -6477,7 +6571,7 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
         "the handle is the event"
     );
     ok(
-        sys::channel_write(server, buf.as_ptr(), 4, core::ptr::null(), 0),
+        sys::channel_reply(server, r.a3 as u64, buf.as_ptr(), 4, core::ptr::null(), 0),
         "the reply",
     )?;
     ensure_eq!(
@@ -6488,6 +6582,194 @@ fn a_failed_copy_of_a_reply_puts_it_back_with_its_handles() -> Outcome {
     ensure_eq!(INTR_R1.load(Ordering::SeqCst), 0, "its call succeeded");
     for x in [t, h[0], client, server] {
         sys::handle_close(x);
+    }
+    Ok(())
+}
+
+/// The caller of `a_reply_never_enters_the_callers_queue`: one `channel_call` on the end in [`ACT_B`], its status in `INTR_R1` and the first byte of its reply in `INTR_R2`.
+extern "C" fn reply_id_caller(_: usize) -> ! {
+    let client = ACT_B.load(Ordering::SeqCst);
+    let req = *b"ask!";
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(client, &args);
+    INTR_R1.store(r.status as u32, Ordering::SeqCst);
+    INTR_R2.store(u32::from(reply[0]) | ((r.a1 as u32) << 8), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// CALL2 (acceptance): a call's reply is `channel_reply` by the id `channel_read` gave (a3), staged in the call's record: it never enters the caller's queue, a
+/// reply by an id that names no call (or the call's own after it was answered) is CALLER_GONE, and a plain message does not answer the call.
+fn a_reply_never_enters_the_callers_queue() -> Outcome {
+    let (client, server) = channel()?;
+    ACT_B.store(client, Ordering::SeqCst);
+    INTR_R1.store(u32::MAX, Ordering::SeqCst);
+    let t = new_thread(reply_id_caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 8];
+    let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "the request");
+    ensure_eq!(&buf[..4], b"ask!", "its bytes");
+    let id = r.a3 as u64;
+    ensure!(id != 0, "a call's request has a reply id");
+    // (a plain message the other way, whatever it says, is not the answer; neither is a reply that names another id)
+    ok(
+        sys::channel_write(server, b"\x01\0\0\0plain".as_ptr(), 9, core::ptr::null(), 0),
+        "a plain message",
+    )?;
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id + 1000,
+            b"no".as_ptr(),
+            2,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "an id that names no call"
+    );
+    nap_ticks(3);
+    ensure_eq!(
+        INTR_R1.load(Ordering::SeqCst),
+        u32::MAX,
+        "the caller still waits"
+    );
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id,
+            b"ok".as_ptr(),
+            2,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the reply by its id"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ended"
+    );
+    ensure_eq!(
+        (
+            INTR_R1.load(Ordering::SeqCst),
+            INTR_R2.load(Ordering::SeqCst)
+        ),
+        (0, u32::from(b'o') | (2 << 8)),
+        "the call returned the reply, 2 bytes"
+    );
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id,
+            b"again".as_ptr(),
+            5,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "a second reply to the call that has ended"
+    );
+    // (nothing of the reply is in the caller's queue: only the plain message)
+    let mut got = [0u8; 16];
+    let r = sys::channel_read(client, got.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a3),
+        (0, 9, 0),
+        "the plain message, reply id 0"
+    );
+    ensure_eq!(
+        st(sys::channel_read(
+            client,
+            got.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "and nothing else: the reply never entered the queue"
+    );
+    for h in [t, client, server] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// CALL2 (acceptance): a caller killed while its call waits leaves nothing queued: the request may stay in the server's queue (read or not), a reply to it is
+/// CALLER_GONE, and nothing reaches the caller's end, which the test keeps alive through a handle of its own.
+fn a_killed_caller_leaves_nothing_queued() -> Outcome {
+    for read_first in [true, false] {
+        let (cb, mc) = launch(154)?;
+        let (cl, sv) = channel()?;
+        let keep = ok(
+            sys::handle_duplicate(cl, Rights::SAME.0),
+            "keep the caller's end",
+        )?
+        .a1 as u64;
+        // (the child's server is `cl`: the call goes out on it, and this test is the server on `sv`)
+        ensure_eq!(
+            st(sys::channel_write(mc, b"srv".as_ptr(), 3, &cl, 1)),
+            Some(S::Ok),
+            "hand the child its channel"
+        );
+        ensure!(reports_arrive(sv, 2000), "the child's request arrives");
+        let mut buf = [0u8; 8];
+        let mut id = 0;
+        if read_first {
+            let r = sys::channel_read(sv, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!((r.status, r.a1), (0, 8), "the request");
+            id = r.a3 as u64;
+        }
+        ok(sys::process_kill(cb, 9), "kill the caller")?;
+        wait_ended(cb, 2000)?;
+        if !read_first {
+            // (a request nobody read stays queued after its caller is gone: it is the server's to read)
+            let r = sys::channel_read(sv, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            ensure_eq!(
+                (r.status, r.a1),
+                (0, 8),
+                "the request is still in the queue"
+            );
+            id = r.a3 as u64;
+        }
+        ensure!(id != 0, "the request had a reply id");
+        let handle = event()?;
+        ensure_eq!(
+            st(sys::channel_reply(sv, id, b"late".as_ptr(), 4, &handle, 1)),
+            Some(S::CallerGone),
+            "a reply to the killed caller's call"
+        );
+        ensure_eq!(
+            st(sys::handle_close(handle)),
+            Some(S::BadHandle),
+            "its handle was closed with the refused reply"
+        );
+        ensure_eq!(
+            st(sys::channel_read(
+                keep,
+                buf.as_mut_ptr(),
+                8,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::ShouldWait),
+            "nothing is queued at the caller's end"
+        );
+        for h in [cb, mc, keep, sv] {
+            sys::handle_close(h);
+        }
     }
     Ok(())
 }
@@ -6542,6 +6824,83 @@ fn reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent() -> O
         ),
         (S::Interrupted.code() as u32, 1),
         "INTERRUPTED, the message sent"
+    );
+    sys::handle_close(t);
+    // CALL2, CALL4: with the record's reply id (its V2 word) the write half answers the call of that id: the caller gets it from its call record (nothing is
+    // queued at its end), the reply is `sent`, and the wait ends as before (here at its deadline).
+    static CALL_R: AtomicU32 = AtomicU32::new(u32::MAX);
+    static CALL_CH: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn calls_once(_: usize) -> ! {
+        let client = CALL_CH.load(Ordering::SeqCst);
+        let mut rep = [0u8; 16];
+        let r = rt::rpc::call(
+            client,
+            b"ask!",
+            &[],
+            &mut rep,
+            &mut [],
+            sys::clock_get() + 5000,
+        );
+        match r {
+            Ok((n, _)) if &rep[..n] == b"answer" => CALL_R.store(0, Ordering::SeqCst),
+            Ok(_) => CALL_R.store(1, Ordering::SeqCst),
+            Err(e) => CALL_R.store(e.status() as u32, Ordering::SeqCst),
+        }
+        sys::thread_exit(0)
+    }
+    CALL_CH.store(client, Ordering::SeqCst);
+    CALL_R.store(u32::MAX, Ordering::SeqCst);
+    let t = new_thread(calls_once, 0)?;
+    ensure_eq!(
+        sys::object_wait(server, sig::READABLE, sys::clock_get() + 5000).status,
+        0,
+        "the call's request arrives"
+    );
+    let mut rb = [0u8; 16];
+    let rr = sys::channel_read(server, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
+    ensure!(
+        rr.status == 0 && &rb[..rr.a1] == b"ask!" && rr.a3 != 0,
+        "the request comes with its reply id"
+    );
+    let t0 = sys::clock_get();
+    let r = sys::channel_reply_wait_id(
+        server,
+        rr.a3 as u64,
+        b"answer",
+        &[],
+        port,
+        &mut packets,
+        t0 + 20,
+    );
+    ensure_eq!(
+        (st(r), r.a1, r.a2),
+        (Some(S::TimedOut), 0, 1),
+        "the reply with a reply id is sent, and the wait ends at its deadline"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ends"
+    );
+    ensure_eq!(CALL_R.load(Ordering::SeqCst), 0, "the call got the reply");
+    // (the same id again: the call has its reply and is over)
+    let again =
+        sys::channel_reply_wait_id(server, rr.a3 as u64, b"twice", &[], port, &mut packets, 0);
+    ensure_eq!(
+        (st(again), again.a2),
+        (Some(S::CallerGone), 0),
+        "a second reply to the call is CALLER_GONE, and nothing is waited for"
+    );
+    ensure_eq!(
+        st(sys::channel_read(
+            client,
+            rb.as_mut_ptr(),
+            rb.len(),
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "nothing was queued at the caller's end"
     );
     sys::handle_close(t);
     sys::handle_close(port);
@@ -7056,27 +7415,42 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         nap(5)?;
         ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
         nap(5)?;
-        // (SFU3: the measurement the decision of OD304 rests on: the instructions of a stop and a continue of a blocked process, each of which scans every hart's
-        // published process, at this many harts)
-        let per = instr_per_op(8, || {
-            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P again");
-            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P again");
-            Ok(())
-        })?;
-        println!("##BENCH attention_stop_continue_{harts}harts {per} instr");
         ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
         wait_ended(p, 1000)
     })();
     let (k1, f1) = (all(316, harts), all(317, harts));
-    disband(&mut spinners);
     sys::handle_close(p);
     sys::handle_close(mine);
+    // (SFU3: the measurement the decision of OD304 rests on: the instructions of a stop and a continue of a blocked process, each of which scans every hart's
+    // published process, at this many harts. After the counters above were read and on a process of its own: eight back-to-back pairs, no nap between, wake P's thread
+    // each time, and a call that finds it running on a hart (a host that stalls that hart's vCPU in the middle of its few instructions) rightly kicks that hart, which is
+    // not the kick the check above is about)
+    let bench = (|| -> Outcome {
+        if r.is_err() {
+            return Ok(());
+        }
+        let (p2, mine2) = launch(16)?;
+        nap(10)?; // (it has run and blocked)
+        let per = instr_per_op(8, || {
+            ensure_eq!(st(sys::process_suspend(p2)), Some(S::Ok), "stop P again");
+            ensure_eq!(st(sys::process_resume(p2)), Some(S::Ok), "continue P again");
+            Ok(())
+        });
+        let ended = st(sys::process_kill(p2, -7)) == Some(S::Ok) && wait_ended(p2, 1000).is_ok();
+        sys::handle_close(p2);
+        sys::handle_close(mine2);
+        let per = per?;
+        ensure!(ended, "P again ended");
+        println!("##BENCH attention_stop_continue_{harts}harts {per} instr");
+        Ok(())
+    })();
+    disband(&mut spinners);
     r?;
     ensure!(
         k1 == k0 && f1 == f0,
         "a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q, and the idle ones, were not to be told"
     );
-    Ok(())
+    bench
 }
 
 /// SFU3 (KSC2, K6): a hart that has stopped running a process publishes none, so a kill of that process sends it nothing. A process runs a counting thread on
@@ -9537,6 +9911,388 @@ fn every_creating_call_names_its_payer() -> Outcome {
     r
 }
 
+/// DL3 (OD423): the rights of a VMO handle.
+fn vmo_rights(h: u64) -> Result<u32, Detail> {
+    Ok(rt::sys::handle_basic(h)
+        .map_err(|x| detail_of("HANDLE_BASIC", x))?
+        .rights as u32)
+}
+
+/// DL3: a job under `MAKE_EXEC` makes no executable memory: its `vmo_create` gives a handle without EXECUTE, a writable child of its charge likewise, a read-only child of an
+/// executable VMO keeps it; one VMO is never writable here and executable there; a mapping that could be written is never raised to execute; a job beside it, or the root, is as before.
+fn a_job_that_may_not_make_code_cannot_make_code() -> Outcome {
+    use rt::abi::deny as d;
+    use rt::abi::rights::VmoRights as VR;
+    let root = root_job()?;
+    let jail = job_denying(root, d::MAKE_EXEC)?;
+    let below = job(jail, u64::MAX, u64::MAX, u64::MAX)?;
+    let beside = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let exec = VR::EXECUTE.bits();
+    let me = me()?;
+    // the VMOs the policy covers have no EXECUTE, whoever the caller is; the others have it
+    for (j, want, what) in [
+        (jail, false, "the jailed job"),
+        (below, false, "a job below it"),
+        (beside, true, "a job beside it"),
+    ] {
+        let v = ok(sys::vmo_create_in(4, j), "vmo_create_in")?.a1 as u64;
+        ensure_eq!(vmo_rights(v)? & exec != 0, want, "EXECUTE of {what}'s VMO");
+        // (making is refused, not the VMO: it maps, reads and writes)
+        let at = next_fixed(0x4000)?;
+        ok(sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_W), "map W")?;
+        ok(sys::process_unmap(me, at), "unmap")?;
+        let r = st(sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_X));
+        ensure_eq!(
+            r,
+            if want {
+                Some(S::Ok)
+            } else {
+                Some(S::AccessDenied)
+            },
+            "map X of {what}'s VMO"
+        );
+        if want {
+            ok(sys::process_unmap(me, at), "unmap")?;
+        }
+    }
+    // a child: the source handle's EXECUTE is the child's only if the child cannot be written, or the job it is charged to may make code
+    let src = vmo(4)?; // the root job's: has EXECUTE
+    let writable = ok(
+        sys::vmo_create_child(src, 0, 0x4000, jail, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child charged to the jailed job",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_rights(writable)? & exec,
+        0,
+        "a writable child under the policy"
+    );
+    let free = ok(
+        sys::vmo_create_child(src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child charged to the caller's job",
+    )?
+    .a1 as u64;
+    ensure!(
+        vmo_rights(free)? & exec != 0,
+        "the caller's job may make code"
+    );
+    let ro = weaker(
+        src,
+        VR::EXECUTE.rights().0 | Rights::READ.0 | VR::MAP.rights().0 | Rights::DUPLICATE.0,
+    )?;
+    let kept = ok(
+        sys::vmo_create_child(ro, 0, 0x4000, jail, rt::abi::child_flags::PRIVATE),
+        "a read-only child of an executable handle",
+    )?
+    .a1 as u64;
+    ensure!(
+        vmo_rights(kept)? & exec != 0,
+        "a read-only child of an executable VMO keeps EXECUTE (receiving is not making)"
+    );
+    let plain = weaker(src, Rights::VMO.0 & !exec)?;
+    let none = ok(
+        sys::vmo_create_child(plain, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a child of a handle without EXECUTE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_rights(none)? & exec,
+        0,
+        "a child never has what its source handle lacked"
+    );
+    // the policy of a job that was made without it can be added to, never taken away
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(beside, &l)),
+        Some(S::Ok),
+        "the bit is added"
+    );
+    let v = ok(sys::vmo_create_in(1, beside), "vmo_create_in")?.a1 as u64;
+    ensure_eq!(vmo_rights(v)? & exec, 0, "the added bit binds at once");
+    let clear = rt::sys::JobLimits::new(rt::sys::NO_LIMITS);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(beside, &clear)),
+        Some(S::AccessDenied),
+        "the bit cannot be cleared"
+    );
+    // one VMO is writable or executable in a process, never both; a mapping that could be written is never made executable
+    let both = vmo(4)?; // W+X handle
+    let a = next_fixed(0x4000)?;
+    let b = next_fixed(0x4000)?;
+    ok(
+        sys::process_map(me, both, a, 0, 0x4000, PF_R | PF_W),
+        "map W",
+    )?;
+    ok(
+        sys::process_map(me, both, b, 0, 0x4000, PF_R | PF_X),
+        "map X of a VMO mapped W (the policy does not cover this job)",
+    )?;
+    ok(sys::process_unmap(me, a), "unmap")?;
+    ok(sys::process_unmap(me, b), "unmap")?;
+    for h in [writable, free, kept, none, src, ro, plain, both, v] {
+        sys::handle_close(h);
+    }
+    for j in [jail, below, beside] {
+        sys::handle_close(j);
+    }
+    Ok(())
+}
+
+/// The status the crash role 87 child answers for its `vmo_write` (four bytes on the bootstrap channel `mine`).
+fn policy_child_answer(mine: u64, what: &str) -> Result<i32, Detail> {
+    wait_signal(mine, sig::READABLE | sig::PEER_CLOSED, 20_000, what)?;
+    let mut b = [0u8; 4];
+    let r = sys::channel_read(mine, b.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "read the child's answer");
+    Ok(i32::from_le_bytes(b))
+}
+
+/// Ask the role 87 child for a write, handing it the VMO `h` with the first ask. The status of the send.
+fn policy_child_send(mine: u64, h: Option<u64>) -> i32 {
+    let hs = [h.unwrap_or(0)];
+    sys::channel_write(
+        mine,
+        b"x".as_ptr(),
+        1,
+        hs.as_ptr(),
+        usize::from(h.is_some()),
+    )
+    .status
+}
+
+/// End the role 87 child.
+fn end_policy_child(p: u64) -> Outcome {
+    sys::process_kill(p, 3);
+    wait_ended(p, 3000)
+}
+
+/// T384: the code-creation policy is the VMO's as well as the mapping's. A process that started before its job got `MAKE_EXEC` (crash role 87) writes, with `vmo_write`, a
+/// VMO that an executable mapping of its own space sees: refused, nothing written; with no executable mapping the write is made, and the VMO is never mapped executable
+/// afterwards (the writable mapping that is unmapped before the executable one is made is the same, a VMO that a writable mapping of the job's once held is never executable).
+fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
+    use rt::abi::deny as d;
+    use rt::abi::rights::VmoRights as VR;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 87, j)?;
+    child_ready(p, mine)?;
+    // a VMO the child maps writable before the bit is added (T384, F4)
+    let old = vmo(4)?;
+    let old_at = ok(
+        sys::process_map_anywhere(p, old, 0, 0x4000, PF_R | PF_W),
+        "map W in the child, before the policy",
+    )?
+    .a1 as u64;
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(j, &l)),
+        Some(S::Ok),
+        "the bit is added to the running child's job"
+    );
+    let answer = |what: &str| policy_child_answer(mine, what);
+    let (denied, fine) = (S::AccessDenied.code(), S::Ok.code());
+    // route 1: the VMO is executable in the child's space; the child's write is refused, and a VMO it may write is not executable after
+    let v = vmo(4)?;
+    let theirs = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let x = ok(
+        sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X),
+        "map X in the child",
+    )?
+    .a1 as u64;
+    ensure_eq!(policy_child_send(mine, Some(theirs)), 0, "send the VMO");
+    ensure_eq!(
+        answer("the child's vmo_write")?,
+        denied,
+        "vmo_write into a VMO an executable mapping of the job sees"
+    );
+    let mut got = [0xffu8; 1];
+    ok(sys::vmo_read(v, 0, got.as_mut_ptr(), 1), "vmo_read")?;
+    ensure_eq!(got[0], 0, "nothing was written");
+    ok(sys::process_unmap(p, x), "unmap X")?;
+    ensure_eq!(policy_child_send(mine, None), 0, "ask again");
+    ensure_eq!(
+        answer("the child's second vmo_write")?,
+        fine,
+        "the write with no executable mapping"
+    );
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO written by the job is not mapped executable in it"
+    );
+    // route 2: map writable, unmap, map executable
+    let w = vmo(4)?;
+    let at = ok(
+        sys::process_map_anywhere(p, w, 0, 0x4000, PF_R | PF_W),
+        "map W in the child",
+    )?
+    .a1 as u64;
+    ok(sys::process_unmap(p, at), "unmap W")?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, w, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO the job once mapped writable is not mapped executable in it"
+    );
+    // the mapping that predates the bit goes after it: the VMO is marked
+    ok(sys::process_unmap(p, old_at), "unmap the old W mapping")?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, old, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a writable mapping older than the bit marks its VMO when it goes"
+    );
+    // a child shows its source: executable in the job, the source is closed to its writes (T384, F1)
+    let src = vmo(4)?;
+    let src_w = ok(sys::handle_duplicate(src, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let src_ro = weaker(
+        src,
+        VR::EXECUTE.rights().0 | Rights::READ.0 | VR::MAP.rights().0 | Rights::DUPLICATE.0,
+    )?;
+    let kid = ok(
+        sys::vmo_create_child(src_ro, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child of an executable handle",
+    )?
+    .a1 as u64;
+    ok(
+        sys::process_map_anywhere(p, kid, 0, 0x4000, PF_R | PF_X),
+        "map the child executable in the job",
+    )?;
+    ensure_eq!(policy_child_send(mine, Some(src_w)), 0, "send the source");
+    ensure_eq!(
+        answer("the child's vmo_write into the source")?,
+        denied,
+        "the source shows through the child's executable mapping"
+    );
+    // (and a VMO nothing under the policy wrote is as it was: a received handle with EXECUTE maps executable)
+    let fresh = vmo(4)?;
+    ok(
+        sys::process_map_anywhere(p, fresh, 0, 0x4000, PF_R | PF_X),
+        "map X of a VMO nobody under the policy wrote",
+    )?;
+    // a seal reaches the job's space through the ledger's policy (T384): a PRIVATE child mapped writable in the job, then sealed
+    let sc_src = vmo(4)?;
+    let sc = ok(
+        sys::vmo_create_child(sc_src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ok(
+        sys::process_map_anywhere(p, sc, 0, 0x4000, PF_R | PF_W),
+        "map it writable in the job",
+    )?;
+    ok(
+        sys::vmo_seal(sc),
+        "vmo_seal with a mapping in a space under the policy",
+    )?;
+    sys::handle_close(sc);
+    sys::handle_close(sc_src);
+    end_policy_child(p)?;
+    for h in [v, w, fresh, old, src, src_ro, kid, mine, p, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
+fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let src = ok(sys::vmo_create_in(4, j), "the source, in its own job")?.a1 as u64;
+    let me = me()?;
+    let before = job_use(j, R::Pages)?.0;
+    let child = ok(
+        sys::vmo_create_child(src, 0, 0x4000, j, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 4,
+        "charged its whole size (OD192)"
+    );
+    let at = next_fixed(0x4000)?;
+    ok(
+        sys::process_map(me, child, at, 0, 0x4000, PF_R | PF_W),
+        "map it writable",
+    )?;
+    // SAFETY: `at` is a 4-page writable mapping of the child, mapped above
+    unsafe {
+        (at as *mut u8).write_volatile(1);
+        ((at + 4096) as *mut u8).write_volatile(2);
+    }
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 4,
+        "a write is paid for already"
+    );
+    ok(sys::vmo_seal(child), "vmo_seal")?;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        before + 2,
+        "sealed: the two frames it owns, and not the two it never touched"
+    );
+    ensure_eq!(st(sys::vmo_seal(child)), Some(S::BadState), "a second seal");
+    // its writable mapping is read-only now: a store is refused (the mapping reads, and the ceiling cannot be raised)
+    ensure_eq!(
+        st(sys::process_protect(me, at, 0x4000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "a sealed mapping cannot be made writable"
+    );
+    // SAFETY: `at` is mapped readable
+    let (x, y) = unsafe {
+        (
+            (at as *const u8).read_volatile(),
+            ((at + 4096) as *const u8).read_volatile(),
+        )
+    };
+    ensure_eq!((x, y), (1, 2), "it still reads what it held");
+    let w = [9u8];
+    ensure_eq!(
+        st(sys::vmo_write(child, 0, w.as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "no write reaches it"
+    );
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            child,
+            next_fixed(0x4000)?,
+            0,
+            0x4000,
+            PF_R | PF_W
+        )),
+        Some(S::AccessDenied),
+        "no new writable mapping"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(src)),
+        Some(S::NotSupported),
+        "the source is no child"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(0x7777)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    let ev = ok(sys::event_create(), "event_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_seal(ev)),
+        Some(S::WrongType),
+        "an event is no VMO"
+    );
+    sys::handle_close(ev);
+    let reader = weaker(child, Rights::READ.0 | Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::vmo_seal(reader)),
+        Some(S::AccessDenied),
+        "sealing needs WRITE"
+    );
+    sys::handle_close(reader);
+    ok(sys::process_unmap(me, at), "unmap")?;
+    sys::handle_close(child);
+    sys::handle_close(src);
+    Ok(())
+}
+
 /// AC4 (P5, INVARIANTS J5 and the policy row): a job's creation policy denies a kind to the job and every job below it. A denied create is ACCESS_DENIED with nothing
 /// charged (the object counts of the jobs it could have touched are as they were), whichever job the call names or the caller's own job is; a kind the policy does not
 /// deny is made; a grandchild inherits the denial; a job below does not leak a denial upward or sideways; `job_set_limits` may add a bit and a clear is ACCESS_DENIED, as is
@@ -10339,27 +11095,81 @@ fn buffers_are_validated_before_a_read() -> Outcome {
     Ok(())
 }
 
-fn channel_txid_read() -> Outcome {
+/// CALL2 (acceptance): a plain message never answers a call, whatever its first bytes say: the kernel reads no message's bytes. A call's reply is a
+/// `channel_reply` by the id `channel_read` returned (a3, 0 for a plain message).
+fn a_plain_message_with_a_txid_wakes_no_call() -> Outcome {
     let (a, b) = channel()?;
-    let m1 = [7u8, 0, 0, 0, b'f'];
-    let m2 = [9u8, 0, 0, 0, b'r'];
-    sys::channel_write(a, m1.as_ptr(), 5, core::ptr::null(), 0);
-    sys::channel_write(a, m2.as_ptr(), 5, core::ptr::null(), 0);
-    let mut buf = [0u8; 8];
-    let r = sys::channel_read_txid(b, 5, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-    ensure_eq!(st(r), Some(S::ShouldWait), "no message with txid 5");
-    let r = sys::channel_read_txid(b, 9, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    // (the old transaction id of the call, and other first words: all plain)
+    let mut buf = [0u8; 16];
+    let plain = [1u8, 0, 0, 0, b'r', b'e', b'p'];
+    for n in 0..3 {
+        ensure_eq!(
+            st(sys::channel_write(
+                b,
+                plain.as_ptr(),
+                plain.len(),
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "a plain message {n}"
+        );
+    }
+    let req = [1u8, 0, 0, 0, b'q'];
+    let mut reply = [0u8; 16];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 16,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5,
+    };
+    let r = sys::channel_call(a, &args);
     ensure_eq!(
-        (r.status, r.a1, buf[4]),
-        (0, 5, b'r'),
-        "txid 9 skips the older message"
+        st(r),
+        Some(S::TimedOut),
+        "the plain messages did not answer the call"
     );
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    // (the plain messages are still queued, each with reply id 0; the request is in the server's queue, with an id)
+    for n in 0..3 {
+        let r = sys::channel_read(a, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        ensure_eq!(
+            (r.status, r.a1, r.a3),
+            (0, plain.len(), 0),
+            "plain message {n} is still queued, with reply id 0"
+        );
+    }
+    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
     ensure_eq!(
-        (r.status, buf[4]),
-        (0, b'f'),
-        "the skipped message is still first in line"
+        (r.status, r.a1),
+        (0, req.len()),
+        "the request is in the server's queue"
     );
+    ensure!(r.a3 != 0, "a request has a reply id");
+    // (the call has ended: the reply is refused)
+    let r = sys::channel_reply(b, r.a3 as u64, b"x".as_ptr(), 1, core::ptr::null(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::CallerGone),
+        "a reply to a call that has ended"
+    );
+    ensure_eq!(
+        st(sys::channel_read(
+            a,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "nothing reached the caller's queue"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
     Ok(())
 }
 
@@ -10400,19 +11210,13 @@ fn channel_peer_closed() -> Outcome {
         Some(S::PeerClosed),
         "writing to a closed peer"
     );
-    let r = sys::channel_read_txid(b, 1, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
-    ensure_eq!(
-        st(r),
-        Some(S::PeerClosed),
-        "a txid read does not wait forever on a closed channel"
-    );
     Ok(())
 }
 
 // --- Waiting and calling, against the kernel-side helper on the bootstrap channel. The
 // helper reads each request (first 4 bytes: a transaction id; 5th byte: the operation) and
 // answers: 'E' echo, 'D' echo after 3 ticks, 'S' stay silent, 'N' send an unrelated message
-// first and then echo, 'C' close its end.
+// first and then echo, 'R' report the status of the last reply it made (CALLER_GONE when the call had ended: CALL2), 'C' close its end.
 
 use rt::abi::signals as sig;
 use rt::{CallArgs, BOOTSTRAP};
@@ -10681,14 +11485,7 @@ fn wait_is_woken_by_a_message() -> Outcome {
         "the reply was due after 3 ticks, wait took {elapsed}"
     );
     let mut buf = [0u8; 64];
-    let r = sys::channel_read_txid(
-        BOOTSTRAP,
-        77,
-        buf.as_mut_ptr(),
-        64,
-        core::ptr::null_mut(),
-        0,
-    );
+    let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
     ensure_eq!(
         (r.status, r.a1, &buf[..7]),
         (0, 7, &m[..7]),
@@ -10717,10 +11514,10 @@ fn channel_call_skips_unrelated_messages() -> Outcome {
     ensure_eq!(
         (r.status, r.a1),
         (0, n),
-        "the call returns the message with its transaction id"
+        "the call returns the reply to its own request, by its reply id"
     );
-    ensure_eq!(&reply[..4], &2u32.to_le_bytes(), "txid 2");
-    // the noise (txid 0xdead) the helper sent first is still queued for an ordinary read
+    ensure_eq!(&reply[..4], &2u32.to_le_bytes(), "the echo of request 2");
+    // the noise (a plain message) the helper sent first is still queued for an ordinary read
     let mut buf = [0u8; 32];
     let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
     ensure_eq!(
@@ -10741,21 +11538,31 @@ fn channel_call_times_out_but_the_request_was_sent() -> Outcome {
         within(sys::clock_get() - t0, 1, 3),
         "it waited about 1 tick"
     );
-    // the request was sent, so the reply still arrives and can be read later
+    // the request was sent; the late reply is refused (CALLER_GONE, to the server) and nothing reaches this end
     ensure_eq!(
-        sys::object_wait(BOOTSTRAP, sig::READABLE, t0 + 100).status,
-        0,
-        "the late reply arrives"
+        sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 20).status,
+        S::TimedOut.code(),
+        "the late reply does not arrive"
     );
-    let r = sys::channel_read_txid(
-        BOOTSTRAP,
-        3,
-        reply.as_mut_ptr(),
-        32,
-        core::ptr::null_mut(),
-        0,
+    let (q, qn) = request(14, b'R', b"");
+    let r = call(&q[..qn], &mut reply, sys::clock_get() + 200);
+    ensure_eq!((r.status, r.a1), (0, qn + 4), "the helper's report");
+    ensure_eq!(
+        i32::from_le_bytes([reply[qn], reply[qn + 1], reply[qn + 2], reply[qn + 3]]),
+        S::CallerGone.code(),
+        "the server's late reply was answered CALLER_GONE"
     );
-    ensure_eq!((r.status, r.a1), (0, n), "and reads");
+    ensure_eq!(
+        st(sys::channel_read(
+            BOOTSTRAP,
+            reply.as_mut_ptr(),
+            32,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "and nothing was queued on this end"
+    );
     let (s, ns) = request(4, b'S', b""); // never answered
     let t1 = sys::clock_get();
     let r = call(&s[..ns], &mut reply, t1 + 4);
@@ -10774,9 +11581,10 @@ fn channel_call_buffer_too_small() -> Outcome {
         (S::BufferTooSmall.code(), n, 0),
         "sizes come back"
     );
+    // (the call ended with the status: the reply that did not fit is dropped with the call's record, never queued)
     let mut buf = [0u8; 32];
-    let r = sys::channel_read_txid(BOOTSTRAP, 5, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
-    ensure_eq!((r.status, r.a1), (0, n), "the reply stayed queued");
+    let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::ShouldWait), "the reply was not queued");
     Ok(())
 }
 
@@ -10845,14 +11653,7 @@ fn channel_call_argument_errors() -> Outcome {
         S::TimedOut.code(),
         "no request was sent: nothing came back"
     );
-    ensure_eq!(
-        st(sys::channel_call(
-            BOOTSTRAP,
-            &args(&m[..3], reply.as_mut_ptr() as u64)
-        )),
-        Some(S::InvalidArgs),
-        "a request under 4 bytes"
-    );
+    // (a request may be any length: the kernel reads no message's bytes, CALL2)
     let bad_record = rt::syscall(
         rt::abi::syscall::CHANNEL_CALL,
         [BOOTSTRAP as usize, 0x10, 0, 0, 0, 0],
@@ -10873,11 +11674,11 @@ fn channel_call_argument_errors() -> Outcome {
     let r = sys::channel_call(BOOTSTRAP, &args(&m[..n], 0x10));
     ensure_eq!(st(r), Some(S::InvalidArgs), "unmapped reply buffer");
     let mut buf = [0u8; 32];
-    let r = sys::channel_read_txid(BOOTSTRAP, 6, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
+    let r = sys::channel_read(BOOTSTRAP, buf.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
     ensure_eq!(
-        (r.status, r.a1),
-        (0, n),
-        "the reply survived the refused call"
+        st(r),
+        Some(S::ShouldWait),
+        "the refused call's reply was not queued"
     );
     Ok(())
 }
@@ -10933,19 +11734,10 @@ fn wait_and_call_argument_edges() -> Outcome {
         Some(S::Ok) => {}
         Some(S::TimedOut) => {
             ensure_eq!(
-                sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 100).status,
-                0,
-                "the reply still arrives"
+                sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 20).status,
+                S::TimedOut.code(),
+                "the late reply is refused and never queued"
             );
-            let r = sys::channel_read_txid(
-                BOOTSTRAP,
-                11,
-                reply.as_mut_ptr(),
-                32,
-                core::ptr::null_mut(),
-                0,
-            );
-            ensure_eq!((r.status, r.a1), (0, n), "and reads");
         }
         other => ensure!(false, "channel_call with a deadline in the past: {other:?}"),
     }
@@ -11564,7 +12356,8 @@ fn launch_image_with(
     // (the image is read whole and parsed by the runtime's loader, which places a static-PIE, relocates it and maps its stack: HD2)
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let proc = if job == 0 {
         proc_create()?
     } else {
@@ -13440,7 +14233,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
     let src = vmo(1)?;
     ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
     let procs = kw1_mappers(src, PF_R)?;
-    let r = retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0));
+    let r = sys::pager_supply(pager, pv, 0, 4096, src, 0);
     let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "supply a page eight processes map");
     at_least_between_slices("pager_supply", got, KW1_MAPPERS, 1)?;
@@ -13450,7 +14243,7 @@ fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
         sys::vmo_write(pv, 0, [9u8].as_ptr(), 1),
         "make the page dirty",
     )?;
-    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
     let got = windows_of_last_call();
     ensure_eq!((r.status, r.a1), (0, 1), "the dirty page goes in transit");
     at_least_between_slices("pager_writeback_begin", got, KW1_MAPPERS, 1)?;
@@ -13495,9 +14288,93 @@ extern "C" fn fence_reader(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+static SNAPCH_STOP: AtomicU32 = AtomicU32::new(0);
+static SNAPCH_V: AtomicU64 = AtomicU64::new(0);
+static SNAPCH_ROUNDS: AtomicU32 = AtomicU32::new(0);
+static SNAPCH_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// The changer of `a_snapshot_whose_source_changes_while_it_is_made_succeeds`: writes page 6 of the source (past what the source inherits, so the page is its own and
+/// no node shows through it: the source gains an entry of its own) and decommits it (the entry goes, leaving no hole), back and forth.
+extern "C" fn snapch_changer(_: usize) -> ! {
+    let v = SNAPCH_V.load(Ordering::SeqCst);
+    let b = [5u8; 64];
+    while SNAPCH_STOP.load(Ordering::SeqCst) == 0 {
+        let w = sys::vmo_write(v, 6 * 4096, b.as_ptr(), b.len());
+        let d = sys::vmo_decommit(v, 6 * 4096, 4096);
+        for r in [w, d] {
+            // (a write or a decommit that meets a SNAPSHOT's fence waits for its walk, and the kernel makes the call again: neither is refused)
+            if r.status != 0 {
+                SNAPCH_BAD.store(r.status as i64 as u64, Ordering::SeqCst);
+            }
+        }
+        SNAPCH_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// NR4: a RESIZABLE VMO of 4 pages is SNAPSHOT once (that child is kept: the source then hangs under a hidden node) and grown to 8 pages. One thread makes SNAPSHOT
+/// children of its first 4 pages in a loop while another writes page 6 and decommits it, back and forth, so that the source gains and loses an entry of its own between a
+/// SNAPSHOT's prepare and its attach (the kernel makes the child's object in between): the shape the prepare chose, the reuse of the hidden node or a new one, is not the
+/// one that applies, in both directions. Every SNAPSHOT succeeds (or answers QUOTA), and the changer's calls is never refused either.
+fn a_snapshot_whose_source_changes_while_it_is_made_succeeds() -> Outcome {
+    let v = ok(
+        sys::vmo_create_flags(4, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a resizable VMO",
+    )?
+    .a1 as u64;
+    let kept = snapshot_child(v, 4)?;
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 8 * 4096)),
+        Some(S::Ok),
+        "grow the source"
+    );
+    SNAPCH_V.store(v, Ordering::SeqCst);
+    SNAPCH_STOP.store(0, Ordering::SeqCst);
+    SNAPCH_ROUNDS.store(0, Ordering::SeqCst);
+    SNAPCH_BAD.store(0, Ordering::SeqCst);
+    let changer = new_thread(snapch_changer, 0)?;
+    let mut made = 0u32;
+    let mut result = Ok(());
+    for _ in 0..300 {
+        let r = sys::vmo_create_child(v, 0, 4 * 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        match st(r) {
+            Some(S::Ok) => {
+                made += 1;
+                sys::handle_close(r.a1 as u64);
+            }
+            Some(S::Quota) => {}
+            _ => {
+                result = Err(detail(&format!(
+                    "a SNAPSHOT of a VMO that changes answered {} (RETRY is -16)",
+                    r.status
+                )));
+                break;
+            }
+        }
+    }
+    SNAPCH_STOP.store(1, Ordering::SeqCst);
+    ensure_eq!(
+        sys::object_wait(changer, sig::TERMINATED, sys::clock_get() + 10_000).status,
+        0,
+        "the changer ends by itself"
+    );
+    sys::handle_close(changer);
+    sys::handle_close(kept);
+    sys::handle_close(v);
+    result?;
+    ensure_eq!(
+        SNAPCH_BAD.load(Ordering::SeqCst),
+        0,
+        "a write or a decommit of the changing VMO answered an error"
+    );
+    ensure!(made > 0, "no SNAPSHOT was made");
+    ensure!(SNAPCH_ROUNDS.load(Ordering::SeqCst) > 0, "the changer ran");
+    Ok(())
+}
+
 /// T335 C (OD283): while SNAPSHOTs of a VMO walk its mappers, a thread keeps storing to it and another keeps copying into it with `vmo_read`. A store
 /// that would copy the page waits for the walk and goes on (the thread neither ends nor takes a fault exception), and a call whose copy meets the
-/// fence is made again by the kernel: `vmo_read` never answers RETRY. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
+/// fence is made again by the kernel: `vmo_read` is never refused. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
 fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     let v = vmo(1)?;
     let other = vmo(1)?;
@@ -13515,20 +14392,11 @@ fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     let mut children = Vec::new();
     let mut result = Ok(());
     for _ in 0..50 {
-        // (a SNAPSHOT whose source changed between its prepare and its attach, here by the writer's or the reader's first copy into the
-        // page, answers RETRY and changes nothing: SYSCALLS.md `vmo_create_child`. The caller asks again; bounded, so a RETRY that never
-        // ends still fails the test.)
-        let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-        let mut retries = 0;
-        while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
-            retries += 1;
-            r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-        }
+        // (a SNAPSHOT whose source changed between its prepare and its attach, here by the writer's or the reader's first copy into the page, is built the way that
+        // applies at the attach (NR4); one that meets the fence waits for its walk, and the kernel makes the call again: it is asked once)
+        let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
         if r.status != 0 {
-            result = Err(detail(&format!(
-                "a SNAPSHOT answered {} (after {retries} RETRY answers)",
-                r.status
-            )));
+            result = Err(detail(&format!("a SNAPSHOT answered {}", r.status)));
             break;
         }
         let after = FENCE_STORES.load(Ordering::SeqCst);
@@ -13874,12 +14742,11 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
 
 /// OMM2: the walker of `fenced_writers_wake_at_the_walks_end_on_four_harts` (and of the kill test): at priority `FW_PRIO` (0: as it is) a SNAPSHOT of the
 /// first page of `FW_VMO` (whose walk goes over the source's every mapping), the time it made the call in `FW_BEGAN` and the time it returned in `FW_DONE`
-/// (and its RETRYs in `FW_RETRIES`); it waits for `FW_RELEASE` before it ends, so main can read its priorities after the call.
+/// it waits for `FW_RELEASE` before it ends, so main can read its priorities after the call.
 static FW_VMO: AtomicU64 = AtomicU64::new(0);
 static FW_PRIO: AtomicU64 = AtomicU64::new(0);
 static FW_BEGAN: AtomicU64 = AtomicU64::new(0);
 static FW_DONE: AtomicU64 = AtomicU64::new(0);
-static FW_RETRIES: AtomicU64 = AtomicU64::new(0);
 static FW_STATUS: AtomicU64 = AtomicU64::new(0);
 static FW_RELEASE: AtomicU32 = AtomicU32::new(0);
 
@@ -13890,14 +14757,8 @@ extern "C" fn fw_walker(_: usize) -> ! {
     }
     let v = FW_VMO.load(Ordering::SeqCst);
     FW_BEGAN.store(sys::clock_get(), Ordering::SeqCst);
-    let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    // (a SNAPSHOT whose source changed between its prepare and its attach answers RETRY and changes nothing: asked again, bounded)
-    let mut retries = 0;
-    while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
-        retries += 1;
-        r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
-    }
-    FW_RETRIES.store(retries, Ordering::SeqCst);
+    // (a SNAPSHOT whose source changed between its prepare and its attach is built the way that applies, NR4: it is asked once)
+    let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
     FW_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
     FW_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
     if r.status == 0 {
@@ -13915,7 +14776,6 @@ fn fw_start(v: u64, prio: u64) -> Result<u64, Detail> {
     FW_PRIO.store(prio, Ordering::SeqCst);
     FW_BEGAN.store(0, Ordering::SeqCst);
     FW_DONE.store(0, Ordering::SeqCst);
-    FW_RETRIES.store(0, Ordering::SeqCst);
     FW_STATUS.store(0, Ordering::SeqCst);
     FW_RELEASE.store(0, Ordering::SeqCst);
     new_thread(fw_walker, 0)
@@ -14055,11 +14915,10 @@ fn fenced_writers_run(writers: &[FPeer], v: u64) -> Outcome {
     );
     answered?;
     println!(
-        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}; the SNAPSHOT made {} ms after the writers' command, {} ms long, {} RETRYs",
+        "fenced writers: {} joins of the fence since boot; each writer's stores and longest store (ms): {stores:?}; the SNAPSHOT made {} ms after the writers' command, {} ms long",
         sys::debug_stat(374),
         FW_BEGAN.load(Ordering::SeqCst).saturating_sub(sent),
-        FW_DONE.load(Ordering::SeqCst).saturating_sub(FW_BEGAN.load(Ordering::SeqCst)),
-        FW_RETRIES.load(Ordering::SeqCst)
+        FW_DONE.load(Ordering::SeqCst).saturating_sub(FW_BEGAN.load(Ordering::SeqCst))
     );
     ensure_eq!(
         sys::debug_stat(373),
@@ -14204,6 +15063,557 @@ fn kw1_mapping(p: u64) -> Result<(u64, u64), Detail> {
     .a1 as u64;
     let at = map_anywhere(p, v, KW1_MAP_BYTES, PF_R | PF_W, "map 1 GiB")?;
     Ok((v, at))
+}
+
+// ---- NR5: an unmap, a protect or a REPLACE meeting a range another call holds waits for it (OD419) ----
+
+/// The calls of the NR5 tests. A holder at priority 5 makes a long call over a 1 GiB mapping (an unmap or a REPLACE of it whole), a waiter at 20 makes its
+/// own over the same range once the holder has begun (after `SO_DELAY` ms, so that on one hart its timer's wake preempts the holder inside its call); each
+/// stores the call's status. A run in which the waiter met nothing (the holder's call over before the waiter's began, no join: `debug_stat` 421 did not
+/// rise) is made again with a longer or shorter delay, up to `SO_RUNS` times.
+static SO_PROC: AtomicU64 = AtomicU64::new(0);
+static SO_ADDR: AtomicU64 = AtomicU64::new(0);
+static SO_VMO: AtomicU64 = AtomicU64::new(0);
+/// NR6: a second VMO of the same size whose first page holds `SO_NEW` where the first one's holds `SO_OLD`, and a one-page VMO for the map into a hole.
+static SO_VMO2: AtomicU64 = AtomicU64::new(0);
+static SO_SMALL: AtomicU64 = AtomicU64::new(0);
+const SO_OLD: u8 = 0xaa;
+const SO_NEW: u8 = 0xbb;
+/// Where the hole is, from the mapping's start (NR6).
+const SO_HOLE: u64 = KW1_MAP_BYTES / 2;
+static SO_GO: AtomicU32 = AtomicU32::new(0);
+static SO_BEGUN: AtomicU32 = AtomicU32::new(0);
+static SO_STOP: AtomicU32 = AtomicU32::new(0);
+static SO_DELAY: AtomicU64 = AtomicU64::new(0);
+/// Set for the priority runs: the holder's call pauses at the kernel's hook (`debug_stat` 431 to 434; an unmap's after its begin, a REPLACE's after its first clearing
+/// step), so that the order is certain: the busy threads start only once the holder is inside its call, and it is released once the waiter has joined its list (the lend
+/// alone lets it run then).
+static SO_HOOK: AtomicU32 = AtomicU32::new(0);
+static SO_HOLD_ST: AtomicU64 = AtomicU64::new(99);
+static SO_WAIT_ST: AtomicU64 = AtomicU64::new(99);
+const SO_UNMAP: u64 = 1;
+const SO_REPLACE: u64 = 2;
+const SO_PROTECT: u64 = 3;
+/// NR6: a REPLACE of the whole range by the second VMO (the first page of which holds `SO_NEW`).
+const SO_REPLACE2: u64 = 4;
+/// NR6: a map of the one-page VMO into the hole of the range. Judged against what the REPLACE left: INVALID_ARGS if it waited, OK if it came before the REPLACE began.
+const SO_MAPHOLE: u64 = 5;
+/// NR6: reads of the first page of the range, a read a millisecond (on one hart a spinning reader at 20 would keep the holder at 5 from ever beginning), until one
+/// shows the new contents. Status 0: every read showed the old contents or the new, and the last the new; 1: a read showed something else; 2: no read showed the
+/// new contents in 20,000.
+const SO_READ: u64 = 6;
+/// NR6: `process_map_info` of the range with its answer buffer in the hole, which only the REPLACE's new mapping fills: a copy of the kernel in a hole of the range a
+/// REPLACE reserves waits for it (no refusal, no INVALID_ARGS). A call that came before the REPLACE began finds the hole and answers INVALID_ARGS.
+const SO_INFOHOLE: u64 = 7;
+
+fn so_call(kind: u64) -> u64 {
+    let (p, at, v) = (
+        SO_PROC.load(Ordering::SeqCst),
+        SO_ADDR.load(Ordering::SeqCst),
+        SO_VMO.load(Ordering::SeqCst),
+    );
+    let r = match kind {
+        SO_UNMAP => sys::process_unmap_range(p, at, KW1_MAP_BYTES),
+        SO_REPLACE2 => sys::process_map(
+            p,
+            SO_VMO2.load(Ordering::SeqCst),
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE,
+        ),
+        SO_MAPHOLE => sys::process_map(
+            p,
+            SO_SMALL.load(Ordering::SeqCst),
+            at + SO_HOLE,
+            0,
+            4096,
+            PF_R | PF_W,
+        ),
+        SO_READ => return so_read(at),
+        SO_INFOHOLE => sys::process_map_info_raw(p, at, (at + SO_HOLE) as usize, 64),
+        SO_REPLACE => sys::process_map(
+            p,
+            v,
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE,
+        ),
+        _ => sys::process_protect(p, at, KW1_MAP_BYTES, PF_R),
+    };
+    r.status as u64
+}
+
+/// `SO_READ`'s loop: the status it ends with.
+fn so_read(at: u64) -> u64 {
+    for _ in 0..20_000 {
+        // SAFETY: the first page of the range is mapped (the run's prelude) and committed; a replacement of it swaps another committed page in, and a read that meets it
+        // waits in the fault (that is what the test shows).
+        let v = unsafe { core::ptr::read_volatile(at as *const u8) };
+        if v == SO_NEW {
+            return 0;
+        }
+        if v != SO_OLD {
+            return 1;
+        }
+        inv_sleep(1);
+    }
+    2
+}
+
+extern "C" fn so_holder(kind: usize) -> ! {
+    inv_set_sched(5);
+    while SO_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    if SO_HOOK.load(Ordering::SeqCst) != 0 {
+        sys::debug_stat(431);
+    }
+    SO_BEGUN.store(1, Ordering::SeqCst);
+    SO_HOLD_ST.store(so_call(kind as u64), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+extern "C" fn so_waiter(kind: usize) -> ! {
+    inv_set_sched(20);
+    // (asleep between looks: on one hart a spinning waiter at 20 would keep the holder at 5 from ever beginning)
+    while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+        inv_sleep(1);
+    }
+    let d = SO_DELAY.load(Ordering::SeqCst);
+    if d != 0 {
+        inv_sleep(d);
+    }
+    SO_WAIT_ST.store(so_call(kind as u64), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A hog for the priority run: busy at 20 until told to stop.
+extern "C" fn so_hog(_: usize) -> ! {
+    inv_set_sched(20);
+    while SO_STOP.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// One run: the holder's call and the waiter's, `(waiter's status, holder's status, joins this run made)`. With `hogs`, one more busy thread at 20 than harts
+/// starts after the holder has begun (the waiter, at 20 like them, is the only thing that can get the holder at 5 onto a hart: its lend).
+fn so_run(holder: u64, waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64, u64), Detail> {
+    // (the mapping as the run needs it: whole, by a REPLACE over whatever is left)
+    let (p, v, at) = (
+        SO_PROC.load(Ordering::SeqCst),
+        SO_VMO.load(Ordering::SeqCst),
+        SO_ADDR.load(Ordering::SeqCst),
+    );
+    ensure_eq!(
+        st(sys::process_map(
+            p,
+            v,
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE
+        )),
+        Some(S::Ok),
+        "make the mapping whole"
+    );
+    if waiter == SO_MAPHOLE || waiter == SO_INFOHOLE {
+        // (NR6: a hole in the middle of the range, which the REPLACE over it reserves with the rest)
+        ensure_eq!(
+            st(sys::process_unmap_range(p, at + SO_HOLE, 4096)),
+            Some(S::Ok),
+            "punch the hole"
+        );
+    }
+    for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+        a.store(0, Ordering::SeqCst);
+    }
+    SO_DELAY.store(delay, Ordering::SeqCst);
+    SO_HOLD_ST.store(99, Ordering::SeqCst);
+    SO_WAIT_ST.store(99, Ordering::SeqCst);
+    let joins = sys::debug_stat(421);
+    let paused0 = sys::debug_stat(433);
+    SO_HOOK.store(hogs as u32, Ordering::SeqCst);
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(so_holder, holder as usize)?);
+        if !hogs {
+            threads.push(new_thread(so_waiter, waiter as usize)?);
+        }
+        SO_GO.store(1, Ordering::SeqCst);
+        if hogs {
+            // (the holder is inside its call, paused at the hook: its range is held, the first of its steps made)
+            let hooked = sys::clock_get() + 20_000;
+            while sys::debug_stat(433) == paused0 {
+                ensure!(
+                    sys::clock_get() < hooked,
+                    "the holder's call never reached the kernel's pause (debug_stat 433)"
+                );
+                inv_sleep(1);
+            }
+            let harts = job_use(root_job()?, R::Processors)?.0;
+            for _ in 0..harts + 1 {
+                threads.push(new_thread(so_hog, 0)?);
+            }
+            threads.push(new_thread(so_waiter, waiter as usize)?);
+            // (a lend of 20 to a holder at 5 puts it level with the hogs, which round-robin; the call is judged by
+            // finishing while the hogs still run)
+        }
+        let deadline = sys::clock_get() + 20_000;
+        let mut released = !hogs;
+        while SO_WAIT_ST.load(Ordering::SeqCst) == 99 && sys::clock_get() < deadline {
+            // (the waiter has joined the holder's list and lent it its priority: the holder is let go, and only the lend gets it onto a hart among the busy threads)
+            if !released && sys::debug_stat(421) > joins {
+                sys::debug_stat(434);
+                released = true;
+            }
+            inv_sleep(1);
+        }
+        SO_STOP.store(1, Ordering::SeqCst);
+        ensure!(
+            SO_WAIT_ST.load(Ordering::SeqCst) != 99,
+            "the waiter's call never returned in 20 s (its holder starved, or the wake was lost): holder's status {}, sleepers linked {}, joins this run {}",
+            SO_HOLD_ST.load(Ordering::SeqCst),
+            sys::debug_stat(420),
+            sys::debug_stat(421) - joins
+        );
+        Ok(())
+    })();
+    SO_STOP.store(1, Ordering::SeqCst);
+    // (whatever the run did, the holder is let go and the hook's arming is not left for another call)
+    if hogs {
+        sys::debug_stat(434);
+    }
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    SO_HOOK.store(0, Ordering::SeqCst);
+    run?;
+    Ok((
+        SO_WAIT_ST.load(Ordering::SeqCst),
+        SO_HOLD_ST.load(Ordering::SeqCst),
+        sys::debug_stat(421) - joins,
+    ))
+}
+
+/// The four calls' test: runs of `holder` against `waiter` over a 1 GiB mapping of the target `p` until one made a join (`debug_stat` 421 rose), every call
+/// OK and no sleeper left linked (420).
+fn so_test(holder: u64, waiter: u64, hogs: bool) -> Outcome {
+    so_test_judged(holder, waiter, hogs, 0)
+}
+
+/// `so_test`, where the waiter's call, when it was held off, answers `want` (NR6: a map into a hole answers what the REPLACE's result says, INVALID_ARGS). A run in
+/// which the waiter was not held off (its call came first) answers 0 or `want`. Over the runs the REPLACEs made no clearing pass twice (`debug_stat` 429 and 430).
+fn so_test_judged(holder: u64, waiter: u64, hogs: bool, want: u64) -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    // (NR6: the second VMO and the one-page VMO, with the first page of each committed and written)
+    let v2 = ok(
+        sys::vmo_create_flags(KW1_MAP_BYTES / 4096, 0, rt::abi::vmo_flags::RESERVE),
+        "the second 1 GiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let small = ok(sys::vmo_create(1), "a one-page VMO")?.a1 as u64;
+    for (vmo, byte) in [(v, SO_OLD), (v2, SO_NEW)] {
+        let page = [byte; 8];
+        ok(sys::vmo_commit(vmo, 0, 4096), "commit the first page")?;
+        ok(
+            sys::vmo_write(vmo, 0, page.as_ptr(), page.len()),
+            "write the first page",
+        )?;
+    }
+    // (the page of the hole in the second VMO: a RESERVE VMO's page is only there to be copied into once it is committed)
+    ok(
+        sys::vmo_commit(v2, SO_HOLE, 4096),
+        "commit the page the hole becomes",
+    )?;
+    SO_PROC.store(p, Ordering::SeqCst);
+    SO_ADDR.store(at, Ordering::SeqCst);
+    SO_VMO.store(v, Ordering::SeqCst);
+    SO_VMO2.store(v2, Ordering::SeqCst);
+    SO_SMALL.store(small, Ordering::SeqCst);
+    let (calls0, passes0) = (sys::debug_stat(429), sys::debug_stat(430));
+    // (main above the hogs' 20, as the walk tests': its looks each millisecond are not kept off a hart that the busy threads fill)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let run = (|| -> Outcome {
+        let mut met = false;
+        for delay in [1u64, 2, 4, 0, 8, 3, 16, 6, 32] {
+            let (w, h, joins) = so_run(holder, waiter, if hogs { 0 } else { delay }, hogs)?;
+            ensure_eq!(h, 0, "the holder's call was refused (RETRY is -16)");
+            // (what a call that came before the holder began answers: 0, but for the copy into a hole, which was not there yet)
+            let first = if waiter == SO_INFOHOLE {
+                S::InvalidArgs as i32 as u64
+            } else {
+                0
+            };
+            ensure!(
+                w == first || w == want,
+                "the waiter's call answered {w}, not {first} or {want} (RETRY is -16)"
+            );
+            if joins > 0 {
+                ensure_eq!(
+                    w,
+                    want,
+                    "the waiter's call, held off and made again, answered what the holder's result says"
+                );
+            }
+            ensure_eq!(
+                sys::debug_stat(420),
+                0,
+                "sleepers left linked on an operation of the space"
+            );
+            if joins > 0 {
+                met = true;
+                break;
+            }
+        }
+        ensure!(
+            met,
+            "in nine runs the waiter's call was never held off by the holder's (debug_stat 421 did not rise)"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    sys::handle_close(p);
+    sys::handle_close(v);
+    sys::handle_close(v2);
+    sys::handle_close(small);
+    run?;
+    // (NR6: no REPLACE of the runs started its clearing pass again: one pass for each call)
+    let (calls, passes) = (
+        sys::debug_stat(429).saturating_sub(calls0),
+        sys::debug_stat(430).saturating_sub(passes0),
+    );
+    ensure!(calls > 0, "no REPLACE call was counted (debug_stat 429)");
+    ensure_eq!(
+        passes,
+        calls,
+        "clearing passes made (debug_stat 430) and REPLACE calls ended (429): a pass was started again"
+    );
+    Ok(())
+}
+
+/// NR5: an unmap over a range a REPLACE holds waits for the REPLACE (no refusal), lending it its priority, and succeeds.
+fn an_unmap_held_off_by_a_replace_waits_and_succeeds() -> Outcome {
+    so_test(SO_REPLACE, SO_UNMAP, false)
+}
+
+/// NR5: a protect over a range a REPLACE holds waits for it and succeeds, judged against the mapping the REPLACE left.
+fn a_protect_held_off_by_a_replace_waits_and_succeeds() -> Outcome {
+    so_test(SO_REPLACE, SO_PROTECT, false)
+}
+
+/// NR5: a REPLACE over a range an unmap holds waits for the unmap and succeeds.
+fn a_replace_held_off_by_an_unmap_waits_and_succeeds() -> Outcome {
+    so_test(SO_UNMAP, SO_REPLACE, false)
+}
+
+/// NR6: a map into a hole of the range a large REPLACE reserves waits for the REPLACE (no refusal), lending it its priority, and is judged against what it left: the
+/// range is one region, so INVALID_ARGS; the REPLACE succeeds.
+fn a_map_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
+    so_test_judged(SO_REPLACE2, SO_MAPHOLE, false, S::InvalidArgs as i32 as u64)
+}
+
+/// NR6: a copy of the kernel into a hole of the range a REPLACE reserves (`process_map_info`'s answer buffer) waits for the REPLACE, lending it its priority, and
+/// is made again: it answers 0 (the copy lands in the new mapping).
+fn a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace() -> Outcome {
+    so_test_judged(SO_REPLACE2, SO_INFOHOLE, false, 0)
+}
+
+/// NR6: a thread that reads a page of a range being replaced by a VMO of another content waits in the fault for the REPLACE's end, and every read shows the old
+/// contents or the new, never a fault, a hole or anything else; the REPLACE ends with no restart (one clearing pass, counted by `debug_stat` 429 and 430).
+fn a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping() -> Outcome {
+    so_test(SO_REPLACE2, SO_READ, false)
+}
+
+/// NR6, the priority variant: the replacer at 5 with busy threads at 20 (one more than harts); the faulter at 20 lends it its priority, so the REPLACE finishes while
+/// the busy threads still run.
+fn a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it() -> Outcome {
+    so_test(SO_REPLACE2, SO_READ, true)
+}
+
+/// The priority test's negative control: the holder at 5 with the busy threads at 20 (one more than harts) and **no waiter** does not get on a hart: its call is
+/// still under way after 1.5 s. So the lend of `a_holder_of_a_range_runs_at_its_waiters_priority` is what lets it finish, not the scheduler's goodwill.
+/// The kernel's pause hook (`debug_stat` 431 to 434) makes the order certain: the busy threads start once the holder is inside its call.
+fn so_holder_alone_is_starved_by_the_busy_threads(p: u64, v: u64, at: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::process_map(
+            p,
+            v,
+            at,
+            0,
+            KW1_MAP_BYTES,
+            PF_R | PF_W | rt::abi::map_flags::REPLACE
+        )),
+        Some(S::Ok),
+        "make the mapping whole"
+    );
+    for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+        a.store(0, Ordering::SeqCst);
+    }
+    SO_HOLD_ST.store(99, Ordering::SeqCst);
+    // (the holder pauses inside its call at the kernel's hook: the busy threads start only then, so the holder certainly began)
+    SO_HOOK.store(1, Ordering::SeqCst);
+    let paused0 = sys::debug_stat(433);
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(so_holder, SO_UNMAP as usize)?);
+        SO_GO.store(1, Ordering::SeqCst);
+        let by = sys::clock_get() + 20_000;
+        while sys::debug_stat(433) == paused0 {
+            ensure!(
+                sys::clock_get() < by,
+                "the holder's call never reached the kernel's pause (debug_stat 433)"
+            );
+            inv_sleep(1);
+        }
+        let harts = job_use(root_job()?, R::Processors)?.0;
+        for _ in 0..harts + 1 {
+            threads.push(new_thread(so_hog, 0)?);
+        }
+        // (released: it runs on only if a hart is its to take)
+        sys::debug_stat(434);
+        inv_sleep(1_500);
+        ensure!(
+            SO_HOLD_ST.load(Ordering::SeqCst) == 99,
+            "the holder at 5 finished its call in 1.5 s with the busy threads at 20 on every hart and no waiter lending to it"
+        );
+        Ok(())
+    })();
+    SO_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat(434);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    SO_HOOK.store(0, Ordering::SeqCst);
+    run
+}
+
+/// NR5, the lend: a holder at 5 that busy threads at 20 (one more than harts) keep off every hart still finishes, because the waiter that it holds off lends it
+/// its priority.
+fn a_holder_of_a_range_runs_at_its_waiters_priority() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    SO_PROC.store(p, Ordering::SeqCst);
+    SO_ADDR.store(at, Ordering::SeqCst);
+    SO_VMO.store(v, Ordering::SeqCst);
+    let _ = sys::thread_set_sched(0, 31, 0);
+    let control = so_holder_alone_is_starved_by_the_busy_threads(p, v, at);
+    let _ = sys::thread_set_sched(0, 10, 0);
+    let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    sys::handle_close(p);
+    sys::handle_close(v);
+    control?;
+    so_test(SO_UNMAP, SO_REPLACE, true)
+}
+
+/// NR5: an unmapper (a stranger process, `crash` mode 173, that unmaps a range of a process made for the purpose) is killed in the middle of its call: its regions it had not
+/// cleared are orphans, and a REPLACE over the range takes them over: it answers OK, and the whole range is mapped after it. At several kill
+/// delays; none leaves a sleeper linked.
+fn a_replace_over_a_killed_unmappers_regions_takes_them_over() -> Outcome {
+    // (a process of its own to unmap in: its handle can be given to the unmapper; one that never started has the same space calls)
+    let p = proc_create()?;
+    let (v, at) = kw1_mapping(p)?;
+    let run = (|| -> Outcome {
+        let adopted0 = sys::debug_stat(422);
+        // (the first run is the positive control: the kernel's hook stops the unmapper after it has marked its regions dying and before its first step, so the kill is certain to
+        // land inside the call; the others kill it after a delay in ms, wherever that lands, and judge only what must hold wherever it lands)
+        for (run, delay) in [0u64, 0, 1, 2, 3, 5, 8, 2, 4, 6, 10, 1, 3, 12, 7]
+            .into_iter()
+            .enumerate()
+        {
+            let hooked = run == 0;
+            let (child, ch) = launch(173)?;
+            let d = ok(sys::handle_duplicate(p, Rights::SAME.0), "duplicate")?.a1 as u64;
+            let mut rec = [0u8; 16];
+            rec[..8].copy_from_slice(&at.to_le_bytes());
+            rec[8..].copy_from_slice(&KW1_MAP_BYTES.to_le_bytes());
+            ensure_eq!(
+                st(sys::channel_write(ch, rec.as_ptr(), 16, &d, 1)),
+                Some(S::Ok),
+                "send the unmapper its target"
+            );
+            wait_signal(ch, sig::READABLE, 3000, "the unmapper has its target")?;
+            let mut b = [0u8; 4];
+            sys::channel_read(ch, b.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+            let paused0 = sys::debug_stat(433);
+            if hooked {
+                sys::debug_stat(432);
+            }
+            sys::channel_write(ch, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+            if hooked {
+                let by = sys::clock_get() + 20_000;
+                while sys::debug_stat(433) == paused0 {
+                    if sys::clock_get() >= by {
+                        // (nothing is left armed or paused, and the child is not left)
+                        sys::debug_stat(434);
+                        sys::process_kill(child, 0);
+                        let _ = wait_ended(child, 10_000);
+                        sys::handle_close(ch);
+                        sys::handle_close(child);
+                        return Err(detail(
+                            "the unmapper's call never reached the kernel's pause (debug_stat 433)",
+                        ));
+                    }
+                    inv_sleep(1);
+                }
+            } else if delay != 0 {
+                inv_sleep(delay);
+            }
+            sys::process_kill(child, 0);
+            if hooked {
+                // (the arming is down whatever happened)
+                sys::debug_stat(434);
+            }
+            let ended = wait_ended(child, 10_000);
+            sys::handle_close(ch);
+            sys::handle_close(child);
+            ended?;
+            let r = sys::process_map(
+                p,
+                v,
+                at,
+                0,
+                KW1_MAP_BYTES,
+                PF_R | PF_W | rt::abi::map_flags::REPLACE,
+            );
+            ensure_eq!(
+                st(r),
+                Some(S::Ok),
+                "a REPLACE over a killed unmapper's range (RETRY is -16)"
+            );
+            ensure_eq!(
+                st(sys::process_protect(p, at, KW1_MAP_BYTES, PF_R | PF_W)),
+                Some(S::Ok),
+                "the whole range is mapped after the REPLACE"
+            );
+            ensure_eq!(
+                sys::debug_stat(420),
+                0,
+                "sleepers left linked on an operation of the space"
+            );
+            // (the positive control, the hooked run: a kill that landed mid-call left regions that this REPLACE took over)
+            if hooked {
+                ensure!(
+                    sys::debug_stat(422) > adopted0,
+                    "a kill inside the unmap left no dying regions for the REPLACE to adopt (debug_stat 422 did not rise)"
+                );
+            }
+        }
+        Ok(())
+    })();
+    let _ = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    sys::handle_close(p);
+    sys::handle_close(v);
+    run
 }
 
 /// `process_map` of 1 GiB builds its page tables in slices of `TABLE_CHUNK_PAGES` (32,768 pages: 128 MiB) with a preemption point between two (T297, KW1).
@@ -14491,7 +15901,8 @@ fn a_fork_with_100000_handles_works() -> Outcome {
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;
@@ -14848,105 +16259,257 @@ fn a_close_that_frees_a_chain_takes_interrupts_between_its_slices() -> Outcome {
     Ok(())
 }
 
-/// T207: while a chunked decommit is under way, a second decommit, a `vmo_set_size` and a `vmo_create_child` on the VMO are refused with RETRY
-/// (seen from a thread on another hart; with one hart nothing runs beside the call and the test passes without looking).
-fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
-    // T207 (3a, 3d): a chunked decommit holds its VMO to the end, and the calls that would race its cursor are refused with RETRY.
-    static RANGE_V: AtomicU64 = AtomicU64::new(0);
-    static RANGE_MODE: AtomicU32 = AtomicU32::new(0);
-    static RANGE_SEEN: AtomicU32 = AtomicU32::new(0);
-    static RANGE_READY: AtomicU32 = AtomicU32::new(0);
-    static RANGE_DONE: AtomicU32 = AtomicU32::new(0);
+// ---- NR2: a call a chunked decommit of its VMO holds off waits for the decommit and succeeds (OD419) ----
 
-    /// The other hart's side: until the decommit is over, try the call of the round and record that it was refused.
-    extern "C" fn range_prober(_arg: usize) -> ! {
-        let v = RANGE_V.load(Ordering::SeqCst);
-        let mode = RANGE_MODE.load(Ordering::SeqCst);
-        RANGE_READY.store(1, Ordering::SeqCst);
-        while RANGE_DONE.load(Ordering::SeqCst) == 0 {
-            let r = match mode {
-                // (the size it already has: nothing changes when the VMO is free)
-                0 => sys::vmo_decommit(v, 0, 4096),
-                1 => sys::vmo_set_size(v, 16384 * 4096),
-                _ => sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
-            };
-            match st(r) {
-                Some(S::Retry) => {
-                    RANGE_SEEN.store(1, Ordering::SeqCst);
-                }
-                Some(S::Ok) if mode == 2 => {
-                    sys::handle_close(r.a1 as u64);
-                }
-                _ => {}
+/// The VMO of the NR2 tests, and its size in pages: 64 MiB, resizable, committed whole before each run.
+static RV_V: AtomicU64 = AtomicU64::new(0);
+const RV_PAGES: u64 = 16384;
+const RV_ALL: u64 = 0;
+const RV_DECOMMIT: u64 = 1;
+const RV_SET_SIZE: u64 = 2;
+const RV_CHILD: u64 = 3;
+
+/// The call of a run: `RV_ALL` is the holder's (the whole VMO decommitted, 256 batches); the others the waiter's, each of which a decommit under way holds off.
+fn rv_call(kind: u64) -> u64 {
+    let v = RV_V.load(Ordering::SeqCst);
+    let r = match kind {
+        RV_ALL => sys::vmo_decommit(v, 0, RV_PAGES * 4096),
+        RV_DECOMMIT => sys::vmo_decommit(v, 0, 4096),
+        // (the size it already has: nothing changes when the VMO is free)
+        RV_SET_SIZE => sys::vmo_set_size(v, RV_PAGES * 4096),
+        _ => {
+            let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE);
+            if r.status == 0 {
+                sys::handle_close(r.a1 as u64);
             }
+            r
         }
-        sys::thread_exit(0)
-    }
+    };
+    r.status as u64
+}
 
-    let harts = job_use(root_job()?, R::Processors)?.0;
-    if harts < 2 {
-        return Ok(()); // (nothing runs beside the call on one hart: the refusal cannot be seen)
+extern "C" fn rv_holder(_: usize) -> ! {
+    inv_set_sched(5);
+    while SO_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
     }
+    SO_BEGUN.store(1, Ordering::SeqCst);
+    SO_HOLD_ST.store(rv_call(RV_ALL), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+extern "C" fn rv_waiter(kind: usize) -> ! {
+    inv_set_sched(20);
+    // (asleep between looks: on one hart a spinning waiter at 20 would keep the holder at 5 from ever beginning)
+    while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+        inv_sleep(1);
+    }
+    let d = SO_DELAY.load(Ordering::SeqCst);
+    if d != 0 {
+        inv_sleep(d);
+    }
+    SO_WAIT_ST.store(rv_call(kind as u64), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The VMO committed whole, as a run needs it.
+fn rv_commit_all() -> Outcome {
+    let v = RV_V.load(Ordering::SeqCst);
+    for k in 0..16u64 {
+        ensure_eq!(
+            st(sys::vmo_commit(v, k * 1024 * 4096, 1024 * 4096)),
+            Some(S::Ok),
+            "commit the VMO"
+        );
+    }
+    Ok(())
+}
+
+/// One run: the holder's decommit of the whole VMO and the waiter's `waiter` call, `(waiter's status, holder's status, joins of the fence this run made)`. With `hogs`,
+/// one more busy thread at 20 than harts starts after the holder has begun (the waiter, at 20 like them, is the only thing that can get the holder at 5 onto a hart:
+/// its lend).
+fn rv_run(waiter: u64, delay: u64, hogs: bool) -> Result<(u64, u64, u64), Detail> {
+    rv_commit_all()?;
+    for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+        a.store(0, Ordering::SeqCst);
+    }
+    SO_DELAY.store(delay, Ordering::SeqCst);
+    SO_HOLD_ST.store(99, Ordering::SeqCst);
+    SO_WAIT_ST.store(99, Ordering::SeqCst);
+    let joins = sys::debug_stat(374);
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(rv_holder, 0)?);
+        if !hogs {
+            threads.push(new_thread(rv_waiter, waiter as usize)?);
+        }
+        SO_GO.store(1, Ordering::SeqCst);
+        if hogs {
+            while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+                inv_sleep(1);
+            }
+            let harts = job_use(root_job()?, R::Processors)?.0;
+            for _ in 0..harts + 1 {
+                threads.push(new_thread(so_hog, 0)?);
+            }
+            threads.push(new_thread(rv_waiter, waiter as usize)?);
+        }
+        let deadline = sys::clock_get() + 20_000;
+        while SO_WAIT_ST.load(Ordering::SeqCst) == 99 && sys::clock_get() < deadline {
+            inv_sleep(1);
+        }
+        SO_STOP.store(1, Ordering::SeqCst);
+        ensure!(
+            SO_WAIT_ST.load(Ordering::SeqCst) != 99,
+            "the waiter's call never returned in 20 s (its holder starved, or the wake was lost): holder's status {}, fence sleepers linked {}, joins this run {}",
+            SO_HOLD_ST.load(Ordering::SeqCst),
+            sys::debug_stat(373),
+            sys::debug_stat(374) - joins
+        );
+        Ok(())
+    })();
+    SO_STOP.store(1, Ordering::SeqCst);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    run?;
+    Ok((
+        SO_WAIT_ST.load(Ordering::SeqCst),
+        SO_HOLD_ST.load(Ordering::SeqCst),
+        sys::debug_stat(374) - joins,
+    ))
+}
+
+/// Runs of the holder's decommit against `waiter` until one held the waiter off (`debug_stat` 374 rose), every call OK and no sleeper left linked (373).
+fn rv_test(waiter: u64) -> Outcome {
     let v = ok(
-        sys::vmo_create_flags(16384, 0, rt::abi::vmo_flags::RESIZABLE),
+        sys::vmo_create_flags(RV_PAGES, 0, rt::abi::vmo_flags::RESIZABLE),
         "a 64 MiB resizable VMO",
     )?
     .a1 as u64;
-    RANGE_V.store(v, Ordering::SeqCst);
-    // mode 0: a second `vmo_decommit`; 1: `vmo_set_size`; 2: `vmo_create_child`
-    for mode in 0..3u32 {
-        RANGE_MODE.store(mode, Ordering::SeqCst);
-        RANGE_SEEN.store(0, Ordering::SeqCst);
-        RANGE_READY.store(0, Ordering::SeqCst);
-        RANGE_DONE.store(0, Ordering::SeqCst);
-        let t = new_thread(range_prober, 0)?;
-        while RANGE_READY.load(Ordering::SeqCst) == 0 {
-            sys::thread_yield();
-        }
-        // (the call takes a while: 256 batches of 64 pages; a few tries make the overlap certain)
-        for _ in 0..8 {
-            if RANGE_SEEN.load(Ordering::SeqCst) != 0 {
+    RV_V.store(v, Ordering::SeqCst);
+    // (main above the waiter's 20, as the walk tests': its looks each millisecond are not kept off a hart that the busy threads fill)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let run = (|| -> Outcome {
+        let mut met = false;
+        for delay in [1u64, 2, 4, 0, 8, 3, 16, 6, 32] {
+            let (w, h, joins) = rv_run(waiter, delay, false)?;
+            ensure_eq!(h, 0, "the decommit was refused (RETRY is -16)");
+            ensure_eq!(
+                w,
+                0,
+                "the call the decommit held off was refused (RETRY is -16)"
+            );
+            ensure_eq!(
+                sys::debug_stat(373),
+                0,
+                "fence sleepers left linked after the decommit"
+            );
+            if joins > 0 {
+                met = true;
                 break;
             }
-            // (the prober's own calls make the VMO busy for a moment, so the main side is refused now and then too: it asks again)
-            let again = |f: &dyn Fn() -> Option<S>| {
-                for _ in 0..100_000 {
-                    match f() {
-                        Some(S::Retry) => sys::thread_yield(),
-                        other => return other,
-                    };
-                }
-                Some(S::Retry)
-            };
-            for k in 0..16u64 {
-                ensure_eq!(
-                    again(&|| st(sys::vmo_commit(v, k * 1024 * 4096, 1024 * 4096))),
-                    Some(S::Ok),
-                    "commit the VMO"
-                );
-            }
-            ensure_eq!(
-                again(&|| st(sys::vmo_decommit(v, 0, 16384 * 4096))),
-                Some(S::Ok),
-                "decommit all of it"
-            );
         }
-        RANGE_DONE.store(1, Ordering::SeqCst);
-        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
-        sys::handle_close(t);
-        ensure_eq!(
-            RANGE_SEEN.load(Ordering::SeqCst),
-            1,
-            "round {mode}: a call made during the decommit was refused with RETRY"
+        ensure!(
+            met,
+            "in nine runs the call was never held off by the decommit (debug_stat 374 did not rise)"
         );
-    }
-    ensure_eq!(
-        sys::vmo_size(v).a1 as u64,
-        16384 * 4096,
-        "the size is untouched"
-    );
+        ensure_eq!(
+            sys::vmo_size(v).a1 as u64,
+            RV_PAGES * 4096,
+            "the size is untouched"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
     sys::handle_close(v);
-    Ok(())
+    run
+}
+
+/// NR2: a second `vmo_decommit` of a VMO a decommit holds waits for it, lending it its priority, and succeeds: no refusal.
+fn a_decommit_under_way_holds_off_a_second_decommit() -> Outcome {
+    rv_test(RV_DECOMMIT)
+}
+
+/// NR2: a `vmo_set_size` of a VMO a decommit holds waits for it and succeeds.
+fn a_decommit_under_way_holds_off_a_set_size() -> Outcome {
+    rv_test(RV_SET_SIZE)
+}
+
+/// NR2: a `vmo_create_child` of a VMO a decommit holds waits for it and succeeds.
+fn a_decommit_under_way_holds_off_a_child() -> Outcome {
+    rv_test(RV_CHILD)
+}
+
+/// The priority test's negative control: the holder at 5 with the busy threads at 20 (one more than harts) and **no waiter** does not get on a hart: its decommit is
+/// still under way after 1.5 s. So the lend of `a_decommit_runs_at_the_priority_of_the_call_it_holds_off` is what lets it finish, not the scheduler's goodwill. A run in
+/// which the holder had finished before the busy threads were made proves nothing and is made again (five times at most).
+fn rv_holder_alone_is_starved_by_the_busy_threads() -> Outcome {
+    for _ in 0..5 {
+        rv_commit_all()?;
+        for a in [&SO_GO, &SO_BEGUN, &SO_STOP] {
+            a.store(0, Ordering::SeqCst);
+        }
+        SO_HOLD_ST.store(99, Ordering::SeqCst);
+        let mut threads = vec![new_thread(rv_holder, 0)?];
+        SO_GO.store(1, Ordering::SeqCst);
+        while SO_BEGUN.load(Ordering::SeqCst) == 0 {
+            inv_sleep(1);
+        }
+        let harts = job_use(root_job()?, R::Processors)?.0;
+        for _ in 0..harts + 1 {
+            threads.push(new_thread(so_hog, 0)?);
+        }
+        let unfinished = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        inv_sleep(1_500);
+        let still = SO_HOLD_ST.load(Ordering::SeqCst) == 99;
+        SO_STOP.store(1, Ordering::SeqCst);
+        for t in threads {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+            sys::handle_close(t);
+        }
+        if unfinished {
+            ensure!(
+                still,
+                "the decommit at 5 finished in 1.5 s with the busy threads at 20 on every hart and no waiter lending to it"
+            );
+            return Ok(());
+        }
+    }
+    Err(detail(
+        "in five runs the decommit had finished before the busy threads were made",
+    ))
+}
+
+/// NR2, the lend: a decommit at 5 that busy threads at 20 (one more than harts) keep off every hart still finishes, because the call it holds off, at 20, lends it its
+/// priority; and that call then succeeds.
+fn a_decommit_runs_at_the_priority_of_the_call_it_holds_off() -> Outcome {
+    let v = ok(
+        sys::vmo_create_flags(RV_PAGES, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a 64 MiB resizable VMO",
+    )?
+    .a1 as u64;
+    RV_V.store(v, Ordering::SeqCst);
+    let _ = sys::thread_set_sched(0, 31, 0);
+    let control = rv_holder_alone_is_starved_by_the_busy_threads();
+    let run = control.and_then(|()| {
+        let (w, h, joins) = rv_run(RV_SET_SIZE, 0, true)?;
+        ensure_eq!(h, 0, "the decommit");
+        ensure_eq!(w, 0, "the call the decommit held off");
+        ensure!(
+            joins > 0,
+            "the waiter was not held off by the decommit (debug_stat 374 did not rise)"
+        );
+        ensure_eq!(sys::debug_stat(373), 0, "fence sleepers left linked");
+        Ok(())
+    });
+    let _ = sys::thread_set_sched(0, 10, 0);
+    sys::handle_close(v);
+    run
 }
 
 /// T207, T297: a decommit inside the window a child inherits makes holes, and a hole needs a leaf of the child's index. The leaves were paid for when the
@@ -15713,7 +17276,7 @@ fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
             let r = sys::vmo_write(v, at * 4096, buf.as_ptr(), (n * 4096) as usize);
             match st(r) {
                 Some(S::Ok) => break,
-                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -15749,7 +17312,7 @@ fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Det
                     failed += 1;
                     break;
                 }
-                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -15950,7 +17513,7 @@ extern "C" fn av_fill(_arg: usize) -> ! {
             let r = sys::vmo_write(v, p * 4096, buf.as_ptr() as *const u8, 4096);
             match st(r) {
                 Some(S::Ok) => break,
-                Some(S::Retry) | Some(S::NoMemory) if tries < 4_000_000 => {
+                Some(S::NoMemory) if tries < 4_000_000 => {
                     tries += 1;
                     sys::thread_yield();
                 }
@@ -15977,24 +17540,18 @@ extern "C" fn av_reader(arg: usize) -> ! {
         sys::thread_exit(2)
     }
     let p = AV_PAGE[arg].load(Ordering::SeqCst);
-    // (a call whose wait ended with the page there, or gone, answers RETRY: it is made again)
-    let mut r;
-    loop {
-        let own = AV_VMO_OF[arg].load(Ordering::SeqCst);
-        r = sys::vmo_read(
-            if own != 0 {
-                own
-            } else {
-                AV_VMO.load(Ordering::SeqCst)
-            },
-            p * 4096,
-            buf.as_mut_ptr() as *mut u8,
-            4096,
-        );
-        if st(r) != Some(S::Retry) {
-            break;
-        }
-    }
+    // (a page that is not there is waited for inside the call, which the kernel makes again: no refusal, NR1)
+    let own = AV_VMO_OF[arg].load(Ordering::SeqCst);
+    let r = sys::vmo_read(
+        if own != 0 {
+            own
+        } else {
+            AV_VMO.load(Ordering::SeqCst)
+        },
+        p * 4096,
+        buf.as_mut_ptr() as *mut u8,
+        4096,
+    );
     AV_RES[arg].store(r.status as i64 as u64, Ordering::SeqCst);
     AV_GOT[arg].store(buf[0], Ordering::SeqCst);
     AV_DONE[arg].store(1, Ordering::SeqCst);
@@ -17425,6 +18982,21 @@ fn swap_slots_left() -> u64 {
     }
 }
 
+/// J6's swap identity (`debug_stat` 299: the slots in use less the pages on swap and the writes in flight), waiting up to 20 s for it to be 0. It is exact only when no page is
+/// moving, and it is read in three parts with no lock over them: pages still in motion when they are read (the pass that goes on after the last read, on a machine this full) give a
+/// difference that is not a leak (8 in the gate's ktest release job, runs 50658946698 and 50668387636; no epic commit makes it deterministic: the test passed at each commit
+/// bisected). A leak does not settle: the answer after 20 s is the failure's.
+fn swap_balance_at_rest() -> u64 {
+    let until = sys::clock_get() + 20_000;
+    loop {
+        let off = sys::debug_stat(299);
+        if off == 0 || sys::clock_get() >= until {
+            return off;
+        }
+        rt::io::nap(2);
+    }
+}
+
 /// T324 (OD254): memory committed beyond RAM survives on swap. With a fake backend (a process in a NONPAGED job, keeping a page as one byte) the area's slots count
 /// in the commit limit: a VMO of `ceiling + slots / 2` pages, more than the hog's job could commit without the area, is made, filled with a byte a page (the
 /// kernel writes pages out as the machine fills, and the writer's calls wait for the room), and read back whole. Pages were written out and read back, the slots in
@@ -17452,11 +19024,15 @@ fn committed_memory_beyond_ram_survives_on_swap() -> Outcome {
         ensure!(sys::debug_stat(293) > 0, "pages were read back");
         // (at rest the books balance: writes done, none in flight)
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(299), 0, "slots == pages on swap, at rest");
+        ensure_eq!(swap_balance_at_rest(), 0, "slots == pages on swap, at rest");
         sys::handle_close(v);
         ensure_eq!(swap_slots_left(), 0, "no slot is left in use");
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(299), 0, "the books balance with it closed");
+        ensure_eq!(
+            swap_balance_at_rest(),
+            0,
+            "the books balance with it closed"
+        );
         Ok(())
     })
 }
@@ -17552,7 +19128,7 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
         }
         ensure_eq!(swap_slots_left(), 0, "no slot is left in use");
         reclaim_settle();
-        ensure_eq!(sys::debug_stat(299), 0, "the books balance");
+        ensure_eq!(swap_balance_at_rest(), 0, "the books balance");
         Ok(())
     })
 }
@@ -18085,7 +19661,8 @@ struct FakeRing {
 }
 
 enum FakeHeld {
-    Channel(Vec<u8>),
+    /// A request read from the channel and the reply id of its call.
+    Channel(Vec<u8>, u64),
     Ring(blk::ring::Entry),
 }
 
@@ -18118,8 +19695,9 @@ impl FakeDisk {
         blk::Status::Ok
     }
 
-    fn reply(&self, bytes: &[u8]) {
-        let _ = sys::channel_write(self.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+    /// The reply to the call `rid` (the driver's client calls, CALL2: a reply never goes through the caller's queue).
+    fn reply(&self, rid: u64, bytes: &[u8]) {
+        let _ = rt::service::answer(self.ch, rid, bytes, &[]);
     }
 
     fn sectors(&self) -> u64 {
@@ -18140,6 +19718,7 @@ impl FakeDisk {
             return r.status() == Some(S::ShouldWait);
         }
         msg.truncate(r.a1);
+        let rid = r.a3 as u64;
         let Ok(req) = blk::decode_request(&msg) else {
             return false;
         };
@@ -18153,19 +19732,19 @@ impl FakeDisk {
             blk::Op::Flush => Vec::new(),
             blk::Op::Read { sector, count } => {
                 if FAKE_HOLD.load(Ordering::SeqCst) {
-                    held.push(FakeHeld::Channel(msg.clone()));
+                    held.push(FakeHeld::Channel(msg.clone(), rid));
                     FAKE_HELD.fetch_add(1, Ordering::SeqCst);
                     return true;
                 }
                 let Some(data) = self.read(sector, count) else {
-                    self.reply(&blk::encode_reply(req.txid, blk::Status::IoError, &[]));
+                    self.reply(rid, &blk::encode_reply(req.txid, blk::Status::IoError, &[]));
                     return true;
                 };
                 data
             }
             blk::Op::Write { sector, data, .. } => {
                 let st = self.write(sector, data);
-                self.reply(&blk::encode_reply(req.txid, st, &[]));
+                self.reply(rid, &blk::encode_reply(req.txid, st, &[]));
                 return true;
             }
             blk::Op::Attach { data_bytes } => {
@@ -18181,11 +19760,15 @@ impl FakeDisk {
                 *ring = Some(new);
                 let body = blk::MAX_IO_SECTORS.to_le_bytes();
                 let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body);
-                let _ = sys::channel_write(self.ch, reply.as_ptr(), reply.len(), &theirs, 1);
+                // (the reply carries the ring's handle: a refused reply other than CALLER_GONE leaves it ours)
+                let st = rt::service::answer(self.ch, rid, &reply, &[theirs]).status;
+                if st != 0 && st != S::CallerGone.code() {
+                    sys::handle_close(theirs);
+                }
                 return true;
             }
         };
-        self.reply(&blk::encode_reply(req.txid, blk::Status::Ok, &body));
+        self.reply(rid, &blk::encode_reply(req.txid, blk::Status::Ok, &body));
         true
     }
 
@@ -18266,14 +19849,17 @@ impl FakeDisk {
                     let _ = sys::event_signal(self.wake, rt::ring::DOORBELL, 0);
                     for h in core::mem::take(&mut held) {
                         match h {
-                            FakeHeld::Channel(msg) => {
+                            FakeHeld::Channel(msg, rid) => {
                                 if let Ok(blk::Request {
                                     txid,
                                     op: blk::Op::Read { sector, count },
                                 }) = blk::decode_request(&msg)
                                 {
                                     let data = self.read(sector, count).unwrap_or_default();
-                                    self.reply(&blk::encode_reply(txid, blk::Status::Ok, &data));
+                                    self.reply(
+                                        rid,
+                                        &blk::encode_reply(txid, blk::Status::Ok, &data),
+                                    );
                                 }
                             }
                             FakeHeld::Ring(e) => {
@@ -19110,6 +20696,347 @@ fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
         "an add with no set is BAD_STATE"
     );
     for h in [serial_ours, ctl, term] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// Start the boot image's program `name` with `roles` and `hs` (consoled and its foreground processes, in the NR15 tests).
+fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Result<u64, Detail> {
+    let bi = boot_image_vmo()?;
+    let mut path = b"bin/".to_vec();
+    path.extend_from_slice(name);
+    let (off, len) = image_entry(bi, &path)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let s = Startup {
+        args: vec![name.to_vec()],
+        roles,
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    image.spawn(&bytes, hs).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+        d
+    })
+}
+
+/// NR15 (OD420, no timer for an event): the console server holds what it cannot give a stalled client until the client reads, and wakes for nothing
+/// meanwhile. The terminal's client is a hand in a job with an 8 KiB IPC limit, which does not read while a hundred lines are typed on the serial line:
+/// the socket takes what the quota allows, then a write is refused for the quota with bytes unread (SHOULD_WAIT, NR14) and the rest waits in the
+/// server (up to its 4 KiB), with no retry on a 10 ms timer. Across a second of the stall the server's CPU time stays under 2 ms (the retry timer
+/// woke it a hundred times in that second); then the client reads and every line is there, in order (the hash).
+fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
+    let root = root_job()?;
+    let poor = stream_proto::ipc_job(root, 8 * 1024)?;
+    let hand = stream_proto::Hand::start(poor)?;
+    let tty_theirs = hand
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let (serial_ours, serial_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let consoled = spawn_boot_program(
+        b"consoled",
+        vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
+        &[serial_theirs, tty_theirs, ctl_theirs],
+    )?;
+    let mut procs = KillProcsOnDrop(vec![consoled]);
+    let mut want = Vec::new();
+    let mut typed = Vec::new();
+    for i in 0..86 {
+        let line = format!("line {i:04} {:->89}\n", "");
+        typed.extend_from_slice(line.as_bytes());
+        want.extend_from_slice(line.as_bytes());
+    }
+    // (the echo goes back on the serial line: it is read, so that the server is never held up by it)
+    let mut at = 0;
+    let until = sys::clock_get() + 20_000;
+    while at < typed.len() {
+        ensure!(sys::clock_get() < until, "the lines were typed in time");
+        let w = sys::socket_write(serial_ours, typed[at..].as_ptr(), typed.len() - at);
+        match st(w) {
+            Some(S::Ok) => at += w.a1,
+            Some(S::ShouldWait) => {
+                sys::object_wait(serial_ours, sig::WRITABLE, sys::clock_get() + 100);
+            }
+            other => return Err(detail(&format!("typing: {other:?}"))),
+        }
+        let mut b = [0u8; 512];
+        while sys::socket_read(serial_ours, b.as_mut_ptr(), b.len()).status == 0 {}
+    }
+    // the stall: the lines are typed, the client has not read; the server is quiet
+    nap(300)?;
+    println!(
+        "consoled stalled: the client's job holds {} bytes of its 8192",
+        stream_proto::ipc_used(poor)?
+    );
+    let cpu0 = ok(sys::process_cpu_ns(consoled), "consoled's CPU time")?.a1 as u64;
+    nap(1000)?;
+    let cpu1 = ok(sys::process_cpu_ns(consoled), "consoled's CPU time")?.a1 as u64;
+    println!(
+        "consoled stalled: {} us of CPU in 1000 ms",
+        (cpu1 - cpu0) / 1000
+    );
+    ensure!(
+        cpu1 - cpu0 < 2_000_000,
+        "a server with a stalled client wakes for no timer: {} ns of CPU in a second",
+        cpu1 - cpu0
+    );
+    // the client reads: what was held comes, every line, in order
+    let (mut got, mut hash) = (0usize, 0u32);
+    let until = sys::clock_get() + 10_000;
+    while got < want.len() {
+        ensure!(
+            sys::clock_get() < until,
+            "{got} of {} bytes arrived",
+            want.len()
+        );
+        let q = hand.cmd(b'Q', 0, None)?;
+        (got, hash) = (got + q.a as usize, q.c);
+        if q.a == 0 {
+            nap(20)?;
+        }
+    }
+    ensure_eq!(got, want.len(), "every line arrived");
+    ensure_eq!(
+        hash,
+        {
+            let mut h = 2_166_136_261u32;
+            for &b in &want {
+                h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
+            }
+            h
+        },
+        "in order, none lost or repeated"
+    );
+    procs.done(consoled);
+    sys::process_kill(consoled, -1);
+    sys::handle_close(consoled);
+    for h in [serial_ours, ctl] {
+        sys::handle_close(h);
+    }
+    hand.finish();
+    sys::handle_close(poor);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// NR15 (S4-SPEC: "dropped and counted"): output the serial line's socket refuses for a spent quota with **nothing unread in that socket** (no read can make room, and
+/// no event would say so; with bytes unread it would be SHOULD_WAIT) is dropped and counted, not retried on a timer: the server stays idle, and when the quota is back
+/// the next output is followed by `\r\n[console: N bytes dropped]\r\n`. The serial pair is made by a hand of a job whose quota a second hand spent in a private socket.
+fn consoled_drops_and_counts_what_a_spent_quota_refuses() -> Outcome {
+    let root = root_job()?;
+    let poor = stream_proto::ipc_job(root, 16 * 1024)?;
+    let hand = stream_proto::Hand::start(poor)?;
+    let serial_theirs = hand
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let filler = stream_proto::Hand::start(poor)?;
+    let private = filler
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let block = [9u8; 1024];
+    while sys::socket_write(private, block.as_ptr(), block.len()).status == 0 {}
+    let (tty_ours, tty_theirs) = socket()?;
+    let (ctl, ctl_theirs) = channel()?;
+    let consoled = spawn_boot_program(
+        b"consoled",
+        vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
+        &[serial_theirs, tty_theirs, ctl_theirs],
+    )?;
+    let mut procs = KillProcsOnDrop(vec![consoled]);
+    // five bytes of output while the quota is spent: refused, dropped
+    ensure_eq!(
+        sys::socket_write(tty_ours, b"hello".as_ptr(), 5).status,
+        0,
+        "output"
+    );
+    nap(300)?;
+    let q = hand.cmd(b'Q', 0, None)?;
+    ensure_eq!((q.a, q.status), (0, 0), "nothing reached the serial socket");
+    // the quota comes back (the second hand ends); more output; the notice follows it
+    filler.finish();
+    ensure_eq!(
+        sys::socket_write(tty_ours, b"ok".as_ptr(), 2).status,
+        0,
+        "more output"
+    );
+    let want = b"ok\r\n[console: 5 bytes dropped]\r\n";
+    let (mut got, mut hash) = (0usize, 0u32);
+    let until = sys::clock_get() + 10_000;
+    while got < want.len() {
+        ensure!(
+            sys::clock_get() < until,
+            "{got} of {} bytes arrived",
+            want.len()
+        );
+        let q = hand.cmd(b'Q', 0, None)?;
+        (got, hash) = (got + q.a as usize, q.c);
+        if q.a == 0 {
+            nap(20)?;
+        }
+    }
+    ensure_eq!(got, want.len(), "the output and the notice, and no more");
+    let mut h = 2_166_136_261u32;
+    for &b in want {
+        h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
+    }
+    ensure_eq!(
+        hash,
+        h,
+        "the notice counts the five bytes that were refused"
+    );
+    procs.done(consoled);
+    sys::process_kill(consoled, -1);
+    sys::handle_close(consoled);
+    for h in [tty_ours, ctl, private] {
+        sys::handle_close(h);
+    }
+    hand.finish();
+    sys::handle_close(poor);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// NR15 (OD420): after a hangup the console server ends when the foreground processes have ended, on that event, and not after a grace of 500 ms: its
+/// owner is told (`Hangup`), the two spinning foreground processes are still there 800 ms later (the grace would have killed them at 500), the first one's
+/// end leaves the server running, the second one's ends it (exit 0) at once. A second server, hung up with a process that ignores the hangup, ends when its
+/// owner lets go of the control channel, and kills what is left then.
+fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
+    use proto::console as pc;
+    let rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
+    let mut procs = KillProcsOnDrop(Vec::new());
+    let start = |procs: &mut KillProcsOnDrop,
+                 n: usize|
+     -> Result<(u64, u64, u64, Vec<u64>), Detail> {
+        // (our ends stay open for the test's life: closing the terminal's would end the session)
+        let (_serial_ours, serial_theirs) = socket()?;
+        let (_tty_ours, tty_theirs) = socket()?;
+        let (ctl, ctl_theirs) = channel()?;
+        let (term, term_theirs) = channel()?;
+        let consoled = spawn_boot_program(
+            b"consoled",
+            vec![
+                (Role::Serial, 0),
+                (Role::Tty, 1),
+                (Role::ServiceConsole, 2),
+                (Role::ServiceTerm, 3),
+            ],
+            &[serial_theirs, tty_theirs, ctl_theirs, term_theirs],
+        )?;
+        procs.0.push(consoled);
+        let mut kids = Vec::new();
+        for _ in 0..n {
+            let c = spawn_boot_program(b"spin", vec![], &[])?;
+            procs.0.push(c);
+            kids.push(c);
+        }
+        let req = pc::encode(7000, pc::Control::SetForeground);
+        let hs: Vec<u64> = kids
+            .iter()
+            .map(|&k| weaker(k, rights))
+            .collect::<Result<_, _>>()?;
+        ensure_eq!(
+            st(sys::channel_write(
+                ctl,
+                req.as_ptr(),
+                req.len(),
+                hs.as_ptr(),
+                hs.len()
+            )),
+            Some(S::Ok),
+            "SetForeground"
+        );
+        let w = sys::object_wait(ctl, sig::READABLE, sys::clock_get() + 5000);
+        ensure_eq!(w.status, 0, "consoled answers");
+        let mut buf = [0u8; 16];
+        ensure!(
+            sys::channel_read(ctl, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
+                == 0,
+            "the answer is read"
+        );
+        Ok((consoled, ctl, term, kids))
+    };
+    let hangup = |term: u64| -> Outcome {
+        let m = pc::term::encode(7001, pc::term::OP_HANGUP);
+        ensure_eq!(
+            st(sys::channel_write(
+                term,
+                m.as_ptr(),
+                m.len(),
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "the hangup"
+        );
+        Ok(())
+    };
+    // the foreground ends on its own
+    let (consoled, ctl, term, kids) = start(&mut procs, 2)?;
+    hangup(term)?;
+    nap(800)?;
+    for &k in &kids {
+        ensure!(
+            sys::object_wait(k, sig::TERMINATED, 0).status != 0,
+            "a foreground process is not ended by a timer of the server"
+        );
+    }
+    ensure!(
+        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
+        "the server waits for the foreground processes"
+    );
+    sys::process_kill(kids[0], -1);
+    wait_signal(kids[0], sig::TERMINATED, 2000, "the first process ended")?;
+    nap(200)?;
+    ensure!(
+        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
+        "one foreground process is still running"
+    );
+    sys::process_kill(kids[1], -1);
+    wait_signal(
+        consoled,
+        sig::TERMINATED,
+        3000,
+        "the server ended with the last",
+    )?;
+    ensure_eq!(
+        sys::process_exit_code(consoled).a1 as i64,
+        0,
+        "it ends cleanly"
+    );
+    for &h in &kids {
+        procs.done(h);
+        sys::handle_close(h);
+    }
+    procs.done(consoled);
+    for h in [consoled, ctl, term] {
+        sys::handle_close(h);
+    }
+    // the owner lets go: what is left is killed and the server ends
+    let (consoled, ctl, term, kids) = start(&mut procs, 1)?;
+    hangup(term)?;
+    nap(300)?;
+    ensure!(
+        sys::object_wait(consoled, sig::TERMINATED, 0).status != 0,
+        "the server waits for its owner and the process"
+    );
+    sys::handle_close(ctl);
+    wait_signal(consoled, sig::TERMINATED, 3000, "the server ended")?;
+    wait_signal(kids[0], sig::TERMINATED, 3000, "what was left was killed")?;
+    for &h in &kids {
+        procs.done(h);
+        sys::handle_close(h);
+    }
+    procs.done(consoled);
+    for h in [consoled, term] {
         sys::handle_close(h);
     }
     Ok(())
@@ -21991,28 +23918,18 @@ const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
 
-/// A call that answers RETRY (SYSCALLS: nothing changed, call again) while another range call, the reclaim pass or the memory worker's, holds the VMO: made
-/// again, at most a million times. The status of the last call is the answer, so a test that checks a status still sees it.
-fn retrying(mut call: impl FnMut() -> Ret) -> Ret {
-    let mut r = call();
-    for _ in 0..1_000_000 {
-        if st(r) != Some(S::Retry) {
-            break;
-        }
-        sys::thread_yield();
-        r = call();
+/// A source VMO of `len / 4096` pages for a request at byte offset `off`, each page filled with its number in the pager's VMO plus 1 (the pattern the pager tests read).
+fn pager_source(off: u64, len: u64) -> u64 {
+    let n = len / 4096;
+    let src = sys::vmo_create(n).a1 as u64;
+    for i in 0..n {
+        let fill = [(off / 4096 + i + 1) as u8; 4096];
+        sys::vmo_write(src, i * 4096, fill.as_ptr(), 4096);
     }
-    r
+    src
 }
 
-/// `pager_supply`, again while it answers RETRY (a range call, the reclaim pass or the memory worker's, holds the VMO: nothing changed, SYSCALLS). A server that
-/// counted RETRY as a failure left its reader waiting for a page for ever (smoke 49982486480, `a_full_machine_drops_cache_before_refusing`: the reclaim
-/// pass that the test made was still on the VMO when the server's supply came). At most a million calls.
-fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: u64) -> Ret {
-    retrying(|| sys::pager_supply(pager, vmo, off, len, src, soff))
-}
-
-/// A pager thread: serves each request on the channel by filling a page with `page + 1` and moving it in with `pager_supply`.
+/// A pager thread: serves each request on the channel by filling each page it names with `page + 1` and moving them in with `pager_supply`.
 extern "C" fn pg_server(_arg: usize) -> ! {
     while PG_STOP.load(Ordering::SeqCst) == 0 {
         let ch = PG_CH.load(Ordering::SeqCst);
@@ -22033,18 +23950,22 @@ extern "C" fn pg_server(_arg: usize) -> ! {
             PG_NOTICES.fetch_add(1, Ordering::SeqCst);
             continue;
         }
-        if key != PG_KEY || kind != rt::abi::pager::READ || len != 4096 || off % 4096 != 0 {
+        // (NR1: a call over several absent pages asks for the run in one request: a multiple of a page, up to the VMO)
+        if key != PG_KEY
+            || kind != rt::abi::pager::READ
+            || len == 0
+            || len % 4096 != 0
+            || off % 4096 != 0
+        {
             PG_BAD.fetch_add(1, Ordering::SeqCst);
             continue;
         }
-        let src = sys::vmo_create(1).a1 as u64;
-        let fill = [(off / 4096 + 1) as u8; 4096];
-        sys::vmo_write(src, 0, fill.as_ptr(), 4096);
-        let r = pager_supply_again(
+        let src = pager_source(off, len);
+        let r = sys::pager_supply(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
-            4096,
+            len,
             src,
             0,
         );
@@ -22066,10 +23987,15 @@ extern "C" fn pg_server(_arg: usize) -> ! {
 
 /// A pager, the channel its requests arrive on, and a VMO of `PG_PAGES` pages of it.
 fn pager_vmo() -> Result<(u64, u64, u64), Detail> {
+    pager_vmo_of(PG_PAGES)
+}
+
+/// [`pager_vmo`] of `pages` pages.
+fn pager_vmo_of(pages: u64) -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
         "pager_create_vmo",
     )?
     .a1 as u64;
@@ -22097,18 +24023,16 @@ extern "C" fn pg_busy_server(_arg: usize) -> ! {
             continue;
         }
         let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-        let (key, off, kind) = (w(0), w(1), w(3));
-        if key != PG_KEY || kind != rt::abi::pager::READ {
+        let (key, off, len, kind) = (w(0), w(1), w(2), w(3));
+        if key != PG_KEY || kind != rt::abi::pager::READ || len == 0 || len % 4096 != 0 {
             continue;
         }
-        let src = sys::vmo_create(1).a1 as u64;
-        let fill = [(off / 4096 + 1) as u8; 4096];
-        sys::vmo_write(src, 0, fill.as_ptr(), 4096);
-        let r = pager_supply_again(
+        let src = pager_source(off, len);
+        let r = sys::pager_supply(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
-            4096,
+            len,
             src,
             0,
         );
@@ -22210,18 +24134,13 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     PG_SERVED.store(0, Ordering::SeqCst);
     PG_BAD.store(0, Ordering::SeqCst);
     let server = new_thread(pg_server, 0)?;
-    // a kernel copy of an absent page asks the pager and waits; the call then says "try again", and the page is there
+    // a kernel copy of an absent page asks the pager and waits, and the kernel makes the call again when the page is there (NR1): the caller sees the bytes
     let mut b = [0u8; 8];
-    let mut tries = 0;
-    loop {
-        let r = sys::vmo_read(v, 5 * 4096 + 8, b.as_mut_ptr(), 8);
-        if r.status == 0 {
-            break;
-        }
-        ensure_eq!(st(r), Some(S::Retry), "a kernel copy waits for the pager");
-        tries += 1;
-        ensure!(tries < 10, "the page never arrived");
-    }
+    ensure_eq!(
+        st(sys::vmo_read(v, 5 * 4096 + 8, b.as_mut_ptr(), 8)),
+        Some(S::Ok),
+        "a kernel copy waits for the pager and is made again, never RETRY"
+    );
     ensure_eq!(b, [6u8; 8], "page 5 holds 5 + 1");
     // another process reads page 3 through its own mapping
     let (p, _m) = pager_reader(v)?;
@@ -22320,6 +24239,670 @@ fn killing_a_reader_waiting_for_a_pager_leaks_nothing() -> Outcome {
     Ok(())
 }
 
+/// Where `a_put_back_message_wakes_a_second_reader_to_take_it` maps its pager's VMO (the first reader's buffer), the end the readers share, and what they saw.
+const NR8_MAP: u64 = 0x7c0_0000;
+static NR8_END: AtomicU64 = AtomicU64::new(0);
+/// The first reader's answer: `u64::MAX` until it has one, then the status.
+static NR8_A_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The second reader's wakeups, and how each ended: a message, SHOULD_WAIT, anything else; and the length of the message it took.
+static NR8_B_WOKEN: AtomicU32 = AtomicU32::new(0);
+static NR8_B_GOT: AtomicU32 = AtomicU32::new(0);
+static NR8_B_SHOULD_WAIT: AtomicU32 = AtomicU32::new(0);
+static NR8_B_OTHER: AtomicU32 = AtomicU32::new(0);
+static NR8_B_LEN: AtomicU64 = AtomicU64::new(0);
+static mut NR8_B_BUF: [u8; MAX_MSG_BYTES] = [0; MAX_MSG_BYTES];
+
+/// The first reader: a read of the end into a buffer in a pager's VMO whose pages the pager has not supplied. Its copy meets the absent page, so the call stops with the
+/// message put back and the kernel waits for the page after the call; the call is then made again.
+extern "C" fn nr8_reader_a(_arg: usize) -> ! {
+    // (the kernel waits for the page and makes the call again, NR1: A's read answers what the made-again call answers)
+    let r = sys::channel_read(
+        NR8_END.load(Ordering::SeqCst),
+        NR8_MAP as *mut u8,
+        MAX_MSG_BYTES,
+        core::ptr::null_mut(),
+        0,
+    );
+    NR8_A_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The second reader: waits for READABLE or PEER_CLOSED, reads (no wait) when woken, and counts how the wakeup ended.
+extern "C" fn nr8_reader_b(_arg: usize) -> ! {
+    let end = NR8_END.load(Ordering::SeqCst);
+    let buf = core::ptr::addr_of_mut!(NR8_B_BUF);
+    let w = sys::object_wait(
+        end,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    if w.status == 0 {
+        NR8_B_WOKEN.fetch_add(1, Ordering::SeqCst);
+        let r = sys::channel_read(end, buf.cast(), MAX_MSG_BYTES, core::ptr::null_mut(), 0);
+        match st(r) {
+            Some(S::Ok) => {
+                NR8_B_LEN.store(r.a1 as u64, Ordering::SeqCst);
+                NR8_B_GOT.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(S::ShouldWait) => {
+                NR8_B_SHOULD_WAIT.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {
+                NR8_B_OTHER.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// NR8 (OD419, the SHOULD_WAIT audit of 2026-12-17): READABLE of a channel end counts only what a read can take, so a reader woken by it is never answered
+/// SHOULD_WAIT. The ticket's scenario (a read whose copy waits for a slow pager while it holds the only message) does not arise on this kernel: a copy that meets an absent
+/// page of a pager's VMO stops the call with the message put back and the kernel waits for the page and makes the call again (`need_restart`), and a message is 64 KiB
+/// (`MAX_MSG_BYTES`), a copy of a few microseconds, so no read holds a message across a wait. What the machine shows is the put-back: A's read of a 64 KiB message into
+/// absent pager pages stops and waits for its page with the message put back (the hold, settled when it was made, and the put-back are the hot path's own); the end is
+/// READABLE again, B (a second reader, which waits on READABLE | PEER_CLOSED) is woken and takes the message, no wakeup of B ends in SHOULD_WAIT, and A's read, made again
+/// when the pager supplies its page, finds the end empty and says SHOULD_WAIT. The held window itself, with a second reader and a closed peer, is the host's
+/// (`kcore/tests/channel_readable.rs`: after every step the stored word agrees with what a read answers).
+fn a_put_back_message_wakes_a_second_reader_to_take_it() -> Outcome {
+    let me = me()?;
+    let pages = (MAX_MSG_BYTES / 4096) as u64;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR8_MAP,
+            0,
+            pages * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    NR8_END.store(end, Ordering::SeqCst);
+    for a in [&NR8_B_WOKEN, &NR8_B_GOT, &NR8_B_SHOULD_WAIT, &NR8_B_OTHER] {
+        a.store(0, Ordering::SeqCst);
+    }
+    NR8_A_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let msg = vec![0x5au8; MAX_MSG_BYTES];
+    ensure_eq!(
+        st(sys::channel_write(
+            w,
+            msg.as_ptr(),
+            msg.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the message"
+    );
+    let a = new_thread(nr8_reader_a, 0)?;
+    // (A's copy has met the absent page: the call stopped, and the pager is asked for it)
+    let asked = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(asked.status, 0, "A's copy asks the pager for a page");
+    ensure_eq!(
+        NR8_A_STATUS.load(Ordering::SeqCst),
+        u64::MAX,
+        "A's call waits for the page"
+    );
+    let b = new_thread(nr8_reader_b, 0)?;
+    sys::object_wait(b, sig::TERMINATED, sys::clock_get() + 5000);
+    ensure_eq!(
+        (
+            NR8_B_WOKEN.load(Ordering::SeqCst),
+            NR8_B_GOT.load(Ordering::SeqCst),
+            NR8_B_LEN.load(Ordering::SeqCst),
+        ),
+        (1, 1, MAX_MSG_BYTES as u64),
+        "B is woken once and takes the message A's read put back"
+    );
+    ensure_eq!(
+        NR8_B_SHOULD_WAIT.load(Ordering::SeqCst),
+        0,
+        "a wakeup of B ended in SHOULD_WAIT"
+    );
+    ensure_eq!(
+        NR8_B_OTHER.load(Ordering::SeqCst),
+        0,
+        "B met no other answer"
+    );
+    // the pager supplies every page: A's call is made again and finds the end empty
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    sys::object_wait(a, sig::TERMINATED, sys::clock_get() + 60_000);
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
+    ensure_eq!(
+        NR8_A_STATUS.load(Ordering::SeqCst),
+        u64::from(S::ShouldWait.code() as u32),
+        "A's read, made again, finds the end empty"
+    );
+    for h in [a, b, server] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR8_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// Where the NR1 tests map their pager's VMO.
+const NR1_MAP: u64 = 0x7d0_0000;
+/// The VMO and the answer of the NR1 tests' calling thread (`u64::MAX` until it has one, then the status as an unsigned 32-bit word).
+static NR1_VMO: AtomicU64 = AtomicU64::new(0);
+static NR1_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static mut NR1_BUF: [u8; MAX_MSG_BYTES] = [0xab; MAX_MSG_BYTES];
+
+/// A thread that `vmo_read`s 8 bytes at page `arg` of `NR1_VMO` and keeps the status of the one call it makes.
+extern "C" fn nr1_reader(arg: usize) -> ! {
+    let mut b = [0u8; 8];
+    let r = sys::vmo_read(
+        NR1_VMO.load(Ordering::SeqCst),
+        arg as u64 * 4096,
+        b.as_mut_ptr(),
+        8,
+    );
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A thread that `vmo_write`s 64 KiB (`NR1_BUF`) at offset 0 of `NR1_VMO`, over pages nobody has supplied, and keeps the status of the one call it makes.
+extern "C" fn nr1_writer(_arg: usize) -> ! {
+    let buf = core::ptr::addr_of!(NR1_BUF);
+    let r = sys::vmo_write(NR1_VMO.load(Ordering::SeqCst), 0, buf.cast(), MAX_MSG_BYTES);
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The status a `NR1_STATUS` word holds, once the thread has stored it.
+fn nr1_status_of(t: u64) -> Result<Option<S>, Detail> {
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the calling thread ends"
+    );
+    let w = NR1_STATUS.load(Ordering::SeqCst);
+    ensure!(w != u64::MAX, "the thread stored no answer");
+    // (-16 is retired, OD419: a call that answered it would read as no status at all)
+    ensure!(
+        w as u32 as i32 != -16,
+        "the call answered -16, which is retired"
+    );
+    Ok(S::from_code(w as u32 as i32))
+}
+
+/// NR1 (OD419, MM9): a call that meets a page of a pager's VMO nobody has supplied waits for it in the kernel and is made again from its saved arguments: the caller
+/// sees the call's own answer, **never the carrier**. A `channel_read` into the absent page of a mapping (the message is put back, the page waited for, the read made
+/// again and the bytes arrive), and a `futex_wait` on a word in an absent page (the word is read once the page is there: it sleeps to its deadline, or answers
+/// SHOULD_WAIT for a word that differs).
+fn a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    let msg = *b"a message for an absent page";
+    ensure_eq!(
+        st(sys::channel_write(
+            w,
+            msg.as_ptr(),
+            msg.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the message"
+    );
+    let at = (NR1_MAP + 3 * 4096 + 16) as *mut u8;
+    let r = sys::channel_read(end, at, 64, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::Ok),
+        "a channel_read into an absent page is made again"
+    );
+    ensure_eq!(r.a1, msg.len(), "the whole message");
+    // SAFETY: NR1_MAP is this test's read-write mapping of the pager's VMO, and the read has just filled these bytes (its page is supplied).
+    let got = unsafe { core::slice::from_raw_parts(at, msg.len()) };
+    ensure_eq!(got, &msg[..], "the bytes the read took");
+    // (page 9 holds the pattern 9 + 1 in every byte)
+    let word = (NR1_MAP + 9 * 4096) as *const u32;
+    let r = sys::futex_wait(word, 0x0a0a_0a0a, sys::clock_get() + 5);
+    ensure_eq!(
+        st(r),
+        Some(S::TimedOut),
+        "a futex_wait on a word in an absent page reads it once the page is there, and sleeps to its deadline"
+    );
+    let other = (NR1_MAP + 10 * 4096) as *const u32;
+    ensure_eq!(
+        st(sys::futex_wait(other, 0, sys::clock_get() + 5)),
+        Some(S::ShouldWait),
+        "a word that differs: SHOULD_WAIT, the answer of the call made again"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 500);
+    ensure_eq!(
+        PG_BAD.load(Ordering::SeqCst),
+        0,
+        "every request was well formed"
+    );
+    sys::handle_close(server);
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// NR1: a `vmo_write` of 64 KiB over pages nobody has supplied asks the pager **once**, for the whole run (a request of 16 pages), and the kernel makes the call again
+/// once, not once for each page; the pager supplies the run in one `pager_supply`.
+fn a_vmo_write_over_absent_pages_asks_the_pager_once() -> Outcome {
+    ensure_eq!(
+        PG_PAGES * 4096,
+        MAX_MSG_BYTES as u64,
+        "the VMO is one call's most"
+    );
+    let (pager, ch, v) = pager_vmo()?;
+    NR1_VMO.store(v, Ordering::SeqCst);
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (PG_KEY, 0, PG_PAGES * 4096, rt::abi::pager::READ),
+        "one request, for the whole run"
+    );
+    let src = vmo(PG_PAGES)?;
+    ensure_eq!(
+        st(sys::vmo_commit(src, 0, PG_PAGES * 4096)),
+        Some(S::Ok),
+        "commit the source"
+    );
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, 0, PG_PAGES * 4096, src, 0)),
+        Some(S::Ok),
+        "supply the run"
+    );
+    ensure_eq!(
+        nr1_status_of(t)?,
+        Some(S::Ok),
+        "the write is made again and completes"
+    );
+    // (the pager hears of the dirty pages by a WRITEBACK hint, never another READ)
+    while sys::object_wait(ch, sig::READABLE, sys::clock_get() + 30).status == 0 {
+        let (_, _, _, kind) = pager_request(ch)?;
+        ensure!(
+            kind != rt::abi::pager::READ,
+            "the kernel asked for a page of the run again"
+        );
+    }
+    let mut b = [0u8; 8];
+    ensure_eq!(
+        st(sys::vmo_read(v, 15 * 4096, b.as_mut_ptr(), 8)),
+        Some(S::Ok),
+        "read the last page back"
+    );
+    ensure_eq!(b, [0xab; 8], "the last page holds what was written");
+    for h in [t, src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// NR1: what a wait for a page comes to is the call's answer. The pager fails the page: the call answers the status it was failed with, and the page is asked for
+/// again by the next call; `thread_interrupt` of the waiter: INTERRUPTED; the pager's death: PEER_CLOSED. Never RETRY.
+fn a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    NR1_VMO.store(v, Ordering::SeqCst);
+    // the pager fails the page
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_reader, 2)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 2 * 4096, "it asked for page 2");
+    ensure_eq!(
+        st(sys::pager_fail(
+            pager,
+            v,
+            2 * 4096,
+            4096,
+            S::NotSupported as i32
+        )),
+        Some(S::Ok),
+        "fail the page"
+    );
+    ensure_eq!(
+        nr1_status_of(t)?,
+        Some(S::NotSupported),
+        "the pager's status"
+    );
+    sys::handle_close(t);
+    // the waiter is interrupted
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_reader, 2)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 2 * 4096, "a failed page is asked for again");
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "interrupt the waiter"
+    );
+    ensure_eq!(nr1_status_of(t)?, Some(S::Interrupted), "INTERRUPTED");
+    sys::handle_close(t);
+    // the pager dies
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_reader, 4)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 4 * 4096, "it asked for page 4");
+    ensure_eq!(
+        st(sys::handle_close(pager)),
+        Some(S::Ok),
+        "the pager's last handle goes"
+    );
+    ensure_eq!(nr1_status_of(t)?, Some(S::PeerClosed), "PEER_CLOSED");
+    for h in [t, v, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The channel end, the answers and the reply buffer's page of the NR1 call tests' calling thread.
+static NR1_END: AtomicU64 = AtomicU64::new(0);
+static NR1_A1: AtomicU64 = AtomicU64::new(0);
+static NR1_A3: AtomicU64 = AtomicU64::new(0);
+/// What the resume of a kept call answered (status << 32 | `a1`), and the buffer it took the reply into.
+static NR1_RESUME: AtomicU64 = AtomicU64::new(u64::MAX);
+static mut NR1_RBUF: [u8; 64] = [0; 64];
+
+/// A server of one call: reads the request on the channel end `arg` and replies "the reply of the server" to it.
+extern "C" fn nr1_call_server(arg: usize) -> ! {
+    let end = arg as u64;
+    sys::object_wait(end, sig::READABLE, sys::clock_get() + 5000);
+    let mut b = [0u8; 64];
+    let r = sys::channel_read(end, b.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
+    if r.status == 0 {
+        let reply = *b"the reply of the server";
+        sys::channel_reply(
+            end,
+            r.a3 as u64,
+            reply.as_ptr(),
+            reply.len(),
+            core::ptr::null(),
+            0,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+/// The caller: one `channel_call` on `NR1_END` whose reply buffer is at byte 16 of page `arg` of the mapping `NR1_MAP`; keeps the status, `a1` and `a3`.
+extern "C" fn nr1_caller(arg: usize) -> ! {
+    let req = [7u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 8,
+        req_nhandles: 0,
+        rep_bytes: NR1_MAP + arg as u64 * 4096 + 16,
+        rep_handles: 0,
+        rep_max_bytes: 64,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 20_000,
+    };
+    let r = sys::channel_call(NR1_END.load(Ordering::SeqCst), &args);
+    NR1_A1.store(r.a1 as u64, Ordering::SeqCst);
+    NR1_A3.store(r.a3 as u64, Ordering::SeqCst);
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    // (a kept call is the thread's own: it is resumed here, with a buffer that works)
+    if r.status != 0 && r.a3 != 0 {
+        let rbuf = core::ptr::addr_of_mut!(NR1_RBUF);
+        let again = CallArgs {
+            req_bytes: 0,
+            req_handles: 0,
+            req_nbytes: 0,
+            req_nhandles: 0,
+            rep_bytes: rbuf as u64,
+            rep_handles: 0,
+            rep_max_bytes: 64,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 5_000,
+        };
+        let r = sys::channel_call_resume(NR1_END.load(Ordering::SeqCst), r.a3 as u64, &again);
+        NR1_RESUME.store(
+            u64::from(r.status as u32) << 32 | r.a1 as u64,
+            Ordering::SeqCst,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+/// NR1: a `channel_call` whose reply buffer is in a page of a pager's VMO nobody has supplied waits for the page **inside the call** (its request was sent, and is never
+/// sent twice): the reply is taken once the pager supplies the page. When the pager fails the page the call answers the pager's status with the reply still staged, so
+/// the call is **kept** (its id in `a3`) and `channel_call_resume` takes the reply with a buffer that works.
+fn a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (client, server_end) = (c.a1 as u64, c.a2 as u64);
+    NR1_END.store(client, Ordering::SeqCst);
+    // the page is supplied
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let server = new_thread(nr1_call_server, server_end as usize)?;
+    let t = new_thread(nr1_caller, 3)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 3 * 4096, "the reply buffer's page is asked for");
+    let src = pager_source(off, 4096);
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, off, 4096, src, 0)),
+        Some(S::Ok),
+        "supply the page"
+    );
+    sys::handle_close(src);
+    ensure_eq!(nr1_status_of(t)?, Some(S::Ok), "the call answers OK");
+    ensure_eq!(NR1_A1.load(Ordering::SeqCst), 23, "the whole reply");
+    // SAFETY: NR1_MAP is this test's read-write mapping of the pager's VMO; the page was supplied and the call has taken the reply into it.
+    let got = unsafe { core::slice::from_raw_parts((NR1_MAP + 3 * 4096 + 16) as *const u8, 23) };
+    ensure_eq!(got, &b"the reply of the server"[..], "the reply's bytes");
+    for h in [t, server] {
+        sys::handle_close(h);
+    }
+    // the page is failed: the call is kept, and resumed with a buffer that works
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    NR1_RESUME.store(u64::MAX, Ordering::SeqCst);
+    let server = new_thread(nr1_call_server, server_end as usize)?;
+    let t = new_thread(nr1_caller, 5)?;
+    // (the first call's reply dirtied its page: the pager is told with a WRITEBACK notice, a hint that is not a request for a page)
+    let (mut key2, mut off, mut len2, mut kind2) = pager_request(ch)?;
+    if kind2 == rt::abi::pager::WRITEBACK {
+        (key2, off, len2, kind2) = pager_request(ch)?;
+    }
+    ensure_eq!(
+        (off, len2, kind2, key2),
+        (5 * 4096, 4096, 1, PG_KEY),
+        "the second call's page is asked for"
+    );
+    ensure_eq!(
+        st(sys::pager_fail(pager, v, off, 4096, S::NotSupported as i32)),
+        Some(S::Ok),
+        "fail the page"
+    );
+    ensure_eq!(
+        nr1_status_of(t)?,
+        Some(S::NotSupported),
+        "the pager's status"
+    );
+    let id = NR1_A3.load(Ordering::SeqCst);
+    ensure!(id != 0, "the call is kept: its id is in a3");
+    // (the thread resumed its kept call and ended)
+    ensure_eq!(
+        NR1_RESUME.load(Ordering::SeqCst),
+        23,
+        "the resumed call takes the reply the server sent: OK, 23 bytes"
+    );
+    // SAFETY: the calling thread has ended; NR1_RBUF is only touched by it.
+    let got = unsafe { &*core::ptr::addr_of!(NR1_RBUF) };
+    ensure_eq!(
+        &got[..23],
+        &b"the reply of the server"[..],
+        "the reply's bytes"
+    );
+    for h in [t, server, client, server_end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    Ok(())
+}
+
+/// A thread that `thread_spawn`s with its record in page `arg` of the mapping `NR1_MAP` (a page nobody has supplied); keeps the status.
+extern "C" fn nr1_spawner(arg: usize) -> ! {
+    let me = me().unwrap_or(0);
+    let r = sys::thread_spawn_record(
+        me,
+        (NR1_MAP + arg as u64 * 4096) as usize,
+        core::mem::size_of::<rt::SpawnArgs>(),
+    );
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// NR1: a `thread_spawn` whose record is in a page of a pager's VMO nobody has supplied waits for the page and is made again by the kernel: it never spins in the
+/// kernel (the thread stays killable) and is never refused (the record's bytes are the pager's, so the spawn says why it refuses them, whatever it says).
+fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_spawner, 6)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 6 * 4096, "the record's page is asked for");
+    let src = pager_source(off, 4096);
+    ensure_eq!(
+        st(sys::pager_supply(pager, v, off, 4096, src, 0)),
+        Some(S::Ok),
+        "supply the page"
+    );
+    sys::handle_close(src);
+    // (the spawn's own answer, whatever it says: nr1_status_of reads it; -16 is no status, so the sweep of `abi_conformance` is what pins that)
+    let _ = nr1_status_of(t)?;
+    sys::handle_close(t);
+    for h in [v, pager, ch] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    Ok(())
+}
+
+/// NR1: a `channel_reply_wait` whose packet buffer is in a page of a pager's VMO nobody has supplied waits for the page inside the call (its write half was made, and
+/// is never made twice) and takes the packet once the page is there.
+fn a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_the_call() -> Outcome
+{
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::port_queue(port, 77, [1, 2, 3, 4])),
+        Some(S::Ok),
+        "a packet is waiting"
+    );
+    // SAFETY: NR1_MAP is this test's read-write mapping of the pager's VMO; the call writes its one packet into the page, which the kernel waits for.
+    let buf =
+        unsafe { core::slice::from_raw_parts_mut((NR1_MAP + 7 * 4096) as *mut rt::PortPacket, 1) };
+    let r = sys::channel_reply_wait(w, b"to the peer", &[], port, buf, sys::clock_get() + 5_000);
+    ensure_eq!(
+        (st(r), r.a1),
+        (Some(S::Ok), 1),
+        "the wait half takes its packet into the absent page, after waiting for it"
+    );
+    ensure_eq!(buf[0].key, 77, "the packet's key");
+    let mut b = [0u8; 16];
+    let r = sys::channel_read(end, b.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        (st(r), r.a1),
+        (Some(S::Ok), 11),
+        "the write half was made once"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 500);
+    sys::handle_close(server);
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, port, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: a pager that goes away fails the reader waiting for it with a PAGER fault.
 fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
@@ -22350,25 +24933,21 @@ static PGF_OTHER: AtomicU32 = AtomicU32::new(0);
 /// The VMO of the test's waiters.
 static PGF_VMO: AtomicU64 = AtomicU64::new(0);
 
-/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes, tried again while the call says RETRY; ends with the status counted.
+/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes (the kernel waits for the page and makes the call again: no refusal, NR1); ends with the status counted.
 extern "C" fn pgf_waiter(arg: usize) -> ! {
     let v = PGF_VMO.load(Ordering::SeqCst);
     let mut b = [0u8; 8];
-    loop {
+    {
         let r = sys::vmo_read(v, arg as u64 * 4096, b.as_mut_ptr(), 8);
         match st(r) {
             Some(S::Ok) => {
                 PGF_OK.fetch_add(1, Ordering::SeqCst);
-                break;
             }
-            Some(S::Retry) => continue,
             Some(S::PeerClosed) => {
                 PGF_PEER.fetch_add(1, Ordering::SeqCst);
-                break;
             }
             _ => {
                 PGF_OTHER.fetch_add(1, Ordering::SeqCst);
-                break;
             }
         }
     }
@@ -22426,14 +25005,7 @@ fn a_full_pager_channel_is_written_when_the_pager_reads() -> Outcome {
         "commit the source"
     );
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(
-            pager,
-            v,
-            0,
-            PGF_PAGES * 4096,
-            src,
-            0
-        ))),
+        st(sys::pager_supply(pager, v, 0, PGF_PAGES * 4096, src, 0)),
         Some(S::Ok),
         "supply every page"
     );
@@ -22537,13 +25109,13 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     let (_, off, _, _) = pager_request(ch)?;
     ensure_eq!(off, 2 * 4096, "it asked for page 2");
     ensure_eq!(
-        st(retrying(|| sys::pager_fail(
+        st(sys::pager_fail(
             pager,
             v,
             2 * 4096,
             4096,
             S::TimedOut.code()
-        ))),
+        )),
         Some(S::Ok),
         "fail it"
     );
@@ -22568,14 +25140,7 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
         "fill a page"
     );
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(
-            pager,
-            v,
-            2 * 4096,
-            4096,
-            src,
-            0
-        ))),
+        st(sys::pager_supply(pager, v, 2 * 4096, 4096, src, 0)),
         Some(S::Ok),
         "supply it"
     );
@@ -22664,14 +25229,7 @@ fn pager_request_once_per_page_on_four_harts() -> Outcome {
         "fill a page"
     );
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(
-            pager,
-            v,
-            4 * 4096,
-            4096,
-            src,
-            0
-        ))),
+        st(sys::pager_supply(pager, v, 4 * 4096, 4096, src, 0)),
         Some(S::Ok),
         "supply it"
     );
@@ -23159,15 +25717,15 @@ fn notices_run_off_the_call_tail() -> Outcome {
                     "window {window}, round {round}: no notice reached the pager within 2 s of 100 first stores"
                 );
                 ok(
-                    retrying(|| sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096)),
+                    sys::pager_writeback_begin(pager, v, 0, NOTICE_PAGES * 4096),
                     "pager_writeback_begin",
                 )?;
                 ok(
-                    retrying(|| sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096)),
+                    sys::pager_writeback_done(pager, v, 0, NOTICE_PAGES * 4096),
                     "pager_writeback_done",
                 )?;
                 ok(
-                    retrying(|| {
+                    {
                         sys::pager_query_dirty(
                             pager,
                             v,
@@ -23176,7 +25734,7 @@ fn notices_run_off_the_call_tail() -> Outcome {
                             dirty.as_mut_ptr(),
                             16,
                         )
-                    }),
+                    },
                     "pager_query_dirty",
                 )?;
             }
@@ -23303,9 +25861,7 @@ fn passes_take_no_global_lock() -> Outcome {
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let r = ok(
-        retrying(|| {
-            sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2)
-        }),
+        sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
     Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
@@ -23372,7 +25928,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // a decommit of a VMO with a dirty page keeps it (the pager's only copy) and answers BAD_STATE
     ensure_eq!(
-        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
         Some(S::BadState),
         "a decommit keeps a dirty page"
     );
@@ -23384,7 +25940,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     // begin: the dirty page is in transit, and write is taken away from the mapping
     let r = ok(
-        retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
+        sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
         "begin",
     )?;
     ensure_eq!(r.a1, 1, "one page went in transit");
@@ -23402,7 +25958,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         "a store during a writeback makes the page dirty again"
     );
     let r = ok(
-        retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
+        sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
         "done",
     )?;
     ensure_eq!(
@@ -23414,7 +25970,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     // begin and done with no store between: clean, and a decommit now takes it (the pager serves the page again)
     ensure_eq!(
         ok(
-            retrying(|| sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096)),
+            sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
             "begin"
         )?
         .a1,
@@ -23423,7 +25979,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(
         ok(
-            retrying(|| sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096)),
+            sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
             "done"
         )?
         .a1,
@@ -23432,7 +25988,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     );
     ensure_eq!(dirty_runs_of(pager, v)?.1, 0, "no dirty page");
     ensure_eq!(
-        st(retrying(|| sys::vmo_decommit(v, 0, PG_PAGES * 4096))),
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
         Some(S::Ok),
         "a clean page may be decommitted"
     );
@@ -23640,14 +26196,7 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
             );
         }
         ensure_eq!(
-            st(pager_supply_again(
-                r.pager,
-                r.v,
-                at * 4096,
-                n * 4096,
-                src,
-                0
-            )),
+            st(sys::pager_supply(r.pager, r.v, at * 4096, n * 4096, src, 0)),
             Some(S::Ok),
             "supply {n} pages at {at}"
         );
@@ -23657,19 +26206,13 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
     Ok(())
 }
 
-/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (RETRY, then the call again).
+/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager, waited for and read (the kernel makes the call
+/// again, NR1).
 fn reclaim_read(r: &RcRig, p: u64) -> Result<u8, Detail> {
     let mut b = [0u8];
-    for _ in 0..20 {
-        let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
-        match st(q) {
-            Some(S::Ok) => return Ok(b[0]),
-            Some(S::Retry) => {}
-            other => ensure!(false, "a read of page {p}: {other:?}"),
-        }
-    }
-    ensure!(false, "the pager never served page {p}");
-    Ok(0)
+    let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
+    ensure_eq!(st(q), Some(S::Ok), "a read of page {p}");
+    Ok(b[0])
 }
 
 /// A load of page `p` of the mapping (a page the pager has not served is asked for).
@@ -23696,9 +26239,7 @@ fn reclaim_served(n: u32) -> Outcome {
 fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let q = ok(
-        retrying(|| {
-            sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2)
-        }),
+        sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
     Ok((q.a2 as u64, out[0], out[1]))
@@ -23734,6 +26275,595 @@ fn a_full_machine_drops_cache_before_refusing() -> Outcome {
         reclaim_served(served + 1)?;
         Ok(())
     })
+}
+
+/// The NR2 pressure test's calls (a thread at the bottom of the band, calling without pause) and the RETRY it met.
+static RP_STOP: AtomicU64 = AtomicU64::new(0);
+static RP_RETRY: AtomicU64 = AtomicU64::new(0);
+static RP_CALLS: AtomicU64 = AtomicU64::new(0);
+static RP_LAST: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn rp_caller(_: usize) -> ! {
+    inv_set_sched(5);
+    let v = PG_VMO.load(Ordering::SeqCst);
+    while RP_STOP.load(Ordering::SeqCst) == 0 {
+        let b = sys::pager_writeback_begin(PG_PAGER.load(Ordering::SeqCst), v, 0, 4096);
+        if b.status == -16 {
+            RP_RETRY.fetch_add(1, Ordering::SeqCst);
+        }
+        RP_CALLS.fetch_add(1, Ordering::SeqCst);
+        RP_LAST.store(b.status as u64, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// NR2 (OD419): a memory-pressure drop of a pager's clean pages holds the VMO as a decommit does, and a call on that VMO that meets the drop waits for it (the
+/// pass on the idle hart names no thread: none to lend to) instead of answering RETRY, and is woken by the drop's end (`reclaim_drop_ended`). A thread calls
+/// `pager_writeback_begin` (refused for a VMO under a drop, and changing nothing when it is not) on the VMO without pause while the main thread's create, which the
+/// machine can meet only by dropping the cache, runs its passes: the create succeeds, pages were dropped, a call was held off (more than one hart), none answered
+/// RETRY and no sleeper is left linked. (A `vmo_decommit` of a pager's VMO is no waiter for it: the pass then finds nothing to drop, as before NR2.)
+fn a_memory_pressure_drop_holds_off_the_calls_that_would_race_it() -> Outcome {
+    reclaim_rig(|r| {
+        reclaim_supply(r, 0, RC_PAGES)?;
+        RP_STOP.store(0, Ordering::SeqCst);
+        RP_RETRY.store(0, Ordering::SeqCst);
+        RP_CALLS.store(0, Ordering::SeqCst);
+        let t = new_thread(rp_caller, 0)?;
+        inv_sleep(20);
+        reclaim_settle();
+        let (d0, j0) = (sys::debug_stat(287), sys::debug_stat(374));
+        let big = sys::vmo_create_in(r.ceiling - 2048, r.hog);
+        let dropped = sys::debug_stat(287) - d0;
+        RP_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds after the drop: {:?}, {dropped} pages dropped, {} calls, last {:#x}, joins {}",
+            st(big),
+            RP_CALLS.load(Ordering::SeqCst),
+            RP_LAST.load(Ordering::SeqCst),
+            sys::debug_stat(374) - j0
+        );
+        ensure!(dropped >= 1024, "the pass dropped {dropped} pages");
+        // (with one hart nothing runs beside the pass: the join cannot happen)
+        if job_use(root_job()?, R::Processors)?.0 > 1 {
+            ensure!(
+                sys::debug_stat(374) > j0,
+                "no call was held off by the drop in {} calls (debug_stat 374 did not rise)",
+                RP_CALLS.load(Ordering::SeqCst)
+            );
+        }
+        ensure_eq!(RP_RETRY.load(Ordering::SeqCst), 0, "a call answered RETRY");
+        ensure_eq!(
+            sys::debug_stat(373),
+            0,
+            "fence sleepers left linked after the drop"
+        );
+        Ok(())
+    })
+}
+
+// ---- NR3: a supply held off part-way waits for the holder of its destination and goes on ----
+
+/// The pages of the NR3 supply (4 MiB: thirty-two batches), its mapping in the test's space, and the pager objects the threads share.
+const NR3_PAGES: u64 = 1024;
+const NR3_MAP: u64 = 0x900_0000;
+static NR3_PAGER: AtomicU64 = AtomicU64::new(0);
+static NR3_V: AtomicU64 = AtomicU64::new(0);
+static NR3_SRC: AtomicU64 = AtomicU64::new(0);
+/// The supply's answer (`u64::MAX` until it returns), the hammer's stop, the kind of hold it puts up (0: a writeback of a dirty page, 1: a decommit of the
+/// destination's tail), the calls of the hammer that was refused, and the calls it made.
+static NR3_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static NR3_STOP: AtomicU64 = AtomicU64::new(0);
+static NR3_KIND: AtomicU64 = AtomicU64::new(0);
+static NR3_RETRY: AtomicU64 = AtomicU64::new(0);
+static NR3_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The supplier: it asks the kernel to pause its next supply after the first batch (`debug_stat` 423, a test kernel's hook) and supplies the whole VMO.
+extern "C" fn nr3_supplier(priority: usize) -> ! {
+    if priority != 0 {
+        inv_set_sched(priority as u8);
+    }
+    sys::debug_stat(423);
+    let r = sys::pager_supply(
+        NR3_PAGER.load(Ordering::SeqCst),
+        NR3_V.load(Ordering::SeqCst),
+        0,
+        NR3_PAGES * 4096,
+        NR3_SRC.load(Ordering::SeqCst),
+        0,
+    );
+    NR3_STATUS.store(r.status as u64, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The holder: puts up a hold on the destination again and again (a writeback begin of a page it dirtied, which walks the mapping; or a decommit of the tail), and
+/// counts any call of its own that was refused.
+extern "C" fn nr3_hammer(priority: usize) -> ! {
+    if priority != 0 {
+        inv_set_sched(priority as u8);
+    }
+    let (p, v) = (
+        NR3_PAGER.load(Ordering::SeqCst),
+        NR3_V.load(Ordering::SeqCst),
+    );
+    let b = [0xeeu8];
+    if NR3_KIND.load(Ordering::SeqCst) == 2 {
+        // (one long hold: the decommit of the 3072 pages supplied beyond the supply's range, in chunks of 64 with a preemption point between)
+        let r = sys::vmo_decommit(v, NR3_PAGES * 4096, 3072 * 4096);
+        NR3_CALLS.fetch_add(1, Ordering::SeqCst);
+        if r.status == -16 {
+            NR3_RETRY.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    if matches!(NR3_KIND.load(Ordering::SeqCst), 0 | 3) {
+        // (the kill test's holder, and the writeback kind's: the first writeback's walk stops at the kernel's hook with the VMO's mark up, until the test lets it go (`debug_stat` 435 to 437))
+        sys::debug_stat(435);
+    }
+    while NR3_STOP.load(Ordering::SeqCst) == 0 {
+        let mut rs = [0i32; 3];
+        if matches!(NR3_KIND.load(Ordering::SeqCst), 0 | 3) {
+            rs[0] = sys::vmo_write(v, 64, b.as_ptr(), 1).status;
+            rs[1] = sys::pager_writeback_begin(p, v, 0, 4096).status;
+            rs[2] = sys::pager_writeback_done(p, v, 0, 4096).status;
+        } else {
+            rs[0] = sys::vmo_decommit(v, 512 * 4096, 512 * 4096).status;
+        }
+        if rs.contains(&-16) {
+            NR3_RETRY.fetch_add(1, Ordering::SeqCst);
+        }
+        NR3_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// One run: a supply of 4 MiB paused by the hook after its first batch, the hammer started, the supply released. Whether the supply was held off (`debug_stat` 374
+/// rose): the supply answered OK, no call was refused, no sleeper is left linked, and the pages read back right (`checked` of them: the decommit kind keeps
+/// dropping the tail).
+fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo_of(NR3_PAGES)?;
+    let src = pager_source(0, NR3_PAGES * 4096);
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR3_MAP,
+            0,
+            NR3_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    for (a, x) in [(&NR3_PAGER, pager), (&NR3_V, v), (&NR3_SRC, src)] {
+        a.store(x, Ordering::SeqCst);
+    }
+    for (a, x) in [
+        (&NR3_STATUS, u64::MAX),
+        (&NR3_STOP, 0),
+        (&NR3_KIND, kind),
+        (&NR3_RETRY, 0),
+        (&NR3_CALLS, 0),
+    ] {
+        a.store(x, Ordering::SeqCst);
+    }
+    let (joins, paused) = (sys::debug_stat(374), sys::debug_stat(424));
+    let (walks, waits) = (sys::debug_stat(436), sys::debug_stat(426));
+    let mut threads = Vec::new();
+    let run = (|| -> Outcome {
+        threads.push(new_thread(nr3_supplier, 0)?);
+        let deadline = sys::clock_get() + 20_000;
+        while sys::debug_stat(424) == paused {
+            ensure!(
+                sys::clock_get() < deadline,
+                "the supply never reached the hook after its first batch"
+            );
+            inv_sleep(1);
+        }
+        let hammer = new_thread(nr3_hammer, 0);
+        // (the writeback kind: the holder's first walk stops at the kernel's hook with the VMO's mark up, so the supply that goes on is certain to meet it; no timing)
+        let held = if kind == 0 && hammer.is_ok() {
+            nr3_wait_stat(
+                436,
+                walks,
+                "the holder's writeback never reached the kernel's pause (debug_stat 436)",
+            )
+        } else {
+            Ok(())
+        };
+        // (the supplier is released whatever came of the hammer: a paused supply cannot be killed out of the hook's loop on a failure here)
+        sys::debug_stat(425);
+        threads.push(hammer?);
+        held?;
+        let deadline = sys::clock_get() + 20_000;
+        if kind == 0 {
+            nr3_wait_stat(
+                426,
+                waits,
+                "the supply never waited for the holder (debug_stat 426 did not rise)",
+            )?;
+            // (the wait is certain to be one: the holder goes on only now)
+            sys::debug_stat(437);
+        }
+        while NR3_STATUS.load(Ordering::SeqCst) == u64::MAX {
+            ensure!(
+                sys::clock_get() < deadline,
+                "the supply never returned in 20 s (its wait for the holder was lost): fence sleepers linked {}, joins this run {}",
+                sys::debug_stat(373),
+                sys::debug_stat(374) - joins
+            );
+            inv_sleep(1);
+        }
+        Ok(())
+    })();
+    NR3_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat(437);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    let held = sys::debug_stat(374) > joins;
+    let checks = (|| -> Outcome {
+        run?;
+        ensure_eq!(
+            NR3_STATUS.load(Ordering::SeqCst),
+            0,
+            "the supply held off part-way answers OK (RETRY is -16)"
+        );
+        ensure_eq!(
+            NR3_RETRY.load(Ordering::SeqCst),
+            0,
+            "a call of the holder answered RETRY"
+        );
+        ensure_eq!(
+            sys::debug_stat(373),
+            0,
+            "fence sleepers left linked after the supply"
+        );
+        for p in 0..checked {
+            let mut b = [0u8; 1];
+            ensure_eq!(
+                st(sys::vmo_read(v, p * 4096, b.as_mut_ptr(), 1)),
+                Some(S::Ok),
+                "read page {p}"
+            );
+            ensure_eq!(
+                b[0],
+                (p + 1) as u8,
+                "page {p} was supplied once, from its own source page"
+            );
+        }
+        Ok(())
+    })();
+    let _ = sys::process_unmap(me, NR3_MAP);
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    checks?;
+    Ok(held)
+}
+
+/// Runs of `nr3_run` until one held the supply off after its first batch (the positive control, `debug_stat` 374 rose; with one hart nothing runs beside the supply, and
+/// the first run's answer stands).
+fn nr3_test(kind: u64, checked: u64) -> Outcome {
+    if kind == 0 {
+        // (certain, at any hart count: the holder is stopped in its walk until the supply has waited for it)
+        ensure!(
+            nr3_run(kind, checked)?,
+            "the supply held off by a writeback was not held off (debug_stat 374 did not rise)"
+        );
+        return Ok(());
+    }
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    for _ in 0..9 {
+        if nr3_run(kind, checked)? || harts == 1 {
+            return Ok(());
+        }
+    }
+    ensure!(
+        false,
+        "in nine runs the supply was never held off part-way (debug_stat 374 did not rise)"
+    );
+    Ok(())
+}
+
+/// NR3 (OD419): a `pager_supply` of 4 MiB whose destination gets a holder after the first batch (a writeback of a page dirtied meanwhile, walking the mapping,
+/// over and over; the kernel's hook pauses the supply after its first batch, so the order is certain) waits for the holder inside the call, lending it its
+/// priority, goes on from the pages it moved and answers OK; every page reads back from its own source page.
+fn a_supply_held_off_part_way_waits_and_finishes() -> Outcome {
+    nr3_test(0, NR3_PAGES)
+}
+
+/// NR3, the other holder: a `vmo_decommit` of the destination's tail (a chunked range call, put up over and over) holds the supply off after its first batch; it
+/// waits and answers OK (the pages below the tail read back right: the decommit keeps dropping what is supplied in its range).
+fn a_supply_held_off_by_a_decommit_waits_and_finishes() -> Outcome {
+    nr3_test(1, 512)
+}
+
+/// The answer of the toucher (`u64::MAX` until its call returns): a decommit of a page of the supply's source, which the supply's mark holds off.
+static NR3_TOUCH: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A thread that decommits a page of the supply's source: held off by its mark (the fence's sleeper on the source), it returns when the supply ends, however it ends.
+extern "C" fn nr3_toucher(priority: usize) -> ! {
+    if priority != 0 {
+        inv_set_sched(priority as u8);
+    }
+    // (a call that would change the source waits for the supply: OD284, `vmo_decommit` of one page of it)
+    let r = sys::vmo_decommit(NR3_SRC.load(Ordering::SeqCst), 700 * 4096, 4096);
+    NR3_TOUCH.store(r.status as u64, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The rig of the NR3 kill and suspend tests: a pager's VMO of `NR3_PAGES` pages mapped here, a source of the same size, the statics set. `(pager, channel, vmo, source)`.
+fn nr3_rig(kind: u64, dst_pages: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo_of(dst_pages)?;
+    let src = pager_source(0, NR3_PAGES * 4096);
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR3_MAP,
+            0,
+            dst_pages * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    for (a, x) in [
+        (&NR3_PAGER, pager),
+        (&NR3_V, v),
+        (&NR3_SRC, src),
+        (&NR3_STATUS, u64::MAX),
+        (&NR3_STOP, 0),
+        (&NR3_KIND, kind),
+        (&NR3_RETRY, 0),
+        (&NR3_CALLS, 0),
+        (&NR3_TOUCH, u64::MAX),
+    ] {
+        a.store(x, Ordering::SeqCst);
+    }
+    Ok((pager, ch, v, src))
+}
+
+/// Wait until `debug_stat(which)` is above `above` (20 s).
+fn nr3_wait_stat(which: u64, above: u64, what: &str) -> Outcome {
+    let deadline = sys::clock_get() + 20_000;
+    while sys::debug_stat(which) <= above {
+        ensure!(sys::clock_get() < deadline, "{what}");
+        inv_sleep(1);
+    }
+    Ok(())
+}
+
+/// Wait until the toucher has answered (20 s).
+fn nr3_wait_touch(what: &str) -> Outcome {
+    let deadline = sys::clock_get() + 20_000;
+    while NR3_TOUCH.load(Ordering::SeqCst) == u64::MAX {
+        ensure!(sys::clock_get() < deadline, "{what}");
+        inv_sleep(1);
+    }
+    ensure_eq!(NR3_TOUCH.load(Ordering::SeqCst), 0, "the toucher's read");
+    Ok(())
+}
+
+/// One run of the kill test: a child process supplies 4 MiB with its own handles (`crash` role 3010), paused by the hook after the first batch; a thread of ours is held
+/// off by the supply's mark on the source; the holder starts, the child is released and killed once it has waited for the holder, which is stopped at the walk hook so that the wait is certain: the kill must end it
+/// (`debug_stat` 427 rises); every end checks that the held-off thread came out (the source's sleepers woken, with the mark down), no sleeper is left linked, the pages
+/// moved stay supplied.
+fn nr3_kill_run() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v, src) = nr3_rig(3, NR3_PAGES)?;
+    let mut threads = Vec::new();
+    let walks = sys::debug_stat(436);
+    let run = (|| -> Outcome {
+        let (p, mine) = launch(3010)?;
+        child_ready(p, mine)?;
+        let theirs = [
+            ok(
+                sys::handle_duplicate(pager, Rights::SAME.0),
+                "duplicate the pager",
+            )?
+            .a1 as u64,
+            ok(
+                sys::handle_duplicate(v, Rights::SAME.0),
+                "duplicate the VMO",
+            )?
+            .a1 as u64,
+            ok(
+                sys::handle_duplicate(src, Rights::SAME.0),
+                "duplicate the source",
+            )?
+            .a1 as u64,
+        ];
+        let (paused, waits, killed) = (
+            sys::debug_stat(424),
+            sys::debug_stat(426),
+            sys::debug_stat(427),
+        );
+        sys::debug_stat(428);
+        ensure_eq!(
+            sys::channel_write(mine, b"x".as_ptr(), 1, theirs.as_ptr(), 3).status,
+            0,
+            "send the handles"
+        );
+        let hooked = nr3_wait_stat(424, paused, "");
+        ensure!(
+            hooked.is_ok(),
+            "the child's supply never reached the hook (the child's exit code {}, terminated: {})",
+            sys::process_exit_code(p).a1 as i64,
+            sys::object_signals(p).a1 as u32 & sig::TERMINATED != 0
+        );
+        threads.push(new_thread(nr3_toucher, 0)?);
+        inv_sleep(5);
+        ensure_eq!(
+            NR3_TOUCH.load(Ordering::SeqCst),
+            u64::MAX,
+            "the source's mark did not hold the toucher off (its read returned while the supply was paused)"
+        );
+        threads.push(new_thread(nr3_hammer, 0)?);
+        // (the holder is in its writeback's walk, stopped at the kernel's hook with the mark up: the supply that goes on meets it, and waits until it is let go)
+        nr3_wait_stat(
+            436,
+            walks,
+            "the holder's writeback never reached the kernel's pause (debug_stat 436)",
+        )?;
+        sys::debug_stat(425);
+        nr3_wait_stat(
+            426,
+            waits,
+            "the supply never waited for the holder (debug_stat 426 did not rise)",
+        )?;
+        ensure_eq!(
+            st(sys::process_kill(p, 9)),
+            Some(S::Ok),
+            "kill the supplier inside its wait"
+        );
+        wait_ended(p, 20_000)?;
+        sys::handle_close(p);
+        sys::handle_close(mine);
+        nr3_wait_touch("the thread the supply held off on its source was never woken after the supplier was killed (the mark stayed up, or its wake was lost)")?;
+        // (the mark is down: a second look at the source is not held off)
+        NR3_TOUCH.store(u64::MAX, Ordering::SeqCst);
+        threads.push(new_thread(nr3_toucher, 0)?);
+        nr3_wait_touch("the source stayed marked after the supplier was killed")?;
+        ensure_eq!(
+            sys::debug_stat(373),
+            0,
+            "fence sleepers left linked after the kill"
+        );
+        // (the holder goes on only now: the wait the kill ended was certain to be a wait)
+        sys::debug_stat(437);
+        ensure!(
+            sys::debug_stat(427) > killed,
+            "the kill did not end a supplier's wait (debug_stat 427 did not rise)"
+        );
+        Ok(())
+    })();
+    NR3_STOP.store(1, Ordering::SeqCst);
+    sys::debug_stat(437);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    // (the supply may have moved nothing but its first batch: what moved stays, what did not stays with the source)
+    let _ = sys::process_unmap(me, NR3_MAP);
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    run
+}
+
+/// NR3 (ticket step 4): a supplier killed while it waits for its destination's holder ends its supply on the way out: the source's mark goes, the thread it held off is
+/// woken (once: its one call returns), nothing is left linked. The holder is stopped at the kernel's hook (`debug_stat` 435 to 437), so the supplier is certain to be in its wait when it is killed (`debug_stat` 427 says it was).
+fn a_supplier_killed_in_its_wait_wakes_the_sources_sleepers() -> Outcome {
+    nr3_kill_run()
+}
+
+/// NR3 (F1 of the review): a `thread_suspend` of the supplier while it waits for its destination's holder does not stop it inside the wait (it holds the source's
+/// mark): the supply finishes, the thread the mark held off is woken, and the supplier stops only on its way back to user mode.
+fn a_suspended_supplier_does_not_keep_the_source_marked() -> Outcome {
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    // (main above the busy threads: it must run to look)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let run = (|| -> Outcome {
+        for _ in 0..9 {
+            if nr3_suspend_run(harts)? {
+                return Ok(());
+            }
+        }
+        ensure!(
+            false,
+            "in nine runs the supply never waited for the holder before the suspension"
+        );
+        Ok(())
+    })();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    run
+}
+
+/// One run of the suspend test. Whether the supplier had waited for the holder when it was suspended (else the run says nothing: the supply was over first).
+fn nr3_suspend_run(harts: u64) -> Result<bool, Detail> {
+    let me = me()?;
+    let (pager, ch, v, src) = nr3_rig(2, NR3_PAGES + 3072)?;
+    let mut threads = Vec::new();
+    let mut supplier = 0;
+    let run = (|| -> Result<bool, Detail> {
+        let paused = sys::debug_stat(424);
+        // (the pages beyond the supply's range are supplied already: the hammer's one decommit of them is a hold of many chunks)
+        let tail = pager_source(NR3_PAGES * 4096, 3072 * 4096);
+        ensure_eq!(
+            st(sys::pager_supply(
+                pager,
+                v,
+                NR3_PAGES * 4096,
+                3072 * 4096,
+                tail,
+                0
+            )),
+            Some(S::Ok),
+            "supply the tail"
+        );
+        sys::handle_close(tail);
+        supplier = new_thread(nr3_supplier, 0)?;
+        threads.push(supplier);
+        nr3_wait_stat(424, paused, "the supply never reached the hook")?;
+        threads.push(new_thread(nr3_toucher, 0)?);
+        inv_sleep(5);
+        ensure_eq!(
+            NR3_TOUCH.load(Ordering::SeqCst),
+            u64::MAX,
+            "the source's mark did not hold the toucher off (its read returned while the supply was paused)"
+        );
+        // (the holder at 5, the supplier at 10: the supplier's lend gets it going)
+        threads.push(new_thread(nr3_hammer, 5)?);
+        inv_sleep(1);
+        // (suspended while it is paused at the hook: the stop is pending when it meets the holder and enters its wait, where a wait that stops would stop it)
+        ensure_eq!(
+            st(sys::thread_suspend(supplier)),
+            Some(S::Ok),
+            "suspend the supplier"
+        );
+        // (the supplier's own join of the destination's holder, which sleeps it, is what the stop would catch: `debug_stat` 374, nobody else joins now)
+        let joins = sys::debug_stat(374);
+        sys::debug_stat(425);
+        nr3_wait_touch("the source stayed marked while the supplier was suspended: its wait stopped it with the mark up")?;
+        let waited = sys::debug_stat(374) > joins;
+        ensure_eq!(st(sys::thread_resume(supplier)), Some(S::Ok), "resume");
+        let deadline = sys::clock_get() + 20_000;
+        while NR3_STATUS.load(Ordering::SeqCst) == u64::MAX {
+            ensure!(sys::clock_get() < deadline, "the supply never returned");
+            inv_sleep(1);
+        }
+        ensure_eq!(
+            NR3_STATUS.load(Ordering::SeqCst),
+            0,
+            "the supply answers OK"
+        );
+        Ok(waited || harts == 1)
+    })();
+    NR3_STOP.store(1, Ordering::SeqCst);
+    if supplier != 0 {
+        let _ = sys::thread_resume(supplier);
+    }
+    sys::debug_stat(425);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(t);
+    }
+    let _ = sys::process_unmap(me, NR3_MAP);
+    for h in [src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    run
 }
 
 /// T321 (PG1, PG2): reclaim takes clean pages and never a dirty one. Of a pager's 4096 pages all are supplied and the upper half is written (dirty, the
@@ -23911,9 +27041,7 @@ fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
             // (every page of the source is written: a page nobody wrote is a hole, which a supply does not take)
             bad |= st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)) != Some(S::Ok);
         }
-        bad |= st(retrying(|| {
-            sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)
-        })) != Some(S::Ok);
+        bad |= st(sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)) != Some(S::Ok);
         sys::handle_close(src);
         sys::handle_close(v);
     }
@@ -24045,12 +27173,7 @@ fn pager_calls_check_their_arguments() -> Outcome {
         ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
     }
     ensure_eq!(
-        st(retrying(|| sys::pager_writeback_done(
-            pager,
-            big,
-            0,
-            cap * 4096
-        ))),
+        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
         Some(S::Ok),
         "pager_writeback_done at the limit"
     );
@@ -24371,6 +27494,7 @@ static INTR_R1: AtomicU32 = AtomicU32::new(u32::MAX);
 static INTR_R2: AtomicU32 = AtomicU32::new(u32::MAX);
 static INTR_R3: AtomicU32 = AtomicU32::new(u32::MAX);
 const INTERRUPTED: u32 = -14i32 as u32;
+const NOT_DELIVERED: u32 = -18i32 as u32;
 
 fn intr_reset() {
     for a in [&INTR_GO, &INTR_STARTED, &INTR_WORD] {
@@ -24599,15 +27723,523 @@ fn thread_interrupt_ends_a_futex_wait() -> Outcome {
 fn thread_interrupt_ends_a_channel_call() -> Outcome {
     let (a, b) = channel()?;
     INTR_H.store(a, Ordering::SeqCst);
+    // (nobody reads the request: the interrupt withdraws it, and the call says that nothing happened, CALL3)
     ensure_eq!(
         intr_run(3, false)?,
-        INTERRUPTED,
-        "a channel_call returns INTERRUPTED"
+        NOT_DELIVERED,
+        "a channel_call whose request nobody read returns NOT_DELIVERED"
     );
-    // the request was sent and is not withdrawn (as a timeout leaves it): the server end can still read it
     let mut buf = [0u8; 64];
     let r = sys::channel_read(b, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
-    ensure_eq!(r.status, 0, "the request is still queued");
+    ensure_eq!(
+        st(r),
+        Some(S::ShouldWait),
+        "the request left the queue with the withdraw"
+    );
+    Ok(())
+}
+
+// ---- an interrupted `channel_call`: withdrawn, or parked and resumed (CALL3, OD421) ----
+
+const CP_N: usize = 6;
+/// What the caller thread of the CALL3 tests did, by call: the handle it called through and the handle it resumes through (0: not resumed), the call's status and its id
+/// (`a1` of INTERRUPTED) and `a3`, the resume's status and the first byte of its reply.
+static CP_CH: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_RCH: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_ST: [AtomicU32; CP_N] = [const { AtomicU32::new(0) }; CP_N];
+static CP_ID: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_A3: [AtomicU64; CP_N] = [const { AtomicU64::new(0) }; CP_N];
+static CP_RST: [AtomicU32; CP_N] = [const { AtomicU32::new(0) }; CP_N];
+static CP_RB: [AtomicU32; CP_N] = [const { AtomicU32::new(0) }; CP_N];
+/// The calls the thread makes, the calls it has made, whether the main thread lets it resume, the pair it makes its own IPC on (0: none), and its own IPC's status.
+static CP_COUNT: AtomicU32 = AtomicU32::new(0);
+static CP_DONE: AtomicU32 = AtomicU32::new(0);
+static CP_GO: AtomicU32 = AtomicU32::new(0);
+static CP_OWN: AtomicU64 = AtomicU64::new(0);
+static CP_OWN_ST: AtomicU32 = AtomicU32::new(u32::MAX);
+static CP_END: AtomicU32 = AtomicU32::new(0);
+
+fn cp_reset() {
+    for i in 0..CP_N {
+        CP_CH[i].store(0, Ordering::SeqCst);
+        CP_RCH[i].store(0, Ordering::SeqCst);
+        CP_ST[i].store(0, Ordering::SeqCst);
+        CP_ID[i].store(0, Ordering::SeqCst);
+        CP_A3[i].store(0, Ordering::SeqCst);
+        CP_RST[i].store(u32::MAX, Ordering::SeqCst);
+        CP_RB[i].store(0, Ordering::SeqCst);
+    }
+    for a in [&CP_COUNT, &CP_DONE, &CP_GO, &CP_END] {
+        a.store(0, Ordering::SeqCst);
+    }
+    CP_OWN.store(0, Ordering::SeqCst);
+    CP_OWN_ST.store(u32::MAX, Ordering::SeqCst);
+}
+
+/// A server for the thread's own IPC: it answers every request on the end in [`ACT_B`] with the request's bytes, by the request's reply id.
+extern "C" fn echo_replier(_: usize) -> ! {
+    let b = ACT_B.load(Ordering::SeqCst);
+    let mut request = [0u8; 16];
+    loop {
+        sys::object_wait(b, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let read = sys::channel_read(b, request.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        if read.status != 0 {
+            if read.status == S::ShouldWait.code() {
+                continue;
+            }
+            break;
+        }
+        sys::channel_reply(
+            b,
+            read.a3 as u64,
+            request.as_ptr(),
+            read.a1,
+            core::ptr::null(),
+            0,
+        );
+    }
+    sys::thread_exit(0)
+}
+
+fn cp_args(req: &[u8], rep: &mut [u8]) -> CallArgs {
+    CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 0,
+        rep_bytes: rep.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: rep.len() as u32,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 20_000,
+    }
+}
+
+/// The caller of the resume tests: `CP_COUNT` calls, each through `CP_CH[i]` and answered INTERRUPTED (the main thread reads the request and interrupts it), each
+/// recorded; after the first, its own IPC (a call on the pair in `CP_OWN`, a handler's work); then, when `CP_GO` says so, a resume of every call with a handle in
+/// `CP_RCH[i]`, after one with an id it does not keep (BAD_STATE).
+extern "C" fn call_parker(_: usize) -> ! {
+    let n = CP_COUNT.load(Ordering::SeqCst) as usize;
+    let mut rep = [0u8; 16];
+    for i in 0..n {
+        let r = sys::channel_call(CP_CH[i].load(Ordering::SeqCst), &cp_args(b"ask!", &mut rep));
+        CP_ST[i].store(r.status as u32, Ordering::SeqCst);
+        CP_ID[i].store(r.a1 as u64, Ordering::SeqCst);
+        CP_A3[i].store(r.a3 as u64, Ordering::SeqCst);
+        if i == 0 && CP_OWN.load(Ordering::SeqCst) != 0 {
+            // (the handler's own IPC, between the interrupt and the resume: the parked call stays)
+            let own = sys::channel_call(CP_OWN.load(Ordering::SeqCst), &cp_args(b"echo", &mut rep));
+            let good = own.status == 0 && own.a1 == 4 && &rep[..4] == b"echo";
+            CP_OWN_ST.store(
+                if good { 0 } else { own.status as u32 | 1 },
+                Ordering::SeqCst,
+            );
+        }
+        CP_DONE.store(i as u32 + 1, Ordering::SeqCst);
+    }
+    while CP_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    for i in 0..n {
+        let h = CP_RCH[i].load(Ordering::SeqCst);
+        if h == 0 {
+            continue;
+        }
+        let id = CP_ID[i].load(Ordering::SeqCst);
+        if i == 0 {
+            let bad = sys::channel_call_resume(h, id + 1000, &cp_args(b"", &mut rep));
+            CP_RST[CP_N - 1].store(bad.status as u32, Ordering::SeqCst);
+        }
+        rep[0] = 0;
+        let r = sys::channel_call_resume(h, id, &cp_args(b"", &mut rep));
+        CP_RST[i].store(r.status as u32, Ordering::SeqCst);
+        CP_RB[i].store(rep[0] as u32, Ordering::SeqCst);
+    }
+    CP_END.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The main thread as the server of call `i`: its request arrives, it is read (the call is read from here on), and the caller is interrupted; returns the call's id
+/// and waits until the caller has recorded the interrupt.
+fn cp_read_and_interrupt(server: u64, t: u64, i: usize) -> Result<u64, Detail> {
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 16];
+    let r = ok(
+        sys::channel_read(server, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    ensure!(r.a3 != 0, "a request carries its call's id");
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    let t0 = sys::clock_get();
+    while CP_DONE.load(Ordering::SeqCst) < i as u32 + 1 {
+        ensure!(sys::clock_get() < t0 + 5000, "the caller was interrupted");
+        sys::thread_yield();
+    }
+    Ok(r.a3 as u64)
+}
+
+fn cp_finish(t: u64) -> Outcome {
+    let t0 = sys::clock_get();
+    while CP_END.load(Ordering::SeqCst) == 0 {
+        ensure!(sys::clock_get() < t0 + 5000, "the caller ended");
+        sys::thread_yield();
+    }
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller ended"
+    );
+    sys::handle_close(t);
+    Ok(())
+}
+
+/// CALL3 (acceptance): an interrupt before the server read the request withdraws it: the call answers NOT_DELIVERED, the request is gone from the server's queue, and the
+/// handle it carried is back **in the slot it left** (the same value works again).
+fn an_unread_request_is_withdrawn_with_its_handles() -> Outcome {
+    extern "C" fn caller(_: usize) -> ! {
+        let client = CP_CH[0].load(Ordering::SeqCst);
+        let sent = [CP_ID[0].load(Ordering::SeqCst)];
+        let mut rep = [0u8; 8];
+        let args = CallArgs {
+            req_bytes: b"ask!".as_ptr() as u64,
+            req_handles: sent.as_ptr() as u64,
+            req_nbytes: 4,
+            req_nhandles: 1,
+            rep_bytes: rep.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 20_000,
+        };
+        let r = sys::channel_call(client, &args);
+        CP_ST[0].store(r.status as u32, Ordering::SeqCst);
+        CP_A3[0].store(r.a3 as u64, Ordering::SeqCst);
+        // (the handle the request carried: back in its slot, the same value)
+        let back = sys::event_signal(sent[0], 0, 1 << 24);
+        CP_ST[1].store(back.status as u32, Ordering::SeqCst);
+        CP_END.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    cp_reset();
+    let (client, server) = channel()?;
+    let e = event()?;
+    CP_CH[0].store(client, Ordering::SeqCst);
+    CP_ID[0].store(
+        ok(sys::handle_duplicate(e, Rights::SAME.0), "dup")?.a1 as u64,
+        Ordering::SeqCst,
+    );
+    let t = new_thread(caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    nap_ticks(15); // (the caller reaches its sleep)
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    cp_finish(t)?;
+    ensure_eq!(
+        CP_ST[0].load(Ordering::SeqCst),
+        NOT_DELIVERED,
+        "NOT_DELIVERED: the server had not read the request"
+    );
+    ensure_eq!(
+        S::from_code(CP_ST[0].load(Ordering::SeqCst) as i32),
+        Some(S::NotDelivered),
+        "the status is NOT_DELIVERED by name"
+    );
+    ensure_eq!(CP_A3[0].load(Ordering::SeqCst), 0, "nothing is kept");
+    ensure_eq!(
+        CP_ST[1].load(Ordering::SeqCst),
+        0,
+        "the handle the request carried is back in its slot"
+    );
+    let mut buf = [0u8; 16];
+    ensure_eq!(
+        st(sys::channel_read(
+            server,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "the request left the server's queue"
+    );
+    sys::handle_close(client);
+    sys::handle_close(server);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// CALL3 (acceptance): an interrupt after the server read the request parks the call (INTERRUPTED, its id in `a1`); the thread does its own IPC (a handler's work)
+/// and resumes: the reply, whether it came while the call was parked or while the resume waited, is the call's. An id the thread does not keep is BAD_STATE.
+fn an_interrupted_call_is_resumed_and_gets_its_reply() -> Outcome {
+    for reply_before_the_resume in [true, false] {
+        cp_reset();
+        let (client, server) = channel()?;
+        let (own_client, own_server) = channel()?;
+        ACT_B.store(own_server, Ordering::SeqCst);
+        let echo = new_thread(echo_replier, 0)?;
+        CP_COUNT.store(1, Ordering::SeqCst);
+        CP_CH[0].store(client, Ordering::SeqCst);
+        CP_RCH[0].store(client, Ordering::SeqCst);
+        CP_OWN.store(own_client, Ordering::SeqCst);
+        let t = new_thread(call_parker, 0)?;
+        let id = cp_read_and_interrupt(server, t, 0)?;
+        ensure_eq!(
+            CP_ST[0].load(Ordering::SeqCst),
+            INTERRUPTED,
+            "the call was read: INTERRUPTED, not withdrawn"
+        );
+        ensure_eq!(CP_ID[0].load(Ordering::SeqCst), id, "its id is in a1");
+        ensure_eq!(
+            CP_A3[0].load(Ordering::SeqCst),
+            id,
+            "and in a3, as the kept call's"
+        );
+        let t0 = sys::clock_get();
+        while CP_OWN_ST.load(Ordering::SeqCst) == u32::MAX {
+            ensure!(sys::clock_get() < t0 + 5000, "the handler's own IPC ended");
+            sys::thread_yield();
+        }
+        ensure_eq!(
+            CP_OWN_ST.load(Ordering::SeqCst),
+            0,
+            "the thread's own channel_call, between the interrupt and the resume, worked"
+        );
+        if reply_before_the_resume {
+            ok(
+                sys::channel_reply(server, id, b"Zong".as_ptr(), 4, core::ptr::null(), 0),
+                "the reply to the parked call",
+            )?;
+            CP_GO.store(1, Ordering::SeqCst);
+        } else {
+            CP_GO.store(1, Ordering::SeqCst);
+            nap_ticks(15); // (the resume waits for the reply)
+            ok(
+                sys::channel_reply(server, id, b"Zong".as_ptr(), 4, core::ptr::null(), 0),
+                "the reply to the resumed call",
+            )?;
+        }
+        cp_finish(t)?;
+        ensure_eq!(
+            CP_RST[CP_N - 1].load(Ordering::SeqCst),
+            S::BadState.code() as u32,
+            "an id the thread does not keep is BAD_STATE"
+        );
+        ensure_eq!(
+            CP_RST[0].load(Ordering::SeqCst),
+            0,
+            "the resume got the reply"
+        );
+        ensure_eq!(CP_RB[0].load(Ordering::SeqCst), b'Z' as u32, "its bytes");
+        // (the call is over: a second reply to it, and a second resume, find nothing)
+        ensure_eq!(
+            st(sys::channel_reply(
+                server,
+                id,
+                b"x".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::CallerGone),
+            "the call ended with its reply"
+        );
+        for h in [client, server, own_client, own_server] {
+            sys::handle_close(h);
+        }
+        ensure_eq!(
+            sys::object_wait(echo, sig::TERMINATED, sys::clock_get() + 5000).status,
+            0,
+            "the echo server ended with its channel"
+        );
+        sys::handle_close(echo);
+    }
+    Ok(())
+}
+
+/// CALL3 (acceptance): a thread keeps four interrupted calls; the fifth abandons the oldest. A reply to the abandoned one is CALLER_GONE, its resume is BAD_STATE, and
+/// the four others are resumed and answered.
+fn a_fifth_interrupted_call_abandons_the_oldest() -> Outcome {
+    cp_reset();
+    let (client, server) = channel()?;
+    CP_COUNT.store(5, Ordering::SeqCst);
+    for i in 0..5 {
+        CP_CH[i].store(client, Ordering::SeqCst);
+        CP_RCH[i].store(client, Ordering::SeqCst);
+    }
+    let t = new_thread(call_parker, 0)?;
+    let mut ids = [0u64; 5];
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = cp_read_and_interrupt(server, t, i)?;
+        ensure_eq!(CP_ST[i].load(Ordering::SeqCst), INTERRUPTED, "interrupted");
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        let want = if i == 0 {
+            Some(S::CallerGone)
+        } else {
+            Some(S::Ok)
+        };
+        ensure_eq!(
+            st(sys::channel_reply(
+                server,
+                id,
+                [b'A' + i as u8].as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            want,
+            "a reply: the oldest call was abandoned by the fifth"
+        );
+    }
+    CP_GO.store(1, Ordering::SeqCst);
+    cp_finish(t)?;
+    ensure_eq!(
+        CP_RST[0].load(Ordering::SeqCst),
+        S::BadState.code() as u32,
+        "the abandoned call cannot be resumed"
+    );
+    for i in 1..5 {
+        ensure_eq!(
+            CP_RST[i].load(Ordering::SeqCst),
+            0,
+            "a kept call is resumed"
+        );
+        ensure_eq!(
+            CP_RB[i].load(Ordering::SeqCst),
+            (b'A' + i as u8) as u32,
+            "its own reply"
+        );
+    }
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// CALL3 (acceptance): closing the handle a call was made through abandons the calls parked through it, and only those (the channel's end stays, held by another
+/// handle): a reply to the abandoned call is CALLER_GONE and its resume is BAD_STATE; the call made through the other handle is resumed.
+fn closing_the_channel_abandons_its_parked_calls() -> Outcome {
+    cp_reset();
+    let (client, server) = channel()?;
+    let other = ok(sys::handle_duplicate(client, Rights::SAME.0), "dup")?.a1 as u64;
+    CP_COUNT.store(2, Ordering::SeqCst);
+    CP_CH[0].store(client, Ordering::SeqCst);
+    CP_CH[1].store(other, Ordering::SeqCst);
+    CP_RCH[0].store(other, Ordering::SeqCst);
+    CP_RCH[1].store(other, Ordering::SeqCst);
+    let t = new_thread(call_parker, 0)?;
+    let id0 = cp_read_and_interrupt(server, t, 0)?;
+    let id1 = cp_read_and_interrupt(server, t, 1)?;
+    ensure_eq!(CP_ST[0].load(Ordering::SeqCst), INTERRUPTED, "interrupted");
+    ensure_eq!(CP_ST[1].load(Ordering::SeqCst), INTERRUPTED, "interrupted");
+    ok(
+        sys::handle_close(client),
+        "close the handle the first call was made through",
+    )?;
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            id0,
+            b"A".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "the call made through the closed handle was abandoned"
+    );
+    ok(
+        sys::channel_reply(server, id1, b"B".as_ptr(), 1, core::ptr::null(), 0),
+        "the call made through the other handle was not",
+    )?;
+    CP_GO.store(1, Ordering::SeqCst);
+    cp_finish(t)?;
+    ensure_eq!(
+        CP_RST[0].load(Ordering::SeqCst),
+        S::BadState.code() as u32,
+        "the abandoned call cannot be resumed"
+    );
+    ensure_eq!(CP_RST[1].load(Ordering::SeqCst), 0, "the other is resumed");
+    ensure_eq!(
+        CP_RB[1].load(Ordering::SeqCst),
+        b'B' as u32,
+        "with its reply"
+    );
+    sys::handle_close(other);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// CALL3: an interrupt after the server read the request answers INTERRUPTED, with the call's id in `a1` and in `a3` (the call is kept: the resume tests take its reply).
+fn an_interrupted_call_after_the_read_answers_interrupted_with_its_id() -> Outcome {
+    extern "C" fn caller(_: usize) -> ! {
+        let mut rep = [0u8; 8];
+        let args = CallArgs {
+            req_bytes: b"ask!".as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 4,
+            req_nhandles: 0,
+            rep_bytes: rep.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 20_000,
+        };
+        let r = sys::channel_call(CP_CH[0].load(Ordering::SeqCst), &args);
+        CP_ST[0].store(r.status as u32, Ordering::SeqCst);
+        CP_ID[0].store(r.a1 as u64, Ordering::SeqCst);
+        CP_A3[0].store(r.a3 as u64, Ordering::SeqCst);
+        CP_END.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    cp_reset();
+    let (client, server) = channel()?;
+    CP_CH[0].store(client, Ordering::SeqCst);
+    let t = new_thread(caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 16];
+    let r = ok(
+        sys::channel_read(server, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    cp_finish(t)?;
+    ensure_eq!(
+        S::from_code(CP_ST[0].load(Ordering::SeqCst) as i32),
+        Some(S::Interrupted),
+        "a call the server read is interrupted, not withdrawn"
+    );
+    ensure_eq!(
+        CP_ID[0].load(Ordering::SeqCst),
+        r.a3 as u64,
+        "its id is in a1"
+    );
+    ensure_eq!(CP_A3[0].load(Ordering::SeqCst), r.a3 as u64, "and in a3");
+    // (the thread has ended: its parked call went with it)
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            r.a3 as u64,
+            b"x".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "the thread's exit abandoned the call"
+    );
+    sys::handle_close(client);
+    sys::handle_close(server);
     Ok(())
 }
 
@@ -24682,8 +28314,8 @@ fn thread_interrupt_polls_leave_the_flag_on_every_wait() -> Outcome {
     );
     ensure_eq!(
         INTR_R2.load(Ordering::SeqCst),
-        INTERRUPTED,
-        "the blocking call after it took the flag"
+        NOT_DELIVERED,
+        "the blocking call after it took the flag: nothing was sent, which is NOT_DELIVERED (CALL3)"
     );
     // only the poll's request was sent: the interrupted call sent nothing
     let mut buf = [0u8; 64];
@@ -25704,9 +29336,8 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if v.status == 0 && src.status == 0 {
                     let data = [5u8; 8];
                     if sys::vmo_write(src.a1 as u64, 0, data.as_ptr(), data.len()).status == 0 {
-                        let _ = retrying(|| {
-                            sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0)
-                        });
+                        let _ =
+                            { sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0) };
                     }
                 }
                 for r in [v, src] {
@@ -26200,17 +29831,34 @@ fn child_entry(p: u64) -> Result<u64, Detail> {
     if best.1 == 0 {
         return Err(detail("the child has no executable mapping"));
     }
-    Ok(best.0 + link_entry()?)
+    // (the base is where the text mapping would start were the text at link address 0: the image's first segment is no longer the text, DL2)
+    let (entry, text) = link_entry()?;
+    Ok(best.0 - text + entry)
 }
 
-fn link_entry() -> Result<u64, Detail> {
+/// The link-time entry of the program image and the link address of the executable segment it is in (DL2: lld's layout puts the headers and read-only data
+/// in a segment of their own before the text, so the text is not at link address 0).
+fn link_entry() -> Result<(u64, u64), Detail> {
     let image = IMAGE.load(Ordering::Relaxed);
     let mut eh = [0u8; 64];
     ok(
         sys::vmo_read(image, 0, eh.as_mut_ptr(), 64),
         "read the ELF header",
     )?;
-    Ok(le(&eh, 24, 8))
+    let (entry, phoff, phnum) = (le(&eh, 24, 8), le(&eh, 32, 8), le(&eh, 56, 2));
+    for i in 0..phnum {
+        let mut ph = [0u8; 56];
+        ok(
+            sys::vmo_read(image, phoff + 56 * i, ph.as_mut_ptr(), 56),
+            "read a program header",
+        )?;
+        let (kind, flags, vaddr, memsz) =
+            (le(&ph, 0, 4), le(&ph, 4, 4), le(&ph, 16, 8), le(&ph, 40, 8));
+        if kind == 1 && flags & 1 != 0 && vaddr <= entry && entry < vaddr + memsz {
+            return Ok((entry, vaddr));
+        }
+    }
+    Err(detail("the entry is in no executable segment"))
 }
 
 /// Another thread in child `p` at the program entry with start arg `arg`, on its own stack.
@@ -26598,7 +30246,8 @@ fn a_reply_wakes_only_its_caller() -> Outcome {
         );
         let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
         if r.status == 0 {
-            asked.push((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), buf[5]));
+            // (the reply id, a3, is what the answer names, not the request's first word)
+            asked.push((r.a3 as u64, buf[5]));
         } else {
             sys::object_wait(server, sig::READABLE, sys::clock_get() + 50);
         }
@@ -26607,15 +30256,15 @@ fn a_reply_wakes_only_its_caller() -> Outcome {
     let before = (sys::debug_stat(1), sys::debug_stat(2));
     let mut spurious_total = 0;
     let mut wakes_total = 0;
-    for (round, &(txid, who)) in asked.iter().rev().enumerate() {
+    for (round, &(id, who)) in asked.iter().rev().enumerate() {
         let mut rep = [0u8; 6];
-        rep[..4].copy_from_slice(&txid.to_le_bytes());
         rep[4] = b'r';
         rep[5] = who;
         let a = (sys::debug_stat(1), sys::debug_stat(2));
         ensure_eq!(
-            st(sys::channel_write(
+            st(sys::channel_reply(
                 server,
+                id,
                 rep.as_ptr(),
                 6,
                 core::ptr::null(),
@@ -29907,7 +33556,8 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         ])
     };
     let before = counts()?;
-    let parsed = kcore::elf::parse(&image).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&image).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     // (the patched fields: the major word at 20 of the note, the minor word at 24, the type at 8)
     for (what, field, bytes) in [
         ("major + 1", 20usize, major.wrapping_add(1).to_le_bytes()),
@@ -30329,7 +33979,8 @@ extern "C" fn drain_for_big_write(arg: usize) -> ! {
 
 /// A failure detail that names the source line (for `?` on an `Option` or an opaque error).
 /// A failure detail for a protocol status that came back where it should not have.
-fn msg_e(status: i32, line: u32) -> Detail {
+fn msg_e(status: impl Into<i32>, line: u32) -> Detail {
+    let status = status.into();
     let mut d = Detail::new();
     let _ = core::fmt::Write::write_fmt(
         &mut d,
@@ -30990,8 +34641,8 @@ const RO_DIR: u32 = prt::READ | prt::ENUMERATE;
 const DENIED: i32 = -3; // the kernel's ACCESS_DENIED, which memfsd uses for rights and read-only
 const TOO_BIG: i32 = -9;
 
-fn code<T>(r: Result<T, i32>) -> Option<i32> {
-    r.err()
+fn code<T, E: Into<i32>>(r: Result<T, E>) -> Option<i32> {
+    r.err().map(Into::into)
 }
 
 /// Start memfsd from the boot image: (process handle, a root connection with every right, the
@@ -31143,7 +34794,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             rt::fs::Stopped::Link { consumed, target } => {
                 pathres::Stop::Symlink { consumed, target }
             }
-            rt::fs::Stopped::Status(s) => pathres::Stop::Status(s),
+            rt::fs::Stopped::Status(s) => pathres::Stop::Status(s.status()),
         })
     })
     .map_err(|_| msg_at(line!()))?;
@@ -32009,6 +35660,365 @@ fn registry_publish_open_unavailable_and_views() -> Outcome {
     Ok(())
 }
 
+/// NR11 (OD420, SD-SPEC amendment 2026-12-17): a toy clock service for the registry's waiting opens. It takes the open the registry forwards to its
+/// listener `arg`, then answers each request on that connection with the time 42 and counts it in `TOY_REQS`, until the client closes its end or it
+/// has answered `TOY_ANSWER` requests, when it closes everything: the service dies.
+static TOY_REQS: AtomicU32 = AtomicU32::new(0);
+static TOY_ANSWER: AtomicU32 = AtomicU32::new(0);
+/// What `worker_publish_later` publishes: the registry connection and the listener.
+static LATE_REGISTRY: AtomicU64 = AtomicU64::new(0);
+static LATE_LISTENER: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn worker_toy_clock(arg: usize) -> ! {
+    let listener = arg as u64;
+    let w = sys::object_wait(listener, sig::READABLE, sys::clock_get() + 10_000);
+    if w.status != 0 {
+        sys::thread_exit(1);
+    }
+    let mut buf = [0u8; 64];
+    let mut hs = [0u64; 2];
+    let r = sys::channel_read(listener, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 2);
+    if r.status != 0 || r.a2 != 1 {
+        sys::thread_exit(2);
+    }
+    let ep = hs[0];
+    let mut answered = 0;
+    while answered < TOY_ANSWER.load(Ordering::SeqCst) {
+        let w = sys::object_wait(
+            ep,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 10_000,
+        );
+        if w.status != 0 {
+            break;
+        }
+        let r = sys::channel_read(ep, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            break;
+        }
+        TOY_REQS.fetch_add(1, Ordering::SeqCst);
+        let Ok(txid) = proto::clock::decode_request(&buf[..r.a1]) else {
+            break;
+        };
+        let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED);
+        sys::channel_write(ep, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+        answered += 1;
+    }
+    // (the listener first: the registry learns the service is gone before any client sees its connection close)
+    sys::handle_close(listener);
+    sys::handle_close(ep);
+    sys::thread_exit(0)
+}
+
+extern "C" fn worker_publish_later(_arg: usize) -> ! {
+    sleep_in_thread(150);
+    let mut reg = Fs::new(LATE_REGISTRY.load(Ordering::SeqCst));
+    let r = reg.publish(b"clock", LATE_LISTENER.load(Ordering::SeqCst));
+    sys::thread_exit(i32::from(r.is_err()))
+}
+
+/// OD420: an open of a system service made before the service publishes returns at once; the first call on it is answered when the service is
+/// there, and the client sent one request (nothing was sent again).
+fn an_open_of_a_service_not_started_waits_for_it() -> Outcome {
+    use rt::clock::Clock;
+    let (_p, mut root) = start_registry()?;
+    let mut view = root
+        .view(&[b"clock"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let publisher = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
+    let (svc_end, listener) = channel()?;
+    TOY_REQS.store(0, Ordering::SeqCst);
+    TOY_ANSWER.store(1, Ordering::SeqCst);
+    LATE_REGISTRY.store(publisher.ch, Ordering::SeqCst);
+    LATE_LISTENER.store(listener, Ordering::SeqCst);
+    let t0 = sys::clock_get();
+    let mut c = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    ensure!(
+        sys::clock_get() - t0 < 100,
+        "the open of an unpublished system service returns at once ({} ms)",
+        sys::clock_get() - t0
+    );
+    new_thread(worker_toy_clock, svc_end as usize)?;
+    new_thread(worker_publish_later, 0)?;
+    let n = c
+        .now(sys::clock_get() + 8000)
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(n.nanos, 42, "the service answered the first call");
+    ensure!(
+        sys::clock_get() - t0 >= 100,
+        "the call waited for the publish ({} ms)",
+        sys::clock_get() - t0
+    );
+    ensure_eq!(
+        TOY_REQS.load(Ordering::SeqCst),
+        1,
+        "the client sent one request, and nothing was sent again"
+    );
+    for h in [view.ch, publisher.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OD420: a client whose service died sees its channel close, a new connect returns at once (no back-off, no retry), and its first call is answered
+/// when the service is back.
+fn a_client_reconnects_across_a_restart_with_no_retry() -> Outcome {
+    use rt::clock::Clock;
+    let (_p, mut root) = start_registry()?;
+    let mut view = root
+        .view(&[b"clock"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    // the first instance answers one request and dies
+    let (svc_end, listener) = channel()?;
+    root.publish(b"clock", listener)
+        .map_err(|e| msg_e(e, line!()))?;
+    TOY_REQS.store(0, Ordering::SeqCst);
+    TOY_ANSWER.store(1, Ordering::SeqCst);
+    new_thread(worker_toy_clock, svc_end as usize)?;
+    let mut c1 = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        c1.now(sys::clock_get() + 8000)
+            .map_err(|_| msg_at(line!()))?
+            .nanos,
+        42,
+        "the first instance answers"
+    );
+    let w = sys::object_wait(c1.channel(), sig::PEER_CLOSED, sys::clock_get() + 8000);
+    ensure_eq!(st(w), Some(S::Ok), "the client's channel is peer-closed");
+    // a new connect returns at once, whether or not the registry has seen the listener close, and holds the open
+    let t0 = sys::clock_get();
+    let mut c2 = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    ensure!(
+        sys::clock_get() - t0 < 100,
+        "connect returns at once ({} ms)",
+        sys::clock_get() - t0
+    );
+    // the service comes back: the registry forwards the held open, and the first call is answered
+    let (svc2, listener2) = channel()?;
+    TOY_REQS.store(0, Ordering::SeqCst);
+    new_thread(worker_toy_clock, svc2 as usize)?;
+    // (the toy closed its listener before its connection, so the registry's event for the dead listener was ready before this connect's request,
+    // and a port reports in the order things became ready: the name is stale by now, and a publish takes its place)
+    root.publish(b"clock", listener2)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        c2.now(sys::clock_get() + 8000)
+            .map_err(|_| msg_at(line!()))?
+            .nanos,
+        42,
+        "the held open reached the new instance and its first call was answered"
+    );
+    ensure_eq!(
+        TOY_REQS.load(Ordering::SeqCst),
+        1,
+        "the second client sent one request"
+    );
+    for h in [view.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OD420: a name the view hides is NOT_FOUND at once, with the wait option or without it, and a system name through a view that lacks it too.
+fn an_open_of_a_hidden_name_is_not_found_at_once() -> Outcome {
+    use proto::file::status as fst;
+    let (_p, mut root) = start_registry()?;
+    let mut view = root
+        .view(&[b"clock"], prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    for (name, waiting) in [(&b"random"[..], true), (b"net", false), (b"nothing", true)] {
+        let t0 = sys::clock_get();
+        let r = if waiting {
+            view.open_waiting(name, 0, prt::READ)
+        } else {
+            view.open(name, 0, prt::READ)
+        };
+        ensure_eq!(
+            code(r),
+            Some(fst::NOT_FOUND),
+            "a hidden name is not found, whatever the open asks"
+        );
+        ensure!(sys::clock_get() - t0 < 100, "and at once");
+    }
+    // the same names on the full connection: a plain open of an unpublished name is NOT_FOUND at once, a waiting one is held
+    ensure_eq!(
+        code(root.open(b"nothing", 0, prt::READ)),
+        Some(fst::NOT_FOUND),
+        "an open that does not wait fails at once"
+    );
+    let held = root
+        .open_waiting(b"nothing", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        sys::object_signals(held.ch).a1 as u32 & sig::PEER_CLOSED == 0,
+        "a waiting open of a name nobody published is held, not refused"
+    );
+    for h in [held.ch, view.ch, root.ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// OD420 (SD-SPEC amendment, item 4): a listener that does not read is full, not dead: opens past its queue are held and every one is delivered once
+/// it reads, none UNAVAILABLE.
+fn a_full_listener_holds_the_open() -> Outcome {
+    let (_p, mut root) = start_registry()?;
+    let (svc_end, listener) = channel()?;
+    // (the smallest queue the ABI allows, so that 300 opens and more fill it)
+    // (`CHANNEL_CAPACITY_MIN`: 72,256 today, one maximum message with its handles; the record says what was set)
+    ensure_eq!(
+        st(sys::channel_set_capacity(svc_end, 72_256)),
+        Some(S::Ok),
+        "set the listener's capacity"
+    );
+    root.publish(b"toy", listener)
+        .map_err(|e| msg_e(e, line!()))?;
+    let one = {
+        let c = root
+            .open(b"toy", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+        sys::handle_close(c.ch);
+        (rec.capacity, rec.queued_cost.max(1))
+    };
+    let n = (one.0 / one.1 + 100).max(300) as usize;
+    let mut clients = Vec::new();
+    // fill the listener's queue exactly (the opens so far were forwarded), then one open that is held and closes its end while the queue is the
+    // only one it was in: the listener is still full, and the next open must be held, not refused (the registry's watch for WRITABLE outlived the queue)
+    loop {
+        let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+        if rec.queued_cost + one.1 > rec.capacity {
+            break;
+        }
+        clients.push(
+            root.open(b"toy", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    let lone = root
+        .open(b"toy", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(lone.ch);
+    let after = root
+        .open(b"toy", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    clients.push(after);
+    let n = n - clients.len().min(n);
+    for i in 0..n {
+        // (a plain open and a waiting one alike: neither is answered UNAVAILABLE)
+        let r = if i % 2 == 0 {
+            root.open(b"toy", 0, prt::READ)
+        } else {
+            root.open_waiting(b"toy", 0, prt::READ)
+        };
+        match r {
+            Ok(c) => clients.push(c),
+            Err(e) => {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!("open {i} of {n} was refused: {e:?}"),
+                );
+                return Err(d);
+            }
+        }
+    }
+    // the queue is full: the opens past it could not be forwarded, and are held
+    let rec = sys::channel_record(svc_end).map_err(|r| detail_of("CHANNEL", r))?;
+    ensure!(
+        rec.queued_cost + one.1 > rec.capacity,
+        "the listener's queue is full ({} of {})",
+        rec.queued_cost,
+        rec.capacity
+    );
+    // now it reads: every open comes, in the order the opens were made (one more than the clients: the probe above went first)
+    let mut buf = [0u8; 64];
+    let got = 1 + clients.len();
+    let mut eps = Vec::new();
+    let until = sys::clock_get() + 15_000;
+    while eps.len() < got {
+        let mut hs = [0u64; 2];
+        let r = sys::channel_read(svc_end, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 2);
+        match st(r) {
+            Some(S::Ok) => {
+                ensure_eq!(r.a2, 1, "each forwarded open carries one endpoint");
+                eps.push(hs[0]);
+            }
+            Some(S::ShouldWait) => {
+                ensure!(
+                    sys::clock_get() < until,
+                    "only {} of {got} opens came",
+                    eps.len()
+                );
+                sys::object_wait(svc_end, sig::READABLE, until);
+            }
+            other => {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("read: {other:?}"));
+                return Err(d);
+            }
+        }
+    }
+    for (i, c) in clients.iter().enumerate() {
+        ensure!(
+            sys::object_signals(c.ch).a1 as u32 & sig::PEER_CLOSED == 0,
+            "client {i}'s channel is still open: its open was delivered, not refused"
+        );
+    }
+    for h in eps {
+        sys::handle_close(h);
+    }
+    for c in clients {
+        sys::handle_close(c.ch);
+    }
+    sys::handle_close(svc_end);
+    sys::handle_close(root.ch);
+    Ok(())
+}
+
+/// OD420: `Unpublish` of a name closes the endpoints of the opens held for it, and their clients see PEER_CLOSED.
+fn unpublish_closes_waiting_opens() -> Outcome {
+    let (_p, mut root) = start_registry()?;
+    let (svc_end, listener) = channel()?;
+    root.publish(b"toy", listener)
+        .map_err(|e| msg_e(e, line!()))?;
+    // the service dies: the name goes stale, and a waiting open is held for its return
+    sys::handle_close(svc_end);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(
+            root.open_waiting(b"toy", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    for c in &held {
+        ensure!(
+            sys::object_signals(c.ch).a1 as u32 & sig::PEER_CLOSED == 0,
+            "a held open is not closed"
+        );
+    }
+    ensure_eq!(root.unpublish(b"toy"), Ok(()), "unpublish");
+    for c in &held {
+        let w = sys::object_wait(c.ch, sig::PEER_CLOSED, sys::clock_get() + 5000);
+        ensure_eq!(
+            st(w),
+            Some(S::Ok),
+            "the held open's client sees PEER_CLOSED"
+        );
+    }
+    // a client that closes its end is dropped without a word: the registry stays well
+    let gone = root
+        .open_waiting(b"later", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(gone.ch);
+    ensure!(root.read_dir().is_ok(), "the registry still answers");
+    for c in held {
+        sys::handle_close(c.ch);
+    }
+    sys::handle_close(root.ch);
+    Ok(())
+}
+
 fn memfsd_accounts_confine_a_client() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let all = prt::READ | prt::ENUMERATE;
@@ -32478,7 +36488,7 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         match acct.clone_conn(RO_DIR) {
             Ok(x) => conns.push(x),
             Err(e) => {
-                refused = Some(e);
+                refused = Some(e.status());
                 break;
             }
         }
@@ -32619,12 +36629,12 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
             ensure!(keep.len() < 200_000, "memfsd never ran out of memory");
             match a.clone_conn(RO_DIR) {
                 Ok(c) => keep.push(c),
-                Err(e) => break e,
+                Err(e) => break e.status(),
             }
             // (an account made on a connection of the root account: side by side, never nested, so the depth bound is not what ends it)
             match root.account(u32::MAX, u32::MAX, u32::MAX, 0, RO_DIR) {
                 Ok(c) => keep.push(c),
-                Err(e) => break e,
+                Err(e) => break e.status(),
             }
         };
         keep.push(a);
@@ -32804,7 +36814,7 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
             match f.write(i * 32 * 1024, &chunk) {
                 Ok(n) => held += n,
                 Err(e) => {
-                    refused = Some(e);
+                    refused = Some(e.status());
                     files.push((name, f));
                     break 'fill;
                 }
@@ -33196,7 +37206,7 @@ fn memfsd_refuses_endpoints_it_cannot_serve_and_orphans() -> Outcome {
         "mkdir in an orphan"
     );
     d.close();
-    // a reply that arrives after its caller gave up is not taken for the next answer
+    // a reply to a plain write is not taken for a call's answer
     let mut f = tmp
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
@@ -33216,8 +37226,16 @@ fn memfsd_refuses_endpoints_it_cannot_serve_and_orphans() -> Outcome {
     ensure_eq!(
         f.size(),
         Ok(5),
-        "the stale reply was discarded, not returned"
+        "a call is answered by its own reply id: the plain write's reply, queued, is not taken for it"
     );
+    // (and that reply waits in the queue for whoever wrote the request: a call's reply never goes there, a plain exchange's always does)
+    let w = sys::object_wait(f.ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(w.status, 0, "the plain write's reply is queued");
+    let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(f.ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "read it");
+    let queued = proto::file::decode_reply(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(queued.txid, 0xffff_ffff, "it is the plain write's own");
     Ok(())
 }
 
@@ -34267,12 +38285,24 @@ fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
         sys::clock_get() - t0
     );
     // the slow client eventually reads every reply, in order
+    // (its requests were plain writes, so its replies are plain writes: it reads them from its own queue, as a client that writes and reads does; a
+    // `channel_call` has no queue of replies to be slow about)
     let mut got = 0u32;
-    let mut slow = slow;
     while got < 12 {
-        let a = slow.read_next_reply().map_err(|e| msg_e(e, line!()))?;
-        ensure_eq!(a.status, 0, "reply {got}");
-        ensure_eq!(a.payload.len(), 32 * 1024, "its length");
+        let w = sys::object_wait(
+            slow.ch,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 10_000,
+        );
+        ensure_eq!(w.status, 0, "a reply {got}");
+        let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+        let mut h = [0u64; 1];
+        let r = sys::channel_read(slow.ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), 1);
+        ensure_eq!(r.status, 0, "read reply {got}");
+        let reply = proto::file::decode_reply(&buf[..r.a1]).map_err(|_| msg_e(-4, line!()))?;
+        ensure_eq!(reply.txid, 1000 + got, "in order");
+        ensure_eq!(reply.status, 0, "reply {got}");
+        ensure_eq!(reply.payload.len(), 32 * 1024, "its length");
         got += 1;
     }
     Ok(())
@@ -36781,6 +40811,7 @@ impl Hostile {
             status: w(0) as i64 as i32,
             a1: w(1) as usize,
             a2: w(2) as usize,
+            a3: 0,
         };
         Ok((st(ret), w(1), w(2)))
     }
@@ -40292,26 +44323,18 @@ impl DiskRig {
     }
 }
 
-/// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, waits and answers "try again").
+/// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, and the kernel waits for it and makes the call again: NR1).
 fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
     let mut out = alloc::vec![0u8; len];
     let mut done = 0;
     while done < len {
         let n = (len - done).min(16 * 1024);
-        let mut tries = 0;
-        loop {
-            let r = sys::vmo_read(v, off + done as u64, out[done..].as_mut_ptr(), n);
-            if r.status == 0 {
-                break;
-            }
-            ensure_eq!(
-                st(r),
-                Some(S::Retry),
-                "a pager's page is 'try again' at worst"
-            );
-            tries += 1;
-            ensure!(tries < 50, "the pager never supplied the page");
-        }
+        let r = sys::vmo_read(v, off + done as u64, out[done..].as_mut_ptr(), n);
+        ensure_eq!(
+            st(r),
+            Some(S::Ok),
+            "a read of a pager's pages waits for them"
+        );
         done += n;
     }
     Ok(out)
@@ -40508,7 +44531,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         let mut b = [0u8; 1];
         let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
         ensure!(
-            r.status != 0 && st(r) != Some(S::Retry),
+            r.status != 0,
             "a kernel copy of a page past the end of the file fails ({what})"
         );
     }
@@ -40541,10 +44564,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     ensure_eq!(f.set_size(0), Ok(()), "an empty file");
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
-    ensure!(
-        r.status != 0 && st(r) != Some(S::Retry),
-        "an empty file has no page to read"
-    );
+    ensure!(r.status != 0, "an empty file has no page to read");
     // a directory has no bytes to map; a connection that cannot read is refused
     let (nv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     sys::handle_close(nv);
@@ -40897,13 +44917,9 @@ fn a_read_only_open_cannot_write() -> Outcome {
         c.close();
     }
     nap(50)?;
-    // (a page not yet there is asked of the pager, and the call says to try again)
-    let read = |h: u64, off: u64, out: &mut [u8]| loop {
-        let r = st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
-        if r != Some(S::Retry) {
-            break r;
-        }
-    };
+    // (a page not yet there is asked of the pager, and the call waits for it)
+    let read =
+        |h: u64, off: u64, out: &mut [u8]| st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
     let mut two = [0u8; 2];
     ensure_eq!(
         read(v, 4095, &mut two),
@@ -41086,6 +45102,27 @@ fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
         ensure!(
             rose.0 >= READS && rose.0 < READS + 8 && rose.1 < 8,
             "{READS} reads made {rose:?} vmo_read and channel_call entries"
+        );
+    }
+    if entries(vmo_read) != u64::MAX {
+        // (no cap: the run is a call's longest, so a read of resident pages that spans pages, or the whole file, is one call too)
+        let before = entries(vmo_read);
+        let mut big = alloc::vec![0u8; data.len()];
+        ensure_eq!(
+            read(&direct, 0, &mut big)?,
+            data.len(),
+            "the whole file in one call"
+        );
+        ensure!(big == data, "the file's bytes, read whole");
+        ensure_eq!(
+            read(&direct, 100, &mut page)?,
+            4096,
+            "across a page boundary"
+        );
+        let rose = entries(vmo_read) - before;
+        ensure!(
+            (2..2 + 8).contains(&rose),
+            "two reads that span pages made {rose} vmo_read entries"
         );
     }
     // a write inside the size, and one that is not
@@ -41322,7 +45359,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
     ensure!(
-        r.status != 0 && st(r) != Some(S::Retry),
+        r.status != 0,
         "a kernel copy of a page nobody supplied fails"
     );
     m.end();
@@ -41620,7 +45657,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
         match f.write(off, &chunk) {
             Ok(n) => off += n as u64,
             Err(e) => {
-                end = Some(e);
+                end = Some(e.status());
                 break;
             }
         }
@@ -41846,8 +45883,8 @@ fn clock_service_reports_the_rtc() -> Outcome {
     let mgr = spawn_devmgr(res, bi, dm_theirs, mj, mj)?;
     let (mut view, mut procs) = start_clockd(bi, mj, dm_mine)?;
     procs.push(mgr);
-    let mut c = Clock::connect(&mut view, t(8000)).map_err(|_| msg_at(line!()))?;
-    let a = c.now(t(3000)).map_err(|_| msg_at(line!()))?;
+    let mut c = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    let a = c.now(t(8000)).map_err(|_| msg_at(line!()))?;
     ensure_eq!(a.quality, quality::FROM_RTC, "the time comes from the RTC");
     ensure!(
         // (the RTC follows the virtual clock from the base the harness set; the bound only tells a real RTC reading from a made-up
@@ -41898,8 +45935,8 @@ fn clock_service_reports_the_rtc() -> Outcome {
     let (dead, _gone) = channel()?; // the other end is closed at once: the claim finds nobody
     sys::handle_close(_gone);
     let (mut view, procs) = start_clockd(bi, mj, dead)?;
-    let mut c = Clock::connect(&mut view, t(8000)).map_err(|_| msg_at(line!()))?;
-    let u = c.now(t(3000)).map_err(|_| msg_at(line!()))?;
+    let mut c = Clock::connect(&mut view).map_err(|_| msg_at(line!()))?;
+    let u = c.now(t(8000)).map_err(|_| msg_at(line!()))?;
     ensure_eq!(u.quality, quality::UNSET, "no RTC: Unset");
     ensure!(
         u.nanos < 3_600 * 1_000_000_000,
@@ -42046,18 +46083,27 @@ fn volume_publish_bound() -> Result<u64, Detail> {
     Ok(u64::from(pci_disk_count()?.max(1)) * (2 * DEVICE_BOUND_MS + READY_MS))
 }
 
-/// Open the published volume `name` (retrying while the volume manager has not published it yet, up to `volume_publish_bound`);
-/// a failure says what the registry lists.
+/// Open the published volume `name`: a waiting open (the registry holds it until the volume manager publishes the name), and a first call on it,
+/// which is answered when the volume server is up (under rt's reply bound); a failure says what the registry lists.
 fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
     let mut view = root
         .view(&[name], prt::ALL)
         .map_err(|e| msg_e(e, line!()))?;
     let t0 = sys::clock_get();
-    let until = t0 + volume_publish_bound()?;
-    loop {
-        match view.open_retry(name, pfl::DIRECTORY, rights, until) {
-            Ok(f) => return Ok(f),
-            Err(_) if sys::clock_get() < until => nap_ticks(100),
+    let _ = volume_publish_bound()?;
+    {
+        // (one waiting open and one call: the call is answered when the volume server is up, under rt's reply bound)
+        let r = view
+            .open_waiting(name, pfl::DIRECTORY, rights)
+            .and_then(|mut f| match f.stat(b"") {
+                Ok(_) => Ok(f),
+                Err(e) => {
+                    f.close();
+                    Err(e)
+                }
+            });
+        match r {
+            Ok(f) => Ok(f),
             Err(e) => {
                 let listed: Vec<alloc::string::String> = root
                     .read_dir()
@@ -42076,7 +46122,7 @@ fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
                         sys::clock_get() - t0
                     ),
                 );
-                return Err(d);
+                Err(d)
             }
         }
     }
@@ -42439,7 +46485,8 @@ fn volmgr_does_not_publish_an_unmountable_volume(res: u64, bi: u64) -> Outcome {
             .map_err(|e| msg_e(e, line!()))?;
         let got = view
             .open(b"vol-store", pfl::DIRECTORY, RO_DIR)
-            .map(|f| f.close());
+            .map(|f| f.close())
+            .map_err(|e| e.status());
         view.close();
         ensure_eq!(
             got,
@@ -42725,7 +46772,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         let (mut file, _) = pathres::open_following(&table, path, |_, rel| {
             view.open_stop(rel, 0, prt::READ).map_err(|e| match e {
                 Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
-                Stopped::Status(s) => pathres::Stop::Status(s),
+                Stopped::Status(s) => pathres::Stop::Status(s.status()),
             })
         })
         .map_err(|e| {
@@ -42794,6 +46841,26 @@ fn urandom_asked(random: u64) -> Result<(u32, usize), Detail> {
     let r = sys::channel_read(random, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
     ensure_eq!(r.status, 0, "the request");
     proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))
+}
+
+/// The fake `random` service answers devd's first call (a read of one byte, made with `channel_call` under a deadline of devd's own): it is answered by the
+/// call's reply id, as a registry's open is.
+fn urandom_probe_answered(random: u64) -> Result<(), Detail> {
+    wait_signal(
+        random,
+        signals::READABLE,
+        5000,
+        "devd asks the random service",
+    )?;
+    let mut b = [0u8; 16];
+    let r = sys::channel_read(random, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "the first call");
+    let (id, len) = proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(len, 1, "devd's first call asks for one byte");
+    let m = proto::random::encode_reply(id, proto::random::status::OK, &[0]);
+    let w = rt::service::answer(random, r.a3 as u64, &m, &[]);
+    ensure_eq!(w.status, 0, "the answer to the first call");
+    Ok(())
 }
 
 fn urandom_answer(random: u64, asked: (u32, usize), byte: u8) -> Result<(), Detail> {
@@ -42876,10 +46943,12 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         }
         .encode()
         .map_err(|_| msg_at(line!()))?;
-        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        let w = rt::service::answer(registry, r.a3 as u64, &ok, &[]);
         ensure_eq!(w.status, 0, "the registry's answer");
         h[0]
     };
+    // (devd's one first call to the service, a read of a byte, with a deadline of its own: it serves its connections when that is answered)
+    urandom_probe_answered(random)?;
     let mut root = Fs::new(mine);
     let mut open = |name: &[u8]| root.open(name, 0, prt::READ).map_err(|e| msg_e(e, line!()));
     let (a, b) = (open(b"urandom")?, open(b"urandom")?);
@@ -42986,10 +47055,12 @@ fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
         }
         .encode()
         .map_err(|_| msg_at(line!()))?;
-        let w = sys::channel_write(registry, ok.as_ptr(), ok.len(), core::ptr::null(), 0);
+        let w = rt::service::answer(registry, r.a3 as u64, &ok, &[]);
         ensure_eq!(w.status, 0, "the registry's answer");
         h[0]
     };
+    // (devd's one first call to the service, a read of a byte, with a deadline of its own: it serves its connections when that is answered)
+    urandom_probe_answered(random)?;
     let mut root = Fs::new(mine);
     let round = |acct: &mut Fs, closing: usize| -> Result<Vec<(u64, i32)>, Detail> {
         let total = BACKEND + WAITING;
@@ -50289,9 +54360,16 @@ extern "C" fn cd_server(_: usize) -> ! {
             };
             let body = proto::net::encode_info(&info);
             let reply = proto::net::encode_reply(txid, 0, &body);
-            sys::channel_write(b, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+            sys::channel_reply(
+                b,
+                r.a3 as u64,
+                reply.as_ptr(),
+                reply.len(),
+                core::ptr::null(),
+                0,
+            );
         } else {
-            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+            sys::channel_reply(b, r.a3 as u64, req.as_ptr(), 4, core::ptr::null(), 0);
         }
     }
     sys::thread_exit(0)
@@ -50462,7 +54540,7 @@ extern "C" fn act_server(_: usize) -> ! {
         }
         let r = sys::channel_read(b, req.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
         if r.status == 0 {
-            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+            sys::channel_reply(b, r.a3 as u64, req.as_ptr(), 4, core::ptr::null(), 0);
             ACT_SERVED.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -51233,7 +55311,8 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let (v, base) = shared_page()?;
     let t = proc_create()?;
     // (KLIM4: the clone comes first. The image of a static-PIE and its 8 MiB stack are placed in the child by the kernel, which under `aslr=off` takes the
@@ -51715,7 +55794,7 @@ fn shared_pi_owner_death() -> Outcome {
     Ok(())
 }
 
-/// The lock word of the SHOULD_WAIT tests (SFU3), the live threads whose ids the rewriter stores into it, and the rewriter's controls.
+/// The lock word of the word-that-keeps-changing test (SFU3, NR7), the live threads whose ids the rewriter stores into it, and the rewriter's controls.
 static SHP_WORD: AtomicU64 = AtomicU64::new(0);
 static SHP_TIDS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 static SHP_N: AtomicU32 = AtomicU32::new(0);
@@ -51723,6 +55802,8 @@ static SHP_GO: AtomicU32 = AtomicU32::new(0);
 static SHP_STOP: AtomicU32 = AtomicU32::new(0);
 /// The tid the unlock test's word keeps naming (the unlocking thread's).
 static SHP_ME: AtomicU64 = AtomicU64::new(0);
+/// What the locker thread's `futex_lock_pi` answered (`u64::MAX`: not yet).
+static SHP_LOCKED: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// A live thread of the process, whose id is a possible owner of the word: it records its id and waits for the event `arg`.
 extern "C" fn shp_helper(arg: usize) -> ! {
@@ -51731,6 +55812,13 @@ extern "C" fn shp_helper(arg: usize) -> ! {
         slot.store(pi_my_tid(), Ordering::SeqCst);
     }
     sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// A thread that locks the changing word with a deadline far off and writes what the call answered (NR9: the interrupt of a call the kernel makes again).
+extern "C" fn shp_locker(_arg: usize) -> ! {
+    let r = sys::futex_lock_pi(SHP_WORD.as_ptr(), sys::clock_get() + 20_000);
+    SHP_LOCKED.store(r.status as u64, Ordering::SeqCst);
     sys::thread_exit(0)
 }
 
@@ -51760,19 +55848,19 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// SFU3 (`futex_lock_pi` SHOULD_WAIT, `futex_unlock_pi` SHOULD_WAIT): "the word changed under the call `SETTLE_TRIES` times in a row: nothing was queued or
-/// handed over, call again". It is not "would block" (a poll of a held lock is TIMED_OUT): it needs another hart that keeps storing to the word, so the test
-/// runs only with two or more, and it ends at the first answer. **Lock**: the word names one of 24 live threads of the process and changes, with the waiters bit
-/// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
-/// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
-/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is about one call in 65,000, and far
-/// fewer when the rewriter's vCPU shares host cores (SFU8: one CI boot made 1.7 million calls in a minute and never saw it): so the unlock row is not required
-/// to answer SHOULD_WAIT here (it is reported when it comes; the kcore model decides it) and every answer it gives must be one the call may give. The lock row
-/// is required, and depends on the rewriter running on a hart of its own at the same time as the call. Every other answer is a failure of the test.
-fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Outcome {
-    if job_use(root_job()?, R::Processors)?.0 < 2 {
-        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
-    }
+/// NR7 (`futex_lock_pi`, `futex_unlock_pi`): a word that other threads keep storing to is tried again inside the kernel, with a preemption point every 16
+/// tries (the answer is never SHOULD_WAIT). It needs another hart that keeps storing to the word to make the loop run (on one hart nothing
+/// runs beside the call, so the word cannot change under it; the rest of the test runs there too, shorter). **Lock**: the word names one of 24 live threads of
+/// the process and changes, with the waiters bit clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed
+/// 23 times in 24, so about half the calls go round the kernel's loop): each call has a deadline of a millisecond and ends with TIMED_OUT, whichever way it
+/// went, and in less than a second (the deadline ends a lock that cannot settle). **Unlock**: the caller owns the word and the rewriter toggles its waiters
+/// bit, so each try of the clearing compare-and-swap fails about half the time: each call answers OK (it freed the word, which the rewriter's next store gives
+/// back) or ACCESS_DENIED (the word is not the caller's meanwhile), never SHOULD_WAIT. **Once the stores stop** the word is free, the lock takes it and the
+/// unlock frees it. The loop's own bound (the 16 tries, the preemption point, the kill, the interrupt and the deadline) is decided by the kcore model and the
+/// kernel's code; this test is the machine's view: nothing a caller can see is a refusal. A lock whose deadline is far off is interrupted (`thread_interrupt`) and answers INTERRUPTED; the unlock's INTERRUPTED is the same arm of the remake loop (`ksys::settle_step`, host-tested), not interrupted here.
+fn pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock(
+) -> Outcome {
+    let harts = job_use(root_job()?, R::Processors)?.0;
     let ev = event()?;
     SHP_N.store(0, Ordering::SeqCst);
     SHP_GO.store(0, Ordering::SeqCst);
@@ -51798,29 +55886,60 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         )?;
         SHP_WORD.store(SHP_TIDS[0].load(Ordering::SeqCst), Ordering::SeqCst);
         SHP_GO.store(1, Ordering::SeqCst);
-        let (mut seen, mut calls) = (false, 0u32);
-        let until = sys::clock_get() + 60_000;
-        while !seen && sys::clock_get() < until {
+        let (mut calls, mut slowest) = (0u32, 0u64);
+        let until = sys::clock_get() + if harts < 2 { 500 } else { 4_000 };
+        while sys::clock_get() < until {
             calls += 1;
-            match st(sys::futex_lock_pi(SHP_WORD.as_ptr(), sys::clock_get() + 1)) {
-                Some(S::ShouldWait) => seen = true,
-                Some(S::TimedOut) => {}
-                other => {
-                    SHP_STOP.store(1, Ordering::SeqCst);
-                    let _ = sys::thread_set_sched(0, 10, 0);
-                    return Err(detail(&format!(
-                        "futex_lock_pi of a word that keeps changing answered {other:?}"
-                    )));
-                }
+            let t0 = sys::clock_get();
+            let r = st(sys::futex_lock_pi(SHP_WORD.as_ptr(), t0 + 1));
+            slowest = slowest.max(sys::clock_get() - t0);
+            if r != Some(S::TimedOut) {
+                SHP_STOP.store(1, Ordering::SeqCst);
+                let _ = sys::thread_set_sched(0, 10, 0);
+                return Err(detail(&format!(
+                    "futex_lock_pi of a word that keeps changing answered {r:?} (call {calls}), not TIMED_OUT"
+                )));
             }
+        }
+        // (NR9: `thread_interrupt` ends a lock whose deadline is far off, whether the kernel is making the call again or the thread sleeps for the owner)
+        if harts >= 2 {
+            SHP_LOCKED.store(u64::MAX, Ordering::SeqCst);
+            let locker = new_thread(shp_locker, 0)?;
+            ts.push(locker);
+            let until = sys::clock_get() + 5_000;
+            while SHP_LOCKED.load(Ordering::SeqCst) == u64::MAX {
+                ensure!(sys::clock_get() < until, "the interrupted lock did not end");
+                let _ = sys::thread_interrupt(locker);
+                sys::thread_yield();
+            }
+            ensure_eq!(
+                SHP_LOCKED.load(Ordering::SeqCst) as i64,
+                S::Interrupted as i64,
+                "a lock interrupted answers INTERRUPTED"
+            );
         }
         SHP_STOP.store(1, Ordering::SeqCst);
         ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
         ensure!(
-            seen,
-            "futex_lock_pi never answered SHOULD_WAIT in {calls} calls on a word that keeps changing"
+            slowest < 1_000,
+            "a lock with a deadline of 1 ms took {slowest} ms on a word that keeps changing"
         );
         sys::object_wait(rewriter, sig::TERMINATED, sys::clock_get() + 5_000);
+        // the stores have stopped: the word is free, and the lock takes it, the unlock frees it
+        SHP_WORD.store(0, Ordering::SeqCst);
+        ensure_eq!(
+            st(sys::futex_lock_pi(
+                SHP_WORD.as_ptr(),
+                sys::clock_get() + 1_000
+            )),
+            Some(S::Ok),
+            "the lock takes the word once the stores have stopped"
+        );
+        ensure_eq!(
+            st(sys::futex_unlock_pi(SHP_WORD.as_ptr())),
+            Some(S::Ok),
+            "and the unlock frees it"
+        );
         // the unlock: the caller owns the word, a rewriter toggles its waiters bit
         let me_tid = pi_my_tid();
         SHP_ME.store(me_tid, Ordering::SeqCst);
@@ -51834,18 +55953,12 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         )?;
         SHP_WORD.store(me_tid, Ordering::SeqCst);
         SHP_GO.store(1, Ordering::SeqCst);
-        // (SHOULD_WAIT here needs 16 compare-and-swaps in a row to lose to the rewriter, about one call in 65,000, and the odds fall off
-        // steeply with the share of the time the rewriter's vCPU runs beside this one: on a loaded host it is never seen in minutes, SFU8. So the call is not
-        // required to answer it: the calls go on for a while, every answer must be one the call may give, and an answer of SHOULD_WAIT is reported when it
-        // comes. The unlock's SHOULD_WAIT is decided, deterministically, by `a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed`
-        // (kcore: a word that changes under every compare-and-swap), and its status is the lock row's `pi_status`, which this test does require.)
-        let (mut seen, mut calls, mut freed, mut denied) = (false, 0u32, 0u32, 0u32);
-        let until = sys::clock_get() + 8_000;
+        let (mut calls, mut freed, mut denied) = (0u32, 0u32, 0u32);
+        let until = sys::clock_get() + if harts < 2 { 500 } else { 3_000 };
         let t0 = sys::clock_get();
-        while !seen && sys::clock_get() < until {
+        while sys::clock_get() < until {
             calls += 1;
             match st(sys::futex_unlock_pi(SHP_WORD.as_ptr())) {
-                Some(S::ShouldWait) => seen = true,
                 // (a compare-and-swap that found the word as it had loaded it freed it: the next call may find the word 0 or the rewriter's again)
                 Some(S::Ok) => freed += 1,
                 Some(S::AccessDenied) => denied += 1,
@@ -51861,8 +55974,15 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         SHP_STOP.store(1, Ordering::SeqCst);
         ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
         println!(
-            "pi_unlock_should_wait: seen={seen} calls={calls} freed={freed} denied={denied} ms={}",
+            "pi_lock_unlock_churn: harts={harts} lock_slowest_ms={slowest} unlock_calls={calls} freed={freed} denied={denied} ms={}",
             sys::clock_get() - t0
+        );
+        sys::object_wait(rewriter, sig::TERMINATED, sys::clock_get() + 5_000);
+        SHP_WORD.store(me_tid, Ordering::SeqCst);
+        ensure_eq!(
+            st(sys::futex_unlock_pi(SHP_WORD.as_ptr())),
+            Some(S::Ok),
+            "the unlock frees the word once the stores have stopped"
         );
         Ok(())
     })();
@@ -51877,15 +55997,14 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
     r
 }
 
-/// T335 slice D: a shared PI futex's lock holds the caller's address space and the word's owner's process's, read from the word before the locks. A
-/// third process that keeps rewriting the word (two live owners of two other processes, by turns) makes the owner under the bucket lock differ from
-/// the one whose space is held: the call starts again with it, and after 8 such rechecks answers RETRY, having changed nothing. Every answer is a poll's
-/// TIMED_OUT (the lock is held) or RETRY; RETRY is seen. This thread runs at the top of the normal band meanwhile, so that the rewriter runs on another hart
-/// at the same time; on one hart nothing runs beside the call, so the word cannot change under it.
-fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
-    if job_use(root_job()?, R::Processors)?.0 < 2 {
-        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
-    }
+/// NR7 (F5): a shared PI lock passed among three processes never refuses. The word is in a VMO that this process and two peers map writable, so its owner
+/// is a thread of any of the three: the kernel finds the owner's process by its thread id and asks the VMO's list of mappings whether it maps the word
+/// writable, holding no space but the caller's. **First** a peer rewrites the word with the ids of two owners (the two peers', in two other processes) by
+/// turns while this process polls the lock: the owner the call read first differs from the one under the bucket lock again and again, which used to be
+/// RETRY after eight rechecks; every answer is now the poll's TIMED_OUT (the lock is held), and there are many polls. **Then** the lock is passed on:
+/// peer 1 holds it, peer 2 and this process wait for it (peer 2 first), and each hand-over wakes the next owner, who is in another process; every call
+/// answers OK, never SHOULD_WAIT.
+fn a_shared_pi_lock_passed_among_three_processes_never_refuses() -> Outcome {
     let (v, base) = shared_page()?;
     let w = (base + 256) as *const u64;
     let (p1, p2) = (start_fpeer(v, 3)?, start_fpeer(v, 3)?);
@@ -51927,15 +56046,12 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
         "main to the top of the normal band",
     )?;
     p1.send(b'F', 0, [256, 272, 0, 20_000, 0])?;
-    let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
-    // (RETRY needs eight rewrites in a row to land between a try's look and its step: about one poll in 256 with the two running at once; a loaded
-    // host runs them at once less often, so the polls may go on for up to 15 s, and the rewriter is told to stop as soon as one is seen)
-    let until = sys::clock_get() + 15_000;
-    while retries == 0 && sys::clock_get() < until {
+    let mut polls = 0u32;
+    let until = sys::clock_get() + 3_000;
+    while sys::clock_get() < until {
         polls += 1;
         match st(sys::futex_lock_pi_flags(w, 0, FUTEX_SHARED)) {
-            Some(S::Retry) => retries += 1,
-            Some(S::TimedOut) => held += 1,
+            Some(S::TimedOut) => {}
             other => {
                 let _ = sys::thread_set_sched(0, 10, 0);
                 // SAFETY: as above.
@@ -51943,7 +56059,7 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
                 p1.end();
                 p2.end();
                 return Err(detail(&format!(
-                    "a poll of a lock whose owner keeps changing answered {other:?}"
+                    "poll {polls} of a lock whose owner keeps changing answered {other:?}, not TIMED_OUT"
                 )));
             }
         }
@@ -51952,14 +56068,52 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile(stop, 1) };
     let flips = p1.reply(30_000)?.1;
+    ensure!(
+        polls > 10,
+        "only {polls} polls while the word changed {flips} times"
+    );
+    // the lock passed among the three processes: the word is free, peer 1 takes it, peer 2 and this process queue behind it (peer 2 first)
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(w as *mut u64, 0) };
+    ensure_eq!(
+        p1.call(b'L', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
+        0,
+        "peer 1 takes the free lock"
+    );
+    // (peer 2 waits for it, then lets it go 100 ms after it has it; peer 1 lets it go 300 ms from now)
+    p2.send(b'L', FUTEX_SHARED, [256, 0, 0, 5_000, 0])?;
+    p2.send(b'D', FUTEX_SHARED, [256, 0, u32::from(b'U'), 100, 0])?;
+    nap(100)?;
+    p1.send(b'D', FUTEX_SHARED, [256, 0, u32::from(b'U'), 300, 0])?;
+    nap(100)?;
+    // this process queues too (it lends its priority across the processes) and is handed the lock by peer 2
+    let t0 = sys::clock_get();
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 10_000,
+            FUTEX_SHARED
+        )),
+        Some(S::Ok),
+        "the lock passed from peer 1 to peer 2 to this process"
+    );
+    ensure!(
+        sys::clock_get() >= t0 + 100,
+        "the lock was not waited for ({} ms)",
+        sys::clock_get() - t0
+    );
+    ensure_eq!(
+        st(sys::futex_unlock_pi_flags(w, FUTEX_SHARED)),
+        Some(S::Ok),
+        "this process lets it go"
+    );
+    ensure_eq!(p1.reply(5_000)?.0, 0, "peer 1 let it go");
+    ensure_eq!(p2.reply(5_000)?.0, 0, "peer 2 took it");
+    ensure_eq!(p2.reply(5_000)?.0, 0, "and let it go");
     p1.end();
     p2.end();
     unmap_here(base);
     sys::handle_close(v);
-    ensure!(
-        retries > 0,
-        "no RETRY in {polls} polls ({held} found it held) while the word changed {flips} times"
-    );
     Ok(())
 }
 
@@ -52775,7 +56929,8 @@ fn child_footprint() -> Result<u64, Detail> {
 fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse_source(&src).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
@@ -52849,8 +57004,9 @@ fn serve_spawns(
                     }
                 };
                 let m = proto::spawn::encode_reply(txid, status, 0);
+                // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
                 ensure_eq!(
-                    sys::channel_write(ch, m.as_ptr(), m.len(), core::ptr::null(), 0).status,
+                    rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
                     0,
                     "the signal reply"
                 );
@@ -52880,7 +57036,7 @@ fn serve_spawns(
         };
         let m = proto::spawn::encode_reply(req.txid, 0, pid);
         ensure_eq!(
-            sys::channel_write(ch, m.as_ptr(), m.len(), &p, 1).status,
+            rt::service::answer(ch, r.a3 as u64, &m, &[p]).status,
             0,
             "the spawn reply"
         );
@@ -53001,7 +57157,7 @@ fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
     let n = ok(sys::vmo_size(v), "the pager VMO's size")?.a1 as u64;
     let end = n.div_ceil(4096) * 4096;
     ok(
-        retrying(|| {
+        {
             sys::pager_supply(
                 pager,
                 v,
@@ -53010,7 +57166,7 @@ fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
                 src,
                 first * 4096,
             )
-        }),
+        },
         "the pager supplies its pages",
     )?;
     Ok(())
@@ -53154,7 +57310,7 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     sys::handle_close(hs[2]);
     hs[2] = sent2;
     ok(
-        retrying(|| sys::pager_supply(pg2, pv2, 0, 4096, src2, 0)),
+        sys::pager_supply(pg2, pv2, 0, 4096, src2, 0),
         "the first page",
     )?;
     let image = rt::spawn::ImageRef {
@@ -53431,6 +57587,118 @@ fn a_read_request_returns_what_vmo_read_gives_at_any_offset_and_length() -> Outc
     Ok(())
 }
 
+/// NR15 (OD420, rule 4): a shell that cannot watch a pipe for want of room for the binding fails the read, and does not wait for an event that nothing says
+/// will come (it napped 2 ms and tried again, a timer in place of the event). The shell (`bin/sh`, in a job `sj` with a 256 KiB IPC limit) runs `spin tick | each ...`, whose stage reads the program's output from a pipe; `spin tick` says a line every 50 ms and ends when its output is closed. A hand of `sj`
+/// then spends the job's whole IPC quota in private sockets, so that the shell's next binding (32 bytes of that quota) is refused: the read ends with
+/// an error (NO_MEMORY) at once, and the shell says `read failed: no memory` and ends the script (the old shell went on reading the program's ticks for ever,
+/// with its 2 ms naps, and said nothing).
+fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = stream_proto::ipc_job(rj, 256 * 1024)?;
+    sys::handle_close(rj);
+    let (tty, tty_theirs) = socket()?;
+    let s = Startup {
+        args: vec![b"sh".to_vec()],
+        roles: vec![
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+        ],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let shell = image
+        .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    let script = b"spin tick | each @ l do print got $l end\n";
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    // the program is running: the shell has read its line and waits on the pipe
+    let until = sys::clock_get() + 20_000;
+    while job_use(rig.programs, R::Processes)?.0 < 1 {
+        ensure!(sys::clock_get() < until, "the program started");
+        nap(20)?;
+    }
+    nap(300)?;
+    // the job's IPC limit is lowered below what it holds: no new charge is made (the shell's next binding, 32 bytes, is refused; the program's next tick
+    // finds its pipe over quota and is not written, which `spin tick` takes as no reason to end)
+    let held = stream_proto::ipc_used(sj)?;
+    ensure!(
+        held >= 64,
+        "the shell's job holds queued bytes (its bindings): {held}"
+    );
+    ok(
+        sys::job_set_limits(
+            sj,
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                held - 64,
+                0,
+                u64::MAX,
+            ],
+        ),
+        "the lowered limit",
+    )?;
+    // the shell's next wait on the pipe is refused its binding: the read fails (the script, which has no more to say, ends with the error), the shell lets go of the pipe, and `spin tick` finds it closed and ends
+    // (the old shell took the refusal for a reason to try again, and read the program's ticks for ever)
+    let mut said: Vec<u8> = Vec::new();
+    let until = sys::clock_get() + 20_000;
+    while !said.windows(11).any(|w| w == b"read failed") {
+        ensure!(
+            sys::clock_get() < until,
+            "the shell said the read failed (heard {:?}; the shell's job holds {:?}; the shell: {:?})",
+            core::str::from_utf8(&said).unwrap_or("?"),
+            ledger_of(sj).ok(),
+            {
+                let w = sys::object_wait(shell, sig::TERMINATED, 0);
+                (w.status, sys::process_exit_code(shell).a1 as i64)
+            }
+        );
+        let w = sys::object_wait(tty, sig::READABLE, sys::clock_get() + 1000);
+        if w.status != 0 {
+            continue;
+        }
+        let mut b = [0u8; 256];
+        let r = ok(sys::socket_read(tty, b.as_mut_ptr(), 256), "read")?;
+        said.extend_from_slice(&b[..r.a1]);
+    }
+    println!(
+        "sh at its quota said: {:?}",
+        core::str::from_utf8(&said).unwrap_or("?")
+    );
+    job_quiet(rig.programs)?;
+    wait_ended(shell, 30_000)?;
+    sys::handle_close(shell);
+    job_settled(sj, R::Processes, 0)?;
+    sys::handle_close(sj);
+    sys::handle_close(tty);
+    sys::handle_close(rig.ch2);
+    sys::handle_close(rig.programs);
+    sys::handle_close(rig.own);
+    Ok(())
+}
+
 /// AVR5 (OD416): a read request that waits for a pager nobody serves is cancelled by its close or by its program's end, and **no thread ever existed**, so the paying job's
 /// ledger is what it was and its thread count one before, while the request waits and after. `hello aread` (a program in a job of its own) makes a `rt::aread::Reader`
 /// on a VMO of its own pager (as a server reads a client's strings), says `start`, `ready` once the pager has been asked and `cancelled` when told `c` (the reader dropped);
@@ -53547,7 +57815,7 @@ fn a_swapped_out_strings_vmo_is_taken() -> Outcome {
         let before = sys::debug_stat(293);
         let mut b = [0u8; 1];
         ensure_eq!(
-            sys::vmo_read_retrying(mine, first * 4096, b.as_mut_ptr(), 1).status,
+            sys::vmo_read(mine, first * 4096, b.as_mut_ptr(), 1).status,
             0,
             "the page reads"
         );
@@ -54161,6 +58429,15 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
 /// beyond the program's own (`u64::MAX`: no limit). The program's exit code is returned; the job must be empty and every page it was charged given back
 /// once the program and every process it forked are gone (a child left behind ends with its parent).
 fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
+    ctest_fork_case_in(which, extra_pages, None)
+}
+
+/// `ctest_fork_case` with the job's IPC-bytes limit set (a refusal of a socket or channel write for the job's quota, QUOTA).
+fn ctest_fork_case_in(
+    which: &[u8],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -54175,19 +58452,33 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         image_footprint(image)? + extra_pages
     };
     let j = job(root, u64::MAX, u64::MAX, pages)?;
+    if let Some(n) = ipc_bytes {
+        let mut l = OPEN_LIMITS;
+        l[2] = pages;
+        l[5] = n;
+        ok(sys::job_set_limits(j, &l), "the job's IPC-bytes limit")?;
+    }
     let (fsd, mut fsroot, _bi) = start_memfsd()?;
     let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
+    // (`/tmp` too: the named semaphores' files, NR13)
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let s = Startup {
         args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
-        namespace: vec![(b"/".to_vec(), 0), (b".".to_vec(), 1)],
+        namespace: vec![
+            (b"/".to_vec(), 0),
+            (b".".to_vec(), 1),
+            (b"/tmp".to_vec(), 2),
+        ],
         ..Startup::default()
     };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[slash.ch, dot.ch], j)
+        .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -54247,6 +58538,762 @@ fn fork_shares_file_offsets() -> Outcome {
     Ok(())
 }
 
+/// CALL4, CALL3 (OD421, OD379): an interrupted file call. Interrupted before the server read the request, it is withdrawn: NOT_DELIVERED, nothing kept, nothing
+/// left in the server's queue, and the call may be made again. Interrupted after the server read it, it is kept: INTERRUPTED, the connection names the call
+/// (`Fs::kept`), and `Fs::resume` waits for its reply again, sending nothing, and gives the reply the server made.
+fn an_interrupted_file_call_resumes() -> Outcome {
+    static CH: AtomicU64 = AtomicU64::new(0);
+    static SRV: AtomicU64 = AtomicU64::new(0);
+    static SERVER_READ: AtomicU32 = AtomicU32::new(0);
+    static STATUS: AtomicU32 = AtomicU32::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static RESUMED: AtomicU32 = AtomicU32::new(u32::MAX);
+    static RESUMED_A: AtomicU64 = AtomicU64::new(0);
+    static ENDED: AtomicU32 = AtomicU32::new(0);
+    static GO: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn caller(arg: usize) -> ! {
+        let mut fs = rt::fs::Fs::new(CH.load(Ordering::SeqCst));
+        let r = fs.call(proto::file::op::SYNC, 0, 0, 0, 0, &[], None);
+        STATUS.store(
+            r.as_ref().map_or_else(|e| e.status() as u32, |_| 0),
+            Ordering::SeqCst,
+        );
+        let kept = r.err().and_then(|e| e.kept());
+        // (the server answers only now: the reply must not be there before the interrupt has ended the wait, or the call would take it)
+        GO.store(1, Ordering::SeqCst);
+        KEPT.store(kept.unwrap_or(0), Ordering::SeqCst);
+        if let (1, Some(id)) = (arg, kept) {
+            match fs.resume(id) {
+                Ok(a) => {
+                    RESUMED_A.store(a.a, Ordering::SeqCst);
+                    RESUMED.store(a.status as u32, Ordering::SeqCst);
+                }
+                Err(e) => RESUMED.store(e.status() as u32, Ordering::SeqCst),
+            }
+        }
+        ENDED.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    extern "C" fn file_server(_: usize) -> ! {
+        let ch = SRV.load(Ordering::SeqCst);
+        let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 20_000);
+        let mut buf = [0u8; 64];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if w.status != 0 || r.status != 0 {
+            sys::thread_exit(1)
+        }
+        SERVER_READ.store(1, Ordering::SeqCst);
+        // (the reply comes after the caller has been interrupted: it says so itself, by `GO`, when its call has ended. The interrupt may meet a caller
+        // that has not yet blocked, as the request is readable before its thread waits: the interrupt then stays pending and ends the wait when it comes)
+        let until = sys::clock_get() + 10_000;
+        while GO.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+            nap_ticks(5);
+        }
+        let txid = proto::file::peek_txid(&buf[..r.a1]).unwrap_or(0);
+        let reply = proto::file::Reply {
+            txid,
+            status: 0,
+            a: 42,
+            payload: &[],
+        }
+        .encode()
+        .unwrap_or_default();
+        rt::service::answer(ch, r.a3 as u64, &reply, &[]);
+        sys::thread_exit(0)
+    }
+    let (client, server) = channel()?;
+    CH.store(client, Ordering::SeqCst);
+    SRV.store(server, Ordering::SeqCst);
+    // (1) nobody has read the request: the interrupt takes it back
+    let t = new_thread(caller, 0)?;
+    nap_ticks(30);
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the interrupt ended the call"
+    );
+    sys::handle_close(t);
+    ensure_eq!(
+        STATUS.load(Ordering::SeqCst) as i32,
+        S::NotDelivered.code(),
+        "NOT_DELIVERED: nothing was sent"
+    );
+    ensure_eq!(KEPT.load(Ordering::SeqCst), 0, "and nothing is kept");
+    let mut b = [0u8; 64];
+    let r = sys::channel_read(server, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::ShouldWait),
+        "the request left the server's queue"
+    );
+    // (2) the server has read it: the call is kept, and resumed
+    ENDED.store(0, Ordering::SeqCst);
+    SERVER_READ.store(0, Ordering::SeqCst);
+    GO.store(0, Ordering::SeqCst);
+    let srv = new_thread(file_server, 0)?;
+    let t = new_thread(caller, 1)?;
+    let until = sys::clock_get() + 5000;
+    while SERVER_READ.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        nap_ticks(5);
+    }
+    ensure_eq!(
+        SERVER_READ.load(Ordering::SeqCst),
+        1,
+        "the server read the request"
+    );
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000).status,
+        0,
+        "the caller ends (interrupted, then resumed)"
+    );
+    ensure_eq!(ENDED.load(Ordering::SeqCst), 1, "it ran to its end");
+    ensure_eq!(
+        STATUS.load(Ordering::SeqCst) as i32,
+        S::Interrupted.code(),
+        "INTERRUPTED: the server had begun to read"
+    );
+    ensure!(
+        KEPT.load(Ordering::SeqCst) != 0,
+        "the connection names the kept call"
+    );
+    ensure_eq!(
+        RESUMED.load(Ordering::SeqCst),
+        0,
+        "the resumed call's reply status"
+    );
+    ensure_eq!(
+        RESUMED_A.load(Ordering::SeqCst),
+        42,
+        "the server's own reply, not a second one"
+    );
+    // nothing was sent again: the server read one request in all
+    let r = sys::channel_read(server, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::ShouldWait), "the request was not sent again");
+    sys::object_wait(srv, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(t);
+    sys::handle_close(srv);
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// CALL4 (OD421): a server's reply to a call that has timed out is no error: the kernel answers CALLER_GONE, the runtime drops the reply, counts it
+/// (`Core::callers_gone`) and serves on. A `Core` runs in a thread here, its one connection the server end of a channel; a call that the server answers
+/// at once is answered, one that it answers after the caller's deadline times out and is counted, and a call after that is answered as the first was.
+fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
+    use rt::service::{Core, Service};
+    static GONE: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SERVE_PORT: AtomicU64 = AtomicU64::new(0);
+    static SERVE_CH: AtomicU64 = AtomicU64::new(0);
+    struct Slow {
+        core: Core<()>,
+    }
+    impl Service for Slow {
+        type Conn = ();
+        fn core(&mut self) -> &mut Core<()> {
+            &mut self.core
+        }
+        fn request(&mut self, req: rt::service::Req, msg: &[u8], handles: &[u64]) {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            // (the second byte says how long the server takes)
+            if msg.get(4) == Some(&1) {
+                nap_ticks(300);
+            }
+            let _ = self.core.reply_copy(req, msg, None);
+        }
+        fn closed(&mut self, _conn: ()) {}
+        fn tick(&mut self) {
+            GONE.store(self.core.callers_gone(), Ordering::SeqCst);
+        }
+    }
+    extern "C" fn serve(_: usize) -> ! {
+        let mut s = Slow {
+            core: Core::new(
+                SERVE_PORT.load(Ordering::SeqCst),
+                svc::Limits::NONE,
+                256,
+                4,
+                30_000,
+                rt::service::Frame::Short,
+            ),
+        };
+        let _ = s
+            .core
+            .add_conn(SERVE_CH.load(Ordering::SeqCst), svc::ROOT, ());
+        let code = rt::service::run(&mut s);
+        sys::thread_exit(code)
+    }
+    let call = |ch: u64, slow: u8, ms: u64| {
+        let req = [7u8, 0, 0, 0, slow, 0, 0, 0];
+        let mut rep = [0u8; 16];
+        let r = rt::rpc::call(ch, &req, &[], &mut rep, &mut [], sys::clock_get() + ms);
+        r.map(|(n, _)| rep[..n].to_vec()).map_err(|e| e.status())
+    };
+    let (client, server) = channel()?;
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    GONE.store(u64::MAX, Ordering::SeqCst);
+    SERVE_PORT.store(port, Ordering::SeqCst);
+    SERVE_CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    ensure_eq!(
+        call(client, 0, 5000),
+        Ok(alloc::vec![7u8, 0, 0, 0, 0, 0, 0, 0]),
+        "a call the server answers at once"
+    );
+    ensure_eq!(
+        call(client, 1, 40),
+        Err(S::TimedOut.code()),
+        "a call the server answers late times out"
+    );
+    // (the server wakes from its nap, replies to a call that has ended, and counts it)
+    let until = sys::clock_get() + 5000;
+    while GONE.load(Ordering::SeqCst) != 1 && sys::clock_get() < until {
+        nap_ticks(10);
+    }
+    ensure_eq!(GONE.load(Ordering::SeqCst), 1, "the late reply was counted");
+    ensure_eq!(
+        call(client, 0, 5000),
+        Ok(alloc::vec![7u8, 0, 0, 0, 0, 0, 0, 0]),
+        "the server serves on"
+    );
+    ensure_eq!(GONE.load(Ordering::SeqCst), 1, "and counted nothing more");
+    // (the client leaves: the connection ends, and the loop with it)
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the server ends with its last connection"
+    );
+    sys::handle_close(t);
+    sys::handle_close(port);
+    Ok(())
+}
+
+/// NR12 (OD420, NET-DESIGN's amendment of 2026-12-17): a reply the kernel refuses for QUOTA is not held on a timer. The runtime drops it and answers the request at
+/// once with a header-only reply that carries QUOTA, under the request's txid, and the connection stays: the next request is served. A `Core` runs in a thread, its
+/// one connection the server end of a channel made in a job whose queued-data limit is 32 KiB; a request whose reply is 40,000 bytes is refused by `channel_reply`.
+fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection() -> Outcome {
+    use rt::service::{Core, Service};
+    static ANSWERED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SERVE_PORT: AtomicU64 = AtomicU64::new(0);
+    static SERVE_CH: AtomicU64 = AtomicU64::new(0);
+    // (the end the server keeps of the channel whose other end a refused reply carried)
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    struct Big {
+        core: Core<()>,
+    }
+    impl Service for Big {
+        type Conn = ();
+        fn core(&mut self) -> &mut Core<()> {
+            &mut self.core
+        }
+        fn request(&mut self, req: rt::service::Req, msg: &[u8], handles: &[u64]) {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            if matches!(msg.get(4), Some(&1) | Some(&2)) {
+                // (a reply too big for the job's queued-data limit; kind 2 carries a handle, a grant the refusal must undo)
+                let mut v = alloc::vec![0xabu8; 40_000];
+                v[..4].copy_from_slice(&msg[..4]);
+                let grant = if msg.get(4) == Some(&2) {
+                    let c = sys::channel_create();
+                    KEPT.store(c.a1 as u64, Ordering::SeqCst);
+                    Some(c.a2 as u64)
+                } else {
+                    None
+                };
+                let _ = self.core.reply(req, v, grant);
+            } else {
+                let _ = self.core.reply_copy(req, msg, None);
+            }
+        }
+        fn closed(&mut self, _conn: ()) {}
+        fn tick(&mut self) {
+            ANSWERED.store(self.core.refusals_answered(), Ordering::SeqCst);
+        }
+    }
+    extern "C" fn serve(_: usize) -> ! {
+        let mut s = Big {
+            core: Core::new(
+                SERVE_PORT.load(Ordering::SeqCst),
+                svc::Limits::NONE,
+                256,
+                4,
+                30_000,
+                rt::service::Frame::Short,
+            ),
+        };
+        let _ = s
+            .core
+            .add_conn(SERVE_CH.load(Ordering::SeqCst), svc::ROOT, ());
+        let code = rt::service::run(&mut s);
+        sys::thread_exit(code)
+    }
+    let call = |ch: u64, kind: u8, txid: u8| {
+        let req = [txid, 0, 0, 0, kind, 0, 0, 0];
+        let mut rep = alloc::vec![0u8; 65_536];
+        let r = rt::rpc::call(ch, &req, &[], &mut rep, &mut [], sys::clock_get() + 5000);
+        r.map(|(n, _)| rep[..n].to_vec()).map_err(|e| e.status())
+    };
+    let (root, j) = ipc_limited_job(32 * 1024)?;
+    let (client, server) = {
+        let r = ok(sys::channel_create_in(j), "a channel in the limited job")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ANSWERED.store(u64::MAX, Ordering::SeqCst);
+    SERVE_PORT.store(port, Ordering::SeqCst);
+    SERVE_CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    ensure_eq!(
+        call(client, 0, 7),
+        Ok(alloc::vec![7u8, 0, 0, 0, 0, 0, 0, 0]),
+        "a reply that fits"
+    );
+    let t0 = sys::clock_get();
+    let mut quota = alloc::vec![8u8, 0, 0, 0];
+    quota.extend_from_slice(&S::Quota.code().to_le_bytes());
+    ensure_eq!(
+        call(client, 1, 8),
+        Ok(quota),
+        "the reply the job could not queue is answered QUOTA, header only, under the request's txid"
+    );
+    ensure!(
+        sys::clock_get() - t0 < 1000,
+        "the answer comes at once, not after a timer"
+    );
+    ensure_eq!(
+        call(client, 0, 9),
+        Ok(alloc::vec![9u8, 0, 0, 0, 0, 0, 0, 0]),
+        "the connection stays: the next request is served"
+    );
+    let until = sys::clock_get() + 2000;
+    while ANSWERED.load(Ordering::SeqCst) != 1 && sys::clock_get() < until {
+        nap_ticks(5);
+    }
+    ensure_eq!(
+        ANSWERED.load(Ordering::SeqCst),
+        1,
+        "the runtime counted one refusal answered"
+    );
+    // a refused reply that carries a handle: the grant is undone (the server's copy is closed, so the end it kept sees PEER_CLOSED) and QUOTA is the answer
+    let mut quota = alloc::vec![10u8, 0, 0, 0];
+    quota.extend_from_slice(&S::Quota.code().to_le_bytes());
+    ensure_eq!(
+        call(client, 2, 10),
+        Ok(quota),
+        "a refused reply that carried a handle is answered QUOTA too"
+    );
+    let kept = KEPT.load(Ordering::SeqCst);
+    ensure!(kept != 0, "the server made the channel it granted");
+    ensure_eq!(
+        sys::object_wait(kept, sig::PEER_CLOSED, sys::clock_get() + 5000).status,
+        0,
+        "the grant was undone: the other end is closed"
+    );
+    sys::handle_close(kept);
+    // a client that writes and reads (reply id 0): its refused reply is answered the same way, on its queue
+    let req = [11u8, 0, 0, 0, 1, 0, 0, 0];
+    ensure_eq!(
+        st(sys::channel_write(
+            client,
+            req.as_ptr(),
+            req.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "a plain request"
+    );
+    ensure_eq!(
+        sys::object_wait(client, sig::READABLE, sys::clock_get() + 5000).status,
+        0,
+        "the answer arrives"
+    );
+    let mut rep = [0u8; 64];
+    let r = sys::channel_read(
+        client,
+        rep.as_mut_ptr(),
+        rep.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    ensure_eq!(st(r), Some(S::Ok), "read the answer");
+    let mut quota = alloc::vec![11u8, 0, 0, 0];
+    quota.extend_from_slice(&S::Quota.code().to_le_bytes());
+    ensure_eq!(
+        &rep[..r.a1],
+        &quota[..],
+        "QUOTA, header only, to a client that writes and reads"
+    );
+    ensure_eq!(
+        call(client, 0, 12),
+        Ok(alloc::vec![12u8, 0, 0, 0, 0, 0, 0, 0]),
+        "and the connection is served on"
+    );
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the server ends with its last connection"
+    );
+    sys::handle_close(t);
+    sys::handle_close(port);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// NR12 (OD420): the header-only reply a server writes when the kernel refuses its reply, for each `Frame` a server names, is a reply that the protocol's own decoder takes, under
+/// the request's txid, with the status the protocol has for the refusal (and no payload).
+fn a_refusal_frame_decodes_in_its_protocol() -> Outcome {
+    use rt::service::Frame;
+    let (q, m) = (S::Quota, S::NoMemory);
+    let b = Frame::File.refusal(7, q);
+    let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        (f.txid, f.status, f.payload.len()),
+        (7, proto::file::status::QUOTA, 0),
+        "file QUOTA"
+    );
+    let b = Frame::File.refusal(7, m);
+    let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
+    ensure_eq!((f.txid, f.status), (7, m.code()), "file NO_MEMORY");
+    ensure_eq!(
+        proto::net::decode_reply(&Frame::Net.refusal(8, q)).map(|r| (r.0, r.1, r.2.len())),
+        Some((8, proto::net::status::QUOTA, 0)),
+        "net QUOTA"
+    );
+    ensure_eq!(
+        proto::net::decode_reply(&Frame::Net.refusal(8, m)).map(|r| (r.0, r.1)),
+        Some((8, proto::net::status::NO_MEMORY)),
+        "net NO_MEMORY"
+    );
+    ensure_eq!(
+        proto::random::decode_reply(&Frame::Random.refusal(9, q)).map(|r| (r.0, r.1, r.2.len())),
+        Some((9, proto::random::status::NO_MEMORY, 0)),
+        "random"
+    );
+    let b = Frame::Memd.refusal(10, m);
+    let r = proto::memd::decode_reply(&b).ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(
+        (r.txid, r.status, r.payload.len()),
+        (10, proto::memd::status::NO_ROOM, 0),
+        "memd"
+    );
+    ensure_eq!(
+        proto::blk::decode_reply(&Frame::Blk.refusal(11, q)).map(|r| (r.0, r.1, r.2.len())),
+        Some((11, proto::blk::Status::NoMemory, 0)),
+        "blk"
+    );
+    ensure_eq!(
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, q)),
+        Some((12, proto::devmgr::Status::Quota)),
+        "devmgr QUOTA"
+    );
+    ensure_eq!(
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, m)),
+        Some((12, proto::devmgr::Status::NoMemory)),
+        "devmgr NO_MEMORY"
+    );
+    ensure_eq!(
+        proto::launch::decode_reply(&Frame::Launch.refusal(13, q)),
+        Some((13, q.code())),
+        "launch"
+    );
+    ensure_eq!(
+        proto::clock::decode_reply(&Frame::Clock.refusal(14, m)).map(|r| (r.0, r.1)),
+        Some((14, m.code())),
+        "clock"
+    );
+    Ok(())
+}
+
+/// NR12 (OD420): `Fs::write_all` against a server that answers a write OK with 0 bytes, or with more than it was given, fails with an I/O error and asks once: it does not loop for ever
+/// or slice past the data.
+fn a_write_the_server_answers_with_no_progress_is_an_io_error() -> Outcome {
+    static CH: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static MORE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn serve(_: usize) -> ! {
+        let ch = CH.load(Ordering::SeqCst);
+        let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+        loop {
+            sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+            let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            if r.status != 0 {
+                break;
+            }
+            let rid = r.a3 as u64;
+            let Ok(req) = proto::file::decode_request(&buf[..r.a1]) else {
+                break;
+            };
+            if ASKED.fetch_add(1, Ordering::SeqCst) >= 3 {
+                // (a client that asks again and again: the test fails by the count, not by a wait for ever)
+                break;
+            }
+            let a = if MORE.load(Ordering::SeqCst) != 0 {
+                req.payload.len() as u64 + 1
+            } else {
+                0
+            };
+            let reply = proto::file::Reply {
+                txid: req.txid,
+                status: 0,
+                a,
+                payload: &[],
+            }
+            .encode()
+            .unwrap();
+            rt::service::answer(ch, rid, &reply, &[]);
+        }
+        // (a server that ends closes its end: a call still waiting sees PEER_CLOSED, not a wait for ever)
+        sys::handle_close(ch);
+        sys::thread_exit(0)
+    }
+    ASKED.store(0, Ordering::SeqCst);
+    MORE.store(0, Ordering::SeqCst);
+    let (client, server) = channel()?;
+    CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    let mut fs = rt::fs::Fs::new(client);
+    let io = rt::fs::FsError::Status(proto::file::status::IO_ERROR);
+    let r = (|| -> Outcome {
+        ensure_eq!(fs.write_all(0, b"hello"), Err(io), "0 bytes with OK");
+        ensure_eq!(ASKED.load(Ordering::SeqCst), 1, "asked once");
+        MORE.store(1, Ordering::SeqCst);
+        ensure_eq!(
+            fs.write_all(0, b"hello"),
+            Err(io),
+            "more bytes than were given, with OK"
+        );
+        Ok(())
+    })();
+    sys::handle_close(client);
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(t);
+    r
+}
+
+/// NR12 (OD420, CONCURRENCY rule 4): `rt::io::write_all` on a socket whose job is at its queued-data limit returns QUOTA at the first refusal: one `socket_write`, no
+/// nap, no second try.
+fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
+    let (root, j) = ipc_limited_job(4096)?;
+    let (a, b) = {
+        let r = ok(sys::socket_create_in(j), "a socket in the limited job")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    // (NR14: a write refused for room while the reader holds unread bytes is SHOULD_WAIT; QUOTA at once is the case with nothing unread at the reader, so the job's limit is
+    // spent through a second pair, and `a`'s reader has nothing unread)
+    let (c, d) = {
+        let r = ok(
+            sys::socket_create_in(j),
+            "a second socket in the limited job",
+        )?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let data = alloc::vec![1u8; 32 * 1024];
+    let writes = || -> Option<u64> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                353,
+                rt::abi::syscall::SOCKET_WRITE,
+                0,
+                0,
+                0,
+            ],
+        );
+        (r.status == 0 && r.a1 as u64 != u64::MAX).then_some(r.a1 as u64)
+    };
+    // (the job's limit holds one write's worth: the first write is taken and the next is refused. What one refused `socket_write` costs the census is the figure
+    // to hold `write_all` to: the kernel may enter a call twice, a quiet path and a full one)
+    let chunk = data.len().min(rt::abi::limits::SOCKET_BUFFER);
+    ensure_eq!(
+        st(sys::socket_write(c, data.as_ptr(), chunk)),
+        Some(S::Ok),
+        "the first write is taken, through the second pair"
+    );
+    ensure_eq!(
+        st(sys::socket_write(c, data.as_ptr(), chunk)),
+        Some(S::ShouldWait),
+        "with bytes unread at the reader, the refusal for room is SHOULD_WAIT (NR14)"
+    );
+    let base = writes();
+    ensure_eq!(
+        st(sys::socket_write(a, data.as_ptr(), chunk)),
+        Some(S::Quota),
+        "with nothing unread at the reader, the next is refused for QUOTA"
+    );
+    let one_cost = writes().zip(base).map(|(y, x)| y - x);
+    let before = writes();
+    let t0 = sys::clock_get();
+    let r = rt::io::write_all(a, &data);
+    let took = sys::clock_get() - t0;
+    let after = writes();
+    ensure_eq!(r, Err(rt::io::IoError::Quota), "the refusal is the result");
+    ensure!(
+        took < 100,
+        "it fails at once, not after a wait of {took} ms"
+    );
+    match (before, after) {
+        (Some(x), Some(y)) => ensure_eq!(
+            Some(y - x),
+            one_cost,
+            "as many entries as one refused socket_write: no second try"
+        ),
+        _ => println!("a_write_all_refused_for_quota_fails_at_once_with_one_call: calls not counted, the census is off"),
+    }
+    for h in [a, b, c, d, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// NR12 (OD420): through `rt::direct`, a read of a file of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 48 pages, asked for in one `read` loop) makes progress and returns
+/// the file's bytes, with no retry to help it: a call covers the run of pages `fsd` says in the state page (`proto::file::RUN_PAGES_AT`: half the cap, 4 pages here; a call over 16 pages
+/// needs all 16 resident at once, and supplying the last of them drops the first, so it would be made again for ever: the hang of the epic gate's `a_direct_read_...`). The whole read runs in a thread with a deadline of its own: a read that never ends is
+/// this test's failure (the thread is interrupted), not a stall of the boot. And an interrupt of the thread that waits for a page the pager does not supply (`fsd` stopped) is
+/// the caller's: `Direct::read` returns INTERRUPTED, where it once swallowed it.
+fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -> Outcome {
+    static DIRECT: AtomicU64 = AtomicU64::new(0);
+    static RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static ALL_LEN: AtomicU64 = AtomicU64::new(0);
+    static ALL_DONE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn read_one_page(_: usize) -> ! {
+        // SAFETY: the pointer is of a `Direct` that the test keeps alive until this thread has ended.
+        let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
+        let mut out = [0u8; 4096];
+        let r = match d.read(0, &mut out) {
+            Ok(Some(n)) => n as i64,
+            Ok(None) => -1_000_000,
+            Err(e) => e as i64,
+        };
+        RESULT.store(r as u64, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    // (the whole file, in the longest reads `read` gives: the result is `ALL_DONE`, and `u64::MAX` for a read that failed)
+    extern "C" fn read_all(_: usize) -> ! {
+        // SAFETY: the pointers are of a `Direct` and of a buffer of `ALL_LEN` bytes that the test keeps alive until this thread has ended.
+        let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
+        // SAFETY: as above.
+        let all = unsafe {
+            core::slice::from_raw_parts_mut(
+                ALL.load(Ordering::SeqCst) as *mut u8,
+                ALL_LEN.load(Ordering::SeqCst) as usize,
+            )
+        };
+        let mut done = 0;
+        while done < all.len() {
+            match d.read(done as u64, &mut all[done..]) {
+                Ok(Some(n)) if n > 0 => done += n,
+                _ => {
+                    ALL_DONE.store(u64::MAX, Ordering::SeqCst);
+                    sys::thread_exit(0)
+                }
+            }
+            ALL_DONE.store(done as u64, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let Some(mut rig) = DiskRig::start("fsddirect")? else {
+        return Ok(());
+    };
+    const PAGES: usize = 48;
+    let (p, mut root, fj) = rig.fsd(&["CACHE_PAGES=8"])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(PAGES * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let mut a = root
+        .open(b"big", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
+    let mut all = alloc::vec![0u8; data.len()];
+    DIRECT.store(&direct as *const _ as u64, Ordering::SeqCst);
+    ALL.store(all.as_mut_ptr() as u64, Ordering::SeqCst);
+    ALL_LEN.store(all.len() as u64, Ordering::SeqCst);
+    ALL_DONE.store(0, Ordering::SeqCst);
+    let reader = new_thread(read_all, 0)?;
+    let ended = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 20_000);
+    if ended.status != 0 {
+        // (no end in 20 s: the read does not make progress; interrupt it, so that the buffer and the `Direct` it uses are not freed under it)
+        let at = ALL_DONE.load(Ordering::SeqCst);
+        sys::thread_interrupt(reader);
+        let stopped = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 5000);
+        ensure!(
+            stopped.status == 0,
+            "the reads make no progress ({at} of {} bytes in 20 s) and the reader does not end when interrupted",
+            all.len()
+        );
+        return Err(msg_at(line!()));
+    }
+    sys::handle_close(reader);
+    ensure_eq!(
+        ALL_DONE.load(Ordering::SeqCst),
+        all.len() as u64,
+        "every read of the file made progress"
+    );
+    ensure!(all == data, "the bytes are the file's");
+    // an interrupt: with the pager stopped, a thread reads page 0 (the oldest page the cap dropped, so not there) and waits for it
+    ok(sys::process_suspend(p), "suspend fsd")?;
+    DIRECT.store(&direct as *const _ as u64, Ordering::SeqCst);
+    RESULT.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(read_one_page, 0)?;
+    nap_ticks(200);
+    if RESULT.load(Ordering::SeqCst) != u64::MAX {
+        // (page 0 was resident, so the reader did not wait: end cleanly, then say so)
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::process_resume(p);
+        return Err(msg_at(line!()));
+    }
+    if let Err(d) = ok(sys::thread_interrupt(t), "thread_interrupt") {
+        sys::process_resume(p);
+        return Err(d);
+    }
+    let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::process_resume(p);
+    ensure_eq!(ended.status, 0, "the interrupted reader ended");
+    ensure_eq!(
+        RESULT.load(Ordering::SeqCst) as i64,
+        S::Interrupted.code() as i64,
+        "the interrupt is the reader's result, not swallowed and not made again"
+    );
+    sys::handle_close(t);
+    sys::handle_close(a.ch);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// CALL4 (OD421): a parent and its forked child call one server over the connection they share, at the same time, with no scheme of request ids between them
+/// (the fork's id prefixes and the clients' id ranges are gone): each call is answered by the reply id the kernel gave it, so each gets its own file's size back.
+fn a_forked_child_and_its_parent_call_one_server_with_no_id_scheme() -> Outcome {
+    let code = ctest_fork_case(b"calls", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork calls exits 0 (5: the parent got another's size, 11 to 99: the child did: 11 its start, 12 a size)"
+    );
+    Ok(())
+}
+
 /// VID4: two hundred fork children alive at once. `fork` is `process_clone_region` with SNAPSHOT into a new process, so this makes the same copy-on-write chain
 /// without the memory two hundred real C programs cost (a fork of `ctest` is refused with ENOMEM at 57 children on this boot's 256 MiB: its heap and stack are
 /// reserved for each): the one page is written between clones, so each child's snapshot is of the page as it was, and the parent's own page, written after all
@@ -54297,17 +59344,6 @@ fn fork_keeps_200_children_alive() -> Outcome {
     unmap_here(at);
     sys::handle_close(v);
     Ok(())
-}
-
-/// `process_clone_region` SNAPSHOT of `at`, asked again while it answers RETRY, bounded (as `snapshot_child` is).
-fn clone_region_again(me: u64, target: u64, at: u64) -> Ret {
-    let mut r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
-    let mut tries = 0;
-    while st(r) == Some(S::Retry) && tries < 1000 {
-        tries += 1;
-        r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
-    }
-    r
 }
 
 /// The word the counter's writer stores into, its address in the suite's own space, and whether it is to stop (`fork_while_writing_sees_one_instant`).
@@ -54362,7 +59398,7 @@ fn fork_while_writing_sees_one_instant() -> Outcome {
             kids.push(kid);
             let target = proc_create()?;
             targets.push(target);
-            let cloned = clone_region_again(me, target, at);
+            let cloned = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
             ensure_eq!(st(cloned), Some(S::Ok), "clone the region {i}");
             // SAFETY: as above.
             let after = unsafe { core::ptr::read_volatile(at as *const u64) };
@@ -54690,6 +59726,143 @@ fn a_launched_programs_job_may_not_make_a_job() -> Outcome {
 fn fork_in_a_threaded_process_is_refused() -> Outcome {
     let code = ctest_fork_case(b"threaded", u64::MAX)?;
     ensure_eq!(code, 0, "ctest fork threaded exits 0");
+    Ok(())
+}
+
+/// NR13 (1): a `fork` made at once after a detached thread ended succeeds the first time: the kernel's end of that thread (which frees its stack) is waited for
+/// on the thread's own handle before the regions are listed, so there is no list that names a stack gone by the time it is cloned, and no yield and look again.
+fn a_fork_after_threads_end_succeeds_first_time() -> Outcome {
+    let code = ctest_fork_case(b"forkrace", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork forkrace exits 0 (1: thread, 2: a fork was refused for something but the thread count, 3: that child, 4: no end to the thread count)"
+    );
+    Ok(())
+}
+
+/// NR13 (3): `waitpid(WCONTINUED)` for a stopped child waits for its RESUMED signal: another thread continues it after 300 ms and the wait costs under 60 system
+/// calls (a 10 ms poll would cost hundreds), with no deadline in the wait.
+fn waitpid_for_a_continue_waits_for_the_event() -> Outcome {
+    let code = ctest_fork_case(b"contwait", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork contwait exits 0 (2/3: the stop, 4: the thread, 5: the continue was not reported, 6: the wait made 60 system calls or more)"
+    );
+    Ok(())
+}
+
+/// NR13 (5), NR14: a stream write that the job's IPC-bytes quota refuses with nothing unread at the reader fails at once with `ENOBUFS`, where it napped 10 ms at a time
+/// for a second and then said `ENOMEM`: a job that may queue 12 KiB, spent through one pipe (non-blocking, which ends in EAGAIN, the room-refused SHOULD_WAIT), then a write to a second pipe.
+fn a_stream_write_at_the_ipc_quota_is_enobufs_at_once() -> Outcome {
+    let code = ctest_fork_case_in(b"pipequota", u64::MAX, Some(12 * 1024))?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork pipequota exits 0 (1: pipe, 2: the first pipe took nothing, 3: the error was not ENOBUFS, 4: the refusal took 500 ms or more, 5: the first pipe never refused, 6: its refusal was not EAGAIN, 7: the second pipe took the bytes)"
+    );
+    Ok(())
+}
+
+/// NR13 (4): `sigwait` returns on a `raise` from another thread, 300 ms later, with no 10 ms tick: under 60 system calls (a tick costs hundreds over 300 ms).
+fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
+    let code = ctest_fork_case(b"sigwaitevent", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork sigwaitevent exits 0 (1: the thread, 2: sigwait did not return the raised signal, 3: the wait made 60 system calls or more)"
+    );
+    // (a blocked alarm is an event too: nothing but the timer's expiry wakes this wait)
+    let code = ctest_fork_case(b"alarmwait", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork alarmwait exits 0 (1: block, 2: sigwait did not return SIGALRM)"
+    );
+    Ok(())
+}
+
+/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `kill` of a pid that is no child goes to the shell, which here answers
+/// after 31 s (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and `kill` then succeeds.
+fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (shell, theirs) = channel()?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), b"shellwait".to_vec()],
+        roles: vec![(Role::ServiceSpawn, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    let r = (|| -> Outcome {
+        let w = sys::object_wait(
+            shell,
+            signals::READABLE | signals::PEER_CLOSED,
+            sys::clock_get() + 60_000,
+        );
+        ensure_eq!(w.status, 0, "the program's request");
+        let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
+        let rd = sys::channel_read(shell, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(rd.status, 0, "the request is read");
+        let Ok(proto::spawn::Message::Signal { txid, .. }) =
+            proto::spawn::decode_message(&buf[..rd.a1])
+        else {
+            return Err(msg_at(line!()));
+        };
+        // (past the 30 s the library used to wait: the program is still there, waiting)
+        nap(31_000)?;
+        let alive = sys::object_signals(p).a1 as u32 & signals::TERMINATED == 0;
+        ensure!(
+            alive,
+            "the program gave up its call before the shell answered"
+        );
+        let m = proto::spawn::encode_reply(txid, 0, 0);
+        ensure_eq!(
+            rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
+            0,
+            "the reply"
+        );
+        wait_ended(p, 20_000)?;
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            0,
+            "kill succeeded: the call was answered"
+        );
+        Ok(())
+    })();
+    if r.is_err() {
+        sys::job_kill(j, -1);
+    }
+    sys::handle_close(p);
+    sys::handle_close(shell);
+    let _ = job_settled_within(j, R::Processes, 0, 30_000);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r
+}
+
+/// NR13 (2): two processes that open one new named semaphore at once both find it initialised: it is published whole (made under a name of its own and renamed
+/// onto the name without replacing), so no opener waits for a creator.
+fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome {
+    let code = ctest_fork_case(b"semrace", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork semrace exits 0 (1: the open, 2: the value it found was not the one it was made with, 3: the sum of the takes, 4: gate, 100+: that child)"
+    );
     Ok(())
 }
 
@@ -55484,7 +60657,8 @@ fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_va
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;
@@ -56197,8 +61371,6 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
 
 #[path = "../net_tests.rs"]
 mod net_tests;
-#[path = "../request_ids_tests.rs"]
-mod request_ids_tests;
 #[path = "../stream_proto.rs"]
 mod stream_proto;
 
@@ -57188,6 +62360,239 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     }
     checks?;
     ended
+}
+
+/// The commit drained: VMOs of 32 MiB, then of a megabyte, then of a page, made in job `j` until the machine's commit ledger has no page left to promise
+/// (`threads_until_the_commit_runs_out_get_no_memory`'s step 2). `vmos` is made before the drain (no page of the suite's own is touched for the first time
+/// while the frames are out); the count made, or the odd status that ended it.
+fn drain_the_commit(j: u64, vmos: &mut [u64]) -> Result<usize, Option<S>> {
+    let mut nv = 0usize;
+    for pages in [8192u64, 256, 1] {
+        while nv < vmos.len() {
+            let v = sys::vmo_create_in(pages, j);
+            match st(v) {
+                Some(S::Ok) => {
+                    vmos[nv] = v.a1 as u64;
+                    nv += 1;
+                }
+                Some(S::NoMemory) => break,
+                other => return Err(other),
+            }
+        }
+    }
+    Ok(nv)
+}
+
+/// The gate the sleepers of the two tests below wait on (an event, signal bit 24), the number that have reached it, and what each futex wait answered (+ 1; 0:
+/// still asleep).
+static NM_GATE: AtomicU64 = AtomicU64::new(0);
+static NM_PARKED: AtomicU64 = AtomicU64::new(0);
+static NM_NEXT: AtomicU64 = AtomicU64::new(0);
+const NM_THREADS: usize = 200;
+static NM_WORDS: [AtomicU32; NM_THREADS] = [const { AtomicU32::new(0) }; NM_THREADS];
+static NM_RESULT: [AtomicU64; NM_THREADS] = [const { AtomicU64::new(0) }; NM_THREADS];
+
+/// A thread that parks at the gate, and then sleeps on a futex word of its own (200 threads, 200 futexes).
+extern "C" fn nm_sleeper(_arg: u64, _tid: u64) -> ! {
+    let i = NM_NEXT.fetch_add(1, Ordering::SeqCst) as usize;
+    NM_PARKED.fetch_add(1, Ordering::SeqCst);
+    sys::object_wait(
+        NM_GATE.load(Ordering::SeqCst),
+        1 << 24,
+        sys::clock_get() + SLOW_MS,
+    );
+    let r = sys::futex_wait(NM_WORDS[i].as_ptr(), 0, sys::clock_get() + SLOW_MS);
+    NM_RESULT[i].store(r.status as u64 + 1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// NR10 (F3, SYSCALLS "futex_wait"): a futex sleeper is queued with no allocation, so the call is never refused for memory. With the machine's commit
+/// drained (no page left to promise, the kernel on its reserve alone), 200 threads that were parked at a gate each sleep on a futex of their own: every one
+/// is queued (`debug_stat` 412 counts the sleepers in the table), none answered, and once the memory is back a wake of each ends its wait with OK.
+fn futex_wait_never_answers_no_memory() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let gate = event()?;
+    NM_GATE.store(gate, Ordering::SeqCst);
+    NM_PARKED.store(0, Ordering::SeqCst);
+    NM_NEXT.store(0, Ordering::SeqCst);
+    for r in &NM_RESULT {
+        r.store(0, Ordering::SeqCst);
+    }
+    let mut ts = Vec::new();
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut nv = 0usize;
+    let mut asleep = 0u64;
+    let mut early = 0usize;
+    let mut drained: Result<usize, Option<S>> = Ok(0);
+    let rec = rt::SpawnArgs {
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(nm_sleeper)
+    };
+    let me = me()?;
+    let r = (|| -> Outcome {
+        for i in 0..NM_THREADS {
+            let t = sys::thread_spawn(me, &rec);
+            ensure!(t.status == 0, "thread_spawn {i}: status {}", t.status);
+            ts.push(t.a1 as u64);
+        }
+        let t0 = sys::clock_get();
+        while NM_PARKED.load(Ordering::SeqCst) < NM_THREADS as u64 {
+            ensure!(
+                sys::clock_get() < t0 + SLOW_MS,
+                "{} of {NM_THREADS} at the gate",
+                NM_PARKED.load(Ordering::SeqCst)
+            );
+            nap(2)?;
+        }
+        nap(5)?;
+        let before = sys::debug_stat(412);
+        // the commit drained, then the gate opened: no page of the suite's own is touched while the frames are out
+        drained = drain_the_commit(j, &mut vmos);
+        if let Ok(n) = drained {
+            nv = n;
+            sys::event_signal(gate, 0, 1 << 24);
+            let t1 = sys::clock_get();
+            while sys::clock_get() < t1 + 60_000 {
+                asleep = sys::debug_stat(412).saturating_sub(before);
+                if asleep >= NM_THREADS as u64 {
+                    break;
+                }
+            }
+            early = NM_RESULT
+                .iter()
+                .filter(|r| r.load(Ordering::SeqCst) != 0)
+                .count();
+        }
+        Ok(())
+    })();
+    // the memory back before anything else (a failure message needs pages of its own)
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    // wake each sleeper (a word of its own), then see what each answered
+    for w in &NM_WORDS {
+        sys::futex_wake(w.as_ptr(), 1);
+    }
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(gate);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r?;
+    ensure!(drained.is_ok(), "the commit drain: {drained:?}");
+    ensure!(
+        nv < vmos.len(),
+        "{nv} VMOs of 32 MiB and the frames are not out"
+    );
+    ensure_eq!(
+        early,
+        0,
+        "futex waits that ended while the memory was out (NO_MEMORY would end one at once)"
+    );
+    ensure!(
+        asleep >= NM_THREADS as u64,
+        "{asleep} of {NM_THREADS} futex sleepers were queued with the memory out"
+    );
+    joined?;
+    for (i, r) in NM_RESULT.iter().enumerate() {
+        ensure_eq!(
+            r.load(Ordering::SeqCst),
+            1,
+            "the answer of sleeper {i} to its wake (OK + 1)"
+        );
+    }
+    Ok(())
+}
+
+/// The mutex of `a_mutex_under_memory_pressure_sleeps` and the count of the threads that went through it.
+static NM_MUTEX: rt::sync::Mutex<u64> = rt::sync::Mutex::new(0);
+
+/// A thread that parks at the gate and then takes the mutex, adds one and lets go.
+extern "C" fn nm_locker(_arg: u64, _tid: u64) -> ! {
+    NM_PARKED.fetch_add(1, Ordering::SeqCst);
+    sys::object_wait(
+        NM_GATE.load(Ordering::SeqCst),
+        1 << 24,
+        sys::clock_get() + SLOW_MS,
+    );
+    *NM_MUTEX.lock() += 1;
+    sys::thread_exit(0)
+}
+
+/// NR10 (F3): a contended `rt` mutex sleeps with no room, instead of spinning on a refusal. The suite holds the mutex, 16 threads wait at a gate and then
+/// take it, the machine's commit is drained, and the gate opens: every one of the 16 is asleep in the futex table (`debug_stat` 412, the sleeper count,
+/// which a spinning waiter would not raise) with the memory out, and when the memory is back and the suite lets go all 16 get through.
+fn a_mutex_under_memory_pressure_sleeps() -> Outcome {
+    const WAITERS: u64 = 16;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let gate = event()?;
+    NM_GATE.store(gate, Ordering::SeqCst);
+    NM_PARKED.store(0, Ordering::SeqCst);
+    let mut ts = Vec::new();
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
+    let mut nv = 0usize;
+    let mut asleep = 0u64;
+    let mut drained: Result<usize, Option<S>> = Ok(0);
+    let rec = rt::SpawnArgs {
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(nm_locker)
+    };
+    let me = me()?;
+    let mut held = Some(NM_MUTEX.lock());
+    let r = (|| -> Outcome {
+        for i in 0..WAITERS {
+            let t = sys::thread_spawn(me, &rec);
+            ensure!(t.status == 0, "thread_spawn {i}: status {}", t.status);
+            ts.push(t.a1 as u64);
+        }
+        let t0 = sys::clock_get();
+        while NM_PARKED.load(Ordering::SeqCst) < WAITERS {
+            ensure!(
+                sys::clock_get() < t0 + SLOW_MS,
+                "{} of {WAITERS} at the gate",
+                NM_PARKED.load(Ordering::SeqCst)
+            );
+            nap(2)?;
+        }
+        nap(5)?;
+        let before = sys::debug_stat(412);
+        drained = drain_the_commit(j, &mut vmos);
+        if let Ok(n) = drained {
+            nv = n;
+            sys::event_signal(gate, 0, 1 << 24);
+            let t1 = sys::clock_get();
+            while sys::clock_get() < t1 + 60_000 {
+                asleep = sys::debug_stat(412).saturating_sub(before);
+                if asleep >= WAITERS {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })();
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    held.take(); // (let go: the sleepers pass the lock on one by one)
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(gate);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r?;
+    ensure!(drained.is_ok(), "the commit drain: {drained:?}");
+    ensure!(
+        nv < vmos.len(),
+        "{nv} VMOs of 32 MiB and the frames are not out"
+    );
+    ensure!(
+        asleep >= WAITERS,
+        "{asleep} of {WAITERS} lock waiters were asleep in the futex table with the memory out"
+    );
+    joined?;
+    ensure_eq!(*NM_MUTEX.lock(), WAITERS, "the threads that took the lock");
+    *NM_MUTEX.lock() = 0;
+    Ok(())
 }
 
 /// Write `buf` to channel end `x` until a write is refused: how many went, and `None` when the channel filled after one at least (SHOULD_WAIT),
@@ -58394,7 +63799,7 @@ extern "C" fn bench_call_server(arg: usize) -> ! {
         if r.status != 0 {
             break;
         }
-        sys::channel_write(ch, buf.as_ptr(), r.a1, core::ptr::null(), 0);
+        sys::channel_reply(ch, r.a3 as u64, buf.as_ptr(), r.a1, core::ptr::null(), 0);
     }
     sys::thread_exit(0)
 }
@@ -59984,7 +65389,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     held.0.push(src);
     ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
     ensure_eq!(
-        st(retrying(|| sys::pager_supply(pager, pv, 0, 4096, src, 0))),
+        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
         Some(S::Ok),
         "pager_supply over N mappers"
     );
@@ -59994,7 +65399,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     )?;
     ensure_eq!(x[0], 3, "the supplied page");
     ok(sys::vmo_write(pv, 0, [4u8].as_ptr(), 1), "dirty the page")?;
-    let r = retrying(|| sys::pager_writeback_begin(pager, pv, 0, 4096));
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
     ensure_eq!(
         (r.status, r.a1),
         (0, 1),
@@ -60604,7 +66009,7 @@ pub fn app_main() -> i32 {
             "buffers_are_validated_before_a_read",
             buffers_are_validated_before_a_read,
         ),
-        ("channel_txid_read", channel_txid_read),
+        ("a_plain_message_with_a_txid_wakes_no_call", a_plain_message_with_a_txid_wakes_no_call),
         ("channel_peer_closed", channel_peer_closed),
         ("registers_survive_a_syscall", registers_survive_a_syscall),
         (
@@ -60712,6 +66117,14 @@ pub fn app_main() -> i32 {
             a_failed_copy_of_a_reply_puts_it_back_with_its_handles,
         ),
         (
+            "a_reply_never_enters_the_callers_queue",
+            a_reply_never_enters_the_callers_queue,
+        ),
+        (
+            "a_killed_caller_leaves_nothing_queued",
+            a_killed_caller_leaves_nothing_queued,
+        ),
+        (
             "reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent",
             reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent,
         ),
@@ -60726,6 +66139,34 @@ pub fn app_main() -> i32 {
         (
             "a_big_message_is_copied_outside_the_lock",
             a_big_message_is_copied_outside_the_lock,
+        ),
+        (
+            "a_put_back_message_wakes_a_second_reader_to_take_it",
+            a_put_back_message_wakes_a_second_reader_to_take_it,
+        ),
+        (
+            "a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel",
+            a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel,
+        ),
+        (
+            "a_vmo_write_over_absent_pages_asks_the_pager_once",
+            a_vmo_write_over_absent_pages_asks_the_pager_once,
+        ),
+        (
+            "a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides",
+            a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides,
+        ),
+        (
+            "a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call",
+            a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call,
+        ),
+        (
+            "a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel",
+            a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel,
+        ),
+        (
+            "a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_the_call",
+            a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_the_call,
         ),
         (
             "programs_are_placed_at_random",
@@ -61026,12 +66467,12 @@ pub fn app_main() -> i32 {
         ("a_requeued_sleeper_is_not_put_back_by_an_event", a_requeued_sleeper_is_not_put_back_by_an_event),
         ("shared_pi_owner_death", shared_pi_owner_death),
         (
-            "a_shared_pi_lock_whose_word_keeps_changing_answers_retry",
-            a_shared_pi_lock_whose_word_keeps_changing_answers_retry,
+            "a_shared_pi_lock_passed_among_three_processes_never_refuses",
+            a_shared_pi_lock_passed_among_three_processes_never_refuses,
         ),
         (
-            "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
-            pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing,
+            "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
+            pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock,
         ),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
@@ -61407,16 +66848,29 @@ pub fn app_main() -> i32 {
         ),
         ("memfsd_rights_only_shrink", memfsd_rights_only_shrink),
         ("memfsd_protocol_violations", memfsd_protocol_violations),
-        ("request_ids_memfsd", request_ids_tests::request_ids_memfsd),
-        ("request_ids_registry", request_ids_tests::request_ids_registry),
-        ("request_ids_launcher", request_ids_tests::request_ids_launcher),
-        ("request_ids_devmgr", request_ids_tests::request_ids_devmgr),
-        ("request_ids_fsd", request_ids_tests::request_ids_fsd),
-        ("request_ids_consoled", request_ids_tests::request_ids_consoled),
-        ("request_ids_are_charged_to_the_account", request_ids_tests::request_ids_are_charged_to_the_account),
         (
             "registry_publish_open_unavailable_and_views",
             registry_publish_open_unavailable_and_views,
+        ),
+        (
+            "an_open_of_a_service_not_started_waits_for_it",
+            an_open_of_a_service_not_started_waits_for_it,
+        ),
+        (
+            "a_client_reconnects_across_a_restart_with_no_retry",
+            a_client_reconnects_across_a_restart_with_no_retry,
+        ),
+        (
+            "an_open_of_a_hidden_name_is_not_found_at_once",
+            an_open_of_a_hidden_name_is_not_found_at_once,
+        ),
+        (
+            "a_full_listener_holds_the_open",
+            a_full_listener_holds_the_open,
+        ),
+        (
+            "unpublish_closes_waiting_opens",
+            unpublish_closes_waiting_opens,
         ),
         (
             "memfsd_accounts_confine_a_client",
@@ -61660,12 +67114,52 @@ pub fn app_main() -> i32 {
             a_store_and_a_copy_during_a_snapshot_walk_wait_for_it,
         ),
         (
+            "a_snapshot_whose_source_changes_while_it_is_made_succeeds",
+            a_snapshot_whose_source_changes_while_it_is_made_succeeds,
+        ),
+        (
             "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
             a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
         ),
         (
             "killed_fence_sleeper_leaves_the_family_list",
             killed_fence_sleeper_leaves_the_family_list,
+        ),
+        (
+            "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
+            a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace,
+        ),
+        (
+            "an_unmap_held_off_by_a_replace_waits_and_succeeds",
+            an_unmap_held_off_by_a_replace_waits_and_succeeds,
+        ),
+        (
+            "a_map_into_a_range_being_replaced_waits_for_the_replace",
+            a_map_into_a_range_being_replaced_waits_for_the_replace,
+        ),
+        (
+            "a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping",
+            a_fault_on_a_range_being_replaced_waits_and_sees_the_new_mapping,
+        ),
+        (
+            "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
+            a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it,
+        ),
+        (
+            "a_protect_held_off_by_a_replace_waits_and_succeeds",
+            a_protect_held_off_by_a_replace_waits_and_succeeds,
+        ),
+        (
+            "a_replace_held_off_by_an_unmap_waits_and_succeeds",
+            a_replace_held_off_by_an_unmap_waits_and_succeeds,
+        ),
+        (
+            "a_holder_of_a_range_runs_at_its_waiters_priority",
+            a_holder_of_a_range_runs_at_its_waiters_priority,
+        ),
+        (
+            "a_replace_over_a_killed_unmappers_regions_takes_them_over",
+            a_replace_over_a_killed_unmappers_regions_takes_them_over,
         ),
         (
             "process_map_takes_windows_in_slices",
@@ -61724,8 +67218,20 @@ pub fn app_main() -> i32 {
             job_set_sched_caps_the_subtree_and_no_other_thread,
         ),
         (
-            "a_decommit_under_way_refuses_the_calls_that_would_race_it",
-            a_decommit_under_way_refuses_the_calls_that_would_race_it,
+            "a_decommit_under_way_holds_off_a_second_decommit",
+            a_decommit_under_way_holds_off_a_second_decommit,
+        ),
+        (
+            "a_decommit_under_way_holds_off_a_set_size",
+            a_decommit_under_way_holds_off_a_set_size,
+        ),
+        (
+            "a_decommit_under_way_holds_off_a_child",
+            a_decommit_under_way_holds_off_a_child,
+        ),
+        (
+            "a_decommit_runs_at_the_priority_of_the_call_it_holds_off",
+            a_decommit_runs_at_the_priority_of_the_call_it_holds_off,
         ),
         (
             "a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing",
@@ -61780,12 +67286,72 @@ pub fn app_main() -> i32 {
             fork_shares_file_offsets,
         ),
         (
+            "an_interrupted_file_call_resumes",
+            an_interrupted_file_call_resumes,
+        ),
+        (
+            "a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone",
+            a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone,
+        ),
+        (
+            "a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection",
+            a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection,
+        ),
+        (
+            "a_refusal_frame_decodes_in_its_protocol",
+            a_refusal_frame_decodes_in_its_protocol,
+        ),
+        (
+            "a_write_the_server_answers_with_no_progress_is_an_io_error",
+            a_write_the_server_answers_with_no_progress_is_an_io_error,
+        ),
+        (
+            "a_write_all_refused_for_quota_fails_at_once_with_one_call",
+            a_write_all_refused_for_quota_fails_at_once_with_one_call,
+        ),
+        (
+            "a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt",
+            a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt,
+        ),
+        (
+            "a_forked_child_and_its_parent_call_one_server_with_no_id_scheme",
+            a_forked_child_and_its_parent_call_one_server_with_no_id_scheme,
+        ),
+        (
             "killing_a_fork_child_leaks_nothing",
             killing_a_fork_child_leaks_nothing,
         ),
         (
+            "a_resume_raises_resumed_and_an_edge_binding_hears_it_once",
+            a_resume_raises_resumed_and_an_edge_binding_hears_it_once,
+        ),
+        (
             "fork_in_a_threaded_process_is_refused",
             fork_in_a_threaded_process_is_refused,
+        ),
+        (
+            "waitpid_for_a_continue_waits_for_the_event",
+            waitpid_for_a_continue_waits_for_the_event,
+        ),
+        (
+            "a_stream_write_at_the_ipc_quota_is_enobufs_at_once",
+            a_stream_write_at_the_ipc_quota_is_enobufs_at_once,
+        ),
+        (
+            "sigwait_waits_for_the_raise_with_no_tick",
+            sigwait_waits_for_the_raise_with_no_tick,
+        ),
+        (
+            "a_shell_call_waits_past_30_seconds_for_its_reply",
+            a_shell_call_waits_past_30_seconds_for_its_reply,
+        ),
+        (
+            "a_fork_after_threads_end_succeeds_first_time",
+            a_fork_after_threads_end_succeeds_first_time,
+        ),
+        (
+            "two_processes_opening_one_new_named_semaphore_both_see_it_whole",
+            two_processes_opening_one_new_named_semaphore_both_see_it_whole,
         ),
         (
             "a_c_program_passes_linux_sized_arguments",
@@ -62054,6 +67620,26 @@ pub fn app_main() -> i32 {
             a_full_machine_drops_cache_before_refusing,
         ),
         (
+            "a_memory_pressure_drop_holds_off_the_calls_that_would_race_it",
+            a_memory_pressure_drop_holds_off_the_calls_that_would_race_it,
+        ),
+        (
+            "a_supply_held_off_part_way_waits_and_finishes",
+            a_supply_held_off_part_way_waits_and_finishes,
+        ),
+        (
+            "a_supply_held_off_by_a_decommit_waits_and_finishes",
+            a_supply_held_off_by_a_decommit_waits_and_finishes,
+        ),
+        (
+            "a_supplier_killed_in_its_wait_wakes_the_sources_sleepers",
+            a_supplier_killed_in_its_wait_wakes_the_sources_sleepers,
+        ),
+        (
+            "a_suspended_supplier_does_not_keep_the_source_marked",
+            a_suspended_supplier_does_not_keep_the_source_marked,
+        ),
+        (
             "a_dirty_mapped_page_is_never_dropped",
             a_dirty_mapped_page_is_never_dropped,
         ),
@@ -62175,6 +67761,26 @@ pub fn app_main() -> i32 {
         (
             "thread_interrupt_ends_a_channel_call",
             thread_interrupt_ends_a_channel_call,
+        ),
+        (
+            "an_unread_request_is_withdrawn_with_its_handles",
+            an_unread_request_is_withdrawn_with_its_handles,
+        ),
+        (
+            "an_interrupted_call_after_the_read_answers_interrupted_with_its_id",
+            an_interrupted_call_after_the_read_answers_interrupted_with_its_id,
+        ),
+        (
+            "an_interrupted_call_is_resumed_and_gets_its_reply",
+            an_interrupted_call_is_resumed_and_gets_its_reply,
+        ),
+        (
+            "a_fifth_interrupted_call_abandons_the_oldest",
+            a_fifth_interrupted_call_abandons_the_oldest,
+        ),
+        (
+            "closing_the_channel_abandons_its_parked_calls",
+            closing_the_channel_abandons_its_parked_calls,
         ),
         (
             "thread_interrupt_before_the_wait_is_not_lost",
@@ -62324,6 +67930,14 @@ pub fn app_main() -> i32 {
             stream_proto::a_client_at_quota_stalls_only_itself,
         ),
         (
+            "a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota",
+            stream_proto::a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota,
+        ),
+        (
+            "a_writer_at_the_readers_quota_waits_for_its_read",
+            stream_proto::a_writer_at_the_readers_quota_waits_for_its_read,
+        ),
+        (
             "one_socket_two_one_shot_bindings",
             stream_proto::one_socket_two_one_shot_bindings,
         ),
@@ -62381,7 +67995,31 @@ pub fn app_main() -> i32 {
             net_tests::net_fetch_from_a_host_server,
         ),
         ("net_httpd_for_the_host", net_tests::net_httpd_for_the_host),
+        (
+            "consoled_holds_a_stalled_clients_lines_until_it_reads",
+            consoled_holds_a_stalled_clients_lines_until_it_reads,
+        ),
+        (
+            "consoled_drops_and_counts_what_a_spent_quota_refuses",
+            consoled_drops_and_counts_what_a_spent_quota_refuses,
+        ),
+        (
+            "a_hangup_ends_the_console_when_the_foreground_has_ended",
+            a_hangup_ends_the_console_when_the_foreground_has_ended,
+        ),
+        (
+            "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
+            sh_reports_no_memory_when_it_cannot_watch_a_pipe,
+        ),
         ("idle_netd_does_not_wake", net_tests::idle_netd_does_not_wake),
+        (
+            "net_a_stream_at_its_clients_quota_resumes_when_the_client_reads",
+            net_tests::net_a_stream_at_its_clients_quota_resumes_when_the_client_reads,
+        ),
+        (
+            "net_a_client_with_no_quota_left_is_reset_not_retried",
+            net_tests::net_a_client_with_no_quota_left_is_reset_not_retried,
+        ),
         (
             "net_dropped_streams_give_their_reservations_back",
             net_tests::net_dropped_streams_give_their_reservations_back,
@@ -62393,6 +68031,10 @@ pub fn app_main() -> i32 {
         (
             "net_streams_over_loopback",
             net_tests::net_streams_over_loopback,
+        ),
+        (
+            "a_net_call_with_no_deadline_waits_for_the_stack",
+            net_tests::a_net_call_with_no_deadline_waits_for_the_stack,
         ),
         (
             "net_stream_quotas_and_bad_handles",
@@ -62440,7 +68082,6 @@ pub fn app_main() -> i32 {
             "net_udp_echo_through_hostfwd",
             net_tests::net_udp_echo_through_hostfwd,
         ),
-        ("net_request_ids", net_tests::net_request_ids),
         ("net_stream_cookies", net_tests::net_stream_cookies),
         (
             "net_listener_is_told_when_room_returns",
@@ -62494,6 +68135,14 @@ pub fn app_main() -> i32 {
             threads_until_the_commit_runs_out_get_no_memory,
         ),
         (
+            "futex_wait_never_answers_no_memory",
+            futex_wait_never_answers_no_memory,
+        ),
+        (
+            "a_mutex_under_memory_pressure_sleeps",
+            a_mutex_under_memory_pressure_sleeps,
+        ),
+        (
             "user_memory_is_refused_before_the_kernel_runs_dry",
             user_memory_is_refused_before_the_kernel_runs_dry,
         ),
@@ -62520,6 +68169,18 @@ pub fn app_main() -> i32 {
         (
             "a_job_policy_denies_a_kind_to_the_job_and_below",
             a_job_policy_denies_a_kind_to_the_job_and_below,
+        ),
+        (
+            "a_job_that_may_not_make_code_cannot_make_code",
+            a_job_that_may_not_make_code_cannot_make_code,
+        ),
+        (
+            "a_job_under_the_policy_cannot_run_what_it_wrote",
+            a_job_under_the_policy_cannot_run_what_it_wrote,
+        ),
+        (
+            "a_sealed_child_is_charged_what_it_owns",
+            a_sealed_child_is_charged_what_it_owns,
         ),
         ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
         (
@@ -62862,7 +68523,7 @@ pub fn app_main() -> i32 {
         "a_c_program_passes_linux_sized_arguments",
         "a_server_out_of_memory_refuses_and_lives",
         "a_c_programs_mmap_rounds_leak_no_objects",
-        "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+        "pi_lock_and_unlock_against_a_word_that_keeps_changing_finish_and_a_deadline_ends_the_lock",
         "fenced_writers_wake_at_the_walks_end_on_four_harts",
         "channel_call_takes_two_sections",
         "diagnostics_take_no_global_lock",
@@ -63034,7 +68695,7 @@ fn rr_serve_one(pager: u64, ch: u64, v: u64) -> Result<u64, Detail> {
         Some(S::Ok),
         "fill"
     );
-    let r = pager_supply_again(pager, v, off, 4096, src, 0);
+    let r = sys::pager_supply(pager, v, off, 4096, src, 0);
     sys::handle_close(src);
     ensure_eq!(st(r), Some(S::Ok), "supply");
     Ok(off / 4096)
@@ -63242,7 +68903,7 @@ fn a_stalled_pager_holds_only_its_request() -> Outcome {
         "fill"
     );
     ensure_eq!(
-        st(pager_supply_again(pager, v, 0, 4096, src, 0)),
+        st(sys::pager_supply(pager, v, 0, 4096, src, 0)),
         Some(S::Ok),
         "a supply for a closed request"
     );
@@ -63382,7 +69043,7 @@ fn a_long_read_is_a_sequence_of_requests() -> Outcome {
             Some(S::Ok),
             "fill"
         );
-        let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+        let r = sys::pager_supply(pager, v, p * 4096, 4096, src, 0);
         sys::handle_close(src);
         ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
         Ok(())
@@ -63401,7 +69062,14 @@ fn a_long_read_is_a_sequence_of_requests() -> Outcome {
         sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
         "bind the pager's channel",
     )?;
-    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let mut core = Core::<()>::new(
+        port,
+        svc::DEFAULT_LIMITS,
+        64,
+        0,
+        1000,
+        rt::service::Frame::Short,
+    );
     let mut a = Reader::start(
         v,
         0,
@@ -63611,7 +69279,14 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
         sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
         "bind the pager's channel",
     )?;
-    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let mut core = Core::<()>::new(
+        port,
+        svc::DEFAULT_LIMITS,
+        64,
+        0,
+        1000,
+        rt::service::Frame::Short,
+    );
     let img = ImageRef {
         vmo: v,
         offset: 0,
@@ -63663,7 +69338,7 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
                         Some(S::Ok),
                         "fill"
                     );
-                    let r = pager_supply_again(pager, v, p * 4096, 4096, src, 0);
+                    let r = sys::pager_supply(pager, v, p * 4096, 4096, src, 0);
                     sys::handle_close(src);
                     ensure_eq!(st(r), Some(S::Ok), "supply page {p}");
                 }

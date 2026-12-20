@@ -124,6 +124,11 @@ impl TrapFrame {
     }
 
     /// Put syscall results in a0 (and a1, a2 when given).
+    /// The third result register, `a3` (CALL2: `channel_read` returns the reply id of the request it read, 0 for a plain message; no other call writes it).
+    pub fn set_a3(&mut self, v: u64) {
+        self.x[13] = v;
+    }
+
     pub fn set_return(&mut self, a0: u64, a1: Option<u64>, a2: Option<u64>) {
         self.x[10] = a0;
         if let Some(v) = a1 {
@@ -875,7 +880,9 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
             }
         });
     } else {
-        if switch {
+        // (not over the idle thread, as the timer's and the IPI's: its pass may hold a VMO with no thread to lend to across its points (NR2), and its loop makes the
+        // switch itself as soon as the pass is over, `thread::idle_interrupted`)
+        if switch && !crate::thread::idle_interrupted() {
             crate::thread::reschedule_this_hart();
         }
         crate::heap::service();

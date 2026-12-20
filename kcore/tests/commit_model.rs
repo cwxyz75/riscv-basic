@@ -77,6 +77,28 @@ impl World {
         self.jobs.credit_own(Own::Heap, g);
     }
 
+    /// The kernel bytes (index leaves) job `j` is charged.
+    fn bytes(&self, j: usize) -> u64 {
+        self.jobs
+            .usage(self.job_ids[j])
+            .unwrap()
+            .get(Resource::KernelBytes)
+    }
+
+    /// Limit job `j`'s kernel bytes to `bytes` (what it holds above is not an error: later charges fail).
+    fn set_kernel_bytes_limit(&mut self, j: usize, bytes: u64) {
+        self.jobs
+            .set_limits(
+                self.job_ids[j],
+                Limits {
+                    pages: JOB_PAGES[j],
+                    kernel_bytes: bytes,
+                    ..Limits::UNLIMITED
+                },
+            )
+            .unwrap();
+    }
+
     fn usage(&self, j: usize) -> u64 {
         self.jobs
             .usage(self.job_ids[j])
@@ -738,37 +760,28 @@ fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refu
     }
 }
 
-/// OSP4 part 2 re-review: a SNAPSHOT of a source that hangs under a hidden node with no page of its own reuses that node; if the source gains a page
-/// between the prepare and the attach the attach would need a new node, which the prepare neither paid nor reserved for. `child_attach_paid` refuses
-/// it (BUSY, RETRY at the call) with nothing changed, and the prepared child goes with nothing left charged.
-#[test]
-fn a_snapshot_whose_choice_of_node_changed_in_the_window_is_refused_and_leaves_nothing() {
+/// A world with a source of 8 pages (two committed) and a first SNAPSHOT of it attached, so that the source hangs under a hidden node with no page of its own: the next
+/// SNAPSHOT prepared reuses that node. Returns the world, the source and the first child.
+fn source_under_a_hidden_node() -> (World, kcore::aspace::VmoRef, kcore::aspace::VmoRef) {
     let mut w = World::new();
     let src = w
         .vmos
         .create_in(&mut w.jobs, 8, w.job_ids[0], w.vmos.host_uids(1))
         .unwrap();
+    w.vmos.set_resizable(src.id);
     w.vmos.commit(&mut w.mm, &mut w.jobs, src.id, 0, 2).unwrap();
-    w.vmos.reserve_n(2).unwrap();
-    let first = w
-        .vmos
-        .child_prepare(
-            &mut w.jobs,
-            src.id,
-            0,
-            8,
-            w.job_ids[0],
-            ChildMode::Snapshot,
-            w.vmos.host_uids(2),
-        )
-        .unwrap();
+    let first = prepare_snapshot(&mut w, src);
     w.vmos
         .child_attach_paid(&mut w.jobs, first.id, src.id, 0, 8, ChildMode::Snapshot)
         .unwrap();
-    // (the source now hangs under the hidden node with no page of its own: a second SNAPSHOT reuses the node)
+    // (the source grows past what it inherits: a page written there is its own and no node shows through it, so a decommit of it leaves no hole)
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, src.id, 16).unwrap();
+    (w, src, first)
+}
+
+fn prepare_snapshot(w: &mut World, src: kcore::aspace::VmoRef) -> kcore::aspace::VmoRef {
     w.vmos.reserve_n(2).unwrap();
-    let second = w
-        .vmos
+    w.vmos
         .child_prepare(
             &mut w.jobs,
             src.id,
@@ -778,34 +791,325 @@ fn a_snapshot_whose_choice_of_node_changed_in_the_window_is_refused_and_leaves_n
             ChildMode::Snapshot,
             w.vmos.host_uids(2),
         )
+        .unwrap()
+}
+
+/// What a SNAPSHOT of the source costs the job with nothing changing in the window, the reference of the tests below: the pages charged after the attach and the
+/// kernel bytes (the index leaves).
+fn snapshot_cost_without_a_gap(source_has_entry: bool) -> (u64, u64) {
+    let (mut w, src, _first) = source_under_a_hidden_node();
+    if source_has_entry {
+        w.vmos
+            .write(&mut w.mm, &mut w.jobs, src.id, 0, &[7])
+            .unwrap();
+    }
+    let c = prepare_snapshot(&mut w, src);
+    w.vmos
+        .child_attach_paid(&mut w.jobs, c.id, src.id, 0, 8, ChildMode::Snapshot)
         .unwrap();
-    let before = w.usage(0);
+    (w.usage(0), w.bytes(0))
+}
+
+/// NR4: the prepare chose to reuse the source's hidden node, and the source gained a page of its own in the window (the kernel makes the child's object between the two
+/// with the family's section ended). The attach takes the shape that applies, a new node, instead of refusing: it succeeds, the charges are those of a call made with no
+/// change in the window, and everything goes back when everything is closed.
+#[test]
+fn a_snapshot_whose_source_gained_an_entry_in_the_window_is_built_the_new_way() {
+    let (mut w, src, first) = source_under_a_hidden_node();
+    let second = prepare_snapshot(&mut w, src);
+    let hidden_parent = w.vmos.parent_of(src.id).unwrap();
     // (the window: the source gets a page of its own)
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src.id, 0, &[7])
         .unwrap();
-    let after_write = w.usage(0);
     assert_eq!(
         w.vmos
             .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot),
-        Err(kcore::aspace::VmoError::Busy)
+        Ok(())
     );
+    let new_parent = w.vmos.parent_of(second.id).unwrap();
+    assert_ne!(new_parent, hidden_parent, "a new node, not the old one");
+    assert_eq!(w.vmos.parent_of(src.id).unwrap(), new_parent);
     assert_eq!(
-        w.usage(0),
-        after_write,
-        "nothing was charged by the refusal"
+        (w.usage(0), w.bytes(0)),
+        snapshot_cost_without_a_gap(true),
+        "charged as a call with no change in the window"
     );
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second.id), Ok(()));
-    assert!(
-        w.usage(0) < before.max(after_write),
-        "the prepared child's charge came back"
-    );
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, first.id), Ok(()));
-    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src.id), Ok(()));
+    for id in [second.id, first.id, src.id] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
     assert_eq!(w.usage(0), 0, "nothing is left charged");
     assert_eq!(
         w.mm.db.free_count(),
         LIMIT as usize + 12,
         "and no frame is held"
     );
+}
+
+/// NR4, the reverse: the prepare chose a new node (the source has a page of its own), and the source's last entry went in the window (a decommit). The attach reuses the
+/// hidden parent with the slot the prepare reserved, and gives back what was paid for the node it does not make: the charges are those of a call with no change.
+#[test]
+fn a_snapshot_whose_source_lost_its_last_entry_in_the_window_is_built_the_reuse_way() {
+    let (mut w, src, first) = source_under_a_hidden_node();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src.id, 12 * PAGE, &[7])
+        .unwrap();
+    let second = prepare_snapshot(&mut w, src);
+    let hidden_parent = w.vmos.parent_of(src.id).unwrap();
+    // (the window: the source's own page goes)
+    w.vmos
+        .decommit(&mut w.mm, &mut w.jobs, src.id, 12, 1)
+        .unwrap();
+    assert_eq!(
+        w.vmos
+            .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot),
+        Ok(())
+    );
+    assert_eq!(
+        w.vmos.parent_of(second.id).unwrap(),
+        hidden_parent,
+        "the child hangs under the node the source hangs under"
+    );
+    assert_eq!(
+        (w.usage(0), w.bytes(0)),
+        {
+            // (the same window, with no gap: the decommit first, then the prepare)
+            let (mut w2, src2, _f) = source_under_a_hidden_node();
+            w2.vmos
+                .write(&mut w2.mm, &mut w2.jobs, src2.id, 12 * PAGE, &[7])
+                .unwrap();
+            w2.vmos
+                .decommit(&mut w2.mm, &mut w2.jobs, src2.id, 12, 1)
+                .unwrap();
+            let c = prepare_snapshot(&mut w2, src2);
+            w2.vmos
+                .child_attach_paid(&mut w2.jobs, c.id, src2.id, 0, 8, ChildMode::Snapshot)
+                .unwrap();
+            (w2.usage(0), w2.bytes(0))
+        },
+        "charged as a call with no change in the window: what was paid for the node goes back (mutation: skip `refund_node` and this fails)"
+    );
+    for id in [second.id, first.id, src.id] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
+    assert_eq!(w.usage(0), 0);
+    assert_eq!(w.bytes(0), 0);
+}
+
+/// NR4: a job with room for the reuse's shape alone (no kernel bytes for the new node's leaves beside it). The prepare pays the shape it chose; the source gains a page in
+/// the window, and the attach pays the node's floor in its hold: QUOTA, nothing changed, when the job cannot; success, charged as a call with no change in the window, when
+/// it can (the room made between the prepare and the attach, or there from the start).
+#[test]
+fn a_snapshot_prepared_for_one_shape_pays_the_other_at_the_attach_or_is_quota() {
+    // (tight: the limit never rises; room: it has room for both at the prepare; raised: tight at the prepare, room at the attach)
+    for case in ["tight", "room", "raised"] {
+        let (mut w, src, first) = source_under_a_hidden_node();
+        let base = w.bytes(0);
+        let leaf = kcore::pagemap::LEAF_BYTES;
+        let both = case == "room";
+        w.set_kernel_bytes_limit(0, base + leaf * if both { 2 } else { 1 });
+        let second = prepare_snapshot(&mut w, src);
+        assert_eq!(
+            w.bytes(0),
+            base + leaf * if both { 2 } else { 1 },
+            "{case}: the prepare paid both shapes when it could, and the one it chose when it could not"
+        );
+        if case == "raised" {
+            w.set_kernel_bytes_limit(0, base + leaf * 2);
+        }
+        w.vmos
+            .write(&mut w.mm, &mut w.jobs, src.id, 0, &[7])
+            .unwrap();
+        let before = (w.usage(0), w.bytes(0));
+        let r = w
+            .vmos
+            .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot);
+        let mut ids = vec![first.id, src.id];
+        if case == "tight" {
+            assert_eq!(r, Err(VmoError::Quota));
+            assert_eq!(
+                (w.usage(0), w.bytes(0)),
+                before,
+                "nothing was charged by the refusal"
+            );
+            assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second.id), Ok(()));
+        } else {
+            assert_eq!(r, Ok(()), "{case}");
+            assert_ne!(
+                w.vmos.parent_of(second.id),
+                w.vmos.parent_of(first.id),
+                "{case}: a new node"
+            );
+            assert_eq!(
+                (w.usage(0), w.bytes(0)),
+                snapshot_cost_without_a_gap(true),
+                "{case}: charged as a call with no change in the window"
+            );
+            ids.insert(0, second.id);
+        }
+        for id in ids {
+            assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+        }
+        assert_eq!(w.usage(0), 0, "{case}");
+        assert_eq!(w.bytes(0), 0, "{case}");
+    }
+}
+
+/// NR4: the source gained a few pages of its own in the window, after a prepare that chose the reuse and staged nothing: the attach stages the copies and takes the shallow
+/// plan (the child hangs beside the source under the node it hangs under, no new node), as a call made after the change would.
+#[test]
+fn a_snapshot_whose_source_gained_a_few_pages_in_the_window_is_shallow() {
+    let (mut w, src, _first) = source_under_a_hidden_node();
+    let second = prepare_snapshot(&mut w, src);
+    let hidden_parent = w.vmos.parent_of(src.id).unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src.id, 0, &[7])
+        .unwrap();
+    w.vmos
+        .child_settle(&mut w.mm, &mut w.jobs, (second.id, src.id), (0, 8));
+    w.vmos
+        .child_stage(&mut w.mm, &mut w.jobs, (second.id, src.id), (0, 8));
+    assert_eq!(
+        w.vmos
+            .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot),
+        Ok(())
+    );
+    assert_eq!(w.vmos.parent_of(second.id), Some(hidden_parent));
+    assert_eq!(w.vmos.parent_of(src.id), Some(hidden_parent), "no new node");
+    assert_eq!(
+        (w.usage(0), w.bytes(0)),
+        {
+            // (the same source with its page written before the prepare, which stages at once)
+            let (mut w2, src2, _f) = source_under_a_hidden_node();
+            w2.vmos
+                .write(&mut w2.mm, &mut w2.jobs, src2.id, 0, &[7])
+                .unwrap();
+            let c = prepare_snapshot(&mut w2, src2);
+            w2.vmos
+                .child_stage(&mut w2.mm, &mut w2.jobs, (c.id, src2.id), (0, 8));
+            w2.vmos
+                .child_attach_paid(&mut w2.jobs, c.id, src2.id, 0, 8, ChildMode::Snapshot)
+                .unwrap();
+            (w2.usage(0), w2.bytes(0))
+        },
+        "charged as a call with no change in the window"
+    );
+    // (the copies are made, and the source's mark and reference dropped, by the walk's last section (`snapshot_unfence`), which the host does not run: nothing is released here)
+}
+
+/// NR4: a read-only child (`writable = false`: charged nothing for its size) takes either shape the same way: reuse prepared, a new node at the attach.
+#[test]
+fn a_read_only_snapshot_whose_source_gained_an_entry_in_the_window_is_built_the_new_way() {
+    let (mut w, src, first) = source_under_a_hidden_node();
+    w.vmos.reserve_n(2).unwrap();
+    let second = w
+        .vmos
+        .child_prepare_as(
+            &mut w.jobs,
+            src.id,
+            0,
+            8,
+            w.job_ids[0],
+            ChildMode::Snapshot,
+            false,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src.id, 12 * PAGE, &[7])
+        .unwrap();
+    assert_eq!(
+        w.vmos
+            .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot),
+        Ok(())
+    );
+    assert_ne!(w.vmos.parent_of(second.id), w.vmos.parent_of(first.id));
+    for id in [second.id, first.id, src.id] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
+    assert_eq!(w.usage(0), 0);
+    assert_eq!(w.bytes(0), 0);
+}
+
+/// NR4: a clone's prepare and attach are one hold (`child_prepare_held`): a reuse pays no node beforehand, so it has nothing to give back, and charges what a reuse does.
+#[test]
+fn a_prepare_in_one_hold_pays_for_the_shape_it_has_alone() {
+    let (mut w, src, first) = source_under_a_hidden_node();
+    let before = (w.usage(0), w.bytes(0));
+    w.vmos.reserve_n(2).unwrap();
+    let c = w
+        .vmos
+        .child_prepare_held(
+            &mut w.jobs,
+            (src.id, 0, 8),
+            (w.job_ids[0], ChildMode::Snapshot),
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    // (the child's own pages and its leaf: no node's floor)
+    assert_eq!(w.bytes(0), before.1 + kcore::pagemap::LEAF_BYTES);
+    assert!(w.vmos.snapshot_shape_kept(c.id, src.id, 0, 8));
+    w.vmos
+        .child_attach_paid(&mut w.jobs, c.id, src.id, 0, 8, ChildMode::Snapshot)
+        .unwrap();
+    assert_eq!(w.bytes(0), before.1 + kcore::pagemap::LEAF_BYTES);
+    for id in [c.id, first.id, src.id] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
+    assert_eq!(w.usage(0), 0);
+}
+
+/// NR4: a hold on the hidden node the source hangs under that was there at the prepare is met there (the need posted for the node, nothing charged).
+#[test]
+fn a_snapshot_whose_hidden_parent_is_held_at_the_prepare_waits_for_the_holder() {
+    let (mut w, src, first) = source_under_a_hidden_node();
+    let parent = w.vmos.parent_of(src.id).unwrap();
+    assert_eq!(
+        w.vmos.range_begin(&mut w.jobs, parent, 0, 1, None),
+        Ok(true)
+    );
+    let before = (w.usage(0), w.bytes(0));
+    w.vmos.reserve_n(2).unwrap();
+    let r = w.vmos.child_prepare(
+        &mut w.jobs,
+        src.id,
+        0,
+        8,
+        w.job_ids[0],
+        ChildMode::Snapshot,
+        w.vmos.host_uids(2),
+    );
+    assert_eq!(r.err(), Some(VmoError::Busy));
+    assert!(w.vmos.take_need().is_some(), "the holder's need is posted");
+    assert_eq!((w.usage(0), w.bytes(0)), before, "nothing was charged");
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, parent, false);
+    for id in [first.id, src.id] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
+}
+
+/// NR4: a reuse hangs the child under the source's hidden parent, which a range call may hold (the memory-pressure drop's, in the kernel): a hold that began in the window
+/// is met at the attach, which changes nothing and posts the holder's need (the kernel waits for its end and makes the call again).
+#[test]
+fn a_snapshot_whose_hidden_parent_was_held_in_the_window_waits_for_the_holder() {
+    let (mut w, src, first) = source_under_a_hidden_node();
+    let second = prepare_snapshot(&mut w, src);
+    let parent = w.vmos.parent_of(src.id).unwrap();
+    assert_eq!(
+        w.vmos.range_begin(&mut w.jobs, parent, 0, 1, None),
+        Ok(true)
+    );
+    let before = (w.usage(0), w.bytes(0));
+    assert_eq!(
+        w.vmos
+            .child_attach_paid(&mut w.jobs, second.id, src.id, 0, 8, ChildMode::Snapshot),
+        Err(VmoError::Busy)
+    );
+    assert!(w.vmos.take_need().is_some(), "the holder's need is posted");
+    assert_eq!((w.usage(0), w.bytes(0)), before, "nothing changed");
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second.id), Ok(()));
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, parent, false);
+    for id in [first.id, src.id] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
 }

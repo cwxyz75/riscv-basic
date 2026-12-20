@@ -121,7 +121,8 @@ the host.
 
 ```sh
 brew install qemu
-rustup toolchain install     # reads rust-toolchain.toml: toolchain, components, riscv64 target
+rustup toolchain install     # reads rust-toolchain.toml: the pinned stable, components, riscv64 target
+(cd init && rustup toolchain install)   # user space (the OS track) builds on the pinned nightly of init/rust-toolchain.toml
 make home-run                # boots to a language menu: press 1 for BASIC (Ctrl-A then X quits QEMU)
 ```
 

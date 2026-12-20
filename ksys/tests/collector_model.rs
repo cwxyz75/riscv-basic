@@ -1204,7 +1204,7 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     );
 }
 
-/// A refusal of each of the five calls asks and lifts, in the section that refused it, and does no sweep work; any other call, and any other status, does not
+/// A refusal of each of the six calls asks and lifts, in the section that refused it, and does no sweep work; any other call, and any other status, does not
 /// (decision 2). The three calls the host can run (`vmo_create`, `job_create` and `channel_write`) are refused for real, the other two (`process_create` and
 /// `thread_spawn` are the kernel's: the process table) by the status they answer.
 #[test]
@@ -1217,7 +1217,7 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
         wake: true,
         lift: true,
     };
-    // the five, by name
+    // the six, by name
     assert_eq!(
         ksys::ASK_ON_REFUSAL,
         [
@@ -1225,7 +1225,8 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
             nr::PROCESS_CREATE,
             nr::THREAD_SPAWN,
             nr::JOB_CREATE,
-            nr::CHANNEL_WRITE
+            nr::CHANNEL_WRITE,
+            nr::CHANNEL_REPLY
         ]
     );
     for n in ksys::ASK_ON_REFUSAL {
@@ -1282,7 +1283,7 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
         );
         assert!(!m.us.reg.pass_wanted());
     }
-    // a call outside the five asks for nothing, whatever it answers (the six of KSC6 wait instead; `handle_duplicate` is neither)
+    // a call outside the six asks for nothing, whatever it answers (the six of KSC6 wait instead; `handle_duplicate` is neither)
     let mut m = with_garbage();
     for n in [
         nr::CHANNEL_CREATE,

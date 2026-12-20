@@ -268,30 +268,36 @@ fn a_full_table_leaves_the_message_queued() {
     assert_eq!(reg.live(), 0);
 }
 
+/// CALL2: a plain message is never a reply, whatever its first four bytes say: the kernel reads no message's bytes. A reply is made by the id of the call (a
+/// request's tag), and a reply to an id that names no live call is CALLER_GONE.
 #[test]
-fn channel_txid() {
+fn a_reply_is_made_by_id_and_a_plain_message_answers_nothing() {
     let (mut reg, mut t) = world();
     let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let msg = |id: u32, tail: &[u8]| [id.to_le_bytes().as_slice(), tail].concat();
+    // (the three plain messages: any first word, a short one)
     channel_write(&mut reg.cx(), &mut t, a, &msg(7, b"first"), &[]).unwrap();
     channel_write(&mut reg.cx(), &mut t, a, &msg(9, b"reply"), &[]).unwrap();
-    channel_write(&mut reg.cx(), &mut t, a, b"ab", &[]).unwrap(); // shorter than a txid: never matches
+    channel_write(&mut reg.cx(), &mut t, a, b"ab", &[]).unwrap();
+    for want in [msg(7, b"first"), msg(9, b"reply"), b"ab".to_vec()] {
+        let got = channel_read(&mut reg.cx(), &mut t, b, 99, 9).unwrap();
+        assert_eq!(got.data, want, "in order, none skipped");
+        assert_eq!(got.lent, None, "a plain message names no call");
+    }
+    let mut jobs = kcore::job::Jobs::new();
     assert_eq!(
-        channel_read_txid(&mut reg.cx(), &mut t, b, 5, 99, 9),
-        Err(ReadError::Status(Status::ShouldWait)),
-        "no message 5, although others are queued"
-    );
-    assert_eq!(
-        channel_read_txid(&mut reg.cx(), &mut t, b, 9, 99, 9)
-            .unwrap()
-            .data,
-        msg(9, b"reply"),
-        "skips the older message"
-    );
-    assert_eq!(
-        channel_read(&mut reg.cx(), &mut t, b, 99, 9).unwrap().data,
-        msg(7, b"first"),
-        "the skipped one is still first in line"
+        channel_reply_in(
+            &mut reg.cx(),
+            &mut t,
+            b,
+            9,
+            b"x",
+            &[],
+            &mut jobs,
+            &mut |_, _| {}
+        ),
+        Err(Status::CallerGone),
+        "no call has that id"
     );
     t.drain(&mut reg.cx());
 }
@@ -745,27 +751,12 @@ fn random_channels_agree_with_the_model() {
                 7 | 8 if !handles.is_empty() => {
                     let ch = any(&mut rng);
                     let (max_b, max_h) = (rng.below(7) as usize, rng.below(4) as usize);
-                    let txid = if rng.chance(40) {
-                        Some(rng.below(3) as u8)
-                    } else {
-                        None
-                    };
                     let (max_b, max_h) = if rng.chance(10) {
                         (MAX_MSG_BYTES, MAX_MSG_HANDLES)
                     } else {
                         (max_b, max_h)
                     };
-                    let result = match txid {
-                        Some(t) => channel_read_txid(
-                            &mut reg,
-                            &mut tables[p],
-                            ch,
-                            u32::from_le_bytes(prefix(t)),
-                            max_b,
-                            max_h,
-                        ),
-                        None => channel_read(&mut reg, &mut tables[p], ch, max_b, max_h),
-                    };
+                    let result = channel_read(&mut reg, &mut tables[p], ch, max_b, max_h);
                     let &(co, cr) = &m.tables[p][&ch];
                     if m.objs[co].is_event {
                         assert_eq!(result, Err(ReadError::Status(Status::WrongType)), "{ctx}");
@@ -779,13 +770,7 @@ fn random_channels_agree_with_the_model() {
                         );
                         continue;
                     }
-                    let pos = match txid {
-                        Some(t) => m.objs[co]
-                            .queue
-                            .iter()
-                            .position(|q| q.data.len() >= 4 && q.data[..4] == prefix(t)),
-                        None => (!m.objs[co].queue.is_empty()).then_some(0),
-                    };
+                    let pos = (!m.objs[co].queue.is_empty()).then_some(0);
                     let Some(i) = pos else {
                         let want = if m.objs[co].peer_closed {
                             Status::PeerClosed
@@ -1129,27 +1114,6 @@ fn channel_write_checks_in_the_documented_order() {
 }
 
 #[test]
-fn a_txid_read_on_a_closed_channel_does_not_wait_forever() {
-    let (mut reg, mut t) = world();
-    let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
-    channel_write(&mut reg.cx(), &mut t, a, &[1, 0, 0, 0, 9], &[]).unwrap(); // txid 1
-    t.close(&mut reg.cx(), a).unwrap();
-    assert_eq!(
-        channel_read_txid(&mut reg.cx(), &mut t, b, 2, 16, 0),
-        Err(ReadError::Status(Status::PeerClosed)),
-        "no txid 2 will ever come"
-    );
-    assert_eq!(
-        channel_read_txid(&mut reg.cx(), &mut t, b, 1, 16, 0)
-            .unwrap()
-            .data,
-        vec![1, 0, 0, 0, 9],
-        "but the queued txid 1 can still be read"
-    );
-    t.drain(&mut reg.cx());
-}
-
-#[test]
 fn queued_cost_is_capped_per_endpoint() {
     let (mut reg, mut t) = world();
     let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
@@ -1220,11 +1184,10 @@ fn peek_predicts_exactly_what_a_read_would_do() {
             handles: 1
         })
     );
-    assert_eq!(channel_peek(&reg.reg, &t, b, Some(5), 6, 1), Ok((6, 1)));
     assert_eq!(
-        channel_peek(&reg.reg, &t, b, Some(6), 6, 1),
+        channel_peek(&reg.reg, &t, b, Some(5), 6, 1),
         Err(ReadError::Status(Status::ShouldWait)),
-        "no such txid"
+        "no reply is staged for a call with that id (a plain message is none, whatever its first word)"
     );
     assert_eq!(
         channel_peek(&reg.reg, &t, Handle(0), None, 6, 1),
@@ -1445,42 +1408,85 @@ fn queued_handles_and_headers_count_against_the_budget() {
 }
 
 #[test]
-fn a_calls_request_names_its_caller_to_whoever_reads_it() {
-    // (L22) a request sent as a `channel_call` carries the calling thread's id; reading it (by either read) reports the caller and the transaction id
-    // for the kernel to lend the caller's priority to the reader; an ordinary message reports nobody
+fn a_calls_request_names_its_caller_and_its_reply_id_to_whoever_reads_it() {
+    // (L22, CALL2) a request sent as a `channel_call` carries the calling thread's id, its call number and the reply id the kernel issued; reading it reports
+    // them for the kernel to lend the caller's priority to the reader and to return the id; an ordinary message reports nobody. Ids are one counter of the
+    // caller's end: never reused, in the order the requests were queued.
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     let mut jobs = kcore::job::Jobs::new();
     let mut t = HandleTable::new(16);
     let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    let table = t.id();
+    let start = |tid, call_no| kcore::observe::CallStart {
+        tid,
+        call_no,
+        rec: None,
+        via: kcore::observe::Via { table, handle: a.0 },
+    };
     let mut msg = 7u32.to_le_bytes().to_vec();
     msg.extend_from_slice(b"hi");
-    channel_write_from(&mut reg, &mut t, a, &msg, &[], &mut jobs, Some((42, 100))).unwrap();
-    channel_write_in(&mut reg, &mut t, a, &9u32.to_le_bytes(), &[], &mut jobs).unwrap();
-    // (the plain read takes the oldest: the call's request; the read returns its caller, kept nowhere else, DC1)
+    let first = channel_write_from(
+        &mut reg,
+        &mut t,
+        a,
+        &msg,
+        &[],
+        &mut jobs,
+        Some(start(42, 100)),
+    )
+    .unwrap();
+    assert_ne!(first, 0, "a call's id is not 0");
+    assert_eq!(
+        channel_write_from(
+            &mut reg,
+            &mut t,
+            a,
+            &9u32.to_le_bytes(),
+            &[],
+            &mut jobs,
+            None
+        ),
+        Ok(0),
+        "a plain write has no id"
+    );
+    // (the read takes the oldest: the call's request; it returns the caller and the id, kept nowhere else, DC1)
     let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
-    assert_eq!(got.lent, Some((42, 100)));
+    assert_eq!(
+        got.lent,
+        Some(CallTag {
+            tid: 42,
+            call_no: 100,
+            id: first
+        })
+    );
     // the ordinary message names nobody
     let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
     assert_eq!(got.lent, None);
-    // a txid read of a call's request does too
-    channel_write_from(&mut reg, &mut t, a, &msg, &[], &mut jobs, Some((43, 101))).unwrap();
-    let got = channel_read_txid_in(&mut reg, &mut t, b, 7, 64, 0, &mut jobs).unwrap();
-    assert_eq!(got.lent, Some((43, 101)));
-    // each read names its own request's caller, not an earlier one's
+    // each read names its own request's caller and id, not an earlier one's
+    let mut last = first;
     for i in 0..100 {
-        channel_write_from(
+        let id = channel_write_from(
             &mut reg,
             &mut t,
             a,
             &msg,
             &[],
             &mut jobs,
-            Some((44, 200 + i)),
+            Some(start(44, 200 + i)),
         )
         .unwrap();
+        assert!(id > last, "ids are never reused");
+        last = id;
         let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
-        assert_eq!(got.lent, Some((44, 200 + i)));
+        assert_eq!(
+            got.lent,
+            Some(CallTag {
+                tid: 44,
+                call_no: 200 + i,
+                id
+            })
+        );
     }
 }
 
@@ -1537,6 +1543,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                     } else {
                         Vec::new()
                     };
+                    let table = t.id();
                     let r = channel_write_from(
                         &mut own.cx(),
                         &mut t,
@@ -1544,7 +1551,15 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                         &data,
                         &hs,
                         &mut jobs,
-                        call.then_some((1, u64::from(next) + 1)),
+                        call.then(|| kcore::observe::CallStart {
+                            tid: 1,
+                            call_no: u64::from(next) + 1,
+                            rec: None,
+                            via: kcore::observe::Via {
+                                table,
+                                handle: client.0,
+                            },
+                        }),
                     );
                     let cost = data.len() + MSG_OVERHEAD + if with { ENTRY } else { 0 };
                     let queued: usize = m
@@ -1569,15 +1584,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                     ans.fit(own.reg.shared()).unwrap();
                     let hot_write = {
                         let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
-                        hot::channel_write(
-                            &mut v,
-                            &mut t,
-                            server,
-                            data.clone(),
-                            &[],
-                            &mut jobs,
-                            None,
-                        )
+                        hot::channel_write(&mut v, &mut t, server, data.clone(), &[], &mut jobs)
                     };
                     match hot_write {
                         Ok(()) => {
@@ -1624,7 +1631,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                     ans.fit(own.reg.shared()).unwrap();
                     let mut v = View::new(own.reg.shared(), &own.reg.timers, &mut ans);
                     let ask = hot::OnceAsk {
-                        txid: None,
+                        reply: None,
                         max: (16, 4),
                         calls_only,
                     };

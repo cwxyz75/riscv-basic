@@ -7,9 +7,9 @@
 //!    a supply's `supply_hold`, a writeback's `protect_begin`) and begins the walk (its bound read there);
 //! 2. **the walk**: `walk_next` under the family's lock alone, then `walk_visit` holding the owner's `AS` alone (then the family's), which changes that
 //!    space's mappings of that node and shoots its harts down (TLB2) before the locks go; a switch point between visits; never two spaces at once;
-//! 3. **the last section** takes the mark down (`walk_end`; a supply's is the supply itself, `pager::pager_supply_finish`).
+//! 3. **the last section** takes the mark down (`walk_end`; a supply's is the supply itself, `pager::pager_supply_end`, after the last `pager_supply_step`).
 //!
-//! While the mark is up a call that would change the VMO's pages, its family or its writeback state answers RETRY (`VmoError::Busy`: KW1, the conflict
+//! While the mark is up a call that would change the VMO's pages, its family or its writeback state is refused (`VmoError::Busy`, with the fence's need posted: the kernel waits for the walk, lending the walker its priority, and makes the call again, NR2; KW1, the conflict
 //! is bounded by the walk), and for a SNAPSHOT a **write** fault on a page the source or the child does not own takes no frame and retries the
 //! instruction (`FaultError::Fenced`): no copy is made while a space the walk has not reached may still store into the frame the child now shares
 //! through its old writable translation (COW1). A store through such a translation lands before the call returns and is part of the snapshot, as a
@@ -36,7 +36,10 @@ pub enum WalkEnd {
     },
     /// A `pager_writeback_begin`'s: the VMO's mark (`Vmos::protect_end`).
     Writeback,
-    /// A `pager_supply`'s: the supply itself (`pager::pager_supply_finish`) ends it.
+    /// A `vmo_seal`'s (DL3): the sealed child's mark (`Vmos::protect_end`, as a writeback's); each visit takes the write permission and its ceiling off the regions of the
+    /// child in that space as well as off its translations (`AddressSpace::seal_vmo`).
+    Seal,
+    /// A `pager_supply`'s: the supply itself (`pager::pager_supply_end`) ends it.
     Supply,
     /// A copy-on-write sync's (T335 slice E, OD285): the walk of one entry a thread logged, over the node and every node below it. No fence is up (a
     /// fault meanwhile sees the new page); the last section ends the family's count of walks under way, which holds takeovers off (`copy_sync_end`).
@@ -136,6 +139,15 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
     if matches!(w.end, WalkEnd::Snapshot { .. }) && machine.skip_cow_protect() {
         return 0;
     }
+    if matches!(w.end, WalkEnd::Seal) {
+        return crate::proc::visit_with(
+            (procs, spaces),
+            mem,
+            machine,
+            (&v, crate::Shoot::Sweep),
+            |space, mem| space.seal_vmo(mem, v.node),
+        );
+    }
     let (first, count) = v.span();
     let protects = w.protects();
     // (this space's harts and ASIDs, read after its entries were changed, and the pages that changed: OD158 (1), T312)
@@ -154,7 +166,7 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
     )
 }
 
-/// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_finish`, which moves the frames first.
+/// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_end`, which moves the frames first.
 /// `true` (a copy's only): not done, call again in a section of its own (`Vmos::copy_sync_end`, KW1).
 pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
     // (a snapshot's and a copy's end is family-level work, and the walk holds no reference on its node: it may have been released meanwhile. The family is
@@ -165,7 +177,7 @@ pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
     };
     match w.end {
         WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(f.mm, f.jobs, source, child),
-        WalkEnd::Writeback => f.vmos.protect_end(w.vmo().id),
+        WalkEnd::Writeback | WalkEnd::Seal => f.vmos.protect_end(w.vmo().id),
         // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
         WalkEnd::Copy => return f.vmos.copy_sync_end(f.mm),
         WalkEnd::Supply => {}

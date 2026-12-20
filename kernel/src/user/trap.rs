@@ -481,9 +481,15 @@ pub(super) fn copy_in_chunked(
 /// the order SYSCALLS.md gives its errors, and reports the same error it always did.
 #[inline(never)]
 fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
+    // (a `channel_reply`'s arguments are a write's after its reply id: `channel, id, bytes, nbytes, handles, nhandles`)
+    let a = if n == nr::CHANNEL_REPLY {
+        [a[0], a[2], a[3], a[4], a[5], 0]
+    } else {
+        a
+    };
     let (len, hlen) = match n {
         nr::SOCKET_WRITE => (a[2] as usize, 0),
-        nr::CHANNEL_WRITE => (a[2] as usize, a[4] as usize),
+        nr::CHANNEL_WRITE | nr::CHANNEL_REPLY => (a[2] as usize, a[4] as usize),
         _ => return None,
     };
     let limit = if n == nr::SOCKET_WRITE {
@@ -532,7 +538,7 @@ pub(super) fn stage_call_in(a: [u64; 6]) -> Option<ksys::Staged> {
 /// bytes out, every other read skips it) or claimed the bytes, and checked the destinations against them, and nothing has been taken: the copy runs
 /// here under the caller's address-space lock and the memory locks only, then the commit (`commit_free`) takes exactly what was copied. A copy that
 /// fails takes nothing and reports its status. In `COPY_CHUNK` pieces with an interrupts window between them (T206). The pager-need slot is put back as it was,
-/// except after a copy that stopped for a page a pager owes: then the need stays for `pager_after_call` (or `channel_call`) to wait on.
+/// except after a copy that stopped for a page a pager owes: then the need stays for the remake loop (`need_restart`; or `channel_call`'s reply wait) to wait on.
 #[inline(never)]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
 fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
@@ -547,8 +553,8 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
             let _as = cell.lock();
             let mut mem = crate::vmofam::Session::local();
             let done = ksys::deferred_copy(cell.held_mut(), &mut mem, d, at, n);
-            // (a copy that stopped for a page a pager owes leaves its need in the slot, for `pager_after_call`; any other leaves the slot as it was)
-            if done == Err(Status::Retry) {
+            // (a copy that stopped for a page a pager owes leaves its need in the slot, for `need_restart`; any other leaves the slot as it was)
+            if done == Err(ksys::refuse()) {
                 if let Some(need) = mem.take_need() {
                     drop(mem);
                     crate::vmofam::put_need(need);
@@ -570,7 +576,8 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
 fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Reply {
     let need = if writing { Rights::WRITE } else { Rights::READ };
     let id = vmo_resolve(cx, a[0], need)?;
-    let (r, pager) = vmo_rw_locked(writing, id, cx.aspace(), a);
+    let job = cx.job;
+    let (r, pager) = vmo_rw_locked(writing, (id, job), cx.aspace(), a);
     put_need_back(pager);
     r
 }
@@ -594,7 +601,10 @@ fn read_result_in(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, usi
     }
     let (bytes, n) = read_result_pieces(cx, obj, len)?;
     let out = bytes.get(..n).ok_or(Status::BadState)?;
-    read_result_copy(cx.aspace(), a[1], out)?;
+    let (r, pager) = read_result_copy(cx.aspace(), a[1], out);
+    // (a copy that met a page a pager has not supplied or a range a REPLACE holds leaves its need, which `need_restart` waits for; the result is read again)
+    put_need_back(pager);
+    r?;
     Ok((outcome, n))
 }
 
@@ -659,10 +669,11 @@ fn read_result_copy(
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     buf: u64,
     bytes: &[u8],
-) -> Result<(), Status> {
+) -> (Result<(), Status>, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
     let mut mem = crate::vmofam::Session::local();
-    ksys::aread::copy_out((aspace.held_mut(), &mut mem), buf, bytes)
+    let r = ksys::aread::copy_out((aspace.held_mut(), &mut mem), buf, bytes);
+    (r, mem.take_need())
 }
 
 /// The copy of `vmo_rw_call`, under the caller's address-space lock and the memory locks: its reply, and the pager need it met (the slot itself is left
@@ -670,17 +681,17 @@ fn read_result_copy(
 #[inline(never)]
 fn vmo_rw_locked(
     writing: bool,
-    id: kcore::aspace::VmoRef,
+    (id, job): (kcore::aspace::VmoRef, kcore::job::JobId),
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
     let mut mem = crate::vmofam::Session::local();
-    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, id, a);
+    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, (id, job), a);
     (r, mem.take_need())
 }
 
-/// A pager need a call met with no big lock, put back in the slot under it (`pager_after_call` reads it).
+/// A pager need a call met with no big lock, put back in the slot under it (`need_restart` reads it).
 #[inline(never)]
 fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
     if let Some(need) = pager {
@@ -863,7 +874,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         // (TTB3) the futex waits that slept on the quiet path since boot, over every hart (every build)
         358 => QUIET_FUTEX_SLEEPS.load(Ordering::Relaxed),
         // (IPF3) the `SHARED` futex waits that slept on the quiet path and the `SHARED` quiet wakes that woke someone, since boot, over every hart (every build)
-        381 | 382 => quiet_shared(which == 382),
+        381 | 382 | 411 | 412 => futex_stat(which),
         // (T349) the frames the ledger's audits have found held by dying mappings alone since boot (every build)
         383 => crate::ledger::held_seen(),
         // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set
@@ -878,6 +889,32 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         369 => crate::thread::set_watchdog_tick_off(a2 != 0),
         _ => return None,
     })
+}
+
+/// `debug_stat` 381 and 382 (`quiet_shared`), 411 (the largest of the harts' longest walks of a futex bucket's list of key heads) and 412 (the threads asleep in the futex table now,
+/// test kernels and the release-suite kernel only; NR10). A frame of its own (KT13).
+#[inline(never)]
+fn futex_stat(which: u64) -> u64 {
+    if which == 381 || which == 382 {
+        return quiet_shared(which == 382);
+    }
+    if which == 412 {
+        return if cfg!(any(not(feature = "release"), feature = "release-suite")) {
+            super::futex_sleepers() as u64
+        } else {
+            0
+        };
+    }
+    (0..crate::percpu::count())
+        .map(|i| {
+            u64::from(
+                crate::percpu::hart(i)
+                    .futex_walk_max
+                    .load(Ordering::Relaxed),
+            )
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// `debug_stat` 381 (`wakes` false) and 382 (IPF3). A frame of its own (KT13).
@@ -1150,7 +1187,7 @@ fn debug_write_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         }
         Err((status, need)) => {
             if let Some(need) = need {
-                crate::vmofam::put_need(*need); // (the call that waited for a pager's page: `pager_after_call` reads it)
+                crate::vmofam::put_need(*need); // (the call waits for the page: `need_restart` reads it)
             }
             fail(status)
         }
@@ -1352,6 +1389,12 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
     match a[1] {
         373 => return super::fence::FENCE_LINKED.load(Ordering::Relaxed),
         374 => return super::fence::FENCE_JOINS.load(Ordering::Relaxed),
+        // 420 and 421 (NR5): the sleepers linked on a call's list in every space now (0 at rest), and the joins of such a list since boot
+        420..=422 | 429 | 430 => return super::spaceop::stat(a[1]),
+        // 423 to 425 (NR3, test kernels): the suite's pause between two batches of a `pager_supply` (`calls::supply_hook_stat`)
+        423..=428 => return super::calls::supply_hook_stat(a[1]),
+        // 431 to 437 (NR5, NR6, NR3, test kernels): the suite's pauses in a range call and in a walk (`spaceop::pause_stat`)
+        431..=437 => return super::spaceop::pause_stat(a[1]),
         _ => {}
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
@@ -1521,20 +1564,25 @@ enum QuietEnter {
     Fallback,
     /// The call is complete (a poll, or the word differs): the status to report.
     Done(abi::status::Status),
-    /// The thread is queued: sleep (the futex, the mark a requeue is found by, and the deadline).
-    Sleep(Key, u64, u64),
+    /// The thread is queued: sleep (the futex it queued on and the deadline).
+    Sleep(Key, u64),
 }
 
 /// The first half of `futex_wait_quiet`, in a frame of its own (the memory-lock guards would push the caller over the stack budget): translate, compare
 /// and queue under the process's `AS` lock.
 #[inline(never)]
-fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u64) -> QuietEnter {
+fn futex_wait_enter(
+    cell: &klock::aslock::AsCell,
+    a: [u64; 6],
+    pid: u64,
+    node: &kcore::futex::FutexNode,
+) -> QuietEnter {
     let _as = cell.lock();
     let space = cell.held_mut();
     let r = {
         // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
         let mut mem = crate::vmofam::Session::local();
-        ksys::futex_wait_resolve_in(space, &mut mem, pid, (a, futex_table().bucket_count()))
+        ksys::futex_wait_resolve_in(space, &mut mem, pid, a)
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
@@ -1552,9 +1600,9 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
         return QuietEnter::Fallback;
     }
     // (the enqueue under the held `AS`, the memory locks let go: `FUTEX` is before them)
-    match ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, pid, who, &w) {
+    match ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, node, &w) {
         ksys::FutexCheck::Done(status) => QuietEnter::Done(status),
-        ksys::FutexCheck::Sleep { key, mark } => QuietEnter::Sleep(key, mark, w.deadline),
+        ksys::FutexCheck::Sleep { key } => QuietEnter::Sleep(key, w.deadline),
     }
 }
 
@@ -1565,10 +1613,10 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
 /// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
 #[inline(never)]
 fn quiet_sleep(
-    (key, mark, deadline): (Key, u64, u64),
+    (key, deadline): (Key, u64),
     word: &kcore::attention::Word,
     seen: u64,
-    who: u64,
+    node: &kcore::futex::FutexNode,
 ) -> Option<Status> {
     thread::wait_deadline_futex_quiet(
         || {
@@ -1576,11 +1624,11 @@ fn quiet_sleep(
                 || thread::interrupt_pending_own()
                 // (OLF4: a suspended thread stops at its full path's wait, `suspend_blocks`)
                 || thread::stop_owed_own()
-                || !futex_table().still_queued(key, mark, who)
+                || !node.is_queued()
         },
         deadline,
     );
-    match futex_table().leave_at(key, mark, who) {
+    match futex_table().leave_at(key, node) {
         kcore::futex::Left::Home => None,
         kcore::futex::Left::Gone => Some(Status::Ok),
         kcore::futex::Left::Moved => {
@@ -1641,7 +1689,10 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     // thread keeps running on whichever hart after a sleep, but the reference is also read after a sleep, on whichever hart (the word, in `quiet_sleep`'s `ready` and `cell.attention()`): the cell lives while this thread does.
     let cell = unsafe { &*cell };
     let who = thread::current() as u64;
-    let entered = futex_wait_enter(cell, a, pid, who);
+    let Some(node) = super::waits::own_futex_node(who) else {
+        return false;
+    };
+    let entered = futex_wait_enter(cell, a, pid, node);
     // (OMM4: a memory section of the key's resolution ended under the `AS` lock may have queued the memory worker's item with its wake owed: made here, no lock held)
     crate::deferred::kick_owed();
     let w = match entered {
@@ -1650,13 +1701,13 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             reply(frame, fail(status));
             return true;
         }
-        QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
+        QuietEnter::Sleep(key, deadline) => (key, deadline),
     };
     QUIET_FUTEX_SLEEPS.fetch_add(1, Ordering::Relaxed);
     if a[3] & abi::futex_flags::SHARED != 0 {
         me.quiet_shared_sleeps.fetch_add(1, Ordering::Relaxed);
     }
-    let Some(status) = quiet_sleep(w, cell.attention(), seen, who) else {
+    let Some(status) = quiet_sleep(w, cell.attention(), seen, node) else {
         return false;
     };
     reply(
@@ -1845,8 +1896,6 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
         .call_windows
         .store(0, Ordering::Relaxed);
     syscall(frame, moved);
-    // (MM9) a kernel copy found a page of a pager's VMO missing: wait for it here, with no lock held
-    pager_after_call(frame);
     // (MM8) a copy-on-write fault inside a kernel copy to or from user memory replaced translations this and other harts may cache
     super::calls::cow_sync();
     // (AC6: the windows of the call that ends here, for `debug_stat` 300; the hart is the one the thread is on now, which carries its count)
@@ -1862,11 +1911,14 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     let (mut resolved, pager_need, miss) =
         resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
     if miss == Miss::Fenced {
-        // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
+        // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source), or a REPLACE holds the range (NR6): nothing
         // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
         super::calls::cow_sync_fault();
         if let Some(need) = pager_need {
-            super::fence::wait(need);
+            if !fenced_wait(need) {
+                // (a REPLACE held by this very thread: never reached, and no sleep could end; the access fails as one on no mapping does)
+                fault_or_exit(fault);
+            }
         }
         return;
     }
@@ -1908,6 +1960,23 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
             cause: i64::from(status.code()) as u64,
         }),
         None => fault_or_exit(fault),
+    }
+}
+
+/// The wait of a fault that was held off (`FaultError::Fenced`): for a walk's hold on the page's VMO (the fence), or for the REPLACE that holds the range the page is
+/// in (NR6: `SpaceOp`). Either way the thread sleeps until the hold ends, lending it its priority, and the instruction is tried again. A kill ends the wait (the
+/// thread is on its way out); an interrupt does not stop a fault. `false`: the hold is this thread's own (never reached), and the access cannot be tried again. A
+/// frame of its own (KT13).
+#[inline(never)]
+fn fenced_wait(need: kcore::aspace::PagerNeed) -> bool {
+    match need.kind() {
+        kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            super::spaceop::wait(pid, token, false) != super::spaceop::Waited::Own
+        }
+        _ => {
+            super::fence::wait(need);
+            true
+        }
     }
 }
 
@@ -1999,8 +2068,8 @@ enum Miss {
     /// The VMO's job is at a limit (QUOTA, OD188): with a drain pending, the fault helps it and is tried again once (OMM4).
     Quota,
     /// A walk over the page's VMO's mappings holds it off (`FaultError::Fenced`, T335 C): the thread sleeps until a walk has ended since the value of
-    /// `WALKS_ENDED` here (read under the family's lock when the fault was refused), then the instruction is tried again.
-    /// (The fence's need is the try's need.)
+    /// the VMO's end counter here (read under the family's lock when the fault was refused), then the instruction is tried again. Or a REPLACE holds the
+    /// range of the page (NR6): the thread sleeps until that REPLACE ends. (The need, a fence's or a space operation's, is the try's need.)
     Fenced,
     /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
     /// with `arch::fault::STACK_OVERFLOW`, and nothing is retried.
@@ -2008,7 +2077,7 @@ enum Miss {
 }
 
 /// The fault at `va` in `aspace` (its lock held by the caller), under a local memory session: the answer, and the fence's need when a walk held it off
-/// (the value of `WALKS_ENDED` it saw). A frame of its own (KT13: the session's).
+/// (the value of the VMO's end counter it saw). A frame of its own (KT13: the session's).
 #[inline(never)]
 fn fault_in_space(
     aspace: &klock::aslock::AsCell,
@@ -2027,9 +2096,9 @@ fn fault_in_space(
             crate::smp::flush_space(aspace, batch, true);
         });
     // (a fault a walk held off left its need, the fence's, in the session)
-    let fence = mem
-        .take_need()
-        .filter(|n| n.pager == kcore::aspace::FENCE_PAGER);
+    let fence = mem.take_need().filter(|n| {
+        n.pager == kcore::aspace::FENCE_PAGER || n.pager == kcore::aspace::SPACE_OP_PAGER
+    });
     (r, fence)
 }
 
@@ -2068,7 +2137,7 @@ fn resolve_user_fault_once(
                 pager_need = Some(*n);
             }
             if let Err(kcore::aspace::FaultError::Fenced) = &r {
-                // (the fence's need: the fenced VMO and the value of `WALKS_ENDED` it saw, OD284)
+                // (the fence's need: the held VMO and the value of its end counter it saw, OD284, NR2)
                 pager_need = fence;
             }
             if cfg!(feature = "fault-log") {
@@ -2237,24 +2306,29 @@ fn dispatch_and_retry(
         crate::irq::window();
         dispatch_call(frame, n, a, cx.as_deref_mut());
     }
-    // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off answered RETRY with nothing changed; the thread sleeps until that walk ends,
-    // lending the walker its priority, and makes the call again, so the caller never sees it. No cap: every round waits for a whole walk to end, which
-    // is another call's progress and bounded (KW1), the thread passes its preemption points meanwhile, and a kill ends it; a RETRY after N rounds
-    // would only move the same loop into the caller)
-    while fence_restart(frame) {
-        dispatch_call(frame, n, a, cx.as_deref_mut());
-        // (a call made again goes through the reclaim retries again too)
-        let mut tries = 0u32;
-        while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
-            tries = tries.saturating_add(1);
-            crate::irq::window();
-            dispatch_call(frame, n, a, cx.as_deref_mut());
-        }
-    }
+    // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off was refused with nothing changed; the thread sleeps until that walk ends,
+    // lending the walker its priority, and makes the call again, so the caller never sees it. NR1, MM9: so does a call that met a page of a pager's VMO that
+    // nobody has supplied: its need names the page, the thread sleeps until the pager supplies or fails it, and the call is made again from its saved
+    // arguments. One loop for every need, keyed on the need posted (`need_restart`). No cap: every round waits for an event, which is another call's progress and
+    // bounded (KW1), the thread passes its preemption points meanwhile, and a kill ends it; a refusal after N rounds would only move the same loop into the caller)
     // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
-    // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing)
-    while room_restart(frame, n, cx.as_deref_mut()) {
-        dispatch_call(frame, n, a, cx.as_deref_mut());
+    // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing. It is in this loop, so that a call made again for room that then meets a need
+    // is made again for that too)
+    loop {
+        if need_restart(frame) {
+            dispatch_call(frame, n, a, cx.as_deref_mut());
+            // (a call made again goes through the reclaim retries again too)
+            let mut tries = 0u32;
+            while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+                tries = tries.saturating_add(1);
+                crate::irq::window();
+                dispatch_call(frame, n, a, cx.as_deref_mut());
+            }
+        } else if room_restart(frame, n, cx.as_deref_mut()) {
+            dispatch_call(frame, n, a, cx.as_deref_mut());
+        } else {
+            break;
+        }
     }
 }
 
@@ -2280,6 +2354,21 @@ fn end_cx(
             super::lifecycle::settle_handle_cell(growth, cx.ht(), cx.job);
         }
         super::call::call_end(cx);
+    }
+}
+
+/// NR1: a need is consumed in the remake loop or nowhere (`need_restart` takes it for every refusal, `waits::need_wait_in_call` for a call that is not made again): a
+/// call that returns to user mode with one still in its thread's record is a bug. In a build without assertions it is dropped, so that it never makes a later call
+/// wait for a page that is not its own. (`n` is 0 for the hot path's cold ends, which name no call.) A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn no_need_left(n: usize, frame: &crate::trap::TrapFrame) {
+    if crate::vmofam::need_pending() {
+        let left = crate::vmofam::take_need();
+        debug_assert!(
+            left.is_none(),
+            "call {n} returned {} to user mode with a pager need unconsumed (NR1): {left:?}",
+            frame.arg(10) as i64
+        );
     }
 }
 
@@ -2319,6 +2408,9 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
         return;
     }
     dispatch_and_retry(frame, n, a, cx.as_mut());
+    // (NR1: a need is consumed in the remake loop or nowhere: a call that returns with one still in its thread's record is a bug (`need_restart` takes it for
+    // every refusal); in a build without assertions it is dropped here, as it never makes a later call wait for a page that is not its own)
+    no_need_left(n, frame);
     // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
     // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
     if cx.is_some() {
@@ -2338,33 +2430,91 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     crate::latency::syscall_end(n, began);
 }
 
-/// Did the call answer RETRY because a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`, is the
-/// calling thread's)? Then sleep until a walk has ended, and say whether to make the call again (not when the thread was killed
-/// meanwhile). Any other need is put back for `pager_after_call`. A frame of its own (KT13).
+/// Did the call answer the refusal carrier with a need posted: a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`), a page
+/// of a pager's VMO that nobody has supplied (NR1, MM9), a bounded look that ran out of budget, or another call in flight on the space (NR5)? Then wait for what
+/// the need names (a walk's end, the pager's supply or failure, a preemption point, the call's end) and say whether to make the call again. The pager's failure
+/// (PEER_CLOSED for a dead pager, the status the pager failed the page with) and an interrupt (INTERRUPTED, the flag taken) are the call's answer, with nothing of
+/// it done; a kill ends the thread. A frame of its own (KT13).
 #[inline(never)]
-fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
-    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) || !crate::vmofam::need_pending() {
+fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
+    if !crate::vmofam::need_pending() {
         return false;
     }
     let Some(need) = crate::vmofam::take_need() else {
         return false;
     };
-    // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
-    if need.pager == kcore::aspace::LOOK_PAGER {
-        crate::irq::window();
-        // (a thread that was killed meanwhile does not make the call again, and the look its call kept in the family goes: the kill ends the thread on its
-        // way out)
-        if super::lifecycle::killed_now().is_some() {
-            super::calls::look_abandon(need.vmo, need.page);
-            return false;
-        }
-        return true;
-    }
-    if need.pager != kcore::aspace::FENCE_PAGER {
-        crate::vmofam::put_need(need);
+    // (NR9: the need decides, and the status is only its carrier: a call that answered anything but the carrier (`ksys::refuse`) is over, and a need it left is dropped, never
+    // a reason to make a finished call again)
+    if frame.arg(10) as i64 != i64::from(ksys::refuse().code()) {
+        debug_assert!(
+            false,
+            "a call that was not refused left a pager need (NR9): {need:?}"
+        );
         return false;
     }
-    super::fence::wait(need)
+    match need.kind() {
+        // (NR7, NR9: a PI call's step found the word changing under every try: a preemption point, then the call again, until it settles; a kill ends the thread, an
+        // interrupt answers INTERRUPTED and the deadline TIMED_OUT, each checked before the call is made again)
+        kcore::aspace::NeedKind::Settle { deadline } => {
+            crate::irq::window();
+            match ksys::settle_step(
+                deadline,
+                super::lifecycle::killed_now().is_some(),
+                super::lifecycle::take_interrupt,
+                crate::thread::now_ns,
+            ) {
+                ksys::SettleStep::Again => true,
+                ksys::SettleStep::Killed => false,
+                ksys::SettleStep::End(status) => {
+                    status_ret(frame, status);
+                    false
+                }
+            }
+        }
+        // (the mark of a large call's own rounds: taken before the call returns, never reached)
+        kcore::aspace::NeedKind::Stale => {
+            debug_assert!(false, "a stale-tables mark reached the remake (NR9)");
+            false
+        }
+        // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
+        kcore::aspace::NeedKind::Look => {
+            crate::irq::window();
+            // (a thread that was killed meanwhile does not make the call again, and the look its call kept in the family goes: the kill ends the thread on its
+            // way out)
+            if super::lifecycle::killed_now().is_some() {
+                super::calls::look_abandon(need.vmo, need.page);
+                return false;
+            }
+            true
+        }
+        // (NR5, OD419: an unmap, a protect or a REPLACE held off by another call in flight on the space: the thread sleeps until that call ends, lending it its
+        // priority, and the call is made again, so the caller never sees the refusal. No cap, as the fence's: every round waits for a whole call, which is another
+        // call's progress and bounded (KW1). An interrupt of the waiter answers INTERRUPTED, nothing of the call having happened; a kill ends the thread)
+        kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            match super::spaceop::wait(pid, token, true) {
+                super::spaceop::Waited::Remake => true,
+                super::spaceop::Waited::Interrupted => {
+                    status_ret(frame, Status::Interrupted);
+                    false
+                }
+                super::spaceop::Waited::Killed => false,
+                super::spaceop::Waited::Own => {
+                    status_ret(frame, Status::BadState);
+                    false
+                }
+            }
+        }
+        kcore::aspace::NeedKind::Fence => super::fence::wait(need),
+        // (NR1: the page is waited for with no lock held, and nothing the call did is undone: it changed nothing before it met the page. `Ok`: the page was
+        // supplied (or the wait was cut short by a kill, which ends the thread), look again; `Err`: the pager's failure, or the interrupt that ended the wait)
+        kcore::aspace::NeedKind::Page => match super::waits::pager_wait(need, true) {
+            Ok(()) => super::lifecycle::killed_now().is_none(),
+            Err(status) => {
+                status_ret(frame, status);
+                false
+            }
+        },
+    }
 }
 
 /// The call's own path: the calls that take a path of their own, the direct calls, then the object calls (a frame of its own: KT13).
@@ -2411,6 +2561,7 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
+        | nr::VMO_SEAL
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP
         | nr::PROCESS_PROTECT
@@ -2435,6 +2586,8 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
 /// pages to make room for (T321, OD251). `vmo_create` of a LARGE VMO takes its own path (a block at a time) and is not one.
 fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
     let bytes = match n {
+        // (NR10: a futex call's refusal is the fault of its word's page, which it makes before it queues or changes anything: one page of room)
+        nr::FUTEX_WAIT | nr::FUTEX_LOCK_PI | nr::FUTEX_UNLOCK_PI | nr::FUTEX_REQUEUE => 1,
         nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE == 0 => a[0],
         nr::VMO_COMMIT => a[2],
         nr::VMO_CREATE_CHILD => a[2],
@@ -2582,6 +2735,7 @@ fn syscall_special(
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
+        | nr::VMO_SEAL
         | nr::PROCESS_CLONE_REGION
         | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_START
@@ -2655,19 +2809,27 @@ fn direct_call_legacy(n: usize, a: [u64; 6]) -> Option<Reply> {
     Some(r)
 }
 
-/// The requests the call just read (`channel_read`, `channel_read_txid`) were sent by threads blocked in `channel_call`: each lends its priority to
-/// the calling thread, the one that read the request (L22). Skipped for a caller whose call has ended (its request stayed queued after a timeout).
-fn lend_to_reader(lent: Option<(u64, u64)>) {
-    let Some((caller, call)) = lent else {
-        return;
+/// The request the call just read (`channel_read`) was sent by a thread blocked in `channel_call`: it lends its priority to the calling thread, the one that
+/// read the request (L22). Skipped for a caller whose call has ended (its request stayed queued after a timeout). The request's reply id (0 for a message that
+/// is no call's), which the read returns in `a3` (CALL2).
+fn lend_to_reader(lent: Option<kcore::ipc::CallTag>) -> u64 {
+    let Some(tag) = lent else {
+        return 0;
     };
     let me = thread::current();
     // (DC1: the check that the call is still the caller's and the edge are one take of the graph's lock; the caller's end of the call clears its call
     // and revokes in one take too (`pi_call_end`), so a donation cannot outlive the call it was made for)
-    thread::pi_donate_for_call(caller as Tid, call, me);
+    thread::pi_donate_for_call(tag.tid as Tid, tag.call_no, me);
+    tag.id
 }
 
 pub(super) fn reply(frame: &mut crate::trap::TrapFrame, r: Reply) {
+    // (NR9: a need posted is the remake's, and the refusal that posted it answers the carrier (`ksys::refuse`); any other answer with a need still in the thread's
+    // record is a call that forgot to consume it)
+    debug_assert!(
+        matches!(&r, Err((s, _, _)) if *s == ksys::refuse()) || !crate::vmofam::need_pending_mine(),
+        "a call answered with a pager need unconsumed (NR9)"
+    );
     match r {
         Ok((a1, a2)) => frame.set_return(0, a1, a2),
         Err((s, a1, a2)) => frame.set_return(s.code() as i64 as u64, a1, a2),
@@ -2696,7 +2858,7 @@ fn is_creating(n: usize) -> bool {
 }
 
 /// A creating call was refused for want of room (QUOTA or NO_MEMORY): wait for a pass that began after the refusal, then make the call again (KSC6, OD297
-/// layer 4, KERNEL-V1-SPEC 4.6; the pattern of `fence_restart`, OD284). Each round does **at most one bounded slice** of the pass (it begins the pass if none runs: the
+/// layer 4, KERNEL-V1-SPEC 4.6; the pattern of `need_restart`, OD284). Each round does **at most one bounded slice** of the pass (it begins the pass if none runs: the
 /// collector may be at its background priority behind busier threads, and the work is lent by the waiter, `collector::help`), passes a preemption point (KW1) and
 /// goes back to the call. `Registry::room_step` says when the refusal stands: a pass that began after it has ended and freed nothing, or nothing was dropped
 /// since a pass began; a refusal that is not for room (a full handle table, a policy) is answered at once. False when the call is answered or the thread was killed.
@@ -2769,7 +2931,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_CREATE
         | nr::CHANNEL_WRITE
         | nr::CHANNEL_READ
-        | nr::CHANNEL_READ_TXID
+        | nr::CHANNEL_REPLY
         // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
         | nr::CHANNEL_SET_CAPACITY
         | nr::EVENT_CREATE
@@ -2783,6 +2945,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::OBJECT_WAIT
         | nr::PORT_WAIT_MANY
         | nr::CHANNEL_CALL
+        | nr::CHANNEL_CALL_RESUME
         | nr::CHANNEL_REPLY_WAIT
         | nr::THREAD_SUSPEND
         | nr::THREAD_RESUME
@@ -2952,6 +3115,7 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
         nr::OBJECT_WAIT => Some(super::waits::object_wait(cx, a)),
         nr::PORT_WAIT_MANY => Some(super::waits::port_wait_many(cx, a)),
         nr::CHANNEL_CALL => Some(super::waits::channel_call(cx, a)),
+        nr::CHANNEL_CALL_RESUME => Some(super::waits::channel_call_resume(cx, a)),
         nr::CHANNEL_REPLY_WAIT => Some(super::waits::channel_reply_wait(cx, a)),
         nr::THREAD_SUSPEND | nr::THREAD_RESUME | nr::THREAD_INTERRUPT => {
             Some(thread_call_free(cx, n, a))
@@ -2966,7 +3130,7 @@ pub(super) fn dispatch_free(
     cx: &mut super::call::CallCx,
     n: usize,
     a: [u64; 6],
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
     let mut staged = stage_in(n, a);
     loop {
@@ -2994,15 +3158,28 @@ fn free_object_call(
 ) {
     if let Some(r) = sleeping_call(cx, n, a) {
         reply(frame, r);
+        if matches!(n, nr::CHANNEL_CALL | nr::CHANNEL_CALL_RESUME) {
+            // (CALL3: the id of the call this one kept, or 0)
+            frame.set_a3(thread::take_kept());
+        }
         return;
     }
     // (L22, DC1: the `channel_call` request a read took, returned by the read itself)
     let mut lent = None;
     let result = dispatch_free(cx, n, a, &mut lent);
-    if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
-        lend_to_reader(lent);
-    }
+    let ok = result.is_ok();
     reply(frame, result);
+    match n {
+        // (the request's reply id, in `a3`, for a read that succeeded: 0 for a plain message and for every refusal)
+        nr::CHANNEL_READ => frame.set_a3(if ok { lend_to_reader(lent) } else { 0 }),
+        // (CALL2: the reply is staged in the call's record; the priority its reader was lent goes back)
+        nr::CHANNEL_REPLY => {
+            if let (Some(tag), true) = (lent, ok) {
+                thread::pi_call_replied(tag.tid as Tid, tag.call_no);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The object calls over the call's context (ORG4): the `ksys` entry points over the registry (shared, with the call's own section), the caller's
@@ -3013,7 +3190,10 @@ pub(super) fn dispatch_view(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     let creating = is_creating(n);
     if creating {
@@ -3046,6 +3226,7 @@ fn obj_or_ledger(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Option<Reply> {
     if let Some(r) = obj_section(objs, caller, n, a) {
         return Some(r);
@@ -3055,7 +3236,7 @@ fn obj_or_ledger(
         return Some(interrupt_call_view(objs, caller, n, a));
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    Some(ledger_section(objs, caller, call, n, a))
+    Some(ledger_section(objs, caller, call, (n, a), lent))
 }
 
 /// `dispatch_view_in`, after the device-domain calls (ODV3: they take the caller's table inside, around the sections that change it, not for the whole call: a fence
@@ -3066,7 +3247,10 @@ fn dispatch_view_routed(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     if let Some(r) = super::proccalls::route(cx, n, a) {
         return r;
@@ -3112,7 +3296,10 @@ fn dispatch_view_in(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     let (mut objs, caller) = cx.split();
     // (`HT` for a call that changes the caller's table: the cell is the caller's own, which lives for the call)
@@ -3131,7 +3318,7 @@ fn dispatch_view_in(
     } else {
         super::htlocks::TableLocks::of_cell(caller.handles)
     };
-    if let Some(r) = obj_or_ledger(&mut objs, &caller, n, a, staged) {
+    if let Some(r) = obj_or_ledger(&mut objs, &caller, n, a, staged, &mut *out.1) {
         return r;
     }
     view_other(&mut objs, &caller, n, a, out)
@@ -3144,7 +3331,10 @@ fn view_other(
     caller: &Caller<'_>,
     n: usize,
     a: [u64; 6],
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Reply {
     match n {
         nr::TIMER_SET => timer_set_call(objs, caller, a),
@@ -3161,7 +3351,7 @@ fn view_other(
 fn commit_free(
     cx: &mut super::call::CallCx,
     d: ksys::Deferred,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> ksys::Committed {
     let (mut objs, caller) = cx.split();
     if caller.aspace.killed().is_some() {
@@ -3188,7 +3378,7 @@ fn commit_free(
 pub(super) fn finish_read_free(
     cx: &mut super::call::CallCx,
     d: ksys::Deferred,
-    lent: &mut Option<(u64, u64)>,
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Option<Reply> {
     if let Err(e) = copy_deferred(&d) {
         ksys::deferred_abort(&mut cx.objs(), d);
@@ -3224,6 +3414,10 @@ fn ksys_faults() -> ksys::Faults {
 /// The calls over the caller's handles alone (T304): no memory lock, no entry of the ledger's gate, no address space. `None` for any other call.
 #[inline(never)]
 fn obj_section(objs: &mut ipc::Kobjs, p: &Caller<'_>, n: usize, a: [u64; 6]) -> Option<Reply> {
+    if n == nr::CHANNEL_READ {
+        // (CALL3: the request this read takes records its reader, for a resume to lend to it again)
+        objs.answer().set_reader(thread::current() as u64);
+    }
     ksys::obj_call(
         n,
         a,
@@ -3244,8 +3438,8 @@ fn ledger_section(
     objs: &mut ipc::Kobjs,
     p: &Caller<'_>,
     call: ksys::LedgerCall,
-    n: usize,
-    a: [u64; 6],
+    (n, a): (usize, [u64; 6]),
+    lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
     // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before the ledger's gate)
     let mut jobs = kmem::lazy_jobs();
@@ -3258,8 +3452,14 @@ fn ledger_section(
             timer: crate::thread::timer_env(n),
         },
         jobs: &mut jobs,
+        lent: None,
     };
-    ksys::ledger_call(call, a, &mut ctx)
+    let r = ksys::ledger_call(call, a, &mut ctx);
+    // (a staged `channel_reply`: the call it answered, for the end of its lend)
+    if ctx.lent.is_some() {
+        *lent = ctx.lent.take();
+    }
+    r
 }
 
 /// The calls of the `ksys` crate (IPC, VMOs, jobs) that copy user memory or touch the VMO store, over the caller's address space and the memory
@@ -3271,7 +3471,10 @@ fn ksys_section(
     p: &Caller<'_>,
     n: usize,
     a: [u64; 6],
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Option<Reply> {
     // (the caller's address space, taken at each reach of its memory and let go after it: after the objects' locks, before the memory locks, OSP4 part 2)
     let mut space = ksys::Spaces::of_cell(p.aspace);
@@ -3285,7 +3488,10 @@ fn ksys_section_in(
     p: &Caller<'_>,
     space: &mut ksys::Spaces,
     (n, a): (usize, [u64; 6]),
-    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    out: (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Option<Reply> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
@@ -3311,7 +3517,10 @@ fn ksys_calls(
     n: usize,
     a: [u64; 6],
     ctx: &mut ksys::Ctx<'_, kmem::DirectMap>,
-    (deferred, lent): (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+    (deferred, lent): (
+        &mut Option<ksys::Deferred>,
+        &mut Option<kcore::ipc::CallTag>,
+    ),
 ) -> Option<Reply> {
     let r = ksys::ipc_call(n, a, ctx);
     if r.is_some() {
@@ -3804,7 +4013,7 @@ fn show_debug_line(text: &str, pass: &mut u32, fail: &mut u32) {
 }
 
 /// The bytes of a `debug_write`, copied under the address-space lock and the memory locks (no big lock). The pager need is the calling thread's (one slot each, `vmofam::put_need`), so the copy leaves it as it found it; a failed copy hands the need it may have met (boxed: it is large) to its caller, which puts it back under the
-/// call's end for `pager_after_call`. A frame of its own for the stack budget.
+/// call's end for `need_restart`. A frame of its own for the stack budget.
 #[inline(never)]
 fn copy_debug_bytes(
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,

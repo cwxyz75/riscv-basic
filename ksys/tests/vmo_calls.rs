@@ -516,7 +516,7 @@ fn a_vmo_that_goes_between_the_lookup_and_the_copy_answers_bad_handle() {
             writing,
             &mut w.aspace,
             &mut mem,
-            vr_17577,
+            (vr_17577, kcore::job::JobId::ROOT),
             [0, 0, BASE, 5, 0, 0],
         );
         assert_eq!(
@@ -561,7 +561,13 @@ fn a_vmo_read_up_a_long_chain_ends_its_section_between_the_slices() {
             at = c;
         }
         let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let r = ksys::vmo_rw_resolved(false, &mut w.aspace, &mut mem, at, [0, 0, BASE, 6, 0, 0]);
+        let r = ksys::vmo_rw_resolved(
+            false,
+            &mut w.aspace,
+            &mut mem,
+            (at, kcore::job::JobId::ROOT),
+            [0, 0, BASE, 6, 0, 0],
+        );
         assert!(r.is_ok(), "the read of {links} links: {r:?}");
         held.push((mem.held_over, mem.ends));
         assert_eq!(&w.peek(BASE, 6)[..], b"chain!");
@@ -658,7 +664,13 @@ fn a_vmo_write_up_a_long_chain_ends_its_section_between_the_slices() {
         let at = chain_leaf(&mut w, 1, links, b"chain!");
         w.poke(BASE, b"WRITTEN");
         let mut mem = kcore::vmofam::Gapped::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let r = ksys::vmo_rw_resolved(true, &mut w.aspace, &mut mem, at, [0, 0, BASE, 7, 0, 0]);
+        let r = ksys::vmo_rw_resolved(
+            true,
+            &mut w.aspace,
+            &mut mem,
+            (at, kcore::job::JobId::ROOT),
+            [0, 0, BASE, 7, 0, 0],
+        );
         assert!(r.is_ok(), "the write of {links} links: {r:?}");
         held.push((mem.held_over, mem.ends));
         let mut back = [0u8; 7];

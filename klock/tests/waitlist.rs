@@ -263,12 +263,17 @@ fn fence_sleepers_join_and_an_end_collects_its_vmos_only() {
     let mut l: WaitList<'_, FenceSleeper> = unsafe { WaitList::new(&mut head) };
     for n in &nodes {
         assert_eq!(
-            fence::join(&mut l, WaitList::id_of(n), Some(99), (5, 5)),
-            Join::Joined(99)
+            fence::join(&mut l, WaitList::id_of(n), Some((5, Some(Some(99)))), 5),
+            Join::Joined(Some(99))
         );
     }
     assert_eq!(
-        fence::join(&mut l, WaitList::id_of(&nodes[0]), Some(99), (6, 5)),
+        fence::join(
+            &mut l,
+            WaitList::id_of(&nodes[0]),
+            Some((6, Some(Some(99)))),
+            5
+        ),
         Join::Ended,
         "a join after a bump links nothing"
     );

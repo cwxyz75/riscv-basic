@@ -8,7 +8,7 @@ use abi::signals;
 use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::*;
-use kcore::observe::{ObsKind, Via};
+use kcore::observe::{CallStart, ObsKind, Via};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -45,6 +45,8 @@ struct Rig {
     event: Handle,
     port: Handle,
     chan: (Handle, Handle),
+    /// The reply id of the call waiting on `chan.0` (thread 5), 0 before `register`.
+    call: u64,
 }
 
 fn rig() -> Rig {
@@ -65,6 +67,7 @@ fn rig() -> Rig {
         event,
         port,
         chan,
+        call: 0,
     }
 }
 
@@ -104,12 +107,73 @@ fn register(r: &mut Rig, dup: Handle) {
         .cx()
         .obs_register(4, po, ObsKind::Mask(signals::READABLE), v(r.port))
         .unwrap());
-    assert!(r
-        .reg
-        .cx()
-        .obs_register(5, co, ObsKind::Call(9), v(r.chan.0))
-        .unwrap());
+    // (a call by thread 5: its request queued on the peer, its record made and its wait registered in the one take; an earlier call of the rig's ends first)
+    let mut jobs = kcore::job::Jobs::new();
+    if r.call != 0 {
+        let mut c = r.reg.cx();
+        kcore::ipc::call_end(&mut c.view(), co, r.call, &mut jobs);
+    }
+    let rec = r.reg.cx().obs_rec_of(5).unwrap();
+    let start = CallStart {
+        tid: 5,
+        call_no: 1,
+        rec: Some(rec),
+        via: via(&r.t, r.chan.0),
+    };
+    r.call = channel_write_from(
+        &mut r.reg.cx(),
+        &mut r.t,
+        r.chan.0,
+        b"ask",
+        &[],
+        &mut jobs,
+        Some(start),
+    )
+    .unwrap();
+    // (the server's read of the request, so the call's record is `Read`: only then does a reply find it)
+    channel_read_in(&mut r.reg.cx(), &mut r.t, r.chan.1, 64, 0, &mut jobs).unwrap();
     assert_eq!(r.reg.cx().obs_len(), 5);
+}
+
+/// The server's reply to the rig's call (by its id, on the call's peer end).
+fn reply(r: &mut Rig) -> Result<(), abi::status::Status> {
+    let mut jobs = kcore::job::Jobs::new();
+    channel_reply_in(
+        &mut r.reg.cx(),
+        &mut r.t,
+        r.chan.1,
+        r.call,
+        b"reply",
+        &[],
+        &mut jobs,
+        &mut |_, _| {},
+    )
+}
+
+/// What the same reply allocates when its call has no waiter registered (the call made with no observer record): the wake's own allocation is the difference.
+fn reply_allocs_without_a_waiter() -> usize {
+    let mut r = rig();
+    let mut jobs = kcore::job::Jobs::new();
+    let start = CallStart {
+        tid: 5,
+        call_no: 1,
+        rec: None,
+        via: via(&r.t, r.chan.0),
+    };
+    r.call = channel_write_from(
+        &mut r.reg.cx(),
+        &mut r.t,
+        r.chan.0,
+        b"ask",
+        &[],
+        &mut jobs,
+        Some(start),
+    )
+    .unwrap();
+    channel_read_in(&mut r.reg.cx(), &mut r.t, r.chan.1, 64, 0, &mut jobs).unwrap();
+    let (res, n) = count(|| reply(&mut r));
+    res.unwrap();
+    n
 }
 
 /// Count what `f` allocates.
@@ -167,10 +231,14 @@ fn a_handle_removal_a_reply_and_a_destruction_allocate_nothing() {
     register(&mut r, dup);
     let n = r.reg.cx().take_notify();
     r.reg.cx().recycle_notify(n);
-    let co = r.t.get(r.chan.0).unwrap().obj;
-    // the reply of the call: its caller is woken through the end's map
-    let (_, a) = count(|| r.reg.cx().obs_call_arrived(co, 9, 0));
-    assert_eq!(a, 0, "the reply's wake allocated");
+    // the reply of the call: its caller is woken through the end's map (the reply's own staging allocates the message; the wake adds nothing to it)
+    let (woken, with) = count(|| reply(&mut r));
+    woken.unwrap();
+    assert_eq!(
+        with,
+        reply_allocs_without_a_waiter(),
+        "the reply's wake allocated"
+    );
     let n = r.reg.cx().take_notify();
     assert_eq!(n.threads.iter().copied().collect::<Vec<_>>(), vec![5]);
     r.reg.cx().recycle_notify(n);
@@ -260,8 +328,7 @@ fn a_section_that_starts_while_an_answer_is_out_loses_nothing() {
     event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
     // the first answer is out (its wakes not yet made); another section changes things and takes its own
     let first = r.reg.cx().take_notify();
-    let co = r.t.get(r.chan.0).unwrap().obj;
-    r.reg.cx().obs_call_arrived(co, 9, 0);
+    reply(&mut r).unwrap();
     let second = r.reg.cx().take_notify();
     assert_eq!(second.threads.iter().copied().collect::<Vec<_>>(), vec![5]);
     assert_eq!(first.threads.len(), 4);
@@ -289,17 +356,14 @@ fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
     event_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
     let n = r.reg.cx().take_notify();
     r.reg.cx().recycle_notify(n);
-    // two replies with one number: reading the first leaves the second counted
+    // a reply is staged in the call's record, and a second to the same call is refused (CALLER_GONE): the record holds one
     let dup =
         r.t.duplicate(&mut r.reg.cx(), r.event, Rights::SAME)
             .unwrap();
     register(&mut r, dup);
     let co = r.t.get(r.chan.0).unwrap().obj;
-    r.reg.cx().obs_call_arrived(co, 9, 10);
-    r.reg.cx().obs_call_arrived(co, 9, 11);
-    r.reg.cx().obs_call_taken(co, 9, 10);
-    assert!(r.reg.cx().obs_call_replied(co, 9));
-    r.reg.cx().obs_call_taken(co, 9, 11);
-    assert!(!r.reg.cx().obs_call_replied(co, 9));
+    reply(&mut r).unwrap();
+    assert!(r.reg.cx().obs_call_replied(co, r.call));
+    assert_eq!(reply(&mut r).err(), Some(abi::status::Status::CallerGone));
     r.reg.cx().obs_audit().unwrap();
 }

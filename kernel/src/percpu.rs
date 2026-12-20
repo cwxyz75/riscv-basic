@@ -243,6 +243,9 @@ pub struct PerHart {
     /// (IPF3) `SHARED` futex waits that slept on the quiet path on this hart, and `SHARED` quiet wakes that woke someone (`debug_stat` 381 and 382).
     pub quiet_shared_sleeps: AtomicU64,
     pub quiet_shared_wakes: AtomicU64,
+    /// (NR10) The longest walk of a futex bucket's list of key heads this hart has made (`debug_stat` 411): the number of distinct futex keys that had sleepers in one
+    /// bucket when this hart looked for a key's queue. A statistic: `fetch_max` by this hart's own calls, read by `debug_stat` from any hart.
+    pub futex_walk_max: AtomicU32,
     /// Kernel timer objects whose expiry ran on this hart (OF1; the boot self-test reads it).
     pub timer_fired: AtomicU64,
     /// Inter-hart interrupts (IPIs) this hart has taken.
@@ -556,6 +559,7 @@ impl PerHart {
             timer_ticks: AtomicU64::new(0),
             quiet_shared_sleeps: AtomicU64::new(0),
             quiet_shared_wakes: AtomicU64::new(0),
+            futex_walk_max: AtomicU32::new(0),
             timer_fired: AtomicU64::new(0),
             ipis: AtomicU64::new(0),
             in_user: AtomicBool::new(false),

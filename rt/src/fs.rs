@@ -1,15 +1,18 @@
 //! A client of the file protocol (S4-SPEC section 7): one `Fs` is one connection to one node
-//! (a directory or a file). Calls are synchronous: one request, wait for its reply.
+//! (a directory or a file). Calls are synchronous: one request, wait for its reply (a `channel_call`, made once: nothing here sends a request again, OD421).
+//! A call interrupted after its server began to read the request fails with [`FsError::Interrupted`], which names the kept call: [`Fs::resume`] waits for its
+//! reply again (CALL3). One interrupted before that answers NOT_DELIVERED (-18): nothing was sent, and the request may be made again.
 
 extern crate alloc;
 
+use crate::rpc;
 use crate::sys;
-use abi::signals;
 use alloc::vec::Vec;
 use proto::file::{self, DirEntry, Reply, Request};
 
-/// How long to wait for a reply (ticks).
-const REPLY_TIMEOUT: u64 = 30_000;
+/// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
+/// of ours stands in for either, and a program that wants a deadline gives one to the service it calls, not to this client.
+const NO_DEADLINE: u64 = u64::MAX;
 
 /// What `stat` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,12 +50,6 @@ pub struct Answer {
     pub handle: Option<u64>,
 }
 
-/// A reply with the transaction id it answers.
-struct Tagged {
-    txid: u32,
-    answer: Answer,
-}
-
 /// Whether `op`'s payload is a path or a pair of paths (not data), so one that does not fit a request is a name too long.
 fn carries_path(op: u16) -> bool {
     use file::op;
@@ -70,7 +67,7 @@ pub enum Stopped {
         consumed: usize,
         target: Vec<u8>,
     },
-    Status(i32),
+    Status(FsError),
 }
 
 impl Stopped {
@@ -81,21 +78,8 @@ impl Stopped {
                 target: a.payload,
             }
         } else {
-            Stopped::Status(a.status)
+            Stopped::Status(a.status.into())
         }
-    }
-}
-
-/// The top 16 bits of every transaction id this process uses, once it has taken part in a `fork` (0 before): a process that shares a connection with
-/// another numbers its requests in a range of its own, so the two never wait for the same id. Views of a connection then take 256 ids each (`view_step`).
-pub static TXID_PREFIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// How far apart the first ids of two views of one connection are.
-pub fn view_step() -> u32 {
-    if TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-        1 << 8
-    } else {
-        1 << 12
     }
 }
 
@@ -121,38 +105,119 @@ fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
     r
 }
 
+/// How a call on a connection failed: the typed twin of [`rpc::CallError`] (CALL3, OD421). A status converts to and from it (`From`), so a caller that
+/// wants only the status uses `?` into an `i32` error or [`FsError::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsError {
+    /// The wait ended with INTERRUPTED after the server had begun to read the request: the call is **kept** under this id and [`Fs::resume`] waits for its reply
+    /// again. It sends nothing.
+    Interrupted(u64),
+    /// The reply came and could not be copied out (`status`: BUFFER_TOO_SMALL, NO_MEMORY): the call is kept under the id, and [`Fs::resume`] takes it.
+    Kept(i32, u64),
+    /// Any other status: the server's (a protocol status, negative) or the kernel's. NOT_DELIVERED (-18) means the call was withdrawn before the server
+    /// read it: nothing was sent, and the request may be made again.
+    Status(i32),
+}
+
+impl FsError {
+    /// The status as an `i32` (INTERRUPTED for a kept call).
+    pub fn status(self) -> i32 {
+        match self {
+            FsError::Interrupted(_) => abi::status::Status::Interrupted.code(),
+            FsError::Kept(s, _) | FsError::Status(s) => s,
+        }
+    }
+
+    /// The id of the kept call, for [`Fs::resume`].
+    pub fn kept(self) -> Option<u64> {
+        match self {
+            FsError::Interrupted(id) | FsError::Kept(_, id) => Some(id),
+            FsError::Status(_) => None,
+        }
+    }
+}
+
+impl core::fmt::Display for FsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            FsError::Interrupted(id) => write!(f, "{} (call {id} kept)", self.status()),
+            FsError::Kept(s, id) => write!(f, "{s} (call {id} kept)"),
+            FsError::Status(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl From<i32> for FsError {
+    fn from(s: i32) -> FsError {
+        FsError::Status(s)
+    }
+}
+
+impl From<FsError> for i32 {
+    fn from(e: FsError) -> i32 {
+        e.status()
+    }
+}
+
+impl PartialEq<i32> for FsError {
+    fn eq(&self, other: &i32) -> bool {
+        self.status() == *other
+    }
+}
+
+/// The next transaction id of this process. The kernel gives a call its reply by an id of its own (CALL2) and reads none of the message, so an id is only
+/// the protocol's: it tells a server's records apart, and a process numbers all its requests from one counter, whatever connection they go on.
+static NEXT_TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A call's result with its kept id typed.
+fn finish(r: Result<(usize, usize), rpc::CallError>) -> Result<(usize, usize), FsError> {
+    r.map_err(|e| match e {
+        rpc::CallError::Interrupted(id) => FsError::Interrupted(id),
+        rpc::CallError::Kept(s, id) => FsError::Kept(s, id),
+        rpc::CallError::Status(s) => FsError::Status(s),
+    })
+}
+
 pub struct Fs {
     pub ch: u64,
-    txid: u32,
-    /// The last request left (a `channel_call` refused before that moved nothing).
-    sent: bool,
 }
 
 impl Fs {
     /// Wrap a connection (the channel end the server bound to a node).
     pub fn new(ch: u64) -> Fs {
-        Fs {
-            ch,
-            txid: 0,
-            sent: false,
-        }
-    }
-
-    /// Wrap a connection, numbering requests from `txid`: several short-lived views of one shared
-    /// connection must not reuse numbers, or a late reply to one would pass for the answer to the next.
-    pub fn new_at(ch: u64, txid: u32) -> Fs {
-        Fs {
-            ch,
-            txid,
-            sent: false,
-        }
+        Fs { ch }
     }
 
     fn next_txid(&mut self) -> u32 {
-        let n = self.txid.wrapping_add(1);
-        let p = TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed);
-        self.txid = if p != 0 { (p << 16) | (n & 0xffff) } else { n };
-        self.txid
+        NEXT_TXID
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Wait again for the reply of the call `id` that a failed [`Fs::call`] kept ([`FsError::kept`]), and give it as `call` does. It sends nothing; an
+    /// interrupt or a failed copy keeps the call again under the id the error names.
+    pub fn resume(&mut self, id: u64) -> Result<Answer, FsError> {
+        with_buffers(|buffers| {
+            buffers.rep.resize(file::MAX_MESSAGE, 0);
+            let mut got = [0u64; 1];
+            let r = rpc::resume(self.ch, id, &mut buffers.rep, &mut got, NO_DEADLINE);
+            let (len, nh) = finish(r)?;
+            let handle = (nh == 1).then_some(got[0]);
+            match file::decode_reply(&buffers.rep[..len]) {
+                Ok(reply) => Ok(Answer {
+                    status: reply.status,
+                    a: reply.a,
+                    payload: reply.payload.to_vec(),
+                    handle,
+                }),
+                Err(_) => {
+                    if let Some(h) = handle {
+                        sys::handle_close(h);
+                    }
+                    Err(FsError::Status(-4))
+                }
+            }
+        })
     }
 
     /// Send one raw request (with an optional handle) and read its reply.
@@ -166,7 +231,7 @@ impl Fs {
         b: u64,
         payload: &[u8],
         send: Option<u64>,
-    ) -> Result<Answer, i32> {
+    ) -> Result<Answer, FsError> {
         self.transact(op, flags, rights, a, b, payload, send, |reply, handle| {
             Answer {
                 status: reply.status,
@@ -189,7 +254,7 @@ impl Fs {
         payload: &[u8],
         send: Option<u64>,
         take: impl FnOnce(Reply<'_>, Option<u64>) -> R,
-    ) -> Result<R, i32> {
+    ) -> Result<R, FsError> {
         let txid = self.next_txid();
         with_buffers(|buffers| {
             Request {
@@ -216,179 +281,102 @@ impl Fs {
             })?;
             buffers.rep.resize(file::MAX_MESSAGE, 0);
             let Buffers { req, rep } = buffers;
-            // One `channel_call` (the kernel picks the reply with this request's transaction id out of the channel and leaves any other for its
-            // reader): a connection may be held by two processes after a `fork` (S11-FORK), and each must get its own reply.
+            let mut got = [0u64; 1];
+            // One `channel_call`, once: the kernel gives the reply to this call by the reply id it issued, so a connection that two processes hold after
+            // a `fork` (S11-FORK) needs no scheme of ids, and nothing is sent again (OD421): a timeout means the outcome is unknown, and a program that needs
+            // to know asks the server about the state.
             let hs = [send.unwrap_or(0)];
             let n = usize::from(send.is_some());
-            let r = self.exchange(req, &hs[..n], rep, REPLY_TIMEOUT / 2);
-            // A failed call before anything was sent moves nothing: the endpoint we meant to send is still ours (and is closed here, as a refused
-            // write always did). A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no
-            // reply in half the time is sent again, once, with the same id and the retry mark and without its handle (which went with the first and
-            // cannot go twice): the server answers a request it already did with the first outcome and does nothing twice (OD189).
-            let r = match r {
-                Err(e) if !self.sent => {
+            let r = rpc::call(self.ch, req, &hs[..n], rep, &mut got, NO_DEADLINE);
+            // A call that did not send its request (refused, or withdrawn: NOT_DELIVERED) moves nothing: the endpoint we meant to send is still ours (and
+            // is closed here, as a refused write always did).
+            if let Err(e) = &r {
+                if e.not_sent() {
                     if let Some(h) = send {
                         sys::handle_close(h);
                     }
-                    Err(e)
                 }
-                Err(e)
-                    if e == abi::status::Status::TimedOut.code()
-                        && proto::file::request_key(req).is_some_and(|k| k.track) =>
-                {
-                    let again = proto::retry::marked(req);
-                    self.exchange(&again, &[], rep, REPLY_TIMEOUT / 2)
+            }
+            let (len, nh) = finish(r)?;
+            let handle = (nh == 1).then_some(got[0]);
+            let reply = match file::decode_reply(&rep[..len]) {
+                Ok(reply) => reply,
+                Err(_) => {
+                    if let Some(h) = handle {
+                        sys::handle_close(h);
+                    }
+                    return Err(FsError::Status(-4));
                 }
-                r => r,
             };
-            let (len, handle) = r?;
-            let reply = file::decode_reply(&rep[..len]).map_err(|_| -4)?;
             Ok(take(reply, handle))
         })
     }
 
-    /// Send `req` (with `hs` handles) and wait up to `ticks` for the reply with its transaction id, into `buf`: `channel_call`. The
-    /// reply's length and handle. `self.sent` says whether the request left (a refusal before that moves nothing).
-    fn exchange(
-        &mut self,
-        req: &[u8],
-        hs: &[u64],
-        buf: &mut [u8],
-        ticks: u64,
-    ) -> Result<(usize, Option<u64>), i32> {
-        let mut got = [0u64; 1];
-        let args = crate::CallArgs {
-            req_bytes: req.as_ptr() as u64,
-            req_handles: hs.as_ptr() as u64,
-            req_nbytes: req.len() as u32,
-            req_nhandles: hs.len() as u32,
-            rep_bytes: buf.as_mut_ptr() as u64,
-            rep_handles: got.as_mut_ptr() as u64,
-            rep_max_bytes: buf.len() as u32,
-            rep_max_handles: 1,
-            deadline: sys::clock_get() + ticks,
-        };
-        let r = sys::channel_call(self.ch, &args);
-        // (TIMED_OUT, PEER_CLOSED and a killed wait come after the request was queued; the others, before)
-        self.sent = r.status == 0
-            || r.status == abi::status::Status::TimedOut.code()
-            || r.status == abi::status::Status::PeerClosed.code();
-        if r.status != 0 {
-            return Err(r.status);
-        }
-        Ok((r.a1, (r.a2 == 1).then_some(got[0])))
-    }
-
-    /// Read the reply to the last request. A reply to an *earlier* request (one that arrived after
-    /// its call had given up) is discarded, with any handle it carried, instead of being taken for
-    /// this one's answer.
-    pub fn read_reply(&mut self) -> Result<Answer, i32> {
-        self.read_reply_within(REPLY_TIMEOUT)
-    }
-
-    fn read_reply_within(&mut self, ticks: u64) -> Result<Answer, i32> {
-        let deadline = sys::clock_get() + ticks;
-        loop {
-            let a = self.read_reply_any(deadline)?;
-            if a.txid == self.txid {
-                return Ok(a.answer);
-            }
-            if let Some(h) = a.answer.handle {
-                sys::handle_close(h);
-            }
-            if a.txid.wrapping_sub(self.txid) as i32 > 0 {
-                return Err(-4); // from the future: the server is broken
-            }
-        }
-    }
-
-    /// Read the next reply on this connection whatever request it answers (for callers that
-    /// pipeline several requests).
-    pub fn read_next_reply(&mut self) -> Result<Answer, i32> {
-        Ok(self
-            .read_reply_any(sys::clock_get() + REPLY_TIMEOUT)?
-            .answer)
-    }
-
-    fn read_reply_any(&mut self, deadline: u64) -> Result<Tagged, i32> {
-        let wait = sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
-        if wait.status != 0 {
-            return Err(wait.status);
-        }
-        let mut buf = alloc::vec![0u8; file::MAX_MESSAGE];
-        let mut h = [0u64; 1];
-        let r = sys::channel_read(self.ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), 1);
-        if r.status != 0 {
-            return Err(r.status);
-        }
-        let reply = file::decode_reply(&buf[..r.a1]).map_err(|_| -4)?;
-        let Reply {
-            txid,
-            status,
-            a,
-            payload,
-        } = reply;
-        Ok(Tagged {
-            txid,
-            answer: Answer {
-                status,
-                a,
-                payload: payload.to_vec(),
-                handle: (r.a2 == 1).then_some(h[0]),
-            },
-        })
-    }
-
-    fn simple(&mut self, op: u16, a: u64, b: u64, payload: &[u8]) -> Result<Answer, i32> {
+    fn simple(&mut self, op: u16, a: u64, b: u64, payload: &[u8]) -> Result<Answer, FsError> {
         let r = self.call(op, 0, 0, a, b, payload, None)?;
         if r.status != 0 {
             if let Some(h) = r.handle {
                 sys::handle_close(h);
             }
-            return Err(r.status);
+            return Err(r.status.into());
         }
         Ok(r)
     }
 
-    /// `open`, retrying while the service behind a registry name is `UNAVAILABLE` (its server is down and about to be
-    /// restarted), with growing naps, until `give_up` (an absolute tick). Any other error is returned at once.
-    pub fn open_retry(
+    /// Open `path` (relative to this directory) with `flags` and `rights`: a new connection. In the service registry (`/svc`), the name of a system
+    /// service (`rt::svc::SYSTEM`) is opened **waiting**: when the service has not published it yet, or is restarting, the registry answers at
+    /// once and the connection's first call is answered when the service is there (OD420). Any other name fails at once if it is not there.
+    pub fn open(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, crate::svc::is_system(path))
+    }
+
+    /// [`Fs::open`] that never asks the registry to wait, even for a system service: for a caller that has its own answer for a service that is not
+    /// there (the volume manager's `memd`, which a session may not have at all).
+    pub fn open_plain(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, false)
+    }
+
+    /// [`Fs::open`] asking the registry to wait for `name` whether or not it is a system service: for a name the caller knows is configured, a
+    /// volume it read from `/etc/mounts` (the shell and the session service). Only the registry reads the option.
+    pub fn open_waiting(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, true)
+    }
+
+    fn open_with(
         &mut self,
         path: &[u8],
         flags: u16,
         rights: u32,
-        give_up: u64,
-    ) -> Result<Fs, i32> {
-        let mut wait = 50;
-        loop {
-            match self.open(path, flags, rights) {
-                Err(e) if e == file::status::UNAVAILABLE && sys::clock_get() + wait < give_up => {
-                    crate::io::nap(wait);
-                    wait = (wait * 2).min(500);
-                }
-                r => return r,
-            }
-        }
-    }
-
-    /// Open `path` (relative to this directory) with `flags` and `rights`: a new connection.
-    pub fn open(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, i32> {
-        self.open_stop(path, flags, rights).map_err(|s| match s {
-            Stopped::Link { .. } => file::status::SYMLINK,
-            Stopped::Status(e) => e,
-        })
+        wait: bool,
+    ) -> Result<Fs, FsError> {
+        self.open_stop_with(path, flags, rights, wait)
+            .map_err(|s| match s {
+                Stopped::Link { .. } => file::status::SYMLINK.into(),
+                Stopped::Status(e) => e,
+            })
     }
 
     /// `open`, but a symlink in the way is reported with what the server said about it (how many components it consumed, and the
     /// target text) instead of as a bare status: the caller follows it (`pathres`).
     pub fn open_stop(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, Stopped> {
+        self.open_stop_with(path, flags, rights, crate::svc::is_system(path))
+    }
+
+    fn open_stop_with(
+        &mut self,
+        path: &[u8],
+        flags: u16,
+        rights: u32,
+        wait: bool,
+    ) -> Result<Fs, Stopped> {
         let c = sys::channel_create();
         if c.status != 0 {
-            return Err(Stopped::Status(c.status));
+            return Err(Stopped::Status(c.status.into()));
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         // the endpoint travels with the request; the server closes it if it refuses
-        let r = self.call(file::op::OPEN, flags, rights, 0, 0, path, Some(theirs));
+        let a = if wait { file::registry::OPEN_WAIT } else { 0 };
+        let r = self.call(file::op::OPEN, flags, rights, a, 0, path, Some(theirs));
         match r {
             Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
             Ok(a) => {
@@ -403,17 +391,17 @@ impl Fs {
     }
 
     /// A new connection to the same node with equal or fewer `rights`.
-    pub fn clone_conn(&mut self, rights: u32) -> Result<Fs, i32> {
+    pub fn clone_conn(&mut self, rights: u32) -> Result<Fs, FsError> {
         let c = sys::channel_create();
         if c.status != 0 {
-            return Err(c.status);
+            return Err(c.status.into());
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::CLONE, 0, rights, 0, 0, &[], Some(theirs)) {
             Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
             Ok(a) => {
                 sys::handle_close(mine);
-                Err(a.status)
+                Err(a.status.into())
             }
             Err(e) => {
                 sys::handle_close(mine);
@@ -434,10 +422,10 @@ impl Fs {
         held_bytes: u32,
         file_bytes: u64,
         rights: u32,
-    ) -> Result<Fs, i32> {
+    ) -> Result<Fs, FsError> {
         let c = sys::channel_create();
         if c.status != 0 {
-            return Err(c.status);
+            return Err(c.status.into());
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         let a = u64::from(conns) | (u64::from(inflight) << 32);
@@ -460,7 +448,7 @@ impl Fs {
                     Ok(Fs::new(mine))
                 } else {
                     sys::handle_close(mine);
-                    Err(r.status)
+                    Err(r.status.into())
                 }
             }
             Err(e) => {
@@ -475,7 +463,7 @@ impl Fs {
     /// anything changes; a probe that succeeds is closed again and the server gives its account back), then all that were allowed.
     /// A server that does not serve accounts refuses every probe (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no
     /// rights: both are `Err` and the caller keeps what it has (the shell, which knows its servers serve accounts, takes a `BAD_REQUEST` as a refusal of the limits instead).
-    pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, i32> {
+    pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, FsError> {
         let denied = abi::status::Status::AccessDenied.code();
         let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);
         let file = limits.file_bytes_wire();
@@ -501,31 +489,31 @@ impl Fs {
             }
         }
         if mask == 0 {
-            return Err(denied);
+            return Err(denied.into());
         }
         self.account(conns, inflight, held, file, mask)
     }
 
     /// Registry: publish `name`, handing the registry `listener` (the end of a channel the service listens
     /// on). The registry owns it once the call succeeds; on failure it is still the caller's.
-    pub fn publish(&mut self, name: &[u8], listener: u64) -> Result<(), i32> {
+    pub fn publish(&mut self, name: &[u8], listener: u64) -> Result<(), FsError> {
         match self.call(file::op::PUBLISH, 0, 0, 0, 0, name, Some(listener)) {
             Ok(r) if r.status == 0 => Ok(()),
-            Ok(r) => Err(r.status),
+            Ok(r) => Err(r.status.into()),
             Err(e) => Err(e),
         }
     }
 
     /// Registry: remove a published name.
-    pub fn unpublish(&mut self, name: &[u8]) -> Result<(), i32> {
+    pub fn unpublish(&mut self, name: &[u8]) -> Result<(), FsError> {
         self.simple(file::op::UNPUBLISH, 0, 0, name).map(|_| ())
     }
 
     /// Registry: a new connection whose view allows only `names` (each already allowed here).
-    pub fn view(&mut self, names: &[&[u8]], rights: u32) -> Result<Fs, i32> {
+    pub fn view(&mut self, names: &[&[u8]], rights: u32) -> Result<Fs, FsError> {
         let c = sys::channel_create();
         if c.status != 0 {
-            return Err(c.status);
+            return Err(c.status.into());
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         let mut payload = Vec::new();
@@ -539,7 +527,7 @@ impl Fs {
             Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
                 sys::handle_close(mine);
-                Err(r.status)
+                Err(r.status.into())
             }
             Err(e) => {
                 sys::handle_close(mine);
@@ -548,7 +536,7 @@ impl Fs {
         }
     }
 
-    pub fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+    pub fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
         Ok(self
             .simple(file::op::READ, offset, len as u64, &[])?
             .payload)
@@ -556,7 +544,7 @@ impl Fs {
 
     /// Read up to `out.len()` bytes at `offset` into `out`, with no allocation: how many (never more than asked: a server's
     /// reply is not trusted to fit).
-    pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
+    pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         let len = out.len() as u64;
         self.transact(file::op::READ, 0, 0, offset, len, &[], None, |r, handle| {
             // (a reply to a read carries no handle; one that does is a misbehaving server's, and ours to close)
@@ -564,7 +552,7 @@ impl Fs {
                 sys::handle_close(h);
             }
             if r.status != 0 {
-                return Err(r.status);
+                return Err(r.status.into());
             }
             let n = r.payload.len().min(out.len());
             out[..n].copy_from_slice(&r.payload[..n]);
@@ -573,7 +561,7 @@ impl Fs {
     }
 
     /// The whole file.
-    pub fn read_all(&mut self) -> Result<Vec<u8>, i32> {
+    pub fn read_all(&mut self) -> Result<Vec<u8>, FsError> {
         let mut out = Vec::new();
         loop {
             let chunk = self.read(out.len() as u64, file::MAX_IO)?;
@@ -584,31 +572,36 @@ impl Fs {
         }
     }
 
-    pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, i32> {
+    pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         Ok(self.simple(file::op::WRITE, offset, 0, data)?.a as usize)
     }
 
-    /// Write all of `data` from `offset`, in protocol-sized pieces.
-    pub fn write_all(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), i32> {
+    /// Write all of `data` from `offset`, in protocol-sized pieces. A piece the server accepts with OK and 0 bytes is a protocol violation: `IO_ERROR`, and
+    /// nothing asks again.
+    pub fn write_all(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), FsError> {
         while !data.is_empty() {
             let n = data.len().min(file::MAX_IO);
             let w = self.write(offset, &data[..n])?;
+            if w == 0 || w > n {
+                // (a write that moves no byte, or more than it was given, and says OK breaks the protocol: it is not asked again)
+                return Err(FsError::Status(file::status::IO_ERROR));
+            }
             offset += w as u64;
             data = &data[w..];
         }
         Ok(())
     }
 
-    pub fn size(&mut self) -> Result<u64, i32> {
+    pub fn size(&mut self) -> Result<u64, FsError> {
         Ok(self.simple(file::op::GETSIZE, 0, 0, &[])?.a)
     }
 
-    pub fn set_size(&mut self, size: u64) -> Result<(), i32> {
+    pub fn set_size(&mut self, size: u64) -> Result<(), FsError> {
         self.simple(file::op::SETSIZE, size, 0, &[]).map(|_| ())
     }
 
-    fn parse_stat(a: &Answer) -> Result<Stat, i32> {
-        let info = file::StatInfo::decode(a.a, &a.payload).map_err(|_| -4)?;
+    fn parse_stat(a: &Answer) -> Result<Stat, FsError> {
+        let info = file::StatInfo::decode(a.a, &a.payload).map_err(|_| FsError::Status(-4))?;
         Ok(Stat {
             is_dir: info.kind == 2,
             size: info.size,
@@ -617,9 +610,9 @@ impl Fs {
     }
 
     /// Stat `path` relative to this directory (empty: the directory itself).
-    pub fn stat(&mut self, path: &[u8]) -> Result<Stat, i32> {
+    pub fn stat(&mut self, path: &[u8]) -> Result<Stat, FsError> {
         self.stat_stop(path, 0).map_err(|s| match s {
-            Stopped::Link { .. } => file::status::SYMLINK,
+            Stopped::Link { .. } => file::status::SYMLINK.into(),
             Stopped::Status(e) => e,
         })
     }
@@ -638,36 +631,36 @@ impl Fs {
         Self::parse_stat(&r).map_err(Stopped::Status)
     }
 
-    pub fn fstat(&mut self) -> Result<Stat, i32> {
+    pub fn fstat(&mut self) -> Result<Stat, FsError> {
         let a = self.simple(file::op::FSTAT, 0, 0, &[])?;
         Self::parse_stat(&a)
     }
 
     /// The target text of the symlink `path` (relative to this directory; the link itself is the last component).
-    pub fn readlink(&mut self, path: &[u8]) -> Result<Vec<u8>, i32> {
+    pub fn readlink(&mut self, path: &[u8]) -> Result<Vec<u8>, FsError> {
         self.simple(file::op::READLINK, 0, 0, path)
             .map(|a| a.payload)
     }
 
     /// Make a symlink `path` (relative to this directory) pointing at `target` (needs `CREATE`; the server refuses an absolute
     /// target or one that climbs above this connection's root).
-    pub fn symlink(&mut self, path: &[u8], target: &[u8]) -> Result<(), i32> {
+    pub fn symlink(&mut self, path: &[u8], target: &[u8]) -> Result<(), FsError> {
         let (a, payload) = file::encode_symlink(path, target);
         let r = self.call(file::op::SYMLINK, 0, 0, a, 0, &payload, None)?;
         if r.status == 0 {
             Ok(())
         } else {
-            Err(r.status)
+            Err(r.status.into())
         }
     }
 
     /// Make everything written so far durable (`fsync`): the reply comes when the server has committed.
-    pub fn sync(&mut self) -> Result<(), i32> {
+    pub fn sync(&mut self) -> Result<(), FsError> {
         self.simple(file::op::SYNC, 0, 0, &[]).map(|_| ())
     }
 
     /// Set attribute `name` of this connection's node (`ty`: 0 bytes, 1 text, 2 u64, 3 i64; the value as on the wire).
-    pub fn attr_set(&mut self, ty: u8, name: &[u8], value: &[u8]) -> Result<(), i32> {
+    pub fn attr_set(&mut self, ty: u8, name: &[u8], value: &[u8]) -> Result<(), FsError> {
         self.simple(
             file::op::ATTR_SET,
             0,
@@ -678,17 +671,17 @@ impl Fs {
     }
 
     /// The type and value of an attribute.
-    pub fn attr_get(&mut self, name: &[u8]) -> Result<(u8, Vec<u8>), i32> {
+    pub fn attr_get(&mut self, name: &[u8]) -> Result<(u8, Vec<u8>), FsError> {
         let a = self.simple(file::op::ATTR_GET, 0, 0, name)?;
         Ok((a.a as u8, a.payload))
     }
 
-    pub fn attr_remove(&mut self, name: &[u8]) -> Result<(), i32> {
+    pub fn attr_remove(&mut self, name: &[u8]) -> Result<(), FsError> {
         self.simple(file::op::ATTR_REMOVE, 0, 0, name).map(|_| ())
     }
 
     /// The names of all attributes (follows the paging cookie).
-    pub fn attr_list(&mut self) -> Result<Vec<Vec<u8>>, i32> {
+    pub fn attr_list(&mut self) -> Result<Vec<Vec<u8>>, FsError> {
         let mut all: Vec<Vec<u8>> = Vec::new();
         loop {
             let cookie = all.last().cloned().unwrap_or_default();
@@ -704,7 +697,7 @@ impl Fs {
     }
 
     /// Create an index on a user attribute (this connection is a directory).
-    pub fn make_index(&mut self, ty: u8, name: &[u8]) -> Result<(), i32> {
+    pub fn make_index(&mut self, ty: u8, name: &[u8]) -> Result<(), FsError> {
         self.simple(
             file::op::MAKE_INDEX,
             0,
@@ -721,11 +714,11 @@ impl Fs {
     pub fn query(
         &mut self,
         q: &file::Query<'_>,
-    ) -> Result<(Vec<file::QueryHit>, bool, Option<(Vec<u8>, u64)>), i32> {
+    ) -> Result<(Vec<file::QueryHit>, bool, Option<(Vec<u8>, u64)>), FsError> {
         let (flags, payload) = q.encode();
         let a = self.call(file::op::QUERY, 0, 0, q.max, flags, &payload, None)?;
         if a.status != 0 {
-            return Err(a.status);
+            return Err(a.status.into());
         }
         let (hits, resume) = file::decode_hits(a.a, &a.payload)
             .map_err(|_| abi::status::Status::InvalidArgs.code())?;
@@ -733,25 +726,47 @@ impl Fs {
         Ok((hits, a.a & file::query_reply::MORE != 0, after))
     }
 
-    pub fn mkdir(&mut self, name: &[u8]) -> Result<(), i32> {
+    pub fn mkdir(&mut self, name: &[u8]) -> Result<(), FsError> {
         self.simple(file::op::MKDIR, 0, 0, name).map(|_| ())
     }
 
     /// Move `old` to `new` (paths relative to this directory); an existing file or empty directory
     /// at `new` is replaced.
-    pub fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), i32> {
+    pub fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), FsError> {
         let mut both = old.to_vec();
         both.extend_from_slice(new);
         self.simple(file::op::RENAME, old.len() as u64, 0, &both)
             .map(|_| ())
     }
 
-    pub fn unlink(&mut self, name: &[u8]) -> Result<(), i32> {
+    /// `rename` that does not replace (`flags::EXCLUSIVE` on `RENAME`): `EXISTS` when `new` is taken, and nothing is moved.
+    pub fn rename_noreplace(&mut self, old: &[u8], new: &[u8]) -> Result<(), FsError> {
+        let mut both = old.to_vec();
+        both.extend_from_slice(new);
+        let r = self.call(
+            file::op::RENAME,
+            file::flags::EXCLUSIVE,
+            0,
+            old.len() as u64,
+            0,
+            &both,
+            None,
+        )?;
+        if r.status != 0 {
+            if let Some(h) = r.handle {
+                sys::handle_close(h);
+            }
+            return Err(r.status.into());
+        }
+        Ok(())
+    }
+
+    pub fn unlink(&mut self, name: &[u8]) -> Result<(), FsError> {
         self.simple(file::op::UNLINK, 0, 0, name).map(|_| ())
     }
 
     /// All entries of this directory, in name order (follows the paging cookie).
-    pub fn read_dir(&mut self) -> Result<Vec<DirEntry>, i32> {
+    pub fn read_dir(&mut self) -> Result<Vec<DirEntry>, FsError> {
         let mut all: Vec<DirEntry> = Vec::new();
         loop {
             let cookie: Vec<u8> = all.last().map(|e| e.name.clone()).unwrap_or_default();
@@ -765,24 +780,24 @@ impl Fs {
 
     /// The entries after `cookie` (the last name seen; empty for the start) that fit `max` bytes of reply (0: the most a reply
     /// holds); none at the end.
-    pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<Vec<DirEntry>, i32> {
+    pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<Vec<DirEntry>, FsError> {
         let a = self.simple(file::op::READDIR, 0, max as u64, cookie)?;
-        file::decode_entries(&a.payload).map_err(|_| -4)
+        file::decode_entries(&a.payload).map_err(|_| FsError::Status(-4))
     }
 
     /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
-    pub fn get_vmo(&mut self) -> Result<(u64, u64, u64), i32> {
+    pub fn get_vmo(&mut self) -> Result<(u64, u64, u64), FsError> {
         let a = self.call(file::op::GETVMO, 0, 0, 0, 0, &[], None)?;
         if a.status != 0 {
             if let Some(h) = a.handle {
                 sys::handle_close(h);
             }
-            return Err(a.status);
+            return Err(a.status.into());
         }
-        let h = a.handle.ok_or(-4)?;
+        let h = a.handle.ok_or(FsError::Status(-4))?;
         if a.payload.len() != 8 {
             sys::handle_close(h);
-            return Err(-4);
+            return Err(FsError::Status(-4));
         }
         let mut len = [0u8; 8];
         len.copy_from_slice(&a.payload);
@@ -790,15 +805,19 @@ impl Fs {
     }
 
     /// A handle to the file's data (`which` 0) or to its state page (1): [`crate::direct::Direct`] is what uses them.
-    pub fn data_vmo(&mut self, which: u64) -> Result<u64, i32> {
+    pub fn data_vmo(&mut self, which: u64) -> Result<u64, FsError> {
         let r = self.simple(file::op::DATA_VMO, which, 0, &[])?;
-        r.handle.ok_or(-4)
+        r.handle.ok_or(FsError::Status(-4))
     }
 
     /// Write at most [`file::MAX_IO`] bytes at the file's end as the server finds it: (how many, the offset they went to).
-    pub fn append(&mut self, data: &[u8]) -> Result<(usize, u64), i32> {
+    pub fn append(&mut self, data: &[u8]) -> Result<(usize, u64), FsError> {
         let r = self.simple(file::op::APPEND, 0, 0, data)?;
-        let at: [u8; 8] = r.payload.as_slice().try_into().map_err(|_| -4)?;
+        let at: [u8; 8] = r
+            .payload
+            .as_slice()
+            .try_into()
+            .map_err(|_| FsError::Status(-4))?;
         Ok((r.a as usize, u64::from_le_bytes(at)))
     }
 

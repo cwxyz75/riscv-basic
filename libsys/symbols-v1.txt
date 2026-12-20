@@ -2,9 +2,11 @@
 # The system library's symbols as of ABI version 1 (AB9): every one must stay from the freeze on (KERNEL-V1-SPEC 3.1); until then a call may be removed, with its line (AC1).
 sys_abi_version
 sys_channel_call
+sys_channel_call_resume
 sys_channel_create
 sys_channel_read
-sys_channel_read_txid
+sys_channel_reply
+sys_channel_reply_wait
 sys_channel_set_capacity
 sys_channel_write
 sys_clock_get
@@ -88,6 +90,7 @@ sys_vmo_decommit
 sys_vmo_read
 sys_vmo_read_async
 sys_vmo_read_result
+sys_vmo_seal
 sys_vmo_set_size
 sys_vmo_write
 sys_iodomain_create

@@ -220,7 +220,8 @@ pub trait Object: Send + 'static {
         None
     }
     /// Called when the peer has been destroyed.
-    fn peer_destroyed(&mut self) {}
+    /// `lent`: the survivor has a message out with a one-section read (`Shared::lent_wanted`, which also arms the settle that ends the last of them: NR8).
+    fn peer_destroyed(&mut self, _lent: bool) {}
     /// The owner's watch of this object's peer (KSC4), while it is armed: `(kind, tag)`. When the peer is destroyed the registry counts it under `kind`
     /// (`Shared::dead_peers`, ORG1: a counter, no log), so the owner's reaper looks at the objects it keeps once for the deaths since its last look.
     /// `peer_destroyed` disarms it.
@@ -242,18 +243,13 @@ pub trait Object: Send + 'static {
     fn signal_word(&self, _peer: Option<&Self>) -> u32 {
         0
     }
-    /// The calls waiting on this object (a channel end's, `kcore::observe::CallMap`, OSP4 phase 2: kept in the end's body, under its lock). None for
-    /// any other kind.
+    /// The calls made from this object (a channel end's, `kcore::observe::CallMap`: a record for each live call, kept in the end's body, under its lock; CALL2). None
+    /// for any other kind.
     fn call_map(&mut self) -> Option<&mut crate::observe::CallMap> {
         None
     }
     /// `call_map`, to read.
     fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
-        None
-    }
-    /// Would a read of a reply numbered `txid` find one now (a channel end's: a queued message with that number that no read holds; OSP4 part 3, review
-    /// M1)? `None` for any other kind: a call's wait then goes by its entry's count.
-    fn reply_ready(&self, _txid: u32) -> Option<bool> {
         None
     }
     /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:
@@ -3144,9 +3140,10 @@ impl<T: Object> Cx<'_, T> {
     #[inline(never)]
     fn destroy_doomed(&mut self, id: ObjId, taken: Taken<T>) {
         let peer = taken.0.peer();
+        let mut taken = Some(taken);
         let Cx { reach, dying, ans } = self;
         reach.env(ans, |e| {
-            dying.begin(e, id, taken);
+            dying.begin(e, id, &mut taken);
             if let Some(peer) = peer {
                 dying.tell_peer(e, peer);
             }
@@ -3710,7 +3707,7 @@ fn take_with_peer<T: Object>(
         asserted: 0,
         arrived: None,
     };
-    v.with_pair_settled(id, Some(peer), |_, a, b| {
+    v.with_pair_settled(id, Some(peer), |cx, a, b| {
         if a.refs > 1 {
             a.refs = a.refs.saturating_sub(1);
             return no(FirstTake::Dropped);
@@ -3725,7 +3722,7 @@ fn take_with_peer<T: Object>(
         }
         let taken = take_out(a);
         if let Some(o) = survivor {
-            o.peer_destroyed();
+            o.peer_destroyed(cx.shared.lent_wanted(peer));
         }
         Settled {
             out: FirstTake::Taken(taken),

@@ -36,7 +36,7 @@ use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
 use rt::ring::{Consumer, EventBell, Mapping, Producer, DOORBELL};
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use virtio::Transport;
@@ -694,6 +694,7 @@ pub fn app_main() -> i32 {
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             HOLD_TIMEOUT,
+            rt::service::Frame::Blk,
         ),
         dev,
     };
@@ -816,7 +817,8 @@ impl Service for BlkServer {
         }
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         if let Ok(blk::Request {
             txid,
             op: Op::Attach { data_bytes },
@@ -832,7 +834,7 @@ impl Service for BlkServer {
                 // (the full reply, or the header alone with NO_MEMORY: a refusal that carries a VMO would hand over what the client did not get an
                 // answer for, so the attach is undone: the handle is closed and the connection ends)
                 Some(b) if b.len() == blk::REPLY_HEADER + body.len() => {
-                    let _ = self.core.send(key, b, vmo);
+                    let _ = self.core.reply(rq, b, vmo);
                 }
                 Some(_) | None if vmo.is_some() => {
                     if let Some(v) = vmo {
@@ -841,7 +843,7 @@ impl Service for BlkServer {
                     self.core.close_conn(key);
                 }
                 Some(b) => {
-                    let _ = self.core.send(key, b, None);
+                    let _ = self.core.reply(rq, b, None);
                 }
                 None => {
                     if let Some(v) = vmo {
@@ -870,7 +872,7 @@ impl Service for BlkServer {
                 Ok((st, body)) => reply_bytes(req.txid, st, &body),
                 Err(()) => {
                     if let Some(b) = reply_bytes(req.txid, Status::Timeout, &[]) {
-                        let _ = self.core.send(key, b, None);
+                        let _ = self.core.reply(rq, b, None);
                     }
                     // the device is not answering: end, so the supervisor tears the claim down and restarts us
                     self.core.exit_with(10);
@@ -885,7 +887,7 @@ impl Service for BlkServer {
         // (out of memory even for the header: the connection ends, the server does not)
         match reply {
             Some(b) => {
-                let _ = self.core.send(key, b, None);
+                let _ = self.core.reply(rq, b, None);
             }
             None => self.core.close_conn(key),
         }

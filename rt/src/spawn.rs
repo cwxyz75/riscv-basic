@@ -52,8 +52,7 @@ impl Source for VmoSource {
         if buf.is_empty() {
             return true;
         }
-        sys::vmo_read_retrying(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status
-            == 0
+        sys::vmo_read(self.vmo, self.base + offset, buf.as_mut_ptr(), buf.len()).status == 0
     }
 }
 

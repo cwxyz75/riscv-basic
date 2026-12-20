@@ -52,6 +52,7 @@ impl Bare {
                     timer: Default::default(),
                 },
                 jobs: &mut self.jobs,
+                lent: None,
             },
         )
     }
@@ -153,7 +154,7 @@ fn calls_that_copy_memory_are_neither_kind() {
     let mut b = Bare::new();
     for n in [
         nr::CHANNEL_READ,
-        nr::CHANNEL_READ_TXID,
+        nr::CHANNEL_REPLY,
         nr::SOCKET_READ,
         nr::CHANNEL_WRITE,
         nr::SOCKET_WRITE,
@@ -184,4 +185,78 @@ fn calls_that_copy_memory_are_neither_kind() {
     assert!(ledger_call_of(nr::CHANNEL_WRITE, st()).is_some());
     assert!(ledger_call_of(nr::SOCKET_WRITE, None).is_none());
     assert!(ledger_call_of(nr::CHANNEL_WRITE, None).is_none());
+    // a `channel_reply` is a ledger call exactly when its reply was staged (CALL3)
+    assert!(ledger_call_of(nr::CHANNEL_REPLY, st()).is_some());
+    assert!(ledger_call_of(nr::CHANNEL_REPLY, None).is_none());
+}
+
+/// CALL3: a big reply's bytes come in before the call (an unmapped source pointer is never read), the reply is staged in the call's record, and the call it
+/// answered is told to the caller (`JobCtx::lent`) for the end of its lend; a reply to a call that is not live is CALLER_GONE, whatever was staged.
+#[test]
+fn a_staged_reply_is_a_ledger_call_and_names_the_call_it_answered() {
+    let mut b = Bare::new();
+    let (c0, c1) = b.ledger_n(nr::CHANNEL_CREATE, [0; 6]).unwrap();
+    let (caller, server) = (c0.unwrap(), c1.unwrap());
+    b.objs.cx().obs_enable().unwrap();
+    // (a call's request, queued with its record, and read by the server)
+    let start = kcore::observe::CallStart {
+        tid: 5,
+        call_no: 1,
+        rec: None,
+        via: kcore::observe::Via {
+            table: b.handles.id(),
+            handle: caller,
+        },
+    };
+    let id = kcore::ipc::channel_write_from(
+        &mut b.objs.cx(),
+        &mut b.handles,
+        abi::Handle(caller),
+        b"ask",
+        &[],
+        &mut b.jobs,
+        Some(start),
+    )
+    .unwrap();
+    let got = kcore::ipc::channel_read_in(
+        &mut b.objs.cx(),
+        &mut b.handles,
+        abi::Handle(server),
+        64,
+        0,
+        &mut b.jobs,
+    )
+    .unwrap();
+    assert_eq!(got.lent.map(|t| t.id), Some(id));
+    let nowhere = 0x7000_0000u64;
+    let st = |n: usize| Staged {
+        data: vec![7; n],
+        handles: Vec::new(),
+    };
+    let call = ledger_call_of(nr::CHANNEL_REPLY, Some(st(4096))).unwrap();
+    let mut jobs = Jobs::new();
+    let mut ctx = JobCtx {
+        o: ObjCtx {
+            objs: b.objs.cx(),
+            handles: ksys::Handles::exclusive(&mut b.handles),
+            job: JobId::ROOT,
+            faults: Faults::default(),
+            timer: Default::default(),
+        },
+        jobs: &mut jobs,
+        lent: None,
+    };
+    let r = ledger_call(call, [server, id, nowhere, 4096, 0, 0], &mut ctx);
+    assert_eq!(r, Ok((None, None)));
+    assert_eq!(
+        ctx.lent.map(|t| (t.tid, t.call_no, t.id)),
+        Some((5, 1, id)),
+        "the call it answered"
+    );
+    // a second reply to the same call: nobody is waiting for it any more
+    ctx.lent = None;
+    let call = ledger_call_of(nr::CHANNEL_REPLY, Some(st(4096))).unwrap();
+    let r = ledger_call(call, [server, id, nowhere, 4096, 0, 0], &mut ctx);
+    assert_eq!(r, Err((Status::CallerGone, None, None)));
+    assert!(ctx.lent.is_none());
 }

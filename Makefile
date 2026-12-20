@@ -1,4 +1,9 @@
 KERNEL_TARGET := riscv64gc-unknown-none-elf
+# User space (DL2) is built on its own pinned nightly for our own target (`targets/`), into its own target directory (`init/.cargo/config.toml`).
+USER_TARGET   := riscv64gc-unknown-riscv-os
+USER_DIR      := target/user/$(USER_TARGET)
+# The nightly user space is pinned to (`init/rust-toolchain.toml`): Miri runs on the same one.
+MIRI_TOOLCHAIN := $(shell sed -n 's/^channel *= *"\(.*\)"/\1/p' init/rust-toolchain.toml)
 HOME_ELF      := target/$(KERNEL_TARGET)/debug/home-kernel
 QEMU          := qemu-system-riscv64
 QEMU_FLAGS    := -machine virt -nographic -bios default
@@ -29,10 +34,10 @@ help:
 
 # The host tests' binaries, built and not run: the feature gate compiles only (OD405); `test` runs them in the epic gate.
 compile-tests:
-	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	python3 home/scripts/verify_demo_images.py
 
 fmt:
@@ -50,7 +55,9 @@ lint-host:
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
-	cd init && cargo clippy -p rt -p oslibc -p init -- -D warnings
+	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
+	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
+	scripts/user_cargo.sh clippy --no-deps -p rt -p oslibc -p init -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
@@ -142,7 +149,7 @@ OS_RTLATE_IRQOFF_ELF := target/os-fault-rtlate-irqoff/$(KERNEL_TARGET)/debug/ker
 # The user programs (init, crash) are built for the no-FPU user target and embedded in the
 # kernel image, so they must exist before the kernel is built.
 os-user:
-	cd init && cargo build
+	scripts/user_cargo.sh build
 
 # Only the normal kernel (what the smoke boot needs); `kernel` adds the fail-demo and round-robin builds.
 kernel-main: os-user
@@ -170,9 +177,10 @@ os-test:
 os-aarch64-check:
 	cd kernel && cargo check --target aarch64-unknown-none
 
-# OF4's negative controls, a job of their own (each rebuilds kcore with a fault feature: eleven builds, which the `models` job's budget cannot hold; TESTING.md, "Budgets"):
-# a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
-# its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
+# OF4's and NR10's negative controls, a job of their own (each rebuilds kcore with a fault feature, which the `models` job's budget cannot hold; TESTING.md, "Budgets"):
+# a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored, a requeue that does not write the bucket it sent a sleeper to, and the PI
+# queue's two (a hand-over that loses the record's owner, a queue with no priority levels) (the host models), and, under loom and shuttle, a requeue that lets go of
+# its first bucket early and a requeue that does not record where it sent a sleeper
 # Two CI jobs since 2026-12-07 (`models (futex, attention and model)`: os-models-futex-model; `models (futex, requeue)`: os-models-futex-requeue): 25
 # rebuilds of kcore ran 7.5 to 10 minutes in one job and met its 10 on a slow runner (PR #894). The union is the same set, in the same order.
 os-models-futex: os-models-futex-model os-models-futex-requeue os-models-futex-requeue-2
@@ -193,8 +201,10 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-collect-help-whole was not caught by collector_model' cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
-	@scripts/neg_control.sh 'fault-futex-moved-to-drops was not caught by futex_model' cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-no-bucket --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-pi-handover-loses-owner was not caught by pifutex_model' cargo test -p kcore --features fault-pi-handover-loses-owner --test pifutex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-pi-no-levels was not caught by pifutex_model' cargo test -p kcore --features fault-pi-no-levels --test pifutex_model --target-dir target/neg-futex
 	# AVR6 (OD417): the starved state of a swap read: the entry's mark-then-count against the answer's count-then-marks (loom, shuttle), the reference machine of every state
 	# of the table, and the protocol over `kcore::starved`'s rules with no deadline on the wait (shuttle)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (loom)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-loom
@@ -266,6 +276,7 @@ os-models-port-waits:
 	# OMM2's negative controls: the fence sleeper's join that looks in one hold and links in another, and the walk's end that collects before its bump
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (shuttle)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-chain-supplier-end-skips-collect was not caught by fence_chain (shuttle)' cargo test -p kcore --release --features fault-chain-supplier-end-skips-collect --test fence_chain --target-dir target/neg-shuttle
 	# (from `os-models-loom-observers`, 2026-12-13: that job ran 533 s; TESTING.md, Budgets)
 	# IPF2: a port's block hook racing an arrival, two blocks under one mark, a filing racing a priority change and a refile racing a leave; its
 	# controls (loom): the hook's fence left out and the count lowered after the look (the other fences' controls are in `os-models-shuttle-runs-hot`,
@@ -281,18 +292,8 @@ os-models-port-waits:
 # OF4's requeue controls under loom and shuttle, and since 2026-12-11 the scheduler's (SC2), the hart set's (KSC5) and OF3's port and channel models' host controls
 # (about 4 minutes on CI before them, and about 3 more for them)
 os-models-futex-requeue:
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-no-bucket --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-no-bucket --test futex_requeue_concurrency --target-dir target/neg-shuttle
 
 # The host controls of the scheduler, the hart set, the port hook and the port waiters, from `os-models-futex-requeue`, a CI job of its own (`models (futex, requeue, 2)`) since 2026-12-18, the io-vmo-async epic's gate (the first ran 9 m 41 s with 21 controls; TESTING.md, Budgets).
 os-models-futex-requeue-2:
@@ -381,6 +382,9 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-collect-before-bump was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-collect-before-bump --test fence_model --target-dir target/neg-loom
+	# NR3: the chain a supply held off part-way makes (the source's sleepers, the supplier, the destination's holder)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_chain --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-chain-supplier-end-skips-collect was not caught by fence_chain (loom)' cargo test -p kcore --release --features fault-chain-supplier-end-skips-collect --test fence_chain --target-dir target/neg-loom
 	# (from `os-models-shuttle-runs` on 2026-12-12, and from `os-models-loom-observers` on 2026-12-13: that job was cancelled at its 10 minutes; TESTING.md, Budgets)
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
@@ -700,7 +704,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test fence_model --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
@@ -720,14 +724,16 @@ os-models-shuttle-runs-hot:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-unbind-frees-first was not caught by hot_concurrency control_unbind_frees_first' cargo test -p kcore --release --features fault-unbind-frees-first --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_unbind_frees_first
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-putback-told-apart was not caught by hot_concurrency control_putback_told_apart' cargo test -p kcore --release --features fault-putback-told-apart --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_putback_told_apart
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-putback-per-entry was not caught by hot_concurrency control_putback_per_entry' cargo test -p kcore --release --features fault-putback-per-entry --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_putback_per_entry
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-withdraw-ignores-out was not caught by hot_concurrency control_withdraw_ignores_out' cargo test -p kcore --release --features fault-withdraw-ignores-out --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_withdraw_ignores_out
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-call-end-leaks-reply was not caught by hot_concurrency control_call_end_leaks_reply' cargo test -p kcore --release --features fault-call-end-leaks-reply --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_call_end_leaks_reply
 	# OF3's port, the hot lists' and the CPU lists' negative controls (moved from `os-models-shuttle-controls` on 2026-12-12: that job ran 551 s; TESTING.md, Budgets)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-check-apart was not caught by port_concurrency' cargo test -p kcore --release --features fault-bind-check-apart --test port_concurrency --target-dir target/neg-shuttle -- two_binds_of_one_key
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-sync-outside-obj was not caught by cpu_list_model' cargo test -p kcore --release --features fault-cpu-sync-outside-obj --test cpu_list_model --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-obs-stack-no-tag was not caught by observer_concurrency' cargo test -p kcore --release --features fault-obs-stack-no-tag --test observer_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-cpu-tick-thread-only was not caught by cpu_list_concurrency' cargo test -p kcore --release --features fault-cpu-tick-thread-only --test cpu_list_concurrency
 
-# Miri needs a nightly toolchain with the miri component (rustup toolchain install
-# nightly --profile minimal --component miri); CI runs it, `make check` does not.
+# Miri needs a nightly toolchain with the miri component: the pin of `init/rust-toolchain.toml` (DL2: one nightly for user space and Miri; `rustup toolchain
+# install <pin> --profile minimal --component miri --component rust-src`); CI runs it, `make check` does not.
 # Of kcore, only the unit tests and the frame-database model run under Miri: the page-table and
 # address-space model tests are minutes slow there, and kcore forbids unsafe code,
 # so Miri has little to find in them (the fake memory in the tests is safe code too).
@@ -735,7 +741,7 @@ os-models-shuttle-runs-hot:
 # shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
-MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend stale_ends tag_reuse
+MIRI_KSYS_1 := code_policy iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
@@ -746,23 +752,23 @@ MIRI_SHARDS := os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6
 os-miri:
 	$(MAKE) $(MIRI_SHARDS)
 os-miri-1:
-	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_1)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_1)) --target-dir target/miri
 os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
-	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
 os-miri-3:
-	cargo +nightly miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
-	cargo +nightly miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
-	cargo +nightly miri test -p ksys --doc --target-dir target/miri
-	cargo +nightly miri test -p klock --target-dir target/miri
-	cargo +nightly miri test -p iommucore --lib $(addprefix --test ,$(MIRI_IOMMU_3)) --target-dir target/miri
-	cargo +nightly miri test -p iommucore --doc --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --doc --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p klock --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore --lib $(addprefix --test ,$(MIRI_IOMMU_3)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore --doc --target-dir target/miri
 os-miri-4:
-	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_4)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_4)) --target-dir target/miri
 os-miri-5:
-	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_5)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_5)) --target-dir target/miri
 os-miri-6:
-	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_6)) --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_6)) --target-dir target/miri
 
 # Tier 1 (smoke, OD83): the whole suite once, on the default (AIA) machine at four harts. The normal
 # kernel at four harts is also the fastest full run (35 s: waits overlap).
@@ -842,12 +848,12 @@ os-ktest-big-threads: os-user
 OS_KREL_ELF := target/os-krelease/$(KERNEL_TARGET)/release/kernel
 # (in two slices, `OS_KSLICE=0/2` here and `1/2` in `os-ktest-release-2`: cancelled at 10 minutes, run 50497388016; TESTING.md, Budgets)
 os-ktest-release:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
 	OS_KSLICE=0/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
 os-ktest-release-2:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-krelease
 	OS_KSLICE=1/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KREL_ELF)
 
@@ -856,17 +862,17 @@ os-ktest-release-2:
 OS_KRC_ELF := target/os-krc/$(KERNEL_TARGET)/release/kernel
 # (in two slices, `OS_KSLICE=0/2` here, with the checks of the images, and `1/2` in `os-ktest-release-content-2`; TESTING.md, Budgets)
 os-ktest-release-content:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	python3 scripts/check_pie.py --self-test
-	python3 scripts/check_pie.py target/$(KERNEL_TARGET)/release
+	python3 scripts/check_pie.py $(USER_DIR)/release
 	# AB7: no program makes a system call of its own (only the test programs `crash` and `suite` plant them)
 	python3 scripts/check_ecall.py --self-test
-	python3 scripts/check_ecall.py target/$(KERNEL_TARGET)/release
+	python3 scripts/check_ecall.py $(USER_DIR)/release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
 	OS_RELEASE_SUITE=1 OS_KSLICE=0/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
 os-ktest-release-content-2:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --release --no-default-features --features release-suite,test-knobs --target-dir ../target/os-krc
 	OS_RELEASE_SUITE=1 OS_KSLICE=1/2 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KRC_ELF)
 
@@ -877,15 +883,15 @@ OS_SHUF_ELF := target/os-shuffle/$(KERNEL_TARGET)/release/kernel
 OS_NOENTRY_ELF := target/os-fault-entry/$(KERNEL_TARGET)/debug/kernel
 # (in two slices, `OS_KSLICE=0/2` here and `1/2` in `os-ktest-shuffle-2`: 7 minutes of boot in a job of 10, red run 50431842414; TESTING.md, Budgets)
 os-ktest-shuffle:
-	cd init && ABI_SHUFFLE_SEED=ab8-seed cargo build --release
+	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
 	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
 	OS_KSLICE=0/2 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-shuffle-2:
-	cd init && ABI_SHUFFLE_SEED=ab8-seed cargo build --release
+	ABI_SHUFFLE_SEED=ab8-seed scripts/user_cargo.sh build --release
 	cd kernel && ABI_SHUFFLE_SEED=ab8-seed OS_USER_PROFILE=release cargo build --release --target-dir ../target/os-shuffle
 	OS_KSLICE=1/2 OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_SHUF_ELF)
 os-ktest-entry-neg:
-	cd init && cargo build
+	scripts/user_cargo.sh build
 	cd kernel && cargo build --features fault-skip-entry-check --target-dir ../target/os-fault-entry
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOENTRY_ELF) child_faults_are_contained
 
@@ -987,7 +993,7 @@ os-boot-test-rr: kernel
 # what a real release would be: optimisation and assertions can each hide or expose bugs.
 OS_REL_ELF := target/os-release/$(KERNEL_TARGET)/release/kernel
 os-boot-test-release:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --target-dir ../target/os-release
 	python3 scripts/os_boot_test.py $(OS_REL_ELF)
 	OS_SMP=4 python3 scripts/os_boot_test.py $(OS_REL_ELF)
@@ -1196,7 +1202,7 @@ os-run: os-interactive
 OS_RELEASE_ELF := target/os-release-run/$(KERNEL_TARGET)/release/kernel
 
 os-release:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --no-default-features --features release --target-dir ../target/os-release-run
 
 os-release-run: os-release
@@ -1381,7 +1387,7 @@ os-boot-test-checked:
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 	smp=$$(python3 scripts/host_cores.py --cap 8 "os-boot-test-checked: the eight-hart kernel-only boot") && OS_SHARD=k OS_SMP=$$smp python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 os-kchecked-build:
-	cd init && cargo build --release
+	scripts/user_cargo.sh build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --profile release-checked --target-dir ../target/os-kchecked
 
 # KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`CHAOS_SEEDS=1..20` by default: about 10 seeds fit a two-hour piece on a 4-core runner (OD183), so 20 fit the 300-minute overnight job; a larger range is run as pieces);
@@ -1390,7 +1396,7 @@ os-kchecked-build:
 CHAOS_SEEDS ?= 1..20
 OS_CHAOS_ELF := target/os-chaos/$(KERNEL_TARGET)/debug/kernel
 os-chaos:
-	cd init && cargo build
+	scripts/user_cargo.sh build
 	cd kernel && cargo build --features chaos --target-dir ../target/os-chaos
 	python3 scripts/chaos.py $(OS_CHAOS_ELF) "$(CHAOS_SEEDS)"
 

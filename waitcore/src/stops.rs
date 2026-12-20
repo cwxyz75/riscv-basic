@@ -2,7 +2,8 @@
 //!
 //! **What tells of them.** The process's port binds each child's STOPPED signal edge-triggered: a packet for every time it comes up
 //! (several not yet taken are one). A set's port (`poll` and epoll) binds it too, to wake its sleeper, and may be the first to say so.
-//! Nothing tells of a child going on: the signal only goes down, so the level is looked at.
+//! A child going on is told by the same bindings (NR13): the process's RESUMED signal, in their mask, rises when it goes on, so the level of STOPPED
+//! is looked at ([`Stops::look`]) when a packet comes, and nobody asks a stopped child whether it has gone on.
 
 /// What `waitpid` may be told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,10 +50,20 @@ impl Stops {
         if core::mem::take(&mut self.ahead) && (self.stopped || !up) {
             return false;
         }
-        if up {
-            self.record();
+        if !up {
+            // (the stop is over, and its going on is `heard_resume`'s: this packet is for nothing left to tell)
+            return false;
         }
+        self.record();
         true
+    }
+
+    /// A packet came and the child's RESUMED signal is up while STOPPED is not: true if that is the going on of the stop recorded (`SIGCHLD`). It is the
+    /// one way a going on is heard (NR13), by whichever port gets there first, and it settles the stop: a packet of the same stop that comes later, from
+    /// the other port, tells of nothing (`ahead` is cleared).
+    pub fn heard_resume(&mut self) -> bool {
+        self.ahead = false;
+        self.look(false)
     }
 
     /// A set's port gave a stop's packet, and `up` is the child's STOPPED signal now: true if that records a stop.

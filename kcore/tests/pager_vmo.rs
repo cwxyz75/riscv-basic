@@ -44,6 +44,7 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
         pager: 7,
         vmo: pv,
         page: 2,
+        pages: 1,
     };
     assert_eq!(
         a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 2 * 4096, Access::Read),
@@ -192,6 +193,7 @@ fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
         pager: 9,
         vmo: pv,
         page: 2,
+        pages: 1,
     };
     assert_eq!(
         a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 4096, Access::Write),
@@ -662,4 +664,80 @@ fn the_first_dirty_run_stops_at_its_end_across_leaves() {
         let (n, _) = m.dirty_runs(a, b, &mut out);
         assert_eq!(n, 0);
     }
+}
+
+/// NR1: a kernel call over several absent pages posts the **run** it needs from the first absent page, as far as its range goes and the pager owes them: a `vmo_write`, a
+/// `vmo_commit` and a `vmo_read` (the kernel then asks the pager for the run in one request and makes the call again once); a fault asks for one page.
+#[test]
+fn a_call_over_absent_pages_posts_the_run_it_needs() {
+    let (mut mm, mut vmos, mut jobs, mut a) = world();
+    let pv = vmos.create_pager_in(
+        &mut jobs,
+        8,
+        JobId::ROOT,
+        (7, None),
+        0xabc,
+        vmos.host_uids(1),
+    );
+    let run = |first: u64, pages: u32| PagerNeed {
+        pager: 7,
+        vmo: pv,
+        page: first,
+        pages,
+    };
+    // a write of five pages from page 1 needs the five
+    assert_eq!(
+        vmos.write(&mut mm, &mut jobs, pv.id, 4096, &[1u8; 5 * 4096]),
+        Err(VmoError::NeedPager)
+    );
+    assert_eq!(vmos.take_need(), Some(run(1, 5)));
+    // a read of pages 2..5 (from the middle of page 2 to the middle of page 4) needs three
+    let mut buf = vec![0u8; 2 * 4096];
+    assert_eq!(
+        vmos.read(&mut mm, pv.id, 2 * 4096 + 100, &mut buf),
+        Err(VmoError::NeedPager)
+    );
+    assert_eq!(vmos.take_need(), Some(run(2, 3)));
+    // a commit of pages 2..4
+    assert_eq!(
+        vmos.commit(&mut mm, &mut jobs, pv.id, 2, 2),
+        Err(VmoError::NeedPager)
+    );
+    assert_eq!(vmos.take_need(), Some(run(2, 2)));
+    // a fault asks for its one page
+    a.map_region(&mut vmos, BASE, 8, pv, 0, Perms::RW).unwrap();
+    assert_eq!(
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 2 * 4096, Access::Read),
+        Err(FaultError::NeedPager(run(2, 1)))
+    );
+    vmos.take_need();
+    // page 4 is supplied: the run from page 1 ends before it, and the next absent page starts a run of its own
+    let other = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let src = vmos
+        .create_in(&mut jobs, 1, other, vmos.host_uids(1))
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[0x5a; 4096])
+        .unwrap();
+    assert_eq!(
+        vmos.supply(&mut mm, &mut jobs, pv.id, 4, 1, src.id, 0),
+        Ok(1)
+    );
+    assert_eq!(
+        vmos.write(&mut mm, &mut jobs, pv.id, 4096, &[1u8; 6 * 4096]),
+        Err(VmoError::NeedPager)
+    );
+    assert_eq!(
+        vmos.take_need(),
+        Some(run(1, 3)),
+        "the run ends at the page that is there"
+    );
+    assert_eq!(
+        vmos.write(&mut mm, &mut jobs, pv.id, 4 * 4096, &[1u8; 3 * 4096]),
+        Err(VmoError::NeedPager)
+    );
+    assert_eq!(
+        vmos.take_need(),
+        Some(run(5, 2)),
+        "a call that begins with a page that is there asks for the first absent one, and the pages after it"
+    );
 }

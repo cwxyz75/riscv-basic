@@ -211,9 +211,10 @@ impl W {
     /// A reader of page `page` of `vmo` (out on area `a`) begins its wait: registered, then its flush as a thread beginning its own wait.
     fn read(&mut self, a: usize, vmo: VmoRef, page: u64, tid: u64) -> Box<WaitNode> {
         let need = PagerNeed {
-            pager: self.pagers[a].id,
+            pager: u32::try_from(self.pagers[a].id).unwrap(),
             vmo,
             page,
+            pages: 1,
         };
         let node = Box::new(WaitNode::new(tid, vmo, page));
         let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
@@ -317,9 +318,10 @@ fn a_flush_that_is_no_waiters_leaves_it_to_the_memory_workers_unit() {
     w.answer(0, idx).unwrap();
     // the reader is registered with a frame to be had (it has not flushed yet), then the machine runs out
     let need = PagerNeed {
-        pager: w.pagers[0].id,
+        pager: u32::try_from(w.pagers[0].id).unwrap(),
         vmo: v,
         page: 1,
+        pages: 1,
     };
     let node = Box::new(WaitNode::new(11, v, 1));
     {
@@ -733,9 +735,10 @@ fn s5_rechecks_in_every_batch() {
     // (the last waiter's wait begins and flushes as the thread's own: the end is its)
     let last = nodes.last().unwrap();
     let need = PagerNeed {
-        pager: w.pagers[0].id,
+        pager: u32::try_from(w.pagers[0].id).unwrap(),
         vmo: v,
         page: 1,
+        pages: 1,
     };
     {
         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
@@ -791,9 +794,10 @@ fn the_starved_mark_carries_the_waiters_priority() {
     // a waiter that joins the marked area lifts the mark
     let b = Box::new(WaitNode::with_prio(71, v, 2, 12));
     let need = PagerNeed {
-        pager: w.pagers[0].id,
+        pager: u32::try_from(w.pagers[0].id).unwrap(),
         vmo: v,
         page: 2,
+        pages: 1,
     };
     {
         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
@@ -896,9 +900,10 @@ fn a_refused_write_wakes_room_waiters_and_flushes_other_starved_areas() {
     let room = Box::new(WaitNode::new(80, ks::ROOM_VMO, 0));
     {
         let need = PagerNeed {
-            pager: w.pagers[0].id,
+            pager: u32::try_from(w.pagers[0].id).unwrap(),
             vmo: ks::ROOM_VMO,
             page: 0,
+            pages: 1,
         };
         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
         assert_eq!(

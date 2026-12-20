@@ -1,6 +1,13 @@
 //! `rngd`: the random service (S9 step 5). It claims the entropy device from the device manager, seeds a generator
 //! with fast key erasure (`rngcore`) from what the device returns, reseeds it from the device from time to time, and serves
-//! `/svc/random` (`proto::random`). Until it has 32 bytes from the device it answers `NOT_SEEDED`: it never makes bytes up.
+//! `/svc/random` (`proto::random`). It never makes bytes up.
+//!
+//! **Seeding is asynchronous (NR13).** The device read is a request on the queue whose answer is the queue's interrupt, an event on the service's own port, so
+//! the one loop is never blocked by the device. A request that comes while the first seed is on its way waits in a list and is answered when the seed
+//! arrives (`OP_READ`), or is answered `SEEDING` at once (`OP_READ_NOWAIT`). The device's own bound of `TIMEOUT` for an answer stays: it is the hardware's. A
+//! device that is absent, or that does not answer or answers zeros, means the generator **cannot** be seeded: every request, those waiting included, is
+//! answered `NOT_SEEDED` at once, and it keeps being (nothing will change). A reseed (after `RESEED_AFTER` bytes) is asked the same way and waited for by nobody:
+//! the seeded generator serves meanwhile.
 //!
 //! **The device (IOMMU11; IOMMU-SPEC 9).** It is a `virtio-rng-pci` function behind the IOMMU, and `rngd` is its driver: `ClaimRng`
 //! claims it for **the job `rngd` runs in**: its starter makes that job for `rngd` alone, starts it there, and connects it to the
@@ -23,10 +30,11 @@ use alloc::vec::Vec;
 use proto::devmgr;
 use proto::random as pr;
 use proto::startup::Role;
+use rngcore::gate::{Admit, Gate};
 use rngcore::Drbg;
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
-use rt::service::{self, Core, Service};
+use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::Limits;
@@ -162,6 +170,8 @@ struct Device {
     entry: u16,
     /// A request timed out: the queue's state is unknown, so the next read resets the device and starts clean.
     broken: bool,
+    /// The descriptor of the request on the queue.
+    head: u16,
 }
 
 impl Device {
@@ -184,10 +194,11 @@ impl Device {
         Ok(())
     }
 
-    /// Ask the device for up to `CHUNK` bytes; the count it actually wrote, or `None` if it never answered.
-    fn read(&mut self, out: &mut [u8; CHUNK]) -> Option<usize> {
+    /// Put a request for up to `CHUNK` bytes on the queue and tell the device; `false` if it could not be made (the device does not come up). The answer is the
+    /// queue's interrupt: [`Device::finish`].
+    fn start(&mut self) -> bool {
         if self.broken && self.init().is_err() {
-            return None;
+            return false;
         }
         // one device-writable buffer
         let chain = [virtio::Buf {
@@ -195,64 +206,208 @@ impl Device {
             len: CHUNK as u32,
             device_writes: true,
         }];
-        let head = self.q.add(&mut Rings, &chain, true).ok()?;
-        self.t.notify(0);
-        // the used ring is read once the queue's interrupt fired (a stale one finds nothing and waits on)
-        let deadline = sys::clock_get() + TIMEOUT;
-        let n = loop {
-            match self.q.take_used(&Rings) {
-                Ok(Some((id, len))) if id == head => break len as usize,
-                Ok(Some(_)) | Err(_) => {
-                    self.broken = true;
-                    return None;
-                }
-                Ok(None) => {}
-            }
-            let w = sys::object_wait(self.irq, signals::INTERRUPT, deadline);
-            if w.status() != Some(Sys::Ok) {
-                // whatever the device does later, it must not find a half-used queue: reset and start over next time
-                self.broken = true;
-                return None;
-            }
-            sys::interrupt_ack(self.irq);
+        let Ok(head) = self.q.add(&mut Rings, &chain, true) else {
+            self.broken = true;
+            return false;
         };
-        let n = n.min(CHUNK);
-        dma_read(DATA, &mut out[..n]);
-        // what the device wrote is not kept in the DMA page
-        dma_write(DATA, &[0u8; CHUNK]);
-        Some(n)
+        self.head = head;
+        self.t.notify(0);
+        true
     }
+
+    /// Look at the used ring after the queue's interrupt (acknowledged first, so that one that comes after the look is not lost): the bytes the device wrote, or
+    /// `Pending` for an interrupt that is not for the request (a stale one), or `Failed` for a ring that is not as it should be (the next `start` resets the
+    /// device).
+    fn finish(&mut self, out: &mut [u8; CHUNK]) -> Finish {
+        sys::interrupt_ack(self.irq);
+        match self.q.take_used(&Rings) {
+            Ok(Some((id, len))) if id == self.head => {
+                let n = (len as usize).min(CHUNK);
+                dma_read(DATA, &mut out[..n]);
+                // what the device wrote is not kept in the DMA page
+                dma_write(DATA, &[0u8; CHUNK]);
+                Finish::Done(n)
+            }
+            Ok(None) => Finish::Pending,
+            Ok(Some(_)) | Err(_) => {
+                self.broken = true;
+                Finish::Failed
+            }
+        }
+    }
+}
+
+enum Finish {
+    Done(usize),
+    Pending,
+    Failed,
 }
 
 /// What a connection of this service is.
 enum Conn {
     /// The published name's listener: forwarded opens arrive here.
     Listener,
-    Client,
+    /// A client, by a number of its own (a connection's key may be used again after it ends: a held read names the client it came from, not only the key).
+    Client(u64),
 }
+
+/// The reads one client may have held for the seed.
+const MAX_HELD: usize = 8;
+
+/// The port key of the device's interrupt (the top bit set, as keys of a server's own are).
+const KEY_IRQ: u64 = 1 << 63;
 
 struct Rngd {
     core: Core<Conn>,
     drbg: Drbg,
     dev: Option<Device>,
     served: u64,
+    /// The time (`sys::clock_get`) the device's answer is due by, while a read is on its queue.
+    inflight: Option<u64>,
+    /// What a read gets, by whether the generator has its seed (`rngcore::gate`).
+    gate: Gate,
+    /// Reads that came before the seed and wait for it (`OP_READ`).
+    waiting: Vec<Waiting>,
+    /// Clients so far (the number of the next).
+    clients: u64,
+    /// The first seed was asked for again after a failure.
+    retried: bool,
+}
+
+/// A read that waits for the seed.
+struct Waiting {
+    rq: Req,
+    /// The client that asked.
+    client: u64,
+    txid: u32,
+    n: usize,
 }
 
 impl Rngd {
-    /// Mix 64 bytes from the device into the generator. `true` if the device answered.
-    fn pull(&mut self) -> bool {
+    /// Ask the device for 64 bytes unless a read is already out. `false` if there is no device that can be asked.
+    fn begin_pull(&mut self) -> bool {
+        if self.inflight.is_some() {
+            return true;
+        }
         let Some(dev) = self.dev.as_mut() else {
             return false;
         };
-        let mut buf = [0u8; CHUNK];
-        match dev.read(&mut buf) {
-            // an all-zero block is not entropy (a stuck device): it is not counted
-            Some(n) if n > 0 && buf[..n].iter().any(|&b| b != 0) => {
-                self.drbg.reseed(&buf[..n]);
-                buf.fill(0);
-                true
+        if !dev.start() {
+            return false;
+        }
+        self.inflight = Some(sys::clock_get() + TIMEOUT);
+        true
+    }
+
+    /// The queue's interrupt: take what the device wrote and mix it in.
+    fn pulled(&mut self) {
+        if self.inflight.is_none() {
+            // (a stale interrupt: acknowledged, nothing asked)
+            if let Some(dev) = self.dev.as_ref() {
+                sys::interrupt_ack(dev.irq);
             }
-            _ => false,
+            return;
+        }
+        let Some(dev) = self.dev.as_mut() else {
+            return;
+        };
+        let mut buf = [0u8; CHUNK];
+        match dev.finish(&mut buf) {
+            Finish::Pending => {}
+            Finish::Done(n) => {
+                self.inflight = None;
+                // an all-zero block is not entropy (a stuck device): it is not counted
+                if n > 0 && buf[..n].iter().any(|&b| b != 0) {
+                    self.drbg.reseed(&buf[..n]);
+                    buf.fill(0);
+                    if self.drbg.is_seeded() {
+                        self.seeded();
+                    } else if !self.begin_pull() {
+                        self.pull_failed();
+                    }
+                } else {
+                    self.pull_failed();
+                }
+            }
+            Finish::Failed => {
+                self.inflight = None;
+                self.pull_failed();
+            }
+        }
+    }
+
+    /// The generator is seeded: the reads that waited are answered.
+    fn seeded(&mut self) {
+        if !self.gate.seeded() {
+            return; // (a reseed: nothing waited)
+        }
+        let waiting = core::mem::take(&mut self.waiting);
+        for w in waiting {
+            // (a client that ended while it waited has nothing to be told; one whose key is another's now is not told either)
+            if matches!(self.core.conn(w.rq.key), Some(Conn::Client(c)) if *c == w.client) {
+                self.serve(w.rq, w.txid, w.n);
+            }
+        }
+    }
+
+    /// A read of the device failed. Before the first seed that is the end of hope for it: the reads that waited, and every later one, get `NOT_SEEDED`. After it,
+    /// the generator goes on with what it has.
+    fn pull_failed(&mut self) {
+        if self.gate.admit(true) == Admit::Serve {
+            return;
+        }
+        // one more ask, after the device is reset, before giving up for the boot (a device slow at boot): an event of the port again, not a poll
+        if !self.retried {
+            self.retried = true;
+            if let Some(dev) = self.dev.as_mut() {
+                dev.broken = true;
+            }
+            if self.begin_pull() {
+                return;
+            }
+        }
+        if !self.gate.failed() {
+            return;
+        }
+        for w in core::mem::take(&mut self.waiting) {
+            if matches!(self.core.conn(w.rq.key), Some(Conn::Client(c)) if *c == w.client) {
+                self.reply_status(w.rq, w.txid, pr::status::NOT_SEEDED);
+            }
+        }
+    }
+
+    /// A reply with `status` and no bytes.
+    fn reply_status(&mut self, rq: Req, txid: u32, status: i32) {
+        match pr::try_encode_reply(txid, status, &[], &mut proto::reserve_exact) {
+            Some(b) => {
+                let _ = self.core.reply(rq, b, None);
+            }
+            None => self.core.close_conn(rq.key),
+        }
+    }
+
+    /// Answer a read from the seeded generator. (The buffer and the reply are built without an abort: a refusal is NO_MEMORY, or the end of this connection if
+    /// not even that fits.)
+    fn serve(&mut self, rq: Req, txid: u32, n: usize) {
+        let mut out: Vec<u8> = Vec::new();
+        let reply = if out.try_reserve_exact(n).is_err() {
+            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[], &mut proto::reserve_exact)
+        } else {
+            out.resize(n, 0);
+            let r = if self.drbg.fill(&mut out) {
+                self.served += n as u64;
+                pr::try_encode_reply(txid, pr::status::OK, &out, &mut proto::reserve_exact)
+            } else {
+                pr::try_encode_reply(txid, pr::status::NOT_SEEDED, &[], &mut proto::reserve_exact)
+            };
+            out.fill(0);
+            r
+        };
+        match reply {
+            Some(b) => {
+                let _ = self.core.reply(rq, b, None);
+            }
+            None => self.core.close_conn(rq.key),
         }
     }
 }
@@ -264,7 +419,8 @@ impl Service for Rngd {
         &mut self.core
     }
 
-    fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         if matches!(self.core.conn(key), Some(Conn::Listener)) {
             // a forwarded Open: the client's endpoint becomes a connection in an account of its own
             let ok = proto::file::decode_request(msg)
@@ -281,7 +437,12 @@ impl Service for Rngd {
                 sys::handle_close(hs[0]);
                 return;
             };
-            if self.core.add_conn(hs[0], account, Conn::Client).is_none() {
+            self.clients += 1;
+            if self
+                .core
+                .add_conn(hs[0], account, Conn::Client(self.clients))
+                .is_none()
+            {
                 sys::handle_close(hs[0]);
                 let _ = self.core.accounts().close(account);
             }
@@ -300,7 +461,7 @@ impl Service for Rngd {
                     &mut proto::reserve_exact,
                 ) {
                     Some(b) => {
-                        let _ = self.core.send(key, b, None);
+                        let _ = self.core.reply(rq, b, None);
                     }
                     None => self.core.close_conn(key),
                 }
@@ -308,31 +469,57 @@ impl Service for Rngd {
             }
             Err(None) => return self.core.violation(key),
         };
-        if self.served >= RESEED_AFTER && self.pull() {
+        // a reseed is asked for in the background: nobody waits for it, and the seeded generator serves meanwhile
+        if self.served >= RESEED_AFTER && self.gate.admit(true) == Admit::Serve {
             self.served = 0;
+            self.begin_pull();
         }
-        // not yet seeded: try the device again (it may have been slow at boot)
-        while !self.drbg.is_seeded() && self.pull() {}
-        // (the buffer and the reply are built without an abort: a refusal is NO_MEMORY, or the end of this connection if not even that fits)
-        let mut out: Vec<u8> = Vec::new();
-        let reply = if out.try_reserve_exact(n).is_err() {
-            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[], &mut proto::reserve_exact)
-        } else {
-            out.resize(n, 0);
-            let r = if self.drbg.fill(&mut out) {
-                self.served += n as u64;
-                pr::try_encode_reply(txid, pr::status::OK, &out, &mut proto::reserve_exact)
-            } else {
-                pr::try_encode_reply(txid, pr::status::NOT_SEEDED, &[], &mut proto::reserve_exact)
-            };
-            out.fill(0);
-            r
+        let client = match self.core.conn(key) {
+            Some(Conn::Client(c)) => *c,
+            _ => return,
         };
-        match reply {
-            Some(b) => {
-                let _ = self.core.send(key, b, None);
+        match self.gate.admit(pr::is_nowait(msg)) {
+            Admit::Serve => self.serve(rq, txid, n),
+            Admit::Cannot => self.reply_status(rq, txid, pr::status::NOT_SEEDED),
+            Admit::NotYet => self.reply_status(rq, txid, pr::status::SEEDING),
+            Admit::Hold if self.waiting.try_reserve(1).is_err() => {
+                self.reply_status(rq, txid, pr::status::NO_MEMORY)
             }
-            None => self.core.close_conn(key),
+            // (a client that holds `MAX_HELD` reads already is not served more: no one's reads fill the heap while the seed is on its way)
+            Admit::Hold
+                if self.waiting.iter().filter(|w| w.client == client).count() >= MAX_HELD =>
+            {
+                self.reply_status(rq, txid, pr::status::NO_MEMORY)
+            }
+            Admit::Hold => self.waiting.push(Waiting {
+                rq,
+                client,
+                txid,
+                n,
+            }),
+        }
+    }
+
+    /// The device's interrupt.
+    fn other_event(&mut self, key: u64, _observed: u32) {
+        if key == KEY_IRQ {
+            self.pulled();
+        }
+    }
+
+    /// The device's answer is due by a time: the loop wakes then.
+    fn next_deadline(&mut self) -> Option<u64> {
+        self.inflight
+    }
+
+    /// A read the device never answered (its own bound, `TIMEOUT`): the queue's state is unknown, so the device is reset at the next read.
+    fn tick(&mut self) {
+        if self.inflight.is_some_and(|d| sys::clock_get() >= d) {
+            self.inflight = None;
+            if let Some(dev) = self.dev.as_mut() {
+                dev.broken = true;
+            }
+            self.pull_failed();
         }
     }
 
@@ -366,13 +553,26 @@ pub fn app_main() -> i32 {
             rt::abi::limits::MAX_MSG_BYTES,
             rt::abi::limits::MAX_MSG_HANDLES,
             30_000,
+            rt::service::Frame::Random,
         ),
         drbg: Drbg::new(),
         dev,
         served: 0,
+        inflight: None,
+        gate: Gate::new(false),
+        waiting: Vec::new(),
+        clients: 0,
+        retried: false,
     };
-    // seed now: two reads of 64 bytes from the device (the generator wants 32 and takes what it is given)
-    let seeded = d.pull() && d.pull();
+    // the device's interrupt is an event of the port, and the first read is asked for now; the service publishes at once and answers when the seed comes
+    if let Some(dev) = d.dev.as_ref() {
+        if sys::port_bind(d.core.port(), dev.irq, signals::INTERRUPT, KEY_IRQ).status != 0 {
+            d.dev = None;
+        }
+    }
+    if d.begin_pull() {
+        d.gate = Gate::new(true);
+    }
     // publish `random`
     let mut fs = rt::fs::Fs::new(registry);
     let c = sys::channel_create();
@@ -388,8 +588,8 @@ pub fn app_main() -> i32 {
         return 8;
     }
     rt::println!(
-        "rngd: up, seeded={}",
-        u8::from(seeded && d.drbg.is_seeded())
+        "rngd: up, seeding={}",
+        u8::from(d.gate.admit(true) != Admit::Cannot)
     );
     let _ = Sys::Ok;
     service::run(&mut d)
@@ -488,6 +688,7 @@ fn claim_device(devmgr_ch: u64) -> Option<Device> {
             irq,
             entry,
             broken: false,
+            head: 0,
         };
         d.init().ok()?;
         Some(d)

@@ -318,6 +318,11 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         Some(v)
     }
 
+    /// `remove`, the value dropped in place (nothing is returned: a large value is not moved through the caller's frame, KT13).
+    pub fn discard(&mut self, k: &K) {
+        let _ = self.remove(k);
+    }
+
     /// Merge chunk `ci` with a neighbour when both fit in half a chunk (keeps the chunk count within 4n / CHUNK + 1). A frame of its own (KT13).
     #[inline(never)]
     fn merge_at(&mut self, ci: usize) {

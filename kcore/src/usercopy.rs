@@ -73,7 +73,7 @@ impl SpaceAt for AddressSpace {
 
 /// The status a user copy reports for a fault the walk could not resolve (OD161; SYSCALLS.md, "Copying from and to user memory", whose
 /// table `kcore/tests/usercopy_status.rs` checks this against). A bad address is the status the caller would have met touching the memory
-/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), RETRY only a page a pager owes (it has been waited for when the call returns: AC6) or a page a walk over its VMO's mappings holds off (T335 C). Every arm is
+/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), the refusal carrier (`crate::refuse`) only for a page a pager owes or a page a walk over its VMO's mappings holds off (T335 C): the need is posted, the kernel waits for it and makes the call again (AC6, NR9), so no call answers it. Every arm is
 /// named: a new kind of fault must be given its status here, deliberately.
 pub fn fault_status(e: &FaultError) -> Status {
     match e {
@@ -89,16 +89,16 @@ pub fn fault_status(e: &FaultError) -> Status {
         FaultError::NoMemory => Status::NoMemory,
         // (OD188) the VMO's job, or one above it, is at its page or kernel-byte limit
         FaultError::Quota => Status::Quota,
-        // (MM9) the page is not supplied yet: the kernel asks the pager, waits, and the call answers "try again"
-        FaultError::NeedPager(_) => Status::Retry,
+        // (MM9) the page is not supplied yet: the kernel asks the pager, waits, and makes the call again
+        FaultError::NeedPager(_) => crate::refuse(),
         // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
         FaultError::Uncommitted => Status::InvalidArgs,
         // (KLIM4) a grow-down mapping's page could not be committed: the job at its limit, or the machine out of frames (the same statuses as a commit)
         FaultError::StackQuota => Status::Quota,
         FaultError::StackNoMemory => Status::NoMemory,
         // (T335 C) a walk over the VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
-        // changed, call again
-        FaultError::Fenced => Status::Retry,
+        // changed, the kernel waits for the hold's end and makes the call again
+        FaultError::Fenced => crate::refuse(),
     }
 }
 

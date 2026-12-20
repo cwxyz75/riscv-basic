@@ -35,13 +35,14 @@ pub mod pipeline;
 pub mod random;
 pub mod resolve;
 pub mod ring;
-mod rpc;
+pub mod rpc;
 #[cfg(feature = "heap")]
 pub mod service;
 #[cfg(feature = "heap")]
 pub mod spawn;
 #[cfg(feature = "heap")]
 pub mod startup;
+pub mod svc;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
 /// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.
@@ -135,12 +136,15 @@ pub struct PortPacket {
 
 const _: () = assert!(core::mem::size_of::<PortPacket>() == abi::limits::PORT_PACKET_BYTES);
 
-/// The result of a raw syscall: the status code and the two result registers.
+/// The result of a raw syscall: the status code and the result registers (`a3` is written by `channel_read` (the reply id of the request it read, 0 for a plain
+/// message) and by `channel_call` and `channel_call_resume` (the id of the call they kept, 0 for none: CALL3) alone; any other call leaves what its wrapper
+/// returns, which is meaningless).
 #[derive(Debug, Clone, Copy)]
 pub struct Ret {
     pub status: i32,
     pub a1: usize,
     pub a2: usize,
+    pub a3: usize,
 }
 
 impl Ret {
@@ -172,7 +176,7 @@ pub fn count_syscalls() -> u64 {
 
 /// Call the library's entry point `f` (a wrapper, or `sys_raw`, which takes `number` in `a6`).
 fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
-    let (status, a1, a2): (usize, usize, usize);
+    let (status, a1, a2, a3): (usize, usize, usize, usize);
     // SAFETY: `f` is the address of a wrapper in the library the kernel mapped (read-only, executable); it issues the call and returns, touching only `a7` and
     // the result registers (SYSCALLS.md: the kernel preserves every other register), which `clobber_abi` and the outputs declare. No memory is touched
     // except through pointers the caller passed, which the kernel validates, and the wrapper's own frame below `sp` (`sys_port_wait`'s record, given back
@@ -184,7 +188,7 @@ fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
             inlateout("a0") args[0] => status,
             inlateout("a1") args[1] => a1,
             inlateout("a2") args[2] => a2,
-            in("a3") args[3],
+            inlateout("a3") args[3] => a3,
             in("a4") args[4],
             in("a5") args[5],
             in("a6") number,
@@ -196,6 +200,7 @@ fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
         status: status as i32,
         a1,
         a2,
+        a3,
     }
 }
 
@@ -610,29 +615,31 @@ pub mod sys {
             ],
         )
     }
-    pub fn channel_read_txid(
+    /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
+    /// request), staged in the call's record, never in the caller's queue. CALLER_GONE when the call has ended (the handles are closed).
+    pub fn channel_reply(
         ch: u64,
-        txid: u32,
-        bytes: *mut u8,
-        max_bytes: usize,
-        handles: *mut u64,
-        max_handles: usize,
+        reply_id: u64,
+        bytes: *const u8,
+        nbytes: usize,
+        handles: *const u64,
+        nhandles: usize,
     ) -> Ret {
         syscall(
-            CHANNEL_READ_TXID,
+            CHANNEL_REPLY,
             [
                 ch as usize,
-                txid as usize,
+                reply_id as usize,
                 bytes as usize,
-                max_bytes,
+                nbytes,
                 handles as usize,
-                max_handles,
+                nhandles,
             ],
         )
     }
     /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes the receiving job is charged per
     /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one maximum message with its
-    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,256 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
+    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,156 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
     pub fn channel_set_capacity(ch: u64, bytes: u64) -> Ret {
         syscall(
             CHANNEL_SET_CAPACITY,
@@ -782,6 +789,7 @@ pub mod sys {
             status: 0,
             a1: a1 as usize,
             a2: a2 as usize,
+            a3: 0,
         }
     }
     fn refused(s: abi::status::Status) -> Ret {
@@ -789,6 +797,7 @@ pub mod sys {
             status: s as i32,
             a1: 0,
             a2: 0,
+            a3: 0,
         }
     }
     /// The koid of the object `h` names (`a1`) and of its peer (`a2`, 0 for none): HANDLE_BASIC.
@@ -847,6 +856,11 @@ pub mod sys {
     pub fn vmo_set_size(vmo: u64, bytes: u64) -> Ret {
         syscall(VMO_SET_SIZE, [vmo as usize, bytes as usize, 0, 0, 0, 0])
     }
+    /// Make the PRIVATE child `vmo` read-only for the rest of its life (needs WRITE; DL3): every write, commit, decommit and resize is refused, its writable mappings become
+    /// read-only, and it is charged only the frames it owns. NOT_SUPPORTED if it is not a PRIVATE child, BAD_STATE if it is sealed already.
+    pub fn vmo_seal(vmo: u64) -> Ret {
+        syscall(VMO_SEAL, [vmo as usize, 0, 0, 0, 0, 0])
+    }
     /// A copy-on-write child of `bytes` bytes of `vmo` from `offset`, charged to `job` (0: the caller's own): `flags` is `child_flags::SNAPSHOT` or `PRIVATE` (MM8). Returns the handle.
     pub fn vmo_create_child(vmo: u64, offset: u64, bytes: u64, job: u64, flags: u64) -> Ret {
         syscall(
@@ -888,35 +902,14 @@ pub mod sys {
             [request as usize, buf as usize, capacity, 0, 0, 0],
         )
     }
-    /// `vmo_read` made again for as long as it answers RETRY. A page of a pager's VMO (a client's, or the swap area's for a page that went out) is not there
-    /// when the call finds it: the call waits for the page and answers RETRY, which means the page has arrived and nothing was copied (SYSCALLS.md, AC6), so
-    /// the caller asks again. Each RETRY follows a wait that ended because a page arrived; a wait that is ended by `thread_interrupt`, a kill or the pager's
-    /// death answers INTERRUPTED or the pager's status instead (T377).
-    pub fn vmo_read_retrying(vmo: u64, offset: u64, buf: *mut u8, len: usize) -> Ret {
-        loop {
-            let r = vmo_read(vmo, offset, buf, len);
-            if r.status != abi::status::Status::Retry.code() {
-                return r;
-            }
-        }
-    }
-    /// [`vmo_read_retrying`] for `vmo_write`.
-    pub fn vmo_write_retrying(vmo: u64, offset: u64, buf: *const u8, len: usize) -> Ret {
-        loop {
-            let r = vmo_write(vmo, offset, buf, len);
-            if r.status != abi::status::Status::Retry.code() {
-                return r;
-            }
-        }
-    }
-    /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more), each made again on RETRY (a page that was not there is now): the
+    /// `vmo_read` of `len` bytes in pieces of at most `MAX_MSG_BYTES` (one call takes no more), each a plain `vmo_read` (a page of a pager's VMO that is not there is waited for inside the call, NR1): the
     /// first failing piece's status, or 0. It waits for as long as a pager takes to supply a page of the VMO: a server never calls it on a client's VMO: it makes
     /// read requests (`crate::aread`).
     pub fn vmo_read_all(vmo: u64, offset: u64, buf: &mut [u8]) -> i32 {
         let mut at = 0usize;
         while at < buf.len() {
             let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
-            let r = vmo_read_retrying(vmo, offset + at as u64, buf[at..].as_mut_ptr(), n);
+            let r = vmo_read(vmo, offset + at as u64, buf[at..].as_mut_ptr(), n);
             if r.status != 0 {
                 return r.status;
             }
@@ -924,12 +917,12 @@ pub mod sys {
         }
         0
     }
-    /// `vmo_write` of `buf` in pieces of at most `MAX_MSG_BYTES`, each made again on RETRY: the first failing piece's status, or 0.
+    /// `vmo_write` of `buf` in pieces of at most `MAX_MSG_BYTES`, each a plain `vmo_write`: the first failing piece's status, or 0.
     pub fn vmo_write_all(vmo: u64, offset: u64, buf: &[u8]) -> i32 {
         let mut at = 0usize;
         while at < buf.len() {
             let n = (buf.len() - at).min(abi::limits::MAX_MSG_BYTES);
-            let r = vmo_write_retrying(vmo, offset + at as u64, buf[at..].as_ptr(), n);
+            let r = vmo_write(vmo, offset + at as u64, buf[at..].as_ptr(), n);
             if r.status != 0 {
                 return r.status;
             }
@@ -1090,8 +1083,8 @@ pub mod sys {
         syscall(RESOURCE_DTB, [resource as usize, 0, 0, 0, 0, 0])
     }
     /// Sleep if the 32-bit word at `addr` still equals `expected`; `deadline` is an absolute time in milliseconds on the `clock_get`
-    /// clock (0: poll, `u64::MAX`: forever). OK when woken, SHOULD_WAIT if the word differed, TIMED_OUT; RETRY when the word was in a page a pager owed
-    /// (the kernel waited for it: look at the word again, AC6).
+    /// clock (0: poll, `u64::MAX`: forever). OK when woken, SHOULD_WAIT if the word differed, TIMED_OUT (a word in a page a pager owes is waited for and
+    /// read by the kernel, which makes the call again: NR1).
     pub fn futex_wait(addr: *const u32, expected: u32, deadline: u64) -> Ret {
         futex_wait_ns(addr, expected, deadline_ns(deadline))
     }
@@ -1614,6 +1607,18 @@ pub mod sys {
         buf: &mut [super::PortPacket],
         deadline: u64,
     ) -> Ret {
+        channel_reply_wait_id(ch, 0, bytes, handles, port, buf, deadline)
+    }
+    /// `channel_reply_wait` whose write half is `channel_reply(ch, reply_id, ...)` when `reply_id` is not zero (CALL2: the record's `REPLY_ID` word).
+    pub fn channel_reply_wait_id(
+        ch: u64,
+        reply_id: u64,
+        bytes: &[u8],
+        handles: &[u64],
+        port: u64,
+        buf: &mut [super::PortPacket],
+        deadline: u64,
+    ) -> Ret {
         use abi::reply_wait as w;
         let mut record = [0u64; w::WORDS];
         for (at, v) in [
@@ -1622,6 +1627,7 @@ pub mod sys {
             (w::NBYTES, bytes.len() as u64),
             (w::HANDLES, handles.as_ptr() as u64),
             (w::NHANDLES, handles.len() as u64),
+            (w::REPLY_ID, reply_id),
             (w::PORT, port),
             (w::BUFFER, buf.as_mut_ptr() as u64),
             (w::CAPACITY, buf.len() as u64),
@@ -1936,6 +1942,36 @@ pub mod sys {
             deadline: deadline_ns(args.deadline),
         };
         channel_call_ns(ch, &ns)
+    }
+    /// `channel_call_resume` (CALL3): wait again for the reply of the call `id` this thread kept, with `args.deadline` in milliseconds as `channel_call`'s; only
+    /// the record's reply fields and deadline are read. `a3` of the result is the id of a call it kept again (a reply that could not be copied, or INTERRUPTED).
+    pub fn channel_call_resume(ch: u64, id: u64, args: &super::CallArgs) -> Ret {
+        let ns = super::CallArgs {
+            req_bytes: args.req_bytes,
+            req_handles: args.req_handles,
+            req_nbytes: args.req_nbytes,
+            req_nhandles: args.req_nhandles,
+            rep_bytes: args.rep_bytes,
+            rep_handles: args.rep_handles,
+            rep_max_bytes: args.rep_max_bytes,
+            rep_max_handles: args.rep_max_handles,
+            deadline: deadline_ns(args.deadline),
+        };
+        channel_call_resume_ns(ch, id, &ns)
+    }
+    /// `channel_call_resume` with `args.deadline` in nanoseconds (the ABI's own unit).
+    pub fn channel_call_resume_ns(ch: u64, id: u64, args: &super::CallArgs) -> Ret {
+        syscall(
+            CHANNEL_CALL_RESUME,
+            [
+                ch as usize,
+                id as usize,
+                args as *const super::CallArgs as usize,
+                0,
+                0,
+                0,
+            ],
+        )
     }
     /// `channel_call` with `args.deadline` in nanoseconds (the ABI's own unit).
     pub fn channel_call_ns(ch: u64, args: &super::CallArgs) -> Ret {

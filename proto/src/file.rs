@@ -1,7 +1,6 @@
 //! The file protocol (S4-SPEC section 7): framing of requests and replies, operation and
 //! status numbers, rights, and path validation. The server logic lives in `memfs`.
 
-use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::vec::Vec;
 
@@ -66,6 +65,16 @@ pub mod flags {
     pub const ALL: u16 = 31;
 }
 
+/// The registry's `OPEN` (slice SD, SD-SPEC.md, OD420). `OPEN`'s `a` word is the registry's own: a file server ignores it.
+pub mod registry {
+    /// `a & OPEN_WAIT`: the open asks to wait. For a name the connection's view allows that nobody has published, or whose service is gone, the
+    /// registry answers OK at once (`a` = 1) and keeps the client's endpoint, forwarding it to the service, in the order the opens came, when the
+    /// service publishes. The client's first call on its channel waits for the service's reply. A name the view hides is NOT_FOUND at once, as
+    /// without the option; without it, a name nobody published is NOT_FOUND and a service that is gone is UNAVAILABLE, at once. A full service
+    /// queue holds a forward for either kind of open (never UNAVAILABLE), and `UNPUBLISH` of a name closes its held endpoints.
+    pub const OPEN_WAIT: u64 = 1;
+}
+
 /// Operations.
 pub mod op {
     pub const OPEN: u16 = 1;
@@ -92,7 +101,9 @@ pub mod op {
     pub const MKDIR: u16 = 4;
     pub const UNLINK: u16 = 5;
     /// Move or replace an entry. `a` is the length of the old path; the payload is the old path
-    /// followed by the new one (both relative to the directory connection).
+    /// followed by the new one (both relative to the directory connection). With `flags::EXCLUSIVE` the entry is **not** replaced: a
+    /// name already at the new path (a file, a directory, a link, the entry itself) answers `status::EXISTS` and nothing is moved
+    /// (`RENAME_NOREPLACE`, NR13). Every file server (memfsd, fsd) means the same by it.
     pub const RENAME: u16 = 7;
     pub const STAT: u16 = 6;
     pub const READ: u16 = 10;
@@ -163,39 +174,6 @@ pub mod op {
     }
 }
 
-/// Every request of the file protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
-/// `docs/reference/REQUEST-IDS.md`, which a test holds this table to).
-pub const REQUESTS: &[(&str, u16, Retry)] = &[
-    ("file::OPEN", op::OPEN, Retry::Id),
-    ("file::CLONE", op::CLONE, Retry::Id),
-    ("file::ACCOUNT", op::ACCOUNT, Retry::Id),
-    ("file::PUBLISH", op::PUBLISH, Retry::Id),
-    ("file::UNPUBLISH", op::UNPUBLISH, Retry::Id),
-    ("file::VIEW", op::VIEW, Retry::Id),
-    ("file::READDIR", op::READDIR, Retry::ReadOnly),
-    ("file::MKDIR", op::MKDIR, Retry::Id),
-    ("file::UNLINK", op::UNLINK, Retry::Id),
-    ("file::RENAME", op::RENAME, Retry::Id),
-    ("file::STAT", op::STAT, Retry::ReadOnly),
-    ("file::READ", op::READ, Retry::ReadOnly),
-    ("file::WRITE", op::WRITE, Retry::Id),
-    ("file::GETSIZE", op::GETSIZE, Retry::ReadOnly),
-    ("file::SETSIZE", op::SETSIZE, Retry::Id),
-    ("file::FSTAT", op::FSTAT, Retry::ReadOnly),
-    ("file::GETVMO", op::GETVMO, Retry::ReadOnly),
-    ("file::ATTR_SET", op::ATTR_SET, Retry::Id),
-    ("file::ATTR_GET", op::ATTR_GET, Retry::ReadOnly),
-    ("file::ATTR_REMOVE", op::ATTR_REMOVE, Retry::Id),
-    ("file::ATTR_LIST", op::ATTR_LIST, Retry::ReadOnly),
-    ("file::MAKE_INDEX", op::MAKE_INDEX, Retry::Id),
-    ("file::QUERY", op::QUERY, Retry::ReadOnly),
-    ("file::SYMLINK", op::SYMLINK, Retry::Id),
-    ("file::READLINK", op::READLINK, Retry::ReadOnly),
-    ("file::SYNC", op::SYNC, Retry::Idempotent),
-    ("file::DATA_VMO", op::DATA_VMO, Retry::ReadOnly),
-    ("file::APPEND", op::APPEND, Retry::Id),
-];
-
 /// The word at the start of a file's state page (`op::DATA_VMO`, `a` 1), which the server alone writes: the file's size in the low 40 bits and, above
 /// them, a count of the times the file has been cut. A client reads it with acquire ordering. The server publishes a cut **before** it changes the
 /// file's pages and a growth **after**, so a reader that finds the same cut count before and after a `vmo_read` of bytes below the size it saw has
@@ -228,14 +206,23 @@ impl FileState {
     }
 }
 
-/// How `op` is made safe to repeat (`None`: not an operation).
-pub fn retry_class(op: u16) -> Option<Retry> {
-    crate::retry::class_in(REQUESTS, op)
+/// The second word of a file's state page (at byte 8; the server alone writes it, once, when it makes the page): the most pages one `vmo_read` or `vmo_write` of the
+/// file's data may cover, which the server sets from its cache (no cap: [`MAX_RUN_PAGES`], a call's longest; a cap `n` (a test setting): `n / 2`, at least 1). A
+/// call needs all of its pages resident at once (the kernel copies what is there and, at the first page a pager owes, waits and makes the call again from its start),
+/// so a call over more pages than the cache can hold would be made again for ever; a client keeps its calls within this word. 0 (a page that was never
+/// written, or a server that says nothing) is one page.
+pub const RUN_PAGES_AT: u64 = 8;
+/// The most pages a call can cover (`MAX_MSG_BYTES` / the page).
+pub const MAX_RUN_PAGES: u64 = 16;
+
+/// The run word a server with a cache of at most `cap` pages (`None`: no cap) says (see [`RUN_PAGES_AT`]).
+pub fn run_pages_for(cap: Option<usize>) -> u64 {
+    cap.map_or(MAX_RUN_PAGES, |n| (n as u64 / 2).clamp(1, MAX_RUN_PAGES))
 }
 
-/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
-pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
-    crate::retry::key_for(msg, retry_class)
+/// The most pages a call covers, from the run word of the state page.
+pub fn run_pages(word: u64) -> u64 {
+    word.clamp(1, MAX_RUN_PAGES)
 }
 
 /// The `c` of an `Account` request (OD197): its payload is empty (0, no file-bytes limit of its own) or eight little-endian bytes; anything

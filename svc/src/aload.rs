@@ -170,11 +170,12 @@ pub fn seal_segment<E: Env>(
             return Err(sys_err(r));
         }
     }
+    let perms = parsed.mapped_perms(seg);
     let mut flags = PF_R;
-    if seg.perms.write {
+    if perms.write {
         flags |= PF_W;
     }
-    if seg.perms.exec {
+    if perms.exec {
         flags |= PF_X;
     }
     let first = seg.pages().0 + at.base / 4096;

@@ -22,6 +22,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
             pager: 1,
             vmo: kcore::aspace::VmoRef { id: 2, uid: 2 },
             page: 3,
+            pages: 1,
         }),
         FaultError::Uncommitted,
         FaultError::StackQuota,
@@ -54,7 +55,8 @@ fn status_named(s: &str) -> Status {
         "NO_MEMORY" => Status::NoMemory,
         "QUOTA" => Status::Quota,
         "SHOULD_WAIT" => Status::ShouldWait,
-        "RETRY" => Status::Retry,
+        // a refusal that waits answers no status: the kernel's carrier of the need that decides (NR9)
+        "none (waited for)" => kcore::refuse(),
         other => panic!("SYSCALLS.md names a status this test does not know: {other}"),
     }
 }

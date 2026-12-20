@@ -6,13 +6,9 @@ extern crate alloc;
 use crate::rpc;
 use crate::sys;
 use abi::rights::Rights;
-use abi::status::Status;
 use alloc::vec::Vec;
 use proto::launch;
 use proto::startup::Startup;
-
-/// How long to wait for the launcher's answer (ticks).
-const ANSWER_TIMEOUT: u64 = 30_000;
 
 /// What a start gives its asker (AVR4): the program's process and its job.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,25 +60,15 @@ pub fn spawn_via(
     let mut hs: Vec<u64> = Vec::with_capacity(1 + fwd.len());
     hs.push(d.a1 as u64);
     hs.extend_from_slice(&fwd);
-    // A reply to an earlier request (one that arrived after its caller gave up) is discarded, with
-    // the process handle it may carry (closing the last handle to a started process ends it).
-    rpc::discard_queued(ch, &mut [0u8; 16]);
-    // Unanswered at the half of the time, the request is sent again, once, with the same id, the retry mark and no handles (they
-    // went with the first): the launcher answers a spawn it already did with the first outcome and starts nothing twice (OD189).
-    let start = sys::clock_get();
+    // One call, once (OD421), with no deadline (OD420): the launcher is a service on this machine, so the call waits for its answer or for PEER_CLOSED.
     let mut buf = [0u8; 16];
     let mut h = [0u64; launch::REPLY_HANDLES];
-    let mut r = rpc::call(ch, &req, &hs, &mut buf, &mut h, start + ANSWER_TIMEOUT / 2);
-    if r == Err(Status::TimedOut.code()) {
-        let again = proto::retry::marked(&req);
-        r = rpc::call(ch, &again, &[], &mut buf, &mut h, start + ANSWER_TIMEOUT);
-    }
-    let (len, nhandles) = match r {
+    let (len, nhandles) = match rpc::call(ch, &req, &hs, &mut buf, &mut h, u64::MAX) {
         Ok(x) => x,
         Err(e) => {
             sys::handle_close(d.a1 as u64);
             close_extra(forward, &fwd);
-            return Err(e);
+            return Err(e.status());
         }
     };
     let close_handles = || {
@@ -91,11 +77,11 @@ pub fn spawn_via(
         }
     };
     match launch::decode_reply(&buf[..len]) {
-        Some((id, 0)) if id == txid && nhandles == launch::reply_handles(0) => Ok(Launched {
+        Some((_, 0)) if nhandles == launch::reply_handles(0) => Ok(Launched {
             proc: h[0],
             job: h[1],
         }),
-        Some((id, status)) if id == txid && status != 0 && nhandles == 0 => {
+        Some((_, status)) if status != 0 && nhandles == 0 => {
             close_handles();
             Err(status)
         }

@@ -742,7 +742,7 @@ impl Full {
     /// A connection to a published name, waiting until the stack has published it.
     fn connect(&mut self, name: &[u8]) -> Result<rt::net::Net, Detail> {
         let mut v = self.view(name)?;
-        rt::net::Net::connect(&mut v, name, sys::clock_get() + 15_000).map_err(|e| {
+        let detail = |e: rt::net::NetError| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut d,
@@ -752,7 +752,14 @@ impl Full {
                 ),
             );
             d
-        })
+        };
+        let net = rt::net::Net::connect(&mut v, name).map_err(detail)?;
+        // (the open returns at once and the registry holds it until the stack has published the name, OD420: the first call waits for that, under
+        // this deadline of the test's own, and any answer of the stack, a refusal included, shows it is there)
+        match net.info(sys::clock_get() + 15_000) {
+            Ok(_) | Err(rt::net::NetError::Stack(_)) => Ok(net),
+            Err(e) => Err(detail(e)),
+        }
     }
 
     fn close(self) {
@@ -1306,29 +1313,16 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
 /// What `Status` says: per child (running, restarts, last exit code), then down and the generation.
 type SupStatus = ([(bool, u32, i32); 3], bool, u64);
 
-/// One request on `netsup`'s control channel under a **fresh transaction id** (OD208): the reply is the one that carries it; a reply that
-/// carries another (a late answer to an earlier call that timed out) is discarded. `None` on a timeout.
+/// One request on `netsup`'s control channel, a `channel_call` made once (OD421): the reply is the call's own, by the kernel's reply id. `None` on a timeout.
 fn sup_call(f: &Full, op: u8, extra: &[u8]) -> Option<Vec<u8>> {
     static TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x5000);
     let txid = TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut req = txid.to_le_bytes().to_vec();
     req.extend_from_slice(&[op, 0, 0, 0]);
     req.extend_from_slice(extra);
-    sys::channel_write(f.ctl, req.as_ptr(), req.len(), core::ptr::null(), 0);
-    let until = sys::clock_get() + 3000;
-    loop {
-        if sys::object_wait(f.ctl, sig::READABLE, until).status != 0 {
-            return None;
-        }
-        let mut b = [0u8; 128];
-        let r = sys::channel_read(f.ctl, b.as_mut_ptr(), 128, core::ptr::null_mut(), 0);
-        if r.status != 0 {
-            continue;
-        }
-        if r.a1 >= 4 && b[..4] == txid.to_le_bytes() {
-            return Some(b[..r.a1].to_vec());
-        }
-    }
+    let mut b = [0u8; 128];
+    let (n, _) = rt::rpc::call(f.ctl, &req, &[], &mut b, &mut [], sys::clock_get() + 3000).ok()?;
+    Some(b[..n].to_vec())
 }
 
 fn sup_status(f: &Full) -> Option<SupStatus> {
@@ -1695,7 +1689,7 @@ pub fn net_children_restart() -> Outcome {
             sup_status(&f).is_some_and(|s| s.0[2].0),
             "the DHCP client runs again"
         );
-        // Q12: kill the stack: the client's endpoint is closed, the registry says UNAVAILABLE and then answers, the address is
+        // Q12: kill the stack: the client's endpoint is closed, the registry holds a new open until the stack is back, the address is
         // back with no new DISCOVER (the blob), and pings work again
         ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let t1 = sys::clock_get();
@@ -2102,6 +2096,67 @@ pub fn net_streams_over_loopback() -> Outcome {
             Some(Stack(pn_status(2))),
             "a low port needs /svc/net-priv"
         );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// NR12 (OD420, NET-SPEC 7.5 as amended): every `rt::net` call takes a deadline and `u64::MAX` is none: the call waits for the stack's answer. A listen, a connect and an
+/// accept with no deadline are answered by the stack; a read with no deadline waits longer than any default would (the peer writes 300 ms later) and returns what the
+/// stack delivers; and the stack's own answer to a connect to a closed port, its refusal, is the result, not a timeout.
+pub fn a_net_call_with_no_deadline_waits_for_the_stack() -> Outcome {
+    static WRITER: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn write_later(_: usize) -> ! {
+        nap_ticks(300);
+        // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
+        let s = unsafe { &*(WRITER.load(Ordering::SeqCst) as *const rt::net::Stream) };
+        let r = s.write_all(b"late", u64::MAX);
+        if r.is_err() {
+            // (the reader must not wait for ever for data that will not come: its read ends with the stream)
+            s.abort();
+        }
+        sys::thread_exit(i32::from(r.is_err()))
+    }
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        ensure!(
+            net.info(u64::MAX).is_ok(),
+            "info with no deadline is answered"
+        );
+        let l = net
+            .listen_stream(7100, 4, 0, u64::MAX)
+            .map_err(|_| msg_at(line!()))?;
+        let c = net
+            .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, u64::MAX)
+            .map_err(|_| msg_at(line!()))?;
+        let s = l.accept(u64::MAX).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            net.connect_stream([10, 0, 2, 15], 7101, 0, 0, 0, u64::MAX)
+                .err(),
+            Some(Stack(proto::net::status::CONN_REFUSED)),
+            "the stack's own refusal of a connect to a closed port is the answer"
+        );
+        let c = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(c));
+        WRITER.store(c as u64, Ordering::SeqCst);
+        let t = new_thread(write_later, 0)?;
+        let t0 = sys::clock_get();
+        let mut buf = [0u8; 8];
+        let got = s.read(&mut buf, u64::MAX);
+        let took = sys::clock_get() - t0;
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(t);
+        // SAFETY: the box made above; its writer thread has ended.
+        drop(unsafe { alloc::boxed::Box::from_raw(c) });
+        ensure_eq!(got, Ok(4), "a read with no deadline waits for the data");
+        ensure_eq!(&buf[..4], b"late", "and returns what the stack delivered");
+        ensure!(took >= 250, "it waited for the writer ({took} ms)");
         Ok(())
     })();
     f.close();
@@ -2849,10 +2904,18 @@ pub fn random_service_gives_seeded_distinct_bytes() -> Outcome {
     let r = (|| -> Outcome {
         let t = |n: u64| sys::clock_get() + n;
         let mut v = f.view(b"random")?;
-        let mut r = rt::random::Random::connect(&mut v, t(8000)).map_err(|_| msg_at(line!()))?;
+        let mut r = rt::random::Random::connect(&mut v).map_err(|_| msg_at(line!()))?;
         let mut a = [0u8; 4096];
         let mut b = [0u8; 4096];
-        match r.fill(&mut a, t(5000)) {
+        // (NR13: a read that does not wait answers at once, bytes or `Seeding`, and never `NotSeeded` while the device is there; the read that waits for the seed has no
+        // deadline of its own to pass: it is answered when the seed comes, or `NotSeeded` when it never can)
+        match r.fill_nowait(&mut a[..16], t(8000)) {
+            Ok(()) | Err(rt::random::RandomError::Seeding) => {}
+            Err(rt::random::RandomError::NotSeeded) => {}
+            Err(_) => return Err(msg_at(line!())),
+        }
+        // (the first call: the registry holds the open until the service has published, so this deadline covers that wait)
+        match r.fill(&mut a, u64::MAX) {
             Ok(()) => {}
             Err(rt::random::RandomError::NotSeeded) => {
                 sys::debug_write(
@@ -2992,9 +3055,15 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         let mut v = root
             .view(&[b"random"], prt::READ | prt::ENUMERATE)
             .map_err(|e| msg_e(e, line!()))?;
-        let mut rs = rt::random::Random::connect(&mut v, t(8000)).map_err(|_| msg_at(line!()))?;
+        let mut rs = rt::random::Random::connect(&mut v).map_err(|_| msg_at(line!()))?;
         let mut a = [0u8; 256];
-        match rs.fill(&mut a, t(5000)) {
+        // (a read that does not wait: bytes if the seed has come, `Seeding` if not yet, never `NotSeeded` with the device claimed)
+        match rs.fill_nowait(&mut a[..16], t(8000)) {
+            Ok(()) | Err(rt::random::RandomError::Seeding) => {}
+            Err(_) => return Err(msg_at(line!())),
+        }
+        // (and one that waits for the seed, which comes as an event of the service's port: no deadline of its own)
+        match rs.fill(&mut a, u64::MAX) {
             Ok(()) => {}
             Err(rt::random::RandomError::NotSeeded) => {
                 return Err(msg_at(line!()));
@@ -3521,110 +3590,19 @@ fn counter_ns(cycles: u64) -> u64 {
     (u128::from(cycles) * 1_000_000_000 / u128::from(sys::debug_stat(105).max(1))) as u64
 }
 
-/// T296 (OD189): the stack's `SetConfig`, `ClearConfig` and `Open` on a lost reply. Each is sent, its reply dropped, another client
-/// changes the state, and the same request is sent again with the retry mark: the stack answers with the first reply and does not
-/// do it a second time (the other client's change stands; an `Open` of the same port is not `ADDR_IN_USE`).
-pub fn net_request_ids() -> Outcome {
-    use super::request_ids_tests::{fresh, message, quiet, status_of};
-    use proto::net::{self as pn, Request};
-    let Some(mut f) = start_full()? else {
-        sys::debug_write(b"s8: no network device on this machine: net tests skipped\n");
-        return Ok(());
-    };
-    let r = (|| -> Outcome {
-        let t = |n: u64| sys::clock_get() + n;
-        let set_req = |txid: u32| {
-            pn::encode_request(
-                txid,
-                0,
-                &Request::SetConfig {
-                    addr: [10, 0, 2, 15],
-                    mask: [255, 255, 255, 0],
-                    gateway: [10, 0, 2, 2],
-                    dns: [10, 0, 2, 3],
-                },
-            )
-        };
-        let open_req = |txid: u32| {
-            pn::encode_request(
-                txid,
-                0,
-                &Request::Open {
-                    kind: pn::kind::UDP,
-                    local_port: 5555,
-                    local_addr: [0; 4],
-                    oflags: 0,
-                    backlog: 0,
-                    snd_buf: 0,
-                    rcv_buf: 0,
-                },
-            )
-        };
-        let cfg = f.connect(b"net-config")?;
-        let other = f.connect(b"net-config")?;
-        let ch = cfg.channel();
-        // SetConfig: dropped reply; the other client clears; the retry must not set it again
-        let set = set_req(9001);
-        raw_request(ch, &set, &[])?;
-        let first = message(ch)?;
-        ensure_eq!(status_of(&first)?, 0, "configured");
-        other.clear_config(t(3000)).map_err(|_| msg_at(line!()))?;
-        raw_request(ch, &proto::retry::marked(&set), &[])?;
-        ensure_eq!(message(ch)?, first, "the retry gets the first reply");
-        quiet(ch)?;
-        ensure!(
-            !cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
-            "the retry did not set the configuration again"
-        );
-        // control: the same request afresh does it again
-        ensure_eq!(fresh(ch, &set_req(9002), &[])?, 0, "control: set afresh");
-        ensure!(
-            cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
-            "control: and configured"
-        );
-        // ClearConfig: dropped reply; the other client sets; the retry must not clear again
-        let clear = pn::encode_request(9003, 0, &Request::ClearConfig);
-        raw_request(ch, &clear, &[])?;
-        let first = message(ch)?;
-        ensure_eq!(status_of(&first)?, 0, "cleared");
-        other
-            .set_config(
-                [10, 0, 2, 15],
-                [255, 255, 255, 0],
-                [10, 0, 2, 2],
-                [10, 0, 2, 3],
-                t(3000),
-            )
-            .map_err(|_| msg_at(line!()))?;
-        raw_request(ch, &proto::retry::marked(&clear), &[])?;
-        ensure_eq!(message(ch)?, first, "the retry gets the first reply");
-        quiet(ch)?;
-        ensure!(
-            cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
-            "the retry did not clear the configuration again"
-        );
-        // Open (UDP port 5555): the endpoint is made once; a second bind of the port would be ADDR_IN_USE
-        let net = f.connect(b"net")?;
-        let nch = net.channel();
-        let open = open_req(9004);
-        let (mine, theirs) = channel()?;
-        raw_request(nch, &open, &[theirs])?;
-        let first = message(nch)?;
-        ensure_eq!(status_of(&first)?, 0, "the endpoint is made");
-        raw_request(nch, &proto::retry::marked(&open), &[])?;
-        ensure_eq!(message(nch)?, first, "the retry gets the first reply");
-        quiet(nch)?;
-        let (_m2, t2) = channel()?;
-        ensure_eq!(
-            fresh(nch, &open_req(9005), &[t2])?,
-            pn::status::ADDR_IN_USE,
-            "control: the port is taken, so a second open is refused"
-        );
-        sys::handle_close(mine);
-        Ok(())
-    })();
-    f.close();
-    r
+/// The next message on `ch`, as the bytes it came in.
+fn raw_message(ch: u64) -> Result<Vec<u8>, Detail> {
+    let w = sys::object_wait(
+        ch,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    ensure_eq!(w.status, 0, "an answer");
+    let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+    let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "read the answer");
+    buf.truncate(r.a1);
+    Ok(buf)
 }
 
 /// One `Accept` of cookie `cookie` posted by hand on a listener's channel: a fresh channel and socket pair whose far ends travel with
@@ -3646,7 +3624,6 @@ fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
 /// the repeat are closed, and a repeat after the answer gets the same `Accepted` again without a second accept being posted. A fresh
 /// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
 pub fn net_stream_cookies() -> Outcome {
-    use super::request_ids_tests::message as raw_message;
     // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
     // waits for an accept: neither is what these checks are about)
     let starved = |m: &[u8]| {
@@ -4066,7 +4043,6 @@ fn queue_notice(m: &[u8]) -> bool {
 
 /// The next message on `ch` that is not a queue notice (it waits for one, with the test's own deadline as the only backstop).
 fn next_answer(ch: u64) -> Result<Vec<u8>, Detail> {
-    use super::request_ids_tests::message as raw_message;
     loop {
         let m = raw_message(ch)?;
         if !queue_notice(&m) {
@@ -4133,7 +4109,7 @@ pub fn net_listener_is_told_when_room_returns() -> Outcome {
         held.clear();
         let w = sys::object_wait(lch, sig::READABLE, t(10_000));
         ensure_eq!(w.status, 0, "ROOM wakes the waiting listener");
-        match pn::decode_ep_event(&super::request_ids_tests::message(lch)?) {
+        match pn::decode_ep_event(&raw_message(lch)?) {
             Some(EpEvent::Notice {
                 code: pn::notice::ROOM,
                 ..
@@ -4248,6 +4224,239 @@ pub fn net_queued_notices_never_crowd_out_an_answer() -> Outcome {
             sys::object_signals(lch).a1 as u32 & sig::PEER_CLOSED == 0,
             "the listener was not closed by a held answer"
         );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// NR15: a client of the stack whose socket pair was made by `hand` (a process of a job with a small IPC quota): the bytes queued toward the
+/// client are charged to the hand's job, whoever reads them, and the hand reads them when told (`'Q'`: it folds what it reads into a hash).
+/// `Connect` goes to `port` on this machine; the endpoint channel (its notices) is returned.
+fn hand_connect(net: &rt::net::Net, hand: &stream_proto::Hand, port: u16) -> Result<u64, Detail> {
+    use proto::net as pn;
+    let end = hand
+        .cmd(b'C', 0, None)?
+        .handle
+        .ok_or_else(|| msg_at(line!()))?;
+    let (mine, theirs) = channel()?;
+    let (status, _) = net
+        .call(
+            &pn::Request::Open {
+                kind: pn::kind::TCP_STREAM,
+                local_port: 0,
+                local_addr: [0; 4],
+                oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
+            },
+            Some(theirs),
+            sys::clock_get() + 5000,
+        )
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(status, pn::status::OK, "the endpoint is opened");
+    raw_request(
+        mine,
+        &pn::encode_connect(1, [10, 0, 2, 15], port, 0, 0),
+        &[end],
+    )?;
+    Ok(mine)
+}
+
+/// FNV-1a over `data`, as the hand's `'Q'` computes it.
+fn fnv1a(data: impl Iterator<Item = u8>) -> u32 {
+    data.fold(2_166_136_261u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(16_777_619)
+    })
+}
+
+/// NR15, NET15: a stream whose client holds unread bytes at its quota waits for the client's read, with no timer in the stack. A client in a
+/// job with a 40 KiB IPC limit does not read while the peer sends a megabyte; the stack's write into its socket is refused for the quota with
+/// bytes unread (SHOULD_WAIT, NR14), it waits on the socket's WRITABLE, and the client's reads bring the rest, every byte in order (the hash). The
+/// stack's `client_write_wait` counter rose, and no write was refused with nothing unread (`client_quota_wait`, which resets the stream).
+pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outcome {
+    use proto::net::netd_stat::{CLIENT_QUOTA_WAIT, CLIENT_WRITE_WAIT};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(8210, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let root = root_job()?;
+        let poor = stream_proto::ipc_job(root, 40 * 1024)?;
+        let hand = stream_proto::Hand::start(poor)?;
+        let ch = hand_connect(&net, &hand, 8210)?;
+        let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+        let (wait0, refused0) = (
+            netd_counter(&mut cfg, CLIENT_WRITE_WAIT)?,
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)?,
+        );
+        const TOTAL: usize = 1 << 20;
+        let data: Vec<u8> = (0..TOTAL).map(|i| pattern(7, i)).collect();
+        let mut sent = 0;
+        // the client does not read: the bytes go until every buffer of the path and the client's quota are full, and then nothing moves
+        loop {
+            match s.try_write(&data[sent..(sent + 4096).min(TOTAL)]) {
+                Ok(n) => sent += n,
+                Err(NetError::TimedOut) => {
+                    if sys::object_wait(s.socket(), sig::WRITABLE, t(500)).status != 0 {
+                        break;
+                    }
+                }
+                Err(e) => return Err(detail(&format!("write while the client holds off: {e:?}"))),
+            }
+            ensure!(sent < TOTAL, "the whole megabyte went in with no reader");
+        }
+        let waited = netd_counter(&mut cfg, CLIENT_WRITE_WAIT)? - wait0;
+        ensure!(
+            waited >= 1,
+            "the stack's write into the client's socket was refused for room and it waited ({waited})"
+        );
+        // (the stack waits for the client's read on the socket's WRITABLE: across a second of the stall no timer wakes it)
+        let timers0 = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)?;
+        nap(1000)?;
+        let timers = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)? - timers0;
+        ensure!(
+            timers <= 4,
+            "{timers} timer wakes in a second of a stalled client"
+        );
+        // the client reads: the stack's wait ends on the socket's WRITABLE, and the rest comes
+        let (mut got, mut hash) = (0usize, 0u32);
+        let until = t(60_000);
+        while got < TOTAL {
+            ensure!(sys::clock_get() < until, "{got} of {TOTAL} bytes arrived");
+            let q = hand.cmd(b'Q', 0, None)?;
+            ensure_eq!(q.status, 0, "the client's reads end with no more now");
+            (got, hash) = (got + q.a as usize, q.c);
+            if sent < TOTAL {
+                match s.try_write(&data[sent..(sent + 16384).min(TOTAL)]) {
+                    Ok(n) => sent += n,
+                    Err(NetError::TimedOut) => {}
+                    Err(e) => return Err(detail(&format!("write after the reads: {e:?}"))),
+                }
+            }
+            if q.a == 0 {
+                sys::object_wait(s.socket(), sig::WRITABLE, t(100));
+            }
+        }
+        ensure_eq!(got, TOTAL, "every byte arrived");
+        ensure_eq!(
+            hash,
+            fnv1a(data.iter().copied()),
+            "in order, none lost or repeated"
+        );
+        ensure_eq!(
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0,
+            0,
+            "no write was refused with nothing unread: the stream was never reset"
+        );
+        drop(s);
+        sys::handle_close(ch);
+        hand.finish();
+        sys::handle_close(poor);
+        sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// NR15, NET15 (owner's decision of 2026-12-20): a client with nothing unread in a stream's socket and no quota left (it was spent in a private socket
+/// of the same job) is reset, reason 3 (aborted locally), and not retried on a timer: its endpoint channel says `Reset` with detail 3, its socket
+/// reads as closed, the peer sees the reset, and `client_quota_wait` counts one. Another client's stream is unaffected.
+pub fn net_a_client_with_no_quota_left_is_reset_not_retried() -> Outcome {
+    use proto::net::{self as pn, netd_stat::CLIENT_QUOTA_WAIT, EpEvent};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(8220, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let (by_c, mut by_s, _by_l) = pair(&mut net, 8221)?;
+        let root = root_job()?;
+        let poor = stream_proto::ipc_job(root, 40 * 1024)?;
+        // the job's quota is spent in a private socket: its far end is ours, and we write until the quota says no
+        let filler = stream_proto::Hand::start(poor)?;
+        let private = filler
+            .cmd(b'C', 0, None)?
+            .handle
+            .ok_or_else(|| msg_at(line!()))?;
+        let block = [9u8; 1024];
+        loop {
+            let w = sys::socket_write(private, block.as_ptr(), block.len());
+            if w.status != 0 {
+                break;
+            }
+        }
+        let hand = stream_proto::Hand::start(poor)?;
+        let ch = hand_connect(&net, &hand, 8220)?;
+        let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
+        let refused0 = netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)?;
+        s.write_all(&[0x5au8; 8192], t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        // the endpoint channel: the connect, then the reset with reason 3
+        let reason = loop {
+            match pn::decode_ep_event(&raw_message(ch)?) {
+                Some(EpEvent::Notice {
+                    code: pn::notice::RESET,
+                    detail,
+                    ..
+                }) => break detail,
+                Some(EpEvent::Notice {
+                    code: pn::notice::PEER_FIN,
+                    ..
+                }) => return Err(detail("a FIN, not a reset")),
+                _ => {}
+            }
+        };
+        ensure_eq!(
+            reason,
+            pn::reset_reason::ABORTED,
+            "reset, reason 3: aborted locally"
+        );
+        let q = hand.cmd(b'Q', 0, None)?;
+        ensure_eq!(
+            (q.a, q.status),
+            (0, S::PeerClosed.code()),
+            "the client's socket reads as closed, with nothing delivered"
+        );
+        let mut buf = [0u8; 16];
+        ensure_eq!(
+            s.read(&mut buf, t(5000)),
+            Err(NetError::Stack(pn::status::CONN_RESET)),
+            "the peer is reset"
+        );
+        ensure_eq!(
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0,
+            1,
+            "one write was refused with nothing unread"
+        );
+        // another client of the stack is unaffected
+        by_c.write_all(b"hello", t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut got = [0u8; 5];
+        read_exact(&mut by_s, &mut got, t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(&got, b"hello", "another stream still carries data");
+        for h in [private, ch] {
+            sys::handle_close(h);
+        }
+        filler.finish();
+        hand.finish();
+        sys::handle_close(poor);
+        sys::handle_close(root);
         Ok(())
     })();
     f.close();

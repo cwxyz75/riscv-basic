@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::pipeline::{Backend, Event};
-use rt::service::{self, Core, Sent, Service};
+use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 use svc::waitq::WaitQueue;
@@ -36,7 +36,7 @@ const RANDOM_KEY: u64 = 1 << 63;
 /// A read of `urandom` that waits for the random service: who asked, and the bytes so far (the service gives at most
 /// `proto::random::MAX_READ` at a time).
 struct Fill {
-    key: u64,
+    rq: Req,
     txid: u32,
     len: usize,
     bytes: Vec<u8>,
@@ -85,7 +85,7 @@ impl Devd {
         match refused {
             Ok(()) => {}
             Err((_, fill)) => {
-                self.answer_read(fill.key, fill.txid, fill.charge, status::IO_ERROR, &[])
+                self.answer_read(fill.rq, fill.txid, fill.charge, status::IO_ERROR, &[])
             }
         }
     }
@@ -93,9 +93,9 @@ impl Devd {
     /// Queue a read that cannot be sent yet: charged to the reader's account as held bytes, and admitted only if the heap can grow.
     fn enqueue(&mut self, fill: Fill) {
         let refuse = |me: &mut Devd, fill: Fill, st: i32| {
-            me.answer_read(fill.key, fill.txid, fill.charge, st, &[]);
+            me.answer_read(fill.rq, fill.txid, fill.charge, st, &[]);
         };
-        let Some(account) = self.core.account_of(fill.key) else {
+        let Some(account) = self.core.account_of(fill.rq.key) else {
             return;
         };
         let own = u32::try_from(fill.len).unwrap_or(u32::MAX);
@@ -128,7 +128,7 @@ impl Devd {
             let mut fill = w.item;
             // (a reader whose connection has closed: the connection is not watched while its read waits, so the close is seen here, by its
             // channel, as the runtime sees it when an account is full)
-            let key = fill.key;
+            let key = fill.rq.key;
             let left = self.core.channel_of(key).is_some_and(|ch| {
                 let r = sys::object_signals(ch);
                 r.status == 0 && r.a1 as u32 & rt::abi::signals::PEER_CLOSED != 0
@@ -147,9 +147,9 @@ impl Devd {
         if self.random.as_ref().is_none_or(|r| r.is_dead()) {
             while let Some(w) = self.waiting.pop() {
                 let mut fill = w.item;
-                if self.core.has_conn(fill.key) {
+                if self.core.has_conn(fill.rq.key) {
                     fill.charge = Some((w.account, w.bytes));
-                    self.answer_read(fill.key, fill.txid, fill.charge, status::IO_ERROR, &[]);
+                    self.answer_read(fill.rq, fill.txid, fill.charge, status::IO_ERROR, &[]);
                 } else {
                     self.core.release_held(w.account, w.bytes);
                 }
@@ -160,14 +160,14 @@ impl Devd {
     /// Reply to a read that may have been parked, read the connection again, and give back what the read was charged.
     fn answer_read(
         &mut self,
-        key: u64,
+        rq: Req,
         txid: u32,
         charge: Option<(AccountId, u32)>,
         st: i32,
         bytes: &[u8],
     ) {
-        self.send(key, txid, st, bytes.len() as u64, bytes);
-        self.core.resume(key);
+        self.send(rq, txid, st, bytes.len() as u64, bytes);
+        self.core.resume(rq.key);
         if let Some((account, n)) = charge {
             self.core.release_held(account, n);
         }
@@ -195,17 +195,17 @@ impl Devd {
                 if fill.bytes.len() < fill.len {
                     self.ask_random(fill, false);
                 } else {
-                    self.answer_read(fill.key, fill.txid, fill.charge, 0, &fill.bytes);
+                    self.answer_read(fill.rq, fill.txid, fill.charge, 0, &fill.bytes);
                 }
             }
             Some((_, proto::random::status::NO_MEMORY, _)) => self.answer_read(
-                fill.key,
+                fill.rq,
                 fill.txid,
                 fill.charge,
                 rt::abi::status::Status::NoMemory.code(),
                 &[],
             ),
-            _ => self.answer_read(fill.key, fill.txid, fill.charge, status::IO_ERROR, &[]),
+            _ => self.answer_read(fill.rq, fill.txid, fill.charge, status::IO_ERROR, &[]),
         }
     }
 
@@ -223,7 +223,7 @@ impl Devd {
         }
     }
 
-    fn send(&mut self, key: u64, txid: u32, st: i32, a: u64, payload: &[u8]) {
+    fn send(&mut self, rq: Req, txid: u32, st: i32, a: u64, payload: &[u8]) {
         let bytes = file::Reply {
             txid,
             status: st,
@@ -234,15 +234,15 @@ impl Devd {
         match bytes {
             // (the heap is out of memory for a reply: a short NO_MEMORY, which is a header alone, and the connection lives)
             None if !payload.is_empty() => {
-                self.send(key, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
-            None => self.core.close_conn(key),
+            None => self.core.close_conn(rq.key),
             Some(Ok(b)) => {
-                if self.core.send(key, b, None) == Sent::Closed {
+                if self.core.reply(rq, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
-            Some(Err(_)) => self.core.close_conn(key),
+            Some(Err(_)) => self.core.close_conn(rq.key),
         }
     }
 }
@@ -254,12 +254,8 @@ impl Service for Devd {
         &mut self.core
     }
 
-    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
-        proto::file::request_key(msg)
-    }
-
-    fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
+    fn request(&mut self, rq: Req, msg: &[u8], handles: &[u64]) {
+        let key = rq.key;
         let ep = handles.first().copied();
         let close_ep = |h: Option<u64>| {
             if let Some(h) = h {
@@ -269,7 +265,7 @@ impl Service for Devd {
         let Ok(req) = file::decode_request(msg) else {
             close_ep(ep);
             match file::peek_txid(msg) {
-                Some(t) => self.send(key, t, status::BAD_REQUEST, 0, &[]),
+                Some(t) => self.send(rq, t, status::BAD_REQUEST, 0, &[]),
                 None => self.core.close_conn(key),
             }
             return;
@@ -277,7 +273,7 @@ impl Service for Devd {
         let txid = req.txid;
         if op::handles(req.op) != Some(usize::from(ep.is_some())) {
             close_ep(ep);
-            return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+            return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
         }
         let (node, rights) = {
             let c = self
@@ -297,22 +293,22 @@ impl Service for Devd {
             } else {
                 status::NOT_DIRECTORY
             };
-            return self.send(key, txid, st, 0, &[]);
+            return self.send(rq, txid, st, 0, &[]);
         }
         match req.op {
             op::OPEN | op::CLONE => {
                 let path: &[u8] = if req.op == op::OPEN { req.payload } else { &[] };
                 let Some(ep) = ep else {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 };
                 if (req.op == op::OPEN && !need(pr::READ)) || req.rights & !rights != 0 {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 // nothing here may be created or truncated, whatever the name
                 if req.flags & (flags::CREATE | flags::TRUNCATE) != 0 && !path.is_empty() {
                     sys::handle_close(ep);
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let target = if path.is_empty() {
                     Some(node)
@@ -325,23 +321,23 @@ impl Service for Devd {
                     match found {
                         None if file::split_path(path).is_err() => {
                             sys::handle_close(ep);
-                            return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                            return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                         }
                         n => n,
                     }
                 };
                 let Some(target) = target else {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::NOT_FOUND, 0, &[]);
+                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                 };
                 let target_is_dir = target == Node::Root;
                 if req.flags & flags::DIRECTORY != 0 && !target_is_dir {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::NOT_DIRECTORY, 0, &[]);
+                    return self.send(rq, txid, status::NOT_DIRECTORY, 0, &[]);
                 }
                 if target_is_dir && req.flags & flags::DIRECTORY == 0 && !path.is_empty() {
                     sys::handle_close(ep);
-                    return self.send(key, txid, status::IS_DIRECTORY, 0, &[]);
+                    return self.send(rq, txid, status::IS_DIRECTORY, 0, &[]);
                 }
                 let account = self
                     .core
@@ -361,13 +357,13 @@ impl Service for Devd {
                         svc::Refuse::Quota => status::QUOTA,
                         _ => status::BAD_REQUEST,
                     };
-                    return self.send(key, txid, st, 0, &[]);
+                    return self.send(rq, txid, st, 0, &[]);
                 }
-                self.send(key, txid, 0, if target_is_dir { 2 } else { 1 }, &[]);
+                self.send(rq, txid, 0, if target_is_dir { 2 } else { 1 }, &[]);
             }
             op::READDIR => {
                 if !need(pr::ENUMERATE) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 // (at most three names, so the page is 24 bytes: built on the stack, with no allocation)
                 let names = self.names();
@@ -390,11 +386,11 @@ impl Service for Devd {
                         count += 1;
                     }
                 }
-                self.send(key, txid, 0, count, &buf[..len]);
+                self.send(rq, txid, 0, count, &buf[..len]);
             }
             op::STAT | op::FSTAT => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let target = if req.op == op::FSTAT || req.payload.is_empty() {
                     Some(node)
@@ -405,7 +401,7 @@ impl Service for Devd {
                         .map(|&(_, n)| n)
                 };
                 let Some(t) = target else {
-                    return self.send(key, txid, status::NOT_FOUND, 0, &[]);
+                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                 };
                 let info = file::StatInfo {
                     kind: if t == Node::Root { 2 } else { 1 },
@@ -415,30 +411,30 @@ impl Service for Devd {
                     uid: file::ABSENT,
                     gid: file::ABSENT,
                 };
-                self.send(key, txid, 0, 0, &info.to_bytes());
+                self.send(rq, txid, 0, 0, &info.to_bytes());
             }
-            op::GETSIZE => self.send(key, txid, 0, 0, &[]),
+            op::GETSIZE => self.send(rq, txid, 0, 0, &[]),
             op::SETSIZE => {
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
-                self.send(key, txid, 0, 0, &[]);
+                self.send(rq, txid, 0, 0, &[]);
             }
             op::READ => {
                 if !need(pr::READ) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 let len = req.b as usize;
                 if len > file::MAX_IO {
-                    return self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
                 }
                 match node {
-                    Node::Null => self.send(key, txid, 0, 0, &[]),
+                    Node::Null => self.send(rq, txid, 0, 0, &[]),
                     Node::Zero => {
                         let mut z = Vec::new();
                         if z.try_reserve_exact(len).is_err() {
                             return self.send(
-                                key,
+                                rq,
                                 txid,
                                 rt::abi::status::Status::NoMemory.code(),
                                 0,
@@ -446,14 +442,14 @@ impl Service for Devd {
                             );
                         }
                         z.resize(len, 0);
-                        self.send(key, txid, 0, len as u64, &z);
+                        self.send(rq, txid, 0, len as u64, &z);
                     }
-                    Node::Urandom if len == 0 => self.send(key, txid, 0, 0, &[]),
+                    Node::Urandom if len == 0 => self.send(rq, txid, 0, 0, &[]),
                     Node::Urandom => {
                         let mut bytes = Vec::new();
                         if bytes.try_reserve_exact(len).is_err() {
                             return self.send(
-                                key,
+                                rq,
                                 txid,
                                 rt::abi::status::Status::NoMemory.code(),
                                 0,
@@ -463,7 +459,7 @@ impl Service for Devd {
                         self.core.park(key);
                         self.ask_random(
                             Fill {
-                                key,
+                                rq,
                                 txid,
                                 len,
                                 bytes,
@@ -472,24 +468,24 @@ impl Service for Devd {
                             true,
                         );
                     }
-                    Node::Root => self.send(key, txid, status::IS_DIRECTORY, 0, &[]),
+                    Node::Root => self.send(rq, txid, status::IS_DIRECTORY, 0, &[]),
                 }
             }
             op::WRITE => {
                 if !need(pr::WRITE) {
-                    return self.send(key, txid, denied, 0, &[]);
+                    return self.send(rq, txid, denied, 0, &[]);
                 }
                 // everything written to a device file here is accepted and dropped
                 match node {
                     Node::Null | Node::Zero => {
-                        self.send(key, txid, 0, req.payload.len() as u64, &[])
+                        self.send(rq, txid, 0, req.payload.len() as u64, &[])
                     }
-                    _ => self.send(key, txid, denied, 0, &[]),
+                    _ => self.send(rq, txid, denied, 0, &[]),
                 }
             }
             _ => {
                 close_ep(ep);
-                self.send(key, txid, status::BAD_REQUEST, 0, &[]);
+                self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
             }
         }
     }
@@ -518,19 +514,38 @@ pub fn app_main() -> i32 {
     let Some(root_ch) = env.handle(Role::ServiceFs) else {
         return 3;
     };
-    // `urandom` exists only if the random service answers
+    // `urandom` exists only if the view has the random service and it answers. The open returns at once and the registry holds it until `rngd`
+    // publishes (OD420); the one first call below, which asks for a byte, has a deadline of devd's own, 300 ms (the service is optional here: devd
+    // does not wait for it, and a generator that is not up by then leaves no `urandom`). Any answer, a refusal for want of a seed included, shows it is there.
     let random = env.handle(Role::ServiceRegistry).and_then(|h| {
         let mut v = rt::fs::Fs::new(h);
-        rt::random::Random::connect(&mut v, sys::clock_get() + 300)
-            .ok()
-            .map(|r| Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ))
+        let r = rt::random::Random::connect(&mut v).ok()?;
+        let mut b: Backend<Fill> =
+            Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ);
+        match b.call_until(
+            |id| proto::random::encode_read(id, 1),
+            sys::clock_get() + 300,
+        ) {
+            Ok(_) => Some(b),
+            Err(_) => {
+                sys::handle_close(b.channel());
+                None
+            }
+        }
     });
     let p = sys::port_create();
     if p.status != 0 {
         return 4;
     }
     let mut d = Devd {
-        core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, 30_000),
+        core: Core::new(
+            p.a1 as u64,
+            POOL,
+            file::MAX_MESSAGE,
+            1,
+            30_000,
+            rt::service::Frame::File,
+        ),
         random,
         waiting: WaitQueue::new(),
     };

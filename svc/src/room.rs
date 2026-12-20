@@ -1,5 +1,5 @@
 //! Fallible admission (QDEF2, OD409, INVARIANTS SV1): a server admits new state for a client (a connection, an account, a held reply, a
-//! request-id entry) only after asking whether its heap can grow by the bytes the state costs. The answer is a plain yes or no, never
+//! cookie entry) only after asking whether its heap can grow by the bytes the state costs. The answer is a plain yes or no, never
 //! a wait: a no is `NO_MEMORY` to the client, and the server lives on. The runtime's answer probes the real heap (`rt::service::HeapRoom`);
 //! the host tests use [`Budget`] and [`Always`].
 

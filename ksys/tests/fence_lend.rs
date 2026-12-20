@@ -43,8 +43,8 @@ fn vr(id: u64) -> kcore::aspace::VmoRef {
 fn enter(f: &mut Fam, d: &HostGraph, me: u64, vmo: u64) -> Entered {
     let id = f.s.make(me, vr(vmo));
     f.node.insert(me, id);
-    let walker = f.walkers.get(&vmo).copied();
-    fence_join(&mut f.s, d, (id, me), walker, (7, 7), &mut |_| {})
+    let holder = f.walkers.get(&vmo).map(|&w| Some(w));
+    fence_join(&mut f.s, d, (id, me), Some((7, holder)), 7, &mut |_| {})
 }
 
 /// Thread `me` leaves its wait (woken or killed), as the kernel does after its sleep.
@@ -97,9 +97,14 @@ fn a_held_off_thread_lends_its_priority_to_the_walker_until_the_walk_ends() {
     let id = f.s.make(1, vr(SRC));
     f.node.insert(1, id);
     let mut changes = Vec::new();
-    let e = fence_join(&mut f.s, &d, (id, 1), Some(WALKER), (0, 0), &mut |c| {
-        changes.push(c)
-    });
+    let e = fence_join(
+        &mut f.s,
+        &d,
+        (id, 1),
+        Some((0, Some(Some(WALKER)))),
+        0,
+        &mut |c| changes.push(c),
+    );
     assert_eq!(e, Entered::Lent);
     assert!(fenced(&f, 1));
     assert_eq!(
@@ -133,7 +138,14 @@ fn a_join_after_a_walks_end_or_without_a_walker_does_not_link() {
     let (mut f, d) = world(&[(1, 50), (2, 50)]);
     // the access was refused with the count at 0; a walk ended since (the bump came first): not linked, nothing lent
     let id = f.s.make(1, vr(SRC));
-    let e = fence_join(&mut f.s, &d, (id, 1), Some(WALKER), (1, 0), &mut |_| {});
+    let e = fence_join(
+        &mut f.s,
+        &d,
+        (id, 1),
+        Some((1, Some(Some(WALKER)))),
+        0,
+        &mut |_| {},
+    );
     assert_eq!(e, Entered::Ended);
     assert!(!f.s.linked(id));
     assert_eq!(donate::eff(&d, WALKER), Some(5));
@@ -321,5 +333,79 @@ fn a_second_walk_of_the_vmo_keeps_the_first_walks_sleepers_when_the_first_ends_f
     leave(&mut f, &d, 2);
     assert_eq!(donate::eff(&d, W2), Some(6));
     assert!(f.walkers.is_empty());
+    d.audit().unwrap();
+}
+
+/// NR2: a range call's holder is lent to as a walk's is, and a VMO whose holder is a thread that cannot be lent to (the idle hart's reclaim pass) is slept on all the
+/// same, the sleeper lending nothing and woken at the end; a VMO that went is an end.
+#[test]
+fn a_range_holder_is_lent_to_and_an_unlendable_one_is_slept_on_without_a_lend() {
+    let (mut f, d) = world(&[(1, 50), (2, 50), (3, 50)]);
+    // (the holder of a decommit: a thread; its end counter at 4 when the call was refused and now)
+    let id = f.s.make(1, vr(SRC));
+    f.node.insert(1, id);
+    assert_eq!(
+        fence_join(
+            &mut f.s,
+            &d,
+            (id, 1),
+            Some((4, Some(Some(WALKER)))),
+            4,
+            &mut |_| {}
+        ),
+        Entered::Lent
+    );
+    assert_eq!(
+        donate::eff(&d, WALKER),
+        Some(50),
+        "the decommit runs at the refused call's priority"
+    );
+    // (the idle pass: held, nobody to lend to)
+    let id2 = f.s.make(2, vr(CHILD));
+    f.node.insert(2, id2);
+    assert_eq!(
+        fence_join(
+            &mut f.s,
+            &d,
+            (id2, 2),
+            Some((4, Some(None))),
+            4,
+            &mut |_| {}
+        ),
+        Entered::Lent
+    );
+    assert!(fenced(&f, 2), "it sleeps all the same");
+    // (a VMO that went: an end, nothing linked)
+    let id3 = f.s.make(3, vr(0x300));
+    assert_eq!(
+        fence_join(&mut f.s, &d, (id3, 3), None, 4, &mut |_| {}),
+        Entered::Ended
+    );
+    assert!(!f.s.linked(id3));
+    // a second sleeper of the idle pass's VMO is killed: it leaves its list, and no lend is taken back (none was made)
+    let id4 = f.s.make(3, vr(CHILD));
+    f.node.insert(3, id4);
+    assert_eq!(
+        fence_join(
+            &mut f.s,
+            &d,
+            (id4, 3),
+            Some((4, Some(None))),
+            4,
+            &mut |_| {}
+        ),
+        Entered::Lent
+    );
+    assert!(fence_leave(&mut f.s, &d, (id4, 3), false, &mut |_| {}));
+    assert!(!f.s.linked(id4), "killed off the list");
+    assert!(fenced(&f, 2), "the other sleeper stays");
+    // the ends wake exactly their VMO's sleepers
+    assert_eq!(end_walk_by(&mut f, &d, &[SRC], WALKER), vec![1]);
+    assert!(
+        fenced(&f, 2),
+        "the other VMO's sleeper is not woken by this end"
+    );
+    assert_eq!(donate::eff(&d, WALKER), Some(5));
+    assert_eq!(end_walk_by(&mut f, &d, &[CHILD], 0), vec![2]);
     d.audit().unwrap();
 }

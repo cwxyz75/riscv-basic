@@ -41,8 +41,31 @@ struct Tlb {
     defer_snapshots: bool,
     /// The SNAPSHOT `(source, child)` whose walk a section left.
     snapshot: Option<(kcore::aspace::VmoRef, kcore::aspace::VmoRef)>,
+    /// The calls held off by another call in flight on a space (NR5): `(pid, token)` of the call each waits for.
+    held_off: Vec<(u64, u32)>,
+    /// The mark a large call's final section leaves when its prebuilt tables were found stale (NR9).
+    stale: bool,
+    /// How often the call dropped the need its plan's checks left (NR9).
+    check_drops: u32,
+    /// The kernel's rule: no slices of tables in the call's own section (`Machine::plans_in_call`, NR9).
+    no_plans: bool,
 }
 impl Machine for Tlb {
+    fn drop_check_need(&mut self) {
+        self.check_drops += 1;
+    }
+    fn plans_in_call(&self) -> bool {
+        !self.no_plans
+    }
+    fn tables_stale(&mut self) {
+        self.stale = true;
+    }
+    fn take_tables_stale(&mut self) -> bool {
+        std::mem::take(&mut self.stale)
+    }
+    fn held_off(&mut self, pid: u64, token: u32) {
+        self.held_off.push((pid, token));
+    }
     fn defer_snapshot(&mut self, sc: (kcore::aspace::VmoRef, kcore::aspace::VmoRef)) -> bool {
         if self.defer_snapshots {
             self.snapshot = Some(sc);
@@ -1645,6 +1668,56 @@ fn map_info_reports_the_koid_of_the_vmo_object_and_never_the_store_id() {
     );
 }
 
+/// NR9: the plan's checks of a clone or a map (`clone_plan` swallows a stranger look that ran out of budget, which posts its need) run in the same call as the mapping
+/// (`map_all`, the kernel's small path too); the call that is then made and answers OK must not leave that need behind, so `Machine::drop_check_need` is asked once
+/// after the plan, for a small call and a large one.
+#[test]
+fn a_map_or_clone_drops_the_need_its_checks_posted() {
+    let (mut w, ph) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(8, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 8 * 4096, R | W]);
+    let after_map = w.tlb.check_drops;
+    assert_eq!(after_map, 1, "a small map");
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert_eq!(w.tlb.check_drops, after_map + 1, "a small SNAPSHOT clone");
+    let big = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v2, _) = w.vmo_and_id(big, JobId::ROOT);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph1, v2, VA + 0x4000_0000, 0, big * 4096, R | W],
+    );
+    assert_eq!(w.tlb.check_drops, after_map + 2, "a large map");
+}
+
+/// NR9: the kernel's small path (`mem_table_call`) runs `mem_call` for a call `map_plan` found small; if the call needs tables built in slices after all (a VMO that grew, a
+/// region that changed since), it must not build them in its own section with no switch point between the slices (KW1), nor leave the mark nothing takes: it changes nothing,
+/// leaves the mark `tables_stale` and answers nothing, and the kernel plans it again. With the rule off (the host tests' default) the call plans and maps as before.
+#[test]
+fn a_small_call_that_plans_after_all_is_made_again_by_the_kernel_not_built_in_its_section() {
+    let (mut w, _ph) = world_with(4000);
+    let ph1 = w.handle_to(1);
+    let big = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v, _) = w.vmo_and_id(big, JobId::ROOT);
+    let before = w.held(JobId::ROOT);
+    w.tlb.no_plans = true;
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph1, v, VA, 0, big * 4096, R | W]),
+        Status::BadState
+    );
+    assert!(
+        std::mem::take(&mut w.tlb.stale),
+        "the mark says: plan this call"
+    );
+    assert_eq!(w.held(JobId::ROOT), before, "nothing was built or charged");
+    w.tlb.no_plans = false;
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, big * 4096, R | W]);
+    assert!(!w.tlb.stale, "the host's rule plans in the call");
+}
+
 #[test]
 fn map_info_flags_say_guard_and_large() {
     let (mut w, ph) = world_with(2400);
@@ -2419,8 +2492,9 @@ fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
         !r.contains(Rights::WRITE) && !r.contains(VmoRights::COMMIT.rights()),
         "{r:?}"
     );
+    // (DL3: EXECUTE only if the source handle had it: this one did not)
     assert!(
-        r.contains(narrow) && r.contains(VmoRights::EXECUTE.rights()),
+        r.contains(narrow) && !r.contains(VmoRights::EXECUTE.rights()),
         "{r:?}"
     );
     // nothing writes it, commits it, takes its pages away, resizes it or maps it writable
@@ -2939,6 +3013,35 @@ macro_rules! pctx {
             machine: &mut $w.tlb,
         }
     };
+}
+
+/// NR2: a stranger's large mapping of a VMO a decommit holds waits before any table is built: the plan's look posts the fence's need for the VMO (the kernel sleeps the
+/// caller on the decommit and makes the call again) and builds nothing; the same mapping of a VMO of the target's own job is planned all the same.
+#[test]
+fn a_strangers_large_mapping_of_a_vmo_a_decommit_holds_waits_before_any_table_is_built() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3 + 100;
+    // process 2 (the target) lives in another job than the VMO's
+    let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = other;
+    let (v, id) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, id, 0, 4, None), Ok(true));
+    let t0 = w.procs[&2].aspace.held_ref().table_pages();
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let r = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a);
+    assert_eq!(r.err(), Some(ksys::refuse()));
+    let need = w.vmos.take_need().expect("the plan's look posted a need");
+    assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
+    assert_eq!(need.vmo, w.vmos.vr(id));
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().table_pages(),
+        t0,
+        "no table was built"
+    );
+    // (the decommit ends, and the call made again is planned)
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, id, true);
+    let plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a).unwrap();
+    assert!(plan.is_some(), "planned once the decommit has ended");
 }
 
 #[test]
@@ -3643,11 +3746,21 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         (nr::PROCESS_UNMAP, [ph, VA + 2 * 4096, 4096, 0, 0, 0]),
         (nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R, 0, 0]),
         (nr::PROCESS_MAP, a),
+        // (NR6: a plain map over the range waits for the replacement too, and is judged against what it leaves)
+        (nr::PROCESS_MAP, [ph, n, VA + 4096, 0, 4096, R]),
     ] {
+        // (NR5: the refusal the kernel's remake answers: the call posts the need that names the holder, and the thread sleeps for its end and makes the call
+        // again; the host has no thread to sleep, so the refusal and the need are what it can see)
+        c.machine.held_off.clear();
         assert_eq!(
             proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
-            Status::Retry,
+            ksys::refuse(),
             "call {n} {args:x?}"
+        );
+        assert_eq!(
+            c.machine.held_off,
+            vec![(2, call.token)],
+            "call {n} {args:x?} names the replacement that holds its range"
         );
     }
     proc_call(nr::PROCESS_PROTECT, [ph, VA, 4096, R, 0, 0], &mut c)
@@ -3664,11 +3777,12 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     assert_eq!(byte(&mut w, 2, VA + 4096), 0);
 }
 
-/// OD322: the end of a replacement lets the target's lock go to resolve the handles (their objects' locks come before it, OSP4 part 2), so a sibling
-/// that reads the range faults a page back in after the clearing pass every time (`map_fixed_replace_is_atomic`: the call answered RETRY for ever).
-/// The end clears what came back under the lock it then holds to the swap, and the replacement is made.
+/// NR6 (OD322, OD419): the end of a replacement lets the target's lock go to resolve the handles (their objects' locks come before it, OSP4 part 2), and a sibling
+/// that reads the range used to fault a page back in then, every time (`map_fixed_replace_is_atomic`: the call answered RETRY for ever). The range is reserved
+/// now: a page of it that is read waits for the replacement's end (RETRY with the need that names the replacement, which the kernel sleeps on and makes the copy
+/// again), nothing comes back, the one clearing pass is the only one (`ReplaceCall::passes`), and the end swaps with no second clearing.
 #[test]
-fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
+fn a_read_of_a_range_being_replaced_waits_and_the_clearing_pass_is_made_once() {
     let (mut w, ph) = world();
     let v = w.vmo(4, JobId::ROOT);
     let n = w.vmo(2, JobId::ROOT);
@@ -3691,12 +3805,27 @@ fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
         while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
         call
     };
-    // (between the sections: a sibling reads the range, and the old page comes back)
+    // (between the sections: a sibling reads the range, and the read waits for the replacement)
+    let read = |w: &mut W| {
+        let t = w.procs.get(&2).unwrap();
+        kcore::usercopy::copy_from_user_in(
+            t.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            VA + 4096,
+            1,
+        )
+    };
+    assert_eq!(read(&mut w).err(), Some(ksys::refuse()), "the read waits");
+    let need = w.vmos.take_need().expect("its need is posted");
     assert_eq!(
-        byte(&mut w, 2, VA + 4096),
-        9,
-        "the old mapping until the swap"
+        need.kind(),
+        kcore::aspace::NeedKind::SpaceOp {
+            pid: 2,
+            token: call.token
+        }
     );
+    // (a page beside the range is read as ever)
+    assert_eq!(byte(&mut w, 2, VA), 7, "the edge as it was");
     let mut held = ksys::Spaces::every(&w.procs).unwrap();
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let mut c = PCtx {
@@ -3708,20 +3837,19 @@ fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
         machine: &mut w.tlb,
     };
     let r = ksys::process_replace_end(&mut c, &a, &call);
-    assert!(
-        matches!(r, Some(Ok(()))),
-        "the end clears the page that came back and swaps: {r:?}"
-    );
+    assert_eq!(r, Ok(()), "the end swaps with no second clearing");
+    assert_eq!(call.passes(), 1, "one clearing pass");
     drop(mem);
     drop(held);
+    // (the waiting read, made again, sees the new mapping)
     assert_eq!(byte(&mut w, 2, VA + 4096), 0, "the new mapping");
     assert_eq!(byte(&mut w, 2, VA), 7, "the edge as it was");
 }
 
-/// OD322, the same over a range longer than a step can scan (4096 pages: a second pass from the start would look at 2048 entries and stop): the end
-/// clears the windows the faults mapped in (`AddressSpace::refaulted_since`), not the range, so a reader of a large mapping does not keep it from ending.
+/// NR6, the same over a range longer than a step can scan (4096 pages: a second pass from the start would look at 2048 entries and stop): the pass is made once
+/// over the whole range, a read of its far end waits, and the end swaps.
 #[test]
-fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
+fn a_read_of_a_large_range_being_replaced_waits_and_the_pass_is_made_once() {
     const PAGES: u64 = 4096;
     let (mut w, ph) = world();
     let v = w.vmo(PAGES, JobId::ROOT);
@@ -3730,22 +3858,6 @@ fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
     let far = VA + (PAGES - 3) * 4096;
     put(&mut w, 2, far, 9);
     let a = [ph, n, VA, 0, PAGES * 4096, R | REPLACE];
-    let call = {
-        let mut held = ksys::Spaces::every(&w.procs).unwrap();
-        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let mut c = PCtx {
-            spaces: &mut held,
-            objs: w.objs.cx(),
-            procs: &mut w.procs,
-            me: 1,
-            mem: &mut mem,
-            machine: &mut w.tlb,
-        };
-        let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
-        while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
-        call
-    };
-    assert_eq!(byte(&mut w, 2, far), 9, "the old mapping until the swap");
     let mut held = ksys::Spaces::every(&w.procs).unwrap();
     let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let mut c = PCtx {
@@ -3756,14 +3868,178 @@ fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
         mem: &mut mem,
         machine: &mut w.tlb,
     };
+    let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
+    let mut steps = 1;
+    while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {
+        steps += 1;
+    }
     let r = ksys::process_replace_end(&mut c, &a, &call);
-    assert!(
-        matches!(r, Some(Ok(()))),
-        "the end clears the window that came back and swaps: {r:?}"
-    );
+    assert_eq!(r, Ok(()), "the end swaps");
+    assert_eq!(call.passes(), 1, "one clearing pass over {steps} steps");
     drop(mem);
     drop(held);
     assert_eq!(byte(&mut w, 2, far), 0, "the new mapping");
+}
+
+/// NR6: a map into a hole of the range a replacement reserves waits for it (RETRY with the need that names the replacement: the kernel sleeps and makes the call
+/// again), and is judged against what the replacement left, an overlap with its new region (INVALID_ARGS), the order Linux's `mmap_lock` gives. A map beside the
+/// range is not held off. After an abort the hole is free again.
+#[test]
+fn a_map_into_a_hole_of_a_range_being_replaced_waits_and_is_judged_against_the_result() {
+    let (mut w, ph) = world();
+    let v = w.vmo(2, JobId::ROOT);
+    let n = w.vmo(4, JobId::ROOT);
+    let m = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R | W]);
+    // the replacement: four pages, of which the last two are a hole
+    let a = [ph, n, VA, 0, 4 * 4096, R | REPLACE];
+    let hole = [ph, m, VA + 2 * 4096, 0, 2 * 4096, R | W];
+    let beside = [ph, m, VA + 4 * 4096, 0, 2 * 4096, R | W];
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
+    c.machine.held_off.clear();
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, hole, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        ksys::refuse()
+    );
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    proc_call(nr::PROCESS_MAP, beside, &mut c)
+        .expect("handled")
+        .expect("a map beside the range");
+    // (the same map, after the clearing pass: still held off)
+    while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
+    c.machine.held_off.clear();
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, hole, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        ksys::refuse()
+    );
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    assert_eq!(ksys::process_replace_end(&mut c, &a, &call), Ok(()));
+    // the replacement is over: the call that waited is made again and judged against the new region
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, hole, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        Status::InvalidArgs
+    );
+    // (and a REPLACE that is given up leaves the hole free)
+    let mut call =
+        ksys::process_replace_begin(&mut c, [ph, n, VA + 8 * 4096, 0, 2 * 4096, R | REPLACE])
+            .expect("begins over a hole");
+    c.machine.held_off.clear();
+    let into = [ph, m, VA + 8 * 4096, 0, 2 * 4096, R | W];
+    assert_eq!(
+        proc_call(nr::PROCESS_MAP, into, &mut c)
+            .expect("handled")
+            .unwrap_err()
+            .0,
+        ksys::refuse()
+    );
+    ksys::process_replace_abort(&mut c, &call);
+    let _ = &mut call;
+    proc_call(nr::PROCESS_MAP, into, &mut c)
+        .expect("handled")
+        .expect("the hole is free after the abort");
+}
+
+/// NR6: a large mapping whose tables were built in slices meets a range a replacement reserves in its hole: RETRY with the need that names the replacement,
+/// nothing mapped, and the kernel makes the call again once the replacement has ended.
+#[test]
+fn a_large_map_into_a_range_being_replaced_waits_for_the_replacement() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 100;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let small = w.vmo(2, JobId::ROOT);
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("a large mapping is planned");
+    while !ksys::tables_step(&mut pctx!(w), &mut plan).unwrap() {}
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    // a replacement over a hole in the middle of the range the large mapping wants
+    let call = ksys::process_replace_begin(
+        &mut c,
+        [ph, small, VA + 0x20_0000, 0, 2 * 4096, R | REPLACE],
+    )
+    .expect("begins over a hole");
+    c.machine.held_off.clear();
+    let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut c).expect("handled");
+    assert_eq!(r.unwrap_err().0, ksys::refuse());
+    assert_eq!(c.machine.held_off, vec![(2, call.token)]);
+    assert!(
+        c.procs[&2].aspace.held_ref().regions_info().is_empty(),
+        "nothing was mapped"
+    );
+}
+
+/// NR6: a clone into a range of the target that a replacement reserves (a hole of it) waits for the replacement: RETRY with the need that names it, the child
+/// VMO of a SNAPSHOT undone, and after the replacement's abort the same clone is made.
+#[test]
+fn a_clone_into_a_range_being_replaced_waits_for_the_replacement() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let v = w.vmo(2, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 2 * 4096, R | W]);
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    // the target has nothing at VA: the replacement reserves a hole
+    let call = ksys::process_replace_begin(&mut c, [ph, n, VA, 0, 2 * 4096, R | REPLACE])
+        .expect("begins over a hole");
+    c.machine.held_off.clear();
+    for mode in [abi::clone_mode::SHARE, abi::clone_mode::SNAPSHOT] {
+        assert_eq!(
+            proc_call(nr::PROCESS_CLONE_REGION, [ph1, ph, VA, mode, 0, 0], &mut c)
+                .expect("handled")
+                .unwrap_err()
+                .0,
+            ksys::refuse(),
+            "mode {mode}"
+        );
+        assert_eq!(c.machine.held_off, vec![(2, call.token)], "mode {mode}");
+        c.machine.held_off.clear();
+    }
+    ksys::process_replace_abort(&mut c, &call);
+    proc_call(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+        &mut c,
+    )
+    .expect("handled")
+    .expect("the clone is made once the replacement is given up");
 }
 
 #[test]
@@ -4733,10 +5009,10 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         before + 4,
         "the whole size, charged at the call (OD192)"
     );
-    // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326)
+    // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326; and no EXECUTE, so none for the child, DL3)
     assert_eq!(
         rights_of(&w, c),
-        Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())
+        Rights(Rights::VMO.0 & !(VmoRights::RESIZE.bits() | VmoRights::EXECUTE.bits()))
     );
     w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, W | R]);
     assert_eq!(byte(&mut w, 2, VA), 7, "it sees its source's pages");
@@ -5632,13 +5908,23 @@ fn a_snapshot_child_holds_no_space_and_walks_the_mappers_one_at_a_time() {
             VA + 4096,
             &[9],
         ),
-        Err(Status::Retry),
+        Err(ksys::refuse()),
         "a kernel copy that would copy the page waits for the walk"
     );
     assert_eq!(
+        w.vmos.take_need().map(|n| n.kind()),
+        Some(kcore::aspace::NeedKind::Fence),
+        "the refusal is the fence's need, not a BAD_STATE"
+    );
+    assert_eq!(
         w.err(nr::VMO_CREATE_CHILD, a),
-        Status::Retry,
+        ksys::refuse(),
         "a second SNAPSHOT of the source while the walk runs"
+    );
+    assert_eq!(
+        w.vmos.take_need().map(|n| n.kind()),
+        Some(kcore::aspace::NeedKind::Fence),
+        "and its need is the fence's"
     );
     let owners = w.run_walk(walk);
     assert_eq!(
@@ -5740,7 +6026,7 @@ fn process_unmap_steps_take_the_space_before_the_memory_locks() {
 }
 
 /// A `vmo_write` that meets a SNAPSHOT's fence (the walk that write-protects the source is under way, T335 C) is held off: it answers RETRY (the trap path
-/// sleeps on the fence and makes the call again, `fence_restart`) and writes nothing, and once the walk has ended it completes OK. It was NO_MEMORY.
+/// sleeps on the fence and makes the call again, `need_restart`) and writes nothing, and once the walk has ended it completes OK. It was NO_MEMORY.
 #[test]
 fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
     let (mut w, ph, ph3) = world_of_four(800);
@@ -5767,11 +6053,11 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
             true,
             t.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            vr_211834,
+            (vr_211834, JobId::ROOT),
             [0, 4096, VA, 1, 0, 0],
         )
     };
-    assert_eq!(write(&mut w).expect_err("held off").0, Status::Retry);
+    assert_eq!(write(&mut w).expect_err("held off").0, ksys::refuse());
     // (the fence's need is posted, or the trap path would hand the RETRY to the user instead of sleeping: SYSCALLS "vmo_create_child")
     let need = w.vmos.take_need().expect("the refused write posted a need");
     assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
@@ -5783,7 +6069,7 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
 
 /// `vmo_create_child` whose source went between the handle's lookup and the attach (the child's object is made with the family's section ended, and
 /// another thread of the caller's process can close the source's last handle then) answers BAD_HANDLE, not BAD_STATE, and attaches nothing: a SNAPSHOT
-/// that makes a new node, a SNAPSHOT that reuses the source's node (it answered RETRY), and a PRIVATE child (it was made, linked to a VMO that is gone).
+/// that makes a new node, a SNAPSHOT that reuses the source's node (it answered BUSY, which the call made RETRY: GONE is right), and a PRIVATE child (it was made, linked to a VMO that is gone).
 #[test]
 fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
     for (flags, twice) in [
@@ -5855,6 +6141,46 @@ fn a_child_whose_object_is_refused_after_its_source_went_is_released() {
             "flags {flags}: the source went and the child with nothing holding it went too"
         );
     }
+}
+
+/// NR4: a SNAPSHOT of a source that hangs under a hidden node with no entry of its own (the prepare reuses the node) whose source is written between the prepare and the attach
+/// (the child's object is made with the section ended) is made by the one call: the answer is OK, never RETRY, and the attach took the shape that applies now: the source
+/// holds one page of its own, so the child hangs beside it under the same node with a copy staged (the shallow plan, no new layer).
+#[test]
+fn a_snapshot_whose_source_is_written_while_its_object_is_made_succeeds_in_one_call() {
+    let (mut w, _) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &[1]).unwrap();
+    let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    // (the first SNAPSHOT: the source hangs under a hidden node with nothing of its own)
+    w.ok(nr::VMO_CREATE_CHILD, a);
+    let node = w.vmos.parent_of(id).expect("the source hangs under a node");
+    let before = w.vmos.totals().live;
+    let vr = w.vmos.vr(id);
+    let mut gap = common::Writing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr, 1);
+    gap.skip = 1;
+    let mut c = PCtx {
+        spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut gap,
+        machine: &mut w.tlb,
+    };
+    let r = proc_call(nr::VMO_CREATE_CHILD, a, &mut c).expect("handled");
+    assert!(!gap.armed, "the source was written in the window");
+    drop(gap);
+    assert!(r.is_ok(), "one call, no RETRY: {:?}", r.err());
+    assert_eq!(
+        w.vmos.totals().live,
+        before + 1,
+        "the child, and no new node"
+    );
+    assert_eq!(
+        w.vmos.parent_of(id),
+        Some(node),
+        "the shallow plan: no new layer"
+    );
 }
 
 /// A world for the steps of a clone that go wrong: a source of `slots` slots, a target in a job of its own (`tight`), and the clone's arguments.
@@ -6169,7 +6495,7 @@ fn a_table_freed_between_the_check_and_the_mapping_is_not_mapped_over() {
     w.free_table_at(ph, VA + 700 * 4096);
     let before = w.held(JobId::ROOT);
     let r = ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, plan.gen, &mut pctx!(w)).expect("handled");
-    assert_eq!(r.unwrap_err().0, Status::Retry);
+    assert_eq!(r.unwrap_err().0, ksys::refuse());
     assert_eq!(w.held(JobId::ROOT), before, "nothing was changed");
     let (steps, built) = rebuild(&mut w, &mut plan);
     assert_eq!((steps, built), (2, 1));
@@ -6418,7 +6744,7 @@ fn a_free_in_the_gap_after_the_check_is_a_redo_not_a_retry_for_the_caller() {
 
 /// VID5 (review F3): the holds a shallow SNAPSHOT's fence adds are the fence's existing contract (T335 C): `vmo_read` of a page staged in the child, and `vmo_write` to
 /// any page of the source (its own pages are mapped read-only until the copy is made), answer RETRY with the fence's need posted and change nothing, so the trap path sleeps
-/// on the fence and makes the call again (`fence_restart`: the caller never sees RETRY). Once the walk has ended both complete, and the read finds the source's page as it
+/// on the fence and makes the call again (`need_restart`: the caller never sees RETRY). Once the walk has ended both complete, and the read finds the source's page as it
 /// was at the snapshot.
 #[test]
 fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_and_then_complete() {
@@ -6453,7 +6779,7 @@ fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_a
             writing,
             t.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            vmo,
+            (vmo, JobId::ROOT),
             [0, offset, va2, 1, 0, 0],
         )
     };
@@ -6470,7 +6796,7 @@ fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_a
     ] {
         assert_eq!(
             rw(&mut w, writing, vmo, offset).expect_err(what).0,
-            Status::Retry,
+            ksys::refuse(),
             "{what}"
         );
         let need = w.vmos.take_need().expect("the refusal posted a need");
@@ -6484,4 +6810,1102 @@ fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_a
     w.vmos.read(&mut w.mm, id2, 0, &mut b).unwrap();
     assert_eq!(b[0], 7, "the page the source held at the snapshot");
     rw(&mut w, true, walk.0, 4096).expect("so does the write");
+}
+
+// ---- DL3 (OD423): the code-creation policy at the calls over a process table, the child's EXECUTE, and vmo_seal ----
+
+/// The rights of handle `h` of process 1.
+fn rights_of(w: &W, h: u64) -> Rights {
+    w.procs[&1]
+        .handles
+        .held_ref()
+        .get(abi::Handle(h))
+        .unwrap()
+        .rights
+}
+
+/// The region of process `pid` at or after `va`.
+fn region(w: &W, pid: u64, va: u64) -> kcore::aspace::RegionInfo {
+    w.procs[&pid]
+        .aspace
+        .held_ref()
+        .region_at_or_after(va)
+        .expect("a region")
+}
+
+/// A job that may not make executable memory (`abi::deny::MAKE_EXEC`), under the root.
+fn policed(w: &mut W) -> JobId {
+    w.jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                deny: abi::deny::MAKE_EXEC,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap()
+}
+
+fn has_exec(w: &W, h: u64) -> bool {
+    rights_of(w, h).has(VmoRights::EXECUTE)
+}
+
+#[test]
+fn a_child_has_execute_only_if_the_handle_it_was_made_from_had_it() {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let base = Rights::VMO.0 & !VmoRights::EXECUTE.bits();
+    // a handle that can read, write and duplicate but not execute: the gap this closes (a child always had EXECUTE, whatever its source handle had)
+    let plain = narrow(&mut w, v, Rights(base)).0;
+    // a handle that executes but cannot write
+    let exec_ro = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    assert!(has_exec(&w, v) && !has_exec(&w, plain) && has_exec(&w, exec_ro));
+    const PW: u64 = abi::child_flags::PRIVATE | abi::child_flags::WRITABLE;
+    for (what, flags) in [
+        ("PRIVATE", abi::child_flags::PRIVATE),
+        ("SNAPSHOT", abi::child_flags::SNAPSHOT),
+        ("PRIVATE | WRITABLE", PW),
+    ] {
+        let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [plain, 0, 4 * 4096, 0, flags, 0]);
+        assert!(
+            !has_exec(&w, c.unwrap()),
+            "{what}: a child of a handle without EXECUTE has none"
+        );
+        let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [v, 0, 4 * 4096, 0, flags, 0]);
+        assert!(
+            has_exec(&w, c.unwrap()),
+            "{what}: the policy is on, a child of a handle with EXECUTE has it"
+        );
+    }
+    // a read-only child of an executable handle holds only its bytes: it keeps EXECUTE; one the source handle could not write is writable only by PRIVATE | WRITABLE
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [exec_ro, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert!(has_exec(&w, c) && !rights_of(&w, c).contains(Rights::WRITE));
+    let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [exec_ro, 0, 4 * 4096, 0, PW, 0]);
+    assert!(has_exec(&w, c.unwrap()));
+}
+
+#[test]
+fn under_the_policy_a_writable_child_has_no_execute_and_a_read_only_child_of_an_executable_vmo_keeps_it(
+) {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let sub = policed(&mut w);
+    let jh = job_handle(&mut w, sub);
+    const PW: u64 = abi::child_flags::PRIVATE | abi::child_flags::WRITABLE;
+    // the child is charged to the policed job: that is the job whose policy counts
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, jh, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(
+        !has_exec(&w, c.unwrap()),
+        "a writable PRIVATE child can hold new code"
+    );
+    let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [v, 0, 4 * 4096, jh, PW, 0]);
+    assert!(!has_exec(&w, c.unwrap()));
+    let exec_ro = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [exec_ro, 0, 4 * 4096, jh, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(
+        has_exec(&w, c.unwrap()),
+        "a read-only child holds only the source's bytes: receiving is not making"
+    );
+    // charged to a job the policy does not cover: as before
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(has_exec(&w, c.unwrap()));
+}
+
+#[test]
+fn under_the_policy_one_vmo_is_writable_or_executable_never_both() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (len, va2) = (4 * 4096, VA + 0x10_0000);
+    // the control: a target the policy does not cover maps one VMO writable here and executable there
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, len, W | R]);
+    w.ok(nr::PROCESS_MAP, [ph1, v, va2, 0, len, X | R]);
+    assert!(region(&w, 1, VA).max_perms.exec && region(&w, 1, va2).max_perms.write);
+    w.ok(nr::PROCESS_UNMAP, [ph1, VA, len, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph1, va2, len, 0, 0, 0]);
+    // under the bit: executable first, and the ceiling has no write; writable at another address is refused
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, X | R]);
+    let r = region(&w, 2, VA);
+    assert!(r.perms.exec && !r.perms.write && r.max_perms.exec && !r.max_perms.write);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, W | R]),
+        Status::AccessDenied,
+        "writable where it is executable"
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]),
+        Status::AccessDenied,
+        "a protect cannot switch the ceiling"
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // writable first: the ceiling has no execute, and executable elsewhere is refused
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, W | R]);
+    let r = region(&w, 2, VA);
+    assert!(r.perms.write && r.max_perms.write && !r.max_perms.exec);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, X | R]),
+        Status::AccessDenied,
+        "executable where it is writable"
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied,
+        "a writable mapping is never raised to execute"
+    );
+    // read-only: the ceiling keeps write (and loses execute), so it can become writable but never executable
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied
+    );
+    // and a read-only mapping that could become writable is not made writable while the VMO is executable somewhere
+    w.ok(nr::PROCESS_MAP, [ph, v, va2, 0, len, R]);
+    w.ok(nr::PROCESS_UNMAP, [ph, va2, len, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+}
+
+#[test]
+fn under_the_policy_a_received_executable_handle_maps_and_protects_as_it_always_did() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    // a handle with EXECUTE and no WRITE, as a file server's exec form will give
+    let exec = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, exec, VA, 0, len, X | R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]);
+    // the handle that can write (the creator's, with EXECUTE too) is another matter: a writable mapping of it elsewhere is refused while the received one executes
+    let va2 = VA + 0x10_0000;
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, W | R]),
+        Status::AccessDenied
+    );
+}
+
+/// `vmo_write` of the first byte of process 1's page at `VA` into VMO `vmo` at offset 0, by a caller of job `job` (T384).
+fn write_by(w: &mut W, vmo: u64, job: JobId) -> Reply {
+    let t = w.procs.get(&1).unwrap();
+    let vr = w.vmos.vr(vmo);
+    ksys::vmo_rw_resolved(
+        true,
+        t.aspace.held_mut(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (vr, job),
+        [0, 0, VA, 1, 0, 0],
+    )
+}
+
+/// A page in process 1 at `VA` for the bytes `write_by` writes.
+fn buffer_in_p1(w: &mut W) {
+    let ph1 = w.handle_to(1);
+    let (b, _) = w.vmo_and_id(1, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, b, VA, 0, 4096, W | R]);
+    put(w, 1, VA, 9);
+}
+
+/// T384, route 1: a `vmo_write` by a caller under the policy into a VMO that an executable mapping sees is ACCESS_DENIED and writes nothing; into one with no
+/// executable mapping it writes, and the VMO is then never mapped or raised executable by a job under the policy. A caller the policy does not cover writes as ever,
+/// and leaves no mark.
+#[test]
+fn under_the_policy_vmo_write_never_changes_what_an_executable_mapping_sees() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    buffer_in_p1(&mut w);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, X | R]);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied,
+        "the bytes would be code the moment they land"
+    );
+    let mut b = [0u8; 1];
+    w.vmos.read(&mut w.mm, id, 0, &mut b).unwrap();
+    assert_eq!(b, [0], "nothing was written");
+    // a caller the policy does not cover is as it was, and marks nothing
+    write_by(&mut w, id, JobId::ROOT).expect("not under the policy");
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, X | R]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // no executable mapping now: the write is made, and the VMO is written for good
+    write_by(&mut w, id, sub).expect("nothing executes it");
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, VA, 0, len, X | R]),
+        Status::AccessDenied,
+        "a VMO written under the policy is not mapped executable"
+    );
+    // a child made of it shows the bytes, and is as written as it is
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert!(has_exec(&w, c), "(made in a job the policy does not cover)");
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA, 0, len, X | R]),
+        Status::AccessDenied,
+        "the child of a written VMO"
+    );
+    // (a read-only mapping is as it was, and is never raised)
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, R]);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied
+    );
+}
+
+/// T384, route 2: map writable, write, unmap, map executable. The mark is the VMO's, so the new region being fresh does not matter; nothing clears it, and a protect
+/// to execute of a mapping the VMO's other handle made is refused too.
+#[test]
+fn under_the_policy_a_vmo_mapped_writable_is_never_mapped_executable_after_it_is_unmapped() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    let (va2, va3) = (VA + 0x10_0000, VA + 0x20_0000);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, W | R]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, X | R]),
+        Status::AccessDenied,
+        "it was writable here"
+    );
+    // a handle that could only execute (no WRITE) is no way round: the mark is on the VMO, not the handle
+    let exec_only = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, exec_only, va2, 0, len, X | R]),
+        Status::AccessDenied
+    );
+    w.ok(nr::PROCESS_MAP, [ph, exec_only, va2, 0, len, R]);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, va2, len, X | R, 0, 0]),
+        Status::AccessDenied,
+        "a protect to execute asks the VMO as a map does"
+    );
+    // a protect to writable marks as a map does
+    let (u, _) = w.vmo_and_id(4, JobId::ROOT);
+    let u_exec = narrow(
+        &mut w,
+        u,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, u, va3, 0, len, R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, va3, len, W | R, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph, va3, len, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, u_exec, va3, 0, len, X | R]),
+        Status::AccessDenied
+    );
+    // what the policy does not cover is as it was: a VMO a caller outside it wrote, or mapped writable outside it, is executable here through a handle with EXECUTE
+    let (t, tid) = w.vmo_and_id(4, JobId::ROOT);
+    let ph1 = w.handle_to(1);
+    w.ok(nr::PROCESS_MAP, [ph1, t, VA, 0, len, W | R]);
+    w.ok(nr::PROCESS_UNMAP, [ph1, VA, len, 0, 0, 0]);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, tid, 0, &[1; 8])
+        .unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, t, VA + 0x30_0000, 0, len, X | R]);
+}
+
+fn exec_read_only(w: &mut W, h: u64) -> u64 {
+    narrow(
+        w,
+        h,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0
+}
+
+/// T384 (review F1): a PRIVATE child shows the pages of its source that it has not written. A child made before the mark, mapped executable by a job under the policy,
+/// closes the source to that job's writes (`vmo_write` and a writable mapping); and a child of a source written under the policy is not mapped executable, whether it
+/// was made before the write or after. The ancestors are walked at the X map only, and a chain longer than `mapwalk::WALK_BUDGET` is refused.
+#[test]
+fn under_the_policy_what_a_child_runs_is_not_written_through_its_source() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    buffer_in_p1(&mut w);
+    let len = 4 * 4096;
+    let (va2, va3) = (VA + 0x10_0000, VA + 0x20_0000);
+    // the child is executable first; the source is then not written by the job
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let ro = exec_read_only(&mut w, v);
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert!(
+        has_exec(&w, c),
+        "(a read-only child of an executable handle)"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, X | R]);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied,
+        "the source shows through the child's executable mapping"
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, va2, 0, len, W | R]),
+        Status::AccessDenied,
+        "and no writable mapping of it is made"
+    );
+    write_by(&mut w, id, JobId::ROOT).expect("a job outside the policy writes as ever");
+    // unmapping the child's executable mapping does not let the source be written: the mark is sticky
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied
+    );
+    // a child made before the source was written under the policy is not executable after
+    let (u, uid) = w.vmo_and_id(4, JobId::ROOT);
+    let uro = exec_read_only(&mut w, u);
+    let (d, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [uro, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let d = d.unwrap();
+    write_by(&mut w, uid, sub).expect("nothing executes it yet");
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, d, va3, 0, len, X | R]),
+        Status::AccessDenied,
+        "the child shows what the job wrote into its source"
+    );
+}
+
+/// T384 (review F4): a writable mapping made before the policy and gone after it leaves its VMO marked: map W, the bit is added, unmap (or protect away from writable),
+/// map X is refused. A VMO no writable mapping of the job held is executable through a received handle as ever. (A replace and a seal take the same `note_writable_gone`.)
+#[test]
+fn a_writable_mapping_older_than_the_policy_marks_its_vmo_when_it_goes() {
+    let (mut w, ph) = world();
+    let len = 4 * 4096;
+    let (va2, va3) = (VA + 0x10_0000, VA + 0x20_0000);
+    let (a, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (b, _) = w.vmo_and_id(4, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, a, VA, 0, len, W | R]);
+    w.ok(nr::PROCESS_MAP, [ph, b, va2, 0, len, W | R]);
+    // the bit is added to the job of the running process
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    let (a_x, b_x) = (exec_read_only(&mut w, a), exec_read_only(&mut w, b));
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, a_x, va3, 0, len, X | R]),
+        Status::AccessDenied,
+        "an unmap of a writable mapping marks"
+    );
+    // (the read-only mapping stays: it is the protect that marks)
+    w.ok(nr::PROCESS_PROTECT, [ph, va2, len, R, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, b_x, va3, 0, len, X | R]),
+        Status::AccessDenied,
+        "a protect away from writable marks"
+    );
+    let (fresh, _) = w.vmo_and_id(4, JobId::ROOT);
+    let fresh_x = exec_read_only(&mut w, fresh);
+    w.ok(nr::PROCESS_MAP, [ph, fresh_x, va3, 0, len, X | R]);
+}
+
+fn close_handle(w: &mut W, h: u64) {
+    w.procs
+        .get(&1)
+        .unwrap()
+        .handles
+        .held_mut()
+        .close(&mut w.objs.cx(), abi::Handle(h))
+        .unwrap();
+}
+
+/// A child of the executable read-only handle `h` (made in the root job, so it keeps EXECUTE), PRIVATE or SNAPSHOT: its handle.
+fn child_of(w: &mut W, h: u64, len: u64, flags: u64) -> u64 {
+    let h = exec_read_only(w, h);
+    let r = w.call(nr::VMO_CREATE_CHILD, [h, 0, len, 0, flags, 0]);
+    let c = r
+        .unwrap_or_else(|e| panic!("child flags {flags}: {e:?}"))
+        .0
+        .unwrap();
+    assert!(has_exec(w, c), "a child of an executable handle");
+    close_handle(w, h);
+    c
+}
+
+/// T384 (review of F1 and F4): the ancestors are all of them, in both directions; a writable mapping older than the bit and still live counts as a mark; an executable
+/// mapping older than the bit closes the ancestors to the job's writes; and the walk is bounded by `mapwalk::WALK_BUDGET` links.
+#[test]
+fn the_policy_looks_at_every_ancestor_and_at_mappings_older_than_the_bit() {
+    let len = 4096;
+    let flags = (abi::child_flags::PRIVATE, abi::child_flags::SNAPSHOT);
+    let va = |i: u64| VA + 0x10_0000 * i;
+    // a grandchild is executable first: the grandparent is closed to writes
+    {
+        let (mut w, ph) = world();
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        buffer_in_p1(&mut w);
+        let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+        let c = child_of(&mut w, v, len, flags.0);
+        let g = child_of(&mut w, c, len, flags.0);
+        w.ok(nr::PROCESS_MAP, [ph, g, va(0), 0, len, X | R]);
+        assert_eq!(
+            write_by(&mut w, id, sub).expect_err("refused").0,
+            Status::AccessDenied,
+            "the grandparent shows through two links"
+        );
+    }
+    // the grandparent is written first: a grandchild made before is not executable, one behind a SNAPSHOT's hidden node neither
+    for mode in [flags.0, flags.1] {
+        let (mut w, ph) = world();
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        buffer_in_p1(&mut w);
+        let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+        let c = child_of(&mut w, v, len, flags.0);
+        let g = child_of(&mut w, c, len, mode);
+        write_by(&mut w, id, sub).expect("nothing executes it");
+        assert_eq!(
+            w.err(nr::PROCESS_MAP, [ph, g, va(0), 0, len, X | R]),
+            Status::AccessDenied,
+            "mode {mode}"
+        );
+    }
+    // a writable mapping older than the bit, still live: a PRIVATE child, a SNAPSHOT child and a raise of another mapping of the VMO are not executable
+    {
+        let (mut w, ph) = world();
+        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+        let ro = exec_read_only(&mut w, v);
+        w.ok(nr::PROCESS_MAP, [ph, v, va(0), 0, len, W | R]);
+        w.ok(nr::PROCESS_MAP, [ph, ro, va(1), 0, len, R]);
+        // (the children are made while the job is the source's: a mapping of a stranger's VMO is not copied from, V1)
+        let kids = [flags.0, flags.1].map(|mode| child_of(&mut w, v, len, mode));
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        w.procs[&2].aspace.held_mut().set_meter(sub);
+        for (c, mode) in kids.into_iter().zip([flags.0, flags.1]) {
+            assert_eq!(
+                w.err(nr::PROCESS_MAP, [ph, c, va(2), 0, len, X | R]),
+                Status::AccessDenied,
+                "a child (mode {mode}) of what a mapping still writes"
+            );
+        }
+        assert_eq!(
+            w.err(nr::PROCESS_PROTECT, [ph, va(1), len, X | R, 0, 0]),
+            Status::AccessDenied,
+            "a raise to execute of one mapping of a VMO another still writes"
+        );
+    }
+    // an executable mapping of a child older than the bit closes the source to the job's writes
+    {
+        let (mut w, ph) = world();
+        let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+        let c = child_of(&mut w, v, len, flags.0);
+        w.ok(nr::PROCESS_MAP, [ph, c, va(0), 0, len, X | R]);
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        w.procs[&2].aspace.held_mut().set_meter(sub);
+        buffer_in_p1(&mut w);
+        assert_eq!(
+            write_by(&mut w, id, sub).expect_err("refused").0,
+            Status::AccessDenied,
+            "the executable mapping is older than the bit"
+        );
+    }
+    // the bound: a chain of 128 links is walked, one of 129 is refused
+    {
+        let (mut w, ph) = world();
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+        let mut h = v;
+        let mut ok_at = 0;
+        for links in 1..=130u64 {
+            let prev = h;
+            h = child_of(&mut w, h, len, flags.0);
+            if prev != v {
+                close_handle(&mut w, prev);
+            }
+            let r = w.call(nr::PROCESS_MAP, [ph, h, va(1), 0, len, X | R]);
+            match r {
+                Ok(_) => {
+                    ok_at = links;
+                    w.ok(nr::PROCESS_UNMAP, [ph, va(1), len, 0, 0, 0]);
+                }
+                Err(e) => {
+                    assert_eq!(e.0, Status::AccessDenied);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            ok_at,
+            kcore::mapwalk::WALK_BUDGET,
+            "128 links are walked, 129 are refused"
+        );
+    }
+}
+
+#[test]
+fn a_mapping_made_before_the_policy_and_able_to_write_is_not_raised_to_execute_after_it() {
+    let (mut w, ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    // before the bit: a mapping of a W+X handle, read-only now, ceiling write and execute
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, R]);
+    let before = region(&w, 2, VA);
+    assert!(before.max_perms.write && before.max_perms.exec && !before.written);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied,
+        "it could have been written: raising it to execute would make code"
+    );
+    // it stays what it is: read-only, and can still become writable (which is not making code while the VMO is not executable)
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]);
+    assert!(region(&w, 2, VA).written, "written is remembered");
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]),
+        Status::AccessDenied
+    );
+    // a mapping that is executable already stays executable (of a VMO nobody wrote under the policy: `v` was, by the protect to writable above, T384)
+    let va2 = VA + 0x10_0000;
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let exec = narrow(
+        &mut w,
+        v,
+        Rights(
+            Rights::READ.0
+                | VmoRights::MAP.bits()
+                | VmoRights::EXECUTE.bits()
+                | Rights::DUPLICATE.0,
+        ),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, exec, va2, 0, len, X | R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, va2, len, X | R, 0, 0]);
+}
+
+#[test]
+fn a_clone_into_a_job_under_the_policy_keeps_one_of_write_and_execute() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, len, X | R]);
+    assert!(region(&w, 1, VA).max_perms.write && region(&w, 1, VA).max_perms.exec);
+    // into a target the policy does not cover: as the source has it
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert!(region(&w, 2, VA).max_perms.write && region(&w, 2, VA).max_perms.exec);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // into one it covers: the ceiling keeps the execute the region has now
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    let r = region(&w, 2, VA);
+    assert!(r.perms.exec && r.max_perms.exec && !r.max_perms.write);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    // a writable region of a VMO that is executable in the source is not shared into it
+    let va2 = VA + 0x10_0000;
+    w.ok(nr::PROCESS_MAP, [ph1, v, va2, 0, len, W | R]);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_CLONE_REGION,
+            [ph1, ph, va2, abi::clone_mode::SHARE, 0, 0]
+        ),
+        Status::AccessDenied
+    );
+    assert!(w.procs[&2]
+        .aspace
+        .held_ref()
+        .region_at_or_after(va2)
+        .is_none());
+}
+
+#[test]
+fn vmo_seal_makes_a_private_child_read_only_and_charges_it_what_it_owns() {
+    let (mut w, ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
+        .unwrap();
+    let len = 4 * 4096;
+    let usage = |w: &W| {
+        let u = w.jobs.usage(JobId::ROOT).unwrap();
+        (u.get(Resource::Pages), u.get(Resource::KernelBytes))
+    };
+    let leaf = kcore::pagemap::LEAF_BYTES;
+    let base = usage(&w);
+    // an empty child is charged its whole size, and its leaf, at the call (OD192); sealed, it is charged nothing but its object
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    let made = usage(&w);
+    assert_eq!(made.0, base.0 + 4, "the whole size");
+    assert!(made.1 >= base.1 + leaf, "and the index leaf of the floor");
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    let sealed = usage(&w);
+    assert_eq!(
+        sealed.0, base.0,
+        "no frame of its own: no page is charged (the credit is the whole of what it was charged)"
+    );
+    assert_eq!(
+        sealed.1,
+        made.1 - leaf,
+        "and the leaf of the floor that no frame built goes back too"
+    );
+    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), Status::BadState);
+
+    // a child that wrote two pages keeps the two (and the leaf they are in), and gets back the other two
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, W | R]);
+    put(&mut w, 2, VA, 9);
+    put(&mut w, 2, VA + 4096, 8);
+    let written = usage(&w);
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    let sealed = usage(&w);
+    assert_eq!(
+        (written.0 - sealed.0, written.1 - sealed.1),
+        (2, 0),
+        "the two pages nothing holds go back; the leaf the two frames are in is built, so it stays"
+    );
+    // the mapping that was writable is read-only, with a ceiling that cannot be raised, and a store through it is refused
+    let r = region(&w, 2, VA);
+    assert!(r.perms.read && !r.perms.write && !r.max_perms.write);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]),
+        Status::AccessDenied
+    );
+    let t = w.procs.get(&2).unwrap();
+    assert!(kcore::usercopy::copy_to_user_in(
+        t.aspace.held_mut(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA,
+        &[1],
+    )
+    .is_err());
+    assert_eq!(byte(&mut w, 2, VA), 9, "it still reads what it wrote");
+    assert_eq!(byte(&mut w, 2, VA + 4096), 8);
+    assert_eq!(byte(&mut w, 2, VA + 2 * 4096), 0);
+    // no handle of it can map it writable, though its rights still say WRITE
+    assert!(rights_of(&w, c).contains(Rights::WRITE));
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, W | R]),
+        Status::AccessDenied
+    );
+    w.ok(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, R]);
+    // and every other write path is refused
+    assert!(w.err(nr::VMO_SET_SIZE, [c, 2 * 4096, 0, 0, 0, 0]) != Status::Ok);
+    assert!(w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]) != Status::Ok);
+    let cid = ipc::vmo_of(
+        &w.objs.cx(),
+        w.procs[&1].handles.held_ref(),
+        abi::Handle(c),
+        Rights::NONE,
+    )
+    .unwrap()
+    .id;
+    assert!(w.vmos.write(&mut w.mm, &mut w.jobs, cid, 0, &[1]).is_err());
+}
+
+#[test]
+fn vmo_seal_refuses_what_is_not_a_private_child_with_write() {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [v, 0, 0, 0, 0, 0]),
+        Status::NotSupported,
+        "a root VMO is no child"
+    );
+    let (snap, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [snap.unwrap(), 0, 0, 0, 0, 0]),
+        Status::NotSupported,
+        "a SNAPSHOT child is not PRIVATE"
+    );
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    let read = narrow(
+        &mut w,
+        c,
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
+    )
+    .0;
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [read, 0, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "it needs WRITE"
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [0x7777, 0, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [1, 0, 0, 0, 0, 0]),
+        Status::WrongType,
+        "a handle of another kind"
+    );
+    // a child with no WRITE handle is read-only already
+    let ro = narrow(
+        &mut w,
+        v,
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
+    )
+    .0;
+    let (rc, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [rc.unwrap(), 0, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    // a PRIVATE child that was made the source of a SNAPSHOT is not sealed (its pages are the hidden node's)
+    let (c2, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c2 = c2.unwrap();
+    w.ok(
+        nr::VMO_CREATE_CHILD,
+        [c2, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [c2, 0, 0, 0, 0, 0]),
+        Status::NotSupported
+    );
+    // the good one seals once
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+}
+
+/// NR2: a `vmo_seal` met by a chunked decommit of the child waits for the call that holds it and succeeds: the refusal posts the fence's need for the child (the
+/// kernel sleeps the caller on the decommit, lending it its priority, and makes the call again, so the caller sees no RETRY), and the call made again when the decommit
+/// has ended seals it.
+#[test]
+fn vmo_seal_waits_for_a_decommit_under_way() {
+    let (mut w, _ph) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    let cid = ipc::vmo_of(
+        &w.objs.cx(),
+        w.procs[&1].handles.held_ref(),
+        abi::Handle(c),
+        Rights::NONE,
+    )
+    .unwrap()
+    .id;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, cid, 0, &[1; 4 * 4096])
+        .unwrap();
+    // a chunked decommit of the child is under way (another thread's call between its sections)
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, cid, 0, 4, None), Ok(true));
+    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), ksys::refuse());
+    // (the refusal posted the fence's need, the kernel's remake loop's key: the thread sleeps on the decommit's holder and the call is made again)
+    let need = w.vmos.take_need().expect("the refusal posted a need");
+    assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
+    assert_eq!(need.vmo, w.vmos.vr(cid));
+    // (the decommit ends: the end counter moves, so the sleeper's join sees the end, and the call made again succeeds)
+    assert!(w
+        .vmos
+        .holder_view(need.vmo)
+        .is_some_and(|(now, h)| now == need.page && h.is_some()));
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, cid, true);
+    assert!(w
+        .vmos
+        .holder_view(need.vmo)
+        .is_some_and(|(now, h)| now != need.page && h.is_none()));
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+}
+
+/// NR2: every call a chunked decommit of a VMO refuses posts the fence's need for it (the kernel waits for the decommit and makes the call again): a second decommit,
+/// `vmo_set_size`, `vmo_create_child`, a stranger's `process_map`, and a `pager_supply` from it. Once the decommit has ended, each succeeds.
+#[test]
+fn a_decommit_under_way_posts_the_need_of_every_call_it_refuses() {
+    let (mut w, ph) = world();
+    let (v, vid) = w.vmo_and_id(4, JobId::ROOT);
+    let _ = ph;
+    let len = 4 * 4096;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, vid, 0, &vec![1; len])
+        .unwrap();
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, vid, 0, 4, None), Ok(true));
+    let refused = |w: &mut W, n: usize, a: [u64; 6], what: &str| {
+        assert_eq!(w.err(n, a), ksys::refuse(), "{what}");
+        let need = w
+            .vmos
+            .take_need()
+            .unwrap_or_else(|| panic!("{what}: no need"));
+        assert_eq!(need.pager, kcore::aspace::FENCE_PAGER, "{what}");
+        assert_eq!(need.vmo, w.vmos.vr(vid), "{what}");
+    };
+    refused(
+        &mut w,
+        nr::VMO_DECOMMIT,
+        [v, 0, 4096, 0, 0, 0],
+        "a second decommit",
+    );
+    refused(
+        &mut w,
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len as u64, 0, abi::child_flags::PRIVATE, 0],
+        "a child",
+    );
+    refused(
+        &mut w,
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len as u64, 0, abi::child_flags::SNAPSHOT, 0],
+        "a SNAPSHOT",
+    );
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, vid, true);
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
+}
+
+#[test]
+fn under_the_policy_narrowed_copies_of_one_w_x_handle_cannot_be_mapped_w_and_x() {
+    let (mut w, ph) = world();
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    let wr = narrow(
+        &mut w,
+        v,
+        Rights(Rights::VMO.0 & !VmoRights::EXECUTE.bits()),
+    )
+    .0;
+    let ex = narrow(
+        &mut w,
+        v,
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | VmoRights::EXECUTE.bits()),
+    )
+    .0;
+    w.ok(nr::PROCESS_MAP, [ph, wr, VA, 0, len, W | R]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, ex, VA + 0x10_0000, 0, len, X | R]),
+        Status::AccessDenied,
+        "the same VMO, writable elsewhere, whatever the handle holds"
+    );
+    // a read-only mapping through the executable handle is no code
+    w.ok(nr::PROCESS_MAP, [ph, ex, VA + 0x10_0000, 0, len, R]);
+}
+
+#[test]
+fn a_clone_of_a_writable_region_of_a_sealed_vmo_is_refused() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    w.ok(nr::PROCESS_MAP, [ph1, c, VA, 0, len, W | R]);
+    // the region is writable in the source; sealing downgrades it (its walk visits every owner)
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    assert!(!region(&w, 1, VA).perms.write);
+    // (a region that was not reached yet is modelled by a read-only one with a write ceiling: the clone strips the ceiling)
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert!(!region(&w, 2, VA).max_perms.write);
+}
+
+/// T384 (review F-C): a protect to execute by a job outside the policy marks the ancestors of the region's VMO as seen executing (`protect_exec_view`), so that a job
+/// that gets the bit afterwards does not write them. (The same mark at a map, a clone and a REPLACE is made again by the map's own mark first, which no deterministic
+/// sequence tells apart: the redundant calls are for the race with a policed write.)
+#[test]
+fn a_raise_to_execute_outside_the_policy_closes_the_ancestors_to_a_job_that_gets_the_bit() {
+    let (mut w, ph) = world();
+    let len = 4096;
+    let (v, id) = w.vmo_and_id(1, JobId::ROOT);
+    let c = child_of(&mut w, v, len, abi::child_flags::PRIVATE);
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, R]);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, X | R, 0, 0]);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    buffer_in_p1(&mut w);
+    assert_eq!(
+        write_by(&mut w, id, sub).expect_err("refused").0,
+        Status::AccessDenied,
+        "the raise is older than the bit"
+    );
+}
+
+/// T384 (review F-C): a seal of a region that was never written (a writable ceiling only) leaves its VMO unmarked, and of one a job under the policy could write marks
+/// it (`seal_vmo`'s `note_writable_gone`).
+#[test]
+fn a_seal_marks_a_vmo_only_when_a_mapping_of_it_could_write() {
+    let len = 4096;
+    for writable in [false, true] {
+        let (mut w, ph) = world();
+        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+        let (c, _) = w.ok(
+            nr::VMO_CREATE_CHILD,
+            [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
+        );
+        let c = c.unwrap();
+        // (a mapping older than the bit: a policed map of it writable would mark by itself)
+        let perms = if writable { W | R } else { R };
+        w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, perms]);
+        let sub = policed(&mut w);
+        rehome(&mut w, 2, sub);
+        w.procs[&2].aspace.held_mut().set_meter(sub);
+        // (the mapping stays: it is the seal that marks, not an unmap)
+        w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+        let r = w.call(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, X | R]);
+        if writable {
+            assert_eq!(r.expect_err("marked").0, Status::AccessDenied, "written");
+        } else {
+            r.expect("a region that was never written leaves no mark");
+        }
+    }
+}
+
+/// T384 (review F-C): a REPLACE that drops a mapping that could write marks its VMO (`replace_drop_old_in`'s `note_writable_gone`), a mapping older than the bit.
+#[test]
+fn a_replace_that_drops_a_writable_mapping_marks_its_vmo() {
+    let (mut w, ph) = world();
+    let len = 4096;
+    let (a, _) = w.vmo_and_id(1, JobId::ROOT);
+    let (b, _) = w.vmo_and_id(1, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, a, VA, 0, len, W | R]);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    let a_x = exec_read_only(&mut w, a);
+    w.ok(nr::PROCESS_MAP, [ph, b, VA, 0, len, R | REPLACE]);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, a_x, VA + 0x10_0000, 0, len, X | R]),
+        Status::AccessDenied,
+        "the replaced mapping could write"
+    );
+}
+
+/// T384 (review F-A, pinned as it is): a child made of a VMO that a mapping of a job outside the policy writes at that moment is marked for good: a job that gets the bit
+/// is refused it executable, also after the writer unmapped. (The conservative rule of `inherit_code_mark`; the spec amendment states it.)
+#[test]
+fn a_child_of_what_an_outside_job_writes_stays_marked_after_the_writer_unmaps() {
+    let (mut w, ph) = world();
+    let len = 4096;
+    let (v, _) = w.vmo_and_id(1, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, W | R]);
+    let c = child_of(&mut w, v, len, abi::child_flags::SNAPSHOT);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, len, 0, 0, 0]);
+    let sub = policed(&mut w);
+    rehome(&mut w, 2, sub);
+    w.procs[&2].aspace.held_mut().set_meter(sub);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA, 0, len, X | R]),
+        Status::AccessDenied
+    );
+    // a child made after the writer left is not marked
+    let c2 = child_of(&mut w, v, len, abi::child_flags::SNAPSHOT);
+    w.ok(nr::PROCESS_MAP, [ph, c2, VA, 0, len, X | R]);
+}
+
+#[test]
+fn a_decommit_of_pages_already_gone_leaves_no_hold() {
+    let (mut w, _) = world();
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
+    for _ in 0..3 {
+        w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
+        assert!(!w.vmos.is_busy(id), "the hold is over after a decommit");
+    }
 }

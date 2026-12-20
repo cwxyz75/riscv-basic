@@ -417,7 +417,7 @@ pub fn swap_done_check(
     let status = i32::try_from(a[2] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| !matches!(s, Status::ShouldWait | Status::Retry | Status::Interrupted))
+        .filter(|s| !matches!(s, Status::ShouldWait | Status::Interrupted))
         .ok_or(Status::InvalidArgs);
     // (the status's refusal comes after the area's, which `swap_answer` looks at under the area's lock: the order of SYSCALLS.md)
     Ok((PagerRef { id, obj }, idx.unwrap_or(usize::MAX), status))

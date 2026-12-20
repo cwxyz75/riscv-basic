@@ -721,6 +721,7 @@ mod payer {
                             timer: Default::default(),
                         },
                         jobs: &mut self.jobs,
+                        lent: None,
                     };
                     let call = ksys::ledger_call_of(n, None).unwrap();
                     status(Some(ksys::ledger_call(call, [job, 0, 0, 0, 0, 0], &mut c)))
@@ -1152,8 +1153,9 @@ fn makes(call: &str) -> Option<Makes> {
         | "handle_replace"
         | "channel_write"
         | "channel_read"
-        | "channel_read_txid"
+        | "channel_reply"
         | "channel_call"
+        | "channel_call_resume"
         | "event_signal"
         | "timer_set"
         | "timer_cancel"
@@ -1168,6 +1170,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "vmo_commit"
         | "vmo_decommit"
         | "vmo_set_size"
+        | "vmo_seal"
         | "process_map"
         | "process_unmap"
         | "process_kill"

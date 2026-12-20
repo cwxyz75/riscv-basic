@@ -675,13 +675,12 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         -3 => 13,           // EACCES
         -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        -16 => 11, // EAGAIN: RETRY, nothing changed (AC6)
         _ => 5,    // EIO
     }
 }
 
-fn fail(status: i32) -> c_int {
-    errno::set(errno_of(status));
+fn fail(status: impl Into<i32>) -> c_int {
+    errno::set(errno_of(status.into()));
     -1
 }
 
@@ -1055,34 +1054,25 @@ pub fn forget_sockets() {
     drop(gone);
 }
 
-/// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
-pub fn fork_child(prefix: u32) {
+/// In the child: its descriptor table is its own.
+pub fn fork_child() {
     // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
     // descriptions were not passed to this process)
     let mut t = FDS.lock();
     if let Some((_, child)) = t.vfork.take() {
         core::mem::forget(core::mem::replace(&mut t.own, child));
     }
-    drop(t);
-    TXIDS.store((prefix << 16) | 1, Ordering::Relaxed);
 }
 
-/// A txid range per view of a shared directory connection (see `Fs::new_at`).
-static TXIDS: AtomicU32 = AtomicU32::new(1);
-
+/// A view of a directory's connection for one call: `Fs` keeps no state a call needs but the connection, so views of one connection need no scheme of
+/// request ids (the kernel gives each call its own reply, CALL2).
 pub(crate) fn dir_view(h: u64) -> Fs {
-    Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
+    Fs::new(h)
 }
 
-/// Ids of a file connection one call may use (a `fchown` sends two requests; a resend keeps its id). Few, because a process
-/// that has forked numbers in 16 bits: an id comes back after 32,768 calls, and a server answers one connection's requests in
-/// the order they arrive.
-const FILE_IDS: u32 = 2;
-
-/// A view of a file's connection for one call: its requests have ids no other call in flight has, so that threads use one
-/// description at once, each getting its own replies (`channel_call`), with no lock.
+/// A view of a file's connection for one call, so that threads use one description at once, each getting its own replies (`channel_call`), with no lock.
 fn conn(ch: u64) -> Fs {
-    Fs::new_at(ch, TXIDS.fetch_add(FILE_IDS, Ordering::Relaxed))
+    Fs::new(ch)
 }
 
 /// What is queued with the servers for file data calls (a write's request, a read's reply, a directory's page) is charged to the
@@ -1159,7 +1149,7 @@ fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
                     break;
                 }
             }
-            Err(e) if done == 0 => return Err(e),
+            Err(e) if done == 0 => return Err(e.into()),
             Err(_) => break,
         }
     }
@@ -1169,7 +1159,7 @@ fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
     match s {
         rt::fs::Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
-        rt::fs::Stopped::Status(e) => pathres::Stop::Status(e),
+        rt::fs::Stopped::Status(e) => pathres::Stop::Status(e.status()),
     }
 }
 
@@ -1499,7 +1489,7 @@ fn write_at(ch: u64, off: u64, data: &[u8]) -> Result<usize, i32> {
             Ok(0) => break,
             // (never more than was sent: a server's count is not trusted)
             Ok(k) => done += k.min(sent),
-            Err(e) if done == 0 => return Err(e),
+            Err(e) if done == 0 => return Err(e.into()),
             Err(_) => break,
         }
     }
@@ -1560,18 +1550,14 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
 /// A read after `SHUT_RD`: what is queued, then the end; nothing is waited for (one call, so that two readers cannot both see the
 /// last byte and one then sleep).
 unsafe fn read_shut(h: u64, buf: *mut u8, n: usize) -> isize {
-    loop {
-        let r = rt::sys::socket_read(h, buf, n.min(CHUNK));
-        match r.status() {
-            Some(Status::Ok) => return r.a1 as isize,
-            // (nothing was taken: call again now)
-            Some(Status::Retry) => {}
-            Some(Status::NoMemory) => {
-                errno::set(12);
-                return -1;
-            }
-            _ => return 0,
+    let r = rt::sys::socket_read(h, buf, n.min(CHUNK));
+    match r.status() {
+        Some(Status::Ok) => r.a1 as isize,
+        Some(Status::NoMemory) => {
+            errno::set(12);
+            -1
         }
+        _ => 0,
     }
 }
 
@@ -1692,7 +1678,7 @@ fn append_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
             let k = write_at(ch, at, &data[..n])?;
             Ok((k, at + k as u64))
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1853,7 +1839,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
                 match transfer(CHUNK, DATA_FLOOR, |n| fs.read_dir_page(&cookie, n)).0 {
                     Ok(page) if page.is_empty() => break Ok(()),
                     Ok(page) => all.extend(page.into_iter().map(|e| (e.name, e.is_dir, e.is_link))),
-                    Err(e) => break Err(errno_of(e)),
+                    Err(e) => break Err(errno_of(e.status())),
                 }
             };
             fs.close();
@@ -2079,7 +2065,9 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
 
 /// `unlink` on a path already bounded (the `*at` calls pass a path joined from a directory's and a name, which `PATH_MAX` does not bound).
 pub(crate) fn unlink_b(p: &[u8]) -> c_int {
-    match with_parent(p, rights::READ | rights::WRITE, |d, name| d.unlink(name)) {
+    match with_parent(p, rights::READ | rights::WRITE, |d, name| {
+        Ok(d.unlink(name)?)
+    }) {
         Ok(()) => 0,
         Err(e) => fail(e),
     }
@@ -2097,7 +2085,11 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_int) -> c_int {
 
 /// `mkdir` on a path already bounded (see [`unlink_b`]).
 pub(crate) fn mkdir_b(p: &[u8], _mode: c_int) -> c_int {
-    let r = with_parent(p, rights::READ | rights::WRITE, |d, name| d.mkdir(name));
+    let r = with_parent(
+        p,
+        rights::READ | rights::WRITE,
+        |d, name| Ok(d.mkdir(name)?),
+    );
     match r {
         Ok(()) => {
             // the mode (less the mask) is an advisory attribute; the default needs no record
@@ -2321,7 +2313,7 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
                     Ok(c) => sync = c.ch,
                     Err(s) => {
                         rt::sys::handle_close(vmo);
-                        return Err(errno_of(s));
+                        return Err(errno_of(s.status()));
                     }
                 }
             }
@@ -2333,8 +2325,8 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
                 sync,
             })
         }
-        Err(ps::BAD_REQUEST) => Err(19),
-        Err(s) => Err(errno_of(s)),
+        Err(s) if s == ps::BAD_REQUEST => Err(19),
+        Err(s) => Err(errno_of(s.status())),
     }
 }
 
@@ -2417,7 +2409,7 @@ fn set_posix(path: &[u8], name: &[u8], value: u64) -> Result<(), i32> {
     let mut f = open_node(path, rights::READ | rights::WRITE)?;
     let r = f.attr_set(2, name, &value.to_le_bytes());
     f.close();
-    r
+    Ok(r?)
 }
 
 #[no_mangle]
@@ -2532,7 +2524,7 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 
 /// `readlink` on a path already bounded (see [`unlink_b`]).
 pub(crate) unsafe fn readlink_b(p: &[u8], buf: *mut c_char, size: usize) -> isize {
-    match with_parent(p, rights::READ, |d, name| d.readlink(name)) {
+    match with_parent(p, rights::READ, |d, name| Ok(d.readlink(name)?)) {
         Ok(t) => {
             let n = t.len().min(size);
             core::ptr::copy_nonoverlapping(t.as_ptr(), buf as *mut u8, n);
@@ -2553,7 +2545,7 @@ pub(crate) fn symlink_b(t: &[u8], linkpath: &[u8]) -> c_int {
     match with_parent(
         linkpath,
         rights::READ | rights::WRITE | rights::CREATE,
-        |d, name| d.symlink(name, t),
+        |d, name| Ok(d.symlink(name, t)?),
     ) {
         Ok(()) => 0,
         Err(e) => fail(e),
@@ -2574,6 +2566,15 @@ pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int
 
 /// `rename` on paths already bounded (see [`unlink_b`]).
 pub(crate) fn rename_b(from: &[u8], to: &[u8]) -> c_int {
+    rename_with(from, to, false)
+}
+
+/// `rename` that does not replace (`RENAME_NOREPLACE`): `EEXIST` when `to` names anything, and nothing is moved (the file protocol's `EXCLUSIVE`).
+pub(crate) fn rename_noreplace_b(from: &[u8], to: &[u8]) -> c_int {
+    rename_with(from, to, true)
+}
+
+fn rename_with(from: &[u8], to: &[u8], noreplace: bool) -> c_int {
     let table = TABLE.lock().clone();
     let place = |p: &[u8]| {
         table
@@ -2588,7 +2589,12 @@ pub(crate) fn rename_b(from: &[u8], to: &[u8]) -> c_int {
         errno::set(18); // EXDEV: the two paths are in different namespace entries
         return -1;
     }
-    match dir_view(d1).rename(&old, &new) {
+    let done = if noreplace {
+        dir_view(d1).rename_noreplace(&old, &new)
+    } else {
+        dir_view(d1).rename(&old, &new)
+    };
+    match done {
         Ok(()) => 0,
         Err(e) => fail(e),
     }

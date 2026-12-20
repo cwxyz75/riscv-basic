@@ -447,7 +447,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
     Ok(())
 }
 
-/// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
+/// A thread that takes a pager need, as a call of any thread does at its end (`need_restart`): it left none of its own.
 fn need_thief(_: usize) {
     let _ = crate::vmofam::take_need();
 }
@@ -459,6 +459,7 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
         pager: 7,
         vmo: kcore::aspace::VmoRef { id: 8, uid: 80 },
         page: 9,
+        pages: 1,
     };
     crate::vmofam::put_need(need);
     let t = thread::spawn("need_thief", 20, need_thief, 0);
@@ -926,6 +927,16 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
 static CPU_SEEN: [core::sync::atomic::AtomicU64; 8] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 static CPU_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The longest time (ns) between two looks at the clock that each spinner made while the window was watched, by slot (T385): a spinner that was not run, or that the host
+/// did not run, has a gap; the process round's failure line gives them, so that a stop of every hart (equal gaps, all at once) is told from one hart's late interrupt (one gap).
+/// Set by each spinner when it first runs (T385): the process round arms its timer only when all of its threads run, as its bound assumes.
+static CPU_UP: [core::sync::atomic::AtomicBool; 8] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 8];
+/// The clock (ns) at which each spinner saw the expiry counted (T385: with the window's start, how long after the alarm each hart's thread learnt of it).
+static CPU_SEEN_AT: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+static CPU_GAP: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 /// The kernel timer objects' expiries run so far, over every hart, when the spinners started to watch.
 /// Set once the base is stored and until the timer is armed, so that a spinner does not take an earlier expiry for the timer's.
 static CPU_WATCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -941,11 +952,21 @@ fn fired_total(n: usize) -> u64 {
 /// last interval charged) in `CPU_SEEN` at its slot `arg`. It polls an atomic only: no lock, so it adds no delay of its own to what it measures.
 fn cpu_spinner(arg: usize) {
     let n = smp::started();
+    let mut last = thread::now_ns();
+    CPU_UP[arg].store(true, Ordering::Release);
     while !CPU_STOP.load(Ordering::Relaxed) {
+        let now = thread::now_ns(); // (a read of the clock: no lock)
+        if CPU_WATCH.load(Ordering::Relaxed)
+            && now.saturating_sub(last) > CPU_GAP[arg].load(Ordering::Relaxed)
+        {
+            CPU_GAP[arg].store(now.saturating_sub(last), Ordering::Relaxed);
+        }
+        last = now;
         if CPU_WATCH.load(Ordering::Relaxed)
             && CPU_SEEN[arg].load(Ordering::Relaxed) == 0
             && fired_total(n) > CPU_FIRED_BASE.load(Ordering::Relaxed)
         {
+            CPU_SEEN_AT[arg].store(now, Ordering::Relaxed);
             CPU_SEEN[arg].store(thread::charge_and_cpu_ns(), Ordering::Relaxed);
         }
         core::hint::spin_loop();
@@ -1059,6 +1080,9 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
     for slot in CPU_SEEN.iter() {
         slot.store(0, Ordering::SeqCst);
     }
+    for up in CPU_UP.iter() {
+        up.store(false, Ordering::SeqCst);
+    }
     let tids: alloc::vec::Vec<_> = (0..n)
         .map(|h| {
             table.thread_started(tag);
@@ -1068,10 +1092,21 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
     let r = (|| {
         // (the same retake as the thread round: a window that a host pause covered is taken again, at most three in a row, the spinners running on)
         let mut rs = kcore::pause::Resampler::new();
+        // (T385: the bound is for n threads that run: a thread the scheduler has queued behind another while an idle hart has not yet been woken for it (each hop of
+        // the hand-on, an inter-hart interrupt and a hart to run, took 5 to 15 ms in the gate's runs, host-loaded) is not running when the clock is read, and the
+        // process's clock then runs at n-1 threads' rate for that long; the placement is the scheduler's own tests', so the window begins when every thread runs)
+        if !wait_for(200, || (0..n).all(|h| CPU_UP[h].load(Ordering::Acquire))) {
+            return Err(format!(
+                "the threads of the process did not all start running in 200 ms; started: {:?}",
+                (0..n)
+                    .map(|h| CPU_UP[h].load(Ordering::SeqCst))
+                    .collect::<alloc::vec::Vec<_>>()
+            ));
+        }
         loop {
             let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
             CPU_WATCH.store(false, Ordering::SeqCst);
-            for slot in CPU_SEEN.iter() {
+            for slot in CPU_SEEN.iter().chain(CPU_GAP.iter()) {
                 slot.store(0, Ordering::SeqCst);
             }
             thread::sleep_ns(2 * MS);
@@ -1130,14 +1165,21 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
             if bad {
                 return Err(format!(
                     "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {bound} ns late, after {} us of host pause); \
-                     windows taken again for a host pause: {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us",
+                     windows taken again for a host pause: {}; armed (us from now):{}; harts late now (us): {:?}; the window was {} us; \
+                     (T385) each thread's CPU time at its look (ns): {:?}; its longest gap between two looks at the clock (us): {:?}; timer interrupts taken by each hart so far: {:?}; \
+                     paused in the window, by hart (us): {:?}; each thread saw the expiry this long after the window began (us): {:?}",
                     total.abs_diff(deadline),
                     if total < deadline { "early" } else { "late" },
                     paused_ns / 1000,
                     rs.retaken,
                     crate::pause::armed_report(),
                     crate::pause::overdue_now(),
-                    n1.saturating_sub(n0) / 1000
+                    n1.saturating_sub(n0) / 1000,
+                    (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| CPU_GAP[h].load(Ordering::SeqCst) / 1000).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| percpu::hart(h).timer_ticks.load(Ordering::Relaxed)).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| crate::pause::paused_on(h, n0, n1)).collect::<alloc::vec::Vec<_>>(),
+                    (0..n).map(|h| CPU_SEEN_AT[h].load(Ordering::SeqCst).saturating_sub(n0) / 1000).collect::<alloc::vec::Vec<_>>()
                 ));
             }
             return Ok(());
