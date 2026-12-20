@@ -94,8 +94,8 @@ pub fn app_main() -> i32 {
     };
     let mut fs = Fs::new(svc);
     let (Ok(priv_net), Ok(mut cfg)) = (
-        Net::connect(&mut fs, b"net-priv", sys::clock_get() + 30_000),
-        Net::connect(&mut fs, b"net-config", sys::clock_get() + 30_000),
+        Net::connect(&mut fs, b"net-priv"),
+        Net::connect(&mut fs, b"net-config"),
     ) else {
         return 5;
     };

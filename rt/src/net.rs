@@ -1,7 +1,7 @@
 //! The client of the network stack (S8, NET-SPEC 7.5): a typed request/reply connection over a registry-opened channel
 //! (`/svc/net`, `/svc/net-priv`, `/svc/net-config`), and UDP and ICMP-echo endpoints on channels of their own. Every call
-//! takes a **deadline** (no forever form). `Net::connect` retries `UNAVAILABLE` (a restarting stack) with a bounded
-//! back-off: first retry after 100 ms, doubling to 1 s, giving up at 10 s.
+//! takes a **deadline** (no forever form). `Net::connect` is one open that returns at once: the registry holds it until the stack publishes the
+//! name (OD420), so nothing here retries or backs off.
 //!
 //! The threads of a process share these objects: the calls take `&self`. A request is one `channel_call`, so requests of several
 //! threads are under way at once on one connection, each getting its own reply. A stream's state from its notices is behind a lock
@@ -18,9 +18,6 @@ use abi::status::Status;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use proto::net::{self as pn, EpEvent, Info, Request};
-
-/// The registry's "the service behind this name is gone, try again" (`proto::file::status::UNAVAILABLE`).
-const UNAVAILABLE: i32 = -109;
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
 /// be more than 341 pairs, which `const _` below holds to).
@@ -83,22 +80,14 @@ impl Net {
         self.ch
     }
 
-    /// Open `name` under the `/svc` directory `svc`, retrying `UNAVAILABLE` until `give_up` (ticks).
-    pub fn connect(svc: &mut Fs, name: &[u8], give_up: u64) -> Result<Net, NetError> {
-        let mut wait = 100;
-        loop {
-            match svc.open(name, 0, proto::file::rights::READ) {
-                Ok(fs) => return Ok(Net::new(fs.ch)),
-                Err(e) if e.status() == UNAVAILABLE && sys::clock_get() + wait < give_up => {
-                    let gate = sys::event_create();
-                    if gate.status == 0 {
-                        sys::object_wait(gate.a1 as u64, 1 << 24, sys::clock_get() + wait);
-                        sys::handle_close(gate.a1 as u64);
-                    }
-                    wait = (wait * 2).min(1000);
-                }
-                Err(e) => return Err(NetError::Sys(e.status())),
-            }
+    /// Open `name` (`net`, `net-priv` or `net-config`) under the `/svc` directory `svc`: one open, which returns at once (OD420). When the stack
+    /// has not published the name yet, or is restarting, the registry holds the open and the first call on the connection is answered when
+    /// the stack is there, under that call's own deadline. A restart later is seen as the connection's peer closing; a new `connect` waits for the
+    /// new instance the same way.
+    pub fn connect(svc: &mut Fs, name: &[u8]) -> Result<Net, NetError> {
+        match svc.open(name, 0, proto::file::rights::READ) {
+            Ok(fs) => Ok(Net::new(fs.ch)),
+            Err(e) => Err(NetError::Sys(e.status())),
         }
     }
 

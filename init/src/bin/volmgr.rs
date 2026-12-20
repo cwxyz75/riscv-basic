@@ -232,7 +232,7 @@ fn start(
     }
     // a connection to `memd` (T322, `/svc/memd` of the session's registry), if there is one: the server registers its cache as a pager and trims it
     // when memory is short
-    if let Ok(m) = reg.open(b"memd", 0, proto::file::rights::READ) {
+    if let Ok(m) = reg.open_plain(b"memd", 0, proto::file::rights::READ) {
         handles.push(m.ch);
         roles.push((Role::ServiceMemd, handles.len() as u32 - 1));
     }

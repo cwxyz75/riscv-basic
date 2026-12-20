@@ -335,45 +335,60 @@ impl Fs {
         Ok(r)
     }
 
-    /// `open`, retrying while the service behind a registry name is `UNAVAILABLE` (its server is down and about to be
-    /// restarted), with growing naps, until `give_up` (an absolute tick). Any other error is returned at once.
-    pub fn open_retry(
+    /// Open `path` (relative to this directory) with `flags` and `rights`: a new connection. In the service registry (`/svc`), the name of a system
+    /// service (`rt::svc::SYSTEM`) is opened **waiting**: when the service has not published it yet, or is restarting, the registry answers at
+    /// once and the connection's first call is answered when the service is there (OD420). Any other name fails at once if it is not there.
+    pub fn open(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, crate::svc::is_system(path))
+    }
+
+    /// [`Fs::open`] that never asks the registry to wait, even for a system service: for a caller that has its own answer for a service that is not
+    /// there (the volume manager's `memd`, which a session may not have at all).
+    pub fn open_plain(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, false)
+    }
+
+    /// [`Fs::open`] asking the registry to wait for `name` whether or not it is a system service: for a name the caller knows is configured, a
+    /// volume it read from `/etc/mounts` (the shell and the session service). Only the registry reads the option.
+    pub fn open_waiting(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
+        self.open_with(path, flags, rights, true)
+    }
+
+    fn open_with(
         &mut self,
         path: &[u8],
         flags: u16,
         rights: u32,
-        give_up: u64,
+        wait: bool,
     ) -> Result<Fs, FsError> {
-        let mut wait = 50;
-        loop {
-            match self.open(path, flags, rights) {
-                Err(e) if e == file::status::UNAVAILABLE && sys::clock_get() + wait < give_up => {
-                    crate::io::nap(wait);
-                    wait = (wait * 2).min(500);
-                }
-                r => return r,
-            }
-        }
-    }
-
-    /// Open `path` (relative to this directory) with `flags` and `rights`: a new connection.
-    pub fn open(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, FsError> {
-        self.open_stop(path, flags, rights).map_err(|s| match s {
-            Stopped::Link { .. } => file::status::SYMLINK.into(),
-            Stopped::Status(e) => e,
-        })
+        self.open_stop_with(path, flags, rights, wait)
+            .map_err(|s| match s {
+                Stopped::Link { .. } => file::status::SYMLINK.into(),
+                Stopped::Status(e) => e,
+            })
     }
 
     /// `open`, but a symlink in the way is reported with what the server said about it (how many components it consumed, and the
     /// target text) instead of as a bare status: the caller follows it (`pathres`).
     pub fn open_stop(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, Stopped> {
+        self.open_stop_with(path, flags, rights, crate::svc::is_system(path))
+    }
+
+    fn open_stop_with(
+        &mut self,
+        path: &[u8],
+        flags: u16,
+        rights: u32,
+        wait: bool,
+    ) -> Result<Fs, Stopped> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(Stopped::Status(c.status.into()));
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         // the endpoint travels with the request; the server closes it if it refuses
-        let r = self.call(file::op::OPEN, flags, rights, 0, 0, path, Some(theirs));
+        let a = if wait { file::registry::OPEN_WAIT } else { 0 };
+        let r = self.call(file::op::OPEN, flags, rights, a, 0, path, Some(theirs));
         match r {
             Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
             Ok(a) => {
