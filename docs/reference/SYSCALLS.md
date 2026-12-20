@@ -1463,7 +1463,7 @@ calling thread parks as the call returns. A stopped thread **parks at its next r
 kill takes effect: a thread running on another hart is kicked and parks at once, a thread blocked in a call stays blocked and
 parks when the call returns (its timeout still runs, its signals still arrive), and a thread created in a stopped process
 runs no user code until the process is resumed. A kill ends a stopped process as usual. The process's other state (handles,
-memory, channels) is untouched and servers keep answering it. While stopped, the process object has the signal `STOPPED` (bit 6; waitable, cleared by `process_resume`; a process that ended has TERMINATED only), so a parent can wait for a stop. The PROCESS topic of `object_get_info` says SUSPENDED, and its exit code is 0 until it has ended. Tests: `process_suspend_*`.
+memory, channels) is untouched and servers keep answering it. While stopped, the process object has the signal `STOPPED` (bit 6; waitable, cleared by `process_resume`; a process that ended has TERMINATED only), so a parent can wait for a stop. **`RESUMED`** (bit 7, NR13: the bit a thread's SUSPENDED has, signal bits being per kind) is up from the `process_resume` of a *stopped* process until the next `process_suspend`: a process that was never stopped does not show it, and resuming one that is not stopped changes nothing (the call succeeds). It is a level, asserted when it rises (STOPPED only goes down at a resume, which wakes nobody): a parent that waits for a child's going on binds `STOPPED | RESUMED` with `EDGE` and is told of each stop and each going on once, and polls nothing (the C library's `waitpid(WCONTINUED)`). Never set with TERMINATED or STOPPED. The PROCESS topic of `object_get_info` says SUSPENDED, and its exit code is 0 until it has ended. Tests: `process_suspend_*`.
 
 ## Jobs and limits (S4.5, OD56-OD58)
 
@@ -1731,7 +1731,7 @@ holds no reference: when the object is destroyed the binding disappears.
 | interrupt | the source fires (wired, or an MSI vector) | INTERRUPT |
 | device domain | a fault record is added (not a read that leaves records) | DEVICE_FAULT |
 
-Every other signal is asserted when it is raised (it goes from 0 to 1): PEER_CLOSED and WRITE_CLOSED (the peer's close or `socket_shutdown`), WRITABLE (room appears, or the end is made), TERMINATED, STOPPED, SUSPENDED, NO_PROCESSES and the pressure levels (a change of level raises the new one), and a timer's SIGNALED after `timer_take`. A read, a `timer_take`, a clearing `event_signal` and the other operations that only lower a bit assert nothing. An EDGE binding made on an object reports, once, the bits of its mask that are up when it is made (as epoll's first report of an EPOLLET descriptor).
+Every other signal is asserted when it is raised (it goes from 0 to 1): PEER_CLOSED and WRITE_CLOSED (the peer's close or `socket_shutdown`), WRITABLE (room appears, or the end is made), TERMINATED, STOPPED, RESUMED, SUSPENDED, NO_PROCESSES and the pressure levels (a change of level raises the new one), and a timer's SIGNALED after `timer_take`. A read, a `timer_take`, a clearing `event_signal` and the other operations that only lower a bit assert nothing. An EDGE binding made on an object reports, once, the bits of its mask that are up when it is made (as epoll's first report of an EPOLLET descriptor).
 
 ### port_create(job, flags, limit) -> status, handle
 

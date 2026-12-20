@@ -489,7 +489,11 @@ impl Set {
             let mut result = Ok(());
             crate::spawn::running_children(st.children, |child, h| {
                 if result.is_ok() {
-                    result = edge(h, sg::TERMINATED | sg::STOPPED, KEY_CHILD | child);
+                    result = edge(
+                        h,
+                        sg::TERMINATED | sg::STOPPED | sg::RESUMED,
+                        KEY_CHILD | child,
+                    );
                 }
             });
             result?;

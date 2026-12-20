@@ -140,8 +140,6 @@ pub trait Env {
     fn take(&self, keys: &mut [u64; BATCH]) -> usize;
     /// A packet of the signal channel or of a child: record it. True if a waiter may care. Locked.
     fn source(&self, key: u64) -> bool;
-    /// Look at what no packet tells of (a stopped child going on). True if something changed. Locked.
-    fn recheck(&self) -> bool;
     /// Is there a signal a waiting call must run or act on? Locked.
     fn urgent(&self) -> bool;
     /// The count of changes recorded (a child's, a signal's): a wait made since an older count does not sleep. No lock.
@@ -154,9 +152,6 @@ pub trait Env {
     fn set_taking(&self, on: bool);
     /// The flag. No lock.
     fn taking(&self) -> bool;
-    /// Is there something no packet tells of, which [`Env::recheck`] would record (a stopped child that went on)? No lock, and a
-    /// constant number of system calls.
-    fn unheard(&self) -> bool;
     /// Raise or lower the kick. Locked.
     fn kick(&self, on: bool);
     /// Sleep until the port is readable or `deadline` passes. May return early.
@@ -174,7 +169,7 @@ pub trait Env {
 /// was on the port when it was called is recorded when it returns.
 pub fn check<E: Env>(env: &E) {
     // (the port first and the flag second: see the module's documentation)
-    if !env.port_ready() && !env.taking() && !env.unheard() {
+    if !env.port_ready() && !env.taking() {
         return;
     }
     env.locked(|s| pump(env, s, None));
@@ -198,9 +193,7 @@ pub fn watch<E: Env>(env: &E, object: u64, end: (u64, u32), stop: (u64, u32)) ->
 pub fn hear<E: Env>(env: &E, key: u64) {
     env.locked(|s| {
         env.set_taking(true);
-        // (what no packet tells of first: a child that went on, before its next stop is recorded)
-        let mut change = env.recheck();
-        change |= env.source(key);
+        let change = env.source(key);
         if change {
             record_change(env, s, None);
         }
@@ -264,7 +257,6 @@ fn pump<E: Env>(env: &E, s: &mut State<E::Waker>, me: Option<u64>) {
             break;
         }
     }
-    change |= env.recheck();
     if change {
         record_change(env, s, me);
     }

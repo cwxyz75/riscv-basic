@@ -746,6 +746,28 @@ impl Fs {
             .map(|_| ())
     }
 
+    /// `rename` that does not replace (`flags::EXCLUSIVE` on `RENAME`): `EXISTS` when `new` is taken, and nothing is moved.
+    pub fn rename_noreplace(&mut self, old: &[u8], new: &[u8]) -> Result<(), FsError> {
+        let mut both = old.to_vec();
+        both.extend_from_slice(new);
+        let r = self.call(
+            file::op::RENAME,
+            file::flags::EXCLUSIVE,
+            0,
+            old.len() as u64,
+            0,
+            &both,
+            None,
+        )?;
+        if r.status != 0 {
+            if let Some(h) = r.handle {
+                sys::handle_close(h);
+            }
+            return Err(r.status.into());
+        }
+        Ok(())
+    }
+
     pub fn unlink(&mut self, name: &[u8]) -> Result<(), FsError> {
         self.simple(file::op::UNLINK, 0, 0, name).map(|_| ())
     }

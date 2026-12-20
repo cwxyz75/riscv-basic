@@ -101,7 +101,9 @@ pub mod op {
     pub const MKDIR: u16 = 4;
     pub const UNLINK: u16 = 5;
     /// Move or replace an entry. `a` is the length of the old path; the payload is the old path
-    /// followed by the new one (both relative to the directory connection).
+    /// followed by the new one (both relative to the directory connection). With `flags::EXCLUSIVE` the entry is **not** replaced: a
+    /// name already at the new path (a file, a directory, a link, the entry itself) answers `status::EXISTS` and nothing is moved
+    /// (`RENAME_NOREPLACE`, NR13). Every file server (memfsd, fsd) means the same by it.
     pub const RENAME: u16 = 7;
     pub const STAT: u16 = 6;
     pub const READ: u16 = 10;

@@ -1065,6 +1065,11 @@ pub mod signals {
     /// A thread has stopped because of `thread_suspend` (level: cleared when its suspend count falls to 0; never set with TERMINATED; EX1). A
     /// thread blocked in a call has stopped where it is.
     pub const SUSPENDED: u32 = 1 << 7;
+    /// A process that was stopped has been resumed (NR13; level: up from the `process_resume` of a stopped process until the next `process_suspend`, so a
+    /// process that was never stopped does not show it; never set with TERMINATED or STOPPED). It is asserted when it rises, which an EDGE binding hears: a
+    /// waiter for a process's going on waits for this and polls nothing, since STOPPED only goes down. Signal bits are per object kind: this one is a
+    /// process's, and has the bit a thread's SUSPENDED has.
+    pub const RESUMED: u32 = 1 << 7;
     /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
     /// a job's.
@@ -1087,7 +1092,7 @@ pub mod signals {
         | WRITE_CLOSED
         | INTERRUPT
         | STOPPED
-        | SUSPENDED
+        | SUSPENDED // (and a process's RESUMED, the same bit)
         | NO_PROCESSES
         | PRESSURE_NORMAL
         | PRESSURE_LOW

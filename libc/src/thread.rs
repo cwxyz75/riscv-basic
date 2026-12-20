@@ -30,6 +30,12 @@ const STACK_BYTES: u64 = 256 * 1024;
 /// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
 static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
 
+/// The handles of threads that have called `exit_thread` and were not yet seen ended (TERMINATED: the kernel frees a thread's stack as it ends, after
+/// the library stopped counting it). `fork` waits for each, so that the regions it lists are the ones that will be there when it clones them.
+/// Room for every push is made by `pthread_create` (capacity at least the entries plus the threads that will still push), so an ending thread
+/// allocates nothing. An ending thread also closes the entries it finds ended already, so the list holds only threads in their last instants.
+static EXITING: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
+
 /// Whether the process has only its main thread (the `fork` shim's test).
 pub fn single_threaded() -> bool {
     OTHER_THREADS.load(Ordering::SeqCst) == 0
@@ -51,6 +57,9 @@ pub struct Tcb {
     /// The thread object's handle (0 for a detached thread): stored by the creator before the thread is resumed, so it is there from the
     /// thread's first instruction.
     handle: AtomicU64,
+    /// The handle `fork` waits on (and closes) once this thread has ended (see `EXITING`): a duplicate of `handle` for a joinable thread,
+    /// the thread's only handle for a detached one. 0 for the main thread.
+    fork_handle: u64,
     start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     arg: *mut c_void,
     keys: [*mut c_void; KEYS],
@@ -112,6 +121,7 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
         state: AtomicU32::new(0),
         retval: core::ptr::null_mut(),
         handle: AtomicU64::new(handle),
+        fork_handle: 0,
         start: None,
         arg: core::ptr::null_mut(),
         keys: [core::ptr::null_mut(); KEYS],
@@ -164,15 +174,51 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     set_tcb(core::ptr::null_mut());
     (*t).retval = ret;
     let word = (*t).state.as_ptr();
+    let fork_handle = (*t).fork_handle;
     let old = (*t).state.fetch_or(EXITED, Ordering::SeqCst);
     rt::sys::futex_wake(word, u32::MAX);
     if old & DETACHED != 0 {
         drop(Box::from_raw(t));
     }
-    // (counted until the last thing this thread does with the heap: `fork` is refused while it counts; the kernel's end of the thread, which frees its
-    // stack, is the next instruction, and `fork` tries again if it lands in between)
+    // (counted until the last thing this thread does with the heap: `fork` is refused while it counts. The kernel's end of the thread, which frees its
+    // stack, is the next instruction after that, so the thread's handle goes on `EXITING` first, and `fork` waits for its end there: no look again)
+    if fork_handle != 0 {
+        let mut l = EXITING.lock();
+        l.retain(|&h| {
+            let r = rt::sys::object_signals(h);
+            let ended = r.status != 0 || r.a1 as u32 & signals::TERMINATED != 0;
+            if ended {
+                rt::sys::handle_close(h);
+            }
+            !ended
+        });
+        // (room was made by `pthread_create`: this allocates nothing)
+        l.push(fork_handle);
+    }
     OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
     rt::sys::thread_exit(0)
+}
+
+/// The handles of the threads that have ended their part (`exit_thread`) are waited for until the kernel has ended each: after this every stack of
+/// a thread that has been counted out is gone, and `fork`'s list of regions will not name one. Called by `fork` with no other thread running.
+pub(crate) fn wait_exited() {
+    loop {
+        let h = EXITING.lock().pop();
+        let Some(h) = h else { return };
+        loop {
+            let w = rt::sys::object_wait(h, signals::TERMINATED, u64::MAX);
+            let interrupted = w.status() == Some(Status::Interrupted);
+            if !interrupted {
+                break;
+            }
+        }
+        rt::sys::handle_close(h);
+    }
+}
+
+/// The entry of a thread whose creation was given up after it was made (`pthread_create` could not duplicate its handle): it ends at once.
+extern "C" fn abandoned(_: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
 }
 
 #[no_mangle]
@@ -208,24 +254,32 @@ pub unsafe extern "C" fn pthread_create(
     }
     // the creator's `pthread_t` is stored before the thread can run (a thread may read it at once)
     *out = t as PthreadT;
-    // A joinable thread is made SUSPENDED (EX1) and resumed only once its handle is in its TCB, so whoever holds its `pthread_t` (the thread
-    // itself, a joiner, a detacher) finds the handle there from the thread's first instruction: nobody waits for the creator to get round to it,
-    // which under strict priorities, with the creator below them, it might never do (T83 (7)). A detached thread has no handle and is not made
-    // suspended (nothing could resume it).
+    // Every thread is made SUSPENDED (EX1) and resumed only once its handles are in its TCB, so whoever holds its `pthread_t` (the thread itself, a joiner,
+    // a detacher) finds the handle there from the thread's first instruction: nobody waits for the creator to get round to it, which under strict
+    // priorities, with the creator below them, it might never do (T83 (7)). A detached thread is made with a handle too (it is not the kernel's
+    // DETACHED kind): its end is what `fork` waits for (`EXITING`), and the thread hands the handle over as it ends.
     let rec = rt::SpawnArgs {
         entry: thread_main as *const () as usize as u64,
         arg: t as u64,
         tp: t as u64,
         stack_bytes: size,
-        flags: if detached {
-            rt::abi::spawn::DETACHED
-        } else {
-            rt::abi::spawn::SUSPENDED
-        },
+        flags: rt::abi::spawn::SUSPENDED,
         ..Default::default()
     };
+    // room for the thread's entry on `EXITING` (the entries and every thread that will still push), made before it exists
+    {
+        let mut l = EXITING.lock();
+        if l.try_reserve(OTHER_THREADS.load(Ordering::SeqCst) as usize + 1)
+            .is_err()
+        {
+            drop(l);
+            drop(Box::from_raw(t));
+            *out = 0;
+            return EAGAIN;
+        }
+        OTHER_THREADS.fetch_add(1, Ordering::SeqCst);
+    }
     let me = rt::sys::process_self().a1 as u64;
-    OTHER_THREADS.fetch_add(1, Ordering::SeqCst);
     let r = rt::sys::thread_spawn(me, &rec);
     rt::sys::handle_close(me);
     if r.status != 0 {
@@ -234,16 +288,31 @@ pub unsafe extern "C" fn pthread_create(
         *out = 0;
         return EAGAIN;
     }
-    // (a detached thread may already have run and freed `t`: it is not touched again)
-    if detached {
-        return 0;
-    }
     let handle = r.a1 as u64;
-    (*t).handle.store(handle, Ordering::SeqCst);
+    if detached {
+        (*t).fork_handle = handle;
+    } else {
+        let dup = rt::sys::handle_duplicate(handle, rt::abi::rights::Rights::SAME.0);
+        if dup.status != 0 {
+            // (the thread exists, suspended, and has to end: it is given an entry that returns, and is left detached to free its own record)
+            (*t).start = Some(abandoned);
+            (*t).state.store(DETACHED, Ordering::SeqCst);
+            (*t).fork_handle = handle;
+            *out = 0;
+            let _ = rt::sys::thread_resume(handle);
+            return EAGAIN;
+        }
+        (*t).fork_handle = dup.a1 as u64;
+        (*t).handle.store(handle, Ordering::SeqCst);
+    }
     let resumed = rt::sys::thread_resume(handle).status;
     if resumed == rt::abi::status::Status::BadState as i32 {
         // (the thread has ended without running a line: its process is being killed; nothing else holds `t`)
+        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
         rt::sys::handle_close(handle);
+        if !detached {
+            rt::sys::handle_close((*t).fork_handle);
+        }
         drop(Box::from_raw(t));
         *out = 0;
         return EAGAIN;
@@ -281,9 +350,8 @@ pub unsafe extern "C" fn pthread_join(th: PthreadT, retval: *mut *mut c_void) ->
         if s & EXITED != 0 {
             break;
         }
-        if let Err(e) = wait_result(rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX)) {
-            return e;
-        }
+        // (`pthread_join` has no ENOMEM in POSIX either: a refused wait ends the process naming the status, as `pthread_once`'s)
+        expect_wait(rt::sys::futex_wait((*t).state.as_ptr(), s, u64::MAX));
     }
     // it announced its exit; wait until the thread object is really finished (its stack is freed by the kernel then)
     let handle = handle_of(t);
@@ -1294,9 +1362,9 @@ pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) 
             }
             Err(2) => return 0,
             Err(_) => {
-                if let Err(e) = wait_result(rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX)) {
-                    return e;
-                }
+                // (POSIX gives `pthread_once` no error to return, and a caller that ignores one would carry on before `f` had run: a wait the
+                // kernel refused for want of the word's page ends the process naming the status, `expect_wait`)
+                expect_wait(rt::sys::futex_wait((*once).as_ptr(), 1, u64::MAX));
             }
         }
     }

@@ -406,6 +406,8 @@ pub struct ProcessObj {
     pub terminated: bool,
     /// Stopped by `process_suspend`: raises STOPPED.
     pub stopped: bool,
+    /// Resumed by `process_resume` after a stop, and not stopped since: raises RESUMED (NR13).
+    pub resumed: bool,
     pub exit_code: i32,
     /// CPU nanoseconds run by the threads that have ended (the live ones are read from the scheduler when asked); the whole figure once
     /// the process is over (the PROCESS topic's CPU time, AB6).
@@ -4277,6 +4279,8 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
                 signals::TERMINATED
             } else if p.stopped {
                 signals::STOPPED
+            } else if p.resumed {
+                signals::RESUMED
             } else {
                 0
             }
@@ -7440,6 +7444,7 @@ pub fn process_object_create_in(
             pid,
             terminated: false,
             stopped: false,
+            resumed: false,
             exit_code: 0,
             cpu_ns: 0,
             clock: 0,
@@ -7479,6 +7484,7 @@ pub fn process_object_create_own_in(
             pid: koid,
             terminated: false,
             stopped: false,
+            resumed: false,
             exit_code: 0,
             cpu_ns: 0,
             clock: 0,
@@ -7559,14 +7565,17 @@ pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
     });
 }
 
-/// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
+/// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED). A process that was stopped and is continued raises RESUMED
+/// (NR13; it stays up until the next stop); stopping lowers it. Continuing a process that was not stopped changes nothing.
 /// `mark` (the process's own stopped word) runs in the same hold of the object's lock, so that the word and the object agree whichever of a racing
 /// `process_suspend` and `process_resume` comes last (OLF1: no lock spans the two calls).
 pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool, mark: &dyn Fn()) {
     obj_settled(reg, obj, |o| match o {
         KObj::Process(p) => {
             mark();
+            let was = p.stopped;
             p.stopped = stopped;
+            p.resumed = !stopped && (was || p.resumed);
             Some(((), 0))
         }
         _ => None,

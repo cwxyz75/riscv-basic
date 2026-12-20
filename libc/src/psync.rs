@@ -512,12 +512,11 @@ pub unsafe extern "C" fn sem_getvalue(s: *mut Sem, out: *mut c_int) -> c_int {
 //
 // A named semaphore is a file under `/tmp` (`/tmp/sem.NAME`, as glibc keeps its in `/dev/shm`) of one page, mapped `MAP_SHARED`: the mapping is the file's VMO, so
 // every process that opens the name maps the same page and the semaphore in it is process-shared. The creator makes the file with `O_EXCL`, sizes it and initialises the
-// semaphore, and marks it ready last; an opener that finds the file waits for the mark. A process that opens one name twice gets the same address both times until
+// semaphore, and marks it ready last, all under a name of its own, and renames it onto the semaphore's name without replacing (NR13): a file under the name is
+// always whole, so an opener never waits for one. A process that opens one name twice gets the same address both times until
 // `sem_unlink` (POSIX), which this table is for.
 
 const NAMED_LEN: usize = 4096;
-/// How long an opener waits for a creator to size and mark the file (milliseconds).
-const READY_MS: u64 = 1000;
 /// Where in a semaphore (and so in its file) the nonce is that tells one made under a name from another made later under it.
 const NONCE_AT: i64 = 16;
 
@@ -555,7 +554,12 @@ static NAMED: Mutex<Vec<Named>> = Mutex::new(Vec::new());
 
 /// `/tmp/sem.NAME` for a semaphore `name` (`/NAME`, one slash, first, then at least one character), NUL terminated; the errno if the name is no good.
 fn named_path(name: *const c_char) -> Result<(Vec<u8>, Vec<u8>), c_int> {
-    named_path_in(name, b"/tmp/sem.")
+    let r = named_path_in(name, b"/tmp/sem.")?;
+    // (room for the creator's temporary name: `sem.NAME.<pid>.<n>`, at most 22 bytes more)
+    if r.1.len() - 1 + 4 + 22 > NAME_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(r)
 }
 
 /// `prefix` and the name's part after its slash, NUL terminated (`named_path`'s rule, for another family of names).
@@ -620,6 +624,74 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
     }
 }
 
+/// Make a semaphore whole under a name of its own and publish it: `Ok(Some(mapping))` when the name was free and is now this semaphore's; `Ok(None)` when it was
+/// taken meanwhile (EXISTS: the temporary file is gone and the winner's file is the one to open); the errno otherwise, with nothing left behind.
+unsafe fn publish(path: &[u8], value: c_uint) -> Result<Option<*mut c_void>, c_int> {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    // path is `/tmp/sem.NAME\0`: the temporary is `/tmp/sem.NAME.<pid>.<n>` (a name `sem_open` bounds so that it fits: `named_path`)
+    let mut tmp = Vec::new();
+    if tmp.try_reserve(path.len() + 24).is_err() {
+        return Err(ENOMEM);
+    }
+    tmp.extend_from_slice(&path[..path.len() - 1]);
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    let _ = core::fmt::Write::write_fmt(
+        &mut ByteSink(&mut tmp),
+        format_args!(".{}.{}", crate::sig::getpid(), n),
+    );
+    let whole = tmp.clone();
+    tmp.push(0);
+    let fd = crate::fd::open(
+        tmp.as_ptr() as *const c_char,
+        O_RDWR | O_CREAT | O_EXCL,
+        0o600,
+    );
+    if fd < 0 {
+        return Err(errno::get());
+    }
+    let undo = |e: c_int| -> c_int {
+        crate::fd::unlink(tmp.as_ptr() as *const c_char);
+        e
+    };
+    if crate::fd::ftruncate(fd, NAMED_LEN as i64) != 0 {
+        let e = errno::get();
+        crate::fd::close(fd);
+        return Err(undo(e));
+    }
+    let at = crate::compat::mmap(core::ptr::null_mut(), NAMED_LEN, PROT_RW, MAP_SHARED, fd, 0);
+    let e = errno::get();
+    crate::fd::close(fd);
+    if at as usize == usize::MAX {
+        return Err(undo(e));
+    }
+    let sem = at as *mut Sem;
+    sem_init(sem, 1, value);
+    (*sem).reserved[0] = nonce();
+    (*sem).magic.store(SEM_MAGIC, Ordering::Release);
+    let from = &whole;
+    let to = &path[..path.len() - 1];
+    if crate::fd::rename_noreplace_b(from, to) == 0 {
+        return Ok(Some(at));
+    }
+    let e = errno::get();
+    crate::compat::munmap(at, NAMED_LEN);
+    undo(e);
+    if e == EEXIST {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
+struct ByteSink<'a>(&'a mut Vec<u8>);
+impl core::fmt::Write for ByteSink<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.try_reserve(s.len()).map_err(|_| core::fmt::Error)?;
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// `sem_open(name, oflag, mode, value)`: the last two only with `O_CREAT` (read here as plain arguments, which is how a variadic call passes them).
 #[no_mangle]
 pub unsafe extern "C" fn sem_open(
@@ -657,82 +729,55 @@ pub unsafe extern "C" fn sem_open(
         n.refs += 1;
         return n.sem as *mut Sem;
     }
-    // (a name made by another process, or unlinked and made again, is found by the file)
+    // A semaphore is published whole (NR13): the creator makes `/tmp/sem.NAME.<pid>.<n>`, sizes it, maps it and initialises the semaphore (the mark last), and then
+    // renames it onto `/tmp/sem.NAME` without replacing, so a file under the name is always complete and an opener never waits for one. Each round of the loop
+    // follows another process's progress (a create that won, an unlink): there is no yield, no clock and no count.
     let mut made = false;
-    let mut fd = -1;
-    for _ in 0..4 {
-        if create {
-            fd = crate::fd::open(
-                path.as_ptr() as *const c_char,
-                O_RDWR | O_CREAT | O_EXCL,
-                0o600,
-            );
-            if fd >= 0 {
-                made = true;
-                break;
+    let at = loop {
+        let fd = crate::fd::open(path.as_ptr() as *const c_char, O_RDWR, 0);
+        if fd >= 0 {
+            if excl {
+                crate::fd::close(fd);
+                errno::set(EEXIST);
+                return failed;
             }
-            if errno::get() != EEXIST || excl {
+            // (a file a program made under the name without `sem_open` may be short: the mapping would run past its end)
+            if crate::fd::lseek(fd, 0, 2) < NAMED_LEN as i64 {
+                crate::fd::close(fd);
+                errno::set(EINVAL);
+                return failed;
+            }
+            let at =
+                crate::compat::mmap(core::ptr::null_mut(), NAMED_LEN, PROT_RW, MAP_SHARED, fd, 0);
+            let e = errno::get();
+            crate::fd::close(fd);
+            if at as usize == usize::MAX {
+                errno::set(e);
+                return failed;
+            }
+            // (a file that is not a semaphore: a program made it under this name without `sem_open`)
+            if (*(at as *const Sem)).magic.load(Ordering::Acquire) != SEM_MAGIC {
+                crate::compat::munmap(at, NAMED_LEN);
+                errno::set(EINVAL);
+                return failed;
+            }
+            break at;
+        }
+        if !create || errno::get() != ENOENT {
+            return failed; // (errno is the file system's: ENOENT for a name nobody made)
+        }
+        match publish(&path, value) {
+            Ok(Some(at)) => {
+                made = true;
+                break at;
+            }
+            Ok(None) => {} // (another creator won: open its file, which is complete)
+            Err(e) => {
+                errno::set(e);
                 return failed;
             }
         }
-        fd = crate::fd::open(path.as_ptr() as *const c_char, O_RDWR, 0);
-        if fd >= 0 || !create || errno::get() != ENOENT {
-            break; // (a name unlinked between the two opens is made again)
-        }
-    }
-    if fd < 0 {
-        return failed; // (errno is the file system's: ENOENT for a name nobody made)
-    }
-    if made && crate::fd::ftruncate(fd, NAMED_LEN as i64) != 0 {
-        let e = errno::get();
-        crate::fd::close(fd);
-        crate::fd::unlink(path.as_ptr() as *const c_char);
-        errno::set(e);
-        return failed;
-    }
-    if !made {
-        // the creator sizes the file before it marks it ready: wait for the size, then for the mark (bounded: a creator that died leaves a file that is never ready)
-        // (by the clock: a creator may be waiting on the file server for its size)
-        let until = rt::sys::clock_get() + READY_MS;
-        while crate::fd::lseek(fd, 0, 2) < NAMED_LEN as i64 && rt::sys::clock_get() < until {
-            rt::sys::thread_yield();
-        }
-        if crate::fd::lseek(fd, 0, 2) < NAMED_LEN as i64 {
-            // (a creator that never sized it is gone: the name is made good again by removing the file)
-            crate::fd::close(fd);
-            crate::fd::unlink(path.as_ptr() as *const c_char);
-            errno::set(EINVAL);
-            return failed;
-        }
-    }
-    let at = crate::compat::mmap(core::ptr::null_mut(), NAMED_LEN, PROT_RW, MAP_SHARED, fd, 0);
-    let e = errno::get();
-    crate::fd::close(fd);
-    if at as usize == usize::MAX {
-        if made {
-            crate::fd::unlink(path.as_ptr() as *const c_char);
-        }
-        errno::set(e);
-        return failed;
-    }
-    let sem = at as *mut Sem;
-    if made {
-        sem_init(sem, 1, value);
-        (*sem).reserved[0] = nonce();
-        (*sem).magic.store(SEM_MAGIC, Ordering::Release);
-    } else {
-        let until = rt::sys::clock_get() + READY_MS;
-        while (*sem).magic.load(Ordering::Acquire) != SEM_MAGIC && rt::sys::clock_get() < until {
-            rt::sys::thread_yield();
-        }
-        if (*sem).magic.load(Ordering::Acquire) != SEM_MAGIC {
-            crate::compat::munmap(at, NAMED_LEN);
-            // (a creator that died before it marked the semaphore ready: the name is made good again by removing the file)
-            crate::fd::unlink(path.as_ptr() as *const c_char);
-            errno::set(EINVAL);
-            return failed;
-        }
-    }
+    };
     if table.try_reserve(1).is_err() {
         crate::compat::munmap(at, NAMED_LEN);
         if made {
@@ -747,7 +792,7 @@ pub unsafe extern "C" fn sem_open(
         refs: 1,
         linked: true,
     });
-    sem
+    at as *mut Sem
 }
 
 /// Close one open of a named semaphore: the last close in the process unmaps it. `-1` (`EINVAL`) for a pointer `sem_open` did not return.

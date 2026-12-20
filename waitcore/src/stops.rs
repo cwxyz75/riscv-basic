@@ -2,7 +2,8 @@
 //!
 //! **What tells of them.** The process's port binds each child's STOPPED signal edge-triggered: a packet for every time it comes up
 //! (several not yet taken are one). A set's port (`poll` and epoll) binds it too, to wake its sleeper, and may be the first to say so.
-//! Nothing tells of a child going on: the signal only goes down, so the level is looked at.
+//! A child going on is told by the same bindings (NR13): the process's RESUMED signal, in their mask, rises when it goes on, so the level of STOPPED
+//! is looked at ([`Stops::look`]) when a packet comes, and nobody asks a stopped child whether it has gone on.
 
 /// What `waitpid` may be told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

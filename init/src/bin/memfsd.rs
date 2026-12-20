@@ -545,7 +545,14 @@ impl Server {
                     .fs
                     .walk(node, old_parents)
                     .and_then(|from| Ok((from, self.fs.walk(node, new_parents)?)))
-                    .and_then(|(from, to)| self.fs.rename(from, old_last, to, new_last));
+                    .and_then(|(from, to)| {
+                        // EXCLUSIVE: the target name must be free (an existing one answers EXISTS and nothing moves)
+                        if req.flags & flags::EXCLUSIVE != 0 {
+                            self.fs.rename_noreplace(from, old_last, to, new_last)
+                        } else {
+                            self.fs.rename(from, old_last, to, new_last)
+                        }
+                    });
                 let st =
                     r.map_or_else(|e| err_status(e, new_last.len().max(old_last.len())), |_| 0);
                 self.send(rq, txid, st, 0, &[], None);

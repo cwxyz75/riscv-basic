@@ -3,10 +3,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -343,6 +345,150 @@ static int calls(void) {
     return bad ? 5 : 0;
 }
 
+/* NR13 (1): a fork made as soon as a thread has ended works at the first call. A detached thread (or one detached after it was made) is not joined, so
+ * nothing but `fork` itself says when the kernel has finished with it: a process that counts a second thread is ENOSYS, and once none is counted the
+ * regions of the process must not name that thread's stack. (The loop on ENOSYS is the test's wait for the thread count: it is bounded.) */
+static volatile int quick_done;
+static void *quick(void *a) { quick_done = 1; return a; }
+static int forkrace(void) {
+    for (int i = 0; i < 100; i++) {
+        pthread_attr_t at;
+        pthread_t t;
+        pthread_attr_init(&at);
+        if (i % 2 == 0) pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        quick_done = 0;
+        if (pthread_create(&t, &at, quick, NULL)) return 1;
+        if (i % 2 == 1) pthread_detach(t);
+        for (long spin = 0; !quick_done; spin++)
+            if (spin > 100000000L) return 4;
+        pid_t p = -1;
+        long tries = 0;
+        while ((p = fork()) < 0 && errno == ENOSYS)
+            if (++tries > 100000000L) return 4;
+        if (p < 0) return 2;
+        if (p == 0) _exit(0);
+        if (wait_code(p) != 0) return 3;
+    }
+    return 0;
+}
+
+/* NR13 (2): both processes open one new named semaphore at the same moment (a gate in shared memory), each takes one of its two units: both found it
+ * whole, and the value is 0 at the end. */
+static int semrace(void) {
+    volatile int *gate = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (gate == MAP_FAILED) return 4;
+    for (int i = 0; i < 30; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "/nr13_race_%d", i);
+        gate[0] = gate[1] = 0;
+        pid_t p = fork();
+        if (p < 0) return 4;
+        if (p == 0) {
+            gate[1] = 1;
+            for (long s = 0; !gate[0]; s++) if (s > 100000000L) _exit(9);
+            sem_t *c = sem_open(name, O_CREAT, 0600, 2);
+            if (c == SEM_FAILED) _exit(1);
+            if (sem_trywait(c)) _exit(2);
+            _exit(0);
+        }
+        for (long s = 0; !gate[1]; s++) if (s > 100000000L) return 4;
+        gate[0] = 1;
+        sem_t *s = sem_open(name, O_CREAT, 0600, 2);
+        if (s == SEM_FAILED) return 1;
+        if (sem_trywait(s)) {
+            int c = wait_code(p);
+            return c ? 100 + c : 2;
+        }
+        int c = wait_code(p);
+        if (c) return 100 + c;
+        int v = -1;
+        sem_getvalue(s, &v);
+        if (v != 0) return 3;
+        sem_close(s);
+        sem_unlink(name);
+    }
+    return 0;
+}
+
+/* NR13 (3): `waitpid(WCONTINUED)` for a stopped child waits for the child's going on and polls nothing: a thread made after the fork continues the child
+ * after a long sleep, and the wait costs a handful of system calls, where a 10 ms tick would cost some for each tick (the sleep is 300 ms). */
+extern unsigned long long __os_syscall_count(void);
+static pid_t cont_child;
+static void *continuer(void *a) {
+    struct timespec ts = {0, 300000000};
+    nanosleep(&ts, NULL);
+    kill(cont_child, SIGCONT);
+    return a;
+}
+static int contwait(void) {
+    pid_t p = fork();
+    if (p < 0) return 1;
+    if (p == 0) {
+        for (;;) pause();
+    }
+    cont_child = p;
+    int st = 0;
+    if (kill(p, SIGSTOP)) return 2;
+    if (waitpid(p, &st, WUNTRACED) != p || !WIFSTOPPED(st)) return 3;
+    pthread_t t;
+    (void)__os_syscall_count(); /* (the first call starts the count) */
+    if (pthread_create(&t, NULL, continuer, NULL)) return 4;
+    unsigned long long before = __os_syscall_count();
+    if (waitpid(p, &st, WCONTINUED) != p || !WIFCONTINUED(st)) return 5;
+    unsigned long long used = __os_syscall_count() - before;
+    pthread_join(t, NULL);
+    kill(p, SIGKILL);
+    waitpid(p, &st, 0);
+    /* the other thread's calls are in the count: the sleep, the continue and the shell's answer; a tick every 10 ms for 300 ms is far above this */
+    return used < 60 ? 0 : 6;
+}
+
+/* NR13 (5): a pipe in a job that may queue 12 KiB: writes go in until the job's quota refuses one, which is ENOBUFS at once (it was a nap of a second and ENOMEM).
+ * Writes are blocking: a pipe that was merely full would wait for a reader that never comes (the suite's limit is the one that ends it). */
+static int pipequota(void) {
+    int fds[2];
+    if (pipe(fds)) return 1;
+    char buf[2048];
+    memset(buf, 'q', sizeof buf);
+    long total = 0;
+    struct timespec t0, t1;
+    for (int i = 0; i < 64; i++) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        ssize_t n = write(fds[1], buf, sizeof buf);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (n > 0) { total += n; continue; }
+        if (total == 0 && i == 0 && errno != ENOBUFS) return 2;
+        if (errno != ENOBUFS) return 3;
+        long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        return ms < 500 ? 0 : 4;
+    }
+    return 5;
+}
+
+/* NR13 (4): `sigwait` returns on a `raise` from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a
+ * handful of system calls, where a tick would cost some for each of thirty. */
+static void *raiser(void *a) {
+    struct timespec ts = {0, 300000000};
+    nanosleep(&ts, NULL);
+    raise(SIGUSR1);
+    return a;
+}
+static int sigwaitevent(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    pthread_t t;
+    (void)__os_syscall_count();
+    if (pthread_create(&t, NULL, raiser, NULL)) return 1;
+    unsigned long long before = __os_syscall_count();
+    int got = 0;
+    if (sigwait(&set, &got) != 0 || got != SIGUSR1) return 2;
+    unsigned long long used = __os_syscall_count() - before;
+    pthread_join(t, NULL);
+    return used < 60 ? 0 : 3;
+}
+
 int fork_test(const char *which) {
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
@@ -354,5 +500,10 @@ int fork_test(const char *which) {
     if (!strcmp(which, "killed")) return killed();
     if (!strcmp(which, "threaded")) return threaded();
     if (!strcmp(which, "limit")) return limit();
+    if (!strcmp(which, "forkrace")) return forkrace();
+    if (!strcmp(which, "semrace")) return semrace();
+    if (!strcmp(which, "contwait")) return contwait();
+    if (!strcmp(which, "sigwaitevent")) return sigwaitevent();
+    if (!strcmp(which, "pipequota")) return pipequota();
     return 90;
 }

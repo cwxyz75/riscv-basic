@@ -122,10 +122,6 @@ impl waitcore::Env for Libc {
         crate::spawn::child_event(kind, child)
     }
 
-    fn recheck(&self) -> bool {
-        crate::spawn::continued_children()
-    }
-
     fn urgent(&self) -> bool {
         crate::sig::urgent()
     }
@@ -149,10 +145,6 @@ impl waitcore::Env for Libc {
 
     fn taking(&self) -> bool {
         TAKING.load(Ordering::SeqCst)
-    }
-
-    fn unheard(&self) -> bool {
-        crate::spawn::one_went_on()
     }
 
     fn kick(&self, on: bool) {
@@ -287,14 +279,19 @@ pub fn wait(items: &[(u64, u32)], deadline: u64, seen: u64) -> Option<Outcome> {
     ))
 }
 
-/// Bind a child's process handle: its end and its stops, under the child's number. False when there is no port or no room.
+/// Bind a child's process handle: its end, and its stops and its going on (RESUMED, NR13), under the child's number. False when there is no port or no room.
 pub fn watch_child(h: u64, child: u64) -> bool {
     let Some(env) = open() else {
         return false;
     };
     let end = waitcore::child_key(waitcore::KIND_CHILD_END, child);
     let stop = waitcore::child_key(waitcore::KIND_CHILD_STOP, child);
-    waitcore::watch(&env, h, (end, sg::TERMINATED), (stop, sg::STOPPED))
+    waitcore::watch(
+        &env,
+        h,
+        (end, sg::TERMINATED),
+        (stop, sg::STOPPED | sg::RESUMED),
+    )
 }
 
 /// In a `fork` child: the copied handles to the parent's port are closed (the port and its bindings are the parent's); it makes its own.

@@ -809,6 +809,25 @@ impl<D: Device> Fs<D> {
         })
     }
 
+    /// `rename` that does not replace (`memfs::Fs::rename_noreplace`): `Exists` when the target name is taken, and nothing changes.
+    pub fn rename_noreplace(
+        &mut self,
+        from_dir: NodeId,
+        from_name: &[u8],
+        to_dir: NodeId,
+        to_name: &[u8],
+    ) -> R<()> {
+        check_name(from_name)?;
+        check_name(to_name)?;
+        self.lookup(from_dir, from_name)?;
+        match self.lookup(to_dir, to_name) {
+            Ok(_) => return Err(Error::Exists.into()),
+            Err(FsError::Fs(Error::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
+        self.rename(from_dir, from_name, to_dir, to_name)
+    }
+
     /// `rename(2)` as `memfs` has it: an existing target is replaced if both are files (or links), or both directories and
     /// the target is empty; the node is the same afterwards; a directory cannot move below itself.
     pub fn rename(

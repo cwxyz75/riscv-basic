@@ -155,3 +155,35 @@ fn the_name_index_follows_a_rename_and_an_unlink() {
     fs.unlink(b, b"g").unwrap();
     assert_eq!(ask(&fs, b"g"), 0, "an unlinked node is not found");
 }
+
+// NR13: the no-replace rename (`EXCLUSIVE` on the file protocol's `RENAME`) answers `Exists` when the target is taken, and moves nothing.
+#[test]
+fn a_no_replace_rename_onto_a_taken_name_is_exists_and_moves_nothing() {
+    let (mut fs, a, b, f) = tree();
+    let other = fs.create_file(b, b"f").unwrap();
+    let before = fs.node_count();
+    assert_eq!(fs.rename_noreplace(a, b"f", b, b"f"), Err(Error::Exists));
+    assert_eq!(fs.lookup(a, b"f"), Ok(f));
+    assert_eq!(fs.lookup(b, b"f"), Ok(other));
+    assert_eq!(fs.node_count(), before);
+    // onto itself too: the name is taken
+    assert_eq!(fs.rename_noreplace(a, b"f", a, b"f"), Err(Error::Exists));
+    // a directory target, empty or not
+    let d = fs.mkdir(b, b"d").unwrap();
+    assert_eq!(fs.rename_noreplace(a, b"f", b, b"d"), Err(Error::Exists));
+    assert_eq!(fs.lookup(b, b"d"), Ok(d));
+}
+
+#[test]
+fn a_no_replace_rename_onto_a_free_name_moves_like_rename() {
+    let (mut fs, a, b, f) = tree();
+    fs.rename_noreplace(a, b"f", b, b"g").unwrap();
+    assert_eq!(fs.lookup(a, b"f"), Err(Error::NotFound));
+    assert_eq!(fs.lookup(b, b"g"), Ok(f));
+    assert_eq!(fs.read(f, 0, 10).unwrap(), b"data");
+    // a missing source is NotFound, as for rename
+    assert_eq!(
+        fs.rename_noreplace(a, b"none", b, b"h"),
+        Err(Error::NotFound)
+    );
+}
