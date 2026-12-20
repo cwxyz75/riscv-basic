@@ -5826,7 +5826,7 @@ fn a_vmo_write_that_meets_a_snapshot_fence_is_held_off_and_then_completes() {
 
 /// `vmo_create_child` whose source went between the handle's lookup and the attach (the child's object is made with the family's section ended, and
 /// another thread of the caller's process can close the source's last handle then) answers BAD_HANDLE, not BAD_STATE, and attaches nothing: a SNAPSHOT
-/// that makes a new node, a SNAPSHOT that reuses the source's node (it answered RETRY), and a PRIVATE child (it was made, linked to a VMO that is gone).
+/// that makes a new node, a SNAPSHOT that reuses the source's node (it answered BUSY, which the call made RETRY: GONE is right), and a PRIVATE child (it was made, linked to a VMO that is gone).
 #[test]
 fn a_child_whose_source_goes_before_the_attach_answers_bad_handle() {
     for (flags, twice) in [
@@ -5898,6 +5898,46 @@ fn a_child_whose_object_is_refused_after_its_source_went_is_released() {
             "flags {flags}: the source went and the child with nothing holding it went too"
         );
     }
+}
+
+/// NR4: a SNAPSHOT of a source that hangs under a hidden node with no entry of its own (the prepare reuses the node) whose source is written between the prepare and the attach
+/// (the child's object is made with the section ended) is made by the one call: the answer is OK, never RETRY, and the attach took the shape that applies now: the source
+/// holds one page of its own, so the child hangs beside it under the same node with a copy staged (the shallow plan, no new layer).
+#[test]
+fn a_snapshot_whose_source_is_written_while_its_object_is_made_succeeds_in_one_call() {
+    let (mut w, _) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &[1]).unwrap();
+    let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    // (the first SNAPSHOT: the source hangs under a hidden node with nothing of its own)
+    w.ok(nr::VMO_CREATE_CHILD, a);
+    let node = w.vmos.parent_of(id).expect("the source hangs under a node");
+    let before = w.vmos.totals().live;
+    let vr = w.vmos.vr(id);
+    let mut gap = common::Writing::new(&mut w.mm, &mut w.vmos, &mut w.jobs, vr, 1);
+    gap.skip = 1;
+    let mut c = PCtx {
+        spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+        objs: w.objs.cx(),
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut gap,
+        machine: &mut w.tlb,
+    };
+    let r = proc_call(nr::VMO_CREATE_CHILD, a, &mut c).expect("handled");
+    assert!(!gap.armed, "the source was written in the window");
+    drop(gap);
+    assert!(r.is_ok(), "one call, no RETRY: {:?}", r.err());
+    assert_eq!(
+        w.vmos.totals().live,
+        before + 1,
+        "the child, and no new node"
+    );
+    assert_eq!(
+        w.vmos.parent_of(id),
+        Some(node),
+        "the shallow plan: no new layer"
+    );
 }
 
 /// A world for the steps of a clone that go wrong: a source of `slots` slots, a target in a job of its own (`tight`), and the clone's arguments.

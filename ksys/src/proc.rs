@@ -3641,9 +3641,12 @@ fn child_attach_in<M: PhysMem>(
 ) -> Result<(), Status> {
     let f = mem.fam(id);
     if mode == kcore::aspace::ChildMode::Snapshot {
-        // (VID5: the frames staged at the prepare are kept only if the shallow plan still holds in this hold)
+        // (VID5: the frames staged at the prepare are kept only if the shallow plan still holds in this hold; and NR4: a source that gained a few pages of its own
+        // since the prepare, which chose a reuse and staged nothing, gets its frames now, so that the shallow plan is the shape that applies, not a hidden node)
         f.vmos
             .child_settle(f.mm, f.jobs, (child.id, id.id), (first, pages));
+        f.vmos
+            .child_stage(f.mm, f.jobs, (child.id, id.id), (first, pages));
     }
     if let Err(x) = f
         .vmos
@@ -3653,6 +3656,8 @@ fn child_attach_in<M: PhysMem>(
         objs.release(obj);
         return Err(match x {
             kcore::aspace::VmoError::Quota => Status::Quota,
+            // (`settle_shape`'s slot for a reuse, or the heap's or the machine's refusal of the floor a new node needs: what a call that chose that shape from the start would answer)
+            kcore::aspace::VmoError::NoMemory => Status::NoMemory,
             kcore::aspace::VmoError::Busy => Status::Retry,
             // (the source went in the window the section was ended for: the child's object is made with no family held, and another thread of the caller's
             // process can close the source's last handle meanwhile; `child_attach_paid` checks it first, in either mode, and a VMO that is gone answers
@@ -3660,7 +3665,6 @@ fn child_attach_in<M: PhysMem>(
             kcore::aspace::VmoError::Gone => Status::BadHandle,
             // (not reached: the other refusals of `child_attach_paid` are those above)
             kcore::aspace::VmoError::OutOfRange
-            | kcore::aspace::VmoError::NoMemory
             | kcore::aspace::VmoError::Device
             | kcore::aspace::VmoError::Fixed
             | kcore::aspace::VmoError::NotResizable
@@ -4253,7 +4257,7 @@ pub fn attach_clone_child<M: PhysMem>(
         (region.vmo_page, region.pages),
     );
     // (NR4: no section of the family ends between `clone_source`'s prepare and this attach: `clone_map` takes the target's space and its tables and ends no section
-    // (`mem.end` is called only by the object-making calls and `uncommitted_gap`, before the prepare), and `fam(ch)` here is the hold `clone_source` opened. So the
+    // (`mem.end` is called only by the object-making calls and `uncommitted_gap`, before the prepare), and `fam(ch)` here is the hold `clone_source` opened; `merge_near_in` could open another family through `merge_pair`, but only for two regions of one VMO, and the fresh child is mapped nowhere else. So the
     // source cannot have changed in the way `vmo_create_child`'s gap lets it (a first entry of its own, a last one gone), no walk began, and the shape the prepare
     // paid for is the shape that applies: `child_attach_paid`'s settling and holder check are not needed here, and a change would be a bug)
     debug_assert!(
@@ -4261,7 +4265,7 @@ pub fn attach_clone_child<M: PhysMem>(
         "a clone's source began a walk between its prepare and its attach"
     );
     debug_assert!(
-        vmos.snapshot_shape_paid(ch.id, region.vmo.id, region.vmo_page, region.pages),
+        vmos.snapshot_shape_kept(ch.id, region.vmo.id, region.vmo_page, region.pages),
         "a clone's source changed the shape of its SNAPSHOT between the prepare and the attach"
     );
     vmos.child_attach(
@@ -4505,13 +4509,10 @@ fn clone_source<M: PhysMem>(
         return Ok((region.vmo, region.vmo_page, None));
     };
     vmos.reserve_n(2)?;
-    match vmos.child_prepare(
+    match vmos.child_prepare_held(
         jobs,
-        region.vmo.id,
-        region.vmo_page,
-        region.pages,
-        vmo_job,
-        kcore::aspace::ChildMode::Snapshot,
+        (region.vmo.id, region.vmo_page, region.pages),
+        (vmo_job, kcore::aspace::ChildMode::Snapshot),
         uid,
     ) {
         Ok(c) => {

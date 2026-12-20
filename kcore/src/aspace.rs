@@ -6593,9 +6593,9 @@ impl Vmos {
         if self.copy_window(source, offset, pages, &mut w).is_none() {
             return;
         }
-        let fresh = self
-            .vmo(child)
-            .is_some_and(|c| !c.read_only && c.parent.is_none() && c.committed.is_empty());
+        let fresh = self.vmo(child).is_some_and(|c| {
+            !c.read_only && c.parent.is_none() && c.committed.next_entry_at_or_after(0).is_none()
+        });
         if w.n == 0 || !fresh {
             return;
         }
@@ -6797,16 +6797,57 @@ impl Vmos {
         writable: bool,
         uid: u64,
     ) -> Result<VmoRef, VmoError> {
+        self.child_prepare_gap(
+            jobs,
+            (source, offset, pages),
+            (job, mode, writable),
+            (true, uid),
+        )
+    }
+
+    /// `child_prepare` for a caller whose prepare and attach are **one hold of the family's lock** (a clone's: nothing can change the source between them), so the
+    /// attach has one shape and the prepare pays and reserves for that one alone (NR4: no payment for a shape that cannot be needed).
+    pub fn child_prepare_held(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (source, offset, pages): (u64, u64, u64),
+        (job, mode): (JobId, ChildMode),
+        uid: u64,
+    ) -> Result<VmoRef, VmoError> {
+        self.child_prepare_gap(
+            jobs,
+            (source, offset, pages),
+            (job, mode, true),
+            (false, uid),
+        )
+    }
+
+    /// `child_prepare_as`'s body: `gap` says the family's section is let go between the prepare and the attach (the kernel makes the child's object there), so the
+    /// source may change in it and the prepare pays for both shapes of a SNAPSHOT (NR4). A frame of its own (KT13).
+    #[inline(never)]
+    fn child_prepare_gap(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (source, offset, pages): (u64, u64, u64),
+        (job, mode, writable): (JobId, ChildMode, bool),
+        (gap, uid): (bool, u64),
+    ) -> Result<VmoRef, VmoError> {
         let reuse = match self.child_check(source, offset, pages, job, mode) {
             Err(VmoError::Busy) => return Err(self.held_refused(source)),
             r => r?,
         };
-        self.child_reserve(source, (offset, pages), mode, reuse)?;
+        // (NR4: a SNAPSHOT changes the family of the node the source hangs under, which a range call or a walk of that node (the memory-pressure drop's) may hold: it waits)
+        if mode == ChildMode::Snapshot {
+            if let Some(h) = self.held_parent(source) {
+                return Err(self.held_refused(h));
+            }
+        }
+        self.child_reserve(source, mode, reuse)?;
         // The child is charged its whole size now, whatever it will write: each of its pages may need a private copy (OD192 point 4), with the index
         // leaves it can need. A SNAPSHOT that makes a hidden node pays that node's leaves too (the attach cannot fail), and a RESERVE source's index is
         // paid up to its whole size, since its pages move to the node and are copied back as the source writes.
         let hidden_paid =
-            self.charge_prepared(jobs, (source, job), (mode, reuse, writable), pages)?;
+            self.charge_prepared(jobs, (source, job), (mode, reuse, writable), (pages, gap))?;
         // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
         // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
         if mode == ChildMode::Snapshot {
@@ -6834,7 +6875,7 @@ impl Vmos {
 
     /// The charge of `child_prepare_as`: the child's pages and leaves, the hidden node's (its leaves and the frames it takes over) and a raised RESERVE source's, all or
     /// nothing. NR4: a reuse is chosen now, and the attach may find the source with an entry of its own and need the new node: its floor is paid too, and given back at the
-    /// attach if the reuse stands; when the job cannot pay both, the choice made now is paid alone and the attach pays the rest in its hold. The hidden node's floor and frames paid.
+    /// attach if the reuse stands; when the job cannot pay both, the choice made now is paid alone and the attach pays the rest in its hold. Returns the hidden node's floor and frames paid.
     /// A frame of its own (KT13).
     #[inline(never)]
     fn charge_prepared(
@@ -6842,7 +6883,7 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         (source, job): (u64, JobId),
         (mode, reuse, writable): (ChildMode, bool, bool),
-        pages: u64,
+        (pages, gap): (u64, bool),
     ) -> Result<(u64, u64), VmoError> {
         let (hidden_floor, hidden_frames) = self.hidden_cost(source, mode, reuse);
         let raise = self.raise_source_floor(source, mode);
@@ -6852,7 +6893,7 @@ impl Vmos {
         } else {
             (0, 0)
         };
-        let both = match (mode, reuse) {
+        let both = match (mode, reuse && gap) {
             (ChildMode::Snapshot, true) => self
                 .vmo(source)
                 .map_or(0, |v| v.pages.div_ceil(crate::pagemap::CHUNK)),
@@ -6900,20 +6941,13 @@ impl Vmos {
         )
     }
 
-    /// Does the shape a SNAPSHOT of `offset .. offset + pages` of `source` takes now hold what the prepare paid for `child`? (A reuse needs nothing more; a shallow plan
-    /// or a new node needs the node's floor paid or none to pay.) For a caller whose prepare and attach are one hold of the family (a clone's), where a change in
-    /// between is a bug: `debug_assert!`. A frame of its own (KT13).
+    /// Is the shape a SNAPSHOT of `offset .. offset + pages` of `source` takes now the one `child_prepare_held` paid for `child` (a reuse pays no node, anything else pays
+    /// its floor)? For a caller whose prepare and attach are one hold of the family (a clone's), where a change in between is a bug: `debug_assert!`. A frame of its own (KT13).
     #[inline(never)]
-    pub fn snapshot_shape_paid(
-        &mut self,
-        child: u64,
-        source: u64,
-        offset: u64,
-        pages: u64,
-    ) -> bool {
-        self.snapshot_reuse(source, offset, pages).is_some()
-            || self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0)
-            || self.shallow_plan(child, source, offset, pages).is_some()
+    pub fn snapshot_shape_kept(&self, child: u64, source: u64, offset: u64, pages: u64) -> bool {
+        let reuse = self.snapshot_reuse(source, offset, pages).is_some();
+        self.vmo(child)
+            .is_some_and(|c| reuse == (c.hidden_floor_paid == 0))
     }
 
     /// What an unattached SNAPSHOT child paid ahead for a hidden node it does not make goes back to its job (NR4: the reuse, as the shallow plan's `snapshot_shallow`).
@@ -6987,13 +7021,7 @@ impl Vmos {
 
     /// `child_prepare`'s reservations: room in the set of children the attach will insert into (a new hidden node's own two children are held inline, and the
     /// old parent's set has the source in it, which the hidden node replaces: no growth).
-    fn child_reserve(
-        &mut self,
-        source: u64,
-        (offset, pages): (u64, u64),
-        mode: ChildMode,
-        reuse: bool,
-    ) -> Result<(), VmoError> {
+    fn child_reserve(&mut self, source: u64, mode: ChildMode, reuse: bool) -> Result<(), VmoError> {
         let no_memory = |_| VmoError::NoMemory;
         match mode {
             ChildMode::Private => {
@@ -7008,28 +7036,17 @@ impl Vmos {
                 let mut hv = Self::vmo_in(&mut self.slots, h.id).ok_or(VmoError::Gone)?;
                 hv.children.reserve(1).map_err(no_memory)?;
             }
-            ChildMode::Snapshot => {
-                // (NR4: a new node is chosen now, and the attach may find the source with no entry of its own and reuse its hidden parent: the slot that
-                // takes is reserved too, if it can be had; if it cannot, the attach tries again in its hold and the call answers NO_MEMORY then, which a
-                // call that had made the other choice from the start would have answered as well)
-                if let Some(h) = self.reusable_parent(source, offset, pages) {
-                    if let Some(mut hv) = Self::vmo_in(&mut self.slots, h) {
-                        let _ = hv.children.reserve(1);
-                    }
-                }
-            }
+            // (a new node's own two children are held inline; a reuse the attach may find needed instead takes its slot in the attach's own hold, `settle_shape`)
+            ChildMode::Snapshot => {}
         }
         Ok(())
     }
 
-    /// The hidden parent a SNAPSHOT of `offset .. offset + pages` of `source` could hang its child under if the source held no entry of its own (NR4: the
-    /// shape the attach may need when the prepare chose a new node). A frame of its own (KT13).
+    /// The hidden node `source` hangs under if a range call or a walk holds it (NR4: the memory-pressure drop holds hidden nodes), else `None`.
     #[inline(never)]
-    fn reusable_parent(&self, source: u64, offset: u64, pages: u64) -> Option<u64> {
-        let v = self.vmo(source)?;
-        let l = v.parent?;
-        let end = offset.checked_add(pages)?;
-        (end <= v.inherit && self.vmo(l.id)?.hidden).then_some(l.id)
+    fn held_parent(&self, source: u64) -> Option<u64> {
+        let l = self.vmo(source)?.parent?;
+        self.vmo(l.id).filter(|p| Self::held_off(p)).map(|_| l.id)
     }
 
     /// The child `child_prepare` makes, placed: not yet part of the family.
@@ -7133,7 +7150,7 @@ impl Vmos {
             let paid = self.vmo(child).map_or(0, |c| c.hidden_frames_paid);
             if held > paid {
                 jobs.at(|j| j.charge(job, Resource::Pages, held.saturating_sub(paid)))
-                    .map_err(|_| VmoError::Quota)?;
+                    .map_err(Self::refusal)?;
                 if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
                     c.hidden_frames_paid = held;
                 }
@@ -7155,12 +7172,12 @@ impl Vmos {
         source: u64,
         (offset, pages): (u64, u64),
     ) -> Result<(), VmoError> {
+        // (the hidden parent the child would hang under, or the new node would take the source's place under, may be held by a range call or a walk that began in
+        // the window, the memory-pressure drop's: the call waits for its end like any other, the need posted, and nothing has changed, so the call made again is right)
+        if let Some(h) = self.held_parent(source) {
+            return Err(self.held_refused(h));
+        }
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
-            // (the hidden parent the child would hang under may be held by a range call or a walk that began in the window, the memory-pressure drop's: the call waits
-            // for its end like any other, the need posted, and nothing has changed, so the call made again is right)
-            if self.vmo(l.id).is_some_and(Self::held_off) {
-                return Err(self.held_refused(l.id));
-            }
             let mut h = Self::vmo_in(&mut self.slots, l.id).ok_or(VmoError::Gone)?;
             return h.children.reserve(1).map_err(|_| VmoError::NoMemory);
         }
