@@ -2205,3 +2205,18 @@ fn a_hostile_strings_block_is_accepted_whole_or_refused_and_never_panics() {
         let _ = sh.with_strings(&b);
     }
 }
+
+#[test]
+fn the_run_a_server_says_is_what_its_cache_can_hold() {
+    use proto::file::{run_pages, run_pages_for, MAX_RUN_PAGES};
+    assert_eq!(run_pages_for(None), MAX_RUN_PAGES);
+    assert_eq!(run_pages_for(Some(8)), 4);
+    assert_eq!(run_pages_for(Some(1)), 1);
+    assert_eq!(run_pages_for(Some(1000)), MAX_RUN_PAGES);
+    // a page nobody wrote is one page; a word over a call's longest is the longest
+    assert_eq!(
+        (run_pages(0), run_pages(5), run_pages(99)),
+        (1, 5, MAX_RUN_PAGES)
+    );
+    assert_eq!(MAX_RUN_PAGES * 4096, abi::limits::MAX_MSG_BYTES as u64);
+}
