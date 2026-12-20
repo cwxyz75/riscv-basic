@@ -79,7 +79,7 @@ pub use proc::{
     PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom, ProcShared, ProcState,
     ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc, ReplaceCall, Shoot,
     SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART,
-    REPLACE_RESTARTS, TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
+    TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
 };
 pub use rounds::{
     map_rounds, map_section, map_section_with, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps,

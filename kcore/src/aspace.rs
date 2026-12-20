@@ -104,7 +104,8 @@ pub enum FaultError {
     /// A walk over the VMO's mappings holds the access off for its length (T335 slice C): a **write** to a page the VMO does not own while a SNAPSHOT
     /// of it is under way (the fence: no copy is made until every mapper of the source has lost its write permission), or any access to the source of
     /// a `pager_supply` under way (its frames are leaving it). Nothing was changed: a user fault returns to the instruction (after a switch point),
-    /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284).
+    /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284). Also the access to a page of a
+    /// range a REPLACE holds (NR6): the need is the REPLACE's operation (`PagerNeed::space_op`), and the thread waits for its end the same way.
     Fenced,
 }
 
@@ -214,6 +215,8 @@ pub enum Lookup {
     Mapped(MappedPages),
     /// The page to fetch from the VMO and map.
     Plan(FaultPlan),
+    /// The page is of a region a live REPLACE holds (NR6): the fault maps nothing and waits for the REPLACE's end; the token is the REPLACE's operation.
+    Held(u32),
 }
 
 /// The region and page a fault is about, with the region's generation: enough to fetch the page without holding the address space and to
@@ -357,8 +360,6 @@ pub enum RegionError {
     TooMany,
     /// The address space already has as many regions as its job's limit allows (`set_region_limit`): QUOTA.
     Quota,
-    /// A sibling mapped into a hole of the range a replacement holds (T306): the replacement's end finds it and the caller starts the pass again (NR6 removes it).
-    Busy,
     /// Part of the range is held by a call under way (NR5): nothing changed; the caller waits for that call's end (the operation `AddressSpace::refused_by` names) and
     /// makes the call again. The one conflict that waits.
     Held,
@@ -10317,6 +10318,14 @@ impl Vmos {
         v.holder.walk & WALK_SNAPSHOT != 0
     }
 
+    /// A call in flight on an address space (a REPLACE, NR6) held an access to it off: the need the kernel waits on is posted (`SPACE_OP_PAGER`: process `pid`, operation
+    /// `token`). A frame of its own (KT13).
+    #[inline(never)]
+    fn post_space_op(&mut self, pid: u64, token: u32) {
+        self.need = Some(PagerNeed::space_op(pid, token));
+        self.flag(&PAGER_NEED_PENDING, true);
+    }
+
     /// A hold (a walk, or a range call, NR2) held an access or a call on VMO `id` off: the need the kernel waits on is posted (`FENCE_PAGER`, with the VMO's end
     /// counter as it is now, under the family's lock, which the hold's end takes too). A frame of its own (KT13).
     #[inline(never)]
@@ -10816,14 +10825,11 @@ pub struct MappedPages {
 /// Fault-around works inside a window of this many pages (64 KiB), aligned (KERNEL-V1-SPEC 4.5): at most 15 neighbours.
 pub const FAULT_AROUND_WINDOW_PAGES: u64 = 16;
 
-/// How many of the latest faults into a range being replaced an address space remembers the place of (`AddressSpace::refaulted_since`, OD322).
-pub const REFAULT_RING: usize = 8;
-
 /// How many of the latest table frees a space remembers the range of (`prune_ring`, T372).
 pub const PRUNE_RING: usize = 8;
 
 /// One free of page tables (`release_tables_flushed`): its number (the space's `prune_gen` after it) and the pages `[lo, hi)` the tables it freed may
-/// have covered, as page numbers (a user page number fits 32 bits, as `refault_at` uses).
+/// have covered, as page numbers (a user page number fits 32 bits).
 #[derive(Clone, Copy, Debug, Default)]
 struct PruneRec {
     gen: u32,
@@ -10890,8 +10896,8 @@ struct Region {
     fam: u64,
     /// The call that holds the region (NR5): the token of the operation (`AddressSpace::op_begin`) that marked it, 0 for none. With `dying` it is an unmap's mark;
     /// without, a replacement's (`process_map` with REPLACE, T306): the region is still the mapping a fault sees (a sibling reads the old contents until the
-    /// replacement is made, never a hole), but its translations are being cleared in steps, so a fault that maps a page of it counts in
-    /// `AddressSpace::refaults` and the clearing starts again. A replacement swaps or puts back only the regions it marked. A call that meets a held region
+    /// replacement is made, never a hole), but its translations are being cleared in steps, and a fault that needs a page of it **waits for the replacement's end**
+    /// (`AddressSpace::fault_lookup`, NR6: the range is reserved, so nothing maps a page there while it is cleared). A replacement swaps or puts back only the regions it marked. A call that meets a held region
     /// looks the token up in the space's operations: a **live** one is a call under way, which the refused call waits for; one with no live operation (`OP_ORPHAN`,
     /// or the token of an operation that ended: its unmapper was killed) is an orphan, which an unmap goes on over as over any dying region and a replacement adopts.
     held: u32,
@@ -11008,6 +11014,10 @@ struct Op {
 /// at once; each is made room for (`try_reserve`) and charged to the space's job as a region's record is (`op_begin`), before the call changes anything.
 struct SpaceOps {
     ops: alloc::vec::Vec<Op>,
+    /// The ranges the live REPLACEs reserve (NR6): `(start, end, token)`, sorted by `start`. The ranges of two live REPLACEs never overlap (a REPLACE that meets one waits
+    /// for it), so a lookup of "does `[a, b)` overlap one" is one binary search. Room is made at `op_begin`, so the insert at the begin cannot fail. Empty when no
+    /// REPLACE is live, and the common map looks at nothing then.
+    reserved: alloc::vec::Vec<(u64, u64, u32)>,
     /// The token the next operation tries first (never 0 or `OP_ORPHAN`).
     next: u32,
 }
@@ -11019,6 +11029,7 @@ impl SpaceOps {
     const fn new() -> SpaceOps {
         SpaceOps {
             ops: alloc::vec::Vec::new(),
+            reserved: alloc::vec::Vec::new(),
             next: 1,
         }
     }
@@ -11033,6 +11044,17 @@ impl SpaceOps {
 
     fn get_mut(&mut self, token: u32) -> Option<&mut Op> {
         self.find(token).ok().and_then(|i| self.ops.get_mut(i))
+    }
+
+    /// The token of the REPLACE whose reserved range overlaps `[start, end)`, if there is one: nothing when no REPLACE is live.
+    fn reservation(&self, start: u64, end: u64) -> Option<u32> {
+        if self.reserved.is_empty() {
+            return None;
+        }
+        // (sorted and disjoint: the last range that starts below `end` is the only one that can reach `start`)
+        let i = self.reserved.partition_point(|e| e.0 < end);
+        let (_, e, t) = *self.reserved.get(i.checked_sub(1)?)?;
+        (e > start).then_some(t)
     }
 }
 
@@ -11072,14 +11094,6 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// at most `PRUNE_RING` records are read. Written and read only under the space's `AS` lock, as `prune_gen` is. Charged with the record
     /// (`PROCESS_RECORD_BYTES`).
     prune_ring: [PruneRec; PRUNE_RING],
-    /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
-    /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::held`).
-    refaults: u64,
-    /// Where the latest `REFAULT_RING` of those faults mapped (OD322): fault `k` (the count after it) at `(k - 1) % REFAULT_RING`, as the page number
-    /// of the base of the window it may have mapped, its low bit set for a block slot (2 MiB) and clear for the fault-around window
-    /// (`FAULT_AROUND_WINDOW_PAGES`; both bases are even page numbers, and a user page number fits 32 bits): a replacement's end clears just those
-    /// (`refaulted_window`) instead of scanning its range. Kept small: the record is charged by its size.
-    refault_at: [u32; REFAULT_RING],
     /// The main stack, `[start, end)` as the region that ended at the first thread's stack pointer was when the process started (`note_main_stack`, T208): the
     /// place ANYWHERE keeps `ANYWHERE_STACK_GAP_PAGES` away from, as page numbers (the user half is 2^27 pages); `(0, 0)` before the start (and for a stack that was not a
     /// region): the record is charged by its size (`PROCESS_RECORD_BYTES`), so it is kept small.
@@ -11139,8 +11153,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 lo: 0,
                 hi: 0,
             }; PRUNE_RING],
-            refaults: 0,
-            refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
             ops: SpaceOps::new(),
             refused_by: 0,
@@ -11186,8 +11198,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 lo: 0,
                 hi: 0,
             }; PRUNE_RING],
-            refaults: 0,
-            refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
             ops: SpaceOps::new(),
             refused_by: 0,
@@ -11256,6 +11266,19 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .ops
             .try_reserve(1)
             .map_err(|_| RegionError::TooMany)?;
+        if kind == OpKind::Replace {
+            // (NR6: the room for the range it reserves, for every operation there may be at once, so the begin's insert cannot fail)
+            let want = self
+                .ops
+                .ops
+                .len()
+                .saturating_add(1)
+                .saturating_sub(self.ops.reserved.len());
+            self.ops
+                .reserved
+                .try_reserve(want)
+                .map_err(|_| RegionError::TooMany)?;
+        }
         self.ops.ops.insert(
             at,
             Op {
@@ -11310,6 +11333,40 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// `token` if it names a live operation (begun, not ended): the call it names is under way. An orphan's token, or 0, names none.
     pub fn live_token(&self, token: u32) -> Option<u32> {
         (token != 0 && self.ops.get(token).is_some_and(|o| !o.ended)).then_some(token)
+    }
+
+    /// The live REPLACE whose range overlaps `[start, end)` (NR6): its token, and the refusal is recorded (`refused_by`) for the caller that waits for it. A frame of
+    /// its own (KT13).
+    #[inline(never)]
+    fn reserved_by(&mut self, start: u64, end: u64) -> Option<u32> {
+        let t = self.ops.reservation(start, end)?;
+        // (a reservation outlives its REPLACE's swap or abort by no hold, but one whose operation is not live holds nothing off)
+        let t = self.live_token(t)?;
+        self.refused_by = t;
+        Some(t)
+    }
+
+    /// REPLACE `token` reserves `[start, end)`, in the room `op_begin` made: nothing that begins after this maps, clones or faults a page of it until the REPLACE's
+    /// swap or abort (`unreserve`).
+    fn reserve_range(&mut self, start: u64, end: u64, token: u32) {
+        let at = self.ops.reserved.partition_point(|e| e.0 < start);
+        debug_assert!(
+            self.ops.reserved.len() < self.ops.reserved.capacity(),
+            "a reservation with no room made by its operation's begin"
+        );
+        debug_assert!(
+            self.ops.reservation(start, end).is_none(),
+            "a REPLACE reserved a range another holds"
+        );
+        self.ops.reserved.insert(at, (start, end, token));
+    }
+
+    /// The reservation that starts at `start` goes (the REPLACE's swap or its abort). A frame of its own (KT13).
+    #[inline(never)]
+    fn unreserve(&mut self, start: u64) {
+        if let Ok(i) = self.ops.reserved.binary_search_by_key(&start, |e| e.0) {
+            self.ops.reserved.remove(i);
+        }
     }
 
     /// The thread that runs live operation `token` (what a refused call lends its priority to), `None` once it has ended or if there never was one.
@@ -11376,6 +11433,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// The operation whose range the last call refused with `Held` met (NR5); 0 if none.
     pub fn refused_by(&self) -> u32 {
         self.refused_by
+    }
+
+    /// `refused_by`, and forget it (NR6: a call that can be refused for a range a REPLACE reserves clears it before, and reads it after).
+    pub fn take_refused_by(&mut self) -> u32 {
+        core::mem::take(&mut self.refused_by)
     }
 
     /// The token of any operation the space still has (the teardown's: it ends every one and wakes what each holds off).
@@ -11507,13 +11569,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (perms, max_perms): (Perms, Perms),
     ) -> Result<(), RegionError> {
         let end = Self::map_check(vmos, start, pages, vmo, vmo_page, perms)?;
-        if self.regions.len() >= self.region_limit as usize {
-            return Err(self.region_full());
-        }
-        if self.region_unpaid() {
-            debug_assert!(false, "a region made with its record not charged");
-            return Err(RegionError::TooMany);
-        }
+        self.map_gate(start, end)?;
         // (KT9: the room for the entry before anything changes; no memory is `TooMany` as well, and reaches the caller as NO_MEMORY just the same)
         // (NR5: and the room for the first operation on the space, so that an unmap of what is mapped never fails for want of a record)
         self.reserve_entry()?;
@@ -11553,6 +11609,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
             MapRef::of(pages, vmo_page, perms.write, perms.exec),
             self.meter,
         );
+        Ok(())
+    }
+
+    /// The checks of `map_region_obj` that look at the space: a range a live REPLACE reserves is not mapped into (NR6: the caller waits for the REPLACE's end and is
+    /// judged against what it leaves: `Held`), the region limit, and the region's record paid for. A frame of its own (KT13).
+    #[inline(never)]
+    fn map_gate(&mut self, start: u64, end: u64) -> Result<(), RegionError> {
+        if self.reserved_by(start, end).is_some() {
+            return Err(RegionError::Held);
+        }
+        if self.regions.len() >= self.region_limit as usize {
+            return Err(self.region_full());
+        }
+        if self.region_unpaid() {
+            debug_assert!(false, "a region made with its record not charged");
+            return Err(RegionError::TooMany);
+        }
         Ok(())
     }
 
@@ -13308,33 +13381,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
         })
     }
 
-    /// How many faults have mapped a page of a region being replaced (see `refaults`); a replacement compares it across its steps.
-    pub fn refaults(&self) -> u64 {
-        self.refaults
-    }
-
-    /// How many faults since the `seen`-th of `refaults` the space remembers the windows of (`refaulted_window`): all of them, or `None` when more
-    /// than `REFAULT_RING` came (the caller scans its range).
-    pub fn refaulted_since(&self, seen: u64) -> Option<u64> {
-        let n = self.refaults.wrapping_sub(seen);
-        (n <= REFAULT_RING as u64).then_some(n)
-    }
-
-    /// The window `[lo, hi)` the `i`-th fault after the `seen`-th of `refaults` may have mapped pages in (the fault-around window, or a block's 2 MiB
-    /// slot); `i` below `refaulted_since(seen)`.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    // INVARIANT: an index modulo REFAULT_RING is in the ring; the windows are aligned user addresses, far below 2^64
-    pub fn refaulted_window(&self, seen: u64, i: u64) -> (u64, u64) {
-        let at = self.refault_at[(seen.wrapping_add(i) % REFAULT_RING as u64) as usize];
-        let lo = u64::from(at & !1) * PAGE_SIZE;
-        let len = if at & 1 != 0 {
-            BLOCK_BYTES
-        } else {
-            FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE
-        };
-        (lo, lo + len)
-    }
-
     /// The regions that overlap `[start, end)`: how many, and the live operation (NR5) of one of them that is held, dying or replacing, if there is one. A held region
     /// whose operation is not live is an orphan (its unmapper was killed): it is counted, and the replacement that meets it adopts it.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
@@ -13389,6 +13435,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if !self.large_cuts_ok(start, end) {
             return Err(RegionError::Block);
         }
+        // (NR6: a range another REPLACE reserves, holes and all, is waited for as a region it marked is)
+        if self.reserved_by(start, end).is_some() {
+            return Err(RegionError::Held);
+        }
         let (k, busy) = self.overlapping(start, end);
         if let Some(t) = busy {
             {
@@ -13417,7 +13467,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(mem.ledger());
             return Err(e);
         }
-        Ok(self.adopt_range(start, end, token))
+        let adopted = self.adopt_range(start, end, token);
+        self.reserve_range(start, end, token);
+        Ok(adopted)
     }
 
     /// Mark every region of `[start, end)` as held by replacement `token`, adopting the dying ones (orphans); how many were. A frame of its own (KT13).
@@ -13466,7 +13518,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// One step of a replacement's clearing (T306): drop at most `ptes` translations of `[*cursor, end)`, looking at no more than `scan` page-table
     /// entries, and move the cursor on. Each mapping's reference on its frame goes; the frames stay with their VMOs (the replacing regions hold them),
     /// so none is freed here. Returns how many translations went: **the caller has every hart drop its cached ones before it lets the lock go**, and
-    /// the range is clear when the cursor reaches `end` with no refault since the pass began (`refaults`).
+    /// the range is clear when the cursor reaches `end` (nothing can map a page of it meanwhile: the range is reserved, NR6).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `at` is a mapped page below `end`, so `at + PAGE_SIZE` is at most `end`
     pub fn replace_clear_step<M: PhysMem>(
         &mut self,
@@ -13499,8 +13551,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// The end of a replacement (T306), first part, in the swapping section: every check that can refuse, before anything changes (OD201: nothing
-    /// fails once a table is built). The regions of `[start, start + len)` must all be ones replacement `token` marked and lie inside it (`Busy`:
-    /// a sibling mapped into a hole of the range meanwhile); then the region limit and the record charge, the new VMO's checks, the room for the
+    /// fails once a table is built). The regions of `[start, start + len)` must all be ones replacement `token` marked and lie inside it (they do:
+    /// the range is reserved, NR6); then the region limit and the record charge, the new VMO's checks, the room for the
     /// entries and the new region's reference on the VMO. Returns the VMO's family key. Then the caller builds the new region's tables (or
     /// `replace_unprepare_in` gives the reference and the records back) and `replace_swap_in` makes the swap. Nothing changes on `Err`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k <= the regions there are
@@ -13512,7 +13564,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         perms: Perms,
     ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
-        let k = self.replacing_count(start, end, token)?;
+        let k = self.replacing_count(start, end, token);
         let have = self.regions.len();
         if have - k + 1 > self.region_limit as usize {
             return Err(self.region_full());
@@ -13535,24 +13587,28 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.settle_regions(sec.jobs);
     }
 
-    /// How many regions a replacement of `[start, end)` takes away: each region there must be one it marked and lie inside the range, else
-    /// `Busy` (a sibling mapped into a hole of it meanwhile). A frame of its own (KT13).
+    /// How many regions a replacement of `[start, end)` takes away: each region there is one it marked and lies inside the range (the range is reserved from its
+    /// begin, NR6: nothing maps into a hole of it). A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
     #[inline(never)]
-    fn replacing_count(&self, start: u64, end: u64, token: u32) -> Result<usize, RegionError> {
+    fn replacing_count(&self, start: u64, end: u64, token: u32) -> usize {
         let mut k = 0usize;
-        if let Some((&s, r)) = self.regions.range(..start).next_back() {
-            if s + r.pages * PAGE_SIZE > start {
-                return Err(RegionError::Busy);
-            }
-        }
+        // (NR6: the range is reserved from the begin to the swap, so nothing maps into it: every region of it is the REPLACE's own and lies inside it)
+        debug_assert!(
+            self.regions
+                .range(..start)
+                .next_back()
+                .is_none_or(|(&s, r)| s + r.pages * PAGE_SIZE <= start),
+            "a region reaches into a REPLACE's reserved range"
+        );
         for (&s, r) in self.regions.range(start..end) {
-            if r.held != token || r.dying || s + r.pages * PAGE_SIZE > end {
-                return Err(RegionError::Busy);
-            }
+            debug_assert!(
+                r.held == token && !r.dying && s + r.pages * PAGE_SIZE <= end,
+                "a region of a REPLACE's reserved range is not the REPLACE's"
+            );
             k += 1;
         }
-        Ok(k)
+        k
     }
 
     /// `replace_prepare_in`'s checks of the new VMO and its room (a frame of its own, KT13): the mapping's checks, an entry for the new region and
@@ -13596,6 +13652,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (start, end): (u64, u64),
         last: VmoRef,
     ) {
+        // (the new region is the range's from here: a map meets it as an overlap, and a fault finds it, no longer replacing)
+        self.unreserve(start);
         for pass in [false, true] {
             let mut from = start;
             while let Some(s) = self
@@ -13676,6 +13734,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (start, end): (u64, u64),
         token: u32,
     ) {
+        // (the old regions are the range's again from here)
+        self.unreserve(start);
         let mut from = start;
         while let Some(s) = self
             .regions
@@ -13810,6 +13870,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let plan = match self.fault_lookup(mm, va, access)? {
             Lookup::Mapped(m) => return Ok(Round::Mapped(m)),
             Lookup::Plan(plan) => plan,
+            Lookup::Held(token) => {
+                // (the need is the replacement's end: the thread waits for it with no lock held, lending it its priority, and the access is made again)
+                vmos.post_space_op(self.owner, token);
+                return Err(FaultError::Fenced);
+            }
         };
         self.fault_fetch_map(mm, vmos, jobs, &plan, rs)
     }
@@ -14182,6 +14247,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         access: Access,
     ) -> Result<Lookup, FaultError> {
         let (start, page, region) = self.fault_region(va, access)?;
+        // (NR6: a replacement clears the range with nothing mapped into it meanwhile, so a fault on a page of a region it holds waits for its end and looks again, and
+        // sees the new mapping: Linux's order, where `mmap_lock` has the fault wait. The replacer itself makes no fault on its range inside its call)
+        if region.is_replacing() {
+            if let Some(t) = self.live_token(region.held) {
+                return Ok(Lookup::Held(t));
+            }
+        }
         let page_va = start + page * PAGE_SIZE;
         // Already mapped: a spurious fault if the mapping allows the access (for example another hart mapped it first). If it does not,
         // retrying would fault forever: the region allows the access but the translation does not, a page shared copy-on-write under a
@@ -14269,35 +14341,20 @@ impl<F: PageTableFormat> AddressSpace<F> {
         r
     }
 
-    /// The start of `fault_map`: the region the plan came from must still be there (`Stale` if not), and one being replaced counts the refault. A frame of its
-    /// own (KT13).
+    /// The start of `fault_map`: the region the plan came from must still be there (`Stale` if not). A frame of its own (KT13).
     #[inline(never)]
     fn fault_map_check(&mut self, plan: &FaultPlan) -> Result<(), FaultMapError> {
-        let replacing = match self.regions.get(&plan.start) {
-            Some(r) if r.gen == plan.gen => r.is_replacing(),
-            _ => return Err(FaultMapError::Stale),
-        };
-        if replacing {
-            // (T306: a page of a region being replaced comes back while the replacement clears the range: it starts its pass again, or its end clears
-            // the window this fault maps, OD322)
-            self.note_refault(plan.start, plan.page_va);
+        match self.regions.get(&plan.start) {
+            // (NR6: the lookup waits for a live replacement, and the space's lock is held from the lookup to here, so no replacement began since)
+            Some(r) if r.gen == plan.gen => {
+                debug_assert!(
+                    !(r.is_replacing() && self.live_token(r.held).is_some()),
+                    "a fault maps a page of a region a live replacement holds"
+                );
+                Ok(())
+            }
+            _ => Err(FaultMapError::Stale),
         }
-        Ok(())
-    }
-
-    /// A fault maps a page of a region being replaced (`refaults`): counted, and the window it may map in remembered (`refault_at`). A frame of its
-    /// own (KT13).
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    // INVARIANT: the masks are of powers of two; an index modulo REFAULT_RING is in the ring
-    #[inline(never)]
-    fn note_refault(&mut self, start: u64, page_va: u64) {
-        let at = if self.block_slot_at(start, page_va) {
-            ((page_va & !(BLOCK_BYTES - 1)) / PAGE_SIZE) as u32 | 1
-        } else {
-            ((page_va & !(FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE - 1)) / PAGE_SIZE) as u32
-        };
-        self.refault_at[(self.refaults % REFAULT_RING as u64) as usize] = at;
-        self.refaults = self.refaults.wrapping_add(1);
     }
 
     /// Does a block leaf map the page at `page_va` of the region that starts at `start` (T318: the region maps a LARGE VMO and the page's 2 MiB slot lies

@@ -26,12 +26,18 @@ pub(crate) static SPACEOP_LINKED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SPACEOP_ADOPTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub(crate) static SPACEOP_JOINS: AtomicU64 = AtomicU64::new(0);
+/// The REPLACE calls that have run since boot and the clearing passes they made (`debug_stat` 426 and 427): equal while no pass ever starts again (NR6).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub(crate) static REPLACE_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub(crate) static REPLACE_PASSES: AtomicU64 = AtomicU64::new(0);
 
 pub(super) use ksys::spaceop::Waited;
 
-/// Sleep until the call of operation `token` on process `pid`'s space has ended, lending it this thread's priority. The wait holds no lock.
+/// Sleep until the call of operation `token` on process `pid`'s space has ended, lending it this thread's priority. The wait holds no lock. `interruptible`: an interrupt
+/// of the thread ends it (`Waited::Interrupted`, the interrupt taken) as for a call that has done nothing yet; a fault (NR6) is not, and leaves the interrupt pending.
 #[inline(never)]
-pub(super) fn wait(pid: u64, token: u32) -> Waited {
+pub(super) fn wait(pid: u64, token: u32, interruptible: bool) -> Waited {
     if super::lifecycle::killed_now().is_some() {
         return Waited::Killed;
     }
@@ -56,18 +62,16 @@ pub(super) fn wait(pid: u64, token: u32) -> Waited {
     let ready = || {
         node.is_woken()
             || own.as_ref().is_some_and(|a| a.ending() & 1 != 0)
-            || thread::interrupt_pending_own()
+            || (interruptible && thread::interrupt_pending_own())
     };
     thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
     // (woken by the end, killed or interrupted: the thread leaves the list if the end has not taken it off, and its lend goes if the end has not taken it back)
     leave(&cell, &node, token);
     let woken = node.is_woken();
     drop(cell);
-    ksys::spaceop::settle(
-        super::lifecycle::killed_now().is_some(),
-        woken,
-        super::lifecycle::take_interrupt,
-    )
+    ksys::spaceop::settle(super::lifecycle::killed_now().is_some(), woken, || {
+        interruptible && super::lifecycle::take_interrupt()
+    })
 }
 
 /// The look at the holder and the join, in one hold of the target's `AS` lock, and the lend in the same hold. A frame of its own (KT13).
@@ -79,6 +83,11 @@ fn join(
 ) -> ksys::spaceop::Entered {
     let mut space = cell.lock();
     let holder = space.op_holder(token);
+    // (a thread waits for a call that another thread runs: a REPLACE's holder makes no fault of its own on the range it holds, NR6)
+    debug_assert!(
+        holder != Some(node.tid()),
+        "a thread waits for its own call"
+    );
     let Some(head) = space.op_sleepers(token) else {
         return ksys::spaceop::Entered::NoWalk;
     };
@@ -246,13 +255,25 @@ pub(super) fn count_adopted(_n: u32) {
     SPACEOP_ADOPTED.fetch_add(u64::from(_n), Ordering::Relaxed);
 }
 
-/// The counters for `debug_stat` 420, 421 and 422 (0 in the production kernel).
+/// A REPLACE call ended having made `passes` clearing passes (`debug_stat` 426 and 427; test kernels only).
+#[inline(always)]
+pub(super) fn count_replace(_passes: u32) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        REPLACE_CALLS.fetch_add(1, Ordering::Relaxed);
+        REPLACE_PASSES.fetch_add(u64::from(_passes), Ordering::Relaxed);
+    }
+}
+
+/// The counters for `debug_stat` 420, 421, 422, 426 and 427 (0 in the production kernel).
 pub(super) fn stat(which: u64) -> u64 {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
         match which {
             420 => SPACEOP_LINKED.load(Ordering::Relaxed),
             421 => SPACEOP_JOINS.load(Ordering::Relaxed),
+            426 => REPLACE_CALLS.load(Ordering::Relaxed),
+            427 => REPLACE_PASSES.load(Ordering::Relaxed),
             _ => SPACEOP_ADOPTED.load(Ordering::Relaxed),
         }
     }

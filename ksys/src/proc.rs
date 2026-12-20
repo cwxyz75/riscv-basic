@@ -2144,23 +2144,26 @@ pub struct ReplaceCall {
     /// How many dying regions of a killed unmapper it adopted (NR5): the kernel counts them for the suite's positive control.
     pub adopted: u32,
     cursor: u64,
-    /// The target's `refaults` when the clearing pass began: a fault that mapped a page of the range since makes the pass start again.
-    seen: u64,
-    restarts: u32,
+    /// The clearing passes the call has begun (NR6: the range is reserved, so nothing maps into it while the pass runs and it is made once: 1 at the end; the suite
+    /// reads it back through `debug_stat`).
+    passes: u32,
 }
 
-/// How many times a replacement's clearing pass starts again because a sibling faulted pages of the range back in, before the call gives up with
-/// RETRY (nothing changed: call again).
-pub const REPLACE_RESTARTS: u32 = 8;
+impl ReplaceCall {
+    /// How many clearing passes the call has made (always 1 once it has taken a step: the pass never starts again).
+    pub fn passes(&self) -> u32 {
+        self.passes
+    }
+}
 
 /// The status of a refusal of the regions of a replacement.
 fn replace_status(x: kcore::aspace::RegionError) -> Status {
     match x {
         kcore::aspace::RegionError::Quota => Status::Quota,
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
-        // (a sibling mapped into a hole of the range: the end's, which the caller starts again; NR6. A call held off by another call's operation: the caller has posted
-        // the need and the kernel makes the call again, `process_replace_begin`)
-        kcore::aspace::RegionError::Busy | kcore::aspace::RegionError::Held => Status::Retry,
+        // (a call held off by another call's operation, or by a range another REPLACE reserves: the caller has posted the need and the kernel makes the call again,
+        // `process_replace_begin`)
+        kcore::aspace::RegionError::Held => Status::Retry,
         kcore::aspace::RegionError::Wide => Status::TooBig,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
@@ -2257,15 +2260,14 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
         token,
         adopted,
         cursor: a[2],
-        seen: space.refaults(),
-        restarts: 0,
+        passes: 0,
     })
 }
 
 /// One step of a replacement's clearing: a batch of the range's translations dropped, and every hart's cached ones with them before the locks go
-/// (TLB2: the frames stay with the old regions' VMOs until the end, which gives them back). `Ok(true)` when the pass reached the end of the range with no
-/// page faulted back in since it began; a fault that mapped one starts the pass again (RETRY after `REPLACE_RESTARTS`). A target that ended is
-/// BAD_STATE (its teardown takes its regions).
+/// (TLB2: the frames stay with the old regions' VMOs until the end, which gives them back). `Ok(true)` when the pass reached the end of the range. **The pass is
+/// made once** (NR6): the range is reserved and its regions held, so a map, a clone or a fault that meets it waits for the REPLACE's end, and nothing is mapped
+/// there while the pass runs. A target that ended is BAD_STATE (its teardown takes its regions).
 pub fn process_replace_step<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
     call: &mut ReplaceCall,
@@ -2282,13 +2284,8 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     } = c;
     target_live(*procs, spaces, &mut **mem, call.tpid)?;
     let (cell, space) = spaces.parts(call.tpid);
-    if space.refaults() != call.seen {
-        call.restarts = call.restarts.saturating_add(1);
-        if call.restarts > REPLACE_RESTARTS {
-            return Err(Status::Retry);
-        }
-        call.cursor = call.start;
-        call.seen = space.refaults();
+    if call.passes == 0 {
+        call.passes = 1;
     }
     let cleared = space.replace_clear_step(
         mem.mm(),
@@ -2306,23 +2303,20 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
 
 /// The end of a replacement, in one section: the checks of the mapping again and every check of the swap (`AddressSpace::replace_prepare_in`), then
 /// the new region's page tables built and charged (those of the old regions serve it, so a replacement of what was mapped builds few or none; J6, OD201:
-/// the last thing that can fail), then the swap, which cannot (`AddressSpace::replace_swap_in`). `None`: a page of the range was faulted back in since
-/// the clearing pass began (go back to `process_replace_step`). `Some(Err)`: refused, nothing of the end changed (no table was built); the caller then
+/// the last thing that can fail), then the swap, which cannot (`AddressSpace::replace_swap_in`). No page of the range was mapped since the clearing pass (NR6: the
+/// range is reserved, and a fault on it waits for this call's end). `Err`: refused, nothing of the end changed (no table was built); the caller then
 /// calls `process_replace_abort`.
 pub fn process_replace_end<M: PhysMem, X: Machine>(
     c: &mut impl AsCall<M, X>,
     a: &[u64; 6],
     call: &ReplaceCall,
-) -> Option<Result<(), Status>> {
+) -> Result<(), Status> {
     let c = &mut c.call();
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let (tpid, vid, perms, max_perms, koid) = match replace_check(c, a) {
-        Ok(x) => x,
-        Err(s) => return Some(Err(s)),
-    };
+    let (tpid, vid, perms, max_perms, koid) = replace_check(c, a)?;
     if tpid != call.tpid {
-        return Some(Err(Status::BadState));
+        return Err(Status::BadState);
     }
     replace_swap(c, call, (vid, koid, a[3] / 4096), (perms, max_perms))
 }
@@ -2335,21 +2329,15 @@ fn replace_swap<M: PhysMem, X: Machine>(
     call: &ReplaceCall,
     what: (kcore::aspace::VmoRef, u64, u64),
     perms: (Perms, Perms),
-) -> Option<Result<(), Status>> {
+) -> Result<(), Status> {
     let Some(job) = c
         .procs
         .job_of(call.tpid)
         .filter(|_| c.spaces.holds(call.tpid))
     else {
-        return Some(Err(Status::BadState));
+        return Err(Status::BadState);
     };
-    replace_swap_in(
-        (&mut *c.spaces, &mut *c.mem, &mut *c.machine),
-        job,
-        call,
-        what,
-        perms,
-    )
+    replace_swap_in((&mut *c.spaces, &mut *c.mem), job, call, what, perms)
 }
 
 /// `replace_swap_in`'s prepare: the swap's checks (`AddressSpace::replace_prepare_in`), then the policy's own check again (T384), in the section that swaps the new region
@@ -2399,26 +2387,25 @@ fn replace_policy<M: PhysMem>(
 /// `replace_swap` once the target's job is known (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
 #[inline(never)]
-fn replace_swap_in<M: PhysMem, X: Machine>(
-    (spaces, mem, machine): (&mut crate::Spaces, &mut dyn MemAccess<M>, &mut X),
+fn replace_swap_in<M: PhysMem>(
+    (spaces, mem): (&mut crate::Spaces, &mut dyn MemAccess<M>),
     job: JobId,
     call: &ReplaceCall,
     (vid, koid, vmo_page): (kcore::aspace::VmoRef, u64, u64),
     (perms, max_perms): (Perms, Perms),
-) -> Option<Result<(), Status>> {
-    if call.cursor < call.end || !replace_reclear(spaces, &mut *mem, &mut *machine, call) {
-        return None;
-    }
+) -> Result<(), Status> {
+    // (the clearing pass reached the end of the range, and nothing was mapped in it since: NR6)
+    debug_assert!(
+        call.cursor >= call.end,
+        "a replacement's end before its clearing pass reached the end of the range"
+    );
     let space = spaces.get_mut(call.tpid);
-    let fam = match replace_prepare(space, &mut *mem, (job, call), (vid, vmo_page, perms)) {
-        Ok(f) => f,
-        Err(s) => return Some(Err(s)),
-    };
+    let fam = replace_prepare(space, &mut *mem, (job, call), (vid, vmo_page, perms))?;
     // (T297, OD201: the tables the new region is touched through, built and charged after every check and before anything of the swap, all or
     // nothing; a large mapping's were built in slices before the call began, and only a table a sibling's unmap freed since is missing)
     if let Err(x) = replace_tables(space, &mut *mem, job, call, (vid, vmo_page)) {
         space.replace_unprepare_in(&mut *mem, vid, fam);
-        return Some(Err(region_status(x)));
+        return Err(region_status(x));
     }
     // (the swap cannot fail; it merges with a neighbour that agrees, at the edges)
     space.replace_swap_in(
@@ -2427,58 +2414,7 @@ fn replace_swap_in<M: PhysMem, X: Machine>(
         (vid, koid, vmo_page, fam),
         (perms, max_perms),
     );
-    Some(Ok(()))
-}
-
-/// `replace_swap`'s second pass (OD322): the end lets the target's lock go for the handles' objects, which come before it (OSP4 part 2), and a sibling
-/// reading the range faults a page back in while it is let go, every time, so a clearing pass in a section of its own never ends clean. What came back
-/// is cleared here, under the lock that is then held to the swap, with every hart's cached translations before the swap gives the old frames back: the
-/// windows those faults mapped in (`AddressSpace::refaulted_window`: at most `REFAULT_RING`, each a fault-around window or a block's slot, whatever the
-/// range's size), or, when more came, the range from its start within one step's budget. `false`: what came back was not all cleared (more than the
-/// ring, over a range longer than a step), and the call goes back to the steps. A frame of its own (KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: each window is clipped to the range, lo < hi
-#[inline(never)]
-fn replace_reclear<M: PhysMem, X: Machine>(
-    spaces: &mut crate::Spaces,
-    mem: &mut dyn MemAccess<M>,
-    machine: &mut X,
-    call: &ReplaceCall,
-) -> bool {
-    let (cell, space) = spaces.parts(call.tpid);
-    if space.refaults() == call.seen {
-        return true;
-    }
-    // (the windows the faults since the pass began mapped in, when the space remembers them all, `REFAULT_RING`, whatever the range's size; else
-    // the range from its start, one step's budget)
-    let n = space.refaulted_since(call.seen);
-    let mut clean = true;
-    let mut cleared = 0;
-    for i in 0..n.unwrap_or(1) {
-        let (lo, hi) = match n {
-            Some(_) => {
-                let (lo, hi) = space.refaulted_window(call.seen, i);
-                (lo.max(call.start), hi.min(call.end))
-            }
-            None => (call.start, call.end),
-        };
-        if lo >= hi {
-            continue;
-        }
-        let mut cursor = lo;
-        let budget = ((hi - lo) / 4096).min(UNMAP_STEP_PTES);
-        cleared += space.replace_clear_step(
-            mem.mm(),
-            &mut cursor,
-            hi,
-            budget,
-            budget.saturating_mul(kcore::aspace::SCAN_PER_PTE),
-        );
-        clean &= cursor >= hi;
-    }
-    if cleared > 0 {
-        machine.shootdown_of_call((cell, space), nr::PROCESS_MAP);
-    }
-    clean
+    Ok(())
 }
 
 /// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).
@@ -2558,11 +2494,8 @@ fn replace_run<M: PhysMem, X: Machine>(
     let r = loop {
         match process_replace_step(c, &mut call) {
             Ok(false) => continue,
-            Ok(true) => {}
+            Ok(true) => break process_replace_end(c, a, &call),
             Err(s) => break Err(s),
-        }
-        if let Some(r) = process_replace_end(c, a, &call) {
-            break r;
         }
     };
     if r.is_err() {
@@ -3181,13 +3114,28 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     ) {
         return Err(Status::Retry);
     }
-    map_commit(
+    c.spaces.get_mut(tpid).take_refused_by();
+    let r = map_commit(
         (tjob, c.spaces.get_mut(tpid)),
         &mut *c.mem,
         caller_job,
         at,
         (how.0, how.1, how.2, prebuilt.is_some()),
-    )
+    );
+    if r == Err(Status::Retry) {
+        post_reserved(c, tpid);
+    }
+    r
+}
+
+/// A mapping or a clone refused for a range a REPLACE reserves (NR6, `RegionError::Held`): the need to wait for the REPLACE's end is posted, as an unmap's is (NR5).
+/// Nothing is posted for another RETRY (`refused_by` was cleared before the call). A frame of its own (KT13).
+#[inline(never)]
+fn post_reserved<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, tpid: u64) {
+    let t = c.spaces.get_mut(tpid).take_refused_by();
+    if t != 0 {
+        c.machine.held_off(tpid, t);
+    }
 }
 
 /// `process_map`'s handles: the target process, the VMO and the most the mapping may be raised to, the caller's job, and the VMO object's koid
@@ -3377,6 +3325,8 @@ fn map_region_made<M: PhysMem>(
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
+            // (NR6: the range is one a REPLACE reserves: the caller posts the need, and the kernel makes the call again after the REPLACE's end)
+            kcore::aspace::RegionError::Held => Status::Retry,
             _ => Status::InvalidArgs,
         });
     }
@@ -4642,6 +4592,8 @@ fn clone_place<M: PhysMem>(
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
+            // (NR6, as `map_region_made`)
+            kcore::aspace::RegionError::Held => Status::Retry,
             _ => Status::InvalidArgs,
         });
     }
@@ -4670,11 +4622,16 @@ fn clone_map<M: PhysMem, X: Machine>(
     (map_vmo, map_page, child): (kcore::aspace::VmoRef, u64, Option<kcore::aspace::VmoRef>),
 ) -> Result<(), Status> {
     let CallCtx {
-        procs, mem, spaces, ..
+        procs,
+        mem,
+        spaces,
+        machine,
+        ..
     } = c;
     let tjob = procs.job_of(tpid).ok_or(Status::BadState)?;
     let target = spaces.get_mut(tpid);
     target.set_region_limit(mem.ledger().at(|j| j.region_limit(tjob)));
+    target.take_refused_by();
     let undo = |mem: &mut dyn MemAccess<M>| {
         if let Some(c) = child {
             let f = mem.fam(c);
@@ -4697,6 +4654,13 @@ fn clone_map<M: PhysMem, X: Machine>(
         (vaddr, target_job, map_vmo, map_page, prebuilt),
     ) {
         undo(&mut **mem);
+        if x == Status::Retry {
+            // (NR6: the range is one a REPLACE reserves: the kernel waits for its end and makes the call again)
+            let t = target.take_refused_by();
+            if t != 0 {
+                machine.held_off(tpid, t);
+            }
+        }
         return Err(x);
     }
     target.merge_near_in(mem, vaddr, end);

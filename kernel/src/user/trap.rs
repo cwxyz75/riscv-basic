@@ -1386,7 +1386,7 @@ fn debug_stat_value(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> u64 {
         373 => return super::fence::FENCE_LINKED.load(Ordering::Relaxed),
         374 => return super::fence::FENCE_JOINS.load(Ordering::Relaxed),
         // 420 and 421 (NR5): the sleepers linked on a call's list in every space now (0 at rest), and the joins of such a list since boot
-        420..=422 => return super::spaceop::stat(a[1]),
+        420..=422 | 426 | 427 => return super::spaceop::stat(a[1]),
         // 423 to 425 (NR3, test kernels): the suite's pause between two batches of a `pager_supply` (`calls::supply_hook_stat`)
         423..=425 => return super::calls::supply_hook_stat(a[1]),
         _ => {}
@@ -1909,7 +1909,7 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
         // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
         super::calls::cow_sync_fault();
         if let Some(need) = pager_need {
-            super::fence::wait(need);
+            fenced_wait(need);
         }
         return;
     }
@@ -1951,6 +1951,21 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
             cause: i64::from(status.code()) as u64,
         }),
         None => fault_or_exit(fault),
+    }
+}
+
+/// The wait of a fault that was held off (`FaultError::Fenced`): for a walk's hold on the page's VMO (the fence), or for the REPLACE that holds the range the page is
+/// in (NR6: `SpaceOp`). Either way the thread sleeps until the hold ends, lending it its priority, and the instruction is tried again. A kill ends the wait (the
+/// thread is on its way out); an interrupt does not stop a fault. A frame of its own (KT13).
+#[inline(never)]
+fn fenced_wait(need: kcore::aspace::PagerNeed) {
+    match need.kind() {
+        kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            let _ = super::spaceop::wait(pid, token, false);
+        }
+        _ => {
+            super::fence::wait(need);
+        }
     }
 }
 
@@ -2070,9 +2085,9 @@ fn fault_in_space(
             crate::smp::flush_space(aspace, batch, true);
         });
     // (a fault a walk held off left its need, the fence's, in the session)
-    let fence = mem
-        .take_need()
-        .filter(|n| n.pager == kcore::aspace::FENCE_PAGER);
+    let fence = mem.take_need().filter(|n| {
+        n.pager == kcore::aspace::FENCE_PAGER || n.pager == kcore::aspace::SPACE_OP_PAGER
+    });
     (r, fence)
 }
 
@@ -2432,14 +2447,16 @@ fn need_restart(frame: &mut crate::trap::TrapFrame) -> bool {
         // (NR5, OD419: an unmap, a protect or a REPLACE held off by another call in flight on the space: the thread sleeps until that call ends, lending it its
         // priority, and the call is made again, so the caller never sees the refusal. No cap, as the fence's: every round waits for a whole call, which is another
         // call's progress and bounded (KW1). An interrupt of the waiter answers INTERRUPTED, nothing of the call having happened; a kill ends the thread)
-        kcore::aspace::NeedKind::SpaceOp { pid, token } => match super::spaceop::wait(pid, token) {
-            super::spaceop::Waited::Remake => true,
-            super::spaceop::Waited::Interrupted => {
-                status_ret(frame, Status::Interrupted);
-                false
+        kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            match super::spaceop::wait(pid, token, true) {
+                super::spaceop::Waited::Remake => true,
+                super::spaceop::Waited::Interrupted => {
+                    status_ret(frame, Status::Interrupted);
+                    false
+                }
+                super::spaceop::Waited::Killed => false,
             }
-            super::spaceop::Waited::Killed => false,
-        },
+        }
         kcore::aspace::NeedKind::Fence => super::fence::wait(need),
         // (NR1: the page is waited for with no lock held, and nothing the call did is undone: it changed nothing before it met the page. `Ok`: the page was
         // supplied (or the wait was cut short by a kill, which ends the thread), look again; `Err`: the pager's failure, or the interrupt that ended the wait)

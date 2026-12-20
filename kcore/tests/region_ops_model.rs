@@ -84,25 +84,25 @@ fn replace(
         .unwrap();
     let mut free = mm.db.free_count();
     let mut cursor = start;
-    let mut seen = a.refaults();
-    let mut passes = 0;
     loop {
-        if a.refaults() != seen {
-            cursor = start;
-            seen = a.refaults();
-            passes += 1;
-            assert!(passes < 50, "the clearing ends");
-        }
         let _ = a.replace_clear_step(mm, &mut cursor, end, 2, 64);
         // (a step only drops translations: the frames stay with the old regions' VMOs until the swap)
         assert_eq!(mm.db.free_count(), free, "a clearing step frees no frame");
-        // a sibling touches the range now and then: it sees the old mapping (a fault in a no-access page is refused and maps nothing)
+        // a sibling touches the range now and then: a page that is mapped is read as it was, and one that is not waits for the replacement (NR6: the fault is
+        // refused, with the replacement's end as its need, and maps nothing, so the clearing pass is never started again)
         if rng.chance(20) {
             let p = s + rng.below(n);
-            let _ = a.handle_fault(mm, vmos, jobs, BASE + p * PAGE, Access::Read);
+            let r = a.handle_fault(mm, vmos, jobs, BASE + p * PAGE, Access::Read);
+            if r == Err(FaultError::Fenced) {
+                let need = vmos.take_need().expect("a held fault posts its need");
+                assert!(matches!(
+                    need.kind(),
+                    kcore::aspace::NeedKind::SpaceOp { token: t, .. } if t == token
+                ));
+            }
             free = mm.db.free_count();
         }
-        if cursor >= end && a.refaults() == seen {
+        if cursor >= end {
             break;
         }
     }
@@ -781,11 +781,11 @@ fn a_replacement_at_the_region_limit_and_over_a_busy_range_changes_nothing() {
     vmos.audit_maps(&[&a]).unwrap();
 }
 
-/// T306 (review): a replacement swaps only the regions it marked. A sibling maps into a hole of the range while the first replacement clears, a second
-/// replacement marks that mapping; the first one's end is then `Busy` (it would take the second's region), and the first's abort leaves the second's
-/// mark alone; the second ends as usual.
+/// NR6 (T306 review, OD419): a replacement reserves its whole range, holes and all. A sibling's map into a hole of the range is refused with the replacement's token
+/// (it waits for the end and is judged against what the replacement left: after the swap the range is one region, so the map is an overlap), a second replacement
+/// over the hole waits for the first as well, and an unmap or a fault on the range meets the first's regions.
 #[test]
-fn a_replacement_swaps_and_puts_back_only_the_regions_it_marked() {
+fn a_map_into_a_hole_of_a_replaced_range_waits_for_the_replacement() {
     let mut mm = Mm {
         db: FrameDb::new(2000, 50),
         mem: FakeMem::default(),
@@ -795,102 +795,65 @@ fn a_replacement_swaps_and_puts_back_only_the_regions_it_marked() {
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let id = vmos.create(&mut jobs, 8).id;
     let rw = pm(true, true, false);
-    let vr_28456 = vmos.vr(id);
-    a.map_region(&mut vmos, BASE, 2, vr_28456, 0, rw).unwrap();
-    // the first replacement: pages 0..4, of which 2..4 is a hole
+    let vr = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 2, vr, 0, rw).unwrap();
+    // the replacement: pages 0..4, of which 2..4 is a hole
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     let first = a.replace_begin_in(&mut mem, BASE, 4 * PAGE).unwrap();
     let mut cursor = BASE;
     a.replace_clear_step(&mut mm, &mut cursor, BASE + 4 * PAGE, 64, 4096);
-    let vr_28900 = vmos.vr(id);
-    // a sibling maps into the hole, touches it, and replaces it
-    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, vr_28900, 4, rw)
-        .unwrap();
-    let _ = a.handle_fault(
-        &mut mm,
-        &mut vmos,
-        &mut jobs,
-        BASE + 2 * PAGE,
-        Access::Write,
-    );
-    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
-    let second = a
-        .replace_begin_in(&mut mem, BASE + 2 * PAGE, 2 * PAGE)
-        .unwrap();
-    assert_ne!(first, second);
-    let mut cursor = BASE + 2 * PAGE;
-    a.replace_clear_step(&mut mm, &mut cursor, BASE + 4 * PAGE, 64, 4096);
-    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
-    let ro = pm(true, false, false);
+    // a sibling's map into the hole, a map that reaches into the range from outside, and a map beside it: the first two wait, the last does not
+    let vr = vmos.vr(id);
     assert_eq!(
-        finish(&mut a, &mut mem, (BASE, 4 * PAGE, first), (id, 0), (ro, rw)),
-        Err(RegionError::Busy),
-        "the first replacement does not take the second's region"
-    );
-    a.replace_abort_in(&mut mem, (BASE, BASE + 4 * PAGE), first);
-    // the second's mark is still there: an unmap of its range waits
-    assert_eq!(
-        a.unmap_region_begin(BASE + 2 * PAGE),
+        a.map_region(&mut vmos, BASE + 2 * PAGE, 2, vr, 4, rw),
         Err(RegionError::Held)
     );
-    assert_eq!(a.refused_by(), second);
-    finish(
-        &mut a,
-        &mut mem,
-        (BASE + 2 * PAGE, 2 * PAGE, second),
-        (id, 6),
-        (ro, rw),
-    )
-    .unwrap();
-    let r = a.region_at_or_after(BASE + 2 * PAGE).unwrap();
-    assert_eq!((r.start, r.pages, r.vmo_page), (BASE + 2 * PAGE, 2, 6));
-    let r = a.region_at_or_after(BASE).unwrap();
+    assert_eq!(a.refused_by(), first);
     assert_eq!(
-        (r.start, r.pages, r.perms),
-        (BASE, 2, rw),
-        "the first range's old region, as it was"
+        a.map_region(&mut vmos, BASE + 3 * PAGE, 3, vr, 4, rw),
+        Err(RegionError::Held)
     );
+    assert_eq!(a.take_refused_by(), first);
+    a.map_region(&mut vmos, BASE + 4 * PAGE, 2, vr, 4, rw)
+        .expect("a map beside the range is not held off");
+    assert_eq!(a.region_count(), 2);
+    // a second replacement over the hole waits for the first as well
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(
+        a.replace_begin_in(&mut mem, BASE + 2 * PAGE, 2 * PAGE),
+        Err(RegionError::Held)
+    );
+    assert_eq!(a.refused_by(), first);
+    // a fault on a page of the region it holds waits too, and maps nothing
+    let r = a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read);
+    assert_eq!(r, Err(FaultError::Fenced));
+    let need = vmos.take_need().expect("the need is posted");
+    assert!(matches!(
+        need.kind(),
+        kcore::aspace::NeedKind::SpaceOp { token, .. } if token == first
+    ));
+    assert!(
+        a.table().next_mapped(&mm, BASE, BASE + 4 * PAGE).is_none(),
+        "the held fault mapped nothing"
+    );
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let ro = pm(true, false, false);
+    finish(&mut a, &mut mem, (BASE, 4 * PAGE, first), (id, 0), (ro, rw)).unwrap();
+    // after the swap the range is one region: the sibling's map is judged against it
+    let vr = vmos.vr(id);
+    assert_eq!(
+        a.map_region(&mut vmos, BASE + 2 * PAGE, 2, vr, 4, rw),
+        Err(RegionError::Overlap)
+    );
+    let r = a.region_at_or_after(BASE).unwrap();
+    assert_eq!((r.start, r.pages, r.perms), (BASE, 4, ro));
     vmos.audit_maps(&[&a]).unwrap();
 }
 
-/// T306 (review, X4): a replacement takes at most `REPLACE_MAX_OLD` regions in its one swapping section; over more it is TOO_BIG before anything
-/// changes.
+/// NR6 (T306 review, M9): after a replacement's abort the range is free again, and the regions are the minimal cover: a map into the hole that waited is made, and
+/// merges with the old region where it agrees.
 #[test]
-fn a_replacement_over_too_many_regions_is_refused() {
-    use kcore::aspace::REPLACE_MAX_OLD;
-    let mut mm = Mm {
-        db: FrameDb::new(2000, 50),
-        mem: FakeMem::default(),
-    };
-    let mut vmos = Vmos::new();
-    let mut jobs = Jobs::new();
-    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let id = vmos.create(&mut jobs, 4).id;
-    let rw = pm(true, true, false);
-    let n = REPLACE_MAX_OLD as u64 + 1;
-    for i in 0..n {
-        let vr_31104 = vmos.vr(id);
-        a.map_region(&mut vmos, BASE + i * 2 * PAGE, 1, vr_31104, 0, rw)
-            .unwrap();
-    }
-    let before = a.regions_info();
-    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
-    assert_eq!(
-        a.replace_begin_in(&mut mem, BASE, n * 2 * PAGE),
-        Err(RegionError::Wide)
-    );
-    assert_eq!(a.regions_info(), before, "nothing changed");
-    let t = a
-        .replace_begin_in(&mut mem, BASE, (n - 1) * 2 * PAGE)
-        .unwrap();
-    a.replace_abort_in(&mut mem, (BASE, BASE + (n - 1) * 2 * PAGE), t);
-    assert_eq!(a.regions_info(), before, "the abort put everything back");
-}
-
-/// T306 (review, M9): a sibling maps the next pages of the same VMO into a hole beside a replacing region (no merge then); the replacement's end
-/// is `Busy` and its abort merges the two, so the regions are the minimal cover again.
-#[test]
-fn an_abandoned_replacement_merges_what_a_sibling_mapped_beside_it() {
+fn an_abandoned_replacement_frees_its_range_for_a_map_that_waited() {
     let mut mm = Mm {
         db: FrameDb::new(2000, 50),
         mem: FakeMem::default(),
@@ -900,21 +863,25 @@ fn an_abandoned_replacement_merges_what_a_sibling_mapped_beside_it() {
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     let id = vmos.create(&mut jobs, 8).id;
     let rw = pm(true, true, false);
-    let vr_32325 = vmos.vr(id);
-    a.map_region(&mut vmos, BASE, 2, vr_32325, 0, rw).unwrap();
+    let vr = vmos.vr(id);
+    a.map_region(&mut vmos, BASE, 2, vr, 0, rw).unwrap();
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     let t = a.replace_begin_in(&mut mem, BASE, 4 * PAGE).unwrap();
-    let vr_32532 = vmos.vr(id);
-    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, vr_32532, 2, rw)
-        .unwrap();
-    assert_eq!(a.region_count(), 2, "no merge with a replacing region");
-    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let vr = vmos.vr(id);
     assert_eq!(
-        finish(&mut a, &mut mem, (BASE, 4 * PAGE, t), (id, 4), (rw, rw)),
-        Err(RegionError::Busy)
+        a.map_region(&mut vmos, BASE + 2 * PAGE, 2, vr, 2, rw),
+        Err(RegionError::Held)
     );
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     a.replace_abort_in(&mut mem, (BASE, BASE + 4 * PAGE), t);
-    assert_eq!(a.region_count(), 1, "the abort merged them");
+    assert_eq!(a.region_count(), 1);
+    // (the reservation went with the abort: the same map is made now)
+    let vr = vmos.vr(id);
+    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, vr, 2, rw)
+        .expect("the range is free after the abort");
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    a.merge_near_in(&mut mem, BASE + 2 * PAGE, BASE + 4 * PAGE);
+    assert_eq!(a.region_count(), 1, "the map merged with the old region");
     let r = a.region_at_or_after(BASE).unwrap();
     assert_eq!((r.start, r.pages, r.vmo_page), (BASE, 4, 0));
     vmos.audit_maps(&[&a]).unwrap();
@@ -1065,11 +1032,10 @@ fn a_vmo_written_under_the_policy_stays_written_and_is_not_claimed_while_it_exec
 }
 
 /// NR5 (review finding 3): a killed unmapper's regions are orphans (dying, held by no live operation). A REPLACE that adopts them is one of the old mappings it
-/// swaps, and a sibling sees **the old mapping until the swap**, as for any mapping a REPLACE takes: a fault there is served (the unmapper's call never returned, so
-/// nobody was told the range was gone). If the REPLACE aborts they are orphans again (dying: a fault is refused), and what the faults mapped meanwhile is taken by
-/// the next unmap, which gives every frame back.
+/// swaps. A sibling's fault on it waits for the REPLACE's end, as for any mapping a REPLACE takes (NR6; the unmapper's call never returned, so nobody was told the
+/// range was gone). If the REPLACE aborts they are orphans again (dying: a fault is refused), and the next unmap takes them and gives every frame back.
 #[test]
-fn an_adopted_orphan_is_served_as_the_old_mapping_and_is_an_orphan_again_after_an_abort() {
+fn a_fault_on_an_adopted_orphan_waits_and_it_is_an_orphan_again_after_an_abort() {
     let mut mm = Mm {
         db: FrameDb::new(2000, 50),
         mem: FakeMem::default(),
@@ -1102,11 +1068,12 @@ fn an_adopted_orphan_is_served_as_the_old_mapping_and_is_an_orphan_again_after_a
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     a.replace_begin_op_in(&mut mem, BASE, 3 * PAGE, token)
         .unwrap();
-    assert!(
-        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + PAGE, Access::Read)
-            .is_ok(),
-        "the old mapping is served until the swap"
+    assert_eq!(
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + PAGE, Access::Read),
+        Err(FaultError::Fenced),
+        "a fault on the adopted mapping waits for the REPLACE"
     );
+    assert!(vmos.take_need().is_some());
     // it aborts: the regions are orphans again, and a fault is refused
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     a.replace_abort_in(&mut mem, (BASE, BASE + 3 * PAGE), token);
@@ -1117,7 +1084,7 @@ fn an_adopted_orphan_is_served_as_the_old_mapping_and_is_an_orphan_again_after_a
             .is_err(),
         "an orphan again"
     );
-    // the next unmap takes the orphans, with the page the fault mapped
+    // the next unmap takes the orphans
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     a.unmap_range_in(&mut mem, BASE, 3 * PAGE).unwrap();
     let mut gone = Gone::new();
