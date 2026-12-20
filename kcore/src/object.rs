@@ -3140,9 +3140,10 @@ impl<T: Object> Cx<'_, T> {
     #[inline(never)]
     fn destroy_doomed(&mut self, id: ObjId, taken: Taken<T>) {
         let peer = taken.0.peer();
+        let mut taken = Some(taken);
         let Cx { reach, dying, ans } = self;
         reach.env(ans, |e| {
-            dying.begin(e, id, taken);
+            dying.begin(e, id, &mut taken);
             if let Some(peer) = peer {
                 dying.tell_peer(e, peer);
             }

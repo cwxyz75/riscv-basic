@@ -302,10 +302,18 @@ int files_test(const char *dir) {
     ok = 1;
     for (int i = 0; i < 40; i++) {
         int f = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-        ok &= f >= 0 && write(f, &i, sizeof i) == sizeof i;
+        int e1 = errno;
+        int a = f >= 0 && write(f, &i, sizeof i) == sizeof i;
+        int e2 = errno;
         int got = -1;
-        ok &= pread(f, &got, sizeof got, 0) == sizeof got && got == i;
-        ok &= close(f) == 0 && unlink(path) == 0;
+        int b = pread(f, &got, sizeof got, 0) == sizeof got && got == i;
+        int e3 = errno;
+        int c = close(f) == 0;
+        int e4 = errno;
+        int d = unlink(path) == 0;
+        /* (a failure says which call failed and with what errno: the line is on the machine's transcript only when a call failed, where the host's has none) */
+        if (!(a && b && c && d)) printf("DIAG i=%d f=%d a=%d b=%d c=%d d=%d got=%d errno %d %d %d %d %d\n", i, f, a, b, c, d, got, e1, e2, e3, e4, errno);
+        ok &= a && b && c && d;
     }
     check(ok, "forty files made, read, closed and removed");
     printf("files: %d failures\n", failures);
