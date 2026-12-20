@@ -1173,7 +1173,7 @@ struct Vmo {
     /// maps it executable (`Vmos::code_written`).
     code_written: bool,
     /// Some VMO below this one (a child, or a node over which one hangs) was made executable under the code-creation policy (T384): it shows this VMO's pages that it has not
-    /// written itself, so a write here would change what it runs. Set once, on every ancestor within `mapwalk::WALK_BUDGET` links, by `Vmos::claim_code_exec`, and cleared by
+    /// written itself, so a write here would change what it runs. Set once, on every ancestor within `mapwalk::WALK_BUDGET` links, by `Vmos::note_exec_view` (an executable mapping, a raise or a clone of a VMO below it, in any job), and cleared by
     /// nothing; `Vmos::claim_code_write` is refused while it is set.
     exec_view: bool,
     /// A shallow SNAPSHOT's pending copy (VID5, `Pend`): `Source` for the source (a reference of the walk's is held on it, and a write to it is held off until the copy is made),
@@ -4105,7 +4105,8 @@ impl Vmos {
     }
 
     /// A job under the code-creation policy (`abi::deny::MAKE_EXEC`) makes VMO `id` executable: an X mapping, or a raise to X (T384). Refused (`false`, nothing changed) when
-    /// the VMO or any ancestor of it was written under the policy (`code_written`: a child shows its ancestors' bytes), or when the chain is longer than
+    /// the VMO or any ancestor of it was written under the policy (`code_written`: a child shows its ancestors' bytes) or is mapped writable now (`write_maps`, a mapping
+    /// made before the bit included), or when the chain is longer than
     /// `mapwalk::WALK_BUDGET` links (the bound of the walk; a deeper VMO is not made executable under the policy). Otherwise every ancestor gets `exec_view`, so that no job
     /// under the policy writes it any more (`claim_code_write`), and the answer is `true`. Two walks of at most `WALK_BUDGET` links in one section of the family; made at
     /// a map or a protect to execute, never at a fault. A VMO that is gone answers `true`.
@@ -12382,7 +12383,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             else {
                 return;
             };
-            mem.fam_keyed(r.vmo, r.fam).vmos.note_exec_view(r.vmo.id);
+            if !r.perms.get().exec {
+                mem.fam_keyed(r.vmo, r.fam).vmos.note_exec_view(r.vmo.id);
+            }
             at = s + r.pages * PAGE_SIZE;
         }
     }
