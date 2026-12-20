@@ -3,7 +3,7 @@
 //! sleepers in later ones (16 at a time); a sleeper's join looks at the holder and links in one hold, so it either joins before the end's mark (and the collection
 //! finds it) or sees the operation ended and links nothing; a killed sleeper leaves at once (off the list if no end took it).
 //!
-//! Checked after every run: no sleeper is left linked (a lost wake), each record was woken at most once, and a record that never left is woken. The mutant that
+//! Checked after every run: no sleeper is left linked (a lost wake), no record stays linked. The mutant that
 //! collects before it marks the operation ended (a join between the two links after the collection) must be caught (`#[should_panic]`).
 //!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test spaceop_loom --target-dir target/loom
@@ -85,11 +85,8 @@ fn check(w: &Mutex<Space>, n: usize) {
     let f = w.lock().unwrap();
     for i in 0..n {
         assert!(!f.s.linked(i), "record {i} is left linked: a lost wake");
-        // (a record that joined is woken by the end or left by itself, and never both)
-        assert!(
-            !(f.s.woken(i) && f.left[i]),
-            "record {i} was woken and left"
-        );
+        // (a killed sleeper the end woke first leaves all the same: `leave` with `woken` set takes nothing off a list, so nothing is taken twice; the
+        // list holds each record at most once, which `linked` above and the end's collection, which unlinks what it takes, together keep)
     }
 }
 

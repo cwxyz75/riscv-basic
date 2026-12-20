@@ -805,7 +805,8 @@ impl ksys::reclaim::DropSections<kmem::DirectMap> for DropStretch {
 /// What comes between two steps of a reclaim or swap-out pass (KW1).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Between {
-    /// Nothing: the idle loop's pass.
+    /// Nothing: the idle loop's pass. Its holds name no thread (NR2: it cannot be switched out, `external_trap`), so a call it keeps off sleeps without a lend; a test
+    /// that runs it from a thread (`census_reclaim_pass_has_its_own_path`) gets that too, and no more.
     Nothing,
     /// A switch point (`thread::preempt_point`, no lock held: OMM3): a page fault's pass, which takes no interrupt on top of the fault's frame.
     Switch,

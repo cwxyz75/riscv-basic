@@ -6158,7 +6158,12 @@ impl Vmos {
         count: u64,
     ) -> Result<(), VmoError> {
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
-        if s.holder.range || s.holder.walk & WALK_SUPPLYING == 0 {
+        // (a walk and a range call exclude each other, NR2: while the supplying walk is up no range call holds the VMO)
+        debug_assert!(
+            !s.holder.range,
+            "a range call holds a VMO a supplying walk holds"
+        );
+        if s.holder.walk & WALK_SUPPLYING == 0 {
             return Err(VmoError::Busy);
         }
         let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
@@ -6198,9 +6203,11 @@ impl Vmos {
         out: &mut [Pfn],
     ) -> Result<JobId, VmoError> {
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
-        if s.holder.range {
-            return Err(VmoError::Busy);
-        }
+        // (the supplying walk is up, and a range call cannot hold the VMO with it, NR2: `supply_held_ready` checked it)
+        debug_assert!(
+            !s.holder.range,
+            "a range call holds a VMO a supplying walk holds"
+        );
         if s.kind != VmoKind::Plain
             || s.pager.is_some()
             || s.parent.is_some()
@@ -9466,7 +9473,8 @@ impl Vmos {
     }
 
     /// What `range_begin` refuses before it changes anything: the kinds of VMO a range of pages cannot be taken from, a size change that is not allowed, a range outside the VMO,
-    /// a VMO held off. A frame of its own (KT13).
+    /// a VMO held off (a bare `Busy`: it posts no need, as the callers differ: `ksys::range_begin` posts it for the call with `busy_for_call`, the reclaim pass, which has
+    /// no call to make again, posts none). A frame of its own (KT13).
     #[inline(never)]
     fn range_check(
         &self,
