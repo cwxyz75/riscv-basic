@@ -1,4 +1,6 @@
+# The kernel, the home kernel and the host crates: a pinned stable (DL2, T187). User space builds on a pinned nightly (`init/rust-toolchain.toml`).
+# A pin bump is a pull request of its own.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy", "llvm-tools"]
 targets = ["riscv64gc-unknown-none-elf", "riscv64imac-unknown-none-elf", "aarch64-unknown-none"]

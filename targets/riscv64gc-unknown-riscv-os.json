@@ -1,0 +1,38 @@
+{
+  "arch": "riscv64",
+  "code-model": "medium",
+  "cpu": "generic-rv64",
+  "crt-objects-fallback": "false",
+  "crt-static-respected": true,
+  "data-layout": "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+  "dynamic-linking": true,
+  "eh-frame-header": false,
+  "emit-debug-gdb-scripts": false,
+  "features": "+m,+a,+f,+d,+c,+zicsr,+zifencei,+zba,+zbb,+zbs,+zicond,+zcb,+zicbom,+zicboz,+zihintpause,+zkt,+zimop,+zcmop,+zawrs,+v,+zvbb,+zfa",
+  "has-thread-local": true,
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "lp64d",
+  "llvm-target": "riscv64",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "riscv-os user space (RVA23U64, position-independent, PT_GNU_RELRO, packed relative relocations)",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "os": "riscv-os",
+  "panic-strategy": "abort",
+  "position-independent-executables": true,
+  "pre-link-args": {
+    "gnu-lld": ["-z", "pack-relative-relocs", "--no-relax"]
+  },
+  "relocation-model": "pic",
+  "relro-level": "full",
+  "static-position-independent-executables": true,
+  "supported-sanitizers": [
+    "shadow-call-stack",
+    "kernel-address"
+  ],
+  "target-pointer-width": 64
+}

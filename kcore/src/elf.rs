@@ -4,9 +4,12 @@
 //!
 //! * `ET_EXEC` or `ET_DYN`, 64-bit little-endian, `EM_RISCV`, version 1; no interpreter. An `ET_EXEC` has no dynamic section. An `ET_DYN` is a
 //!   **static-PIE** (HD2): link addresses start at 0, the image is placed at a base the loader chooses, and its dynamic section may hold only the
-//!   `DT_RELA` family, whose entries are all `R_RISCV_RELATIVE` and name 8-byte words inside the file bytes of the image's segments, whichever the
-//!   permissions: **the loader applies them** (`Image::relocate`) to its copy of the bytes before it maps them, so read-only data stays read-only and
-//!   the program needs no startup code of its own (KERNEL-V1-SPEC amendment 2026-11-23). No `DT_NEEDED`, no symbol relocations, no `DT_REL`/`DT_JMPREL`.
+//!   `DT_RELA` family and the `DT_RELR` family (packed relative relocations, DL2: `DT_RELR`, `DT_RELRSZ`, `DT_RELRENT`), whose entries are all
+//!   `R_RISCV_RELATIVE` (a RELR entry's addend is the word it names) and name 8-byte words inside the file bytes of **a writable segment** (and so inside
+//!   the `PT_GNU_RELRO` range, which must lie in one): **the loader applies them** (`Image::relocate`) to its copy of the bytes before it maps them, so
+//!   read-only data stays read-only and the program needs no startup code of its own (KERNEL-V1-SPEC amendment 2026-11-23, HD2 as tightened by DL2). A
+//!   relocation of a read-only segment is refused, and so is `DT_TEXTREL`: the toolchain links with `-z text`, which fails a link that would need either.
+//!   No `DT_NEEDED`, no symbol relocations, no `DT_REL`/`DT_JMPREL`. `PT_GNU_RELRO` is recorded (`Image::relro`) and must be one range inside one writable segment.
 //! * only `PT_LOAD` segments produce mappings; `PT_GNU_STACK` may not ask for an
 //!   executable stack; other program headers are ignored.
 //! * a segment must lie inside the user half, inside the file, with
@@ -25,6 +28,7 @@ const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_e551;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
@@ -129,6 +133,8 @@ pub enum ElfError {
     Dynamic,
     /// A static-PIE's relocation table is malformed, or holds a relocation that is not `R_RISCV_RELATIVE` on a word inside a segment's file bytes.
     Relocation,
+    /// A `PT_GNU_RELRO` that is not one range inside one writable segment (or a second one).
+    Relro,
     ExecStack,
     SegmentOutsideFile,
     SegmentOutsideUser,
@@ -175,7 +181,9 @@ pub struct Image {
     pub pie: bool,
     /// For a static-PIE, the bytes from the base to the end of its last segment, rounded up to a page (what one reservation must cover); 0 for `ET_EXEC`.
     pub span: u64,
-    /// For a static-PIE, its `R_RISCV_RELATIVE` relocations (checked: each word lies inside one segment's file bytes), **sorted by offset**.
+    /// `PT_GNU_RELRO`'s range as link addresses, `(start, end)`: inside one writable segment (checked); the part that is read-only once the relocations are applied.
+    pub relro: Option<(u64, u64)>,
+    /// For a static-PIE, its `R_RISCV_RELATIVE` relocations (checked: each word lies inside one writable segment's file bytes), **sorted by offset**.
     pub relocs: crate::chunkvec::ChunkVec<Reloc>, // (one per pointer in the image: in blocks of at most the stated order, OD227 point 7)
 }
 
@@ -187,6 +195,19 @@ pub struct Reloc {
 }
 
 impl Image {
+    /// The permissions a loader maps `seg` with: `seg.perms`, but **read-only when the segment lies wholly inside the `PT_GNU_RELRO` range** (DL2): the
+    /// relocations were written through the segment's VMO before it is mapped, so the relocated pointers, the GOT and the dynamic section are read-only at run
+    /// time, as RELRO says.
+    pub fn mapped_perms(&self, seg: &Segment) -> Perms {
+        let mut p = seg.perms;
+        if let Some((start, end)) = self.relro {
+            if start <= seg.vaddr && seg.vaddr.saturating_add(seg.memsz) <= end {
+                p.write = false;
+            }
+        }
+        p
+    }
+
     /// Does any relocation fall in segment `seg`'s file bytes (a search, not a pass)?
     pub fn relocs_in(&self, seg: &Segment) -> bool {
         let from = self.relocs.partition_point(|r| r.offset < seg.vaddr);
@@ -226,11 +247,13 @@ const DT_RELAENT: u64 = 9;
 const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
 const DT_DEBUG: u64 = 21;
-const DT_TEXTREL: u64 = 22;
 const DT_FLAGS: u64 = 30;
 const DT_GNU_HASH: u64 = 0x6fff_fef5;
 const DT_FLAGS_1: u64 = 0x6fff_fffb;
 const DT_RELACOUNT: u64 = 0x6fff_fff9;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+const DT_RELRENT: u64 = 37;
 const R_RISCV_RELATIVE: u64 = 3;
 /// Most bytes a static-PIE may span: what an ANYWHERE mapping can be placed in, the map arena (`MAP_ARENA_BASE` to `STACK_ARENA_BASE`, KLIM4): a larger one
 /// could never be given a place.
@@ -319,6 +342,7 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut total: u64 = 0;
     let mut dynamic: Option<(u64, u64)> = None; // (file offset, filesz) of a static-PIE's PT_DYNAMIC
+    let mut relro: Option<(u64, u64)> = None; // PT_GNU_RELRO's (vaddr, vaddr + memsz)
     for i in 0..phnum {
         let mut ph = [0u8; PHDR];
         match r.at(phoff + (i * PHDR) as u64, PHDR) {
@@ -339,6 +363,16 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
             PT_GNU_STACK => {
                 if flags & PF_X != 0 {
                     return Err(ElfError::ExecStack);
+                }
+            }
+            PT_GNU_RELRO => {
+                let (vaddr, memsz) = (u64_at(bytes, at + 16), u64_at(bytes, at + 40));
+                if memsz == 0 {
+                    continue; // (no range)
+                }
+                let end = vaddr.checked_add(memsz).ok_or(ElfError::Relro)?;
+                if relro.replace((vaddr, end)).is_some() {
+                    return Err(ElfError::Relro);
                 }
             }
             PT_LOAD => {
@@ -424,6 +458,15 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
     {
         return Err(ElfError::EntryNotExecutable);
     }
+    // PT_GNU_RELRO is what the loader will make read-only once the relocations are in: it must be part of one writable segment's memory
+    if let Some((start, end)) = relro {
+        if !segments
+            .iter()
+            .any(|s| s.perms.write && s.vaddr <= start && end <= s.vaddr.saturating_add(s.memsz))
+        {
+            return Err(ElfError::Relro);
+        }
+    }
     let span = if pie {
         segments
             .iter()
@@ -443,36 +486,57 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
         segments,
         pie,
         span,
+        relro,
         relocs,
     })
 }
 
-/// The segments' file ranges, `(vaddr, vaddr + filesz, offset)`, sorted by `vaddr` (no two segments share a page, so no two ranges overlap): where a word
-/// or a table at a link address lies in some segment's file bytes is one binary search.
-fn sorted_index(segments: &[Segment]) -> Vec<(u64, u64, u64)> {
-    let mut v: Vec<(u64, u64, u64)> = segments
+/// One segment's file bytes: `vaddr..file_end` (a link address range; `file_end` is `vaddr + filesz`), the file `offset` they start at and whether the segment is writable.
+type FileRange = (u64, u64, u64, bool);
+
+/// The segments' file ranges, sorted by `vaddr` (no two segments share a page, so no two ranges overlap): where a word or a table at a link address lies in
+/// some segment's file bytes is one binary search.
+fn sorted_index(segments: &[Segment]) -> Vec<FileRange> {
+    let mut v: Vec<FileRange> = segments
         .iter()
-        .map(|s| (s.vaddr, s.vaddr.saturating_add(s.filesz), s.offset))
+        .map(|s| {
+            (
+                s.vaddr,
+                s.vaddr.saturating_add(s.filesz),
+                s.offset,
+                s.perms.write,
+            )
+        })
         .collect();
     v.sort_unstable();
     v
 }
 
-/// The segment (from `sorted_index`) whose file bytes hold `[at, end)`: `(vaddr, offset)` of it.
-fn file_bytes_holding(index: &[(u64, u64, u64)], at: u64, end: u64) -> Option<(u64, u64)> {
-    let after = index.partition_point(|&(v, _, _)| v <= at);
-    let &(vaddr, file_end, offset) = after.checked_sub(1).and_then(|i| index.get(i))?;
-    (end <= file_end).then_some((vaddr, offset))
+/// The segment (from `sorted_index`) whose file bytes hold `[at, end)`: `(vaddr, offset, writable)` of it.
+fn file_bytes_holding(index: &[FileRange], at: u64, end: u64) -> Option<(u64, u64, bool)> {
+    let after = index.partition_point(|&(v, _, _, _)| v <= at);
+    let &(vaddr, file_end, offset, write) = after.checked_sub(1).and_then(|i| index.get(i))?;
+    (end <= file_end).then_some((vaddr, offset, write))
 }
 
-/// A static-PIE's dynamic section and relocation table (see the module comment): only the allowed tags, a table inside a loaded segment's file bytes, every
-/// entry an `R_RISCV_RELATIVE` (symbol 0) on an 8-byte word inside a writable segment.
+/// The word of a relocation at link address `at`: where it is in the file, if it is an 8-byte aligned word inside the file bytes of a **writable** segment
+/// (DL2: a read-only segment holds no relocation; the toolchain's `-z text` makes sure none is needed there). `PT_GNU_RELRO` is inside a writable segment, so
+/// its range is covered.
+fn relocatable_word(index: &[FileRange], at: u64) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    let (vaddr, offset, write) = file_bytes_holding(index, at, end)?;
+    (at.is_multiple_of(8) && write).then(|| offset.saturating_add(at.saturating_sub(vaddr)))
+}
+
+/// A static-PIE's dynamic section and relocation tables (see the module comment): only the allowed tags, tables inside a loaded segment's file bytes, every
+/// entry an `R_RISCV_RELATIVE` (symbol 0) on an 8-byte word inside a writable segment. The packed table (`DT_RELR`) is decoded into the same list, its
+/// addends read from the words themselves.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 // INVARIANT: every range is checked against the file length with checked_add before the reads; the loop counts below the table's checked size
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (as `parse`)
 fn check_relocations<S: Source + ?Sized>(
     r: &mut Reader<'_, S>,
-    index: &[(u64, u64, u64)],
+    index: &[FileRange],
     doff: u64,
     dsz: u64,
     span: u64,
@@ -482,6 +546,7 @@ fn check_relocations<S: Source + ?Sized>(
         return Err(ElfError::Dynamic);
     }
     let (mut rela, mut relasz, mut relaent) = (None::<u64>, 0u64, 24u64);
+    let (mut relr, mut relrsz, mut relrent) = (None::<u64>, 0u64, 8u64);
     let mut terminated = false;
     for i in 0..dsz / 16 {
         let mut e = [0u8; 16];
@@ -498,50 +563,143 @@ fn check_relocations<S: Source + ?Sized>(
             DT_RELA => rela = Some(val),
             DT_RELASZ => relasz = val,
             DT_RELAENT => relaent = val,
-            // (tolerated and ignored: a static link may leave an empty symbol table and its hash, the flags, the count of relative relocations, an empty `DT_DEBUG` and `DT_TEXTREL`, which only says the loader writes relocations into read-only segments, as it does)
+            DT_RELR => relr = Some(val),
+            DT_RELRSZ => relrsz = val,
+            DT_RELRENT => relrent = val,
+            // (tolerated and ignored: a static link may leave an empty symbol table and its hash, the flags, the count of relative relocations and an empty
+            // `DT_DEBUG`; `DT_TEXTREL` is not among them: it says the loader must write into read-only segments, which it does not do)
             DT_HASH | DT_GNU_HASH | DT_STRTAB | DT_SYMTAB | DT_STRSZ | DT_SYMENT | DT_FLAGS
-            | DT_FLAGS_1 | DT_RELACOUNT | DT_DEBUG | DT_TEXTREL => {}
+            | DT_FLAGS_1 | DT_RELACOUNT | DT_DEBUG => {}
             _ => return Err(ElfError::Dynamic),
         }
     }
-    if !terminated || relaent != 24 || !relasz.is_multiple_of(24) {
+    if !terminated
+        || relaent != 24
+        || !relasz.is_multiple_of(24)
+        || relrent != 8
+        || !relrsz.is_multiple_of(8)
+    {
         return Err(ElfError::Dynamic);
     }
-    let Some(rela) = rela.filter(|_| relasz > 0) else {
-        return Ok(crate::chunkvec::ChunkVec::new()); // no relocations at all: a position-independent program that needs none
-    };
-    // the table lies in the file bytes of one loaded segment (its address is a link address: a vaddr)
-    let table_end = rela.checked_add(relasz).ok_or(ElfError::Relocation)?;
-    let (seg_vaddr, seg_offset) =
-        file_bytes_holding(index, rela, table_end).ok_or(ElfError::Relocation)?;
-    let at0 = seg_offset + (rela - seg_vaddr); // (inside the file: the segment's file range was checked)
     let mut out = crate::chunkvec::ChunkVec::new();
-    for i in 0..relasz / 24 {
-        let mut e = [0u8; 24];
-        match r.at(at0 + i * 24, 24) {
-            Some(b) => e.copy_from_slice(b),
-            None => return Err(ElfError::Relocation),
+    // The packed table first: its relocations are made with a placeholder addend, which is filled from the words themselves in one ascending pass (the table
+    // and the words are read in turn, and a window of the source holds one place at a time).
+    if let Some(table) = relr.filter(|_| relrsz > 0) {
+        let at0 = table_in_file(index, table, relrsz)?;
+        let mut next = 0u64; // the word a bitmap's first bit is about
+        let mut last: Option<u64> = None; // the last word named: they go up, so no word is named twice and the list is as long as the words
+        let mut have_address = false;
+        let limit = r.src.len() / 8;
+        for i in 0..relrsz / 8 {
+            let mut e = [0u8; 8];
+            match r.at(at0 + i * 8, 8) {
+                Some(b) => e.copy_from_slice(b),
+                None => return Err(ElfError::Relocation),
+            }
+            let entry = u64_at(&e, 0);
+            if entry & 1 == 0 {
+                // an address: that word, and the bitmaps that follow are about the words after it
+                have_address = true;
+                next = entry.checked_add(8).ok_or(ElfError::Relocation)?;
+                push_packed(&mut out, &mut last, index, limit, entry)?;
+            } else if have_address {
+                // a bitmap: bit k (from 1) is the word `next + 8 * (k - 1)`; the next bitmap is about the 63 words after these
+                let (mut word, mut bits) = (next, entry >> 1);
+                next = next.checked_add(63 * 8).ok_or(ElfError::Relocation)?;
+                while bits != 0 {
+                    if bits & 1 == 1 {
+                        push_packed(&mut out, &mut last, index, limit, word)?;
+                    }
+                    bits >>= 1;
+                    word = word.checked_add(8).ok_or(ElfError::Relocation)?;
+                }
+            } else {
+                return Err(ElfError::Relocation); // (a bitmap with no address before it)
+            }
         }
-        let (r_off, info, addend) = (u64_at(&e, 0), u64_at(&e, 8), u64_at(&e, 16));
-        if info != R_RISCV_RELATIVE {
-            return Err(ElfError::Relocation); // (type 3 in the low word, symbol 0 in the high)
+        // the addends: each word's own content (the words are in file bytes of a writable segment: checked above)
+        for rel in out.iter_mut() {
+            let at = relocatable_word(index, rel.offset).ok_or(ElfError::Relocation)?;
+            let Some(w) = r.at(at, 8) else {
+                return Err(ElfError::Relocation);
+            };
+            rel.addend = u64_at(w, 0);
+            if rel.addend > span {
+                return Err(ElfError::Relocation);
+            }
         }
-        let word_end = r_off.checked_add(8).ok_or(ElfError::Relocation)?;
-        // (the word must be copied from the file, so that the loader can patch its copy; the target must be inside the image)
-        let in_file =
-            r_off.is_multiple_of(8) && file_bytes_holding(index, r_off, word_end).is_some();
-        if !in_file || addend > span {
-            return Err(ElfError::Relocation);
+    }
+    if let Some(table) = rela.filter(|_| relasz > 0) {
+        let at0 = table_in_file(index, table, relasz)?;
+        for i in 0..relasz / 24 {
+            let mut e = [0u8; 24];
+            match r.at(at0 + i * 24, 24) {
+                Some(b) => e.copy_from_slice(b),
+                None => return Err(ElfError::Relocation),
+            }
+            let (r_off, info, addend) = (u64_at(&e, 0), u64_at(&e, 8), u64_at(&e, 16));
+            if info != R_RISCV_RELATIVE {
+                return Err(ElfError::Relocation); // (type 3 in the low word, symbol 0 in the high)
+            }
+            // (the word must be copied from the file, so that the loader can patch its copy, and be in a writable segment; the target must be inside the image)
+            if relocatable_word(index, r_off).is_none() || addend > span {
+                return Err(ElfError::Relocation);
+            }
+            // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
+            out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
+            out.push(Reloc {
+                offset: r_off,
+                addend,
+            });
         }
-        // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
-        out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
-        out.push(Reloc {
-            offset: r_off,
-            addend,
-        });
     }
     sort_relocs(&mut out);
+    // (a word relocated twice, by RELA twice or by both tables, has no one meaning)
+    if out
+        .iter()
+        .zip(out.iter().skip(1))
+        .any(|(a, b)| a.offset == b.offset)
+    {
+        return Err(ElfError::Relocation);
+    }
     Ok(out)
+}
+
+/// One word of the packed table: it must be a relocatable word (in a writable segment) and above the last (so no word is named twice, and the list is no longer
+/// than the words); its addend is read afterwards.
+fn push_packed(
+    out: &mut crate::chunkvec::ChunkVec<Reloc>,
+    last: &mut Option<u64>,
+    index: &[FileRange],
+    limit: u64,
+    word: u64,
+) -> Result<(), ElfError> {
+    // (the list is no longer than the file has words: segments may name the same bytes of the file at several addresses, and 8 bytes of table name 63 words
+    // in each, so the ascending rule alone would let a small image stand for a very long list)
+    if last.is_some_and(|l| word <= l)
+        || relocatable_word(index, word).is_none()
+        || out.len() as u64 >= limit
+    {
+        return Err(ElfError::Relocation);
+    }
+    // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
+    out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
+    out.push(Reloc {
+        offset: word,
+        addend: 0,
+    });
+    *last = Some(word);
+    Ok(())
+}
+
+/// Where a relocation table of `size` bytes at link address `table` starts in the file: it lies in the file bytes of one loaded segment, whichever its
+/// permissions (the table is read, never written).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the segment's file range was checked against the file's length when it was parsed, and `table` is inside it
+fn table_in_file(index: &[FileRange], table: u64, size: u64) -> Result<u64, ElfError> {
+    let end = table.checked_add(size).ok_or(ElfError::Relocation)?;
+    let (seg_vaddr, seg_offset, _) =
+        file_bytes_holding(index, table, end).ok_or(ElfError::Relocation)?;
+    Ok(seg_offset + (table - seg_vaddr))
 }
 
 /// Sort the relocations by offset, in place (a heapsort over the vector's own `get` and `swap`: no memory of its own, and no more than `n log n` steps).

@@ -2508,7 +2508,8 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     ensure!(image != 0, "no image was fetched");
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     for _ in 0..ROUNDS {
         covered_spawn_round()?;
         covered_start_round(&parsed, &bytes)?;
@@ -12284,7 +12285,8 @@ fn launch_image_with(
     // (the image is read whole and parsed by the runtime's loader, which places a static-PIE, relocates it and maps its stack: HD2)
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let proc = if job == 0 {
         proc_create()?
     } else {
@@ -15556,7 +15558,8 @@ fn a_fork_with_100000_handles_works() -> Outcome {
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;
@@ -27946,17 +27949,34 @@ fn child_entry(p: u64) -> Result<u64, Detail> {
     if best.1 == 0 {
         return Err(detail("the child has no executable mapping"));
     }
-    Ok(best.0 + link_entry()?)
+    // (the base is where the text mapping would start were the text at link address 0: the image's first segment is no longer the text, DL2)
+    let (entry, text) = link_entry()?;
+    Ok(best.0 - text + entry)
 }
 
-fn link_entry() -> Result<u64, Detail> {
+/// The link-time entry of the program image and the link address of the executable segment it is in (DL2: lld's layout puts the headers and read-only data
+/// in a segment of their own before the text, so the text is not at link address 0).
+fn link_entry() -> Result<(u64, u64), Detail> {
     let image = IMAGE.load(Ordering::Relaxed);
     let mut eh = [0u8; 64];
     ok(
         sys::vmo_read(image, 0, eh.as_mut_ptr(), 64),
         "read the ELF header",
     )?;
-    Ok(le(&eh, 24, 8))
+    let (entry, phoff, phnum) = (le(&eh, 24, 8), le(&eh, 32, 8), le(&eh, 56, 2));
+    for i in 0..phnum {
+        let mut ph = [0u8; 56];
+        ok(
+            sys::vmo_read(image, phoff + 56 * i, ph.as_mut_ptr(), 56),
+            "read a program header",
+        )?;
+        let (kind, flags, vaddr, memsz) =
+            (le(&ph, 0, 4), le(&ph, 4, 4), le(&ph, 16, 8), le(&ph, 40, 8));
+        if kind == 1 && flags & 1 != 0 && vaddr <= entry && entry < vaddr + memsz {
+            return Ok((entry, vaddr));
+        }
+    }
+    Err(detail("the entry is in no executable segment"))
 }
 
 /// Another thread in child `p` at the program entry with start arg `arg`, on its own stack.
@@ -31654,7 +31674,8 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         ])
     };
     let before = counts()?;
-    let parsed = kcore::elf::parse(&image).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&image).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     // (the patched fields: the major word at 20 of the note, the minor word at 24, the type at 8)
     for (what, field, bytes) in [
         ("major + 1", 20usize, major.wrapping_add(1).to_le_bytes()),
@@ -53378,7 +53399,8 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let (v, base) = shared_page()?;
     let t = proc_create()?;
     // (KLIM4: the clone comes first. The image of a static-PIE and its 8 MiB stack are placed in the child by the kernel, which under `aslr=off` takes the
@@ -54969,7 +54991,8 @@ fn child_footprint() -> Result<u64, Detail> {
 fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse_source(&src).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
@@ -57931,7 +57954,8 @@ fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_va
     let image = IMAGE.load(Ordering::Relaxed);
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
-    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let parsed =
+        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;
