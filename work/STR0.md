@@ -80,8 +80,7 @@ real programs before the dirty trap exists.
 **Place in the sequence** (`docs/records/epic-sequence-2026-12-20.md`): after `falloc-core`, before `descriptors`. New code uses `falloc`'s
 types from the start. FA6 and FA7 convert what this epic leaves.
 
-**Spec amendments this epic needs:** KERNEL-V1-SPEC (streams, content size, grants, the payer of a pager page, partial success of a vectored
-write), S4-SPEC 7 (OPEN hands out a stream; `APPEND`, `DATA_VMO` and the past-the-end `WRITE` go; lock operations), FS-SPEC F5 (who pays).
+**Spec amendments: approved and made** (owner, 2026-12-20, OD437): KERNEL-V1-SPEC, S4-SPEC and FS-SPEC each end with one dated 2026-12-20. Build what they say. If a ticket and an amendment differ, stop on that part and say so: the permission covers those three texts and no further change.
 
 **Done when** `write()` makes one system call whatever the offset, on `/tmp` and on the disk; no file operation but open, stat, truncate,
 sync, locks and directory work sends a message; and D7's charge rule holds under the models.
