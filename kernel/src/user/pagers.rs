@@ -305,8 +305,8 @@ impl Drop for SwapWait {
 /// page), flush, and sleep until the pager supplies the page, fails it, dies, or this thread is killed or interrupted. **There is no deadline** (AVR1, AVR6, OD417):
 /// a request the full channel refused is written by the pager's own read, a death is the close's, and a read of a page out on swap that cannot begin ends by an
 /// event of its own (`ksys::pager::starved_entry`: its window page, a write's answer that frees a frame, NO_MEMORY at once, the call that took its slot, the
-/// area's death). `Ok` when the page was supplied (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the
-/// process, or the access is tried again); `Err` with the pager's status when the page cannot be had. The wait holds no lock.
+/// area's death). `Ok` when the page was supplied (the caller tries again) or the wait was cut short by a kill, or by an interrupt of a wait that is not `in_call` (the return to user mode ends the
+/// process, or the access is tried again); `Err` with the pager's status when the page cannot be had, or INTERRUPTED for an interrupt of a wait `in_call` (the flag is taken). The wait holds no lock.
 #[inline(never)]
 pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {

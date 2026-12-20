@@ -1404,7 +1404,11 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
                 Ok(()) => continue,
                 // (the reply is staged: the call is parked for `channel_call_resume`, as for a copy that failed, so the request that was run is not lost, NR1)
                 Err(e) => {
-                    ksys::channel_call_park(&mut cx.objs(), call);
+                    let parked = ksys::channel_call_park(&mut cx.objs(), call);
+                    debug_assert!(
+                        parked,
+                        "a reply staged for the caller could not be kept (NR1)"
+                    );
                     return Err((e, None, None));
                 }
             }
