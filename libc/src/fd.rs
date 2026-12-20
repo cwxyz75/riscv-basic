@@ -2566,6 +2566,15 @@ pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int
 
 /// `rename` on paths already bounded (see [`unlink_b`]).
 pub(crate) fn rename_b(from: &[u8], to: &[u8]) -> c_int {
+    rename_with(from, to, false)
+}
+
+/// `rename` that does not replace (`RENAME_NOREPLACE`): `EEXIST` when `to` names anything, and nothing is moved (the file protocol's `EXCLUSIVE`).
+pub(crate) fn rename_noreplace_b(from: &[u8], to: &[u8]) -> c_int {
+    rename_with(from, to, true)
+}
+
+fn rename_with(from: &[u8], to: &[u8], noreplace: bool) -> c_int {
     let table = TABLE.lock().clone();
     let place = |p: &[u8]| {
         table
@@ -2580,7 +2589,12 @@ pub(crate) fn rename_b(from: &[u8], to: &[u8]) -> c_int {
         errno::set(18); // EXDEV: the two paths are in different namespace entries
         return -1;
     }
-    match dir_view(d1).rename(&old, &new) {
+    let done = if noreplace {
+        dir_view(d1).rename_noreplace(&old, &new)
+    } else {
+        dir_view(d1).rename(&old, &new)
+    };
+    match done {
         Ok(()) => 0,
         Err(e) => fail(e),
     }

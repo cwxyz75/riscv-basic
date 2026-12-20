@@ -99,3 +99,18 @@ pub fn remapped<M: Meter>(remap: &[(u64, u64)], vmo: u64, m: &mut M) -> Option<u
         new => Some(new),
     }
 }
+
+/// The `errno` of a status a memory call of a `fork` was refused with (NR13). QUOTA is the job's limit: EAGAIN, as POSIX says of `fork`. NO_MEMORY is
+/// ENOMEM, and so are NOT_SUPPORTED (a SNAPSHOT of a LARGE VMO, T318, OD245: a large-page mapping has no child, so a private one cannot be copied: the
+/// fork has no memory for it; a shared one is cloned `SHARE` and never gets here) and TOO_BIG. ACCESS_DENIED is EACCES and INTERRUPTED EINTR. Any
+/// other status is a defect of the request or of the child's state, EINVAL: never EAGAIN, which tells the caller to try again.
+pub fn mem_errno(status: i32) -> i32 {
+    use abi::status::Status;
+    match Status::from_code(status) {
+        Some(Status::Quota) => 11,
+        Some(Status::NoMemory) | Some(Status::TooBig) | Some(Status::NotSupported) => 12,
+        Some(Status::AccessDenied) => 13,
+        Some(Status::Interrupted) => 4,
+        _ => 22,
+    }
+}

@@ -112,3 +112,20 @@ fn hostile_records_do_not_overflow() {
     let _ = f.read_dir(u64::MAX, None, 10);
     let _ = f.attr_get(u64::MAX, b"k");
 }
+
+/// NR13: the no-replace rename (the file protocol's `EXCLUSIVE` on `RENAME`) is `Exists` for a taken name and moves nothing, as memfs's is.
+#[test]
+fn a_no_replace_rename_onto_a_taken_name_is_exists_and_moves_nothing() {
+    let mut f = fs(200);
+    let a = f.create_file(0, b"a").unwrap();
+    let b = f.create_file(0, b"b").unwrap();
+    assert_eq!(
+        f.rename_noreplace(0, b"a", 0, b"b"),
+        Err(FsError::Fs(Error::Exists))
+    );
+    assert_eq!(f.lookup(0, b"a"), Ok(a));
+    assert_eq!(f.lookup(0, b"b"), Ok(b));
+    f.rename_noreplace(0, b"a", 0, b"c").unwrap();
+    assert_eq!(f.lookup(0, b"c"), Ok(a));
+    assert_eq!(f.lookup(0, b"a"), Err(FsError::Fs(Error::NotFound)));
+}

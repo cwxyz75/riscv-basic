@@ -1496,7 +1496,12 @@ impl Server {
                             file::check_link_target(&target, depth)
                                 .map_err(|_| FsError::Fs(Error::BadTarget))?;
                         }
-                        self.fs.rename(from, old_last, to, new_last)
+                        // EXCLUSIVE: the target name must be free (an existing one answers EXISTS and nothing moves)
+                        if req.flags & flags::EXCLUSIVE != 0 {
+                            self.fs.rename_noreplace(from, old_last, to, new_last)
+                        } else {
+                            self.fs.rename(from, old_last, to, new_last)
+                        }
                     });
                 let st = r.map_or_else(|e| fstat(e, new_last.len().max(old_last.len())), |_| 0);
                 self.send(rq, txid, st, 0, &[], None);

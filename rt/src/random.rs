@@ -11,8 +11,13 @@ use proto::random as pr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RandomError {
     Sys(i32),
-    /// The generator is not seeded (no entropy device): there are no bytes to give, and none are made up.
+    /// The generator **cannot** be seeded (no entropy device, or it failed to answer): there are no bytes to give, none are made up, and none will come
+    /// (NR13: a waiting read gets this only then; the C library's `EIO`).
     NotSeeded,
+    /// A read that does not wait (`fill_nowait`) found the generator not seeded yet: ask again later (the C library's `EAGAIN`).
+    Seeding,
+    /// The wait was interrupted (a signal): the C library's `EINTR`.
+    Interrupted,
     TimedOut,
     Closed,
     Garbled,
@@ -43,11 +48,25 @@ impl Random {
         core::mem::ManuallyDrop::new(self).ch
     }
 
-    /// Fill `out` (any length) with random bytes, until `deadline` (an absolute tick).
+    /// Fill `out` (any length) with random bytes, until `deadline` (an absolute tick; `u64::MAX`: no deadline). A generator that is not seeded yet answers
+    /// when it is (NR13), so this waits for the seed; `NotSeeded` is the answer only when it can never be.
     pub fn fill(&mut self, out: &mut [u8], deadline: u64) -> Result<(), RandomError> {
+        self.fill_with(out, deadline, true)
+    }
+
+    /// [`Random::fill`] that does not wait for the seed: `Seeding` at once when the generator has none yet.
+    pub fn fill_nowait(&mut self, out: &mut [u8], deadline: u64) -> Result<(), RandomError> {
+        self.fill_with(out, deadline, false)
+    }
+
+    fn fill_with(&mut self, out: &mut [u8], deadline: u64, wait: bool) -> Result<(), RandomError> {
         for chunk in out.chunks_mut(pr::MAX_READ) {
             self.txid = self.txid.wrapping_add(1);
-            let req = pr::encode_read(self.txid, chunk.len() as u16);
+            let req = if wait {
+                pr::encode_read(self.txid, chunk.len() as u16)
+            } else {
+                pr::encode_read_nowait(self.txid, chunk.len() as u16)
+            };
             let w = sys::channel_write(self.ch, req.as_ptr(), req.len(), core::ptr::null(), 0);
             if w.status != 0 {
                 return Err(if w.status == Status::PeerClosed.code() {
@@ -56,13 +75,16 @@ impl Random {
                     RandomError::Sys(w.status)
                 });
             }
+            let mut buf: Vec<u8> = alloc::vec![0u8; 8 + pr::MAX_READ];
             loop {
                 let wait =
                     sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
+                if wait.status == Status::Interrupted.code() {
+                    return Err(RandomError::Interrupted);
+                }
                 if wait.status != 0 {
                     return Err(RandomError::TimedOut);
                 }
-                let mut buf: Vec<u8> = alloc::vec![0u8; 8 + pr::MAX_READ];
                 let rd = sys::channel_read(
                     self.ch,
                     buf.as_mut_ptr(),
@@ -91,6 +113,7 @@ impl Random {
                         break;
                     }
                     pr::status::NOT_SEEDED => return Err(RandomError::NotSeeded),
+                    pr::status::SEEDING => return Err(RandomError::Seeding),
                     pr::status::NO_MEMORY => {
                         return Err(RandomError::Sys(Status::NoMemory.code()));
                     }

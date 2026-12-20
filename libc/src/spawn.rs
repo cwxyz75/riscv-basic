@@ -22,8 +22,6 @@ use rt::sys;
 use waitcore::stops::{Report, Stops};
 
 static SPAWN_CH: AtomicU64 = AtomicU64::new(0);
-/// Requests and replies on the spawn channel are one exchange at a time.
-static EXCHANGE: Mutex<()> = Mutex::new(());
 /// Transaction numbers for requests, and pids for the children that ended before they began (a failed `exec` in a `vfork`
 /// child); a started program's pid is the shell's.
 static NEXT_TX: AtomicU32 = AtomicU32::new(1);
@@ -108,9 +106,6 @@ impl Children {
 
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
-        if c.stops.stopped() {
-            no_longer_stopped(c.h);
-        }
         self.by_pid.remove(&(c.pid, serial));
         self.done.remove(&serial);
         self.release(serial);
@@ -137,51 +132,12 @@ impl Children {
 }
 
 /// Guards the table of children. One per process; taken where a child is started, heard of, signalled or waited for. A signal check
-/// does not take it (the stopped children it asks about are kept in `STOPPED`, read with no lock). Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
+/// does not take it. Order: after `reactor`'s `STATE`, before `sig`'s `VFORK_SAVED` and `TABLE`.
 static CHILDREN: Mutex<Children> = Mutex::new(Children::new());
 /// The next child's number: never given twice, read with no lock.
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 /// How many are in `Children::held`: written under the lock, read without it.
 static HELD: AtomicUsize = AtomicUsize::new(0);
-/// The handles of the stopped children, for [`one_went_on`]: written under the lock, read without it (0: a free place). One beyond
-/// these places is asked about only by `waitpid` and when the port has something.
-static STOPPED: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-static STOPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static NEXT_STOPPED: AtomicUsize = AtomicUsize::new(0);
-
-fn now_stopped(h: u64) {
-    if let Some(place) = STOPPED.iter().find(|p| p.load(Ordering::Relaxed) == 0) {
-        place.store(h, Ordering::Release);
-        STOPPED_COUNT.fetch_add(1, Ordering::Release);
-    }
-}
-
-fn no_longer_stopped(h: u64) {
-    if let Some(place) = STOPPED.iter().find(|p| p.load(Ordering::Relaxed) == h) {
-        place.store(0, Ordering::Release);
-        STOPPED_COUNT.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// Did a stopped child go on? Asked of one of them in turn, with no lock: one system call whatever their number (and none while
-/// none is stopped). The handle may have been closed since it was read: the answer is then "yes", and the look under the lock that
-/// follows finds nothing.
-pub fn one_went_on() -> bool {
-    let n = STOPPED_COUNT.load(Ordering::Acquire);
-    if n == 0 {
-        return false;
-    }
-    let turn = NEXT_STOPPED.fetch_add(1, Ordering::Relaxed) % n;
-    let mut places = STOPPED
-        .iter()
-        .map(|p| p.load(Ordering::Acquire))
-        .filter(|&h| h != 0);
-    places.nth(turn).is_some_and(|h| {
-        let r = sys::object_signals(h);
-        r.status != 0 || r.a1 as u32 & signals::STOPPED == 0
-    })
-}
-
 /// The number the next child will have.
 pub fn next_child() -> u64 {
     NEXT_SERIAL.load(Ordering::SeqCst)
@@ -216,9 +172,6 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
     if kind == waitcore::KIND_CHILD_END {
         // (its handle goes now, and the bindings made through it with it: all that is kept of it is its status)
         c.done = Some(sys::process_exit_code(c.h).a1 as i64 as i32);
-        if c.stops.stopped() {
-            no_longer_stopped(c.h);
-        }
         sys::handle_close(c.h);
         c.h = 0;
         c.stops = Stops::default();
@@ -226,17 +179,22 @@ pub fn child_event(kind: u64, serial: u64) -> bool {
         g.over(serial);
         return true;
     }
-    let was = c.stops.stopped();
-    let up = sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0;
+    let word = sys::object_signals(c.h).a1 as u32;
+    let up = word & signals::STOPPED != 0;
+    // a stopped child whose RESUMED signal is up and STOPPED is not has gone on (NR13), which is what this packet is, so nobody asks the stopped children
+    // whether they went on. (A child that was killed while stopped shows TERMINATED only: that is no going on.)
+    if !up && word & signals::RESUMED != 0 && c.stops.heard_resume() {
+        let from = child_sender(c, CLD_CONTINUED, SIGCONT);
+        g.hold(serial);
+        crate::sig::child_stopped_or_continued(from);
+        return true;
+    }
     let recorded = if by_set {
         c.stops.heard_by_set(up)
     } else {
         c.stops.heard_by_process(up)
     };
     if recorded {
-        if !was && c.stops.stopped() {
-            now_stopped(c.h);
-        }
         let from = if c.stops.stopped() {
             child_sender(c, CLD_STOPPED, crate::sig::SIGSTOP as u8)
         } else {
@@ -261,40 +219,6 @@ fn child_sender(c: &Child, code: i8, status: u8) -> crate::sig::Sender {
         code,
         status,
     }
-}
-
-/// A stopped child that goes on raises nothing (its STOPPED signal only goes down), so it is asked: true if it went on, which is
-/// recorded. Its next stop is heard by the edge binding that heard this one.
-fn went_on(c: &mut Child) -> bool {
-    if !c.stops.stopped()
-        || !c
-            .stops
-            .look(sys::object_signals(c.h).a1 as u32 & signals::STOPPED != 0)
-    {
-        return false;
-    }
-    no_longer_stopped(c.h);
-    crate::sig::child_stopped_or_continued(child_sender(c, CLD_CONTINUED, SIGCONT));
-    true
-}
-
-/// Ask the stopped children, and only them, whether one went on (someone else may have continued it): true if one did.
-pub fn continued_children() -> bool {
-    if HELD.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let mut g = CHILDREN.lock();
-    let mut any = false;
-    let Children { all, held, .. } = &mut *g;
-    held.retain(|&serial| {
-        let Some(c) = all.get_mut(&serial) else {
-            return false;
-        };
-        any |= went_on(c);
-        c.stops.held()
-    });
-    HELD.store(held.len(), Ordering::Release);
-    any
 }
 
 /// Take a child this process has just started, by its process handle `h` and pid `pid` (0: one is made up), and bind it to the
@@ -345,12 +269,6 @@ fn ended_child(code: i32) -> c_int {
 /// In a `fork` child: it has no children (the handles it copied of its parent's are closed here, in its own table), no `vfork` is running, and its
 /// requests to the shell go on the channel it shares with its parent, each call getting its own reply.
 pub fn fork_child() {
-    // (the parent's stopped children are not this process's: left here, every signal check would ask about a closed handle)
-    for place in &STOPPED {
-        place.store(0, Ordering::Release);
-    }
-    STOPPED_COUNT.store(0, Ordering::Release);
-    NEXT_STOPPED.store(0, Ordering::Relaxed);
     HELD.store(0, Ordering::Release);
     let old = core::mem::replace(&mut *CHILDREN.lock(), Children::new());
     for c in old.all.values() {
@@ -472,27 +390,22 @@ fn shell_result(
 }
 
 /// One request to the shell and the reply to it: a `channel_call`, made **once** (OD421): the kernel gives the reply to this call by the reply id it
-/// issued, so after a `fork` the parent and the child, which both hold this channel, each get their own, and nothing is sent again. A timeout means the
-/// outcome is unknown, and a program that needs to know asks the shell about the state. The reply's bytes (at most 16) and its handle; on an error, see
-/// [`ShellError`].
-pub fn shell_call(
-    ch: u64,
-    req: &[u8],
-    hs: &[u64],
-    total_ms: u64,
-) -> Result<(Vec<u8>, Option<u64>), ShellError> {
+/// issued, so after a `fork` the parent and the child, which both hold this channel, each get their own, and nothing is sent again. **There is no deadline**
+/// (NR13): the shell is a local service, and the call ends with its reply or with the channel's PEER_CLOSED (a shell that ended): a program that waits a long
+/// time for a command that runs long is waiting, not failing. The reply's bytes (at most 16) and its handle; on an error, see [`ShellError`].
+pub fn shell_call(ch: u64, req: &[u8], hs: &[u64]) -> Result<(Vec<u8>, Option<u64>), ShellError> {
     let mut buf = [0u8; 16];
     let mut got = [0u64; 1];
-    let r = rt::rpc::call(ch, req, hs, &mut buf, &mut got, sys::clock_get() + total_ms);
+    let r = rt::rpc::call(ch, req, hs, &mut buf, &mut got, u64::MAX);
     shell_result(r, &buf, &got)
 }
 
 /// Wait again for the reply of the call `id` that a [`ShellError`] kept (`channel_call_resume`): it sends nothing.
 #[allow(dead_code)] // (nothing interrupts these calls until SIG4, which resumes them with this)
-pub fn shell_resume(ch: u64, id: u64, total_ms: u64) -> Result<(Vec<u8>, Option<u64>), ShellError> {
+pub fn shell_resume(ch: u64, id: u64) -> Result<(Vec<u8>, Option<u64>), ShellError> {
     let mut buf = [0u8; 16];
     let mut got = [0u64; 1];
-    let r = rt::rpc::resume(ch, id, &mut buf, &mut got, sys::clock_get() + total_ms);
+    let r = rt::rpc::resume(ch, id, &mut buf, &mut got, u64::MAX);
     shell_result(r, &buf, &got)
 }
 
@@ -554,7 +467,6 @@ fn start(
     {
         return Err(7);
     }
-    let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     // the standard streams: the environment says which are the terminal and which are files (the shell passes it on), whatever the
     // caller's own environment said about its own
@@ -624,7 +536,7 @@ fn start(
             }
         },
     };
-    match shell_call(ch, &req, &hs, 120_000) {
+    match shell_call(ch, &req, &hs) {
         Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {
             Some((_, 0, pid)) if h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
             Some((_, st, _)) => {
@@ -659,10 +571,9 @@ fn signal_via_shell(pid: c_int, sig: c_int) -> Result<(), c_int> {
     if ch == 0 {
         return Err(3);
     }
-    let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_signal(txid, pid as u32, sig as u32);
-    match shell_call(ch, &req, &[], 30_000) {
+    match shell_call(ch, &req, &[]) {
         Ok((reply, h)) => {
             if let Some(x) = h {
                 sys::handle_close(x);
@@ -696,7 +607,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
     }
     // (the handle of a child is used under the lock: it is closed, under it, as soon as the child's end is heard of)
     let held = {
-        let mut g = CHILDREN.lock();
+        let g = CHILDREN.lock();
         let serial = g.of(pid);
         match serial.and_then(|serial| g.all.get(&serial)) {
             // a child that is over and not yet waited for: a signal to it does nothing
@@ -714,13 +625,8 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
                         sys::process_resume(c.h)
                     };
                     if r.status == 0 {
-                        // (a continue the library makes is recorded here, and whoever waits for it is told: nothing is polled)
-                        let resumed = sig == 18
-                            && serial.is_some_and(|s| g.all.get_mut(&s).is_some_and(went_on));
+                        // (the going on is told by the child's RESUMED signal, which is on the port already: whoever waits for it is woken by it)
                         drop(g);
-                        if resumed {
-                            crate::reactor::changed();
-                        }
                         if sig == 18 {
                             let _ = signal_via_shell(pid, 18); // (a handler of SIGCONT runs where the child waits)
                         }
@@ -765,10 +671,9 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
     if ch == 0 {
         return Err(25);
     }
-    let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_term(txid, what, value);
-    match shell_call(ch, &req, &[], 30_000) {
+    match shell_call(ch, &req, &[]) {
         Ok((reply, h)) => {
             if let Some(x) = h {
                 sys::handle_close(x);
@@ -1143,8 +1048,8 @@ enum Look {
     /// A child to report: its pid and wait status.
     Found(c_int, c_int),
     None,
-    /// Nothing yet; true if a continue is being waited for.
-    Wait(bool),
+    /// Nothing yet.
+    Wait,
 }
 
 /// Look for a child that `waitpid(pid, _, options)` has something to say about (`pid` 0 or less: any), and take it. Constant
@@ -1167,7 +1072,6 @@ fn look(pid: c_int, options: c_int) -> Look {
         return Look::None;
     }
     // a stop is reported once to `WUNTRACED`, and the continue after it once to `WCONTINUED`
-    let mut watching_continue = false;
     let mut report = None;
     let Children { all, held, .. } = &mut *g;
     for &serial in held.iter() {
@@ -1179,7 +1083,6 @@ fn look(pid: c_int, options: c_int) -> Look {
         }
         // (without `WUNTRACED` a stop is left to be told; the going on after one that was told is taken either way)
         if c.stops.stopped() && options & WUNTRACED == 0 {
-            watching_continue |= c.stops.seen();
             continue;
         }
         match c.stops.report(options & WCONTINUED != 0) {
@@ -1193,11 +1096,10 @@ fn look(pid: c_int, options: c_int) -> Look {
             }
             None => {}
         }
-        watching_continue |= c.stops.seen();
     }
     match report {
         Some((pid, status)) => Look::Found(pid, status),
-        None => Look::Wait(watching_continue && options & WCONTINUED != 0),
+        None => Look::Wait,
     }
 }
 
@@ -1216,23 +1118,17 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
         // (read before the children are looked at: what is recorded after this ends the wait below)
         let seen = crate::reactor::changes();
         crate::reactor::check();
-        crate::spawn::continued_children(); // (all of them; a signal check asks about one)
-        let watching_continue = match look(pid, options) {
+        match look(pid, options) {
             Look::Found(p, st) => return give(p, st),
             Look::None => {
                 errno::set(10); // ECHILD
                 return -1;
             }
-            Look::Wait(_) if options & WNOHANG != 0 => return 0,
-            Look::Wait(w) => w,
-        };
-        // (a continue someone else makes is a level that goes away, which wakes nothing: look again soon when one is asked for)
-        let deadline = if watching_continue {
-            sys::clock_get() + 10
-        } else {
-            u64::MAX
-        };
-        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, deadline, true) {
+            Look::Wait if options & WNOHANG != 0 => return 0,
+            Look::Wait => {}
+        }
+        // (a continue someone else makes raises the child's RESUMED signal, which the port tells of: the wait has no deadline, NR13)
+        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, u64::MAX, true) {
             // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
             if let Look::Found(p, st) = look(pid, options) {
                 return give(p, st);

@@ -3,7 +3,8 @@
 //! rules, poll masks) are in the host-tested `sockshim` crate; this file applies them to `rt::net`.
 //!
 //! Blocking is done here, by waiting on the objects' signals; the native objects are never blocking. A blocking call may wait
-//! for ever on the program's own objects (as a pipe read does); every request to the stack carries a deadline.
+//! for ever on the program's own objects (as a pipe read does). A request to the stack carries no deadline of the library's own (NR13): it waits for the
+//! stack's answer, which is the stack dying (`Closed`: ENETDOWN, or ECONNRESET for a stream) or a timeout the program set (SO_RCVTIMEO, SO_SNDTIMEO: EAGAIN).
 //!
 //! **Threads (LSC4).** A blocking call holds no lock while it waits: it takes a reference to the socket's endpoint and waits on the
 //! endpoint's own objects, so that a `send`, a `recv`, an `accept` and a `poll` of one socket from several threads never wait for one
@@ -14,7 +15,7 @@
 //! * `tx`, the send half (its endpoint, the peer it sends to, the send timeout): copied out by `send` and `connect`;
 //! * `shared` (the endpoint, the bound address, the options, the pending error): `poll`, the names and the options;
 //! * `ctl`, taken before the others and only by `bind`, `listen`, `connect` and the first `send` of an unbound datagram socket,
-//!   which change what the socket is: held over their requests to the stack (each with a deadline) so that two of them do not
+//!   which change what the socket is: held over their requests to the stack (each waits for the answer) so that two of them do not
 //!   both open an endpoint, never over the wait for a connection, and by no call that only moves data or asks for readiness.
 
 use crate::errno;
@@ -138,13 +139,24 @@ fn errno_of_net(e: NetError) -> c_int {
     match e {
         NetError::Stack(s) => sockshim::errno_of_status(s),
         NetError::Sys(s) => sockshim::errno_of_kernel(s),
+        // (the caller's own deadline passed: an SO_RCVTIMEO or SO_SNDTIMEO that expired, or a timed call. The library makes none of its own, so this
+        // is the only way to EAGAIN here (NR13, S9-SPEC); the stack's own TIMED_OUT, a connect it gave up on, is `Stack(11)`: ETIMEDOUT)
         NetError::TimedOut => EAGAIN,
+        NetError::Interrupted => EINTR,
         NetError::Closed => ENETDOWN,
         NetError::Garbled => EINVAL,
     }
 }
 
 // ---------------------------------------------------------------------------------------------------- the descriptor
+
+/// `errno_of_net` for a call on a stream (a connect under way, a read, a write): the stack that is gone ends the connection, which is reset.
+fn errno_of_stream(e: NetError) -> c_int {
+    match e {
+        NetError::Closed => ECONNRESET,
+        e => errno_of_net(e),
+    }
+}
 
 /// What a socket has at the stack: its calls take `&self` (`rt::net`).
 enum Ep {
@@ -379,7 +391,7 @@ pub unsafe extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int
     }
     if !sock.stream {
         // a UDP socket opens its endpoint now
-        match with_net(|n| n.open_udp(port, 0, now() + 5000)) {
+        match with_net(|n| n.open_udp(port, 0, NEVER)) {
             Ok(ep) => {
                 sock.shared.lock().bound = Some((a, ep.port));
                 sock.publish(Some(Arc::new(Ep::Udp(ep))));
@@ -400,7 +412,7 @@ fn ensure_udp(sock: &SockObj) -> Result<(), c_int> {
     }
     let _ctl = sock.ctl.lock();
     if sock.endpoint().is_none() {
-        let ep = with_net(|n| n.open_udp(0, 0, now() + 5000))?;
+        let ep = with_net(|n| n.open_udp(0, 0, NEVER))?;
         sock.shared.lock().bound = Some(([0; 4], ep.port));
         sock.publish(Some(Arc::new(Ep::Udp(ep))));
     }
@@ -453,7 +465,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
             },
             snd,
             rcv,
-            now() + 5000,
+            NEVER,
         )
     });
     let ep = match begun {
@@ -471,6 +483,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
     let (_, _, ms) = SockObj::half(&sock.tx);
     match st.finish_connect(deadline_of(ms)) {
         Ok(()) => 0,
+        // (SO_SNDTIMEO ran out: POSIX's EAGAIN)
         Err(NetError::TimedOut) => fail(EAGAIN),
         Err(e) => {
             // the socket is as it was before the call
@@ -511,7 +524,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
                 0
             },
             (snd, rcv),
-            now() + 5000,
+            NEVER,
         )
     });
     match made {
@@ -584,7 +597,7 @@ fn connected(st: &Stream, nonblock: bool, deadline: u64) -> Result<(), c_int> {
             _ => Err(ENOTCONN),
         };
     }
-    st.finish_connect(deadline).map_err(errno_of_net)
+    st.finish_connect(deadline).map_err(errno_of_stream)
 }
 
 /// Receive on a socket descriptor (`read`, `recv`, `recvfrom`). `from` receives the datagram's source.
@@ -607,7 +620,7 @@ pub fn sock_recv(
             }
             match st.read(buf, deadline) {
                 Ok(n) => n as isize,
-                Err(e) => failn(errno_of_net(e)),
+                Err(e) => failn(errno_of_stream(e)),
             }
         }
         Some(Ep::Udp(u)) => loop {
@@ -674,7 +687,7 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
                     Ok(n) => n as isize,
                     Err(e) => failn(match e {
                         NetError::Stack(12) => EPIPE,
-                        e => errno_of_net(e),
+                        e => errno_of_stream(e),
                     }),
                 }
             } else {
@@ -686,10 +699,13 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
                             if done > 0 {
                                 break;
                             }
-                            return failn(if st.was_reset() && e == NetError::Stack(12) {
-                                ECONNRESET
-                            } else {
-                                EPIPE
+                            return failn(match e {
+                                // (the send timeout the program set ran out: POSIX's EAGAIN)
+                                NetError::TimedOut => EAGAIN,
+                                NetError::Interrupted => EINTR,
+                                NetError::Closed => ECONNRESET,
+                                _ if st.was_reset() && e == NetError::Stack(12) => ECONNRESET,
+                                _ => EPIPE,
                             });
                         }
                     }

@@ -1208,6 +1208,78 @@ fn process_round() -> Outcome {
     Ok(())
 }
 
+/// NR13 (3): a process's RESUMED signal (bit 7) is up from the `process_resume` of a stopped process until its next `process_suspend` and never for one that
+/// was not stopped, and an EDGE binding of STOPPED | RESUMED is told of each rise once: a waiter for a process's going on waits for it and polls nothing.
+fn a_resume_raises_resumed_and_an_edge_binding_hears_it_once() -> Outcome {
+    let (p, m) = launch(16)?;
+    let port = ok(sys::port_create(), "a port")?.a1 as u64;
+    let mask = signals::STOPPED | signals::RESUMED;
+    let level = || sys::object_signals(p).a1 as u32 & mask;
+    let taken = |what: &str| -> Result<Option<u32>, Detail> {
+        let mut packets = [rt::PortPacket::default(); 4];
+        let r = sys::port_wait_many(port, &mut packets, 0);
+        if r.status() == Some(S::TimedOut) {
+            return Ok(None);
+        }
+        ensure_eq!(r.status, 0, "{what}: the take");
+        ensure_eq!(r.a1, 1, "{what}: one packet");
+        ensure_eq!(packets[0].key, 7, "{what}: the binding's key");
+        Ok(Some(packets[0].observed & mask))
+    };
+    ensure_eq!(level(), 0, "a process that was never stopped shows neither");
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            port,
+            p,
+            mask,
+            7,
+            rt::abi::port_flags::EDGE
+        )),
+        Some(S::Ok),
+        "an edge binding of STOPPED | RESUMED"
+    );
+    ensure_eq!(taken("bound")?, None, "nothing was up when it was bound");
+    ok(sys::process_resume(p), "resume a process that is running")?;
+    ensure_eq!(
+        level(),
+        0,
+        "resuming one that was not stopped raises nothing"
+    );
+    ensure_eq!(
+        taken("a resume of a running process")?,
+        None,
+        "and tells nobody"
+    );
+    ok(sys::process_suspend(p), "stop")?;
+    ensure_eq!(level(), signals::STOPPED, "stopped");
+    ensure_eq!(
+        taken("stop")?,
+        Some(signals::STOPPED),
+        "the stop is one packet"
+    );
+    ok(sys::process_resume(p), "go on")?;
+    ensure_eq!(level(), signals::RESUMED, "RESUMED is up, STOPPED down");
+    ensure_eq!(
+        taken("go on")?,
+        Some(signals::RESUMED),
+        "the going on is one packet"
+    );
+    ensure_eq!(taken("quiet")?, None, "and then quiet, whatever the level");
+    ok(sys::process_suspend(p), "stop again")?;
+    ensure_eq!(level(), signals::STOPPED, "stopping lowers RESUMED");
+    ensure_eq!(
+        taken("stop again")?,
+        Some(signals::STOPPED),
+        "the second stop"
+    );
+    ok(sys::process_kill(p, 5), "kill")?;
+    wait_ended(p, 2000)?;
+    sys::handle_close(port);
+    sys::handle_close(m);
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// The second hart's share of `process_calls_take_no_global_lock`.
 static PCALLS_STOP: AtomicU32 = AtomicU32::new(0);
 static PCALLS_ERR: AtomicU32 = AtomicU32::new(0);
@@ -57718,6 +57790,15 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
 /// beyond the program's own (`u64::MAX`: no limit). The program's exit code is returned; the job must be empty and every page it was charged given back
 /// once the program and every process it forked are gone (a child left behind ends with its parent).
 fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
+    ctest_fork_case_in(which, extra_pages, None)
+}
+
+/// `ctest_fork_case` with the job's IPC-bytes limit set (a refusal of a socket or channel write for the job's quota, QUOTA).
+fn ctest_fork_case_in(
+    which: &[u8],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -57732,19 +57813,33 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         image_footprint(image)? + extra_pages
     };
     let j = job(root, u64::MAX, u64::MAX, pages)?;
+    if let Some(n) = ipc_bytes {
+        let mut l = OPEN_LIMITS;
+        l[2] = pages;
+        l[5] = n;
+        ok(sys::job_set_limits(j, &l), "the job's IPC-bytes limit")?;
+    }
     let (fsd, mut fsroot, _bi) = start_memfsd()?;
     let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
+    // (`/tmp` too: the named semaphores' files, NR13)
+    let tmp = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let s = Startup {
         args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
-        namespace: vec![(b"/".to_vec(), 0), (b".".to_vec(), 1)],
+        namespace: vec![
+            (b"/".to_vec(), 0),
+            (b".".to_vec(), 1),
+            (b"/tmp".to_vec(), 2),
+        ],
         ..Startup::default()
     };
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
-        .spawn_in(&bytes, &[slash.ch, dot.ch], j)
+        .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -58938,6 +59033,143 @@ fn a_launched_programs_job_may_not_make_a_job() -> Outcome {
 fn fork_in_a_threaded_process_is_refused() -> Outcome {
     let code = ctest_fork_case(b"threaded", u64::MAX)?;
     ensure_eq!(code, 0, "ctest fork threaded exits 0");
+    Ok(())
+}
+
+/// NR13 (1): a `fork` made at once after a detached thread ended succeeds the first time: the kernel's end of that thread (which frees its stack) is waited for
+/// on the thread's own handle before the regions are listed, so there is no list that names a stack gone by the time it is cloned, and no yield and look again.
+fn a_fork_after_threads_end_succeeds_first_time() -> Outcome {
+    let code = ctest_fork_case(b"forkrace", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork forkrace exits 0 (1: thread, 2: a fork was refused for something but the thread count, 3: that child, 4: no end to the thread count)"
+    );
+    Ok(())
+}
+
+/// NR13 (3): `waitpid(WCONTINUED)` for a stopped child waits for its RESUMED signal: another thread continues it after 300 ms and the wait costs under 60 system
+/// calls (a 10 ms poll would cost hundreds), with no deadline in the wait.
+fn waitpid_for_a_continue_waits_for_the_event() -> Outcome {
+    let code = ctest_fork_case(b"contwait", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork contwait exits 0 (2/3: the stop, 4: the thread, 5: the continue was not reported, 6: the wait made 60 system calls or more)"
+    );
+    Ok(())
+}
+
+/// NR13 (5): a stream write that the job's IPC-bytes quota refuses (QUOTA) fails at once with `ENOBUFS` (what was written first is returned), where it napped
+/// 10 ms at a time for a second and then said `ENOMEM`: a pipe written into a job that may queue 12 KiB, to the end of what it takes.
+fn a_stream_write_at_the_ipc_quota_is_enobufs_at_once() -> Outcome {
+    let code = ctest_fork_case_in(b"pipequota", u64::MAX, Some(12 * 1024))?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork pipequota exits 0 (1: pipe, 2: the pipe took nothing, 3: the error was not ENOBUFS, 4: the refusal took 500 ms or more, 5: it never refused)"
+    );
+    Ok(())
+}
+
+/// NR13 (4): `sigwait` returns on a `raise` from another thread, 300 ms later, with no 10 ms tick: under 60 system calls (a tick costs hundreds over 300 ms).
+fn sigwait_waits_for_the_raise_with_no_tick() -> Outcome {
+    let code = ctest_fork_case(b"sigwaitevent", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork sigwaitevent exits 0 (1: the thread, 2: sigwait did not return the raised signal, 3: the wait made 60 system calls or more)"
+    );
+    // (a blocked alarm is an event too: nothing but the timer's expiry wakes this wait)
+    let code = ctest_fork_case(b"alarmwait", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork alarmwait exits 0 (1: block, 2: sigwait did not return SIGALRM)"
+    );
+    Ok(())
+}
+
+/// NR13 (8): a call to the shell waits for its reply, with no deadline of the library's own: `kill` of a pid that is no child goes to the shell, which here answers
+/// after 31 s (the library used to give up at 30 s with ETIMEDOUT). The program is still waiting when the reply is sent, and `kill` then succeeds.
+fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (shell, theirs) = channel()?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), b"shellwait".to_vec()],
+        roles: vec![(Role::ServiceSpawn, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    let r = (|| -> Outcome {
+        let w = sys::object_wait(
+            shell,
+            signals::READABLE | signals::PEER_CLOSED,
+            sys::clock_get() + 60_000,
+        );
+        ensure_eq!(w.status, 0, "the program's request");
+        let mut buf = vec![0u8; proto::spawn::MAX_BYTES];
+        let rd = sys::channel_read(shell, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(rd.status, 0, "the request is read");
+        let Ok(proto::spawn::Message::Signal { txid, .. }) =
+            proto::spawn::decode_message(&buf[..rd.a1])
+        else {
+            return Err(msg_at(line!()));
+        };
+        // (past the 30 s the library used to wait: the program is still there, waiting)
+        nap(31_000)?;
+        let alive = sys::object_signals(p).a1 as u32 & signals::TERMINATED == 0;
+        ensure!(
+            alive,
+            "the program gave up its call before the shell answered"
+        );
+        let m = proto::spawn::encode_reply(txid, 0, 0);
+        ensure_eq!(
+            rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
+            0,
+            "the reply"
+        );
+        wait_ended(p, 20_000)?;
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            0,
+            "kill succeeded: the call was answered"
+        );
+        Ok(())
+    })();
+    if r.is_err() {
+        sys::job_kill(j, -1);
+    }
+    sys::handle_close(p);
+    sys::handle_close(shell);
+    let _ = job_settled_within(j, R::Processes, 0, 30_000);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r
+}
+
+/// NR13 (2): two processes that open one new named semaphore at once both find it initialised: it is published whole (made under a name of its own and renamed
+/// onto the name without replacing), so no opener waits for a creator.
+fn two_processes_opening_one_new_named_semaphore_both_see_it_whole() -> Outcome {
+    let code = ctest_fork_case(b"semrace", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork semrace exits 0 (1: the open, 2: the value it found was not the one it was made with, 3: the sum of the takes, 4: gate, 100+: that child)"
+    );
     Ok(())
 }
 
@@ -66397,8 +66629,36 @@ pub fn app_main() -> i32 {
             killing_a_fork_child_leaks_nothing,
         ),
         (
+            "a_resume_raises_resumed_and_an_edge_binding_hears_it_once",
+            a_resume_raises_resumed_and_an_edge_binding_hears_it_once,
+        ),
+        (
             "fork_in_a_threaded_process_is_refused",
             fork_in_a_threaded_process_is_refused,
+        ),
+        (
+            "waitpid_for_a_continue_waits_for_the_event",
+            waitpid_for_a_continue_waits_for_the_event,
+        ),
+        (
+            "a_stream_write_at_the_ipc_quota_is_enobufs_at_once",
+            a_stream_write_at_the_ipc_quota_is_enobufs_at_once,
+        ),
+        (
+            "sigwait_waits_for_the_raise_with_no_tick",
+            sigwait_waits_for_the_raise_with_no_tick,
+        ),
+        (
+            "a_shell_call_waits_past_30_seconds_for_its_reply",
+            a_shell_call_waits_past_30_seconds_for_its_reply,
+        ),
+        (
+            "a_fork_after_threads_end_succeeds_first_time",
+            a_fork_after_threads_end_succeeds_first_time,
+        ),
+        (
+            "two_processes_opening_one_new_named_semaphore_both_see_it_whole",
+            two_processes_opening_one_new_named_semaphore_both_see_it_whole,
         ),
         (
             "a_c_program_passes_linux_sized_arguments",
