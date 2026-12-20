@@ -675,6 +675,92 @@ pub fn job_handle_in(
     .0
 }
 
+/// A memory accessor over the host's `Single` that writes byte 1 to page `page` of VMO `id` (as another hart's `vmo_write`, a fault or a `vmo_commit` does) the first time
+/// a section is ended after `skip` ends were let go by: the window a SNAPSHOT leaves between its prepare and its attach (`vmo_create_child` makes the child's object with the
+/// section ended; NR4: the source gains an entry of its own there).
+pub struct Writing<'a> {
+    pub inner: kcore::vmofam::Single<'a, FakeMem>,
+    pub id: kcore::aspace::VmoRef,
+    pub page: u64,
+    pub armed: bool,
+    pub skip: u32,
+}
+
+impl<'a> Writing<'a> {
+    pub fn new(
+        mm: &'a mut Mm<FakeMem>,
+        vmos: &'a mut Vmos,
+        jobs: &'a mut kcore::job::Jobs,
+        id: kcore::aspace::VmoRef,
+        page: u64,
+    ) -> Writing<'a> {
+        Writing {
+            inner: kcore::vmofam::Single::new(mm, vmos, jobs),
+            id,
+            page,
+            armed: true,
+            skip: 0,
+        }
+    }
+}
+
+impl kcore::vmofam::MemAccess<FakeMem> for Writing<'_> {
+    fn fam_keyed(
+        &mut self,
+        id: kcore::aspace::VmoRef,
+        key: u64,
+    ) -> kcore::vmofam::Sec<'_, FakeMem> {
+        self.inner.fam_keyed(id, key)
+    }
+    fn family_of(&mut self, id: kcore::aspace::VmoRef) -> kcore::vmofam::Sec<'_, FakeMem> {
+        self.inner.family_of(id)
+    }
+    fn uids(&mut self, n: u64) -> Result<u64, Status> {
+        self.inner.uids(n)
+    }
+    fn fresh(&mut self) -> Result<kcore::vmofam::Sec<'_, FakeMem>, Status> {
+        self.inner.fresh()
+    }
+    fn jobs(&mut self) -> &kcore::job::Jobs {
+        self.inner.jobs()
+    }
+    fn ledger(&mut self) -> &mut dyn kcore::job::JobsAt {
+        self.inner.ledger()
+    }
+    fn end(&mut self) {
+        self.inner.end();
+        if self.skip > 0 {
+            self.skip -= 1;
+        } else if self.armed {
+            self.armed = false;
+            let page = self.page;
+            let f = self.inner.fam(self.id);
+            f.vmos
+                .write(f.mm, f.jobs, self.id.id, page * 4096, &[1])
+                .expect("the source is written");
+            self.inner.end();
+        }
+    }
+    fn mm(&mut self) -> &mut Mm<FakeMem> {
+        self.inner.mm()
+    }
+    fn jobs_mm(&mut self) -> (&mut dyn kcore::job::JobsAt, &mut Mm<FakeMem>) {
+        self.inner.jobs_mm()
+    }
+    fn transit(&mut self, delta: i64) {
+        self.inner.transit(delta)
+    }
+    fn notices(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
+        self.inner.notices()
+    }
+    fn reclaimable(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
+        self.inner.reclaimable()
+    }
+    fn swappable(&mut self) -> Option<kcore::vmofam::Sec<'_, FakeMem>> {
+        self.inner.swappable()
+    }
+}
+
 /// A memory accessor over the host's `Single` that releases VMO `id` (its last reference: the VMO is gone) the first time a section is ended: the window a
 /// call leaves between its handle lookup and the store's work, in which another hart's `handle_close` of the last handle can take the VMO (`vmo_read`,
 /// `vmo_write`: the user copy is a section of its own; `vmo_create_child`: the child's object is made with the section ended).

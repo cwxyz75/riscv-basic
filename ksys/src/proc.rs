@@ -3629,7 +3629,7 @@ fn child_publish<M: PhysMem, X: Machine>(
 
 /// `child_publish`'s attach of the prepared child, in a hold of the family (a frame of its own: KT13). The section was ended for the object: the
 /// source may have gained frames since the prepare, and a SNAPSHOT's node pays for them here, before the attach; refused, the unpublished object goes,
-/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY when the window changed the prepare's choice of node or a walk over the source began in it (the fence's need is posted, so the trap path waits for the walk)). A SNAPSHOT's fence goes up in the hold that attached the child: no write
+/// and the prepared child with it, through the object's cleanup (QUOTA; RETRY only when a range call or a walk over the source, or over the hidden parent a reuse hangs under, began in it: the holder's need is posted, so the kernel waits for its end and makes the call again. A window that changed the prepare's choice of node is no refusal: `child_attach_paid` takes the shape that applies, NR4). A SNAPSHOT's fence goes up in the hold that attached the child: no write
 /// anywhere copies a page of either until the walk has taken the write permission off every mapping of the source (T335 C).
 #[inline(never)]
 fn child_attach_in<M: PhysMem>(
@@ -3641,7 +3641,13 @@ fn child_attach_in<M: PhysMem>(
 ) -> Result<(), Status> {
     let f = mem.fam(id);
     if mode == kcore::aspace::ChildMode::Snapshot {
-        // (VID5: the frames staged at the prepare are kept only if the shallow plan still holds in this hold)
+        // (VID5: the frames staged at the prepare are kept only if the shallow plan still holds in this hold; and NR4: a source that gained a few pages of its own
+        // since the prepare, which chose a reuse and staged nothing, gets its frames now, so that the shallow plan is the shape that applies, not a hidden node)
+        f.vmos
+            .child_settle(f.mm, f.jobs, (child.id, id.id), (first, pages));
+        f.vmos
+            .child_stage(f.mm, f.jobs, (child.id, id.id), (first, pages));
+        // (settled again: what was staged just now is kept only if the shallow plan can have its slot in the hidden parent's set of children, else it goes back)
         f.vmos
             .child_settle(f.mm, f.jobs, (child.id, id.id), (first, pages));
     }
@@ -3653,6 +3659,8 @@ fn child_attach_in<M: PhysMem>(
         objs.release(obj);
         return Err(match x {
             kcore::aspace::VmoError::Quota => Status::Quota,
+            // (`settle_shape`'s slot for a reuse, or the heap's or the machine's refusal of the floor a new node needs: what a call that chose that shape from the start would answer)
+            kcore::aspace::VmoError::NoMemory => Status::NoMemory,
             kcore::aspace::VmoError::Busy => Status::Retry,
             // (the source went in the window the section was ended for: the child's object is made with no family held, and another thread of the caller's
             // process can close the source's last handle meanwhile; `child_attach_paid` checks it first, in either mode, and a VMO that is gone answers
@@ -3660,7 +3668,6 @@ fn child_attach_in<M: PhysMem>(
             kcore::aspace::VmoError::Gone => Status::BadHandle,
             // (not reached: the other refusals of `child_attach_paid` are those above)
             kcore::aspace::VmoError::OutOfRange
-            | kcore::aspace::VmoError::NoMemory
             | kcore::aspace::VmoError::Device
             | kcore::aspace::VmoError::Fixed
             | kcore::aspace::VmoError::NotResizable
@@ -4252,10 +4259,17 @@ pub fn attach_clone_child<M: PhysMem>(
         (ch.id, region.vmo.id),
         (region.vmo_page, region.pages),
     );
-    // (the prepare and this attach are one hold of the family's lock, so no walk began between them: `child_attach_paid`'s refusal of a walking source is not needed here)
+    // (NR4: no section of the family ends between `clone_source`'s prepare and this attach: `clone_map` takes the target's space and its tables and ends no section
+    // (`mem.end` is called only by the object-making calls and `uncommitted_gap`, before the prepare), and `fam(ch)` here is the hold `clone_source` opened; `merge_near_in` could open another family through `merge_pair`, but only for two regions of one VMO, and the fresh child is mapped nowhere else. So the
+    // source cannot have changed in the way `vmo_create_child`'s gap lets it (a first entry of its own, a last one gone), no walk began, and the shape the prepare
+    // paid for is the shape that applies: `child_attach_paid`'s settling and holder check are not needed here, and a change would be a bug)
     debug_assert!(
         !vmos.is_busy(region.vmo.id),
         "a clone's source began a walk between its prepare and its attach"
+    );
+    debug_assert!(
+        vmos.snapshot_shape_kept(ch.id, region.vmo.id, region.vmo_page, region.pages),
+        "a clone's source changed the shape of its SNAPSHOT between the prepare and the attach"
     );
     vmos.child_attach(
         jobs,
@@ -4498,13 +4512,10 @@ fn clone_source<M: PhysMem>(
         return Ok((region.vmo, region.vmo_page, None));
     };
     vmos.reserve_n(2)?;
-    match vmos.child_prepare(
+    match vmos.child_prepare_held(
         jobs,
-        region.vmo.id,
-        region.vmo_page,
-        region.pages,
-        vmo_job,
-        kcore::aspace::ChildMode::Snapshot,
+        (region.vmo.id, region.vmo_page, region.pages),
+        (vmo_job, kcore::aspace::ChildMode::Snapshot),
         uid,
     ) {
         Ok(c) => {
