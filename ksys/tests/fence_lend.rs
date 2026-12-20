@@ -382,6 +382,23 @@ fn a_range_holder_is_lent_to_and_an_unlendable_one_is_slept_on_without_a_lend() 
         Entered::Ended
     );
     assert!(!f.s.linked(id3));
+    // a second sleeper of the idle pass's VMO is killed: it leaves its list, and no lend is taken back (none was made)
+    let id4 = f.s.make(3, vr(CHILD));
+    f.node.insert(3, id4);
+    assert_eq!(
+        fence_join(
+            &mut f.s,
+            &d,
+            (id4, 3),
+            Some((4, Some(None))),
+            4,
+            &mut |_| {}
+        ),
+        Entered::Lent
+    );
+    assert!(fence_leave(&mut f.s, &d, (id4, 3), false, &mut |_| {}));
+    assert!(!f.s.linked(id4), "killed off the list");
+    assert!(fenced(&f, 2), "the other sleeper stays");
     // the ends wake exactly their VMO's sleepers
     assert_eq!(end_walk_by(&mut f, &d, &[SRC], WALKER), vec![1]);
     assert!(

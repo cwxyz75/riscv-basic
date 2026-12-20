@@ -9378,6 +9378,15 @@ impl Vmos {
         VmoError::Busy
     }
 
+    /// The fence's need for a call that was refused `Busy` in an earlier hold of the family than this one (a supply's sides are judged in one hold and posted in
+    /// another): posted whether or not the hold is still up, for a VMO that exists. A hold that ended between is seen by the join (`Ended`, or `NoWalk`), and the
+    /// call is made again once, never handed to the user as RETRY (NR2). The refusal came only from a hold, so this cannot spin.
+    pub fn post_for_call(&mut self, id: u64) {
+        if self.vmo(id).is_some() {
+            self.post_fence(id);
+        }
+    }
+
     /// `is_busy`, for a call it refuses: a walk's fence need is posted (`held_refused`).
     pub fn busy_for_call(&mut self, id: u64) -> bool {
         let busy = self.is_busy(id);

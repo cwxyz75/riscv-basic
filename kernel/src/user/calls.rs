@@ -636,7 +636,7 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
         (kept, ending)
     });
     // (NR2: the calls the VMO's hold kept off are woken, with no lock held, and lend nothing more to this thread: they make theirs again)
-    super::fence::ended(&[call.id]);
+    super::fence::ended_range(&[call.id]);
     // (OMM1: the waits for the pages the shrink took end after the family's section, under the pager's `OBJ` alone)
     if let (Some(e), Some(mut env)) = (ending, super::pagers::KernelEnv::new()) {
         ksys::pager::end_waits(&mut env, &e);
@@ -772,7 +772,7 @@ fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
 #[inline(never)]
 fn reclaim_drop_ended(run: &ksys::reclaim::DropRun) {
     if let Some(vmo) = run.held_vmo() {
-        super::fence::ended(&[vmo]);
+        super::fence::ended_range(&[vmo]);
     }
 }
 

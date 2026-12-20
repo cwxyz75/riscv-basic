@@ -202,3 +202,28 @@ fn a_hold_that_frees_its_vmo_at_the_end_still_wakes_its_sleepers() {
         "a sleeper that comes after finds the VMO gone"
     );
 }
+
+/// A refusal posted in a later hold than the one that judged it (a supply's sides) posts even when the hold has ended between: the join then answers at once and the
+/// call is made again, and the user never sees the RETRY (`Vmos::post_for_call`); a VMO that is gone posts nothing.
+#[test]
+fn a_refusal_posted_after_its_hold_ended_still_posts_and_the_join_answers_at_once() {
+    let (mut mm, mut vmos, mut jobs, job) = world();
+    let a = make(&mut vmos, &mut jobs, job, 300);
+    vmos.set_logger(7);
+    assert_eq!(vmos.range_begin(&mut jobs, a.id, 0, 300, None), Ok(true));
+    // (the hold ends between the judging and the posting)
+    vmos.range_end(&mut mm, &mut jobs, a.id, true);
+    vmos.post_for_call(a.id);
+    let need = vmos
+        .take_need()
+        .expect("posted although the hold had ended");
+    let mut list = VecSleepers::default();
+    let rec = list.make(10, a);
+    let j = join(&mut list, rec, vmos.holder_view(need.vmo), need.page);
+    assert!(
+        matches!(j, Join::NoWalk | Join::Ended),
+        "no sleeper for a hold that is over: {j:?}"
+    );
+    vmos.post_for_call(a.id + 1000);
+    assert!(vmos.take_need().is_none(), "no VMO, no need");
+}

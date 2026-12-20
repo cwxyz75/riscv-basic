@@ -255,7 +255,7 @@ pub struct DropRun {
 }
 
 impl DropRun {
-    /// The VMO the drop held (began and has not been told to forget), for the pass to wake the threads that the drop's hold kept off after its end (NR2).
+    /// The VMO the drop held (its begin made one and the drop has not ended it yet), for the pass to wake the threads that the drop's hold kept off after its end (NR2).
     pub fn held_vmo(&self) -> Option<kcore::aspace::VmoRef> {
         self.call.map(|c| c.id)
     }

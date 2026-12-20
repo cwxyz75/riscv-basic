@@ -139,10 +139,20 @@ fn leave(pin: &crate::vmofam::FamPin, node: &FenceSleeper) {
     mem.end();
 }
 
-/// The walk the calling thread ran over the VMOs `vmos` has ended (after its last section, with no lock held): its sleepers are taken off their family's
+/// The walk (or any hold: NR2) the calling thread ran over the VMOs `vmos` has ended (after its last section, with no lock held): its sleepers are taken off their family's
 /// list, 16 at a time, woken, and then their lends to this thread taken back with no lock held but the graph's (so that this thread, back at its own
 /// priority, is not preempted holding the family's lock the woken threads need); then the VMOs' walker goes, where it is still this thread.
 pub(super) fn ended(vmos: &[kcore::aspace::VmoRef]) {
+    ended_hold(vmos, true);
+}
+
+/// A range call's (or a reclaim drop's) hold on the VMO has ended: as `ended`, but with no walker to clear (`range_end` set the whole holder to none in the hold that
+/// bumped the counter), so the second hold of the family `clear_walkers` takes is not paid by every decommit and drop (NR2).
+pub(super) fn ended_range(vmos: &[kcore::aspace::VmoRef]) {
+    ended_hold(vmos, false);
+}
+
+fn ended_hold(vmos: &[kcore::aspace::VmoRef], walk: bool) {
     let walker = thread::current();
     loop {
         let mut batch = [0u64; BATCH];
@@ -157,7 +167,9 @@ pub(super) fn ended(vmos: &[kcore::aspace::VmoRef]) {
             break;
         }
     }
-    clear_walkers(vmos, walker);
+    if walk {
+        clear_walkers(vmos, walker);
+    }
 }
 
 /// One pass of the end: up to `batch.len()` sleepers of `vmos` taken off their family's list (one section of the family). How many. A frame of its own

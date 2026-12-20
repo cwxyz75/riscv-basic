@@ -880,7 +880,9 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
             }
         });
     } else {
-        if switch {
+        // (not over the idle thread, as the timer's and the IPI's: its pass may hold a VMO with no thread to lend to across its points (NR2), and its loop makes the
+        // switch itself as soon as the pass is over, `thread::idle_interrupted`)
+        if switch && !crate::thread::idle_interrupted() {
             crate::thread::reschedule_this_hart();
         }
         crate::heap::service();

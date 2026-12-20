@@ -7615,3 +7615,14 @@ fn a_child_of_what_an_outside_job_writes_stays_marked_after_the_writer_unmaps() 
     let c2 = child_of(&mut w, v, len, abi::child_flags::SNAPSHOT);
     w.ok(nr::PROCESS_MAP, [ph, c2, VA, 0, len, X | R]);
 }
+
+#[test]
+fn a_decommit_of_pages_already_gone_leaves_no_hold() {
+    let (mut w, _) = world();
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
+    for _ in 0..3 {
+        w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
+        assert!(!w.vmos.is_busy(id), "the hold is over after a decommit");
+    }
+}
