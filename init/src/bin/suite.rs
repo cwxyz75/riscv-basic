@@ -23087,7 +23087,18 @@ fn pager_supply_again(pager: u64, vmo: u64, off: u64, len: u64, src: u64, soff: 
     retrying(|| sys::pager_supply(pager, vmo, off, len, src, soff))
 }
 
-/// A pager thread: serves each request on the channel by filling a page with `page + 1` and moving it in with `pager_supply`.
+/// A source VMO of `len / 4096` pages for a request at byte offset `off`, each page filled with its number in the pager's VMO plus 1 (the pattern the pager tests read).
+fn pager_source(off: u64, len: u64) -> u64 {
+    let n = len / 4096;
+    let src = sys::vmo_create(n).a1 as u64;
+    for i in 0..n {
+        let fill = [(off / 4096 + i + 1) as u8; 4096];
+        sys::vmo_write(src, i * 4096, fill.as_ptr(), 4096);
+    }
+    src
+}
+
+/// A pager thread: serves each request on the channel by filling each page it names with `page + 1` and moving them in with `pager_supply`.
 extern "C" fn pg_server(_arg: usize) -> ! {
     while PG_STOP.load(Ordering::SeqCst) == 0 {
         let ch = PG_CH.load(Ordering::SeqCst);
@@ -23108,18 +23119,22 @@ extern "C" fn pg_server(_arg: usize) -> ! {
             PG_NOTICES.fetch_add(1, Ordering::SeqCst);
             continue;
         }
-        if key != PG_KEY || kind != rt::abi::pager::READ || len != 4096 || off % 4096 != 0 {
+        // (NR1: a call over several absent pages asks for the run in one request: a multiple of a page, up to the VMO)
+        if key != PG_KEY
+            || kind != rt::abi::pager::READ
+            || len == 0
+            || len % 4096 != 0
+            || off % 4096 != 0
+        {
             PG_BAD.fetch_add(1, Ordering::SeqCst);
             continue;
         }
-        let src = sys::vmo_create(1).a1 as u64;
-        let fill = [(off / 4096 + 1) as u8; 4096];
-        sys::vmo_write(src, 0, fill.as_ptr(), 4096);
+        let src = pager_source(off, len);
         let r = pager_supply_again(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
-            4096,
+            len,
             src,
             0,
         );
@@ -23172,18 +23187,16 @@ extern "C" fn pg_busy_server(_arg: usize) -> ! {
             continue;
         }
         let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-        let (key, off, kind) = (w(0), w(1), w(3));
-        if key != PG_KEY || kind != rt::abi::pager::READ {
+        let (key, off, len, kind) = (w(0), w(1), w(2), w(3));
+        if key != PG_KEY || kind != rt::abi::pager::READ || len == 0 || len % 4096 != 0 {
             continue;
         }
-        let src = sys::vmo_create(1).a1 as u64;
-        let fill = [(off / 4096 + 1) as u8; 4096];
-        sys::vmo_write(src, 0, fill.as_ptr(), 4096);
+        let src = pager_source(off, len);
         let r = pager_supply_again(
             PG_PAGER.load(Ordering::SeqCst),
             PG_VMO.load(Ordering::SeqCst),
             off,
-            4096,
+            len,
             src,
             0,
         );
@@ -23285,18 +23298,13 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     PG_SERVED.store(0, Ordering::SeqCst);
     PG_BAD.store(0, Ordering::SeqCst);
     let server = new_thread(pg_server, 0)?;
-    // a kernel copy of an absent page asks the pager and waits; the call then says "try again", and the page is there
+    // a kernel copy of an absent page asks the pager and waits, and the kernel makes the call again when the page is there (NR1): the caller sees the bytes
     let mut b = [0u8; 8];
-    let mut tries = 0;
-    loop {
-        let r = sys::vmo_read(v, 5 * 4096 + 8, b.as_mut_ptr(), 8);
-        if r.status == 0 {
-            break;
-        }
-        ensure_eq!(st(r), Some(S::Retry), "a kernel copy waits for the pager");
-        tries += 1;
-        ensure!(tries < 10, "the page never arrived");
-    }
+    ensure_eq!(
+        st(sys::vmo_read(v, 5 * 4096 + 8, b.as_mut_ptr(), 8)),
+        Some(S::Ok),
+        "a kernel copy waits for the pager and is made again, never RETRY"
+    );
     ensure_eq!(b, [6u8; 8], "page 5 holds 5 + 1");
     // another process reads page 3 through its own mapping
     let (p, _m) = pager_reader(v)?;
@@ -23411,16 +23419,14 @@ static mut NR8_B_BUF: [u8; MAX_MSG_BYTES] = [0; MAX_MSG_BYTES];
 /// The first reader: a read of the end into a buffer in a pager's VMO whose pages the pager has not supplied. Its copy meets the absent page, so the call stops with the
 /// message put back and the kernel waits for the page after the call; the call is then made again.
 extern "C" fn nr8_reader_a(_arg: usize) -> ! {
-    // (the call that waited for a page answers RETRY, "the page is there now" (AC6): NR1 and NR9 move that into the kernel; until then it is made again here)
-    let r = retrying(|| {
-        sys::channel_read(
-            NR8_END.load(Ordering::SeqCst),
-            NR8_MAP as *mut u8,
-            MAX_MSG_BYTES,
-            core::ptr::null_mut(),
-            0,
-        )
-    });
+    // (the kernel waits for the page and makes the call again, NR1: A's read answers what the made-again call answers)
+    let r = sys::channel_read(
+        NR8_END.load(Ordering::SeqCst),
+        NR8_MAP as *mut u8,
+        MAX_MSG_BYTES,
+        core::ptr::null_mut(),
+        0,
+    );
     NR8_A_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
     sys::thread_exit(0)
 }
@@ -23455,7 +23461,7 @@ extern "C" fn nr8_reader_b(_arg: usize) -> ! {
 
 /// NR8 (OD419, the SHOULD_WAIT audit of 2026-12-17): READABLE of a channel end counts only what a read can take, so a reader woken by it is never answered
 /// SHOULD_WAIT. The ticket's scenario (a read whose copy waits for a slow pager while it holds the only message) does not arise on this kernel: a copy that meets an absent
-/// page of a pager's VMO stops the call with the message put back and the kernel waits for the page after the call (`pager_after_call`), and a message is 64 KiB
+/// page of a pager's VMO stops the call with the message put back and the kernel waits for the page and makes the call again (`need_restart`), and a message is 64 KiB
 /// (`MAX_MSG_BYTES`), a copy of a few microseconds, so no read holds a message across a wait. What the machine shows is the put-back: A's read of a 64 KiB message into
 /// absent pager pages stops and waits for its page with the message put back (the hold, settled when it was made, and the put-back are the hot path's own); the end is
 /// READABLE again, B (a second reader, which waits on READABLE | PEER_CLOSED) is woken and takes the message, no wakeup of B ends in SHOULD_WAIT, and A's read, made again
@@ -23557,6 +23563,237 @@ fn a_put_back_message_wakes_a_second_reader_to_take_it() -> Outcome {
     Ok(())
 }
 
+/// Where the NR1 tests map their pager's VMO.
+const NR1_MAP: u64 = 0x7d0_0000;
+/// The VMO and the answer of the NR1 tests' calling thread (`u64::MAX` until it has one, then the status as an unsigned 32-bit word).
+static NR1_VMO: AtomicU64 = AtomicU64::new(0);
+static NR1_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static mut NR1_BUF: [u8; MAX_MSG_BYTES] = [0xab; MAX_MSG_BYTES];
+
+/// A thread that `vmo_read`s 8 bytes at page `arg` of `NR1_VMO` and keeps the status of the one call it makes.
+extern "C" fn nr1_reader(arg: usize) -> ! {
+    let mut b = [0u8; 8];
+    let r = sys::vmo_read(
+        NR1_VMO.load(Ordering::SeqCst),
+        arg as u64 * 4096,
+        b.as_mut_ptr(),
+        8,
+    );
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A thread that `vmo_write`s 64 KiB (`NR1_BUF`) at offset 0 of `NR1_VMO`, over pages nobody has supplied, and keeps the status of the one call it makes.
+extern "C" fn nr1_writer(_arg: usize) -> ! {
+    let buf = core::ptr::addr_of!(NR1_BUF);
+    let r = sys::vmo_write(NR1_VMO.load(Ordering::SeqCst), 0, buf.cast(), MAX_MSG_BYTES);
+    NR1_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The status a `NR1_STATUS` word holds, once the thread has stored it.
+fn nr1_status_of(t: u64) -> Result<Option<S>, Detail> {
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the calling thread ends"
+    );
+    let w = NR1_STATUS.load(Ordering::SeqCst);
+    ensure!(w != u64::MAX, "the thread stored no answer");
+    Ok(S::from_code(w as u32 as i32))
+}
+
+/// NR1 (OD419, MM9): a call that meets a page of a pager's VMO nobody has supplied waits for it in the kernel and is made again from its saved arguments: the caller
+/// sees the call's own answer, **never RETRY**. A `channel_read` into the absent page of a mapping (the message is put back, the page waited for, the read made
+/// again and the bytes arrive), and a `futex_wait` on a word in an absent page (the word is read once the page is there: it sleeps to its deadline, or answers
+/// SHOULD_WAIT for a word that differs).
+fn a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            NR1_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (w, end) = (c.a1 as u64, c.a2 as u64);
+    let msg = *b"a message for an absent page";
+    ensure_eq!(
+        st(sys::channel_write(
+            w,
+            msg.as_ptr(),
+            msg.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the message"
+    );
+    let at = (NR1_MAP + 3 * 4096 + 16) as *mut u8;
+    let r = sys::channel_read(end, at, 64, core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::Ok),
+        "a channel_read into an absent page is made again"
+    );
+    ensure_eq!(r.a1, msg.len(), "the whole message");
+    // SAFETY: NR1_MAP is this test's read-write mapping of the pager's VMO, and the read has just filled these bytes (its page is supplied).
+    let got = unsafe { core::slice::from_raw_parts(at, msg.len()) };
+    ensure_eq!(got, &msg[..], "the bytes the read took");
+    // (page 9 holds the pattern 9 + 1 in every byte)
+    let word = (NR1_MAP + 9 * 4096) as *const u32;
+    let r = sys::futex_wait(word, 0x0a0a_0a0a, sys::clock_get() + 5);
+    ensure_eq!(
+        st(r),
+        Some(S::TimedOut),
+        "a futex_wait on a word in an absent page reads it once the page is there, and sleeps to its deadline"
+    );
+    let other = (NR1_MAP + 10 * 4096) as *const u32;
+    ensure_eq!(
+        st(sys::futex_wait(other, 0, sys::clock_get() + 5)),
+        Some(S::ShouldWait),
+        "a word that differs: SHOULD_WAIT, the answer of the call made again"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 500);
+    ensure_eq!(
+        PG_BAD.load(Ordering::SeqCst),
+        0,
+        "every request was well formed"
+    );
+    sys::handle_close(server);
+    ensure_eq!(st(sys::process_unmap(me, NR1_MAP)), Some(S::Ok), "unmap");
+    for h in [w, end, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// NR1: a `vmo_write` of 64 KiB over pages nobody has supplied asks the pager **once**, for the whole run (a request of 16 pages), and the kernel makes the call again
+/// once, not once for each page; the pager supplies the run in one `pager_supply`.
+fn a_vmo_write_over_absent_pages_asks_the_pager_once() -> Outcome {
+    ensure_eq!(
+        PG_PAGES * 4096,
+        MAX_MSG_BYTES as u64,
+        "the VMO is one call's most"
+    );
+    let (pager, ch, v) = pager_vmo()?;
+    NR1_VMO.store(v, Ordering::SeqCst);
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (PG_KEY, 0, PG_PAGES * 4096, rt::abi::pager::READ),
+        "one request, for the whole run"
+    );
+    let src = vmo(PG_PAGES)?;
+    ensure_eq!(
+        st(sys::vmo_commit(src, 0, PG_PAGES * 4096)),
+        Some(S::Ok),
+        "commit the source"
+    );
+    ensure_eq!(
+        st(pager_supply_again(pager, v, 0, PG_PAGES * 4096, src, 0)),
+        Some(S::Ok),
+        "supply the run"
+    );
+    ensure_eq!(
+        nr1_status_of(t)?,
+        Some(S::Ok),
+        "the write is made again and completes"
+    );
+    // (the pager hears of the dirty pages by a WRITEBACK hint, never another READ)
+    while sys::object_wait(ch, sig::READABLE, sys::clock_get() + 30).status == 0 {
+        let (_, _, _, kind) = pager_request(ch)?;
+        ensure!(
+            kind != rt::abi::pager::READ,
+            "the kernel asked for a page of the run again"
+        );
+    }
+    let mut b = [0u8; 8];
+    ensure_eq!(
+        st(sys::vmo_read(v, 15 * 4096, b.as_mut_ptr(), 8)),
+        Some(S::Ok),
+        "read the last page back"
+    );
+    ensure_eq!(b, [0xab; 8], "the last page holds what was written");
+    for h in [t, src, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// NR1: what a wait for a page comes to is the call's answer. The pager fails the page: the call answers the status it was failed with, and the page is asked for
+/// again by the next call; `thread_interrupt` of the waiter: INTERRUPTED; the pager's death: PEER_CLOSED. Never RETRY.
+fn a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    NR1_VMO.store(v, Ordering::SeqCst);
+    // the pager fails the page
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_reader, 2)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 2 * 4096, "it asked for page 2");
+    ensure_eq!(
+        st(sys::pager_fail(
+            pager,
+            v,
+            2 * 4096,
+            4096,
+            S::NotSupported as i32
+        )),
+        Some(S::Ok),
+        "fail the page"
+    );
+    ensure_eq!(
+        nr1_status_of(t)?,
+        Some(S::NotSupported),
+        "the pager's status"
+    );
+    sys::handle_close(t);
+    // the waiter is interrupted
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_reader, 2)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 2 * 4096, "a failed page is asked for again");
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "interrupt the waiter"
+    );
+    ensure_eq!(nr1_status_of(t)?, Some(S::Interrupted), "INTERRUPTED");
+    sys::handle_close(t);
+    // the pager dies
+    NR1_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(nr1_reader, 4)?;
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 4 * 4096, "it asked for page 4");
+    ensure_eq!(
+        st(sys::handle_close(pager)),
+        Some(S::Ok),
+        "the pager's last handle goes"
+    );
+    ensure_eq!(nr1_status_of(t)?, Some(S::PeerClosed), "PEER_CLOSED");
+    for h in [t, v, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: a pager that goes away fails the reader waiting for it with a PAGER fault.
 fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
@@ -23587,25 +23824,21 @@ static PGF_OTHER: AtomicU32 = AtomicU32::new(0);
 /// The VMO of the test's waiters.
 static PGF_VMO: AtomicU64 = AtomicU64::new(0);
 
-/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes, tried again while the call says RETRY; ends with the status counted.
+/// A waiter of page `arg` of the VMO `PGF_VMO`: a kernel copy of its first bytes (the kernel waits for the page and makes the call again: no RETRY, NR1); ends with the status counted.
 extern "C" fn pgf_waiter(arg: usize) -> ! {
     let v = PGF_VMO.load(Ordering::SeqCst);
     let mut b = [0u8; 8];
-    loop {
+    {
         let r = sys::vmo_read(v, arg as u64 * 4096, b.as_mut_ptr(), 8);
         match st(r) {
             Some(S::Ok) => {
                 PGF_OK.fetch_add(1, Ordering::SeqCst);
-                break;
             }
-            Some(S::Retry) => continue,
             Some(S::PeerClosed) => {
                 PGF_PEER.fetch_add(1, Ordering::SeqCst);
-                break;
             }
             _ => {
                 PGF_OTHER.fetch_add(1, Ordering::SeqCst);
-                break;
             }
         }
     }
@@ -24894,19 +25127,13 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
     Ok(())
 }
 
-/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (RETRY, then the call again).
+/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager, waited for and read (the kernel makes the call
+/// again, NR1).
 fn reclaim_read(r: &RcRig, p: u64) -> Result<u8, Detail> {
     let mut b = [0u8];
-    for _ in 0..20 {
-        let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
-        match st(q) {
-            Some(S::Ok) => return Ok(b[0]),
-            Some(S::Retry) => {}
-            other => ensure!(false, "a read of page {p}: {other:?}"),
-        }
-    }
-    ensure!(false, "the pager never served page {p}");
-    Ok(0)
+    let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
+    ensure_eq!(st(q), Some(S::Ok), "a read of page {p}");
+    Ok(b[0])
 }
 
 /// A load of page `p` of the mapping (a page the pager has not served is asked for).
@@ -42420,26 +42647,18 @@ impl DiskRig {
     }
 }
 
-/// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, waits and answers "try again").
+/// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, and the kernel waits for it and makes the call again: NR1).
 fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
     let mut out = alloc::vec![0u8; len];
     let mut done = 0;
     while done < len {
         let n = (len - done).min(16 * 1024);
-        let mut tries = 0;
-        loop {
-            let r = sys::vmo_read(v, off + done as u64, out[done..].as_mut_ptr(), n);
-            if r.status == 0 {
-                break;
-            }
-            ensure_eq!(
-                st(r),
-                Some(S::Retry),
-                "a pager's page is 'try again' at worst"
-            );
-            tries += 1;
-            ensure!(tries < 50, "the pager never supplied the page");
-        }
+        let r = sys::vmo_read(v, off + done as u64, out[done..].as_mut_ptr(), n);
+        ensure_eq!(
+            st(r),
+            Some(S::Ok),
+            "a read of a pager's pages waits for them"
+        );
         done += n;
     }
     Ok(out)
@@ -63183,6 +63402,18 @@ pub fn app_main() -> i32 {
         (
             "a_put_back_message_wakes_a_second_reader_to_take_it",
             a_put_back_message_wakes_a_second_reader_to_take_it,
+        ),
+        (
+            "a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel",
+            a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel,
+        ),
+        (
+            "a_vmo_write_over_absent_pages_asks_the_pager_once",
+            a_vmo_write_over_absent_pages_asks_the_pager_once,
+        ),
+        (
+            "a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides",
+            a_wait_for_a_page_answers_what_the_pager_or_the_waiter_decides,
         ),
         (
             "programs_are_placed_at_random",

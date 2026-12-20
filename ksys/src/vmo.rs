@@ -788,7 +788,7 @@ fn vmo_write_bytes<M: PhysMem>(
 /// The status a `vmo_write` answers for the store's refusal. The handle's lookup and the write take the memory locks separately, so the VMO can go (its last
 /// handle closed on another hart), or be shrunk, in between: SYSCALLS "Where the call takes effect" answers BAD_HANDLE for a VMO that went meanwhile (it was
 /// NO_MEMORY, a status no write of a VMO that goes can have) and INVALID_ARGS for a range a shrink has taken. `Busy` is the SNAPSHOT fence (`FaultError::Fenced`:
-/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): RETRY, and the trap path sleeps on the fence and makes the call again (`fence_restart`); it
+/// a SNAPSHOT's walk, or a `pager_supply`'s source, is under way): RETRY, and the trap path sleeps on the fence and makes the call again (`need_restart`); it
 /// was NO_MEMORY too. Every variant is named, so a new one must be given its status here.
 pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
@@ -819,7 +819,7 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError as E;
     match e {
         E::Gone => Status::BadHandle,
-        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `fence_restart`)
+        // (VID5: a staged page of a shallow SNAPSHOT's child is held off until the walk's end: RETRY, the trap path sleeps on the fence, `need_restart`)
         E::NeedPager | E::Busy => Status::Retry,
         E::OutOfRange => Status::InvalidArgs,
         E::Device => Status::NotSupported,

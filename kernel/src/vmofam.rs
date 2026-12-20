@@ -598,7 +598,7 @@ pub struct Session {
     /// This session holds its hart's view of the frame database (`kmem::section_mm_claim`: from a section's open or a whole-run take to its end), through
     /// which each frame operation is one with interrupts off.
     claimed: Option<crate::kmem::SectionClaim>,
-    /// A call's session: a pager need its sections found goes to the thread's record when the section ends (`pager_after_call` reads it there);
+    /// A call's session: a pager need its sections found goes to the thread's record when the section ends (`need_restart` reads it there);
     /// otherwise it stays here for the owner (`take_need`).
     call: bool,
     need: Option<PagerNeed>,
@@ -1471,7 +1471,7 @@ pub fn take_need() -> Option<PagerNeed> {
     n
 }
 
-/// Put the calling thread's need in its record (the call that waited for a pager's page: its `pager_after_call` reads it).
+/// Put the calling thread's need in its record (the call waits for the page: the trap's `need_restart` reads it).
 pub fn put_need(need: PagerNeed) {
     if !crate::percpu::owed(|_, o| o.put_need(need)) {
         NEEDS_HELD.fetch_add(1, Ordering::AcqRel);

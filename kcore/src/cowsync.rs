@@ -32,7 +32,7 @@ pub struct Owed {
     n: usize,
     more: Vec<u64>,
     own: bool,
-    /// The page a pager must supply that this thread's last call found absent (MM9), kept for the thread's own `pager_after_call` (MLK3, OD315 (4): the pager-need
+    /// The page a pager must supply that this thread's last call found absent (MM9), kept for the thread's own remake loop (`need_restart`) (MLK3, OD315 (4): the pager-need
     /// slots are per-thread state; no other thread can take it). The kernel counts the needs held (`vmofam::need_pending`), a hint for the one load after every call.
     need: Option<crate::aspace::PagerNeed>,
 }
@@ -49,7 +49,7 @@ impl Owed {
         }
     }
 
-    /// This thread's call found a page absent that a pager must supply: kept for its `pager_after_call`. True when it replaced an earlier one.
+    /// This thread's call found a page absent that a pager must supply: kept for its remake loop (`need_restart`). True when it replaced an earlier one.
     pub fn put_need(&mut self, need: crate::aspace::PagerNeed) -> bool {
         self.need.replace(need).is_some()
     }

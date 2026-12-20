@@ -211,6 +211,10 @@ impl Waiters for WaitIndex<'_> {
         self.at(id).req()
     }
 
+    fn run(&self, id: usize) -> u32 {
+        self.at(id).run()
+    }
+
     fn mark_linked(&mut self, id: usize, on: bool) {
         self.at(id).set_linked(on);
     }

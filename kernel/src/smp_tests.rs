@@ -447,7 +447,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
     Ok(())
 }
 
-/// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
+/// A thread that takes a pager need, as a call of any thread does at its end (`need_restart`): it left none of its own.
 fn need_thief(_: usize) {
     let _ = crate::vmofam::take_need();
 }
@@ -459,6 +459,7 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
         pager: 7,
         vmo: kcore::aspace::VmoRef { id: 8, uid: 80 },
         page: 9,
+        pages: 1,
     };
     crate::vmofam::put_need(need);
     let t = thread::spawn("need_thief", 20, need_thief, 0);

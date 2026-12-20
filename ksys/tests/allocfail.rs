@@ -2008,9 +2008,10 @@ fn pager_setup(w: &mut UW) {
         let node = Box::new(kcore::pager::WaitNode::new(tid, vmo, page));
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
         let need = kcore::aspace::PagerNeed {
-            pager: id,
+            pager: u32::try_from(id).unwrap(),
             vmo,
             page,
+            pages: 1,
         };
         assert_eq!(
             ksys::pager::pager_wait_begin(&env, &mut mem, &node, need, pobj),

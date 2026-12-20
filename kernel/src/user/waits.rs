@@ -811,29 +811,6 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     super::pagers::pager_wait_page(need, in_call)
 }
 
-/// After a call that failed with RETRY because a page of a pager's VMO was not there (MM9): wait for the page, and make the call's answer
-/// what the wait came to: RETRY (the page is there now: nothing changed, call again; AC6) or the pager's failure status.
-pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
-    // (one load when no pager page was missing: the common case takes no lock)
-    if !crate::vmofam::need_pending() {
-        return;
-    }
-    let need = crate::vmofam::take_need();
-    let Some(need) = need else {
-        return;
-    };
-    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) {
-        return; // (the call went on without the page: nothing to wait for)
-    }
-    // (a call held off by another call on the space posts a need of its own, which `trap::fence_restart` takes: one left here is no pager's)
-    if matches!(need.kind(), kcore::aspace::NeedKind::SpaceOp { .. }) {
-        return;
-    }
-    if let Err(status) = pager_wait(need, true) {
-        status_ret(frame, status);
-    }
-}
-
 /// Whether a port wait that found nothing ready sleeps: a deadline that has not passed, and no kill or interrupt pending.
 #[inline(never)]
 fn port_may_wait(aspace: &klock::aslock::AsCell, deadline: u64) -> bool {
@@ -1123,7 +1100,7 @@ pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
         if !matches!(&r, Err((Status::Retry, _, _))) {
             break r;
         }
-        match reply_wait_page() {
+        match need_wait_in_call() {
             Ok(()) => {}
             Err(e) => break Err((e, None, None)),
         }
@@ -1135,28 +1112,49 @@ pub(super) fn reply_wait_wait(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
     }
 }
 
-/// The page a RETRY of the wait half asked for, waited for as the trap's own retries wait (`trap::fence_restart`, `pager_after_call`). `Ok`: look again.
+/// What a RETRY of a call that **cannot be made again** (its request was sent: `channel_call`'s reply half, `channel_reply_wait`'s wait half) asked for, waited for
+/// with the thread's own need, as the trap's remake loop waits (`trap::need_restart`): a page of a pager's VMO, a walk's fence, a bounded look's preemption point.
+/// `Ok`: look again. `Err`: the call's answer (the pager's failure, INTERRUPTED for an interrupt or a kill). A RETRY with **no need** is a bug (a copy that stops
+/// for a page, a fence or a look always posts one, and nothing else answers RETRY here): it is BAD_STATE (the kernel has no IO_ERROR status), never RETRY, which the caller could not tell from "send the
+/// request again" (NR1).
 #[inline(never)]
-fn reply_wait_page() -> Result<(), Status> {
+fn need_wait_in_call() -> Result<(), Status> {
     let Some(need) = crate::vmofam::take_need() else {
-        // (a RETRY with no need noted names nothing to wait for: it is the call's answer, as it is `port_wait_many`'s, never a spin)
-        return Err(Status::Retry);
+        debug_assert!(
+            false,
+            "a RETRY after a request was sent, with no need posted (NR1)"
+        );
+        return Err(Status::BadState);
     };
-    if need.pager == kcore::aspace::LOOK_PAGER {
-        crate::irq::window();
-        if super::lifecycle::killed_now().is_some() {
-            super::calls::look_abandon(need.vmo, need.page);
-            return Err(Status::Interrupted);
-        }
-        Ok(())
-    } else if need.pager == kcore::aspace::FENCE_PAGER {
-        if super::fence::wait(need) {
+    match need.kind() {
+        kcore::aspace::NeedKind::Look => {
+            crate::irq::window();
+            if super::lifecycle::killed_now().is_some() {
+                super::calls::look_abandon(need.vmo, need.page);
+                return Err(Status::Interrupted);
+            }
             Ok(())
-        } else {
-            Err(Status::Interrupted)
         }
-    } else {
-        pager_wait(need, true)
+        kcore::aspace::NeedKind::Fence => {
+            if super::fence::wait(need) {
+                Ok(())
+            } else {
+                Err(Status::Interrupted)
+            }
+        }
+        kcore::aspace::NeedKind::Page => {
+            pager_wait(need, true)?;
+            // (a wait cut short by a kill is `Ok`: the thread is ending, and the call is not made again for it)
+            if super::lifecycle::killed_now().is_some() {
+                return Err(Status::Interrupted);
+            }
+            Ok(())
+        }
+        // (a copy to or from user memory never holds a call of the space off)
+        kcore::aspace::NeedKind::SpaceOp { .. } => {
+            debug_assert!(false, "a space call's need after a request was sent (NR1)");
+            Err(Status::BadState)
+        }
     }
 }
 
@@ -1400,13 +1398,11 @@ pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Rep
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
         if matches!(&r, Err((Status::Retry, _, _))) {
-            if let Some(need) = crate::vmofam::take_need() {
-                // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
-                thread::pi_call_end(me);
-                match pager_wait(need, true) {
-                    Ok(()) => continue,
-                    Err(e) => return Err((e, None, None)),
-                }
+            // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
+            thread::pi_call_end(me);
+            match need_wait_in_call() {
+                Ok(()) => continue,
+                Err(e) => return Err((e, None, None)),
             }
         }
         return r;

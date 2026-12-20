@@ -875,12 +875,12 @@ pub fn need_object<M: PhysMem>(mem: &mut dyn MemAccess<M>, need: &PagerNeed) -> 
         let tag = mem.fam(need.vmo).vmos.pager_of(need.vmo.id);
         mem.end();
         if let Some((p, _, obj)) = tag {
-            if p == need.pager {
+            if p == u64::from(need.pager) {
                 return obj;
             }
         }
     }
-    kcore::swap::area_obj(need.pager)
+    kcore::swap::area_obj(u64::from(need.pager))
 }
 
 /// What `pager_wait_begin` did.
@@ -908,7 +908,7 @@ pub fn pager_wait_begin<M: PhysMem, E: Env + ?Sized>(
     obj: ObjId,
 ) -> Begin {
     let r = ipc::with_pager(env.reg(), obj, |p| {
-        if !p.alive || p.id != need.pager {
+        if !p.alive || p.id != u64::from(need.pager) {
             return Begin::Failed(Status::PeerClosed);
         }
         let b = begin_look(mem, p, need);
@@ -1246,9 +1246,10 @@ fn end_starved<M: PhysMem, E: Env + ?Sized>(
                 // (every hold looks again, not the first only: a batch is a hold, and the area may change between two)
                 if !cfg!(feature = "fault-s5-no-recheck") {
                     let need = PagerNeed {
-                        pager: p.id,
+                        pager: u32::try_from(p.id).unwrap_or(0),
                         vmo,
                         page,
+                        pages: 1,
                     };
                     let begun = p
                         .area
@@ -1533,7 +1534,11 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
         return area_flush_step(env, mem, p, prio);
     }
     let mut claimed = None;
-    env.list(&mut p.waiters, &mut |w| claimed = kcore::pager::claim(w));
+    let mut run = 1u32;
+    env.list(&mut p.waiters, &mut |w| {
+        claimed = kcore::pager::claim(w);
+        run = kcore::pager::sending_run(w);
+    });
     let Some((vmo, page)) = claimed else {
         return FlushStep::Done;
     };
@@ -1544,7 +1549,16 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
         });
         return FlushStep::Again;
     };
-    let msg = request_bytes([key, page.saturating_mul(4096), 4096, abi::pager::READ, 0]);
+    // (NR1: the run the call needs, in one request: as far as the VMO goes)
+    let room = mem
+        .fam(vmo)
+        .vmos
+        .pages(vmo.id)
+        .unwrap_or(0)
+        .saturating_sub(page)
+        .max(1);
+    let len = u64::from(run).min(room).saturating_mul(4096);
+    let msg = request_bytes([key, page.saturating_mul(4096), len, abi::pager::READ, 0]);
     FlushStep::Write {
         end: p.end_obj,
         msg,
@@ -1666,9 +1680,10 @@ fn read_begin<M: PhysMem>(
     prio: u8,
 ) -> Began {
     let need = PagerNeed {
-        pager: p.id,
+        pager: u32::try_from(p.id).unwrap_or(0),
         vmo,
         page,
+        pages: 1,
     };
     let Some(area) = p.area.as_deref_mut() else {
         return Began::Ended(kcore::pager::encode(Err(Status::PeerClosed)));

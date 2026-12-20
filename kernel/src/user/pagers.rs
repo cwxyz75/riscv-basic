@@ -318,12 +318,13 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
     };
     let swap_page = kcore::swap::on()
         && need.vmo != kcore::swap::ROOM_VMO
-        && kcore::swap::area_obj(need.pager).is_some();
+        && kcore::swap::area_obj(u64::from(need.pager)).is_some();
     // (S8: counted before the look at the page, which is made under the area's lock: a call that frees the slot after the look finds the count)
     let _counted = SwapWait::enter(swap_page);
     // (the priority before the link: the scheduler's lock is not taken under the pager's)
     let wprio = thread::effective_priority_of(thread::current()).unwrap_or(0);
-    let node = WaitNode::with_prio(thread::current(), need.vmo, need.page, wprio);
+    let mut node = WaitNode::with_prio(thread::current(), need.vmo, need.page, wprio);
+    node.set_run(need.pages);
     match ksys::pager::pager_wait_begin(&env, &mut mem, &node, need, obj) {
         ksys::pager::Begin::Linked => {}
         ksys::pager::Begin::Present => return Ok(()),

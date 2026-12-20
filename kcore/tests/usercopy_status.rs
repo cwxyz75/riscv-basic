@@ -22,6 +22,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
             pager: 1,
             vmo: kcore::aspace::VmoRef { id: 2, uid: 2 },
             page: 3,
+            pages: 1,
         }),
         FaultError::Uncommitted,
         FaultError::StackQuota,
