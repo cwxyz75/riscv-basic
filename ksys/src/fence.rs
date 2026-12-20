@@ -1,10 +1,10 @@
-//! The threads a walk over a VMO's mappings holds off (T335 slice C, OD283, OD284; OMM2): a thread whose access met the fence (`FaultError::Fenced`),
-//! or whose call a walk refused, sleeps until the walk ends **lending its effective priority to the walker** (the thread that runs the walk) through the
+//! The threads a hold on a VMO holds off (T335 slice C, OD283, OD284; OMM2; NR2): a thread whose access met the fence (`FaultError::Fenced`),
+//! or whose call a walk over the VMO's mappings or a range call (a decommit, a shrink, a memory-pressure drop) refused, sleeps until the hold ends **lending its effective priority to the holder** (the thread that runs it) through the
 //! donation graph, as a PI futex's waiter lends to the owner and a `channel_call` caller to its server (SCHED-SMP-SPEC 4.8): a walker of low priority
 //! that a busier thread would keep off its hart runs at the priority of the best thread it holds off.
 //!
 //! **No table and no cap.** The sleepers are an intrusive list of nodes on their own stacks in the fenced VMO's family (`kcore::fence`), and the
-//! walker is in the VMO's record (`Vmos::walker`), both under the family's `VMO` lock: joining, leaving and waking allocate nothing and cost what they
+//! holder is in the VMO's record (`Vmos::holder_view`), both under the family's `VMO` lock: joining, leaving and waking allocate nothing and cost what they
 //! touch. A thread whose lend the graph refuses (a chain of lends into it already as long as the graph allows) is on the list all the same, and is
 //! woken with the rest. Pure: the kernel holds the family's lock, makes the edges in the graph (`sink` applies the priority changes) and wakes by id.
 
@@ -26,31 +26,37 @@ pub fn collect_family<M: kcore::pagetable::PhysMem>(
 /// How [`fence_join`] left the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entered {
-    /// A walk ended since the access was refused (`WALKS_ENDED` moved): try the access again. Not linked.
+    /// A hold of the VMO ended since the call was refused (its end counter moved), or the VMO went: try the call again. Not linked.
     Ended,
-    /// No walk fences the VMO: try the access again. Not linked.
+    /// Nothing holds the VMO: try the call again. Not linked.
     NoWalk,
-    /// Asleep on the walk and lending to the walker.
+    /// Asleep on the hold and lending to its holder (or, for a hold that names no thread, with nobody to lend to).
     Lent,
     /// Asleep on the walk, the lend refused (a chain too long, or the walker is the thread itself): woken at the walk's end all the same.
     Unlent,
 }
 
-/// Thread `me` (its node `id`) is held off by the walk that fences the node's VMO, whose walker is `walker`, with `WALKS_ENDED` `now` and `seen` when the
-/// access was refused (both read in this hold of the family's lock, `kcore::fence::join`): it joins the walk's sleepers and lends its effective priority
-/// to the walker, in the same hold. Whether the lend went through is kept in the node, for the leave.
+/// Thread `me` (its node `id`) is held off by the hold on the node's VMO, whose holder `view` names (`Vmos::holder_view`, read in this hold of the family's lock),
+/// with the VMO's end counter `seen` when the call was refused (`kcore::fence::join`): it joins the hold's sleepers and lends its effective priority
+/// to the holder's thread, in the same hold (none to lend to: the idle hart's reclaim pass, which ends within its bound). Whether the lend went through is
+/// kept in the node, for the leave.
 pub fn fence_join<S: Sleepers + ?Sized, G: Graph>(
     s: &mut S,
     d: &G,
     (id, me): (S::Id, Tid),
-    walker: Option<Tid>,
-    (now, seen): (u64, u64),
+    view: Option<(u64, Option<Option<Tid>>)>,
+    seen: u64,
     sink: &mut dyn FnMut(Change),
 ) -> Entered {
-    match kcore::fence::join(s, id, walker, (now, seen)) {
+    match kcore::fence::join(s, id, view, seen) {
         Join::Ended => Entered::Ended,
         Join::NoWalk => Entered::NoWalk,
         Join::Joined(w) => {
+            // (a hold that names no thread, the idle hart's reclaim pass, has nobody to lend to: not a refusal of the graph, so not counted as one)
+            let Some(w) = w else {
+                s.set_lent(id, false);
+                return Entered::Lent;
+            };
             let lent = w != me && donate::donate(d, (me, w), Kind::Fence, sink).is_ok();
             s.set_lent(id, lent);
             if lent {

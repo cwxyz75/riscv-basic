@@ -9,7 +9,7 @@
 //!    space's mappings of that node and shoots its harts down (TLB2) before the locks go; a switch point between visits; never two spaces at once;
 //! 3. **the last section** takes the mark down (`walk_end`; a supply's is the supply itself, `pager::pager_supply_finish`).
 //!
-//! While the mark is up a call that would change the VMO's pages, its family or its writeback state answers RETRY (`VmoError::Busy`: KW1, the conflict
+//! While the mark is up a call that would change the VMO's pages, its family or its writeback state is refused (`VmoError::Busy`, with the fence's need posted: the kernel waits for the walk, lending the walker its priority, and makes the call again, NR2; KW1, the conflict
 //! is bounded by the walk), and for a SNAPSHOT a **write** fault on a page the source or the child does not own takes no frame and retries the
 //! instruction (`FaultError::Fenced`): no copy is made while a space the walk has not reached may still store into the frame the child now shares
 //! through its old writable translation (COW1). A store through such a translation lands before the call returns and is part of the snapshot, as a

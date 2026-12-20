@@ -156,7 +156,7 @@ impl World {
         let holder = self.a.op_holder(t);
         let list = self.lists.entry(t).or_default();
         let rec = list.make(tid_of(i), VmoRef::NONE);
-        match fence::join(list, rec, holder, (0, 0)) {
+        match fence::join(list, rec, Some((0, holder.map(Some))), 0) {
             fence::Join::Joined(_) => {
                 self.actors[i].phase = Phase::Asleep(t, rec);
                 self.refusals += 1;

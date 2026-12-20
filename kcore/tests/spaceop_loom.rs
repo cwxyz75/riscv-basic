@@ -45,7 +45,7 @@ fn join(w: &Mutex<Space>, i: usize) -> bool {
     let mut f = w.lock().unwrap();
     let holder = f.live.then_some(HOLDER);
     matches!(
-        fence::join(&mut f.s, i, holder, (0, 0)),
+        fence::join(&mut f.s, i, Some((0, holder.map(Some))), 0),
         fence::Join::Joined(_)
     )
 }

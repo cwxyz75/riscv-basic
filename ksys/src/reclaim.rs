@@ -155,16 +155,27 @@ pub fn reclaim_settle<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> bool 
     step.pick.run.is_some() && kept == 0
 }
 
-/// Begin the drop of the step's run: the VMO is busy until `reclaim_end`. `None` when it cannot be (another decommit has hold of it, the VMO went).
-pub fn reclaim_begin<M: PhysMem>(c: &mut impl WithMem<M>, step: &Step) -> Option<RangeCall> {
+/// Begin the drop of the step's run: the VMO is busy until `reclaim_end`, held by the thread that runs the pass (a call or a fault that finds the VMO held
+/// lends it its priority, NR2), or by none when `idle` (the idle hart's pass: it is never switched out in the middle of the pass, so it ends within its bound
+/// and a waiter sleeps without lending). `None` when it cannot be (another decommit has hold of it, the VMO went): nothing is posted, the sweep goes on.
+pub fn reclaim_begin<M: PhysMem>(
+    c: &mut impl WithMem<M>,
+    step: &Step,
+    idle: bool,
+) -> Option<RangeCall> {
     let (a, b) = step.pick.run?;
     let f = c.mem_mut().fam(step.pick.vmo);
     match f.vmos.range_begin(f.jobs, step.pick.vmo.id, a, b, None) {
-        Ok(true) => Some(RangeCall {
-            id: step.pick.vmo,
-            first: a,
-            end: b,
-        }),
+        Ok(true) => {
+            if idle {
+                f.vmos.set_range_unlendable(step.pick.vmo.id);
+            }
+            Some(RangeCall {
+                id: step.pick.vmo,
+                first: a,
+                end: b,
+            })
+        }
         _ => None,
     }
 }
@@ -197,6 +208,10 @@ pub const DROP_HOLD_VISITS: u32 = 16;
 /// The sections a drop runs in: the kernel's (OMM4: a memory-only section for each part, and a visit holding the owner's `AS` alone then the family's, all
 /// inside one stretch with interrupts off and no switch point, `calls::reclaim_drop`) or the host's (`OneSection`: one context that holds every space).
 pub trait DropSections<M: PhysMem> {
+    /// Is the pass the idle hart's (never switched out in the middle: its holds record no thread to lend to, NR2)?
+    fn idle(&self) -> bool {
+        false
+    }
     /// Run `f` as a section of the memory alone (no address space, no object, no process table).
     fn section<R>(&mut self, f: impl FnOnce(&mut MemCtx<'_, M>) -> R) -> R;
     /// Part B for one visit of the batch's walk: the span cleared in process `v.owner`'s space (its `AS` alone, then the family's), the harts that ran it
@@ -240,6 +255,11 @@ pub struct DropRun {
 }
 
 impl DropRun {
+    /// The VMO the drop held (began and has not been told to forget), for the pass to wake the threads that the drop's hold kept off after its end (NR2).
+    pub fn held_vmo(&self) -> Option<kcore::aspace::VmoRef> {
+        self.call.map(|c| c.id)
+    }
+
     pub fn new() -> DropRun {
         DropRun {
             at: DropAt::Begin,
@@ -275,7 +295,8 @@ pub fn reclaim_drop_hold<M: PhysMem, S: DropSections<M>>(
     loop {
         match run.at {
             DropAt::Begin => {
-                run.call = s.section(|c| reclaim_begin(c, step));
+                let idle = s.idle();
+                run.call = s.section(|c| reclaim_begin(c, step, idle));
                 run.at = if run.call.is_some() {
                     DropAt::Take
                 } else {

@@ -1,13 +1,17 @@
-//! Threads a walk over a VMO's mappings holds off (T335 slice C, OD283, OD284: `FaultError::Fenced`), with **no `OBJ0`** (OMM2): a write fault on a page a
-//! SNAPSHOT's source or child does not own while the SNAPSHOT's walk runs, any access to the source of a `pager_supply` under way, and a kernel copy or a
-//! call on such a page. Such a thread **sleeps until the walk ends, lending its effective priority to the walker** (the thread that runs the walk, kept
-//! in the fenced VMO's record, `Vmos::walker`, by the section that put the fence up) through the donation graph, as a PI futex's waiter lends to the
-//! owner (`ksys::fence`): a walker of low priority that a busier thread would keep off its hart runs at the priority of the best thread it holds off, so
-//! the wait is bounded by the walk (KW1), not by the busy thread.
+//! Threads a hold on a VMO keeps off (T335 slice C, OD283, OD284: `FaultError::Fenced`; NR2, OD419), with **no `OBJ0`** (OMM2). A hold is a walk over the VMO's
+//! mappings (a SNAPSHOT's, a `pager_supply`'s, a writeback's, a seal's) or a chunked range call (a `vmo_decommit`, a `vmo_set_size`, a memory-pressure drop):
+//! **one holder at a time** in the VMO's record. What it keeps off: a write fault on a page a SNAPSHOT's source or child does not own while its walk runs, any
+//! access to the source of a `pager_supply` under way, a kernel copy or a call on such a page, and a call that would race a range call's cursor (a second
+//! decommit, a resize, a child, a supply, a seal, a stranger's mapping). Such a thread **sleeps until the hold ends, lending its effective priority to the
+//! holder** (the thread that runs the hold, kept in the held VMO's record by the section that put the hold up, `Vmos::holder_view`; none for the idle hart's
+//! reclaim pass, which cannot be switched out) through the donation graph, as a PI futex's waiter lends to the owner (`ksys::fence`): a holder of low priority
+//! that a busier thread would keep off its hart runs at the priority of the best thread it holds off, so the wait is bounded by the hold (KW1), not by the busy
+//! thread. The kernel then makes the call again (`trap::fence_restart`), so the caller never sees the refusal.
 //!
 //! **Everything is in the fenced VMO's family, under its `VMO` lock** (no new lock): the walker, and the list of sleepers (`kcore::fence`, nodes on the
-//! sleepers' own stacks, `klock::waitlist::WaitList<FenceSleeper>`, headed in the family's cell: `vmofam::Session::fence_sleepers`), beside the fence's mark and the bump of `WALKS_ENDED` the walk's last section makes.
-//! The join looks at `WALKS_ENDED` and the walker and links in one hold of that lock, so a sleeper either joins before the bump's hold (and the end's
+//! sleepers' own stacks, `klock::waitlist::WaitList<FenceSleeper>`, headed in the family's cell: `vmofam::Session::fence_sleepers`), beside the holder and the VMO's own end
+//! counter (`Vmo::ended`, NR2: no global atomic) that the hold's last section bumps.
+//! The join looks at the VMO's counter and its holder and links in one hold of that lock, so a sleeper either joins before the bump's hold (and the end's
 //! collection, a later hold, finds it) or sees the counter moved (P8). The lend is made in the same hold (`VMO` comes before `PI`). The sleep is the
 //! prepare-first one (`thread::wait_prepared`), on the node's woken mark and the process's end word, atomics both. A sleeper holds a pin on the family's
 //! cell from its join to its leave, so the cell its node is in is not freed while the node may be linked. No table, no cap and no timed look.
@@ -22,9 +26,9 @@ pub(crate) static FENCE_LINKED: AtomicU64 = AtomicU64::new(0);
 /// The joins since boot (`debug_stat` 374): the suite's positive control that a thread was held off.
 pub(crate) static FENCE_JOINS: AtomicU64 = AtomicU64::new(0);
 
-/// Sleep until the walk that fences the VMO the fence's need names has ended (`need.vmo` the fenced VMO, `need.page` the value of `WALKS_ENDED` when
-/// the access was refused), lending the walker this thread's priority, or until the thread is killed. An interrupt does not end it (the walk is
-/// bounded). Whether the walk ended (false: the thread was killed, and the caller gives up). The wait holds no lock.
+/// Sleep until the hold on the VMO the fence's need names has ended (`need.vmo` the held VMO, `need.page` the value of its end counter when the access or call
+/// was refused), lending the holder this thread's priority, or until the thread is killed. An interrupt does not end it (the hold is bounded). Whether the hold
+/// ended (false: the thread was killed, and the caller gives up). The wait holds no lock.
 #[inline(never)]
 pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
     wait_for(need, true)
@@ -75,27 +79,23 @@ fn wait_for(need: kcore::aspace::PagerNeed, killable: bool) -> bool {
         if killable && super::lifecycle::killed_now().is_some() {
             return false;
         }
-        if kcore::aspace::WALKS_ENDED.load(Ordering::SeqCst) != seen {
-            return true;
-        }
+        // (the end that woke it moved the VMO's counter: the next join says so in its hold, and the call is made again. A wake of an earlier hold's end, in the tail
+        // of a second hold, finds the counter where it was and sleeps again)
     }
 }
 
-/// The look and the join, in one hold of the family's lock (the walk's last section bumps `WALKS_ENDED` in a hold of it, and its end collects the
+/// The look and the join, in one hold of the family's lock (the hold's last section bumps the VMO's end counter in a hold of it, and its end collects the
 /// sleepers in a later one), and the lend to the walker in the same hold. A frame of its own (KT13).
 #[inline(never)]
 fn join(pin: &crate::vmofam::FamPin, node: &FenceSleeper, seen: u64) -> ksys::fence::Entered {
     let mut mem = crate::vmofam::Session::local();
     let _ = mem.fam_pinned(pin);
     let entered = mem.fence_sleepers(|vmos, l| {
-        let walker = vmos.walker(node.vmo());
-        let now = kcore::aspace::WALKS_ENDED.load(Ordering::SeqCst);
+        let view = vmos.holder_view(node.vmo());
         let id = WaitList::id_of(node);
         let me = node.tid();
         let entered = irq::off(|| {
-            thread::pi_op(|d, sink| {
-                ksys::fence::fence_join(l, d, (id, me), walker, (now, seen), sink)
-            })
+            thread::pi_op(|d, sink| ksys::fence::fence_join(l, d, (id, me), view, seen, sink))
         });
         if matches!(
             entered,

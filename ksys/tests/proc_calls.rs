@@ -7355,8 +7355,11 @@ fn vmo_seal_refuses_what_is_not_a_private_child_with_write() {
     w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
 }
 
+/// NR2: a `vmo_seal` met by a chunked decommit of the child waits for the call that holds it and succeeds: the refusal posts the fence's need for the child (the
+/// kernel sleeps the caller on the decommit, lending it its priority, and makes the call again, so the caller sees no RETRY), and the call made again when the decommit
+/// has ended seals it.
 #[test]
-fn vmo_seal_waits_for_a_decommit_under_way_with_retry() {
+fn vmo_seal_waits_for_a_decommit_under_way() {
     let (mut w, _ph) = world();
     let (v, _) = w.vmo_and_id(4, JobId::ROOT);
     let (c, _) = w.ok(
@@ -7378,6 +7381,64 @@ fn vmo_seal_waits_for_a_decommit_under_way_with_retry() {
     // a chunked decommit of the child is under way (another thread's call between its sections)
     assert_eq!(w.vmos.range_begin(&mut w.jobs, cid, 0, 4, None), Ok(true));
     assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), Status::Retry);
+    // (the refusal posted the fence's need, the kernel's remake loop's key: the thread sleeps on the decommit's holder and the call is made again)
+    let need = w.vmos.take_need().expect("the refusal posted a need");
+    assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
+    assert_eq!(need.vmo, w.vmos.vr(cid));
+    // (the decommit ends: the end counter moves, so the sleeper's join sees the end, and the call made again succeeds)
+    assert!(w
+        .vmos
+        .holder_view(need.vmo)
+        .is_some_and(|(now, h)| now == need.page && h.is_some()));
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, cid, true);
+    assert!(w
+        .vmos
+        .holder_view(need.vmo)
+        .is_some_and(|(now, h)| now != need.page && h.is_none()));
+    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+}
+
+/// NR2: every call a chunked decommit of a VMO refuses posts the fence's need for it (the kernel waits for the decommit and makes the call again): a second decommit,
+/// `vmo_set_size`, `vmo_create_child`, a stranger's `process_map`, and a `pager_supply` from it. Once the decommit has ended, each succeeds.
+#[test]
+fn a_decommit_under_way_posts_the_need_of_every_call_it_refuses() {
+    let (mut w, ph) = world();
+    let (v, vid) = w.vmo_and_id(4, JobId::ROOT);
+    let _ = ph;
+    let len = 4 * 4096;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, vid, 0, &vec![1; len])
+        .unwrap();
+    assert_eq!(w.vmos.range_begin(&mut w.jobs, vid, 0, 4, None), Ok(true));
+    let refused = |w: &mut W, n: usize, a: [u64; 6], what: &str| {
+        assert_eq!(w.err(n, a), Status::Retry, "{what}");
+        let need = w
+            .vmos
+            .take_need()
+            .unwrap_or_else(|| panic!("{what}: no need"));
+        assert_eq!(need.pager, kcore::aspace::FENCE_PAGER, "{what}");
+        assert_eq!(need.vmo, w.vmos.vr(vid), "{what}");
+    };
+    refused(
+        &mut w,
+        nr::VMO_DECOMMIT,
+        [v, 0, 4096, 0, 0, 0],
+        "a second decommit",
+    );
+    refused(
+        &mut w,
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len as u64, 0, abi::child_flags::PRIVATE, 0],
+        "a child",
+    );
+    refused(
+        &mut w,
+        nr::VMO_CREATE_CHILD,
+        [v, 0, len as u64, 0, abi::child_flags::SNAPSHOT, 0],
+        "a SNAPSHOT",
+    );
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, vid, true);
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
 }
 
 #[test]
