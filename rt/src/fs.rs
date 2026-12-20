@@ -10,8 +10,9 @@ use crate::sys;
 use alloc::vec::Vec;
 use proto::file::{self, DirEntry, Reply, Request};
 
-/// How long to wait for a reply (ticks).
-const REPLY_TIMEOUT: u64 = 30_000;
+/// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
+/// of ours stands in for either, and a program that wants a deadline gives one to the service it calls, not to this client.
+const NO_DEADLINE: u64 = u64::MAX;
 
 /// What `stat` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,13 +200,7 @@ impl Fs {
         with_buffers(|buffers| {
             buffers.rep.resize(file::MAX_MESSAGE, 0);
             let mut got = [0u64; 1];
-            let r = rpc::resume(
-                self.ch,
-                id,
-                &mut buffers.rep,
-                &mut got,
-                sys::clock_get() + REPLY_TIMEOUT,
-            );
+            let r = rpc::resume(self.ch, id, &mut buffers.rep, &mut got, NO_DEADLINE);
             let (len, nh) = finish(r)?;
             let handle = (nh == 1).then_some(got[0]);
             match file::decode_reply(&buffers.rep[..len]) {
@@ -292,14 +287,7 @@ impl Fs {
             // to know asks the server about the state.
             let hs = [send.unwrap_or(0)];
             let n = usize::from(send.is_some());
-            let r = rpc::call(
-                self.ch,
-                req,
-                &hs[..n],
-                rep,
-                &mut got,
-                sys::clock_get() + REPLY_TIMEOUT,
-            );
+            let r = rpc::call(self.ch, req, &hs[..n], rep, &mut got, NO_DEADLINE);
             // A call that did not send its request (refused, or withdrawn: NOT_DELIVERED) moves nothing: the endpoint we meant to send is still ours (and
             // is closed here, as a refused write always did).
             if let Err(e) = &r {
@@ -588,11 +576,16 @@ impl Fs {
         Ok(self.simple(file::op::WRITE, offset, 0, data)?.a as usize)
     }
 
-    /// Write all of `data` from `offset`, in protocol-sized pieces.
+    /// Write all of `data` from `offset`, in protocol-sized pieces. A piece the server accepts with OK and 0 bytes is a protocol violation: `IO_ERROR`, and
+    /// nothing asks again.
     pub fn write_all(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), FsError> {
         while !data.is_empty() {
             let n = data.len().min(file::MAX_IO);
             let w = self.write(offset, &data[..n])?;
+            if w == 0 {
+                // (a write that moves no byte and says OK breaks the protocol: it is not asked again)
+                return Err(FsError::Status(file::status::IO_ERROR));
+            }
             offset += w as u64;
             data = &data[w..];
         }

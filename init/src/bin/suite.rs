@@ -57905,6 +57905,7 @@ fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
                 256,
                 4,
                 30_000,
+                rt::service::Frame::Short,
             ),
         };
         let _ = s
@@ -57957,6 +57958,254 @@ fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
     sys::handle_close(t);
     sys::handle_close(port);
     Ok(())
+}
+
+/// NR12 (OD420, NET-DESIGN's amendment of 2026-12-17): a reply the kernel refuses for QUOTA is not held on a timer. The runtime drops it and answers the request at
+/// once with a header-only reply that carries QUOTA, under the request's txid, and the connection stays: the next request is served. A `Core` runs in a thread, its
+/// one connection the server end of a channel made in a job whose queued-data limit is 32 KiB; a request whose reply is 40,000 bytes is refused by `channel_reply`.
+fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection() -> Outcome {
+    use rt::service::{Core, Service};
+    static ANSWERED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SERVE_PORT: AtomicU64 = AtomicU64::new(0);
+    static SERVE_CH: AtomicU64 = AtomicU64::new(0);
+    struct Big {
+        core: Core<()>,
+    }
+    impl Service for Big {
+        type Conn = ();
+        fn core(&mut self) -> &mut Core<()> {
+            &mut self.core
+        }
+        fn request(&mut self, req: rt::service::Req, msg: &[u8], handles: &[u64]) {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            if msg.get(4) == Some(&1) {
+                // (a reply too big for the job's queued-data limit)
+                let mut v = alloc::vec![0xabu8; 40_000];
+                v[..4].copy_from_slice(&msg[..4]);
+                let _ = self.core.reply(req, v, None);
+            } else {
+                let _ = self.core.reply_copy(req, msg, None);
+            }
+        }
+        fn closed(&mut self, _conn: ()) {}
+        fn tick(&mut self) {
+            ANSWERED.store(self.core.refusals_answered(), Ordering::SeqCst);
+        }
+    }
+    extern "C" fn serve(_: usize) -> ! {
+        let mut s = Big {
+            core: Core::new(
+                SERVE_PORT.load(Ordering::SeqCst),
+                svc::Limits::NONE,
+                256,
+                4,
+                30_000,
+                rt::service::Frame::Short,
+            ),
+        };
+        let _ = s
+            .core
+            .add_conn(SERVE_CH.load(Ordering::SeqCst), svc::ROOT, ());
+        let code = rt::service::run(&mut s);
+        sys::thread_exit(code)
+    }
+    let call = |ch: u64, kind: u8, txid: u8| {
+        let req = [txid, 0, 0, 0, kind, 0, 0, 0];
+        let mut rep = alloc::vec![0u8; 65_536];
+        let r = rt::rpc::call(ch, &req, &[], &mut rep, &mut [], sys::clock_get() + 5000);
+        r.map(|(n, _)| rep[..n].to_vec()).map_err(|e| e.status())
+    };
+    let (root, j) = ipc_limited_job(32 * 1024)?;
+    let (client, server) = {
+        let r = ok(sys::channel_create_in(j), "a channel in the limited job")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ANSWERED.store(u64::MAX, Ordering::SeqCst);
+    SERVE_PORT.store(port, Ordering::SeqCst);
+    SERVE_CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    ensure_eq!(
+        call(client, 0, 7),
+        Ok(alloc::vec![7u8, 0, 0, 0, 0, 0, 0, 0]),
+        "a reply that fits"
+    );
+    let t0 = sys::clock_get();
+    let mut quota = alloc::vec![8u8, 0, 0, 0];
+    quota.extend_from_slice(&S::Quota.code().to_le_bytes());
+    ensure_eq!(
+        call(client, 1, 8),
+        Ok(quota),
+        "the reply the job could not queue is answered QUOTA, header only, under the request's txid"
+    );
+    ensure!(
+        sys::clock_get() - t0 < 1000,
+        "the answer comes at once, not after a timer"
+    );
+    ensure_eq!(
+        call(client, 0, 9),
+        Ok(alloc::vec![9u8, 0, 0, 0, 0, 0, 0, 0]),
+        "the connection stays: the next request is served"
+    );
+    let until = sys::clock_get() + 2000;
+    while ANSWERED.load(Ordering::SeqCst) != 1 && sys::clock_get() < until {
+        nap_ticks(5);
+    }
+    ensure_eq!(
+        ANSWERED.load(Ordering::SeqCst),
+        1,
+        "the runtime counted one refusal answered"
+    );
+    sys::handle_close(client);
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the server ends with its last connection"
+    );
+    sys::handle_close(t);
+    sys::handle_close(port);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// NR12 (OD420, CONCURRENCY rule 4): `rt::io::write_all` on a socket whose job is at its queued-data limit returns QUOTA at the first refusal: one `socket_write`, no
+/// nap, no second try.
+fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
+    let (root, j) = ipc_limited_job(4096)?;
+    let (a, b) = {
+        let r = ok(sys::socket_create_in(j), "a socket in the limited job")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let data = alloc::vec![1u8; 32 * 1024];
+    let writes = || -> Option<u64> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                353,
+                rt::abi::syscall::SOCKET_WRITE,
+                0,
+                0,
+                0,
+            ],
+        );
+        (r.status == 0 && r.a1 as u64 != u64::MAX).then_some(r.a1 as u64)
+    };
+    // (the job's limit holds one write's worth: the first write is taken and the next is refused. What one refused `socket_write` costs the census is the figure
+    // to hold `write_all` to: the kernel may enter a call twice, a quiet path and a full one)
+    let chunk = data.len().min(rt::abi::limits::SOCKET_BUFFER);
+    ensure_eq!(
+        st(sys::socket_write(a, data.as_ptr(), chunk)),
+        Some(S::Ok),
+        "the first write is taken"
+    );
+    let base = writes();
+    ensure_eq!(
+        st(sys::socket_write(a, data.as_ptr(), chunk)),
+        Some(S::Quota),
+        "the next is refused"
+    );
+    let one_cost = writes().zip(base).map(|(y, x)| y - x);
+    let before = writes();
+    let t0 = sys::clock_get();
+    let r = rt::io::write_all(a, &data);
+    let took = sys::clock_get() - t0;
+    let after = writes();
+    ensure_eq!(r, Err(rt::io::IoError::Quota), "the refusal is the result");
+    ensure!(
+        took < 100,
+        "it fails at once, not after a wait of {took} ms"
+    );
+    match (before, after) {
+        (Some(x), Some(y)) => ensure_eq!(
+            Some(y - x),
+            one_cost,
+            "as many entries as one refused socket_write: no second try"
+        ),
+        _ => println!("a_write_all_refused_for_quota_fails_at_once_with_one_call: calls not counted, the census is off"),
+    }
+    for h in [a, b, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// NR12 (OD420): through `rt::direct`, a read of a range of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 16 pages in one call) makes progress and returns the
+/// file's bytes, with no page-at-a-time fallback to help it (the kernel waits for the range's absent pages and remakes the call, NR1). And an interrupt of the
+/// thread that waits for a page the pager does not supply (`fsd` stopped) is the caller's: `Direct::read` returns INTERRUPTED, where it once swallowed it.
+fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -> Outcome {
+    static DIRECT: AtomicU64 = AtomicU64::new(0);
+    static RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
+    extern "C" fn read_one_page(_: usize) -> ! {
+        // SAFETY: the pointer is of a `Direct` that the test keeps alive until this thread has ended.
+        let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
+        let mut out = [0u8; 4096];
+        let r = match d.read(0, &mut out) {
+            Ok(Some(n)) => n as i64,
+            Ok(None) => -1_000_000,
+            Err(e) => e as i64,
+        };
+        RESULT.store(r as u64, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    let Some(mut rig) = DiskRig::start("fsddirect")? else {
+        return Ok(());
+    };
+    const PAGES: usize = 48;
+    let (p, mut root, fj) = rig.fsd(&["CACHE_PAGES=8"])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(PAGES * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let mut a = root
+        .open(b"big", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
+    // (the whole file, in the longest reads a call takes: 16 pages each, twice the cap)
+    let mut all = alloc::vec![0u8; data.len()];
+    let mut done = 0;
+    let t0 = sys::clock_get();
+    while done < all.len() {
+        match direct.read(done as u64, &mut all[done..]) {
+            Ok(Some(n)) if n > 0 => done += n,
+            _ => return Err(msg_at(line!())),
+        }
+        ensure!(
+            sys::clock_get() - t0 < 20_000,
+            "the reads make no progress ({done} bytes in 20 s)"
+        );
+    }
+    ensure!(all == data, "the bytes are the file's");
+    // an interrupt: with the pager stopped, a thread reads page 0 (the oldest page the cap dropped, so not there) and waits for it
+    ok(sys::process_suspend(p), "suspend fsd")?;
+    DIRECT.store(&direct as *const _ as u64, Ordering::SeqCst);
+    RESULT.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(read_one_page, 0)?;
+    nap_ticks(200);
+    ensure_eq!(
+        RESULT.load(Ordering::SeqCst),
+        u64::MAX,
+        "the reader waits for a page the stopped pager does not supply"
+    );
+    ok(sys::thread_interrupt(t), "thread_interrupt")?;
+    let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::process_resume(p);
+    ensure_eq!(ended.status, 0, "the interrupted reader ended");
+    ensure_eq!(
+        RESULT.load(Ordering::SeqCst) as i64,
+        S::Interrupted.code() as i64,
+        "the interrupt is the reader's result, not swallowed and not made again"
+    );
+    sys::handle_close(t);
+    sys::handle_close(a.ch);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
 }
 
 /// CALL4 (OD421): a parent and its forked child call one server over the connection they share, at the same time, with no scheme of request ids between them
@@ -65830,6 +66079,18 @@ pub fn app_main() -> i32 {
             a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone,
         ),
         (
+            "a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection",
+            a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connection,
+        ),
+        (
+            "a_write_all_refused_for_quota_fails_at_once_with_one_call",
+            a_write_all_refused_for_quota_fails_at_once_with_one_call,
+        ),
+        (
+            "a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt",
+            a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt,
+        ),
+        (
             "a_forked_child_and_its_parent_call_one_server_with_no_id_scheme",
             a_forked_child_and_its_parent_call_one_server_with_no_id_scheme,
         ),
@@ -66487,6 +66748,10 @@ pub fn app_main() -> i32 {
         (
             "net_streams_over_loopback",
             net_tests::net_streams_over_loopback,
+        ),
+        (
+            "a_net_call_with_no_deadline_waits_for_the_stack",
+            net_tests::a_net_call_with_no_deadline_waits_for_the_stack,
         ),
         (
             "net_stream_quotas_and_bad_handles",
@@ -67514,7 +67779,14 @@ fn a_long_read_is_a_sequence_of_requests() -> Outcome {
         sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
         "bind the pager's channel",
     )?;
-    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let mut core = Core::<()>::new(
+        port,
+        svc::DEFAULT_LIMITS,
+        64,
+        0,
+        1000,
+        rt::service::Frame::Short,
+    );
     let mut a = Reader::start(
         v,
         0,
@@ -67724,7 +67996,14 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
         sys::port_bind(port, ch, sig::READABLE, AR_KEY_PAGER),
         "bind the pager's channel",
     )?;
-    let mut core = Core::<()>::new(port, svc::DEFAULT_LIMITS, 64, 0, 1000);
+    let mut core = Core::<()>::new(
+        port,
+        svc::DEFAULT_LIMITS,
+        64,
+        0,
+        1000,
+        rt::service::Frame::Short,
+    );
     let img = ImageRef {
         vmo: v,
         offset: 0,

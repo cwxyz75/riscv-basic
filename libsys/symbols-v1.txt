@@ -6,6 +6,7 @@ sys_channel_call_resume
 sys_channel_create
 sys_channel_read
 sys_channel_reply
+sys_channel_reply_wait
 sys_channel_set_capacity
 sys_channel_write
 sys_clock_get

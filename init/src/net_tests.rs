@@ -2102,6 +2102,63 @@ pub fn net_streams_over_loopback() -> Outcome {
     r
 }
 
+/// NR12 (OD420, NET-SPEC 7.5 as amended): every `rt::net` call takes a deadline and `u64::MAX` is none: the call waits for the stack's answer. A listen, a connect and an
+/// accept with no deadline are answered by the stack; a read with no deadline waits longer than any default would (the peer writes 300 ms later) and returns what the
+/// stack delivers; and the stack's own answer to a connect to a closed port, its refusal, is the result, not a timeout.
+pub fn a_net_call_with_no_deadline_waits_for_the_stack() -> Outcome {
+    static WRITER: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn write_later(_: usize) -> ! {
+        nap_ticks(300);
+        // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
+        let s = unsafe { &*(WRITER.load(Ordering::SeqCst) as *const rt::net::Stream) };
+        let r = s.write_all(b"late", u64::MAX);
+        sys::thread_exit(i32::from(r.is_err()))
+    }
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        ensure!(
+            net.info(u64::MAX).is_ok(),
+            "info with no deadline is answered"
+        );
+        let l = net
+            .listen_stream(7100, 4, 0, u64::MAX)
+            .map_err(|_| msg_at(line!()))?;
+        let c = net
+            .connect_stream([10, 0, 2, 15], 7100, 0, 0, 0, u64::MAX)
+            .map_err(|_| msg_at(line!()))?;
+        let s = l.accept(u64::MAX).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            net.connect_stream([10, 0, 2, 15], 7101, 0, 0, 0, u64::MAX)
+                .err(),
+            Some(Stack(proto::net::status::CONN_REFUSED)),
+            "the stack's own refusal of a connect to a closed port is the answer"
+        );
+        let c = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(c));
+        WRITER.store(c as u64, Ordering::SeqCst);
+        let t = new_thread(write_later, 0)?;
+        let t0 = sys::clock_get();
+        let mut buf = [0u8; 8];
+        let got = s.read(&mut buf, u64::MAX);
+        let took = sys::clock_get() - t0;
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(t);
+        // SAFETY: the box made above; its writer thread has ended.
+        drop(unsafe { alloc::boxed::Box::from_raw(c) });
+        ensure_eq!(got, Ok(4), "a read with no deadline waits for the data");
+        ensure_eq!(&buf[..4], b"late", "and returns what the stack delivered");
+        ensure!(took >= 250, "it waited for the writer ({took} ms)");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// A stack whose netd job is this small (`NETD_PAGES`): the pool is a share of what the job has room for, so a few hundred KiB.
 const SMALL_NETD_PAGES: u64 = 640;
 

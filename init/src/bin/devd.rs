@@ -538,7 +538,14 @@ pub fn app_main() -> i32 {
         return 4;
     }
     let mut d = Devd {
-        core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, 30_000),
+        core: Core::new(
+            p.a1 as u64,
+            POOL,
+            file::MAX_MESSAGE,
+            1,
+            30_000,
+            rt::service::Frame::File,
+        ),
         random,
         waiting: WaitQueue::new(),
     };

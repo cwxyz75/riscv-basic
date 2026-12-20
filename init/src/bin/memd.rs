@@ -660,7 +660,7 @@ pub fn app_main() -> i32 {
         return 6;
     }
     let mut d = Memd {
-        core: Core::new(p.a1 as u64, POOL, 256, 3, 30_000),
+        core: Core::new(p.a1 as u64, POOL, 256, 3, 30_000, rt::service::Frame::Memd),
         pressure: pressure.a1 as u64,
         bound: Level::Normal,
         reactor: Reactor::new(),

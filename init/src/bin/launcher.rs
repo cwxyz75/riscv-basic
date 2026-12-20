@@ -556,6 +556,7 @@ pub fn app_main() -> i32 {
             MAX_REQ_BYTES,
             MAX_REQ_HANDLES,
             HOLD_TIMEOUT,
+            rt::service::Frame::Launch,
         ),
         pending: BTreeMap::new(),
         next: 1,

@@ -1,7 +1,8 @@
 //! Blocking helpers over sockets (S4-SPEC section 9): `read`/`write_all` that wait on the
 //! right signal. Stdio waits have no deadline (a slow pipe reader must not break a
-//! pipeline); only `NO_MEMORY` from the kernel's shared IPC budget and `QUOTA` from the job's own
-//! queued-data limit (OD188) are retried for a bounded time and then returned.
+//! pipeline). A write the kernel refuses for `NO_MEMORY` (the shared IPC budget) or `QUOTA` (the job's own
+//! queued-data limit, OD188) fails **at once** with that error: no event says that room has come back, so
+//! nothing here waits for it (OD420, CONCURRENCY rule 4). A program that wants to try again decides so.
 
 use crate::sys;
 use abi::limits::SOCKET_BUFFER;
@@ -12,9 +13,9 @@ use abi::status::Status;
 pub enum IoError {
     /// The other end is gone (writing), or the stream is broken.
     PeerClosed,
-    /// The shared IPC budget stayed exhausted for a full second.
+    /// The kernel's shared IPC budget had no room for the write.
     NoMemory,
-    /// The job's own queued-data limit stayed full for a full second (OD188).
+    /// The job's own queued-data limit had no room for the write (OD188).
     Quota,
     Other(i32),
 }
@@ -52,36 +53,22 @@ pub fn read(h: u64, buf: &mut [u8]) -> Result<usize, IoError> {
     }
 }
 
-/// Write all of `data`, waiting for room as needed.
+/// Write all of `data`, waiting for room (the peer's WRITABLE) as needed. A write refused for memory or quota ends the call with that error.
 pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
-    let mut nomem_since: Option<u64> = None;
     while !data.is_empty() {
         // The kernel refuses a single write larger than one socket buffer (TOO_BIG).
         let n = data.len().min(SOCKET_BUFFER);
         let r = sys::socket_write(h, data.as_ptr(), n);
         match r.status() {
-            Some(Status::Ok) => {
-                nomem_since = None;
-                data = &data[r.a1..];
-            }
+            Some(Status::Ok) => data = &data[r.a1..],
             Some(Status::PeerClosed) => return Err(IoError::PeerClosed),
             // (AC6: nothing was written: call again now)
             Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
                 wait(h, signals::WRITABLE | signals::PEER_CLOSED, u64::MAX)?
             }
-            Some(s @ (Status::NoMemory | Status::Quota)) => {
-                let now = sys::clock_get();
-                let since = *nomem_since.get_or_insert(now);
-                if now.saturating_sub(since) >= 1000 {
-                    return Err(if s == Status::Quota {
-                        IoError::Quota
-                    } else {
-                        IoError::NoMemory
-                    });
-                }
-                nap(10);
-            }
+            Some(Status::NoMemory) => return Err(IoError::NoMemory),
+            Some(Status::Quota) => return Err(IoError::Quota),
             _ => return Err(IoError::Other(r.status)),
         }
     }

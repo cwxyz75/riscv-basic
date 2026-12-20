@@ -214,16 +214,6 @@ fn refused(what: &str, status: impl Into<i32>) -> HostError {
     )
 }
 
-/// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
-/// program is not given connections outside its account (the launcher does the same).
-fn refuses_room(e: impl Into<i32>) -> bool {
-    let e = e.into();
-    e == proto::file::status::QUOTA
-        || e == Status::NoMemory.code()
-        || e == Status::Quota.code()
-        || e == Status::TimedOut.code()
-}
-
 /// Open the volume `name` in the registry. A name the registry lists is one a volume manager published for a configured volume: if its server is
 /// restarting (the entry is stale) the open waits in the registry until it is back (OD420), and the first call is answered then. A name the registry
 /// does not list is not known to be configured (a disk that is not there, a mistyped `/mnt/` name): the open fails at once.
@@ -239,34 +229,20 @@ fn open_volume_name(reg: &mut Fs, name: &[u8], fl: u16, want: u32) -> Result<Fs,
 }
 
 /// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
-/// then the account gets what the connection has). With `wait`, a refusal for want of room is given a little time to clear: what a
-/// program that has just ended held on the server is given back as the server takes the closes (and the kernel its credit), a
-/// moment after the shell has seen the program end, so a program started straight after another has room a moment later, not at
-/// once (T293: a command started right after a hog is the test of it). Only for the shell's own source: a program that starts a
-/// program holds what it holds and is blocked on this very call, so its refusal will not clear. A refusal that lasts is the answer.
-fn mint_account(src: &mut Fs, l: &svc::Limits, wait: bool) -> Result<Fs, i32> {
-    let deadline = sys::clock_get() + 1000;
-    loop {
-        let r = match src.account(
-            l.conns,
-            l.inflight,
-            l.held_bytes,
-            l.file_bytes_wire(),
-            PROGRAM_RIGHTS,
-        ) {
-            Err(e) if e == Status::AccessDenied.code() => src.account_same_rights(l),
-            other => other,
-        };
-        match r {
-            Err(e) if wait && refuses_room(e) && e != Status::TimedOut.code() => {
-                if sys::clock_get() >= deadline {
-                    return Ok(r?);
-                }
-                io::nap(20);
-            }
-            other => return Ok(other?),
-        }
-    }
+/// then the account gets what the connection has). A refusal for want of room is the answer, at once (OD420, CONCURRENCY rule 4): no
+/// event says that the server has room again, so nothing here waits for one, and a program that ended a moment ago is no reason to nap.
+fn mint_account(src: &mut Fs, l: &svc::Limits) -> Result<Fs, i32> {
+    let r = match src.account(
+        l.conns,
+        l.inflight,
+        l.held_bytes,
+        l.file_bytes_wire(),
+        PROGRAM_RIGHTS,
+    ) {
+        Err(e) if e == Status::AccessDenied.code() => src.account_same_rights(l),
+        other => other,
+    };
+    Ok(r?)
 }
 
 /// The rights of a program's account root (the shell's source for its connections): what any of them may have, a directory read and
@@ -1749,12 +1725,11 @@ impl Os {
             ..Accts::default()
         };
         let l = accts.limits;
-        let from_shell = parent.is_none();
         let minted = match parent.as_deref_mut() {
             Some(p) => p.accts.mem.as_mut(),
             None => self.full_root.as_mut(),
         }
-        .map(|src| mint_account(src, &l, from_shell));
+        .map(|src| mint_account(src, &l));
         match minted {
             Some(Ok(a)) => accts.mem = Some(a),
             Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
@@ -1818,7 +1793,7 @@ impl Os {
                     .vols
                     .iter_mut()
                     .find(|(n, _)| n == name)
-                    .map(|(_, p)| mint_account(p, &l, false)),
+                    .map(|(_, p)| mint_account(p, &l)),
                 None => match self.registry.as_mut() {
                     Some(r) => {
                         let mut c = open_volume_name(
@@ -1827,7 +1802,7 @@ impl Os {
                             flags::DIRECTORY,
                             rights::ALL & !rights::PUBLISH,
                         )?;
-                        let a = mint_account(&mut c, &l, true);
+                        let a = mint_account(&mut c, &l);
                         c.close();
                         Some(a)
                     }
