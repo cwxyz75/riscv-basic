@@ -2520,6 +2520,8 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
 /// pages to make room for (T321, OD251). `vmo_create` of a LARGE VMO takes its own path (a block at a time) and is not one.
 fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
     let bytes = match n {
+        // (NR10: a futex call's refusal is the fault of its word's page, which it makes before it queues or changes anything: one page of room)
+        nr::FUTEX_WAIT | nr::FUTEX_LOCK_PI | nr::FUTEX_UNLOCK_PI | nr::FUTEX_REQUEUE => 1,
         nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE == 0 => a[0],
         nr::VMO_COMMIT => a[2],
         nr::VMO_CREATE_CHILD => a[2],

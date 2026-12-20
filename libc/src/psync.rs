@@ -209,7 +209,9 @@ pub unsafe extern "C" fn pthread_barrier_destroy(b: *mut Barrier) -> c_int {
         if v & !DESTROYING == 0 {
             return 0;
         }
-        crate::thread::expect_wait(wait_on(&(*b).in_use, v, u64::MAX, flags));
+        if let Err(e) = crate::thread::wait_result(wait_on(&(*b).in_use, v, u64::MAX, flags)) {
+            return e;
+        }
     }
 }
 
@@ -464,9 +466,16 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
         (*s).word.fetch_add(SEM_WAITER, Ordering::SeqCst);
         let r = wait_on((*s).futex(), 0, deadline, flags);
         (*s).word.fetch_sub(SEM_WAITER, Ordering::SeqCst);
-        if r.status() == Some(Status::TimedOut) {
-            errno::set(ETIMEDOUT);
-            return -1;
+        match crate::thread::wait_result(r) {
+            Ok(Status::TimedOut) => {
+                errno::set(ETIMEDOUT);
+                return -1;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                errno::set(e);
+                return -1;
+            }
         }
     }
 }

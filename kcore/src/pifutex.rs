@@ -438,7 +438,9 @@ impl PiFutexes {
             if v & OWNER_DIED != 0 || v & OWNER_MASK != me {
                 return Err(PiError::NotOwner);
             }
-            let mut h = self.head_of(n, key);
+            // (NR10: the waiters whose priority moved and that have not yet filed themselves again are filed now, so the head is the best waiter of this moment and
+            // the lock never goes to a lower one than another waiter's; bounded by the waiters, as the hand-off's retargeting is)
+            let mut h = self.best_head((n, d), key);
             // (a record of another owner than the word's: user stores made it stale; its waiters are ended, and this unlock frees the word)
             if h != 0 && n.node(h).owner() != me {
                 self.dissolve((n, d), h, (&mut *sink, &mut *then));
@@ -451,15 +453,64 @@ impl PiFutexes {
                 }
                 return Ok(Unlock::Free);
             }
-            let first = n.node(h);
-            let more = first.key_next() != h;
-            let to = first.tid();
-            let new = to | if more { WAITERS } else { 0 };
-            if w.cas(v, new).is_err() {
-                continue; // a waiter set `WAITERS` meanwhile: again
+            match self.grant((n, d), w, (v, h), me, (&mut *sink, &mut *then)) {
+                Some(to) => return Ok(Unlock::Handed { to }),
+                None => continue, // a waiter set `WAITERS` meanwhile: again
             }
-            self.hand_off((n, d), (me, h), more, (&mut *sink, &mut *then));
-            return Ok(Unlock::Handed { to });
+        }
+    }
+
+    /// `unlock`'s last step: the word `v` goes to the head `h` of the queue (with `WAITERS` if others wait) and the hand-off is made. `None`: the word changed under the
+    /// swap, so nothing was done (a frame of its own: KT13).
+    #[inline(never)]
+    fn grant<W: Word, G: Graph, N: Nodes>(
+        &mut self,
+        (n, d): (&N, &G),
+        w: &W,
+        (v, h): (u64, NodeId),
+        me: Tid,
+        out: Outs<'_, '_>,
+    ) -> Option<Tid> {
+        let first = n.node(h);
+        let more = first.key_next() != h;
+        let to = first.tid();
+        let new = to | if more { WAITERS } else { 0 };
+        w.cas(v, new).ok()?;
+        self.hand_off((n, d), (me, h), more, out);
+        Some(to)
+    }
+
+    /// The head of `key`'s ring once the waiters marked stale are filed again (a frame of its own: KT13).
+    #[inline(never)]
+    fn best_head<N: Nodes, G: Graph>(&mut self, (n, d): (&N, &G), key: Key) -> NodeId {
+        self.refile_stale((n, d), key);
+        self.head_of(n, key)
+    }
+
+    /// File again every waiter of `key` that is marked stale (a change of its priority reached it after it was filed and its thread has not run since). One walk of
+    /// the ring as it is at the start (its length is counted first): linear in the waiters, and bounded whatever other harts mark meanwhile (a mark that lands after
+    /// the walk is a change after the unlock's decision).
+    #[inline(never)]
+    fn refile_stale<N: Nodes, G: Graph>(&mut self, (n, d): (&N, &G), key: Key) {
+        let h = self.head_of(n, key);
+        if h == 0 {
+            return;
+        }
+        let mut left = 1usize;
+        let mut cur = n.node(h).key_next();
+        while cur != h && cur != 0 {
+            left = left.saturating_add(1);
+            cur = n.node(cur).key_next();
+        }
+        cur = h;
+        while left > 0 && cur != 0 {
+            let c = n.node(cur);
+            let next = c.key_next(); // (before the refile moves it)
+            if c.is_stale() {
+                self.refile((n, d), c);
+            }
+            cur = next;
+            left = left.saturating_sub(1);
         }
     }
 
