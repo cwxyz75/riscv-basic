@@ -25626,6 +25626,74 @@ fn a_full_machine_drops_cache_before_refusing() -> Outcome {
     })
 }
 
+/// The NR2 pressure test's calls (a thread at the bottom of the band, calling without pause) and the RETRY it met.
+static RP_STOP: AtomicU64 = AtomicU64::new(0);
+static RP_RETRY: AtomicU64 = AtomicU64::new(0);
+static RP_CALLS: AtomicU64 = AtomicU64::new(0);
+static RP_LAST: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn rp_caller(_: usize) -> ! {
+    inv_set_sched(5);
+    let v = PG_VMO.load(Ordering::SeqCst);
+    while RP_STOP.load(Ordering::SeqCst) == 0 {
+        let b = sys::pager_writeback_begin(PG_PAGER.load(Ordering::SeqCst), v, 0, 4096);
+        if b.status == -16 {
+            RP_RETRY.fetch_add(1, Ordering::SeqCst);
+        }
+        RP_CALLS.fetch_add(1, Ordering::SeqCst);
+        RP_LAST.store(b.status as u64, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// NR2 (OD419): a memory-pressure drop of a pager's clean pages holds the VMO as a decommit does, and a call on that VMO that meets the drop waits for it (the
+/// pass on the idle hart names no thread: none to lend to) instead of answering RETRY, and is woken by the drop's end (`reclaim_drop_ended`). A thread calls
+/// `pager_writeback_begin` (refused for a VMO under a drop, and changing nothing when it is not) on the VMO without pause while the main thread's create, which the
+/// machine can meet only by dropping the cache, runs its passes: the create succeeds, pages were dropped, a call was held off (more than one hart), none answered
+/// RETRY and no sleeper is left linked. (A `vmo_decommit` of a pager's VMO is no waiter for it: the pass then finds nothing to drop, as before NR2.)
+fn a_memory_pressure_drop_holds_off_the_calls_that_would_race_it() -> Outcome {
+    reclaim_rig(|r| {
+        reclaim_supply(r, 0, RC_PAGES)?;
+        RP_STOP.store(0, Ordering::SeqCst);
+        RP_RETRY.store(0, Ordering::SeqCst);
+        RP_CALLS.store(0, Ordering::SeqCst);
+        let t = new_thread(rp_caller, 0)?;
+        inv_sleep(20);
+        reclaim_settle();
+        let (d0, j0) = (sys::debug_stat(287), sys::debug_stat(374));
+        let big = sys::vmo_create_in(r.ceiling - 2048, r.hog);
+        let dropped = sys::debug_stat(287) - d0;
+        RP_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds after the drop: {:?}, {dropped} pages dropped, {} calls, last {:#x}, joins {}",
+            st(big),
+            RP_CALLS.load(Ordering::SeqCst),
+            RP_LAST.load(Ordering::SeqCst),
+            sys::debug_stat(374) - j0
+        );
+        ensure!(dropped >= 1024, "the pass dropped {dropped} pages");
+        // (with one hart nothing runs beside the pass: the join cannot happen)
+        if job_use(root_job()?, R::Processors)?.0 > 1 {
+            ensure!(
+                sys::debug_stat(374) > j0,
+                "no call was held off by the drop in {} calls (debug_stat 374 did not rise)",
+                RP_CALLS.load(Ordering::SeqCst)
+            );
+        }
+        ensure_eq!(RP_RETRY.load(Ordering::SeqCst), 0, "a call answered RETRY");
+        ensure_eq!(
+            sys::debug_stat(373),
+            0,
+            "fence sleepers left linked after the drop"
+        );
+        Ok(())
+    })
+}
+
 /// T321 (PG1, PG2): reclaim takes clean pages and never a dirty one. Of a pager's 4096 pages all are supplied and the upper half is written (dirty, the
 /// pager's only copy); a commit that needs the memory of about a thousand pages drops clean ones and leaves every dirty page with its bytes, and the pager
 /// is asked for none of them; a commit that needs more than the clean pages can give is NO_MEMORY, as nothing more can go.
@@ -65258,6 +65326,10 @@ pub fn app_main() -> i32 {
         (
             "a_full_machine_drops_cache_before_refusing",
             a_full_machine_drops_cache_before_refusing,
+        ),
+        (
+            "a_memory_pressure_drop_holds_off_the_calls_that_would_race_it",
+            a_memory_pressure_drop_holds_off_the_calls_that_would_race_it,
         ),
         (
             "a_dirty_mapped_page_is_never_dropped",
