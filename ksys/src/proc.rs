@@ -119,6 +119,12 @@ pub trait Machine {
     }
     /// The checks before a large call's final section (`tables_current`) may post a look that ran out of budget: the look is kept in the family and goes on in the call itself, so the need is no one's to wait for. Dropped here, so a need left at the end of the call is the call's own (NR9).
     fn drop_check_need(&mut self) {}
+    /// Does a call that finds, in its own section, that its mapping needs tables built in slices build them there (the host tests)? The kernel's does not: its slices are
+    /// sections of their own with a switch point between two (KW1), so a small call that plans after all leaves the mark `tables_stale` and answers nothing, and the kernel
+    /// plans it again as a large one (NR9).
+    fn plans_in_call(&self) -> bool {
+        true
+    }
     /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
     /// know it (it has ended) or there is no scheduler.
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
@@ -2101,6 +2107,12 @@ fn map_all<M: PhysMem, X: Machine>(c: &mut CallCtx<'_, M, X>, n: usize, a: [u64;
     match planned {
         Err(x) => Err(e(x)),
         Ok(None) => mem_call_in(n, &a, c, None).unwrap_or(Err(e(Status::BadSyscall))),
+        // (the kernel's small path found the call large after all: a VMO that grew, or a region that changed, since `map_plan` decided: no slices without a switch point
+        // between them, KW1; the mark tells the kernel to plan the call again)
+        Ok(Some(_)) if !c.machine.plans_in_call() => {
+            c.machine.tables_stale();
+            Err(e(Status::BadState))
+        }
         Ok(Some(plan)) => map_planned(c, n, &a, plan),
     }
 }

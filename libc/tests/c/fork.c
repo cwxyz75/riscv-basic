@@ -445,25 +445,34 @@ static int contwait(void) {
     return used < 60 ? 0 : 6;
 }
 
-/* NR13 (5): a pipe in a job that may queue 12 KiB: writes go in until the job's quota refuses one, which is ENOBUFS at once (it was a nap of a second and ENOMEM).
- * Writes are blocking: a pipe that was merely full would wait for a reader that never comes (the suite's limit is the one that ends it). */
+/* NR13 (5), NR14: a pipe in a job that may queue 12 KiB. A pipe whose reader holds unread bytes and is refused for room is EAGAIN (non-blocking) or waits for the read
+ * (blocking: NR14, SHOULD_WAIT): the first pipe is filled that way, non-blocking, until EAGAIN. With nothing unread at the reader of a second pipe the job's quota ends the
+ * write for good: a blocking write returns ENOBUFS at once (it was a nap of a second and ENOMEM). */
 static int pipequota(void) {
-    int fds[2];
-    if (pipe(fds)) return 1;
+    int fds[2], gds[2];
+    if (pipe(fds) || pipe(gds)) return 1;
     char buf[2048];
     memset(buf, 'q', sizeof buf);
     long total = 0;
-    struct timespec t0, t1;
+    int filled = 0;
+    if (fcntl(fds[1], F_SETFL, O_NONBLOCK)) return 1;
     for (int i = 0; i < 64; i++) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
         ssize_t n = write(fds[1], buf, sizeof buf);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
         if (n > 0) { total += n; continue; }
-        if (errno != ENOBUFS) return 3;
-        long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-        return ms < 500 ? 0 : 4;
+        if (errno != EAGAIN) return 6;
+        filled = 1;
+        break;
     }
-    return 5;
+    if (!filled) return 5;
+    if (total == 0) return 2;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t n = write(gds[1], buf, sizeof buf);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (n > 0) return 7;
+    if (errno != ENOBUFS) return 3;
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    return ms < 500 ? 0 : 4;
 }
 
 /* NR13 (4): `sigwait` returns on a `raise` from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a

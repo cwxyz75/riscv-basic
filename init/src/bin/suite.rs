@@ -58456,6 +58456,15 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
         let r = ok(sys::socket_create_in(j), "a socket in the limited job")?;
         (r.a1 as u64, r.a2 as u64)
     };
+    // (NR14: a write refused for room while the reader holds unread bytes is SHOULD_WAIT; QUOTA at once is the case with nothing unread at the reader, so the job's limit is
+    // spent through a second pair, and `a`'s reader has nothing unread)
+    let (c, d) = {
+        let r = ok(
+            sys::socket_create_in(j),
+            "a second socket in the limited job",
+        )?;
+        (r.a1 as u64, r.a2 as u64)
+    };
     let data = alloc::vec![1u8; 32 * 1024];
     let writes = || -> Option<u64> {
         let r = rt::syscall(
@@ -58475,15 +58484,20 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
     // to hold `write_all` to: the kernel may enter a call twice, a quiet path and a full one)
     let chunk = data.len().min(rt::abi::limits::SOCKET_BUFFER);
     ensure_eq!(
-        st(sys::socket_write(a, data.as_ptr(), chunk)),
+        st(sys::socket_write(c, data.as_ptr(), chunk)),
         Some(S::Ok),
-        "the first write is taken"
+        "the first write is taken, through the second pair"
+    );
+    ensure_eq!(
+        st(sys::socket_write(c, data.as_ptr(), chunk)),
+        Some(S::ShouldWait),
+        "with bytes unread at the reader, the refusal for room is SHOULD_WAIT (NR14)"
     );
     let base = writes();
     ensure_eq!(
         st(sys::socket_write(a, data.as_ptr(), chunk)),
         Some(S::Quota),
-        "the next is refused"
+        "with nothing unread at the reader, the next is refused for QUOTA"
     );
     let one_cost = writes().zip(base).map(|(y, x)| y - x);
     let before = writes();
@@ -58504,7 +58518,7 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
         ),
         _ => println!("a_write_all_refused_for_quota_fails_at_once_with_one_call: calls not counted, the census is off"),
     }
-    for h in [a, b, j, root] {
+    for h in [a, b, c, d, j, root] {
         sys::handle_close(h);
     }
     Ok(())
@@ -59060,14 +59074,14 @@ fn waitpid_for_a_continue_waits_for_the_event() -> Outcome {
     Ok(())
 }
 
-/// NR13 (5): a stream write that the job's IPC-bytes quota refuses (QUOTA) fails at once with `ENOBUFS` (what was written first is returned), where it napped
-/// 10 ms at a time for a second and then said `ENOMEM`: a pipe written into a job that may queue 12 KiB, to the end of what it takes.
+/// NR13 (5), NR14: a stream write that the job's IPC-bytes quota refuses with nothing unread at the reader fails at once with `ENOBUFS`, where it napped 10 ms at a time
+/// for a second and then said `ENOMEM`: a job that may queue 12 KiB, spent through one pipe (non-blocking, which ends in EAGAIN, the room-refused SHOULD_WAIT), then a write to a second pipe.
 fn a_stream_write_at_the_ipc_quota_is_enobufs_at_once() -> Outcome {
     let code = ctest_fork_case_in(b"pipequota", u64::MAX, Some(12 * 1024))?;
     ensure_eq!(
         code,
         0,
-        "ctest fork pipequota exits 0 (1: pipe, 2: the pipe took nothing, 3: the error was not ENOBUFS, 4: the refusal took 500 ms or more, 5: it never refused)"
+        "ctest fork pipequota exits 0 (1: pipe, 2: the first pipe took nothing, 3: the error was not ENOBUFS, 4: the refusal took 500 ms or more, 5: the first pipe never refused, 6: its refusal was not EAGAIN, 7: the second pipe took the bytes)"
     );
     Ok(())
 }

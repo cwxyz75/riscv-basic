@@ -301,6 +301,9 @@ impl ksys::Machine for KernelMachine {
         // (NR5: the calling thread's own record, as a pager's page is: `trap::need_restart` takes it after the call)
         crate::vmofam::put_need(kcore::aspace::PagerNeed::space_op(pid, token));
     }
+    fn plans_in_call(&self) -> bool {
+        false
+    }
     fn drop_check_need(&mut self) {
         let _ = crate::vmofam::take_need();
     }
@@ -1118,7 +1121,13 @@ fn process_map_rounds(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Re
     loop {
         match map_attempt(cx, n, a, &mut taken) {
             Attempt::Done(r) => return r,
-            Attempt::Small => return mem_table_call(cx, n, a),
+            Attempt::Small => {
+                // (NR9: a small call that plans after all, a VMO grown or a region changed since `map_plan`, is planned again as a large one)
+                match mem_table_run(cx, n, a) {
+                    (_, true) => irq::window(),
+                    (r, false) => return r,
+                }
+            }
             Attempt::Again => irq::window(),
         }
     }
@@ -1483,20 +1492,26 @@ fn process_protect_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> 
 /// The memory calls of one section (OMM3: `vmo_create_child`, `process_sync_icache`, `resource_swap`, and a small `process_map` or `process_clone_region`, ORG4's
 /// `Attempt::Small`), with no `OBJ0`: the caller's `HT` for `vmo_create_child` (its full-path object and publish write the table) and `resource_swap` (its paying job's handle looked up and charged in one hold), the spaces the handles name, the
 /// memory session, then `ksys::mem_call`; a SNAPSHOT's write-protect of its source's mappings is a walk after the section, a space at a time (COW1, T335 C).
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+#[inline(never)]
 fn mem_table_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
+    mem_table_run(cx, n, a).0
+}
+
+/// `mem_table_call`, and whether the call left the mark that its mapping needs its tables planned (`Machine::plans_in_call`). A frame of its own (KT13).
+#[inline(never)]
+fn mem_table_run(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> (Reply, bool) {
     // (`resource_swap` holds it too: the paying job's handle is looked up and charged in one hold, so no close of it frees the job between, OMM3)
     let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::RESOURCE_SWAP);
     let mut walk = None;
-    let r = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
+    let (r, stale) = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
         let r = ksys::mem_call(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
         walk = c.machine.take_snapshot();
-        r
+        (r, ksys::Machine::take_tables_stale(c.machine))
     });
     if let Some(sc) = walk {
         snapshot_run(sc);
     }
-    r
+    (r, stale)
 }
 
 /// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
