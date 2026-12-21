@@ -118,14 +118,26 @@ fn fmap_reserve_and_insert() {
     assert!(s.refusals > 0, "{s:?}");
     let s = sweep_eq(|| map_of(64), |m| m.reserve(9), map_state);
     assert!(s.refusals > 0, "{s:?}");
-    // (the key is made before the call: only the map's own allocations are swept)
+    // (the key is made before the call: only the map's own allocations are swept. The spares the earlier inserts left are given back first, so that the
+    // insert into a full chunk must make the room itself: a spare chunk and a slot of the outer list)
+    let bare = || {
+        let mut m = map_of(64);
+        m.lower_for(0);
+        // (the one spare it keeps goes to the first split: odd keys, each into the chunk that holds its neighbours)
+        let mut odd = 1;
+        while m.has_room(1) && odd < 400 {
+            m.insert_reserved(key(odd), 0).unwrap();
+            odd += 2;
+        }
+        assert!(!m.has_room(1), "the map still has room reserved");
+        (m, Some(key(33)))
+    };
     let s = sweep_eq(
-        || (map_of(64), Some(key(33))),
+        bare,
         |(m, k)| m.try_insert(k.take().unwrap(), 1).map(|_| ()),
         |(m, _)| map_state(m),
     );
-    // (the room of the earlier inserts' `reserve(1)` is still there, so this one may have nothing to refuse: it must still never change the map)
-    let _ = s;
+    assert!(s.refusals > 0, "{s:?}");
     let s = sweep_eq(
         || (map_of(0), Some(key(1))),
         |(m, k)| m.try_insert(k.take().unwrap(), 1).map(|_| ()),

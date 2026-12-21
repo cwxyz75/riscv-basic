@@ -2332,7 +2332,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
 
 /// The end of a replacement, in one section: the checks of the mapping again and every check of the swap (`AddressSpace::replace_prepare_in`), then
 /// the new region's page tables built and charged (those of the old regions serve it, so a replacement of what was mapped builds few or none; J6, OD201:
-/// the last thing that can fail), then the swap, which cannot (`AddressSpace::replace_swap_in`). No page of the range was mapped since the clearing pass (NR6: the
+/// the last thing that can fail), then the swap, which fails only for want of memory for the VMO's list of mappings in the window after the prepare, with another mapping of the VMO having used its room (`AddressSpace::replace_swap_in`: the range is then unmapped, and the abort that follows finds nothing marked). No page of the range was mapped since the clearing pass (NR6: the
 /// range is reserved, and a fault on it waits for this call's end). `Err`: refused, nothing of the end changed (no table was built); the caller then
 /// calls `process_replace_abort`.
 pub fn process_replace_end<M: PhysMem, X: Machine>(
@@ -2436,14 +2436,15 @@ fn replace_swap_in<M: PhysMem>(
         space.replace_unprepare_in(&mut *mem, vid, fam);
         return Err(region_status(x));
     }
-    // (the swap cannot fail; it merges with a neighbour that agrees, at the edges)
-    space.replace_swap_in(
-        &mut *mem,
-        (call.start, call.end, call.token),
-        (vid, koid, vmo_page, fam),
-        (perms, max_perms),
-    );
-    Ok(())
+    // (the swap merges with a neighbour that agrees, at the edges; it fails only for want of memory for the VMO's list of mappings, with the range unmapped)
+    space
+        .replace_swap_in(
+            &mut *mem,
+            (call.start, call.end, call.token),
+            (vid, koid, vmo_page, fam),
+            (perms, max_perms),
+        )
+        .map_err(region_status)
 }
 
 /// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).

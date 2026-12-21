@@ -1795,16 +1795,18 @@ impl<'a, T: Object> View<'a, T> {
             });
             if join && live && told.ran {
                 if let Some(a) = a {
-                    a.watchers = a.watchers.saturating_add(1);
-                    // (the binder's reserved unit is used by this insert: P2b)
+                    // (the binder's reserved unit is used by this insert: P2b. It is inside that reserve: `bound_reserve` made `bind_reserved` units of room in
+                    // the list under this same object's lock, one for each binder that has not joined yet, and only a join (this) or `bound_unreserve` spends
+                    // one, each after the binder's own reserve; no other insert into `binds` takes room without one. A binder that skipped its reserve is the
+                    // bug `told.short` reports, and then the binding is **not** counted: `watchers` rises only with the entry, so the two agree)
                     a.bind_reserved = a.bind_reserved.saturating_sub(1);
                     told.short = match a.binds.as_mut() {
-                        Some(m) => {
-                            // (a short insert, which `insert_reserved` refuses and counts, is the shortage `told.short` reports)
-                            m.insert_reserved((port, slot), ()).is_err()
-                        }
+                        Some(m) => m.insert_reserved((port, slot), ()).is_err(),
                         None => true,
                     };
+                    if !told.short {
+                        a.watchers = a.watchers.saturating_add(1);
+                    }
                 }
             }
         });
