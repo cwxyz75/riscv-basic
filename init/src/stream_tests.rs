@@ -3100,8 +3100,8 @@ fn wd_waits(mine: u64, what: &str) -> Outcome {
     Ok(())
 }
 
-/// The next request on `ch` that is not a notice of dirty pages... or is one: the test takes the first `WRITEBACK` request for the VMO with `key` (a notice of a dirty page may come before the
-/// wait's own request, and is the same message: both ask the pager to write the VMO back), and no other kind.
+/// The next request on `ch`, which must be a `WRITEBACK` request for the VMO with `key` and the whole page (a dirty notice and a wait's request are the same message; the tests read the notice first,
+/// in `wd_dirty_a`, so that the request read after a writer was asked to write is the wait's own).
 fn wd_request(ch: u64, key: u64) -> Outcome {
     let (k, off, len, kind) = pager_request(ch)?;
     ensure_eq!(
@@ -3128,6 +3128,13 @@ struct WdSetup {
 
 /// A writer in job `w`, with file A dirtied by it (it pays one page) and then its job's limit lowered to what it uses.
 fn wd_at_limit(server: u64, w: u64) -> Result<WdSetup, Detail> {
+    let s = wd_dirty_a(server, w)?;
+    wp_limit(w, s.used)?;
+    Ok(s)
+}
+
+/// [`wd_at_limit`] without the limit: the writer in job `w` has dirtied file A and pays a page for it.
+fn wd_dirty_a(server: u64, w: u64) -> Result<WdSetup, Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let (a, sa) = wd_file_on(pager, WD_KEY_A, server, ast::WRITE)?;
@@ -3138,12 +3145,10 @@ fn wd_at_limit(server: u64, w: u64) -> Result<WdSetup, Detail> {
         0,
         "the first write"
     );
-    // (the notice of A's dirty page, a hint sent once when the file went dirty, is read here: the next request on the channel is a wait's own, the signal that a writer is linked and has asked)
-    if request_waiting(ch, 500) {
-        wd_request(ch, WD_KEY_A)?;
-    }
+    // (the notice of A's dirty page: the kernel owes one to the pager of every file that goes dirty, and the memory worker sends it, so it **is** the next request, and is read here, not guessed at with a
+    // timed look: the request that follows is the wait's own, the proof that a writer is linked and has asked. The bound of the read is only how long a missing notice is waited for before the test fails)
+    wd_request(ch, WD_KEY_A)?;
     let used = wp_pages(w)?;
-    wp_limit(w, used)?;
     Ok(WdSetup {
         p,
         mine,
@@ -3456,5 +3461,202 @@ pub fn a_waiting_writer_ends_with_a_kill_or_the_pagers_death() -> Outcome {
     ok(sys::process_kill(p2, 3), "end the writer")?;
     wait_ended(p2, 3000)?;
     wp_close(&[p2, m2, a, sa, b2, sb2, server, w]);
+    Ok(())
+}
+
+/// The writer in `p`/`mine` is asked for a one-byte write through `s` on a thread of its own (message `i`), so that it can be interrupted (`wd_interrupt`).
+fn wd_ask_threaded(mine: u64, s: u64) -> Outcome {
+    let dup = ok(
+        sys::handle_duplicate(s, Rights::SAME.0),
+        "duplicate the stream",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        sys::channel_write(mine, b"i".as_ptr(), 1, &dup, 1).status,
+        0,
+        "ask the writer's thread"
+    );
+    Ok(())
+}
+
+/// STR6 re-review F1: a write-back that moves the writer's charge to the server's job **gives no room at a limit above both** (the two jobs are children of the job that is full). The writer
+/// waiting at that level is woken when the count reaches 0 and finds QUOTA; it is not left asleep for room that will not come. (The writer's own job has room; the parent's limit is the one
+/// refused: an append makes a page, which grows the parent's use.)
+///
+/// Mutation check: the count that reaches 0 wakes no one where no room came (`|| now == 0` out of `Jobs::dirty_sub_to`): the writer is not answered and the test fails on the wait.
+pub fn a_write_back_that_gives_no_room_ends_the_wait_with_quota() -> Outcome {
+    let root = root_job()?;
+    let parent = wp_job(root, 512)?;
+    let (server, w) = (wp_job(parent, 64)?, wp_job(parent, 256)?);
+    let WdSetup {
+        p,
+        mine,
+        pager,
+        ch,
+        a,
+        sa,
+        ..
+    } = wd_dirty_a(server, w)?;
+    let (pager_f, ch_f, f) = wp_file(server)?;
+    let sf = stream(f, ast::WRITE | ast::APPEND)?;
+    // (the notice of A's dirty page is read by `wd_dirty_a`; the parent is full from here)
+    let used = wp_pages(parent)?;
+    wp_limit(parent, used)?;
+    wd_ask(mine, sf)?;
+    wd_request(ch, WD_KEY_A)?;
+    wd_waits(mine, "at the limit of the job above")?;
+    ensure_eq!(wp_writeback(pager, a)?, (1, 0), "A is written back");
+    ensure_eq!(
+        policy_child_answer(mine, "the write that waited")?,
+        S::Quota.code(),
+        "no room came at the parent: QUOTA, not a sleep for ever"
+    );
+    ensure_eq!(wp_pages(parent)?, used, "nothing was charged");
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[
+        p, mine, a, sa, f, sf, pager, ch, pager_f, ch_f, server, w, parent,
+    ]);
+    Ok(())
+}
+
+/// An interrupt (not a kill) ends a writer's wait for write-back with INTERRUPTED, the wait's request is answered or dropped, and the job's room is as it was; the writer's process goes on (a
+/// second write, after the pages are written back, goes through).
+pub fn an_interrupt_ends_a_writers_wait_for_write_back() -> Outcome {
+    let root = root_job()?;
+    let (server, w) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let WdSetup {
+        p,
+        mine,
+        pager,
+        ch,
+        a,
+        sa,
+        used,
+    } = wd_at_limit(server, w)?;
+    let (b, sb) = wd_file_on(pager, WD_KEY_B, server, ast::WRITE)?;
+    wd_ask_threaded(mine, sb)?;
+    wd_request(ch, WD_KEY_A)?;
+    wd_waits(mine, "at its limit")?;
+    ensure_eq!(
+        sys::channel_write(mine, b"k".as_ptr(), 1, core::ptr::null(), 0).status,
+        0,
+        "interrupt the writer's thread"
+    );
+    ensure_eq!(
+        policy_child_answer(mine, "the interrupted write")?,
+        S::Interrupted.code(),
+        "INTERRUPTED"
+    );
+    ensure_eq!(wp_pages(w)?, used, "nothing was charged");
+    // (the writer's node left the job's list: a write-back now wakes nobody, and the next write is served)
+    ensure_eq!(wp_writeback(pager, a)?, (1, 0), "A is written back");
+    wd_ask(mine, sb)?;
+    ensure_eq!(
+        policy_child_answer(mine, "the write after the interrupt")?,
+        0,
+        "the room the write-back gave is there"
+    );
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, a, sa, b, sb, pager, ch, server, w]);
+    Ok(())
+}
+
+/// The VMO whose pages the writer waits for is destroyed (its last handle is closed): the pages the writer paid for are credited, the count reaches 0, and the writer goes on with the room it
+/// found, or fails QUOTA, but is never left asleep.
+pub fn the_destruction_of_the_file_a_writer_waits_for_ends_the_wait() -> Outcome {
+    let root = root_job()?;
+    let (server, w) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    // (the first writer dirties A and ends, so that no process holds a handle to A but this one: closing them destroys it; the job keeps paying for the page)
+    let WdSetup {
+        p: p0,
+        mine: m0,
+        pager,
+        ch,
+        a,
+        sa,
+        ..
+    } = wd_dirty_a(server, w)?;
+    ok(sys::process_kill(p0, 3), "end the first writer")?;
+    wait_ended(p0, 3000)?;
+    wp_close(&[p0, m0]);
+    ensure_eq!(
+        wp_pages(w)?,
+        1,
+        "the job pays for A's page and nothing else"
+    );
+    let (p, mine) = wp_writer(w)?;
+    let used = wp_pages(w)?;
+    wp_limit(w, used)?;
+    let (b, sb) = wd_file_on(pager, WD_KEY_B, server, ast::WRITE)?;
+    wd_ask(mine, sb)?;
+    wd_request(ch, WD_KEY_A)?;
+    wd_waits(mine, "at its limit")?;
+    wp_close(&[sa, a]);
+    ensure_eq!(
+        policy_child_answer(mine, "the write whose file went")?,
+        0,
+        "the page the writer paid for went with the file: its room is there"
+    );
+    ensure_eq!(wp_pages(w)?, used, "B's page took the room A's left");
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, b, sb, pager, ch, server, w]);
+    Ok(())
+}
+
+/// A write that has moved bytes and is then refused at the limit returns the **short count** at once and does not wait, though pages of its own are dirty (a wait is for a write that has moved
+/// nothing: it lets go of its holds only then). The write is a chunk (64 KiB, 16 pages) and one page more; the room is the chunk's pages, so the first chunk goes and the next is refused.
+pub fn a_write_that_has_written_returns_the_short_count_and_does_not_wait() -> Outcome {
+    let root = root_job()?;
+    let (server, w) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let WdSetup {
+        p,
+        mine,
+        pager,
+        ch,
+        a,
+        sa,
+        used,
+    } = wd_at_limit(server, w)?;
+    let (pager_f, ch_f, f) = wp_file(server)?;
+    let sf = stream(f, ast::WRITE | ast::APPEND)?;
+    let chunk_pages = rt::abi::stream::CHUNK as u64 / FP_PAGE;
+    wp_limit(w, used + chunk_pages)?;
+    let dup = ok(
+        sys::handle_duplicate(sf, Rights::SAME.0),
+        "duplicate the stream",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        sys::channel_write(mine, b"S".as_ptr(), 1, &dup, 1).status,
+        0,
+        "ask for a chunk and a page"
+    );
+    ensure_eq!(
+        policy_child_answer(mine, "the write of a chunk and a page")?,
+        0,
+        "a short count is a success"
+    );
+    wait_signal(mine, sig::READABLE, 2000, "the count")?;
+    let mut b = [0u8; 8];
+    ok(
+        sys::channel_read(mine, b.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
+        "read the count",
+    )?;
+    ensure_eq!(
+        u64::from_le_bytes(b),
+        rt::abi::stream::CHUNK as u64,
+        "the first chunk was written, and the write did not wait for the rest"
+    );
+    ensure_eq!(
+        wp_pages(w)?,
+        used + chunk_pages,
+        "the pages that fit were charged"
+    );
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, a, sa, f, sf, pager, ch, pager_f, ch_f, server, w]);
     Ok(())
 }

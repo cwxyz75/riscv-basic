@@ -352,3 +352,36 @@ fn a_failure_cannot_say_a_death() {
     }
     assert_eq!(w.result_of(10), None);
 }
+
+/// STR6 re-review F2: a `pager_writeback_done` that cleaned pages **ends the requests of the waiters** of the VMO with OK (each looks again, and asks again for the pages still dirty), so that a
+/// waiter whose request was answered by a write-back that gave its job no room never sleeps with nothing outstanding. A done that cleaned nothing is no ending (the kernel's call ends the waits
+/// only for `n > 0`), and the ending names the waits' keys and no read's or grant's.
+///
+/// Mutation check: make `writeback_waits_of` end `GRANT_KEY..` (or nothing) and the results stay `None`.
+#[test]
+fn a_write_back_done_ends_the_requests_of_the_waiters() {
+    let mut w = world();
+    w.dirty();
+    assert_eq!(w.wait(10), Begin::Linked);
+    assert_eq!(w.wait(11), Begin::Linked);
+    let vh = w.vmo_handle();
+    w.vmos.writeback_begin(w.id, 0, 1).unwrap();
+    let (cleaned, _, e) = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        pager_writeback_done_end(
+            Caller::of(&w.us, 1).unwrap(),
+            &mut mem,
+            [w.pager, vh, 0, PAGE, 0, 0],
+        )
+        .unwrap()
+    };
+    assert_eq!(cleaned, 1);
+    assert_eq!(
+        (e.first, e.end),
+        (kcore::pager::WRITEBACK_KEY, kcore::pager::GRANT_KEY)
+    );
+    assert_eq!((w.result_of(10), w.result_of(11)), (None, None));
+    end_waits(&mut w.env, &e);
+    assert_eq!(w.result_of(10), Some(Ok(())));
+    assert_eq!(w.result_of(11), Some(Ok(())));
+}
