@@ -22,16 +22,27 @@ struct W {
     id: VmoRef,
     /// The hold nodes the records are given (a host test of the byte calls has no donation graph: `UnlinkedNodes`' numbers, none the same).
     nodes: kcore::hold::UnlinkedNodes,
+    /// The stream the writes go through was made from a handle with COMMIT (STR18, item 11).
+    commit: bool,
 }
 
 impl W {
     fn new(pages: u64, resizable: bool) -> W {
+        W::born(pages, pages * PAGE, resizable)
+    }
+    /// A VMO of `pages` pages made with `content` bytes (STR18, U2: the content size is what it is made with, not rounded).
+    fn born(pages: u64, content: u64, resizable: bool) -> W {
         let mut jobs = Jobs::new();
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let mut vmos = Vmos::new();
         vmos.reserve_one().unwrap();
         let id = vmos
-            .create_in(&mut jobs, pages, job, vmos.host_uids(1))
+            .create_born(
+                &mut jobs,
+                (pages, content, 5),
+                (job, false),
+                vmos.host_uids(1),
+            )
             .unwrap();
         if resizable {
             vmos.set_resizable(id.id);
@@ -45,11 +56,11 @@ impl W {
             jobs,
             id,
             nodes: Default::default(),
+            commit: false,
         }
     }
     fn set_size(&mut self, bytes: u64) -> Result<(), VmoError> {
         let mut at = FileAt::NEW;
-        at.set_node(kcore::hold::HoldNodes::make(&mut self.nodes).unwrap());
         loop {
             if self.vmos.set_content_size_step(
                 &mut self.mm,
@@ -65,6 +76,7 @@ impl W {
     }
     fn write(&mut self, off: Option<u64>, data: &[u8]) -> Result<(usize, u64), VmoError> {
         let mut at = FileAt::NEW;
+        at.set_commit(self.commit);
         loop {
             if let Some(x) = self.vmos.file_write_step(
                 &mut self.mm,
@@ -143,9 +155,9 @@ fn rdata(rng: &mut Rng, max: u64) -> Vec<u8> {
 fn run(seed: u64, resizable: bool) {
     let mut rng = Rng::new(seed);
     let pages = if resizable { 2 } else { 6 };
-    let mut w = W::new(pages, resizable);
-    // (the VMO's own bytes before the first size: the first size adopts them)
+    // (STR18: the VMO is made with `first` bytes of content, which a server then writes; there is no adoption: a growth reads zeros from the old end, the first one included)
     let first = 100 + rng.below(3000);
+    let mut w = W::born(pages, first, resizable);
     let initial = data(&mut rng, first as usize);
     w.vmos
         .write(&mut w.mm, &mut w.jobs, w.id.id, 0, &initial)
@@ -155,12 +167,17 @@ fn run(seed: u64, resizable: bool) {
         seek: [0; 2],
         cap: if resizable { None } else { Some(pages * PAGE) },
     };
-    w.set_size(first).unwrap();
+    assert_eq!(
+        w.content(),
+        first,
+        "{seed}: the content size is what the VMO was made with"
+    );
     let n0 = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
     let n1 = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
+    let mut rec = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
     let keys = [
-        w.vmos.stream_new(w.id.id, 3, 0, n0).unwrap(),
-        w.vmos.stream_new(w.id.id, 3, 0, n1).unwrap(),
+        w.vmos.stream_new(w.id.id, (3, 0), (n0, &mut rec)).unwrap(),
+        w.vmos.stream_new(w.id.id, (3, 0), (n1, &mut rec)).unwrap(),
     ];
     for step in 0..300 {
         let ctx = format!("seed {seed} step {step}");
@@ -308,8 +325,15 @@ fn a_write_into_a_reserve_vmo_commits_the_pages_it_covers() {
         jobs,
         id,
         nodes: Default::default(),
+        commit: false,
     };
     w.set_size(0).unwrap();
+    // (STR18, item 11, OD445: a stream made without COMMIT commits and charges nothing: the write ends at the first page nobody committed, as `vmo_write` does)
+    assert_eq!(w.write(None, &[7u8; 6000]), Err(VmoError::NotCommitted));
+    assert_eq!(w.vmos.committed_pages(w.id.id), Some(0));
+    assert_eq!(w.content(), 0, "nothing was written");
+    // (made from a handle with COMMIT, the write commits the pages it covers)
+    w.commit = true;
     let (n, at) = w.write(None, &[7u8; 6000]).unwrap();
     assert_eq!((n, at), (6000, 0));
     assert_eq!(w.read(0, 6000), vec![7u8; 6000]);
@@ -411,6 +435,7 @@ fn a_growth_past_the_jobs_pages_is_a_quota_refusal_that_changes_nothing() {
         jobs,
         id,
         nodes: Default::default(),
+        commit: false,
     };
     w.set_size(10).unwrap();
     assert_eq!(w.set_size(8 * PAGE), Err(VmoError::Quota));
@@ -421,4 +446,36 @@ fn a_growth_past_the_jobs_pages_is_a_quota_refusal_that_changes_nothing() {
     assert_eq!(w.vmos.file_content(w.id.id).map(|c| c.0), Some(10));
     // (what fits is still written)
     assert_eq!(w.write(Some(0), &[1u8; 100]).unwrap().0, 100);
+}
+
+#[test]
+fn a_first_growth_of_the_content_reads_zeros_there_is_no_adoption() {
+    // (STR18, U4: a VMO made with 100 bytes, then written 4000 bytes past that by the server's own `vmo_write`: saying how long it is now **does not adopt** them. The growth zeroes from the old end.
+    // Mutation check (a), by hand: keep adoption for the first size and this fails.)
+    let mut w = W::born(2, 100, true);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, w.id.id, 0, &[0xaa; 4000])
+        .unwrap();
+    assert_eq!(w.content(), 100);
+    w.set_size(3000).unwrap();
+    let got = w.read(0, 3000);
+    assert!(got[..100].iter().all(|&b| b == 0xaa));
+    assert!(
+        got[100..].iter().all(|&b| b == 0),
+        "the bytes written past the content size read as zeros once it grows"
+    );
+}
+
+#[test]
+fn vmo_set_size_does_not_raise_the_content_and_a_shrink_below_it_cuts_it() {
+    // (STR18, item 4. Mutation check (b), by hand: let `vmo_set_size` raise the content and the length check fails.)
+    let mut w = W::born(2, 5000, true);
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, w.id.id, 6).unwrap();
+    assert_eq!(
+        w.content(),
+        5000,
+        "a growth of the pages is not a growth of the content"
+    );
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, w.id.id, 1).unwrap();
+    assert_eq!(w.content(), PAGE, "a shrink below the content cuts it");
 }

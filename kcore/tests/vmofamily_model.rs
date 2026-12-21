@@ -1227,7 +1227,7 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
 /// `create_maker_in` refuses a view with ACCESS_DENIED first, `ksys/tests/create_calls.rs`), tested there on the host with `after_the_makers_death_only_a_non_view_object_can_claim_the_file`.) Negative control `fault-holders-unclaim-clears-pending` (an unclaim that clears the note's bit) must fail it with two notes for one file.
 #[test]
 fn a_files_outside_counts_equal_a_recount_of_its_holders() {
-    use kcore::aspace::{FileAt, Hold};
+    use kcore::aspace::Hold;
     use kcore::object::ObjId;
     for seed in 1..=40u64 {
         let mut rng = Rng::new(0x57_0007 + seed);
@@ -1245,10 +1245,14 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
         let file = vmos
             .create_in(&mut jobs, VPAGES, job, vmos.host_uids(1))
             .unwrap();
-        let mut at = FileAt::NEW;
-        assert!(vmos
-            .set_content_size_step(&mut mm, &mut jobs, file.id, VPAGES * PAGE, 1, &mut at)
-            .unwrap());
+        // (STR18: every VMO has a content size from its creation; the file's record is made by the first thing that needs it: here the model's own, with no node)
+        assert_eq!(vmos.file_content(file.id).map(|c| c.0), Some(VPAGES * PAGE));
+        assert_eq!(vmos.file_rec_ensure(file.id, &mut 0), Ok(true));
+        assert_eq!(
+            vmos.file_rec_ensure(file.id, &mut 0),
+            Ok(false),
+            "made once"
+        );
         // (the reference: the file's maker, the level of its object's flags, and whether a note is queued)
         let mut maker: Option<ObjId> = None;
         let mut next_obj = 7u64;
@@ -1448,15 +1452,19 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                     // a claim by a new object (twice in a row, as 10 does after 9, is refused): it succeeds exactly when the reference has no maker, and answers the count its own section read
                     next_obj += 1;
                     let obj = ObjId::from_words([next_obj, 0]).unwrap();
-                    let r = vmos.file_claim(file.id, obj);
+                    let r = vmos.file_claim(file.id, obj, &mut 0);
                     if maker.is_none() {
-                        assert_eq!(r, Some(before), "{ctx}: a claim of a file with no maker");
+                        assert_eq!(
+                            r,
+                            Ok(Some(before)),
+                            "{ctx}: a claim of a file with no maker"
+                        );
                         maker = Some(obj);
                         // (a claim settles from the count it read: the claimer's own, no note)
                         flags = 0;
                         kcore::holders::claim(&mut flags, before);
                     } else {
-                        assert_eq!(r, None, "{ctx}: a second claim");
+                        assert_eq!(r, Ok(None), "{ctx}: a second claim");
                     }
                 }
                 11 if step > 20 => {

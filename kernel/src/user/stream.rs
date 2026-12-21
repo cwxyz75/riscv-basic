@@ -851,6 +851,8 @@ fn write_chunk(
     let mut at = FileAt::NEW;
     // (STR4: through a view of a trapped file each page the write dirties needs the server's grant; through the server's own object none does)
     at.set_view(st.view);
+    // (STR18, item 11: a stream made without COMMIT commits no page of a RESERVE VMO)
+    at.set_commit(st.commit);
     // (STR5: the writer pays for the pages of a pager's file it makes dirty or makes)
     at.set_actor(job);
     chunk_rounds(st, job, (off, data, more), &mut at)
@@ -1286,41 +1288,24 @@ fn grant_wake(id: kcore::aspace::VmoRef) {
 /// The steps of [`set_size_call`]. A frame of its own (KT13).
 #[inline(never)]
 fn set_size_steps(id: kcore::aspace::VmoRef, bytes: u64) -> Result<(), Status> {
-    // (STR14: the first content size makes the file's record, and the record's append hold needs its node in the donation graph: the section that finds the record to be made says so,
-    // the node is made outside it and the section runs again. A call on a VMO that has its record takes no section for it. A node the steps did not use is retired after them)
     let cut = set_size_run(id, bytes)?;
     // (STR3: the first section of a cut of a file a pager serves lowered the length at once and took the VMO's hold (`Holder::range`); the pages past the new end go now, in batches under
     // that hold, dirty ones too, with a switch point between two, as a shrink's do. The hold is let go whatever the batches came to, and the waits for pages that are gone end)
     cut_pages(id, cut)
 }
 
-/// The sections of a content size, with the hold node for a record they may make: the range of pages a cut has still to drop. A frame of its own (KT13: the call's state is large).
+/// The sections of a content size (STR18: it makes no file record, so no hold node): the range of pages a cut has still to drop. A frame of its own (KT13: the call's state is large).
 #[inline(never)]
 fn set_size_run(id: kcore::aspace::VmoRef, bytes: u64) -> Result<Option<(u64, u64)>, Status> {
     let mut at = FileAt::NEW;
-    at.wants_node();
     let now = thread::now_ns();
-    let r = run_steps(false, |m| {
-        let r = {
-            let f = m.mem.fam(id);
-            f.vmos
-                .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
-                .map(|done| done.then_some(()))
-                .map_err(ksys::stream::file_status)
-        };
-        // (a node asked for is made outside the family's section; the step asked before it changed anything, so a refusal changes nothing)
-        if at.wants_a_node() {
-            m.mem.end();
-            at.provide_node(&mut thread::HoldNodeTable)
-                .map_err(ksys::stream::file_status)?;
-        }
-        r
-    });
-    let unused = at.unused_node();
-    if unused != 0 {
-        kcore::hold::HoldNodes::retire(&mut thread::HoldNodeTable, unused);
-    }
-    r?;
+    run_steps(false, |m| {
+        let f = m.mem.fam(id);
+        f.vmos
+            .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
+            .map(|done| done.then_some(()))
+            .map_err(ksys::stream::file_status)
+    })?;
     Ok(at.cut_range())
 }
 

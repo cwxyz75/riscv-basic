@@ -116,11 +116,6 @@ pub fn stream_calls_check_their_arguments() -> Outcome {
             [v, ast::READ, TOP + 1, 0],
             S::InvalidArgs,
         ),
-        (
-            "a VMO with no content size",
-            [plain, ast::READ, 0, 0],
-            S::BadState,
-        ),
     ] {
         ensure_eq!(
             st(sys::stream_create(a[0], a[1], a[2], a[3])),
@@ -128,6 +123,9 @@ pub fn stream_calls_check_their_arguments() -> Outcome {
             "stream_create with {what}"
         );
     }
+    // (STR18: every VMO has a content size from its creation: a plain VMO streams, READ and WRITE)
+    let ps = stream(plain, ast::READ | ast::WRITE)?;
+    sys::handle_close(ps);
     let s = stream(v, ast::READ | ast::WRITE)?;
     let ro = weaker(s, Rights::READ.0 | Rights::INSPECT.0)?;
     let wo = weaker(s, Rights::WRITE.0 | Rights::INSPECT.0)?;
@@ -256,7 +254,7 @@ pub fn stream_calls_check_their_arguments() -> Outcome {
     Ok(())
 }
 
-/// The content size is byte exact: it is what the VMO topic reports, the first size adopts what the VMO holds, a growth reads as zeros (the tail of the page the old end left
+/// The content size is byte exact: it is what the VMO topic reports, a size is never adopted from what the VMO holds (a shrink keeps the bytes below it), a growth reads as zeros (the tail of the page the old end left
 /// too, which held bytes a shrink forgot), the stream topic reports the stream's offset and flags.
 pub fn a_content_size_is_byte_exact_and_a_regrowth_reads_zeros() -> Outcome {
     let v = vmo(2)?;
@@ -270,7 +268,7 @@ pub fn a_content_size_is_byte_exact_and_a_regrowth_reads_zeros() -> Outcome {
     ensure_eq!(
         read_all(s, 6000)?,
         data.to_vec(),
-        "the first size adopted the bytes the VMO held"
+        "the shrink from the VMO's own size kept the bytes below it"
     );
     ok(sys::vmo_set_content_size(v, 10), "shrink")?;
     ok(sys::vmo_set_content_size(v, 6000), "regrow")?;
@@ -957,11 +955,17 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
 
 /// STR14: every file and every stream has one hold node in the donation graph, made with its record and retired after the record goes: the kernel's count of live nodes
 /// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (the first content size, `stream_create`) and the ones that
-/// refuse (a stream over a VMO with no content size, a second first size). A node a path forgot to retire is a number that stays up.
+/// refuse (a WRITE stream over a pager's VMO, a second size). A node a path forgot to retire is a number that stays up.
 pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
     let live = || sys::debug_stat(413);
-    let base = live();
     let mut open = Vec::new();
+    let pg = ok(sys::pager_create(), "pager_create")?;
+    let refused = ok(
+        sys::pager_create_vmo(pg.a1 as u64, 1, 4096, 0),
+        "a pager's VMO",
+    )?
+    .a1 as u64;
+    let base = live();
     for _ in 0..6 {
         let v = file(1, true, 0)?;
         let s = stream(v, ast::WRITE | ast::APPEND)?;
@@ -969,13 +973,11 @@ pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
         open.push(v);
         open.push(s);
         open.push(s2);
-        // (refused: the VMO has no content size, and the stream's node is given back at once)
-        let plain = ok(sys::vmo_create_flags(1, 0, 0), "vmo_create")?.a1 as u64;
+        // (refused: a WRITE stream over a pager's VMO (STR18: the gate), and the nodes made for it are given back at once)
         ensure!(
-            sys::stream_create(plain, ast::READ, 0, 0).status != 0,
-            "a stream over a VMO with no content size is refused"
+            sys::stream_create(refused, ast::WRITE, 0, 0).status != 0,
+            "a WRITE stream over a pager's VMO is refused"
         );
-        sys::handle_close(plain);
         // (refused: a content size is set once as a first size; a second is a change, which makes no record)
         ok(sys::vmo_set_content_size(v, 10), "a second content size")?;
     }
@@ -998,6 +1000,9 @@ pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
         base,
         "every hold node was retired after its record went"
     );
+    sys::handle_close(refused);
+    sys::handle_close(pg.a1 as u64);
+    sys::handle_close(pg.a2 as u64);
     Ok(())
 }
 
@@ -1253,7 +1258,7 @@ pub fn a_failed_grant_ends_the_write_short() -> Outcome {
     let count = GR_COUNT.load(Ordering::SeqCst);
     let size = end_of(s)?;
     ensure_eq!(size, count, "the file holds what the call reported");
-    ok(sys::pager_revoke(pager, v, 0), "revoke")?;
+    ok(sys::pager_revoke(pager, v, 0, 16 * GR_PAGE), "revoke")?;
     for h in [s, v, pager, ch] {
         sys::handle_close(h);
     }
@@ -1308,50 +1313,81 @@ pub fn an_interrupt_ends_a_wait_for_a_grant() -> Outcome {
     Ok(())
 }
 
-/// A revoke lowers the limit and never below the content; a grant that would leave a gap above what is left is refused; a revoke ends no wait.
+/// A revoke lowers the limit and never below the content; a grant that would leave a gap above what is left is refused; a revoke ends no wait. STR18 (item 10): both calls answer the bytes they moved, the range of
+/// a revoke must reach the limit (a limit has no hole), and the limit is read from the VMO topic.
 pub fn a_revoke_then_a_grant_leaves_no_gap() -> Outcome {
     let (pager, ch, v, s) = granted(100, 100)?;
-    let lim = |r: Ret, what: &str| -> Result<u64, Detail> { Ok(ok(r, what)?.a1 as u64) };
+    let n = |r: Ret, what: &str| -> Result<u64, Detail> { Ok(ok(r, what)?.a1 as u64) };
+    ensure_eq!(vmo_info(v)?.limit, GR_PAGE, "the limit after the attach");
     ensure_eq!(
-        lim(sys::pager_grant(pager, v, GR_PAGE, 7 * GR_PAGE), "grant")?,
-        8 * GR_PAGE,
-        "the limit after the grant"
+        n(sys::pager_grant(pager, v, GR_PAGE, 7 * GR_PAGE), "grant")?,
+        7 * GR_PAGE,
+        "the bytes granted"
+    );
+    ensure_eq!(vmo_info(v)?.limit, 8 * GR_PAGE, "the limit after the grant");
+    ensure_eq!(
+        n(
+            sys::pager_revoke(pager, v, 3 * GR_PAGE, 5 * GR_PAGE),
+            "revoke"
+        )?,
+        5 * GR_PAGE,
+        "the bytes taken back"
     );
     ensure_eq!(
-        lim(sys::pager_revoke(pager, v, 3 * GR_PAGE), "revoke")?,
+        vmo_info(v)?.limit,
         3 * GR_PAGE,
         "the limit after the revoke"
     );
     ensure_eq!(
-        lim(sys::pager_revoke(pager, v, 0), "revoke to 0")?,
-        GR_PAGE,
+        st(sys::pager_revoke(pager, v, 0, GR_PAGE)),
+        Some(S::InvalidArgs),
+        "a range that stops short of the limit: a limit has no hole"
+    );
+    ensure_eq!(
+        st(sys::pager_revoke(pager, v, GR_PAGE, 0)),
+        Some(S::InvalidArgs),
+        "no length"
+    );
+    ensure_eq!(
+        n(sys::pager_revoke(pager, v, 0, 3 * GR_PAGE), "revoke to 0")?,
+        2 * GR_PAGE,
         "never below the content, rounded up to a page"
     );
     ensure_eq!(
-        lim(sys::pager_revoke(pager, v, 9 * GR_PAGE), "revoke up")?,
+        vmo_info(v)?.limit,
         GR_PAGE,
+        "the limit is the content's page"
+    );
+    ensure_eq!(
+        n(
+            sys::pager_revoke(pager, v, 9 * GR_PAGE, GR_PAGE),
+            "revoke up"
+        )?,
+        0,
         "a revoke never raises"
     );
+    ensure_eq!(vmo_info(v)?.limit, GR_PAGE, "the limit stays");
     ensure_eq!(
         st(sys::pager_grant(pager, v, 2 * GR_PAGE, GR_PAGE)),
         Some(S::BadState),
         "a gap"
     );
     ensure_eq!(
-        lim(
+        n(
             sys::pager_grant(pager, v, GR_PAGE, GR_PAGE),
             "grant from the limit"
         )?,
-        2 * GR_PAGE,
-        "the limit"
+        GR_PAGE,
+        "the bytes granted"
     );
+    ensure_eq!(vmo_info(v)?.limit, 2 * GR_PAGE, "the limit");
     ensure_eq!(
         st(sys::pager_grant(pager, v, 1, GR_PAGE)),
         Some(S::InvalidArgs),
         "an offset that is not a page's"
     );
     ensure_eq!(
-        st(sys::pager_revoke(pager, v, 7)),
+        st(sys::pager_revoke(pager, v, 7, GR_PAGE)),
         Some(S::InvalidArgs),
         "an offset that is not a page's"
     );
@@ -1378,13 +1414,13 @@ pub fn a_revoke_then_a_grant_leaves_no_gap() -> Outcome {
     );
     let bare = ok(
         sys::vmo_create_flags(2, 0, rt::abi::vmo_flags::RESIZABLE),
-        "a VMO with no content size",
+        "a VMO made with vmo_create",
     )?
     .a1 as u64;
     ensure_eq!(
         st(sys::pager_attach_grants(pager, bare, 5)),
-        Some(S::BadState),
-        "no content size"
+        Some(S::Ok),
+        "STR18: every VMO has a content size: a plain one takes a granter"
     );
     let other = ok(sys::pager_create(), "a second pager")?;
     ensure_eq!(
@@ -1939,11 +1975,13 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
         "a bit no VMO handle has"
     );
     let bare = ok(sys::vmo_create(1), "a VMO with no content size")?.a1 as u64;
-    ensure_eq!(
-        st(sys::vmo_create_view(bare, u64::from(Rights::SAME.0), 0)),
-        Some(S::BadState),
-        "a VMO that is not a file"
-    );
+    // (STR18: every VMO has a content size, so a plain VMO takes a view: its file record is made by the call)
+    let plain_view = ok(
+        sys::vmo_create_view(bare, u64::from(Rights::SAME.0), 0),
+        "a view of a plain VMO",
+    )?
+    .a1 as u64;
+    sys::handle_close(plain_view);
     let root = root_job()?;
     let tight = job_kb(root, u64::MAX, u64::MAX, 64, 16)?;
     ensure_eq!(
@@ -2236,11 +2274,14 @@ pub fn vmo_create_maker_checks_its_arguments() -> Outcome {
         Some(S::AccessDenied),
         "a job handle without MANAGE"
     );
+    // (STR18: a plain VMO is a file with a content size: it is claimed, and a second claim is BAD_STATE)
+    let bm = maker(bare)?;
     ensure_eq!(
         st(sys::vmo_create_maker(bare, 0)),
         Some(S::BadState),
-        "a VMO with no content size is no file"
+        "a second claim of a plain VMO"
     );
+    sys::handle_close(bm);
     let tight = job_kb(root, u64::MAX, u64::MAX, 64, 16)?;
     ensure_eq!(
         st(sys::vmo_create_maker(v, tight)),
@@ -3530,7 +3571,7 @@ pub fn a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait() -> Out
         "more than a range call allows"
     );
     ensure_eq!(
-        st(sys::pager_revoke_range(
+        st(sys::pager_revoke(
             pager,
             v,
             0,
@@ -3710,7 +3751,7 @@ pub fn a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through() -> Outc
     );
     fp_no_request(ch, "a write inside the grant")?;
     let r = ok(
-        sys::pager_revoke_range(pager, v, 0, pages * TD_PAGE),
+        sys::pager_revoke(pager, v, 0, pages * TD_PAGE),
         "revoke the rest",
     )?;
     ensure_eq!(
@@ -4619,5 +4660,224 @@ pub fn a_write_that_has_written_returns_the_short_count_and_does_not_wait() -> O
     ok(sys::process_kill(p, 3), "end the writer")?;
     wait_ended(p, 3000)?;
     wp_close(&[p, mine, a, sa, f, sf, pager, ch, pager_f, ch_f, server, w]);
+    Ok(())
+}
+
+/// STR18: a VMO made by `vmo_create(bytes)` has content size `bytes`, exactly: a stream reads its bytes and stops there, with no `vmo_set_content_size` first; the VMO topic says so.
+pub fn a_fresh_vmo_streams_its_bytes() -> Outcome {
+    let v = ok(sys::vmo_create_bytes(5000, 0, 0), "vmo_create(5000)")?.a1 as u64;
+    let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8 + 1).collect();
+    ok(sys::vmo_write(v, 0, data.as_ptr(), data.len()), "fill")?;
+    ensure_eq!(
+        vmo_info(v)?.content_size,
+        5000,
+        "the content size at creation"
+    );
+    ensure!(
+        vmo_info(v)?.modified_ns != 0,
+        "a modification time at creation"
+    );
+    let s = stream(v, ast::READ)?;
+    ensure_eq!(
+        read_all(s, 6000)?,
+        data,
+        "the stream reads the 5000 bytes and stops"
+    );
+    ensure_eq!(end_of(s)?, 5000, "the end of the file");
+    // (a view and a granter need no size first either)
+    let view = ok(
+        sys::vmo_create_view(v, u64::from(Rights::VMO.0), 0),
+        "a view of a plain VMO",
+    )?
+    .a1 as u64;
+    let pager = ok(sys::pager_create(), "pager_create")?;
+    let w = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a resizable VMO",
+    )?
+    .a1 as u64;
+    ok(
+        sys::pager_attach_grants(pager.a1 as u64, w, 9),
+        "a plain VMO takes a granter",
+    )?;
+    ensure_eq!(vmo_info(w)?.limit, 4096, "the limit is the content's page");
+    ensure_eq!(vmo_info(v)?.limit, u64::MAX, "no granter: no limit");
+    for h in [s, v, view, w, pager.a1 as u64, pager.a2 as u64] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR18: a child of any length has that length as its content size: a read-only child of 5000 bytes of a larger VMO streams its 5000 bytes and no more, and refuses a WRITE stream.
+pub fn a_read_only_child_of_exact_length_streams_its_file() -> Outcome {
+    let parent = vmo(2)?;
+    let data = [0x5cu8; 8192];
+    ok(
+        sys::vmo_write(parent, 0, data.as_ptr(), data.len()),
+        "fill the parent",
+    )?;
+    let ro = weaker(
+        parent,
+        Rights::DUPLICATE.0
+            | Rights::READ.0
+            | rt::abi::rights::VmoRights::MAP.bits()
+            | Rights::INSPECT.0,
+    )?;
+    let c = ok(
+        sys::vmo_create_child(ro, 0, 5000, 0, rt::abi::child_flags::PRIVATE),
+        "a child of 5000 bytes",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_info(c)?.content_size,
+        5000,
+        "the child's content size is its length"
+    );
+    let s = stream(c, ast::READ)?;
+    ensure_eq!(
+        read_all(s, 8192)?,
+        vec![0x5cu8; 5000],
+        "the stream stops at the end of the file"
+    );
+    ensure_eq!(
+        st(sys::stream_create(c, ast::WRITE, 0, 0)),
+        Some(S::AccessDenied),
+        "a read-only child is not written"
+    );
+    ensure_eq!(
+        st(sys::vmo_create_child(
+            ro,
+            1,
+            100,
+            0,
+            rt::abi::child_flags::PRIVATE
+        )),
+        Some(S::InvalidArgs),
+        "the offset is still a page's"
+    );
+    for h in [s, c, ro, parent] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR18: no adoption: a growth of the content reads zeros from the old end, whatever the pages held.
+pub fn a_first_growth_of_the_content_reads_zeros() -> Outcome {
+    let v = ok(
+        sys::vmo_create_flags(2, 0, rt::abi::vmo_flags::RESIZABLE),
+        "vmo_create",
+    )?
+    .a1 as u64;
+    let data = [0xabu8; 8192];
+    ok(sys::vmo_write(v, 0, data.as_ptr(), data.len()), "fill")?;
+    ok(sys::vmo_set_content_size(v, 100), "shrink")?;
+    ok(sys::vmo_set_content_size(v, 6000), "grow")?;
+    let s = stream(v, ast::READ)?;
+    let got = read_all(s, 6000)?;
+    ensure_eq!(got.len(), 6000, "the file is as long as its size");
+    ensure!(
+        got[..100].iter().all(|&b| b == 0xab),
+        "the bytes below are kept"
+    );
+    ensure!(
+        got[100..].iter().all(|&b| b == 0),
+        "the growth reads zeros: nothing is adopted"
+    );
+    // (a size a `vmo_set_size` growth makes room for is not content)
+    ok(sys::vmo_set_size(v, 3 * 4096), "vmo_set_size grows")?;
+    ensure_eq!(
+        vmo_info(v)?.content_size,
+        6000,
+        "vmo_set_size raises no content"
+    );
+    ok(
+        sys::vmo_set_size(v, 4096),
+        "vmo_set_size shrinks below the content",
+    )?;
+    ensure_eq!(
+        vmo_info(v)?.content_size,
+        4096,
+        "a shrink below the content cuts it"
+    );
+    sys::handle_close(s);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// STR18: a READ stream is refused only for a device VMO; a WRITE stream is refused for the kinds `vmo_set_content_size` refuses. A pager's VMO (no FILE) reads: its pages are supplied.
+pub fn a_stream_over_a_pagers_vmo_reads_and_does_not_write() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(sys::pager_create_vmo(pager, 3, 4096, 0), "a pager's VMO")?.a1 as u64;
+    fp_supply(pager, v, 0, 0x37)?;
+    let s = stream(v, ast::READ)?;
+    ensure_eq!(
+        read_all(s, 4096)?,
+        vec![0x37u8; 4096],
+        "the stream reads the supplied page"
+    );
+    ensure_eq!(
+        st(sys::stream_create(v, ast::WRITE, 0, 0)),
+        Some(S::NotSupported),
+        "a WRITE stream over a pager's VMO"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(v, 10)),
+        Some(S::NotSupported),
+        "a content size over a pager's VMO"
+    );
+    ensure_eq!(
+        st(sys::pager_attach_grants(pager, v, 5)),
+        Some(S::NotSupported),
+        "a granter over a pager's VMO"
+    );
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR18 (item 11): a stream write commits a RESERVE VMO's pages only for a file with a granter or a stream made from a handle with COMMIT; with neither it stops at the first uncommitted page and the
+/// creating job is charged nothing.
+pub fn a_stream_without_commit_cannot_commit_a_reserve_vmo() -> Outcome {
+    let v = ok(
+        sys::vmo_create_bytes(
+            8192,
+            0,
+            rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
+        ),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    let nocommit = weaker(
+        v,
+        Rights::VMO.0 & !rt::abi::rights::VmoRights::COMMIT.bits(),
+    )?;
+    let buf = buf_map(4096, 0x66)? as u64;
+    let iov = [buf, 100u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let s = stream(nocommit, ast::WRITE)?;
+    ensure_eq!(
+        st(sys::stream_writev(s, args.as_ptr(), 32)),
+        Some(S::BadState),
+        "no COMMIT and no granter: nothing commits the page"
+    );
+    ensure_eq!(
+        vmo_info(v)?.committed_pages,
+        0,
+        "nothing was committed or charged"
+    );
+    // (a stream made from a handle with COMMIT writes)
+    let s2 = stream(v, ast::WRITE)?;
+    let r = sys::stream_writev(s2, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 100),
+        "COMMIT on the handle: the write commits"
+    );
+    ensure_eq!(vmo_info(v)?.committed_pages, 1, "one page committed");
+    for h in [s, s2, nocommit, v] {
+        sys::handle_close(h);
+    }
     Ok(())
 }

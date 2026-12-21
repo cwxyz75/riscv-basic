@@ -317,7 +317,7 @@ fn a_file_made_by_a_pager_has_a_node_until_its_vmo_goes() {
     assert_eq!(w.nodes.made, w.nodes.retired);
 }
 
-/// `stream_create`: a stream has its node from its record's making; a VMO with no content size refuses it and the node goes back; no memory for the node makes nothing.
+/// `stream_create`: a stream has its node from its record's making; a plain VMO makes its record with the stream; no memory for the node makes nothing.
 #[test]
 fn a_stream_has_a_node_and_a_refused_one_gives_it_back() {
     let mut w = world();
@@ -333,10 +333,12 @@ fn a_stream_has_a_node_and_a_refused_one_gives_it_back() {
     assert_eq!(w.nodes.made, before.0 + 1, "the stream's node");
     assert_eq!(w.nodes.live.len(), base + 1);
     let _ = s;
-    // (a VMO with no content size: the stream's record is refused after its node was made, and the node goes back)
+    // (STR18: a VMO made by vmo_create has a content size too: a stream over it makes its record, with the record's node, and nothing goes back)
     let plain = w.plain_handle();
-    let (made, retired) = (w.nodes.made, w.nodes.retired);
-    assert_eq!(w.stream(plain).map(|_| ()), Err(Status::BadState));
-    assert_eq!((w.nodes.made, w.nodes.retired), (made + 1, retired + 1));
-    assert_eq!(w.nodes.live.len(), base + 1, "the live stream's node alone");
+    let (made, retired, live) = (w.nodes.made, w.nodes.retired, w.nodes.live.len());
+    let ps = w.stream(plain).unwrap();
+    let _ = ps;
+    assert!(w.nodes.made > made, "the record's node and the stream's");
+    assert_eq!(w.nodes.retired, retired, "none given back");
+    assert_eq!((w.nodes.live.len() - live) as u64, w.nodes.made - made);
 }

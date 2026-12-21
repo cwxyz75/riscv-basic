@@ -35,13 +35,17 @@ fn an_attach_that_cannot_make_its_note_room_changes_nothing() {
     loop {
         failalloc::start(n);
         failalloc::arm();
-        let r = vmos.attach_grants(id, (1, ObjId::NONE), 5);
+        let r = vmos.attach_grants(id, (1, ObjId::NONE), (5, &mut 0));
         let reached = failalloc::disarm() >= n;
         failalloc::start(0);
         match r {
             Err(VmoError::NoMemory) => {
                 assert_eq!(vmos.granter_of(id), None, "failure {n}: no granter");
                 assert_eq!(vmos.file_limit(id), Some(u64::MAX), "failure {n}: no limit");
+                assert!(
+                    !vmos.has_file(id),
+                    "failure {n}: no file record (STR18: the attach makes it)"
+                );
             }
             Ok(()) => {
                 assert!(
@@ -49,6 +53,7 @@ fn an_attach_that_cannot_make_its_note_room_changes_nothing() {
                     "an attach that reached the failing allocation succeeded"
                 );
                 assert_eq!(vmos.file_limit(id), Some(4096));
+                assert!(vmos.has_file(id));
                 break;
             }
             Err(e) => panic!("failure {n}: {e:?}"),

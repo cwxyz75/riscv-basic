@@ -1651,7 +1651,7 @@ fn the_workers_settle_raises_no_holders_only_while_nothing_holds_the_file() {
         o
     };
     // the claim, as `ksys::stream::claim` makes it (STR15)
-    assert!(w.vmos.file_claim(id.id, obj).is_some());
+    assert!(matches!(w.vmos.file_claim(id.id, obj, &mut 0), Ok(Some(_))));
     let level = |w: &W| {
         ipc::signals_of_object(&w.us.shared.reg, obj).unwrap() & abi::signals::NO_HOLDERS != 0
     };

@@ -824,6 +824,8 @@ mod payer {
             let id = self.behind(of).0;
             let p = self.us.shared.procs.get(&1).unwrap();
             if view {
+                // (STR18: the file's record is made by what first needs it: here, the view)
+                self.vmos.file_rec_ensure(id.id, &mut 0).unwrap();
                 assert!(self.vmos.file_out_add(id.id, kcore::aspace::Hold::NONE));
             }
             self.vmos.retain(id.id).unwrap();
@@ -863,6 +865,7 @@ mod payer {
                 &mut mem,
                 vr,
                 obj,
+                &mut 0,
             )
         }
 
@@ -1980,14 +1983,14 @@ fn vmo_create_maker_claims_a_file_with_the_sources_rights_and_wait() {
         assert_eq!(r.create_maker(plain, job), Err(want), "{label}");
         assert_eq!(ro(&r), before, "{label}: nothing made");
     }
-    // BAD_STATE: no content size (an ordinary VMO that never had a size is no file)
-    let before = ro(&r);
+    // STR18: an ordinary VMO has a content size from its creation: it is claimed (its record is made by the claim), and a second claim is BAD_STATE
+    let maker_plain = r.create_maker(plain, 0).unwrap();
     assert_eq!(r.create_maker(plain, 0), Err(Status::BadState));
-    assert_eq!(
-        ro(&r),
-        before,
-        "no content size: nothing made, nothing charged"
+    assert!(
+        r.maker_of(plain).is_some(),
+        "the claim made the record and the maker"
     );
+    let _ = maker_plain;
     // a FILE VMO is claimed at creation: a second claim is BAD_STATE
     let pf = r.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
     let before = ro(&r);

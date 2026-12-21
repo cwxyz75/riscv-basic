@@ -269,7 +269,7 @@ fn vmo<M: PhysMem, X: Machine>(
             | flag(vmos.is_large(id.id), abi::vmo_flags::LARGE),
     );
     w.push(vmos.committed_pages(id.id).unwrap_or(0));
-    // (STR1: the content size, or the size in bytes for a VMO that has none, and the time the content last changed)
+    // (STR18: every VMO has a content size and a time of change)
     let (content, modified) = vmos
         .file_content(id.id)
         .unwrap_or((pages.saturating_mul(4096), 0));
@@ -280,6 +280,8 @@ fn vmo<M: PhysMem, X: Machine>(
     w.push(u64::from(outside));
     w.push(u64::from(exec_out));
     w.push(u64::from(write_out));
+    // (STR18, item 10: the limit of the VMO's growth, where a pager allows it: what memfsd read by revoking at `TOP`)
+    w.push(vmos.file_limit(id.id).unwrap_or(u64::MAX));
     Ok(())
 }
 

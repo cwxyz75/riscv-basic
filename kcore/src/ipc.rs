@@ -1104,6 +1104,9 @@ pub struct StreamObj {
     pub key: u64,
     pub view: bool,
     pub write: bool,
+    /// The handle the stream was made from had COMMIT (STR18, item 11, OD445): a write through it may commit and charge the pages of a RESERVE VMO nobody has committed. A stream made without it cannot spend
+    /// the creator's quota (INVARIANTS V3), unless the file has a granter (the server's grant bounds the write).
+    pub commit: bool,
 }
 
 /// The body of a read request's object: the record is not owned by it (a step in another thread may outlive the object's destruction, AR1).

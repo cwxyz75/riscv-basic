@@ -1166,6 +1166,9 @@ impl Session {
 }
 
 impl MemAccess<DirectMap> for Session {
+    fn now_ns(&self) -> u64 {
+        crate::timer::now_ns()
+    }
     fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
         &mut self.nodes
     }
@@ -1655,7 +1658,16 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
     let mut k = mem.fresh()?;
     k.vmos.reserve_one()?; // (KT9: the slot's room before anything changes)
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
-    let id = k.vmos.create_in(k.jobs, pages, job, uid).map_err(status)?;
+    // (STR18, U2: the content size of a VMO the kernel makes is the length of its bytes: the boot image's is the image's length)
+    let id = k
+        .vmos
+        .create_born(
+            k.jobs,
+            (pages, bytes.len() as u64, crate::timer::now_ns()),
+            (job, false),
+            uid,
+        )
+        .map_err(status)?;
     // (in pieces of 256 KiB: a write lists the pages it makes, one entry a page, and the boot image of a debug build is over 4096 pages, a run past the
     // stated order (OD227 point 7); the VMO is reachable by nobody yet)
     if let Err(e) = write_in_pieces(&mut k, id, bytes) {

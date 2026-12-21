@@ -318,17 +318,17 @@ fn a_streamed_file_has_its_vmo_from_the_open_and_its_content_size_follows_the_le
         });
         r
     };
-    assert_eq!(content(&fs), Some(Some(0)));
+    assert_eq!(content(&fs), Some(0));
     // a second open of the same file is the same VMO, attached once
     fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
         .unwrap();
     assert_eq!(fs.store().vmos.live(), 1);
     fs.set_size(f, 5000).unwrap();
-    assert_eq!(content(&fs), Some(Some(5000)));
+    assert_eq!(content(&fs), Some(5000));
     fs.set_size(f, 10).unwrap();
-    assert_eq!(content(&fs), Some(Some(10)));
+    assert_eq!(content(&fs), Some(10));
     fs.set_size(f, 0).unwrap();
-    assert_eq!(content(&fs), Some(Some(0)));
+    assert_eq!(content(&fs), Some(0));
     assert_eq!(
         fs.store().vmos.live(),
         1,
@@ -338,7 +338,7 @@ fn a_streamed_file_has_its_vmo_from_the_open_and_its_content_size_follows_the_le
     fs.set_size(f, 3 * 4096).unwrap();
     fs.store_mut().vmos.stranger_maps = true;
     assert_eq!(fs.set_size(f, 4096), Err(Error::Busy));
-    assert_eq!(content(&fs), Some(Some(3 * 4096)));
+    assert_eq!(content(&fs), Some(3 * 4096));
     check_paged_invariants(&fs, "streamed");
     fs.store_mut().vmos.stranger_maps = false;
     fs.unlink(ROOT, b"f").unwrap();
@@ -392,4 +392,42 @@ fn a_failed_claim_is_retried_at_the_next_open_with_the_grants_attached_once() {
     open_g(&mut fs).unwrap();
     assert_eq!(fs.store().vmos.live(), live + 1);
     check_paged_invariants(&fs, "retried claim");
+}
+
+/// STR18: a file only messages and mappings have touched has its content size equal to its length all along (a file written past its first page by WRITE messages, then opened for a stream, reads every byte),
+/// and a growth reads zeros from the old end whatever a client stored in the last page through a mapping (the kernel's, for every file: the store no longer clears it itself).
+#[test]
+fn a_file_grown_by_messages_has_its_content_size_from_its_creation_and_then_streams_whole() {
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    // (written past its first page by messages: the VMO is made by the first growth, at the length the file had, and the growth says the new one)
+    fs.write(f, 0, &vec![7u8; 6000]).unwrap();
+    fs.write(f, 6000, &vec![8u8; 3000]).unwrap();
+    check_paged_invariants(&fs, "written by messages");
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 5).map(|_| ()))
+        .unwrap();
+    let mut seen = None;
+    fs.for_each_file(|_, len, f| {
+        seen = fs
+            .store()
+            .vmo(f)
+            .map(|h| (fs.store().vmos.vmos[*h].as_ref().unwrap().content, len));
+    });
+    assert_eq!(
+        seen,
+        Some((9000, 9000)),
+        "a stream reads every byte of the file"
+    );
+    check_paged_invariants(&fs, "opened");
+    // (a client stored through a mapping past the end of the file, in its last page: a growth shows zeros there)
+    let h = {
+        let mut h = 0;
+        fs.for_each_file(|_, _, f| h = *fs.store().vmo(f).unwrap());
+        h
+    };
+    fs.store_mut().vmos.vmos[h].as_mut().unwrap().pages[2]
+        .as_mut()
+        .unwrap()[900] = 0xee;
+    fs.set_size(f, 9500).unwrap();
+    check_paged_invariants(&fs, "grown over a stored byte");
 }

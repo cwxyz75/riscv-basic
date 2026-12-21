@@ -1,6 +1,6 @@
 //! A file VMO's content size and the transfers of a stream (STR1, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, items 1 to 3).
 //!
-//! A VMO may have a **content size**, a length in bytes beside its size in pages (`FileRec`, made the first time one is set). The bytes and the length change
+//! Every VMO has a **content size** (STR18), a length in bytes beside its size in pages (`Vmo::content`, set at its creation; the file machinery, `FileRec`, is made when a stream, a view, a grant or a maker first needs it). The bytes and the length change
 //! together, in one hold of the family's lock: a stream write copies its bytes, marks the pages and moves `content` and `modified_ns` in the **one section** that applies
 //! it, and a read reads `content` and the bytes in the section that ends its copy. Growing the content zeroes what the old end left (the rest of its page, and
 //! whatever the VMO holds of the whole pages of a gap), in that same section, so a store a mapping made past the end never shows (`zero_bytes`).
@@ -11,11 +11,9 @@
 
 use super::*;
 
-/// The bytes of a file VMO's length and the words of its holds, made the first time a content size is set (`Vmos::set_content_size_step`): a heap cell the VMO's record pays for
-/// (`job::VMO_RECORD_BYTES` has the room, held by `kcore/tests/record_bytes.rs`).
+/// The words of a file's holds and streams, made the first time a stream, a view, a grant or a maker needs them (`Vmos::file_rec_ensure`; a file a pager made has it from its creation): a heap cell
+/// the VMO's record pays for (`job::VMO_RECORD_BYTES` has the room, held by `kcore/tests/record_bytes.rs`).
 pub struct FileRec {
-    /// The file's length in bytes, at most the VMO's size. Changes only in a section of the family that also holds the bytes it covers (INVARIANTS ST1).
-    pub content: u64,
     /// How far the file may grow, in bytes, as the pager named by `granter` has allowed (STR2): whole pages, never below `content` (INVARIANTS ST4). `u64::MAX` while no pager
     /// is named: a stream write is then never asked of anyone.
     pub limit: u64,
@@ -32,11 +30,6 @@ pub struct FileRec {
     /// (`Vmo::move_content`: the bytes past the old end become zeros even in a page the pager holds) and rises only at `pager_writeback_done` (`Vmos::writeback_done`), over pages the pager holds whole.
     /// **Invariant:** `held <= file_end * PAGE`. A page the pager holds above it is marked in its slot (`PAGER_HAS` on a frame, `Entry::Owed`), so no memory is kept for holes or for islands.
     pub(super) held: u64,
-    /// When the content last changed, on the monotonic clock in nanoseconds.
-    pub modified_ns: u64,
-    /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
-    /// throws the cursor away (`FileAt::gap_for`).
-    pub gen: u64,
     /// The append hold (`kcore::hold`): one writer at a time advances the end.
     pub append: crate::hold::HoldRec,
     /// The streams made over the VMO, by key: each one's seek offset, append flag and seek hold (`StreamRec`), in the family's heap under the family's lock, so that a thread
@@ -63,7 +56,6 @@ impl core::fmt::Debug for FileRec {
     #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FileRec")
-            .field("content", &self.content)
             .field("limit", &self.limit)
             .field("outside", &(self.outside, self.exec_out, self.write_out))
             .finish_non_exhaustive()
@@ -141,13 +133,6 @@ pub struct FileAt {
     seen: u64,
     read: ReadAt,
     n: usize,
-    /// The hold node (STR14) the file record this call may make is given: made by the caller before the section (`HoldNodes::make`), taken by the step that makes the record; one left
-    /// is the caller's to retire. 0: none (a store with no donation graph: the hold lends nothing).
-    node: NodeSlot,
-    /// The caller has no node yet and wants one if the call turns out to make the file's record (`FileAt::wants_node`): the first size sets `needs_node` and answers `Ok(false)` (the
-    /// section's budget ended in effect), the caller makes the node outside the section and calls again. A call that has the file's record already never asks.
-    node_on_demand: bool,
-    needs_node: bool,
     /// The pager refused the growth the write asked for (STR2): the write takes what the limit holds and ends short, where it would otherwise ask again.
     denied: bool,
     /// The range a refused section asked a grant for, in pages (the frame of a section is budgeted: 8 bytes, not 16): the limit it found, and the end of the whole write rounded up
@@ -159,6 +144,8 @@ pub struct FileAt {
     view: bool,
     /// The job that makes the write (STR5), as an index plus one, 0 for none: it pays for the pages of a pager's file the write makes dirty or makes.
     actor: u32,
+    /// The stream the write goes through was made from a handle with COMMIT (STR18, item 11): its write may commit the pages of a RESERVE VMO that nobody has committed.
+    may_commit: bool,
 }
 
 impl core::fmt::Debug for FileAt {
@@ -169,17 +156,6 @@ impl core::fmt::Debug for FileAt {
             .field("gap", &self.gap)
             .field("n", &self.n)
             .finish_non_exhaustive()
-    }
-}
-
-/// The hold node a call may give the file record it makes (see `FileAt::node`).
-#[derive(Clone, Copy, Debug)]
-struct NodeSlot(crate::sched::Tid);
-
-impl NodeSlot {
-    /// Take the node out (0 afterwards).
-    fn take(&mut self) -> crate::sched::Tid {
-        core::mem::take(&mut self.0)
     }
 }
 
@@ -196,49 +172,12 @@ impl FileAt {
         read: ReadAt::NEW,
         n: usize::MAX,
         denied: false,
-        node: NodeSlot(0),
-        node_on_demand: false,
-        needs_node: false,
         need: (0, 0),
         more: 0,
         view: false,
         actor: 0,
+        may_commit: false,
     };
-
-    /// Set by the caller before the first section: a call whose first content size, if it is one, gives its file record the hold node `node` (STR14).
-    pub fn set_node(&mut self, node: crate::sched::Tid) {
-        self.node = NodeSlot(node);
-    }
-
-    /// Set by the caller instead of [`FileAt::set_node`]: it makes the node only if the call needs one (the first content size of a VMO that has no record), when the step has
-    /// said so ([`FileAt::take_needs_node`]); every other call takes no section for it (STR14).
-    pub fn wants_node(&mut self) {
-        self.node_on_demand = true;
-    }
-
-    /// The step that found the file's record to be made, with no node to give it, answered `Ok(false)` for the node: true once (the caller makes it, `set_node`, and calls again).
-    pub fn take_needs_node(&mut self) -> bool {
-        core::mem::take(&mut self.needs_node)
-    }
-
-    /// Whether the last section asked for a node (not yet taken: [`FileAt::provide_node`] takes it).
-    pub fn wants_a_node(&self) -> bool {
-        self.needs_node
-    }
-
-    /// After a section that answered `Ok(false)`: if it asked for a node ([`FileAt::take_needs_node`]), make one with `nodes` (outside every section) and give it to the call;
-    /// `NoMemory` if there is none (nothing was changed: the step asked before it did anything). The kernel's `set_size_run` and the host tests' driver both call this.
-    pub fn provide_node(&mut self, nodes: &mut dyn crate::hold::HoldNodes) -> Result<(), VmoError> {
-        if self.take_needs_node() {
-            self.node = NodeSlot(nodes.make().ok_or(VmoError::NoMemory)?);
-        }
-        Ok(())
-    }
-
-    /// The hold node the call was given and the step did not use (the caller retires it), or 0.
-    pub fn unused_node(&self) -> crate::sched::Tid {
-        self.node.0
-    }
 
     /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
     pub fn grant_need(&self) -> (u64, u64) {
@@ -262,6 +201,11 @@ impl FileAt {
     /// The call goes through a view (STR4): its writes to a file VMO made with `TRAP_DIRTY` wait for the server's grant of each page they dirty. Set by the caller before the first section.
     pub fn set_view(&mut self, view: bool) {
         self.view = view;
+    }
+
+    /// The stream the call goes through was made from a handle with COMMIT (STR18, item 11, OD445). Set by the caller before the first section.
+    pub fn set_commit(&mut self, commit: bool) {
+        self.may_commit = commit;
     }
 
     /// The pager refused what `grant_need` named: the next section writes what the limit holds and ends short (`NeedGrant` again if not one byte fits).
@@ -293,42 +237,83 @@ impl FileAt {
 }
 
 impl Vmos {
-    /// The content size and the time of the last change of VMO `id` (`None`: the VMO is gone, or has no content size).
+    /// The content size and the time of the last change of VMO `id` (`None`: the VMO is gone). Every VMO has both (STR18).
     pub fn file_content(&self, id: u64) -> Option<(u64, u64)> {
         let v = self.vmo(id)?;
         // (clamped to the size: a shrink under way has cut the size and cuts the content when it ends)
-        v.file.as_deref().map(|f| {
-            (
-                f.content.min(v.pages.saturating_mul(PAGE_SIZE)),
-                f.modified_ns,
-            )
-        })
+        Some((
+            v.content.min(v.pages.saturating_mul(PAGE_SIZE)),
+            v.modified_ns,
+        ))
     }
 
-    /// The generation of VMO `id`'s content (0 for a VMO with none).
+    /// The generation of VMO `id`'s content (0 for a VMO that is gone).
     fn file_gen(&self, id: u64) -> u64 {
-        self.vmo(id)
-            .and_then(|v| v.file.as_deref())
-            .map_or(0, |f| f.gen)
+        self.vmo(id).map_or(0, |v| u64::from(v.content_gen))
     }
 
-    /// Does VMO `id` have a content size?
+    /// Does VMO `id` have its file record (STR18: made when a stream, a view, a grant or a maker first needs it)? A look, for the caller that makes the hold node the record is given before
+    /// the section ([`Vmos::file_rec_ensure`]).
     pub fn has_file(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.file.is_some())
     }
 
-    /// The checks every file call makes: the VMO is there, ordinary memory, not a pager's, not read-only. Its size in bytes, whether it is resizable.
+    /// Make VMO `id`'s file record if it has none (STR18, U6): in the caller's section of the family, which is exclusive, so two callers on two harts cannot both make one. `node` is the record's hold
+    /// node (STR14), made by the caller **before** the section (`HoldNodes::make`) only if [`Vmos::has_file`] said there was no record; it is **taken** (set to 0) if the record is made with it, and the caller
+    /// retires what is left (a record made meanwhile by another call, or an error). `NoMemory` (nothing changed: no record, no count, the node still the caller's) when the room for the record's note or the
+    /// record cannot be had. The VMO's job pays through `VMO_RECORD_BYTES`, as before (OD212).
+    pub fn file_rec_ensure(
+        &mut self,
+        id: u64,
+        node: &mut crate::sched::Tid,
+    ) -> Result<bool, VmoError> {
+        let v = self.vmo(id).ok_or(VmoError::Gone)?;
+        if v.file.is_some() {
+            return Ok(false);
+        }
+        let held = v.content;
+        // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
+        self.reserve_file_note()?;
+        let rec = new_file(held, *node)?;
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        v.file = Some(rec);
+        *node = 0;
+        self.file_recs = self.file_recs.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Take back the record `file_rec_ensure` made **in this same section** (it answered `true`) because a later step of the caller's refused (`NoMemory`): nothing else can have used it, so the VMO is
+    /// as it was, the record's node is given back in `node` (to retire after the section), and the count is as before. Does nothing for a VMO that has no record.
+    pub fn file_rec_unmake(&mut self, id: u64, node: &mut crate::sched::Tid) {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return;
+        };
+        if let Some(rec) = v.file.take() {
+            *node = rec.append.st.node();
+            self.file_recs = self.file_recs.saturating_sub(1);
+        }
+    }
+
+    /// **The read gate** (STR18, U5): what a stream read passes: the VMO is there and is not device memory, which `vmo_read` refuses too. Any other VMO `vmo_read` can read is read through a stream: a
+    /// DMA VMO, a LARGE one, a pager's without FILE, one with a pager above it, a RESERVE child, a read-only child. The size in bytes.
+    fn read_gate(&self, id: u64) -> Result<u64, VmoError> {
+        let v = self.vmo(id).ok_or(VmoError::Gone)?;
+        if v.kind == VmoKind::Device {
+            return Err(VmoError::Device);
+        }
+        Ok(v.pages.saturating_mul(PAGE_SIZE))
+    }
+
+    /// **The write gate** (STR18, U5): what a stream write, a growth of the content, and a grant pass: the memory can be written and grown by the transfer machinery. Refused as `NotFile` (NOT_SUPPORTED, a
+    /// property of the memory, not a missing content size): a DMA VMO, a pager's VMO that is not a FILE, a LARGE VMO, a hidden node, a VMO with a pager above it and a RESERVE child; `Device` for device
+    /// memory; `ReadOnly` for a read-only child. Its size in bytes, whether it is resizable.
     fn file_check(&self, id: u64) -> Result<(u64, bool), VmoError> {
         let v = self.vmo(id).ok_or(VmoError::Gone)?;
         if v.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
-        // (a pager's VMO is a file only if the pager made it with FILE (STR3: it has a content size from its creation); any other has none, and none can be given)
-        if v.kind != VmoKind::Plain
-            || (v.pager.is_some() && v.file.is_none())
-            || v.large
-            || v.hidden
-        {
+        // (a pager's VMO is a file only if the pager made it with FILE (STR3); any other pager's VMO cannot be written or grown by a stream)
+        if v.kind != VmoKind::Plain || (v.pager.is_some() && !v.file_flag) || v.large || v.hidden {
             return Err(VmoError::NotFile);
         }
         // (a RESERVE child's window onto a parent is credited page by page when it is cut, which a content size does not do; and a pager above the VMO would keep a hold across
@@ -374,31 +359,10 @@ impl Vmos {
         self.range_begin(jobs, id, old, old, Some(new)).map(|_| ())
     }
 
-    /// The first content size: the file's record (a frame of its own, KT13).
-    #[inline(never)]
-    fn first_size(
-        &mut self,
-        id: u64,
-        bytes: u64,
-        now: u64,
-        at: &mut FileAt,
-    ) -> Result<bool, VmoError> {
-        // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
-        self.reserve_file_note()?;
-        // (the node is the record's only once the record is stored: until then it stays in `at`, and whatever refuses leaves it with the caller, who retires it)
-        let rec = new_file(bytes, now, at.node.0)?;
-        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
-            return Err(VmoError::Gone);
-        };
-        v.file = Some(rec);
-        at.node.take();
-        self.file_recs = self.file_recs.saturating_add(1);
-        Ok(true)
-    }
-
     /// One section of `vmo_set_content_size(id, bytes)`: `Ok(true)` when the size is set, `Ok(false)` when the section's budget ended (call again, with the same `at`).
-    /// The first size a VMO is given **adopts what the VMO holds** (a server writes a file's bytes, then says how long it is): nothing is zeroed. A later growth zeroes
-    /// what the old end left, in this section (`NeedPager`: the page holding the old end is out on swap, and the need is posted).
+    /// **Every growth zeroes from the old end** (STR18, U4: there is no adoption: every VMO has a content size from its creation, so a server that writes bytes and then says how long they are
+    /// makes the VMO at that length or writes through a stream): what the old end left, in this section (`NeedPager`: the page holding the old end is out on swap, and the need is posted).
+    /// The call makes no file record.
     pub fn set_content_size_step<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -409,12 +373,6 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
         self.file_check(id)?;
-        // (STR14: a first size with no node to give the record asks for one **before anything changes**: the caller makes it outside the section, and a refusal for memory (NO_MEMORY)
-        // leaves the VMO as it was, its size too)
-        if at.node_on_demand && at.node.0 == 0 && self.file_content(id).is_none() {
-            at.needs_node = true;
-            return Ok(false);
-        }
         let pager = self.is_file_pager(id);
         // (STR3: a cut's drop of pages is under way: the length does not move, up or down, until it ends, or a growth would show pages the cut has still to drop, or a later slice
         // would drop pages the growth wrote. The caller waits for the hold's end as for any hold of the VMO)
@@ -422,9 +380,7 @@ impl Vmos {
             return Err(self.held_refused(id));
         }
         self.file_room(jobs, id, bytes)?;
-        let Some(old) = self.file_content(id).map(|c| c.0) else {
-            return self.first_size(id, bytes, now, at);
-        };
+        let old = self.file_content(id).ok_or(VmoError::Gone)?.0;
         if pager && bytes < old {
             return self.cut_begin(mm, jobs, id, (old, bytes), now, at);
         }
@@ -715,7 +671,7 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<(u64, usize, u64), VmoError> {
         let (cap, _) = self.file_check(id)?;
-        let content = self.file_content(id).ok_or(VmoError::NotFile)?.0;
+        let content = self.file_content(id).ok_or(VmoError::Gone)?.0;
         let off = off.unwrap_or(content);
         if at.anchor != off {
             // (an append whose end moved since the last section, or the first section: the plans of the old place are of no use)
@@ -820,14 +776,12 @@ impl Vmos {
     fn write_done(&mut self, id: u64, (content, off, n): (u64, u64, usize), now: u64) {
         let end = off + n as u64;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            if v.file.is_some() {
-                let first_whole = content.div_ceil(PAGE_SIZE);
-                if off > content && v.parent.is_some() && v.inherit > first_whole {
-                    v.set_inherit(first_whole);
-                }
-                let content = v.file.as_deref().map_or(end, |f| f.content.max(end));
-                v.move_content(content, now);
+            let first_whole = content.div_ceil(PAGE_SIZE);
+            if off > content && v.parent.is_some() && v.inherit > first_whole {
+                v.set_inherit(first_whole);
             }
+            let content = v.content.max(end);
+            v.move_content(content, now);
         }
     }
 
@@ -844,6 +798,15 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
         if at.committed || !self.vmo(id).is_some_and(|v| v.reserve) {
+            return Ok(true);
+        }
+        // (STR18, item 11, OD445: a stream commits and charges a RESERVE VMO's pages only if the file has a granter (the grant gate ran before anything is charged: the write is inside what the server
+        // allowed), or if it was made from a handle with COMMIT. Otherwise the write goes over the pages that are committed and `NotCommitted` (BAD_STATE, as `vmo_write` answers) ends it at the
+        // first that is not: nothing is charged to the VMO's creator by a holder of WRITE alone, INVARIANTS V3)
+        let granted = self
+            .vmo(id)
+            .is_some_and(|v| v.file.as_deref().is_some_and(|f| f.granter.is_some()));
+        if !at.may_commit && !granted {
             return Ok(true);
         }
         let first = off / PAGE_SIZE;
@@ -903,12 +866,8 @@ impl Vmos {
         out: &mut [u8],
         at: &mut FileAt,
     ) -> Result<Option<usize>, VmoError> {
-        self.file_check(id).or_else(|e| match e {
-            // (a read-only child is read: only a write is refused it)
-            VmoError::ReadOnly => Ok((0, false)),
-            e => Err(e),
-        })?;
-        let content = self.file_content(id).ok_or(VmoError::NotFile)?.0;
+        self.read_gate(id)?;
+        let content = self.file_content(id).ok_or(VmoError::Gone)?.0;
         if at.n == usize::MAX {
             at.n = (content.saturating_sub(off)).min(out.len() as u64) as usize;
             at.read = ReadAt::NEW;
@@ -921,15 +880,15 @@ impl Vmos {
             }
         }
         // (the length again, in the section that ends the copy: a cut that came between the slices shows no byte past it)
-        let content = self.file_content(id).ok_or(VmoError::NotFile)?.0;
+        let content = self.file_content(id).ok_or(VmoError::Gone)?.0;
         let n = (content.saturating_sub(off)).min(n as u64) as usize;
         at.n = usize::MAX;
         Ok(Some(n))
     }
 
-    /// The limit of VMO `id`'s growth (`None`: the VMO is gone or has no content size; `u64::MAX`: no pager allows its growth).
+    /// The limit of VMO `id`'s growth (`None`: the VMO is gone; `u64::MAX`: no pager allows its growth, which every VMO without a file record is).
     pub fn file_limit(&self, id: u64) -> Option<u64> {
-        self.vmo(id)?.file.as_deref().map(|f| f.limit)
+        Some(self.vmo(id)?.file.as_deref().map_or(u64::MAX, |f| f.limit))
     }
 
     /// The pager that allows VMO `id`'s growth, the key its requests carry and its object (`None`: no pager is named). For a file VMO made with `TRAP_DIRTY` it is the VMO's own pager (STR4).
@@ -957,21 +916,21 @@ impl Vmos {
         f.granter.is_some() && f.limit <= page.saturating_mul(PAGE_SIZE)
     }
 
-    /// Name `pager` (its number, the object, and the key its requests carry) as the one that allows growth of the file VMO `id` (`pager_attach_grants`, STR2). The VMO must be ordinary,
-    /// resizable and have a content size; its limit becomes the content size rounded up to a page. The room for the note of its going is made here (`NoMemory`, nothing changed), as for a
-    /// pager VMO's. `Granted` if a pager is named already.
+    /// Name `pager` (its number, the object, and the key its requests carry) as the one that allows growth of the file VMO `id` (`pager_attach_grants`, STR2). The VMO must pass the write gate and be
+    /// resizable; its limit becomes the content size rounded up to a page (every VMO has one, STR18). The file's record is made here if the VMO has none (`file_rec_ensure`: `node` is its hold node,
+    /// made by the caller only if `has_file` said there was none). The room for the note of its going is made here (`NoMemory`, nothing changed, no record), as for a pager VMO's. `Granted` if a pager is
+    /// named already.
     pub fn attach_grants(
         &mut self,
         id: u64,
         (pager, obj): (u64, crate::object::ObjId),
-        key: u64,
+        (key, node): (u64, &mut crate::sched::Tid),
     ) -> Result<(), VmoError> {
         let (_, resizable) = self.file_check(id)?;
         let tag = PagerTag::new(pager, key, Some(obj)).ok_or(VmoError::OutOfRange)?;
         {
             let v = self.vmo(id).ok_or(VmoError::Gone)?;
-            let f = v.file.as_deref().ok_or(VmoError::NotFile)?;
-            if f.granter.is_some() {
+            if v.file.as_deref().is_some_and(|f| f.granter.is_some()) {
                 return Err(VmoError::Granted);
             }
             if !resizable {
@@ -979,25 +938,28 @@ impl Vmos {
             }
         }
         self.reserve_gone(1).map_err(|_| VmoError::NoMemory)?;
+        self.file_rec_ensure(id, node)?;
         self.pager_vmos = self.pager_vmos.saturating_add(1);
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            let content = v.content;
             if let Some(f) = v.file.as_deref_mut() {
                 f.granter = Some(tag);
-                f.limit = f.content.next_multiple_of(PAGE_SIZE);
+                f.limit = content.next_multiple_of(PAGE_SIZE);
             }
         }
         Ok(())
     }
 
-    /// `pager_grant`: raise the limit of VMO `id`, whose granter is `pager`, to cover `[offset, offset + length)` (whole pages; a range already below the limit changes nothing). `BadState` for
-    /// an `offset` above the limit (a grant never covers a gap: the server took back what was there), `AccessDenied` for a VMO another pager allows, `NotFile` for one no pager does. The new limit.
+    /// `pager_grant` of an ordinary file (one whose growth a pager allows, STR2): raise the limit of VMO `id`, whose granter is `pager`, to cover `[offset, offset + length)` (whole pages; a range already below
+    /// the limit changes nothing). `NotSuppliable` (BAD_STATE) for an `offset` above the limit (a grant never covers a gap: the server took back what was there), `Granted` (ACCESS_DENIED) for a VMO another
+    /// pager allows, `NotFile` for one no pager does. The limit before and after, so that the call answers the bytes granted, as a trapped file's grant does (STR18, item 10).
     pub fn grant_raise(
         &mut self,
         id: u64,
         pager: u64,
         offset: u64,
         length: u64,
-    ) -> Result<u64, VmoError> {
+    ) -> Result<(u64, u64), VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
         match f.granter {
@@ -1012,41 +974,69 @@ impl Vmos {
             .checked_add(length)
             .filter(|&e| e <= abi::user::TOP)
             .ok_or(VmoError::OutOfRange)?;
+        let old = f.limit;
         f.limit = f.limit.max(end);
-        Ok(f.limit)
+        Ok((old, f.limit))
     }
 
-    /// `pager_revoke`: lower the limit of VMO `id` to `offset` (whole pages), and no lower than the content size rounded up to a page, so the unused grant goes back; it never raises it, and never waits
-    /// for a writer: a write in the section that follows sees the new limit. The new limit. Errors as [`Vmos::grant_raise`]'s.
-    pub fn grant_revoke(&mut self, id: u64, pager: u64, offset: u64) -> Result<u64, VmoError> {
+    /// `pager_revoke` of an ordinary file (STR18, item 10): the range `[offset, offset + length)` must **reach the limit** (`OutOfRange`, INVALID_ARGS, otherwise: a limit has no hole), and the limit falls to
+    /// `offset`, and no lower than the content size rounded up to a page, so the unused grant goes back; it never raises it, and never waits for a writer: a write in the section that follows sees the new limit.
+    /// The limit before and after, so that the call answers the bytes taken back. Errors as [`Vmos::grant_raise`]'s.
+    pub fn grant_revoke(
+        &mut self,
+        id: u64,
+        pager: u64,
+        (offset, length): (u64, u64),
+    ) -> Result<(u64, u64), VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let floor = v.content.next_multiple_of(PAGE_SIZE);
         let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
         match f.granter {
             Some(t) if t.pager() == pager => {}
             Some(_) => return Err(VmoError::Granted),
             None => return Err(VmoError::NotFile),
         }
-        let floor = f.content.next_multiple_of(PAGE_SIZE);
+        let end = offset
+            .checked_add(length)
+            .filter(|&e| e <= abi::user::TOP)
+            .ok_or(VmoError::OutOfRange)?;
+        if end < f.limit {
+            return Err(VmoError::OutOfRange);
+        }
+        let old = f.limit;
         f.limit = f.limit.min(offset.max(floor));
-        Ok(f.limit)
+        Ok((old, f.limit))
     }
 
-    /// A new stream over VMO `id`, which has a content size (`NotFile` if not): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`; `node` is the seek hold's node in the
-    /// donation graph (made by the caller before the section, [`crate::hold::HoldNodes::make`]; on an error it is the caller's to retire). `NoMemory`, nothing made.
+    /// A new stream over VMO `id` (STR18, U5): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`; `node` is the seek hold's node in the donation graph (made by the caller before the section,
+    /// [`crate::hold::HoldNodes::make`]; on an error it is the caller's to retire), and `rec_node` the node of the file's record, which the caller made only if [`Vmos::has_file`] said there was none: it is
+    /// **taken** (0) if the record is made here ([`Vmos::file_rec_ensure`]), and the caller retires what is left. A stream with WRITE passes **the write gate** at its creation (`NotFile`: NOT_SUPPORTED for a
+    /// VMO the transfer machinery cannot write, `ReadOnly`, `Device`); one with READ only passes the read gate (`Device` only). `NoMemory`: nothing made, and no record either.
     pub fn stream_new(
         &mut self,
         id: u64,
-        flags: u32,
-        seek: u64,
-        node: crate::sched::Tid,
+        (flags, seek): (u32, u64),
+        (node, rec_node): (crate::sched::Tid, &mut crate::sched::Tid),
     ) -> Result<u64, VmoError> {
+        if flags & abi::stream::WRITE as u32 != 0 {
+            self.file_check(id)?;
+        } else {
+            self.read_gate(id)?;
+        }
         let rec = new_stream(flags, seek, node)?;
+        let made = self.file_rec_ensure(id, rec_node)?;
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
-        let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
+        let Some(f) = v.file.as_deref_mut() else {
+            return Err(VmoError::Gone);
+        };
         let key = f.next_key;
-        f.streams
-            .try_insert(key, rec)
-            .map_err(|_| VmoError::NoMemory)?;
+        if f.streams.try_insert(key, rec).is_err() {
+            drop(v);
+            if made {
+                self.file_rec_unmake(id, rec_node);
+            }
+            return Err(VmoError::NoMemory);
+        }
         f.next_key = key.saturating_add(1);
         Ok(key)
     }
@@ -1060,7 +1050,7 @@ impl Vmos {
         Some((
             s.flags,
             s.seek,
-            f.content.min(v.pages.saturating_mul(PAGE_SIZE)),
+            v.content.min(v.pages.saturating_mul(PAGE_SIZE)),
         ))
     }
 
@@ -1091,8 +1081,8 @@ impl Vmos {
     ) -> Result<u64, VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let size = v.pages.saturating_mul(PAGE_SIZE);
+        let content = v.content.min(size);
         let f = v.file.as_deref_mut().ok_or(VmoError::Gone)?;
-        let content = f.content.min(size);
         let s = f.streams.get_mut(&key).ok_or(VmoError::Gone)?;
         let base = match whence {
             abi::stream::SEEK_SET => 0,
@@ -1157,22 +1147,18 @@ pub enum StreamRemoved {
     Gone(crate::sched::Tid),
 }
 
-/// A file record with content size `content`, built in the box's own room (the value is large: it is made once the room is had and not carried through the caller's frame, KT13).
+/// A file record whose pager is known to hold the file's first `held` bytes (STR16), built in the box's own room (the value is large: it is made once the room is had and not carried through the caller's frame, KT13).
 #[inline(never)]
 pub(super) fn new_file(
-    content: u64,
-    now: u64,
+    held: u64,
     node: crate::sched::Tid,
 ) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
     crate::fbox::FBox::try_new_with(move || FileRec {
-        content,
-        held: content,
+        held,
         limit: u64::MAX,
         granter: None,
         trap: false,
         writer_pays: false,
-        modified_ns: now,
-        gen: 0,
         append: crate::hold::HoldRec::new(node),
         streams: crate::fmap::FMap::default(),
         next_key: 1,
@@ -1246,9 +1232,14 @@ impl Vmos {
         self.file_counts(id).map(|c| c.0)
     }
 
-    /// Whether file `id` can be claimed: `Some(true)` for a file with no maker, `Some(false)` with one, `None` for a VMO that is gone or has no file record (no content size). A look, for the claimer's pre-check (STR15).
+    /// Whether VMO `id` can be claimed: `Some(true)` for a VMO with no maker (it has no file record yet, or has one with no maker), `Some(false)` with one, `None` for a VMO that is gone. A look, for the claimer's pre-check (STR15, STR18).
     pub fn file_claimable(&self, id: u64) -> Option<bool> {
-        Some(self.vmo(id)?.file.as_deref()?.server.is_none())
+        Some(
+            self.vmo(id)?
+                .file
+                .as_deref()
+                .is_none_or(|f| f.server.is_none()),
+        )
     }
 
     /// The object of the file's maker, if one has claimed it (`None`: gone, no file, or no claim).
@@ -1256,18 +1247,32 @@ impl Vmos {
         self.vmo(id)?.file.as_deref()?.server
     }
 
-    /// The object `obj` is the file's maker, if no object is yet: the holders outside it **read in the same section** (STR15). `None` (nothing changed) for a VMO that is gone, has no file
-    /// record, or has a maker. Done under `obj`'s `OBJ`, which sets the flag in the object's body and settles its level from the count returned, in the same take (`ksys::stream::claim`).
+    /// The object `obj` is the file's maker, if no object is yet: the holders outside it **read in the same section** (STR15). `Ok(None)` (nothing changed) for a VMO that is gone or has a maker. **The
+    /// claim makes the file's record if the VMO has none** (STR18, [`Vmos::file_rec_ensure`] with `node`, which the caller made only if [`Vmos::has_file`] said there was none): `NoMemory` leaves
+    /// the VMO as it was. Done under `obj`'s `OBJ`, which sets the flag in the object's body and settles its level from the count returned, in the same take (`ksys::stream::claim`).
     ///
     /// Negative control `fault-holders-claim-no-read` (`holders_loom` must fail with it) is in `holders::claim`, which raises the level from this count.
-    pub fn file_claim(&mut self, id: u64, obj: crate::object::ObjId) -> Option<u32> {
-        let mut v = Self::vmo_in(&mut self.slots, id)?;
-        let f = v.file.as_deref_mut()?;
-        if f.server.is_some() {
-            return None;
+    pub fn file_claim(
+        &mut self,
+        id: u64,
+        obj: crate::object::ObjId,
+        node: &mut crate::sched::Tid,
+    ) -> Result<Option<u32>, VmoError> {
+        let Some(v) = self.vmo(id) else {
+            return Ok(None);
+        };
+        if v.file.as_deref().is_some_and(|f| f.server.is_some()) {
+            return Ok(None);
         }
+        self.file_rec_ensure(id, node)?;
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return Ok(None);
+        };
+        let Some(f) = v.file.as_deref_mut() else {
+            return Ok(None);
+        };
         f.server = Some(obj);
-        Some(f.outside)
+        Ok(Some(f.outside))
     }
 
     /// The maker's object was destroyed (the caller saw `vmo_obj::SERVER` in its body, which only the object that claimed the file carries): the file has none, and no note is posted from now
@@ -1454,7 +1459,7 @@ impl Vmo {
     fn grant_leaf(&mut self, jobs: &mut dyn JobsAt, first: u64, end: u64) -> Result<u64, VmoError> {
         let mut charged = false;
         if !self.committed.has_leaf(first) {
-            if self.index_charged() && self.committed.leaf_count() as u64 >= self.leaf_floor {
+            if self.index_charged() && self.committed.leaf_count() as u64 >= self.leaf_floor.get() {
                 jobs.ledger()
                     .charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
                     .map_err(|e| VmoError::from_status(e.status()))?;

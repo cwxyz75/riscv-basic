@@ -839,17 +839,19 @@ pub mod info {
             /// The pages committed in the VMO itself (a child's own pages, not those it sees through an ancestor): a count the store keeps, so reading it
             /// costs nothing.
             committed_pages,
-            /// The VMO's content size in bytes (STR1: `vmo_set_content_size`); the size in bytes for a VMO that has none.
+            /// The VMO's content size in bytes: every VMO has one from its creation (STR18), the byte count it was made with, not rounded (`vmo_set_content_size`, a stream write and `vmo_set_size` move it).
             content_size,
-            /// When its content last changed, on the monotonic clock in nanoseconds (0: never, or the VMO has no content size).
+            /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes).
             modified_ns,
             /// The holders outside the maker (STR7): views, streams made from a view, regions mapped through a view, PRIVATE children made from a view and pending read requests made
-            /// from a view. 0 for a VMO that has no content size.
+            /// from a view. 0 for a VMO nothing has made a file record for (STR18).
             outside,
             /// How many of those can execute: views made with EXECUTE and executable regions mapped through a view (STR7). Exact as of the close that ended the last one.
             exec_out,
             /// How many of those can write: views, streams and regions that allow WRITE (STR7). Exact as of the close that ended the last one.
             write_out,
+            /// How far the VMO may grow, in bytes, as the pager that allows its growth has granted (`pager_grant`, STR2; STR18): whole pages, never below the content size; `u64::MAX` where no pager does.
+            limit,
         }
     }
 
@@ -1641,9 +1643,9 @@ pub mod syscall {
         /// `pager_query_dirty`; the waits for a grant of those pages end (the page is dirty: they need none). Returns how many pages became dirty again.
         PAGER_WRITEBACK_FAIL = 18,
         PAGER_ATTACH_GRANTS = 56,
-        /// `pager_grant(pager, vmo, offset, length) -> limit` (STR2, ABI 27.3): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the new limit.
+        /// `pager_grant(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 30.0): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the bytes granted (the limit's rise).
         PAGER_GRANT = 124,
-        /// `pager_revoke(pager, vmo, offset) -> limit` (STR2, ABI 27.3): take back the grant above `offset` that is not in use (never below the content size). Returns the new limit.
+        /// `pager_revoke(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 30.0): take back the grant over the range that is not in use (a file with a limit: the range must reach the limit and the limit never falls below the content size). Returns the bytes taken back.
         PAGER_REVOKE = 28,
         /// `pager_fail_grant(pager, vmo, offset, length, status)` (STR2, ABI 27.3): the stream writes waiting for a grant over the range fail with `status` (`pager_fail`'s twin for the other kind of wait; `pager_fail` ignores its sixth register as it always did).
         PAGER_FAIL_GRANT = 29,

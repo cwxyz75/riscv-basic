@@ -2727,9 +2727,10 @@ pub fn grant_object<M: PhysMem>(
     Some((u32::try_from(p).ok()?, obj?))
 }
 
-/// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, has a content size,
-/// is an ordinary resizable one and names no pager yet. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handles, the pager's first), BAD_STATE (a swap area's pager, a VMO with no content size or
-/// resizability, one that names a pager already), NOT_SUPPORTED (a VMO that cannot have a content size), NO_MEMORY (the room for the note of its going).
+/// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, is an ordinary resizable one
+/// (every VMO has a content size, STR18) and names no pager yet. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handles, the pager's first), BAD_STATE (a swap area's pager, a VMO that is not resizable,
+/// one that names a pager already), NOT_SUPPORTED (a VMO the write gate refuses: a DMA, LARGE or pager's VMO that is not a file, a read-only child...), NO_MEMORY (the room for the note of its going and for
+/// the file's record).
 pub fn pager_attach_grants_in<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
@@ -2762,7 +2763,7 @@ pub fn pager_attach_grants_in<M: PhysMem>(
     r
 }
 
-/// `pager_attach_grants`'s section of the family: the VMO has a content size and names no pager yet. A frame of its own (KT13).
+/// `pager_attach_grants`'s section of the family: the VMO names no pager yet. A frame of its own (KT13).
 #[inline(never)]
 fn attach_grants_file<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
@@ -2774,15 +2775,23 @@ fn attach_grants_file<M: PhysMem>(
         mem.end();
         return Err(Status::BadState);
     }
-    let f = mem.fam(vmo);
-    let r = if !f.vmos.has_file(vmo.id) {
-        Err(Status::BadState)
-    } else {
-        f.vmos
-            .attach_grants(vmo.id, (id, obj), key)
-            .map_err(crate::stream::file_status)
-    };
+    // (STR18: the file's record is made here if the VMO has none, with a hold node made before the section that makes it, so none is made under the family's lock)
+    let has = mem.fam(vmo).vmos.has_file(vmo.id);
     mem.end();
+    let mut node = if has {
+        0
+    } else {
+        mem.hold_nodes().make().ok_or(Status::NoMemory)?
+    };
+    let r = mem
+        .fam(vmo)
+        .vmos
+        .attach_grants(vmo.id, (id, obj), (key, &mut node))
+        .map_err(crate::stream::file_status);
+    mem.end();
+    if node != 0 {
+        mem.hold_nodes().retire(node);
+    }
     r
 }
 
@@ -2847,16 +2856,16 @@ fn grant_limit<M: PhysMem>(
     (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     (offset, length): (u64, u64),
 ) -> Result<(u64, Ending, bool), Status> {
-    let limit = mem
+    let r = mem
         .fam(vmo)
         .vmos
         .grant_raise(vmo.id, pager.id, offset, length)
         .map_err(grant_status);
     mem.end();
-    let limit = limit?;
-    // (every wait of this VMO whose first missing page the new limit covers: keys `GRANT_KEY + 0 .. GRANT_KEY + limit / 4096`)
+    let (old, limit) = r?;
+    // (every wait of this VMO whose first missing page the new limit covers: keys `GRANT_KEY + 0 .. GRANT_KEY + limit / 4096`; the call answers the bytes granted, as a trapped file's does)
     Ok((
-        limit,
+        limit.saturating_sub(old),
         Ending {
             obj: pager.obj,
             vmo,
@@ -2894,11 +2903,12 @@ pub fn grant_ending_of<M: PhysMem>(
     })
 }
 
-/// `pager_revoke(pager, vmo, offset) -> limit`: the limit lowered to `offset` and no lower than the content size rounded up to a page (it never raises it, and never waits for a writer). Errors
-/// as `pager_grant`'s, and INVALID_ARGS for an `offset` that is not a page's.
+/// `pager_revoke(pager, vmo, offset, length) -> bytes taken back` (STR18, item 10: one meaning for every file). It always reads `length` (whole pages, not 0). A file whose growth a pager allows
+/// (a limit): the range must reach the limit (`offset + length >= limit`, INVALID_ARGS otherwise: a limit has no hole), the limit falls to `offset` and no lower than the content size rounded up to a page (it never
+/// raises it, and never waits for a writer), and the call answers the old limit less the new. Errors as `pager_grant`'s, and INVALID_ARGS for an `offset` that is not a page's.
 ///
-/// **A file VMO made with `TRAP_DIRTY` (STR4)** reads `a[3]`, the length in bytes (whole pages, not 0, at most `MAX_PAGER_RANGE_PAGES` pages: TOO_BIG): the grants of those pages that nobody has spent
-/// are taken back, and the call answers how many bytes of grant it took back.
+/// **A file VMO made with `TRAP_DIRTY` (STR4)**: at most `MAX_PAGER_RANGE_PAGES` pages (TOO_BIG): the grants of those pages that nobody has spent are taken back, and the call answers how many bytes
+/// of grant it took back.
 pub fn pager_revoke_in<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
@@ -2929,13 +2939,16 @@ fn revoke_checked<M: PhysMem>(
         mem.end();
         return revoke_trapped(mem, (pager, vmo), (offset, length));
     }
+    if !length.is_multiple_of(4096) || length == 0 {
+        return Err(Status::InvalidArgs);
+    }
     let f = mem.fam(vmo);
     let r = f
         .vmos
-        .grant_revoke(vmo.id, pager.id, offset)
+        .grant_revoke(vmo.id, pager.id, (offset, length))
         .map_err(grant_status);
     mem.end();
-    r
+    r.map(|(old, new)| old.saturating_sub(new))
 }
 
 /// `pager_revoke` of a trapped VMO's range `offset, length` (bytes). A frame of its own (KT13).

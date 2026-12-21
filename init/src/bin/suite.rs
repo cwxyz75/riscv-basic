@@ -37627,6 +37627,53 @@ fn a_write_to_tmp_is_one_system_call_at_any_offset() -> Outcome {
     Ok(())
 }
 
+/// STR18: a file of `/tmp` has its content size equal to its length whatever made the length: a file grown and shrunk only by SET_SIZE messages (no stream write ever) reads its length through its
+/// stream, a regrowth reads zeros from the old end (the kernel's, in the last page too, whatever a stream wrote there), and a later stream write goes on from the length.
+fn a_tmp_file_grown_by_messages_then_streamed_reads_whole() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"g", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(f.stream != 0, "the reply of OPEN carries a stream");
+    f.set_size(6000).map_err(|e| msg_e(e, line!()))?;
+    let mut back = alloc::vec![0xffu8; 8000];
+    let r = sys::stream_xfer(f.stream, false, back.as_mut_ptr(), back.len(), 0);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 6000),
+        "the stream reads the length the message made"
+    );
+    ensure!(
+        back[..6000].iter().all(|&b| b == 0),
+        "a grown file reads zeros"
+    );
+    let mut data = alloc::vec![7u8; 6000];
+    let r = sys::stream_xfer(f.stream, true, data.as_mut_ptr(), data.len(), 0);
+    ensure_eq!((r.status, r.a1), (0, 6000), "a write inside the length");
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    f.set_size(5000).map_err(|e| msg_e(e, line!()))?;
+    let mut back = alloc::vec![0xffu8; 8000];
+    let r = sys::stream_xfer(f.stream, false, back.as_mut_ptr(), back.len(), 0);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 5000),
+        "the stream reads the regrown length"
+    );
+    ensure!(
+        back[..100].iter().all(|&b| b == 7),
+        "the bytes below the shrink are kept"
+    );
+    ensure!(
+        back[100..5000].iter().all(|&b| b == 0),
+        "a regrowth reads zeros from the old end"
+    );
+    ensure_eq!(f.size().ok(), Some(5000), "and memfsd's length is the same");
+    Ok(())
+}
+
 /// STR9: `cat` of a large file of the boot image reads it through its stream: memfsd refuses `READ` of it (it gave a stream), so the whole file arriving at `cat`'s output, byte for
 /// byte, is a count of zero `READ` messages for it.
 fn cat_of_an_image_file_sends_no_read_message() -> Outcome {
@@ -68545,6 +68592,10 @@ pub fn app_main() -> i32 {
             a_write_to_tmp_is_one_system_call_at_any_offset,
         ),
         (
+            "a_tmp_file_grown_by_messages_then_streamed_reads_whole",
+            a_tmp_file_grown_by_messages_then_streamed_reads_whole,
+        ),
+        (
             "cat_of_an_image_file_sends_no_read_message",
             cat_of_an_image_file_sends_no_read_message,
         ),
@@ -70114,6 +70165,26 @@ pub fn app_main() -> i32 {
         (
             "a_content_size_is_byte_exact_and_a_regrowth_reads_zeros",
             stream_tests::a_content_size_is_byte_exact_and_a_regrowth_reads_zeros,
+        ),
+        (
+            "a_fresh_vmo_streams_its_bytes",
+            stream_tests::a_fresh_vmo_streams_its_bytes,
+        ),
+        (
+            "a_read_only_child_of_exact_length_streams_its_file",
+            stream_tests::a_read_only_child_of_exact_length_streams_its_file,
+        ),
+        (
+            "a_first_growth_of_the_content_reads_zeros",
+            stream_tests::a_first_growth_of_the_content_reads_zeros,
+        ),
+        (
+            "a_stream_over_a_pagers_vmo_reads_and_does_not_write",
+            stream_tests::a_stream_over_a_pagers_vmo_reads_and_does_not_write,
+        ),
+        (
+            "a_stream_without_commit_cannot_commit_a_reserve_vmo",
+            stream_tests::a_stream_without_commit_cannot_commit_a_reserve_vmo,
         ),
         (
             "two_processes_append_whole_records",

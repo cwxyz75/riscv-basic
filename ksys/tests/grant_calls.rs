@@ -151,8 +151,9 @@ impl W {
         Ok(limit)
     }
 
-    fn revoke(&mut self, vh: u64, offset: u64) -> Result<u64, Status> {
-        let a = [self.pager, vh, offset, 0, 0, 0];
+    /// `pager_revoke(offset, length)`: the bytes taken back (STR18: item 10, one meaning for every file).
+    fn revoke(&mut self, vh: u64, offset: u64, length: u64) -> Result<u64, Status> {
+        let a = [self.pager, vh, offset, length, 0, 0];
         self.call(|c, m| pager_revoke_in(c, m, a))
     }
 
@@ -324,7 +325,12 @@ fn a_write_inside_the_limit_sends_nothing_and_one_past_it_sends_exactly_one_requ
         "exactly one request: the page's key, the limit, the pages from it to the end of the whole write"
     );
     // (the grant covers it: both wait no more, and the writes go through)
-    assert_eq!(w.grant(vh, PAGE, 3 * PAGE), Ok(4 * PAGE));
+    assert_eq!(
+        w.grant(vh, PAGE, 3 * PAGE),
+        Ok(3 * PAGE),
+        "the bytes granted"
+    );
+    assert_eq!(w.limit(id), 4 * PAGE);
     assert_eq!(w.result_of(10), Some(Ok(())));
     assert_eq!(w.result_of(11), Some(Ok(())));
     assert_eq!(
@@ -370,7 +376,8 @@ fn a_partial_grant_ends_the_wait_short_and_the_second_request_is_for_the_rest() 
         "the second request is for the rest only"
     );
     // (a grant the writer's own wait does not cover ends nobody: the key is the first missing page)
-    assert_eq!(w.grant(vh, PAGE, PAGE), Ok(2 * PAGE));
+    assert_eq!(w.grant(vh, PAGE, PAGE), Ok(PAGE));
+    assert_eq!(w.limit(id), 2 * PAGE);
     assert_eq!(w.result_of(11), Some(Ok(())));
 }
 
@@ -438,17 +445,32 @@ fn the_death_of_the_pager_ends_the_wait_and_a_later_wait_is_refused() {
 fn a_revoke_returns_the_unused_grant_and_a_grant_leaves_no_gap() {
     let mut w = world();
     let (id, vh) = granted_file(&mut w, 16, 100);
-    assert_eq!(w.grant(vh, PAGE, 7 * PAGE), Ok(8 * PAGE));
-    assert_eq!(w.revoke(vh, 3 * PAGE), Ok(3 * PAGE));
+    assert_eq!(
+        w.grant(vh, PAGE, 7 * PAGE),
+        Ok(7 * PAGE),
+        "the bytes granted"
+    );
+    assert_eq!(w.limit(id), 8 * PAGE);
+    assert_eq!(
+        w.revoke(vh, 3 * PAGE, 5 * PAGE),
+        Ok(5 * PAGE),
+        "the bytes taken back"
+    );
+    assert_eq!(w.limit(id), 3 * PAGE);
+    // (the range must reach the limit: a limit has no hole; and it has a length)
+    assert_eq!(w.revoke(vh, 0, PAGE), Err(Status::InvalidArgs));
+    assert_eq!(w.revoke(vh, PAGE, 0), Err(Status::InvalidArgs));
     assert_eq!(w.limit(id), 3 * PAGE);
     // (never below the content size, rounded up to a page)
-    assert_eq!(w.revoke(vh, 0), Ok(PAGE));
+    assert_eq!(w.revoke(vh, 0, 3 * PAGE), Ok(2 * PAGE));
+    assert_eq!(w.limit(id), PAGE);
     // (and never up)
-    assert_eq!(w.revoke(vh, 9 * PAGE), Ok(PAGE));
+    assert_eq!(w.revoke(vh, 9 * PAGE, PAGE), Ok(0));
+    assert_eq!(w.limit(id), PAGE);
     // (a grant above what is left would cover a gap: refused, nothing changed)
     assert_eq!(w.grant(vh, 2 * PAGE, PAGE), Err(Status::BadState));
     assert_eq!(w.limit(id), PAGE);
-    assert_eq!(w.grant(vh, PAGE, PAGE), Ok(2 * PAGE));
+    assert_eq!(w.grant(vh, PAGE, PAGE), Ok(PAGE));
     // (a revoke never waits for a writer, and does not end one: its limit is for the next section to see)
     let mut at = FileAt::NEW;
     assert_eq!(
@@ -456,7 +478,7 @@ fn a_revoke_returns_the_unused_grant_and_a_grant_leaves_no_gap() {
         Err(VmoError::NeedGrant)
     );
     w.wait_for_grant(10, id, at.grant_need()).unwrap();
-    assert_eq!(w.revoke(vh, PAGE), Ok(PAGE));
+    assert_eq!(w.revoke(vh, PAGE, PAGE), Ok(PAGE));
     assert_eq!(w.result_of(10), None, "a revoke ends no wait");
 }
 
@@ -466,7 +488,7 @@ fn the_calls_check_their_arguments() {
     let (id, vh) = w.file(16, 100);
     // (no pager named yet: grant, revoke and fail of kind GRANT have nothing to act on)
     assert_eq!(w.grant(vh, 0, PAGE), Err(Status::InvalidArgs));
-    assert_eq!(w.revoke(vh, 0), Err(Status::InvalidArgs));
+    assert_eq!(w.revoke(vh, 0, PAGE), Err(Status::InvalidArgs));
     assert_eq!(
         w.fail(vh, 0, PAGE, Status::Quota, GRANT),
         Err(Status::InvalidArgs)
@@ -489,11 +511,12 @@ fn the_calls_check_their_arguments() {
         w.call(|c, m| pager_attach_grants_in(c, m, a)),
         Err(Status::AccessDenied)
     );
-    // (a VMO with no content size)
+    // (STR18: a plain VMO has a content size from its creation: it takes a granter, and its record is made by the call)
     let bare = w.vmos.create(&mut w.jobs, 2).id;
     w.vmos.set_resizable(bare);
     let bh = w.vmo_handle(bare, Rights::VMO);
-    assert_eq!(w.attach(bh, KEY), Err(Status::BadState));
+    assert_eq!(w.attach(bh, KEY), Ok(()));
+    assert!(w.vmos.has_file(bare));
     w.attach(vh, KEY).unwrap();
     assert_eq!(
         w.attach(vh, KEY),
@@ -504,11 +527,11 @@ fn the_calls_check_their_arguments() {
     assert_eq!(w.grant(vh, 1, PAGE), Err(Status::InvalidArgs));
     assert_eq!(w.grant(vh, 0, 100), Err(Status::InvalidArgs));
     assert_eq!(w.grant(vh, 0, 0), Err(Status::InvalidArgs));
-    assert_eq!(w.revoke(vh, 5), Err(Status::InvalidArgs));
+    assert_eq!(w.revoke(vh, 5, PAGE), Err(Status::InvalidArgs));
     assert_eq!(
         w.grant(vh, 0, abi::user::TOP),
-        Ok(abi::user::TOP),
-        "a grant up to the user limit"
+        Ok(abi::user::TOP - PAGE),
+        "a grant up to the user limit: the bytes granted, from the limit the file had"
     );
     assert_eq!(
         w.grant(vh, 0, abi::user::TOP + PAGE),
@@ -521,7 +544,7 @@ fn the_calls_check_their_arguments() {
         w.call(|c, m| pager_grant_in(c, m, a)).map(|_| ()),
         Err(Status::AccessDenied)
     );
-    let a = [p2, vh, 0, 0, 0, 0];
+    let a = [p2, vh, 0, PAGE, 0, 0];
     assert_eq!(
         w.call(|c, m| pager_revoke_in(c, m, a)),
         Err(Status::AccessDenied)
