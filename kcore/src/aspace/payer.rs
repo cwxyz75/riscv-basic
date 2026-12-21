@@ -27,6 +27,8 @@ fn job_of(entry: u32) -> JobId {
 /// atomics and the wake of a writer waiting) and the use of the job each page held are settled together, once for the run, **after** the credits and **before** the uses are given back (the job is
 /// alive while a page holds one). A run is the same writer and the same VMO; another one settles the run before it.
 pub(super) struct DirtyRun {
+    /// The pages are those of a VMO that ends: every writer waiting is woken (`Jobs::dirty_sub_ending`).
+    ending: bool,
     entry: u32,
     uid: u64,
     n: u64,
@@ -35,6 +37,17 @@ pub(super) struct DirtyRun {
 impl DirtyRun {
     pub(super) const fn new() -> DirtyRun {
         DirtyRun {
+            ending: false,
+            entry: 0,
+            uid: 0,
+            n: 0,
+        }
+    }
+
+    /// A run of the pages of a VMO that ends.
+    pub(super) const fn ending() -> DirtyRun {
+        DirtyRun {
+            ending: true,
             entry: 0,
             uid: 0,
             n: 0,
@@ -59,7 +72,11 @@ impl DirtyRun {
             return;
         }
         let j = job_of(self.entry);
-        l.dirty_sub(j, self.uid, n);
+        if self.ending {
+            l.dirty_sub_ending(j, self.uid, n);
+        } else {
+            l.dirty_sub(j, self.uid, n);
+        }
         for _ in 0..n {
             l.release(j);
         }

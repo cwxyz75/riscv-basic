@@ -108,8 +108,9 @@ impl DirtyWait {
     fn sleep(&mut self, level: JobId) -> Next {
         let mut tried = [0u64; 8];
         let mut n = 0usize;
+        let mut ended = false;
         loop {
-            if n > 0 {
+            if kcore::dirty::window_before_pick(n) {
                 // (a search is a walk of the level's subtree: the interrupts get their turn between two)
                 crate::irq::window();
             }
@@ -117,40 +118,26 @@ impl DirtyWait {
                 .jobs()
                 .dirty_pick(level, tried.get(..n).unwrap_or(&[]));
             let Some((id, uid)) = pick else {
-                if self.node.is_woken() {
-                    return self.woken(level);
-                }
-                if n > 0 {
-                    self.leave();
-                    return Next::Fail(Status::Quota);
-                }
-                // (a page is being recorded or credited and its entry is not there yet, or is being given back: the credit that follows is certain, and the writer sleeps for it alone)
-                return match super::pagers::pager_wait_writeback(None, &self.node) {
-                    super::pagers::WbEnd::Woken => self.woken(level),
-                    _ => self.stopped(),
-                };
+                return self.none_left(level, (n, ended));
             };
-            match super::pagers::pager_wait_writeback(
+            let r = super::pagers::pager_wait_writeback(
                 Some(kcore::aspace::VmoRef { id, uid }),
                 &self.node,
-            ) {
+            );
+            match r {
                 super::pagers::WbEnd::Woken => return self.woken(level),
                 super::pagers::WbEnd::Again => return Next::Retry,
                 // (nothing in that VMO can be written back, its pager is gone or it ended: the next one)
                 super::pagers::WbEnd::Nothing
                 | super::pagers::WbEnd::Pager(Status::PeerClosed | Status::BadHandle) => {
+                    // (a VMO that ended: its drain credits the pages the writer paid for, and wakes it)
+                    ended |= r == super::pagers::WbEnd::Pager(Status::BadHandle);
                     match tried.get_mut(n) {
                         Some(slot) => {
                             *slot = uid;
                             n = n.saturating_add(1);
                         }
-                        None => {
-                            if self.node.is_woken() {
-                                return self.woken(level);
-                            }
-                            self.leave();
-                            return Next::Fail(Status::Quota);
-                        }
+                        None => return self.none_left(level, (tried.len(), ended)),
                     }
                 }
                 super::pagers::WbEnd::Pager(s) => {
@@ -158,6 +145,25 @@ impl DirtyWait {
                     return Next::Fail(s);
                 }
                 super::pagers::WbEnd::Stopped => return self.stopped(),
+            }
+        }
+    }
+
+    /// No VMO is left to ask (`tried` set aside, `ended` of them a VMO that ended): the wake that came, QUOTA, or a sleep for the credit that is certain. A frame of its own (KT13).
+    #[inline(never)]
+    fn none_left(&mut self, level: JobId, (tried, ended): (usize, bool)) -> Next {
+        match kcore::dirty::none_found(self.node.is_woken(), tried, ended) {
+            kcore::dirty::NoPick::Woken => self.woken(level),
+            kcore::dirty::NoPick::Quota => {
+                self.leave();
+                Next::Fail(Status::Quota)
+            }
+            // (the credit that follows is certain: the writer sleeps for it alone)
+            kcore::dirty::NoPick::Sleep => {
+                match super::pagers::pager_wait_writeback(None, &self.node) {
+                    super::pagers::WbEnd::Woken => self.woken(level),
+                    _ => self.stopped(),
+                }
             }
         }
     }

@@ -69854,6 +69854,22 @@ pub fn app_main() -> i32 {
             stream_tests::a_waiting_writer_ends_with_a_kill_or_the_pagers_death,
         ),
         (
+            "a_write_back_that_gives_no_room_ends_the_wait_with_quota",
+            stream_tests::a_write_back_that_gives_no_room_ends_the_wait_with_quota,
+        ),
+        (
+            "an_interrupt_ends_a_writers_wait_for_write_back",
+            stream_tests::an_interrupt_ends_a_writers_wait_for_write_back,
+        ),
+        (
+            "the_destruction_of_the_file_a_writer_waits_for_ends_the_wait",
+            stream_tests::the_destruction_of_the_file_a_writer_waits_for_ends_the_wait,
+        ),
+        (
+            "a_write_that_has_written_returns_the_short_count_and_does_not_wait",
+            stream_tests::a_write_that_has_written_returns_the_short_count_and_does_not_wait,
+        ),
+        (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
         ),

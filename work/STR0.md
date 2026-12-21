@@ -74,23 +74,40 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR11 | The old paths go: `rt::direct`, the state page, `APPEND`, `DATA_VMO`, the shared-offset slots | STR10, STR12 |
 | STR12 | procd renders each `/proc` file once, at open | STR9 |
 | STR13 | Real `fcntl` and `flock` locks | STR9 |
-| STR14 | Kernel: a hold is a node of the donation graph, so a queued waiter's change of priority reaches its holder (D23 rule B, OD444) | STR1 |
+| STR14 | Kernel: a hold is a node of the donation graph, so a queued waiter's change of priority reaches its holder (D23 rule B, OD444) | — |
 | STR15 | Kernel: the file maker is claimed explicitly (a FILE VMO's handle from creation, `vmo_create_maker` for an ordinary VMO and for adoption); `vmo_set_content_size` claims nothing | — |
 | STR16 | Kernel: a file's gap pages are the kernel's zeros. A watermark per file and a mark per page the pager holds above it; no request for a hole, no stale bytes after a cut | STR6 |
 | STR17 | The client makes its own stream: `OPEN`, `CLONE` and `GETVMO` answer a duplicate of a File the server keeps per file (memfsd, procd), and the per-holder charge to the file's account goes | STR9, STR12, STR15, STR20 |
-| STR18 | Kernel: every VMO has a content size from its creation (a child's is the exact length asked for); the file record is made when first needed; streams on any VMO `vmo_read` reads (`docs/records/vmo-content-size-uniform-2026-12-21.md`) | STR15 |
+| STR18 | Kernel: every VMO has a content size from its creation (a child's is the exact length asked for); the file record is made when first needed; streams on any VMO `vmo_read` reads (`docs/records/vmo-content-size-uniform-2026-12-21.md`) | STR14, STR15, STR16, T390 |
 | STR19 | memfsd's boot-image files: the read lender is a File over an exact-length read-only child, and the copies go; procd makes its snapshot at its length | STR15, STR17, STR18 |
-| STR20 | Kernel: a File is an object of its own. What a client holds of a server's VMO is mapped, streamed, copied privately and read by request; a private copy of a File is a File; `vmo_` calls on either are WRONG_TYPE | STR7, STR15, STR18 |
+| STR20 | Kernel: a File is an object of its own. What a client holds of a server's VMO is mapped, streamed, copied privately and read by request; a private copy of a File is a File; `vmo_` calls on either are WRONG_TYPE | STR7, STR15, STR16, STR18, T390 |
 | STR21 | Kernel: a wait on another program is asked for (`MAY_WAIT`), and the VMO topic reports every kind | STR18, STR20 |
-| STR22 | Kernel: a pager's VMO is a file and its handle cannot be sent; the variants nothing uses go | STR10, STR11, STR21 |
-| STR23 | Kernel: `fork` works with a private mapping of a disk file (a SNAPSHOT of a private copy with a pager above it) | STR20, T390 |
-| STR24 | Kernel: a file can always be cut, on `/tmp` as on the disk, and a touch past the end is one fault on both | STR18, STR20, STR21 |
-| T390 | A file's holder count leaks when a private copy is snapshotted (reproduce first) | none |
-| T389 | `pager_supply` from a source page out on swap is BAD_STATE (reproduce first) | none |
-| T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | none |
+| STR22 | Kernel: a pager's VMO is a file and its handle cannot be sent; the variants nothing uses go | STR10, STR11, STR19, STR21, STR23, STR24 |
+| STR23 | Kernel: `fork` works with a private mapping of a disk file (a SNAPSHOT of a private copy with a pager above it) | STR16, STR20, T390 |
+| STR24 | Kernel: a file can always be cut, on `/tmp` as on the disk, and a touch past the end is one fault on both | STR10, STR17, STR18, STR20, STR21, STR23 |
+| T390 | A file's holder count leaks when a private copy is snapshotted (reproduce first) | — |
+| T389 | `pager_supply` from a source page out on swap is BAD_STATE (reproduce first) | — |
+| T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | — |
 
-**Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
-real programs before the dirty trap exists.
+**Order** (the owner, 2026-12-21; the `blocked_by` fields above encode it). STR1 to STR9, STR12 and STR13 are done or merged. The rest lands in this order:
+
+- **Landing order.** At most two engineers at a time ("start now" means at the engineer's convenience, not all at once).
+  1. STR14 (PR #1377): fix its conflict with the epic and merge it first.
+  2. STR15, STR16, T389 and T390 (STR16's STR6 has merged). They merge in the order **T389, STR15, T390, STR16**, and each merges the epic
+     into its branch before its PR is opened, since they share kernel files (`kcore/src/aspace.rs`, `kcore/src/aspace/file.rs`).
+  3. STR18, then STR20.
+  4. STR17, STR21 and STR23 in parallel (STR23 also needs T390).
+  5. STR19 and STR10 (each after STR17; STR10 also needs STR16 and T389).
+  6. STR24 (after STR10, STR21 and STR23), then STR11, then STR22.
+  - T388 (a tidy with no blocker) starts whenever an engineer slot is free.
+- **`work.py ready`** hides a ticket whose blockers have merged but are not closed yet (they close at the epic's smoke): check the merged PRs as well.
+
+**ABI sequence on the epic.** 27.8 STR6 (merged); 27.10 T389 (merged first); 27.11 STR14 (a new `debug_stat` selector, minor; 27.9 was never used). Then each ticket takes its bump when it
+merges, in landing order: a ticket that changes or removes a meaning takes the next major (N.0, so of STR15 and STR16 the first to merge is
+28.0 and the second N+1.0); a relaxation (a refusal that now succeeds, an argument accepted that was refused) is a minor bump of the major in
+force (the owner, 2026-12-21: T389, STR23); a ticket with no kernel change takes none (T390 if its fix changes no answer, STR17, STR19).
+With the landing order above that is T389 27.10, STR15 28.0, STR16 29.0, STR18 30.0, STR20 31.0; STR21's major and STR23's minor follow in
+whichever order they merge, then STR24 and STR22 a major each.
 
 **Place in the sequence** (`docs/records/epic-sequence-2026-12-20.md`): after `falloc-core`, before `descriptors`. New code uses `falloc`'s
 types from the start. FA6 and FA7 convert what this epic leaves.

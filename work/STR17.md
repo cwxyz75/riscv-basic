@@ -11,6 +11,10 @@ blocked_by: [STR9, STR12, STR15, STR20]
 refs: [STR0, STR7, STR8, STR9, STR10, STR12, STR15, STR20, OD445, DL4, OD394, OD396, OD426, S4-SPEC, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS]
 ---
 
+> **The approved text governs (2026-12-21, OD447).** The S4-SPEC amendment this ticket appends is the one in `docs/records/spec-drafts-2026-12-21.md`
+> ("opening a file hands out a File"), word for word. The proposed S4-SPEC text further down (section 7, "a view of the file") and every
+> use of "view" for what the server lends are **superseded** by it and by the paragraph below.
+
 **Changed 2026-12-21 (OD445): the lender is a File.** STR20 gives a view a type of its own, and this ticket is built on it. Where the text below says
 "view", read "File", made by `file_create`. The design, the counts, the charges and the owner's answers stand. What differs, and wins over the text below:
 

@@ -1025,7 +1025,10 @@ impl Jobs {
             harts,
         ));
         Jobs(alloc::sync::Arc::new(Tree {
-            refusal: (0..harts.max(1)).map(|_| AtomicU32::new(0)).collect(),
+            // (every hart the machine can have, not the harts counted now: the harts come online after the ledger is made, and a refusal on one of them must not be lost: STR6)
+            refusal: (0..harts.max(crate::harts::MAX_HARTS))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
             ledger,
             dir,
             cpu,
