@@ -40,6 +40,7 @@ sys_pager_create
 sys_pager_create_vmo
 sys_pager_fail
 sys_pager_attach_grants
+sys_pager_fail_grant
 sys_pager_grant
 sys_pager_revoke
 sys_pager_query_dirty

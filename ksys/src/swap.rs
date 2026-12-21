@@ -191,7 +191,8 @@ fn attach_state<E: Env + ?Sized>(env: &E, obj: ObjId) -> Result<(), Status> {
     ipc::with_pager(env.reg(), obj, |p| {
         if !p.alive {
             Err(Status::PeerClosed)
-        } else if p.area.is_some() {
+        } else if p.area.is_some() || p.grants {
+            // (a pager that allows a file's growth is not a swap area: STR2)
             Err(Status::BadState)
         } else {
             Ok(())

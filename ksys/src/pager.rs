@@ -2326,7 +2326,7 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
 // ---------------------------------------------------------------------------
 // Grants (STR2, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, item 5)
 
-/// What `pager_grant` and `pager_fail` of kind GRANT need of their arguments: the pager and the file VMO (one whose growth this pager allows), and the byte range as page numbers.
+/// What `pager_grant` and `pager_fail_grant` need of their arguments: the pager and the file VMO (one whose growth this pager allows), and the byte range as page numbers.
 /// Unlike [`range`] the range may lie past the VMO's size (a grant is for growth), and its length is not capped (raising a limit is O(1); the waits it ends go in batches).
 #[inline(never)]
 #[allow(clippy::type_complexity)]
@@ -2426,7 +2426,15 @@ pub fn pager_attach_grants_in<M: PhysMem>(
         Handle(a[1]),
         abi::rights::VmoRights::RESIZE,
     )?;
-    if mem.ledger().at(|j| j.swap_is_area(id)) {
+    // (under the pager's `OBJ`, before the family's section: the flag and `swap_attach`'s look at it are ordered by that lock, so a pager is a swap area or a grantor, never both)
+    let free = ipc::with_pager(caller.reg, obj, |p| {
+        if p.area.is_some() {
+            return false;
+        }
+        p.grants = true;
+        true
+    });
+    if free != Some(true) || mem.ledger().at(|j| j.swap_is_area(id)) {
         return Err(Status::BadState);
     }
     let f = mem.fam(vmo);

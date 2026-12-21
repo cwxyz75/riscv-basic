@@ -979,26 +979,65 @@ pub fn a_failed_grant_ends_the_write_short() -> Outcome {
         "the request"
     );
     ensure_eq!(
-        st(sys::pager_fail_kind(
+        st(sys::pager_fail(
             pager,
             v,
             GR_PAGE,
             2 * GR_PAGE,
-            S::Quota as i32,
-            7
+            S::Quota as i32
         )),
         Some(S::InvalidArgs),
-        "a kind that is none"
+        "pager_fail is for the pages of a pager's VMO: it touches no grant wait"
     );
     ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "still waiting");
     ensure_eq!(
-        st(sys::pager_fail_kind(
+        st(sys::pager_fail_grant(
+            0xdead_beef,
+            v,
+            GR_PAGE,
+            GR_PAGE,
+            S::Quota as i32
+        )),
+        Some(S::BadHandle),
+        "a stale pager handle"
+    );
+    ensure_eq!(
+        st(sys::pager_fail_grant(
+            v,
+            v,
+            GR_PAGE,
+            GR_PAGE,
+            S::Quota as i32
+        )),
+        Some(S::WrongType),
+        "a VMO is no pager"
+    );
+    let other = ok(sys::pager_create(), "a second pager")?;
+    ensure_eq!(
+        st(sys::pager_fail_grant(
+            other.a1 as u64,
+            v,
+            GR_PAGE,
+            GR_PAGE,
+            S::Quota as i32
+        )),
+        Some(S::AccessDenied),
+        "another pager's file"
+    );
+    sys::handle_close(other.a1 as u64);
+    sys::handle_close(other.a2 as u64);
+    ensure_eq!(
+        st(sys::pager_fail_grant(pager, v, GR_PAGE, GR_PAGE, 0)),
+        Some(S::InvalidArgs),
+        "OK is no failure"
+    );
+    ensure_eq!(
+        st(sys::pager_fail_grant(
             pager,
             v,
             GR_PAGE,
             2 * GR_PAGE,
-            S::Quota as i32,
-            rt::abi::pager::GRANT
+            S::Quota as i32
         )),
         Some(S::Ok),
         "fail the grant"
@@ -1166,6 +1205,58 @@ pub fn a_revoke_then_a_grant_leaves_no_gap() -> Outcome {
         other.a1 as u64,
         other.a2 as u64,
     ] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The server answers a GRANT request by growing the file itself (`vmo_set_content_size`, which raises the limit with it): the waiting writer goes on, with no `pager_grant`.
+pub fn a_servers_own_growth_ends_a_wait_for_a_grant() -> Outcome {
+    let (pager, ch, v, s) = granted(0, 100)?;
+    let t = new_thread(grant_writer, 0)?;
+    pager_request(ch)?;
+    nap(5)?;
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    ok(sys::vmo_set_content_size(v, 100), "the server's own growth")?;
+    wait_signal(t, sig::TERMINATED, 2000, "the growth ends the wait")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            GR_STATUS.load(Ordering::SeqCst),
+            GR_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 100),
+        "the write went on"
+    );
+    ensure_eq!(end_of(s)?, 200, "after the server's 100 bytes");
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A pager that allows a file's growth is never a swap area (`swap_attach` is BAD_STATE), and a swap area never allows one (`pager_attach_grants` is BAD_STATE).
+pub fn a_grantor_is_never_a_swap_area() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let (pager, ch, v, s) = granted(0, GR_PAGE)?;
+    let win = vmo(2)?;
+    ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pager, win, 2, 4, 0)),
+        Some(S::BadState),
+        "a pager that allows a file's growth is no swap area"
+    );
+    let r = ok(sys::pager_create(), "pager_create")?;
+    ok(sys::swap_attach(swap, r.a1 as u64, win, 2, 4, 0), "an area")?;
+    let f = file(4, true, 0)?;
+    ensure_eq!(
+        st(sys::pager_attach_grants(r.a1 as u64, f, 1)),
+        Some(S::BadState),
+        "a swap area allows no file's growth"
+    );
+    // (the area goes with its channel)
+    for h in [r.a2 as u64, s, v, pager, ch, win, f] {
         sys::handle_close(h);
     }
     Ok(())

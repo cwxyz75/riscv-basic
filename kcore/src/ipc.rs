@@ -556,7 +556,6 @@ pub struct VectorRef {
 /// * `waiters`: the index of the threads waiting for its pages, by `(VMO uid, page)` (`klock::waitlist::WaitIndex`, nodes on the waiters' stacks; the rules are `kcore::pager`'s, AVR1).
 /// * `area`: the swap area this pager is, once `swap_attach` made it one (T324).
 /// * `own`: the object's own id, set by its creator once it is made (the destruction, which gets the body by value, unlists it by this).
-#[derive(Debug)]
 pub struct PagerObj {
     pub id: u64,
     pub own: Option<ObjId>,
@@ -566,8 +565,21 @@ pub struct PagerObj {
     pub user_end: ObjId,
     pub job: JobId,
     pub alive: bool,
+    /// The pager has named a file VMO whose growth it allows (`pager_attach_grants`, STR2), under its `OBJ`: such a pager is never made a swap area (a grant request would be claimed as a swap read). Never cleared.
+    pub grants: bool,
     pub waiters: crate::pager::PagerIndex,
     pub area: Option<alloc::boxed::Box<crate::swap::Area>>,
+}
+
+impl core::fmt::Debug for PagerObj {
+    /// The fields that name the pager and its state (a derived `Debug` over every field has a frame over the kernel's budget: KT13).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PagerObj")
+            .field("id", &self.id)
+            .field("alive", &self.alive)
+            .field("grants", &self.grants)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PagerObj {
@@ -581,6 +593,7 @@ impl PagerObj {
             user_end: ObjId::NONE,
             job,
             alive: true,
+            grants: false,
             waiters: crate::pager::PagerIndex::new(),
             area: None,
         }
