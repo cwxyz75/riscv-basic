@@ -13,7 +13,7 @@ refs: [STR0, STR3, STR4, STR5, STR10, STR21, OD248, OD445, KERNEL-V1-SPEC, INVAR
 
 **The owner's decision** (2026-12-21, OD445). It is recommendation R2 of `docs/records/ipc-vmo-review-2026-12-21.md`, as sections 4 and 7.1 state it.
 
-**Blocked on the spec** (`docs/records/spec-drafts-2026-12-21.md`): KERNEL-V1-SPEC's amendment of 2026-12-20, item 4, keeps RESIZABLE "for other pagers".
+**The spec text is approved** (owner, 2026-12-21, OD447). This ticket's PR appends the amendment "a pager's VMO is a file" from `docs/records/spec-drafts-2026-12-21.md` to the end of the spec, word for word, with its approval paragraph. Nothing else in a spec changes.
 
 ## Why
 

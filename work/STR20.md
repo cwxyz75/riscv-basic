@@ -16,8 +16,7 @@ view (STR7) is an object of its own, is counted, is never the maker and needs gr
 It gets a type. **The aim is conceptual clarity: what a thing is called says how it behaves, without opening it to look.** Where this ticket leaves a choice open, take the
 one that serves that. The reasons, and the splits that were turned down, are in `docs/records/ipc-vmo-review-2026-12-21.md`, section 8.
 
-**Blocked on the spec.** The amendment texts are drafts in `docs/records/spec-drafts-2026-12-21.md`. Do not build this ticket, and do not
-edit a spec, until the owner has approved that text.
+**The spec text is approved** (owner, 2026-12-21, OD447). This ticket's PR appends the amendment "a File is an object of its own" from `docs/records/spec-drafts-2026-12-21.md` to the end of the spec, word for word, with its approval paragraph. Nothing else in a spec changes.
 
 Code references are to 25ff7c0c on `epic/streams`. If a line has moved, find the named function.
 

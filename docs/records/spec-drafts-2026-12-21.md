@@ -1,11 +1,14 @@
-# Draft spec amendments for Files and asked-for waits, 2026-12-21 (for the owner's review)
+# Spec amendments for Files, asked-for waits, `fork` and program loading, 2026-12-21 (approved; appended by each ticket)
 
-The owner decided the design on 2026-12-21 (OD445, OD446). **None of this is in any spec yet, and the approval of the design is not taken as approval of this text.** Once the
-owner approves it, each amendment is appended to the end of its spec with its approval paragraph, by the pull request of the ticket named. STR17, STR20, STR21, STR22, STR23, DSC4
-(its item 6 and the end of today's seal) and DL4's loading of data wait for that.
+**Approved by the owner on 2026-12-21** ("Approve the drafts", on this third version; OD447). The design is OD445 and OD446. The approval covers the text below and no other change to a spec.
 
-Third version. The second took in the independent review's corrections (`ipc-vmo-review-2026-12-21.md`, section 9). This one adds `fork` and program loading (its section 10): in the first amendment, item 2 loses its
-exception for a seal and item 7 its lines on `vmo_seal`; the fourth is rewritten; the fifth and sixth are new. The second and third, and S4-SPEC's, are as they were.
+**How it reaches the specs.** The pull request of the ticket named in a heading appends that amendment to the end of its spec, word for word, so that a spec changes with the code. It drops "*draft; ...*" from the
+heading, writes "**user-approved**" in its place, and puts this paragraph under it:
+
+> **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval
+> covers that text and no other. An agent may not amend a spec without it.
+
+The ordinals in the headings are names, kept as they are whatever order the tickets land in. If building a ticket shows that its text is wrong, stop on that part and ask: do not adjust the text.
 
 ## KERNEL-V1-SPEC
 

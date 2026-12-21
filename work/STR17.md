@@ -22,7 +22,7 @@ refs: [STR0, STR7, STR8, STR9, STR10, STR12, STR15, STR20, OD445, DL4, OD394, OD
 - **Boot-image files:** `GETVMO` answers a duplicate of the read lender, a File, in place of the child VMO it answers today.
 - **"There is no kernel change"** still holds for this ticket: the kernel's part is STR20.
 - **The S4-SPEC text** the owner approved under Q2 says "a view of the file". The text with "File" is in `docs/records/spec-drafts-2026-12-21.md` and
-  **waits for the owner's approval**; it replaces item 7's.
+  **is approved** (OD447); it replaces item 7's. This ticket's PR appends it to S4-SPEC, word for word, with its approval paragraph. Item 7's "stop and ask first" is answered.
 
 **The owner's ruling** (2026-12-21): **the client makes its own view and stream**, so what an open makes is charged to the opener's job by
 construction, and the server never holds a client's job. The server spends nothing per open beyond a duplicate of a handle. The file's bytes
