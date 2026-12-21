@@ -900,7 +900,7 @@ pub fn pager_fail_check<M: PhysMem>(
     };
     // (STR6: a permanent failure of a write-back ends the waits of the writers that asked for it, all of the VMO's: one key, whatever the range)
     let (first, count, base) = if a[5] == abi::pager::WRITEBACK {
-        (0, 1, WRITEBACK_KEY)
+        (0, GRANT_KEY - WRITEBACK_KEY, WRITEBACK_KEY)
     } else {
         (first, count, base)
     };
@@ -909,6 +909,10 @@ pub fn pager_fail_check<M: PhysMem>(
         .ok()
         .and_then(Status::from_code)
         .filter(|s| !matches!(s, Status::Ok | Status::ShouldWait | Status::Interrupted))
+        // (STR6: a write-back's failure is a status the writers get: PEER_CLOSED and BAD_HANDLE are how a writer reads a pager's death and a VMO's end, so a pager cannot send them)
+        .filter(|s| {
+            a[5] != abi::pager::WRITEBACK || !matches!(s, Status::PeerClosed | Status::BadHandle)
+        })
         .ok_or(Status::InvalidArgs)?;
     Ok(Ending {
         obj: pager.obj,
@@ -2896,6 +2900,18 @@ pub fn pager_writeback_fail_in<M: PhysMem>(
             result: kcore::pager::encode(Ok(())),
         },
     ))
+}
+
+/// The waits of the writers that asked for a write-back of `vmo` (STR6), ended with OK when pages of it became dirty again (a write-back that failed): each looks again, finds the room still
+/// missing and asks again for the pages that are dirty now.
+pub fn writeback_waits_ending(grant: &Ending) -> Ending {
+    Ending {
+        obj: grant.obj,
+        vmo: grant.vmo,
+        first: WRITEBACK_KEY,
+        end: GRANT_KEY,
+        result: kcore::pager::encode(Ok(())),
+    }
 }
 
 /// The section of `pager_writeback_fail`: the pages in transit are dirty again; how many, and the span that holds them. A frame of its own (KT13).

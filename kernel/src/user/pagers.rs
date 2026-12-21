@@ -522,7 +522,7 @@ pub(super) enum WbEnd {
 }
 
 /// A writer refused at its job's limit waits for pages of its own to be written back (STR6): with a VMO to ask, the writer's node `mine` (linked on its job's list by the caller) and a node of the
-/// pager's index under `WRITEBACK_KEY` (once per VMO: the first carries the request, which a full channel does not lose) are both on this stack; the request is flushed, and the thread sleeps with no
+/// pager's index under the thread's own key `writeback_key` (a request of its own, which a full channel does not lose) are both on this stack; the request is flushed, and the thread sleeps with no
 /// lock until `mine` is woken (the credits of the pages written back: `kcore::dirty`), the pager's node ends (its death PEER_CLOSED, a permanent failure `pager_fail` with kind WRITEBACK, the
 /// VMO's end BAD_HANDLE), or the thread is killed or interrupted. With `None` (the count is above 0 but nothing is listed yet: a page is being recorded or credited) it sleeps for `mine` alone. **No
 /// deadline**, no stop for a suspension (the caller holds nothing, but a stopped thread would keep its place in the line). The wait holds no lock. A frame of its own (KT13).
@@ -531,12 +531,24 @@ pub(super) fn pager_wait_writeback(
     vmo: Option<kcore::aspace::VmoRef>,
     mine: &kcore::dirty::DirtyWaiter,
 ) -> WbEnd {
+    let r = wait_writeback(vmo, mine);
+    // (a wake that came before any step above ended the wait another way is the wake: the pages the picked VMO had were what it was for, and the writer's room is there)
+    if r != WbEnd::Woken && mine.is_woken() {
+        WbEnd::Woken
+    } else {
+        r
+    }
+}
+
+/// [`pager_wait_writeback`] without the last word on a wake. A frame of its own (KT13).
+#[inline(never)]
+fn wait_writeback(vmo: Option<kcore::aspace::VmoRef>, mine: &kcore::dirty::DirtyWaiter) -> WbEnd {
     let Some(vmo) = vmo else {
         sleep_for_writeback(None, mine);
         return stop_or_wake(mine);
     };
     let Some(mut env) = KernelEnv::new() else {
-        return WbEnd::Pager(Status::BadState);
+        return WbEnd::Pager(Status::NoMemory);
     };
     let mut mem = crate::vmofam::Session::local();
     let Some((pager, obj)) = ksys::pager::writeback_object(&mut mem, vmo) else {
@@ -545,11 +557,16 @@ pub(super) fn pager_wait_writeback(
     let need = kcore::aspace::PagerNeed {
         pager,
         vmo,
-        page: kcore::pager::WRITEBACK_KEY,
+        page: kcore::pager::writeback_key(thread::current()),
         pages: 1,
     };
     let wprio = thread::effective_priority_of(thread::current()).unwrap_or(0);
-    let mut node = WaitNode::with_prio(thread::current(), vmo, kcore::pager::WRITEBACK_KEY, wprio);
+    let mut node = WaitNode::with_prio(
+        thread::current(),
+        vmo,
+        kcore::pager::writeback_key(thread::current()),
+        wprio,
+    );
     node.set_run(1);
     match ksys::pager::writeback_wait_begin(&env, &mut mem, &node, need, obj) {
         ksys::pager::Begin::Linked => {}

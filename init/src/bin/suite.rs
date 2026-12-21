@@ -69838,6 +69838,10 @@ pub fn app_main() -> i32 {
             stream_tests::a_failed_disk_ends_the_wait,
         ),
         (
+            "a_waiting_writer_ends_with_a_kill_or_the_pagers_death",
+            stream_tests::a_waiting_writer_ends_with_a_kill_or_the_pagers_death,
+        ),
+        (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
         ),

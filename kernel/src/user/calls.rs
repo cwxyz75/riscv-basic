@@ -2231,6 +2231,10 @@ pub(super) fn pager_writeback_fail_call(cx: &mut super::call::CallCx, a: [u64; 6
     })
     .map_err(|e| (e, None, None))?;
     end_grant_waits(&e);
+    if n > 0 {
+        // (STR6: pages are dirty again: the writers that waited for them to be written back look again and ask again)
+        end_grant_waits(&ksys::pager::writeback_waits_ending(&e));
+    }
     Ok((Some(n), None))
 }
 

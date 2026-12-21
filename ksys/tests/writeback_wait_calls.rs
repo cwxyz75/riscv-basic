@@ -11,7 +11,7 @@ use kcore::frame::FrameDb;
 use kcore::ipc;
 use kcore::job::{JobId, Jobs, Limits};
 use kcore::object::ObjId;
-use kcore::pager::{WaitNode, WRITEBACK_KEY};
+use kcore::pager::{writeback_key, WaitNode};
 use kcore::pagetable::PageTable;
 use kcore::Mm;
 use ksys::pager::*;
@@ -172,10 +172,10 @@ impl W {
         let need = PagerNeed {
             pager,
             vmo,
-            page: WRITEBACK_KEY,
+            page: writeback_key(tid),
             pages: 1,
         };
-        let mut node = Box::new(WaitNode::new(tid, vmo, WRITEBACK_KEY));
+        let mut node = Box::new(WaitNode::new(tid, vmo, writeback_key(tid)));
         node.set_run(1);
         let b = writeback_wait_begin(&self.env, &mut mem, &node, need, obj);
         if b == Begin::Linked {
@@ -226,16 +226,20 @@ impl W {
     }
 }
 
-/// The first waiter of a VMO carries one request, for the VMO's first dirty run; a second waiter of the same VMO sends none (once per VMO: the key is `WRITEBACK_KEY`, a page's or a grant's is not).
+/// Each waiter carries a request of its own, for the VMO's first dirty run (its key is its thread's `writeback_key`, a page's or a grant's is not): none depends on another waiter staying.
 #[test]
-fn a_wait_for_write_back_is_its_own_key_and_sends_one_request_per_vmo() {
+fn a_wait_for_write_back_is_its_own_key_and_each_waiter_sends_its_request() {
     let mut w = world();
     w.dirty();
     // (the write's own dirty notice is a hint written by the memory worker, not by this flush)
     assert_eq!(w.wait(10), Begin::Linked);
     assert_eq!(w.requests(), vec![[KEY, 0, PAGE, WRITEBACK, 0]]);
     assert_eq!(w.wait(11), Begin::Linked);
-    assert_eq!(w.requests(), Vec::<[u64; 5]>::new(), "once per VMO");
+    assert_eq!(
+        w.requests(),
+        vec![[KEY, 0, PAGE, WRITEBACK, 0]],
+        "a request of its own"
+    );
     assert_eq!(w.result_of(10), None);
 }
 
@@ -267,10 +271,10 @@ fn a_request_for_pages_written_meanwhile_is_dropped() {
     let need = PagerNeed {
         pager,
         vmo,
-        page: WRITEBACK_KEY,
+        page: writeback_key(10),
         pages: 1,
     };
-    let mut node = Box::new(WaitNode::new(10, vmo, WRITEBACK_KEY));
+    let mut node = Box::new(WaitNode::new(10, vmo, writeback_key(10)));
     node.set_run(1);
     assert_eq!(
         writeback_wait_begin(&w.env, &mut mem, &node, need, obj),
@@ -331,4 +335,20 @@ fn the_death_of_the_pager_ends_the_waits() {
         0,
         "an ended wait has left the index"
     );
+}
+
+/// A pager cannot fail a write-back with PEER_CLOSED or BAD_HANDLE: a writer reads those as a pager's death and a VMO's end. Nothing is ended.
+#[test]
+fn a_failure_cannot_say_a_death() {
+    let mut w = world();
+    w.dirty();
+    assert_eq!(w.wait(10), Begin::Linked);
+    for s in [Status::PeerClosed, Status::BadHandle] {
+        assert_eq!(
+            w.fail(s, abi::pager::WRITEBACK),
+            Err(Status::InvalidArgs),
+            "{s:?}"
+        );
+    }
+    assert_eq!(w.result_of(10), None);
 }

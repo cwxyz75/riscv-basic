@@ -1126,6 +1126,11 @@ impl Ledger {
 
     /// The lowest job that is `a` or above it and `b` or above it, as a slot index (STR5): `None` when either job has no chain to the root (it is gone). A walk of at most
     /// `JOB_DEPTH_MAX + 1` links up each side, so it is bounded by the depth of the tree and not by the number of jobs.
+    /// [`Ledger::common_ancestor`] of two jobs.
+    pub(crate) fn common_ancestor_of(&self, a: JobId, b: JobId) -> Option<u32> {
+        self.common_ancestor(a.index(), b.index())
+    }
+
     fn common_ancestor(&self, a: u32, b: u32) -> Option<u32> {
         let mut above = [u32::MAX; JOB_DEPTH_MAX as usize + 2];
         let mut n = 0usize;

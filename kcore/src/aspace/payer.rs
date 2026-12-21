@@ -375,7 +375,7 @@ impl Vmos {
                 l.dirty_add(actor, uid, count);
             }
             if cur != 0 {
-                l.dirty_sub(from, uid, count);
+                l.dirty_sub_to(from, uid, count, (to != 0).then_some(actor));
             }
             for p in page..page.saturating_add(count) {
                 if to != 0 {
@@ -487,7 +487,7 @@ impl Vmos {
             }
             unpaid = unpaid.saturating_add(run.saturating_sub(ok));
             // (STR6: the writer's count falls by the pages that went back, and a writer waiting for them is owed a wake, before the uses those pages held are given back)
-            jobs.counters().dirty_sub(from, uid, ok);
+            jobs.counters().dirty_sub_to(from, uid, ok, Some(job));
             for p in page..page.saturating_add(ok) {
                 self.repaid(jobs, id, p, from);
             }

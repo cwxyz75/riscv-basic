@@ -34,8 +34,8 @@ pub(super) struct DirtyWait {
     front: bool,
     /// A count of 0 was found once, and the write tried again.
     retried: bool,
-    /// The pager is gone: the next refusal fails.
-    dead: bool,
+    /// Picks that found no VMO in a row.
+    nopick: u8,
 }
 
 /// Run `f` on job `level`'s level and its list of waiters, under the job's lock. `None`: the job is gone.
@@ -60,7 +60,7 @@ impl DirtyWait {
             linked: false,
             front: false,
             retried: false,
-            dead: false,
+            nopick: 0,
         }
     }
 
@@ -68,9 +68,10 @@ impl DirtyWait {
     /// tried again as the look; a node linked and a refusal again is the wait itself.
     #[inline(never)]
     pub(super) fn refused(&mut self, level: JobId) -> Next {
-        if self.dead {
+        // (a kill or an interrupt that came between two tries ends the call: a writer refused again and again at levels with nothing to wait for does not loop past one)
+        if super::lifecycle::killed_now().is_some() || super::lifecycle::take_interrupt() {
             self.leave();
-            return Next::Fail(Status::Quota);
+            return Next::Fail(Status::Interrupted);
         }
         if self.level != Some(level) {
             self.leave();
@@ -104,48 +105,70 @@ impl DirtyWait {
         }
     }
 
-    /// The refused again, the node linked: ask the pager of a VMO below the level to write back, and sleep.
+    /// The refused again, the node linked: ask the pager of a VMO below the level to write back, and sleep. A VMO that has nothing to give (nothing dirty or in transit, its pager gone, or it went) is
+    /// set aside and the next one is asked; the writer fails QUOTA only when none is left (the count is above 0 then only in pages a write-back cannot give back).
     #[inline(never)]
     fn sleep(&mut self, level: JobId) -> Next {
-        let pick = kmem::jobs().jobs().dirty_pick(level);
-        let vmo = pick.map(|(id, uid)| kcore::aspace::VmoRef { id, uid });
-        match super::pagers::pager_wait_writeback(vmo, &self.node) {
-            super::pagers::WbEnd::Woken => {
-                // (the wake took the node off the list: it is the writer's own, and it is linked again at the front if the room is not there)
-                self.linked = false;
-                self.node.rearm();
-                self.front = true;
-                if super::lifecycle::killed_now().is_some() {
-                    self.pass_on(level);
+        let mut tried = [0u64; 8];
+        let mut n = 0usize;
+        loop {
+            let pick = kmem::jobs()
+                .jobs()
+                .dirty_pick(level, tried.get(..n).unwrap_or(&[]));
+            let Some((id, uid)) = pick else {
+                if n > 0 || self.nopick >= 64 {
+                    self.leave();
+                    return Next::Fail(Status::Quota);
+                }
+                // (a page is being recorded or credited and its entry is not there yet: the write is tried again, which is the look)
+                self.nopick = self.nopick.saturating_add(1);
+                crate::irq::window();
+                return Next::Retry;
+            };
+            self.nopick = 0;
+            match super::pagers::pager_wait_writeback(
+                Some(kcore::aspace::VmoRef { id, uid }),
+                &self.node,
+            ) {
+                super::pagers::WbEnd::Woken => {
+                    // (the wake took the node off the list: it is the writer's own, and it is linked again at the front if the room is not there)
+                    self.linked = false;
+                    self.node.rearm();
+                    self.front = true;
+                    if super::lifecycle::killed_now().is_some()
+                        || super::lifecycle::take_interrupt()
+                    {
+                        self.pass_on(level);
+                        return Next::Fail(Status::Interrupted);
+                    }
+                    return Next::Retry;
+                }
+                super::pagers::WbEnd::Again => return Next::Retry,
+                // (nothing in that VMO can be written back, its pager is gone or it ended: the next one)
+                super::pagers::WbEnd::Nothing
+                | super::pagers::WbEnd::Pager(Status::PeerClosed | Status::BadHandle) => {
+                    match tried.get_mut(n) {
+                        Some(slot) => {
+                            *slot = uid;
+                            n = n.saturating_add(1);
+                        }
+                        None => {
+                            self.leave();
+                            return Next::Fail(Status::Quota);
+                        }
+                    }
+                }
+                super::pagers::WbEnd::Pager(s) => {
+                    self.leave();
+                    return Next::Fail(s);
+                }
+                super::pagers::WbEnd::Stopped => {
+                    self.leave();
+                    if super::lifecycle::killed_now().is_none() {
+                        super::lifecycle::take_interrupt();
+                    }
                     return Next::Fail(Status::Interrupted);
                 }
-                if super::lifecycle::take_interrupt() {
-                    self.pass_on(level);
-                    return Next::Fail(Status::Interrupted);
-                }
-                Next::Retry
-            }
-            super::pagers::WbEnd::Again => Next::Retry,
-            // (nothing in that VMO can be written back: the shortage is not one a write-back ends)
-            super::pagers::WbEnd::Nothing => {
-                self.leave();
-                Next::Fail(Status::Quota)
-            }
-            // (the pager is gone: the write is tried once more, and fails QUOTA if it is still refused)
-            super::pagers::WbEnd::Pager(Status::PeerClosed | Status::BadHandle) => {
-                self.dead = true;
-                Next::Retry
-            }
-            super::pagers::WbEnd::Pager(s) => {
-                self.leave();
-                Next::Fail(s)
-            }
-            super::pagers::WbEnd::Stopped => {
-                self.leave();
-                if super::lifecycle::killed_now().is_none() {
-                    super::lifecycle::take_interrupt();
-                }
-                Next::Fail(Status::Interrupted)
             }
         }
     }

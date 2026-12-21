@@ -428,9 +428,6 @@ pub struct JobBody {
     /// many such pages it holds. One entry per (VMO, payer), made before the first page is recorded (`Jobs::dirty_attach`, which may refuse: NO_MEMORY, nothing changed) and gone with the
     /// last. Under this job's lock; what the wait looks in for a VMO to ask a writeback of.
     dirty_vmos: crate::fmap::FMap<u64, (u64, u64)>,
-    /// STR6: the first of this job's children whose count of dirty pages is above 0 (the child's slot index plus one, 0: none), the rest linked through the children's `Hot::kid_next`
-    /// (siblings, under this job's lock): the "has dirty" list the wait descends by, so that it finds a child to look in without walking the tree.
-    dirty_kids: u32,
     /// STR6: the writers waiting at this level for their own dirty pages to be written back (the head of a list of nodes on their stacks, `crate::dirty::DirtyWaiter`).
     dirty_waiters: crate::pager::WaitHead,
 }
@@ -446,7 +443,6 @@ impl JobBody {
             children: crate::fmap::FSet::new(),
             sched_gen: 0,
             dirty_vmos: crate::fmap::FMap::new(),
-            dirty_kids: 0,
             dirty_waiters: crate::pager::WaitHead::new(),
         }
     }
@@ -595,10 +591,6 @@ struct Hot {
     /// STR6: the next level on the stack of levels owed a wake (`Jobs::dirty_wake_pop`), and whether this one is on it.
     dwake_next: AtomicU32,
     dqueued: AtomicBool,
-    /// STR6: this job's place among its parent's children that have dirty pages (index plus one, 0: none), and whether it is in that list. Written under the parent's lock.
-    kid_prev: AtomicU32,
-    kid_next: AtomicU32,
-    kid_in: AtomicBool,
 }
 
 impl Hot {
@@ -615,9 +607,6 @@ impl Hot {
             lvl: crate::dirty::Level::new(),
             dwake_next: AtomicU32::new(UNLINK_NIL),
             dqueued: AtomicBool::new(false),
-            kid_prev: AtomicU32::new(0),
-            kid_next: AtomicU32::new(0),
-            kid_in: AtomicBool::new(false),
         }
     }
 }
